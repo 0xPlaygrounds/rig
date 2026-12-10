@@ -1003,52 +1003,99 @@ pub(crate) fn cache_points(
     request: &Request<'_>,
 ) -> Vec<crate::completion::CachePoint> {
     use crate::completion::CachePoint;
-    let prefix_of = |turns: usize, items: Option<usize>| -> Option<Vec<Arc<Message>>> {
-        let mut prefix = Vec::new();
-        let mut counted = 0;
-        for message in written {
-            if counted == turns {
-                break;
-            }
-            let mut message = Arc::clone(message);
-            if !matches!(*message, Message::System { .. }) {
-                counted += 1;
-            }
-            // Only the message the point cuts inside is copied.
-            if let Some(items) = items.filter(|_| counted == turns) {
-                match Arc::make_mut(&mut message) {
-                    Message::User { content } => content.truncate(items),
-                    Message::Assistant(turn) => turn.content.truncate(items),
-                    Message::System { .. } => {}
-                }
-            }
-            prefix.push(message);
-        }
-        (counted == turns).then_some(prefix)
-    };
-    points
+    let unchanged = documents.is_none()
+        && written.len() == adapted.len()
+        && written
+            .iter()
+            .zip(adapted)
+            .all(|(before, after)| Arc::ptr_eq(before, after));
+    let has_opaque = unchanged
+        && written.iter().any(|message| {
+            matches!(
+                &**message,
+                Message::Assistant(turn)
+                    if turn
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, AssistantContent::Opaque(_)))
+            )
+        });
+    let non_system_positions: Vec<usize> = written
         .iter()
-        .filter_map(|point| {
-            let prefix = match *point {
-                CachePoint::Tools | CachePoint::System | CachePoint::Messages(0) => {
-                    return Some(*point);
-                }
-                CachePoint::Messages(turns) => prefix_of(turns, None),
-                CachePoint::Within { message, items } => message
-                    .checked_add(1)
-                    .and_then(|turns| prefix_of(turns, Some(items))),
-            };
-            let mut prefix = prefix?;
-            if let Some(documents) = documents {
-                crate::completion::request::insert_after_leading_system(
-                    &mut prefix,
-                    documents.clone(),
-                );
+        .enumerate()
+        .filter_map(|(idx, message)| (!matches!(&**message, Message::System { .. })).then_some(idx))
+        .collect();
+    let prefix_of = |turns: usize, items: Option<usize>| -> Option<Vec<Arc<Message>>> {
+        let end_idx = *non_system_positions.get(turns.checked_sub(1)?)?;
+        let mut prefix: Vec<Arc<Message>> =
+            written.get(..=end_idx)?.iter().map(Arc::clone).collect();
+        // Only the message the point cuts inside is copied.
+        if let Some(items) = items
+            && let Some(last) = prefix.last_mut()
+        {
+            match Arc::make_mut(last) {
+                Message::User { content } => content.truncate(items),
+                Message::Assistant(turn) => turn.content.truncate(items),
+                Message::System { .. } => {}
             }
-            let prefix = adapt_for(prefix, target, request, &mut Memo::default());
-            Some(shared_prefix(adapted, &prefix))
-        })
-        .collect()
+        }
+        Some(prefix)
+    };
+
+    let mut resolved: Vec<Option<CachePoint>> = vec![None; points.len()];
+    let mut deferred: Vec<(usize, usize, Option<usize>)> = Vec::new();
+    for (slot, point) in points.iter().enumerate() {
+        match *point {
+            CachePoint::Tools | CachePoint::System | CachePoint::Messages(0) => {
+                if let Some(out) = resolved.get_mut(slot) {
+                    *out = Some(*point);
+                }
+            }
+            CachePoint::Messages(turns) => {
+                if unchanged
+                    && !has_opaque
+                    && let Some(&end_idx) = turns
+                        .checked_sub(1)
+                        .and_then(|i| non_system_positions.get(i))
+                    && let Some(last) = written.get(end_idx)
+                    && !matches!(
+                        &**last,
+                        Message::Assistant(turn) if turn.tool_calls().next().is_some()
+                    )
+                {
+                    if let Some(out) = resolved.get_mut(slot) {
+                        *out = Some(CachePoint::Messages(turns));
+                    }
+                } else {
+                    deferred.push((slot, turns, None));
+                }
+            }
+            CachePoint::Within { message, items } => {
+                if let Some(turns) = message.checked_add(1) {
+                    deferred.push((slot, turns, Some(items)));
+                }
+            }
+        }
+    }
+
+    // Adapt deferred prefixes in ascending length order sharing one `Memo` so
+    // each point reuses the adapted prefix of the point before it.
+    deferred.sort_unstable_by_key(|&(_, turns, items)| (turns, items));
+    let mut prefix_memo = Memo::default();
+    for (slot, turns, items) in deferred {
+        let Some(mut prefix) = prefix_of(turns, items) else {
+            continue;
+        };
+        if let Some(documents) = documents {
+            crate::completion::request::insert_after_leading_system(&mut prefix, documents.clone());
+        }
+        let prefix = adapt_for(prefix, target, request, &mut prefix_memo);
+        if let Some(out) = resolved.get_mut(slot) {
+            *out = Some(shared_prefix(adapted, &prefix));
+        }
+    }
+
+    resolved.into_iter().flatten().collect()
 }
 
 /// Where `prefix` stops being the start of `history`, both adapted, as a
@@ -1058,11 +1105,10 @@ fn shared_prefix(
     prefix: &[Arc<Message>],
 ) -> crate::completion::CachePoint {
     use crate::completion::CachePoint;
-    fn turns(history: &[Arc<Message>]) -> impl Iterator<Item = &Message> {
+    fn turns(history: &[Arc<Message>]) -> impl Iterator<Item = &Arc<Message>> {
         history
             .iter()
-            .map(Arc::as_ref)
-            .filter(|message| !matches!(message, Message::System { .. }))
+            .filter(|message| !matches!(&***message, Message::System { .. }))
     }
     fn lead<T: PartialEq>(whole: &[T], part: &[T]) -> (usize, usize, usize) {
         let shared = whole
@@ -1073,8 +1119,12 @@ fn shared_prefix(
         (shared, whole.len(), part.len())
     }
     let mut message = 0;
-    for (whole, part) in turns(history).zip(turns(prefix)) {
-        let (shared, whole, part) = match (whole, part) {
+    for (whole_arc, part_arc) in turns(history).zip(turns(prefix)) {
+        if Arc::ptr_eq(whole_arc, part_arc) {
+            message += 1;
+            continue;
+        }
+        let (shared, whole, part) = match (&**whole_arc, &**part_arc) {
             (Message::User { content: whole }, Message::User { content: part }) => {
                 lead(whole, part)
             }
