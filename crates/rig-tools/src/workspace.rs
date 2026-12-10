@@ -340,9 +340,21 @@ impl Endings {
     /// assert_eq!(Endings::of("a\rb"), Endings::Lf);
     /// ```
     pub fn of(text: &str) -> Self {
-        match text.matches("\r\n").count() {
-            0 => Self::Lf,
-            crlf if crlf == text.matches('\n').count() => Self::Crlf,
+        let bytes = text.as_bytes();
+        if memchr::memchr(b'\r', bytes).is_none() {
+            return Self::Lf;
+        }
+        let (mut crlf, mut lf) = (0usize, 0usize);
+        for at in memchr::memchr_iter(b'\n', bytes) {
+            if at > 0 && bytes.get(at - 1) == Some(&b'\r') {
+                crlf += 1;
+            } else {
+                lf += 1;
+            }
+        }
+        match (crlf, lf) {
+            (0, _) => Self::Lf,
+            (_, 0) => Self::Crlf,
             _ => Self::Mixed,
         }
     }
@@ -664,14 +676,43 @@ impl Workspace for Local {
     }
 
     fn read(&self, path: &Path, limit: u64) -> io::Result<Contents> {
-        if !fs::metadata(path)?.is_file() {
+        let meta = fs::metadata(path)?;
+        if !meta.is_file() {
             return Err(not_a_file());
         }
         let file = File::open(path)?;
         let size = file.metadata()?.len();
-        let mut bytes = Vec::new();
+        let cap = usize::try_from(size.min(limit)).unwrap_or(0);
+        let mut bytes = Vec::with_capacity(cap.saturating_add(1));
         file.take(limit).read_to_end(&mut bytes)?;
         Ok(Contents { bytes, size })
+    }
+
+    fn read_files(&self, paths: &[PathBuf], limit: u64) -> Vec<Observation<Vec<u8>>> {
+        paths
+            .iter()
+            .map(|path| match fs::metadata(path) {
+                Ok(meta) if meta.is_file() && meta.len() <= limit => match File::open(path) {
+                    Ok(file) => {
+                        let cap = usize::try_from(meta.len()).unwrap_or(0);
+                        let mut bytes = Vec::with_capacity(cap.saturating_add(1));
+                        match file.take(limit.saturating_add(1)).read_to_end(&mut bytes) {
+                            Ok(_) if (bytes.len() as u64) <= limit => Observation::Found(bytes),
+                            Ok(_) => Observation::Excluded,
+                            Err(error) if error.kind() == ErrorKind::NotFound => {
+                                Observation::Missing
+                            }
+                            Err(error) => Observation::Failed(error),
+                        }
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => Observation::Missing,
+                    Err(error) => Observation::Failed(error),
+                },
+                Ok(_) => Observation::Excluded,
+                Err(error) if error.kind() == ErrorKind::NotFound => Observation::Missing,
+                Err(error) => Observation::Failed(error),
+            })
+            .collect()
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {

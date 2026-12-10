@@ -344,3 +344,40 @@ fn a_new_file_is_created_where_links_fail() {
     );
     assert_eq!(left.len(), 3, "{left:?}");
 }
+
+#[test]
+fn trimmed_diff_matches_untrimmed_similar_across_positions() {
+    let base: String = (1..=50).map(|n| format!("line {n}\n")).collect();
+    let base_crlf: String = (1..=50).map(|n| format!("line {n}\r\n")).collect();
+    let cases = [
+        (base.clone(), base.replacen("line 1\n", "FIRST\n", 1)),
+        (base.clone(), base.replacen("line 25\n", "MIDDLE\n", 1)),
+        (base.clone(), base.replacen("line 50\n", "LAST\n", 1)),
+        (base.clone(), base.replacen("line 50\n", "LAST", 1)),
+        (
+            base.clone(),
+            base.replacen("line 8\n", "EIGHT\n", 1)
+                .replacen("line 42\n", "FORTY_TWO\n", 1),
+        ),
+        (base.clone(), base.replacen("line 20\n", "", 1)),
+        (
+            base.clone(),
+            base.replacen("line 20\n", "line 20\nextra\n", 1),
+        ),
+        (base.clone(), base.clone()),
+        (
+            base_crlf.clone(),
+            base_crlf.replacen("line 25\r\n", "MIDDLE\r\n", 1),
+        ),
+    ];
+    for (before, after) in cases {
+        let got = super::diff("f.rs", Some(&before), Some(&after));
+        let raw = similar::TextDiff::from_lines(before.as_str(), after.as_str());
+        let expected_hunks: Vec<_> = raw
+            .grouped_ops(3)
+            .iter()
+            .filter_map(|ops| super::hunk(&raw, ops, 0).map(|(h, _, _)| h))
+            .collect();
+        assert_eq!(got.hunks, expected_hunks);
+    }
+}

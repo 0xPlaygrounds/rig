@@ -56,8 +56,18 @@ pub struct ContentHash(pub String);
 /// ```
 pub fn content_hash(bytes: &[u8]) -> ContentHash {
     use sha2::Digest as _;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = sha2::Sha256::digest(bytes);
-    ContentHash(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let hi = usize::from(byte >> 4);
+        let lo = usize::from(byte & 0x0f);
+        if let (Some(&h), Some(&l)) = (HEX.get(hi), HEX.get(lo)) {
+            out.push(char::from(h));
+            out.push(char::from(l));
+        }
+    }
+    ContentHash(out)
 }
 
 /// The files a tool call read, in the order it read them, each once: a

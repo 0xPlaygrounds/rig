@@ -446,8 +446,9 @@ fn apply_to(
     let text: &str = &file.text;
     let count = edits.len();
     let many = count > 1;
-    // The text as the edits applied so far left it.
-    let mut edited = text.to_owned();
+    // The text as the edits applied so far left it; borrowed until the first
+    // replacement avoids a full-file copy on single-edit calls.
+    let mut edited: Cow<'_, str> = Cow::Borrowed(text);
     let mut applied: Vec<usize> = Vec::new();
     let mut replaced = 0;
     let mut notes = Vec::new();
@@ -510,7 +511,7 @@ fn apply_to(
                     notes.push(format!("{label}{note}"));
                 }
                 replaced += found.spans.len();
-                edited = splice(&edited, &found.spans, &new);
+                edited = Cow::Owned(splice(&edited, &found.spans, &new));
                 applied.push(index);
             }
         }
@@ -522,6 +523,7 @@ fn apply_to(
         }
         return Err(ToolExecutionError::invalid_args(why));
     }
+    let edited = edited.into_owned();
     if edited == text {
         return Err(refused(
             path,
@@ -542,7 +544,9 @@ fn apply_to(
 
 /// `text` with each of `spans`, in order and apart, replaced by `new`.
 fn splice(text: &str, spans: &[Range<usize>], new: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+    let removed: usize = spans.iter().map(|span| span.end - span.start).sum();
+    let added = spans.len().saturating_mul(new.len());
+    let mut out = String::with_capacity(text.len().saturating_sub(removed).saturating_add(added));
     let mut at = 0;
     for span in spans {
         out.push_str(text.get(at..span.start).unwrap_or_default());
@@ -619,8 +623,12 @@ impl<'a> Decoded<'a> {
 }
 
 /// `text` with CRLF line endings made LF, as the file is matched.
-fn lf(text: &str) -> String {
-    text.replace("\r\n", "\n")
+fn lf(text: &str) -> Cow<'_, str> {
+    if memchr::memchr(b'\r', text.as_bytes()).is_none() {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.replace("\r\n", "\n"))
+    }
 }
 
 /// A model-visible refusal: nothing was written to `path`.
@@ -653,8 +661,9 @@ fn batch_failure(path: &str, count: usize, failed: &[String]) -> String {
 
 /// The 1-based line holding byte `at` of `text`.
 fn line_of(text: &str, at: usize) -> usize {
-    text.get(..at)
-        .map_or(0, |before| before.matches('\n').count())
+    text.as_bytes()
+        .get(..at)
+        .map_or(0, |before| memchr::memchr_iter(b'\n', before).count())
         + 1
 }
 
@@ -793,9 +802,8 @@ fn alike(one: &str, other: &str) -> f64 {
 /// whitespace and typographic punctuation evened out. A loose match must be
 /// the only one; `replace_all` takes exact matches only.
 fn locate(text: &str, old: &str, replace_all: bool) -> Result<Found, Miss> {
-    let exact: Vec<Range<usize>> = text
-        .match_indices(old)
-        .map(|(start, matched)| start..start + matched.len())
+    let exact: Vec<Range<usize>> = memchr::memmem::find_iter(text.as_bytes(), old.as_bytes())
+        .map(|start| start..start + old.len())
         .collect();
     match exact.len() {
         0 => {}
