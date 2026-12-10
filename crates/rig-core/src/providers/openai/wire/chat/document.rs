@@ -286,12 +286,9 @@ fn merge_call(
                 })
             }),
         None => match id.as_deref() {
-            Some(id) => calls.iter().rposition(|call| {
-                call.as_object()
-                    .and_then(stated_id)
-                    .as_deref()
-                    == Some(id)
-            }),
+            Some(id) => calls
+                .iter()
+                .rposition(|call| call.as_object().and_then(stated_id).as_deref() == Some(id)),
             None => {
                 let starts = names
                     || fragment
