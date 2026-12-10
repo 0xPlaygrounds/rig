@@ -112,6 +112,43 @@ pub struct SecretMatch {
     pub range: Range<usize>,
 }
 
+/// Byte classification table: bit 0 (`1`) marks ASCII token bytes
+/// (`[A-Za-z0-9_-]`); bit 1 (`2`) marks additional bytes kept inside a held
+/// trailing word in [`settled`] (`.`, `+`, `/`).
+#[rustfmt::skip]
+const BYTE_CLASS: [u8; 256] = [
+    // 0x00..0x0f
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x10..0x1f
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x20..0x2f: '+' (0x2b), '-' (0x2d), '.' (0x2e), '/' (0x2f)
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 2, 2,
+    // 0x30..0x3f: '0'..='9' (0x30..=0x39)
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0,
+    // 0x40..0x4f: 'A'..='O' (0x41..=0x4f)
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    // 0x50..0x5f: 'P'..='Z' (0x50..=0x5a), '_' (0x5f)
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1,
+    // 0x60..0x6f: 'a'..='o' (0x61..=0x6f)
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    // 0x70..0x7f: 'p'..='z' (0x70..=0x7a)
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0,
+    // 0x80..0xff
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+#[inline]
+fn is_word_keep_byte(byte: u8) -> bool {
+    BYTE_CLASS.get(usize::from(byte)).copied().unwrap_or(0) != 0
+}
+
 /// Every secret in `input`, in order and not overlapping.
 ///
 /// ```
@@ -141,17 +178,24 @@ pub fn find(input: &str) -> impl Iterator<Item = SecretMatch> + '_ {
                 .iter()
                 .position(|&byte| !is_token_byte(byte))
                 .unwrap_or(rest.len());
-            let token = rest.get(..len).unwrap_or_default();
-            if may_be_secret(token)
-                && (starts_token(input, at) || at == ended)
-                && let Some(rest) = input.get(at..)
-            {
-                let found = secret_at(rest).map(|(kind, len)| (kind, 0..len));
-                let found = found.or_else(|| Some((Kind::Assigned, assigned(rest)?)));
-                if let Some((kind, range)) = found {
-                    let range = at + range.start..at + range.end;
-                    (at, ended) = (range.end, range.end);
-                    return Some(SecretMatch { kind, range });
+            if len >= 5 {
+                let token = rest.get(..len).unwrap_or_default();
+                let next = bytes.get(at + len).copied();
+                let candidate = (len >= 10 && may_be_shaped(token))
+                    || (may_be_named(token)
+                        && matches!(next, Some(b'=' | b':' | b' ' | b'\t' | b'"' | b'\'')));
+                if candidate
+                    && (starts_token(input, at) || at == ended)
+                    && let Some(rest_str) = input.get(at..)
+                {
+                    let found = secret_at_with_len(rest_str, len).map(|(kind, len)| (kind, 0..len));
+                    let found =
+                        found.or_else(|| Some((Kind::Assigned, assigned_with_len(rest_str, len)?)));
+                    if let Some((kind, range)) = found {
+                        let range = at + range.start..at + range.end;
+                        (at, ended) = (range.end, range.end);
+                        return Some(SecretMatch { kind, range });
+                    }
                 }
             }
             // A token's tail starts no key, so skip to the token's end.
@@ -220,9 +264,29 @@ pub struct Streamed {
 impl Streamed {
     /// Takes `piece` and returns what no later piece can change.
     pub fn push(&mut self, piece: &str) -> String {
+        if self.held.is_empty() {
+            let cut = settled(piece);
+            if cut == 0 {
+                self.held.push_str(piece);
+                return String::new();
+            }
+            if cut == piece.len() {
+                return piece.to_owned();
+            }
+            self.held.push_str(piece.get(cut..).unwrap_or_default());
+            return piece.get(..cut).unwrap_or_default().to_owned();
+        }
         self.held.push_str(piece);
-        let rest = self.held.split_off(settled(&self.held));
-        std::mem::replace(&mut self.held, rest)
+        let cut = settled(&self.held);
+        if cut == 0 {
+            return String::new();
+        }
+        if cut == self.held.len() {
+            return std::mem::take(&mut self.held);
+        }
+        let out = self.held.get(..cut).unwrap_or_default().to_owned();
+        self.held.drain(..cut);
+        out
     }
 
     /// Returns what it still holds: the text ended.
@@ -231,15 +295,53 @@ impl Streamed {
     }
 }
 
+/// Whether `line` contains any of [`SECRET_NAMES`] not immediately followed by
+/// a token character, in a single pass.
+fn has_secret_name_in_line(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let Some(&b) = bytes.get(idx) else {
+            break;
+        };
+        if matches!(b, b'T' | b'N' | b'D' | b'Y')
+            && bytes.get(idx + 1).is_none_or(|&next| !is_token_byte(next))
+            && let Some(prefix) = line.get(..=idx)
+        {
+            let matched = match b {
+                b'T' => prefix.ends_with("SECRET"),
+                b'N' => prefix.ends_with("TOKEN"),
+                b'D' => prefix.ends_with("PASSWORD") || prefix.ends_with("PASSWD"),
+                b'Y' => {
+                    prefix.ends_with("API_KEY")
+                        || prefix.ends_with("ACCESS_KEY")
+                        || prefix.ends_with("SECRET_KEY")
+                        || prefix.ends_with("PRIVATE_KEY")
+                }
+                _ => false,
+            };
+            if matched {
+                return true;
+            }
+        }
+        idx += 1;
+    }
+    false
+}
+
 /// How much of `input`, a text that may still grow, no secret found in the
 /// grown text can cross: up to the last run of key characters, the line
 /// that names a secret, or the line of a secret that runs to the end, such
 /// as a private key block. At most [`HELD_MOST`] bytes stay held.
 fn settled(input: &str) -> usize {
+    // Every kept character (`is_token_char`, `.`, `+`, `/`) is ASCII, so the
+    // rightmost byte outside `WORD_KEEP_BYTE` is either ASCII or the last UTF-8
+    // continuation byte of a non-ASCII char; `at + 1` is always a char boundary.
     let word = input
-        .char_indices()
-        .rfind(|&(_, ch)| !is_token_char(ch) && !matches!(ch, '.' | '+' | '/'))
-        .map_or(0, |(at, ch)| at + ch.len_utf8());
+        .as_bytes()
+        .iter()
+        .rposition(|&b| !is_word_keep_byte(b))
+        .map_or(0, |at| at + 1);
     let line_of = |at: usize| {
         input
             .get(..at)
@@ -248,19 +350,17 @@ fn settled(input: &str) -> usize {
     };
     let line = line_of(input.len());
     let last = input.get(line..).unwrap_or_default();
-    // A run of key characters that ends as a secret name does, wherever in
-    // the run [`find`] may start a token.
-    let named = SECRET_NAMES.iter().any(|name| {
-        last.match_indices(name).any(|(at, _)| {
-            let after = last.get(at + name.len()..).unwrap_or_default();
-            !after.starts_with(is_token_char)
-        })
-    });
     let mut cut = word;
-    if named || last.contains("-----BEGIN ") {
-        cut = cut.min(line);
+    if cut > line && (has_secret_name_in_line(last) || last.contains("-----BEGIN ")) {
+        cut = line;
     }
-    let found: Vec<_> = find(input).collect();
+    let least = input.len().saturating_sub(HELD_MOST);
+    let mut found_iter = find(input);
+    let Some(first) = found_iter.next() else {
+        return input.ceil_char_boundary(cut.max(least));
+    };
+    let mut found = vec![first];
+    found.extend(found_iter);
     // A secret that reaches the end may still grow, as a block not yet ended.
     for found in found.iter().rev() {
         let past = cut < found.range.end || found.range.end == input.len();
@@ -268,7 +368,6 @@ fn settled(input: &str) -> usize {
             cut = line_of(found.range.start);
         }
     }
-    let least = input.len().saturating_sub(HELD_MOST);
     let cut = input.ceil_char_boundary(cut.max(least));
     // A whole secret the bound cuts through goes out whole, so it is
     // redacted as in the whole text: an assigned value with its name before
@@ -364,7 +463,7 @@ pub trait Redactor {
 /// whole is never searched, in a string that holds JSON too, at any depth.
 /// Whether any was.
 pub fn json_with(value: &mut Value, redactor: &mut impl Redactor) -> bool {
-    value_with(value, redactor, false, &mut Written::default())
+    value_with(value, redactor, false, None)
 }
 
 /// What one JSON value left whole, by where in it, so an enclosing JSON
@@ -435,7 +534,7 @@ fn value_with(
     value: &mut Value,
     redactor: &mut impl Redactor,
     keys: bool,
-    written: &mut Written,
+    mut written: Option<&mut Written>,
 ) -> bool {
     match value {
         Value::String(string) => {
@@ -449,7 +548,7 @@ fn value_with(
                 && let Ok(mut inner) = serde_json::from_str::<Value>(string)
             {
                 let mut left = Written::default();
-                let changed = value_with(&mut inner, redactor, true, &mut left);
+                let changed = value_with(&mut inner, redactor, true, Some(&mut left));
                 let mut cleaned = String::with_capacity(string.len());
                 let mut kept = Vec::new();
                 encode(&inner, &left, &mut Vec::new(), &mut cleaned, &mut kept);
@@ -469,49 +568,83 @@ fn value_with(
                 if !raw {
                     return write(string, cleaned, kept, written);
                 }
-                written.keep(kept);
+                if let Some(written) = written {
+                    written.keep(kept);
+                }
                 return false;
             }
             let kept = redactor.kept(string);
             match text_around(string, kept.as_slice(), redactor) {
                 Some((redacted, spans)) => write(string, redacted, spans, written),
                 None => {
-                    written.keep(kept.into_iter().collect());
+                    if let Some(written) = written {
+                        written.keep(kept.into_iter().collect());
+                    }
                     false
                 }
             }
         }
         Value::Array(items) => items.iter_mut().enumerate().fold(false, |any, (at, item)| {
-            written.at.push(Step::Index(at));
-            let changed = value_with(item, redactor, keys, written);
-            written.at.pop();
+            let changed = if let Some(written) = written.as_deref_mut() {
+                written.at.push(Step::Index(at));
+                let changed = value_with(item, redactor, keys, Some(written));
+                written.at.pop();
+                changed
+            } else {
+                value_with(item, redactor, keys, None)
+            };
             changed | any
         }),
         Value::Object(fields) => {
-            let exempt: HashSet<String> = fields
-                .keys()
-                .filter(|key| redactor.keeps(fields, key))
-                .cloned()
-                .collect();
+            let exempt: Option<HashSet<String>> =
+                if fields.keys().any(|key| redactor.keeps(fields, key)) {
+                    Some(
+                        fields
+                            .keys()
+                            .filter(|key| redactor.keeps(fields, key))
+                            .cloned()
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
             let mut any = false;
             for (key, field) in fields.iter_mut() {
-                written.at.push(Step::Key(key.clone()));
-                any |= match field {
-                    _ if exempt.contains(key) => {
-                        written.fields.insert(written.at.clone());
-                        false
-                    }
-                    Value::String(value)
-                        if secret_named(key)
-                            && plausible(value)
-                            && redactor.kept(value).is_none() =>
-                    {
-                        let replaced = redactor.replace(value);
-                        write(value, replaced, Vec::new(), written)
-                    }
-                    field => value_with(field, redactor, keys, written),
-                };
-                written.at.pop();
+                let is_exempt = exempt
+                    .as_ref()
+                    .is_some_and(|exempt| exempt.contains(key.as_str()));
+                if let Some(written) = written.as_deref_mut() {
+                    written.at.push(Step::Key(key.clone()));
+                    any |= match field {
+                        _ if is_exempt => {
+                            written.fields.insert(written.at.clone());
+                            false
+                        }
+                        Value::String(value)
+                            if secret_named(key)
+                                && plausible(value)
+                                && redactor.kept(value).is_none() =>
+                        {
+                            let replaced = redactor.replace(value);
+                            write(value, replaced, Vec::new(), Some(written))
+                        }
+                        field => value_with(field, redactor, keys, Some(written)),
+                    };
+                    written.at.pop();
+                } else {
+                    any |= match field {
+                        _ if is_exempt => false,
+                        Value::String(value)
+                            if secret_named(key)
+                                && plausible(value)
+                                && redactor.kept(value).is_none() =>
+                        {
+                            let replaced = redactor.replace(value);
+                            write(value, replaced, Vec::new(), None)
+                        }
+                        field => value_with(field, redactor, keys, None),
+                    };
+                }
             }
             let renames: Vec<Option<String>> = match keys {
                 true => fields
@@ -553,7 +686,9 @@ fn value_with(
                     })
                     .collect();
                 *fields = renamed;
-                written.rename(&moved);
+                if let Some(written) = written {
+                    written.rename(&moved);
+                }
                 any = true;
             }
             any
@@ -568,12 +703,49 @@ fn write(
     string: &mut String,
     redacted: String,
     spans: Vec<Range<usize>>,
-    written: &mut Written,
+    written: Option<&mut Written>,
 ) -> bool {
-    written.keep(spans);
+    if let Some(written) = written {
+        written.keep(spans);
+    }
     let changed = redacted != *string;
     *string = redacted;
     changed
+}
+
+/// Appends JSON-escaped contents of `text` (without surrounding quotes) to `out`.
+fn push_json_escaped(text: &str, out: &mut String) {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if byte >= 0x20 && byte != b'"' && byte != b'\\' {
+            continue;
+        }
+        if start < idx {
+            out.push_str(text.get(start..idx).unwrap_or_default());
+        }
+        match byte {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x08 => out.push_str("\\b"),
+            0x0C => out.push_str("\\f"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            other => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let hi = HEX.get(usize::from(other >> 4)).copied().unwrap_or(b'0') as char;
+                let lo = HEX.get(usize::from(other & 0x0f)).copied().unwrap_or(b'0') as char;
+                out.push_str("\\u00");
+                out.push(hi);
+                out.push(lo);
+            }
+        }
+        start = idx + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(text.get(start..).unwrap_or_default());
+    }
 }
 
 /// Writes `value`, at `at`, to `out` as [`Value::to_string`] does, putting
@@ -586,6 +758,7 @@ fn encode(
     out: &mut String,
     kept: &mut Vec<Range<usize>>,
 ) {
+    let track = !written.spans.is_empty() || !written.fields.is_empty();
     match value {
         Value::Array(items) => {
             out.push('[');
@@ -593,9 +766,13 @@ fn encode(
                 if index > 0 {
                     out.push(',');
                 }
-                at.push(Step::Index(index));
-                encode(item, written, at, out, kept);
-                at.pop();
+                if track {
+                    at.push(Step::Index(index));
+                    encode(item, written, at, out, kept);
+                    at.pop();
+                } else {
+                    encode(item, written, at, out, kept);
+                }
             }
             out.push(']');
         }
@@ -605,43 +782,54 @@ fn encode(
                 if index > 0 {
                     out.push(',');
                 }
-                out.push_str(&Value::String(key.clone()).to_string());
-                out.push(':');
-                let start = out.len();
-                at.push(Step::Key(key.clone()));
-                match written.fields.contains(at.as_slice()) {
-                    true => {
-                        out.push_str(&field.to_string());
-                        kept.push(start..out.len());
+                out.push('"');
+                push_json_escaped(key, out);
+                out.push_str("\":");
+                if track {
+                    let start = out.len();
+                    at.push(Step::Key(key.clone()));
+                    match written.fields.contains(at.as_slice()) {
+                        true => {
+                            out.push_str(&field.to_string());
+                            kept.push(start..out.len());
+                        }
+                        false => encode(field, written, at, out, kept),
                     }
-                    false => encode(field, written, at, out, kept),
+                    at.pop();
+                } else {
+                    encode(field, written, at, out, kept);
                 }
-                at.pop();
             }
             out.push('}');
         }
         Value::String(string) => {
-            let spans = written.spans.get(at.as_slice());
-            let spans = valid(string, spans.map_or(&[], Vec::as_slice));
-            // JSON escapes each character alone, so the pieces escaped one
-            // by one join as the whole string escaped.
-            let escaped = |text: &str, out: &mut String| {
-                let quoted = Value::from(text).to_string();
-                out.push_str(quoted.get(1..quoted.len() - 1).unwrap_or_default());
+            let spans = if track {
+                written.spans.get(at.as_slice())
+            } else {
+                None
             };
             out.push('"');
-            let mut from = 0;
-            for span in spans {
-                escaped(string.get(from..span.start).unwrap_or_default(), out);
-                let start = out.len();
-                escaped(string.get(span.clone()).unwrap_or_default(), out);
-                kept.push(start..out.len());
-                from = span.end;
+            if let Some(spans) = spans {
+                let mut from = 0;
+                for span in valid(string, spans.as_slice()) {
+                    push_json_escaped(string.get(from..span.start).unwrap_or_default(), out);
+                    let start = out.len();
+                    push_json_escaped(string.get(span.clone()).unwrap_or_default(), out);
+                    kept.push(start..out.len());
+                    from = span.end;
+                }
+                push_json_escaped(string.get(from..).unwrap_or_default(), out);
+            } else {
+                push_json_escaped(string, out);
             }
-            escaped(string.get(from..).unwrap_or_default(), out);
             out.push('"');
         }
-        Value::Null | Value::Bool(_) | Value::Number(_) => out.push_str(&value.to_string()),
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => {
+            use fmt::Write as _;
+            let _ = write!(out, "{n}");
+        }
     }
 }
 
@@ -670,23 +858,62 @@ fn text_around(
     kept: &[Range<usize>],
     redactor: &mut impl Redactor,
 ) -> Option<(String, Vec<Range<usize>>)> {
-    let mut out = String::with_capacity(text.len());
-    let mut spans = Vec::new();
+    if kept.is_empty() {
+        return match redactor.text(text) {
+            Cow::Owned(redacted) => Some((redacted, Vec::new())),
+            Cow::Borrowed(_) => None,
+        };
+    }
+    let valid_spans = valid(text, kept);
+    if valid_spans.is_empty() {
+        return match redactor.text(text) {
+            Cow::Owned(redacted) => Some((redacted, Vec::new())),
+            Cow::Borrowed(_) => None,
+        };
+    }
+    let mut out: Option<String> = None;
+    let mut spans = Vec::with_capacity(valid_spans.len());
     let mut from = 0;
-    let mut any = false;
-    for span in valid(text, kept) {
-        let redacted = redactor.text(text.get(from..span.start).unwrap_or_default());
-        any |= matches!(redacted, Cow::Owned(_));
-        out.push_str(&redacted);
-        let start = out.len();
-        out.push_str(text.get(span.clone()).unwrap_or_default());
-        spans.push(start..out.len());
+    for span in valid_spans {
+        let stretch = text.get(from..span.start).unwrap_or_default();
+        let redacted = redactor.text(stretch);
+        if let Cow::Owned(redacted) = redacted {
+            let buf = out.get_or_insert_with(|| {
+                let mut buf = String::with_capacity(text.len());
+                buf.push_str(text.get(..from).unwrap_or_default());
+                buf
+            });
+            buf.push_str(&redacted);
+            let start = buf.len();
+            buf.push_str(text.get(span.clone()).unwrap_or_default());
+            spans.push(start..buf.len());
+        } else if let Some(buf) = &mut out {
+            buf.push_str(stretch);
+            let start = buf.len();
+            buf.push_str(text.get(span.clone()).unwrap_or_default());
+            spans.push(start..buf.len());
+        } else {
+            spans.push(span.clone());
+        }
         from = span.end;
     }
-    let redacted = redactor.text(text.get(from..).unwrap_or_default());
-    any |= matches!(redacted, Cow::Owned(_));
-    out.push_str(&redacted);
-    any.then_some((out, spans))
+    let tail = text.get(from..).unwrap_or_default();
+    match redactor.text(tail) {
+        Cow::Owned(redacted) => {
+            let buf = out.get_or_insert_with(|| {
+                let mut buf = String::with_capacity(text.len());
+                buf.push_str(text.get(..from).unwrap_or_default());
+                buf
+            });
+            buf.push_str(&redacted);
+        }
+        Cow::Borrowed(_) => {
+            if let Some(buf) = &mut out {
+                buf.push_str(tail);
+            }
+        }
+    }
+    out.map(|buf| (buf, spans))
 }
 
 /// Whether the JSON text `raw` gives a key twice in one object: the value
@@ -749,8 +976,8 @@ impl<'de> Visitor<'de> for Unique {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Unique, A::Error> {
-        let mut seen = HashSet::new();
-        while let Some(key) = fields.next_key::<String>()? {
+        let mut seen: HashSet<Cow<'de, str>> = HashSet::new();
+        while let Some(key) = fields.next_key::<Cow<'de, str>>()? {
             if !seen.insert(key) {
                 return Err(de::Error::custom("a key given twice"));
             }
@@ -762,13 +989,19 @@ impl<'de> Visitor<'de> for Unique {
 
 /// The secret `rest` starts with, and its length in bytes.
 fn secret_at(rest: &str) -> Option<(Kind, usize)> {
+    secret_at_with_len(rest, token_len(rest))
+}
+
+fn secret_at_with_len(rest: &str, len: usize) -> Option<(Kind, usize)> {
     if rest.starts_with("-----BEGIN ") {
         return private_key(rest).map(|len| (Kind::PrivateKey, len));
     }
-    if let Some(len) = json_web_token(rest) {
+    if rest.starts_with("eyJ")
+        && let Some(len) = json_web_token(rest)
+    {
         return Some((Kind::JsonWebToken, len));
     }
-    let token = rest.get(..token_len(rest))?;
+    let token = rest.get(..len)?;
     if let Some(len) = aws_access_key(token) {
         return Some((Kind::AwsAccessKey, len));
     }
@@ -823,10 +1056,8 @@ const SECRET_NAMES: &[&str] = &[
 /// Where the secret value assigned to the secret-named variable `rest`
 /// starts with is, in `rest`: see [`Kind::Assigned`]. `None` when the value
 /// is a key of a known shape, which the scan finds as its own kind.
-fn assigned(rest: &str) -> Option<Range<usize>> {
-    let name = rest
-        .get(..token_len(rest))
-        .filter(|name| secret_named(name))?;
+fn assigned_with_len(rest: &str, len: usize) -> Option<Range<usize>> {
+    let name = rest.get(..len).filter(|name| secret_named(name))?;
     // A quoted name's closing quote, then `=` or `:`, spaces around it.
     let after = rest.get(name.len()..)?;
     let after = after.strip_prefix(['"', '\'']).unwrap_or(after);
@@ -918,14 +1149,11 @@ fn json_web_token(rest: &str) -> Option<usize> {
     Some(len + token_len(rest.get(len..)?))
 }
 
-/// Whether a secret may start at `token`, a run of token characters: it
-/// starts as a key's prefix, a private key's header or a JSON Web Token
-/// does, or it is upper case and ends as a secret name does. A cheap test
-/// before the full one.
-fn may_be_secret(token: &[u8]) -> bool {
+/// Whether `token` starts like a known key shape, private key header, or JWT.
+fn may_be_shaped(token: &[u8]) -> bool {
     let first = token.first().copied().unwrap_or_default();
     let second = token.get(1).copied().unwrap_or_default();
-    let shaped = matches!(
+    matches!(
         (first, second),
         (b's' | b'r', b'k')
             | (b'A', b'I' | b'K' | b'S')
@@ -934,15 +1162,28 @@ fn may_be_secret(token: &[u8]) -> bool {
             | (b'h', b'f')
             | (b'e', b'y' | b'k')
             | (b'-', b'-')
-    );
-    let named =
-        first.is_ascii_uppercase() && matches!(token.last(), Some(b'T' | b'N' | b'D' | b'Y'));
-    shaped || named
+    )
+}
+
+/// Whether `token` is uppercase and ends like a secret variable name.
+fn may_be_named(token: &[u8]) -> bool {
+    let first = token.first().copied().unwrap_or_default();
+    first.is_ascii_uppercase() && matches!(token.last(), Some(b'T' | b'N' | b'D' | b'Y'))
+}
+
+/// Whether a secret may start at `token`, a run of token characters: it
+/// starts as a key's prefix, a private key's header or a JSON Web Token
+/// does, or it is upper case and ends as a secret name does. A cheap test
+/// before the full one.
+#[cfg_attr(not(test), allow(dead_code))]
+fn may_be_secret(token: &[u8]) -> bool {
+    may_be_shaped(token) || may_be_named(token)
 }
 
 /// Whether `byte` may be part of a key: [`is_token_char`] for bytes.
+#[inline]
 fn is_token_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+    (BYTE_CLASS.get(usize::from(byte)).copied().unwrap_or(0) & 1) != 0
 }
 
 /// The length of the private key block `rest` starts with, through its end
