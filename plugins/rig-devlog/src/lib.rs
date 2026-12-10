@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 use bevy_log::{info, warn};
 use chrono::Utc;
 use rig_basics::external_session::{
-    ExternalSession, OutcomeKind, PlanItem, ReportedOutcome, SessionCloseSystems, SessionLink,
-    SessionPlan,
+    ExternalSession, OutcomeKind, PlanItem, ReportedOutcome, SessionCloseSystems, SessionInputWait,
+    SessionLink, SessionPlan,
 };
 use rig_basics::redact::{RecordRedactSystems, RedactPlugin};
 use rig_core::completion::AssistantContent;
@@ -132,6 +132,7 @@ pub(crate) struct DevlogRuntime {
     pub(crate) loaded: bool,
     pub(crate) prompt_attached: bool,
     pub(crate) saved_on_exit: bool,
+    saved_wait: Option<Entity>,
     pub(crate) settings: DevlogSettings,
     pub(crate) store: Option<GitStore>,
     pub(crate) repo_root: Option<PathBuf>,
@@ -204,11 +205,7 @@ impl Plugin for DevlogPlugin {
         )
         .add_systems(
             Last,
-            (
-                observe_effects,
-                save_on_exit.run_if(on_message::<AppExit>),
-                ApplyDeferred,
-            )
+            (observe_effects, save_handoff, ApplyDeferred)
                 .chain()
                 .in_set(DevlogSaveSystems),
         );
@@ -664,8 +661,9 @@ fn ingest_effect(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn save_on_exit(
+fn save_handoff(
     mut exits: MessageReader<AppExit>,
+    waiting: Query<Entity, With<SessionInputWait>>,
     secrets: Option<Res<Secrets>>,
     reported: Option<Res<ReportedOutcome>>,
     external: Option<Res<ExternalSession>>,
@@ -674,17 +672,28 @@ fn save_on_exit(
     mut runtime: ResMut<DevlogRuntime>,
     mut commands: Commands,
 ) {
-    let Some(last_exit) = exits.read().last().cloned() else {
-        return;
-    };
+    let last_exit = exits.read().last().cloned();
     if !runtime.active || runtime.saved_on_exit {
+        return;
+    }
+    let wait = waiting.iter().next();
+    if !reported
+        .as_ref()
+        .is_some_and(|outcome| outcome.status == OutcomeKind::NeedsInput)
+    {
+        runtime.saved_wait = None;
+    }
+    let already_saved =
+        runtime.saved_wait.is_some() && (wait.is_none() || wait == runtime.saved_wait);
+    if already_saved || (last_exit.is_none() && wait.is_none()) {
         return;
     }
 
     let Some(store) = runtime.store.clone() else {
         return;
     };
-    runtime.saved_on_exit = true;
+    runtime.saved_on_exit = last_exit.is_some();
+    runtime.saved_wait = wait;
 
     let launcher = processes
         .as_deref()
@@ -693,7 +702,8 @@ fn save_on_exit(
     let exit_reason = reason_res
         .as_deref()
         .cloned()
-        .unwrap_or_else(|| ExitReason::of(&last_exit));
+        .or_else(|| last_exit.as_ref().map(ExitReason::of))
+        .unwrap_or(ExitReason::Quit);
     let secrets = secrets.as_deref();
 
     let (outcome, summary, options) =
@@ -768,6 +778,11 @@ fn save_on_exit(
 
     match store.save_to_ref(&launcher, &runtime.state, wip.as_deref()) {
         Ok(saved) => {
+            if let Some(store) = runtime.store.as_mut() {
+                store.observe_save(&saved, wip);
+            }
+            runtime.current_run_summary = None;
+            runtime.last_assistant_reply = None;
             if let Some(url) = saved.url {
                 let redacted_url = scrub_text(&url, secrets);
                 commands.spawn((

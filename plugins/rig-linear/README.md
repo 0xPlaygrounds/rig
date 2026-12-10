@@ -120,6 +120,11 @@ A launcher that does not own `settings.toml` names a plan file in
 replaces `[linear] plan`. Likewise `RIG_LINEAR_LISTEN` replaces
 `[linear] listen`.
 
+Set `[linear] wait_for_input_secs` or `RIG_LINEAR_WAIT_FOR_INPUT_SECS` to keep a
+headless run listening after `report_outcome` reports `needs_input`. A reply
+continues the run in the same process. The wait ends on timeout or stop. The
+default is zero, and a run without an open webhook listener exits as usual.
+
 ```toml
 [[plan]]
 content = "Reproduce the bug"

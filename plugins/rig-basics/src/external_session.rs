@@ -115,6 +115,10 @@ pub struct ReportedOutcome {
     pub options: Vec<String>,
 }
 
+/// While this entity lives the external session is waiting for a person's reply.
+#[derive(Component, Debug)]
+pub struct SessionInputWait;
+
 /// Identity and target of an external session mirroring this run.
 #[derive(Resource, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExternalSession {

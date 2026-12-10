@@ -34,6 +34,10 @@ WIP snapshots are captured when a run pauses (`needs_input`) or stops/fails
 (`stopped`, `failed`) and automatically cleared after a clean `done` or
 `gave_up` exit.
 
+When an external session stays open while waiting for a reply, devlog publishes
+the checkpoint as it enters the wait. Ending that wait without a reply uses
+the same checkpoint.
+
 On a paused or interrupted run’s cold resume onto a clean detached or default checkout, `DevlogPlugin`
 switches back to the saved branch, cherry-picks the saved WIP commit unstaged
 onto `HEAD`, injects a bounded `<devlog>` prompt section, and seeds

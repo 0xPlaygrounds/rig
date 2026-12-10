@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rig_basics::external_session::{
-    ExternalSession, OutcomeKind, PlanStatus, ReportedOutcome, SessionCloseSystems, SessionLink,
-    SessionPlan,
+    ExternalSession, OutcomeKind, PlanStatus, ReportedOutcome, SessionCloseSystems,
+    SessionInputWait, SessionLink, SessionPlan,
 };
 use rig_core::completion::{CompletionRequest, CompletionResponse, ToolDefinition, Usage};
 use rig_core::effect::{Answered, EffectId, EffectKind, EffectRecord};
@@ -2052,6 +2052,47 @@ fn pause_run(app: &mut App, summary: &str) {
     });
     app.world_mut().write_message(AppExit::Success);
     app.update();
+}
+
+#[test]
+fn warm_pauses_checkpoint_wip_and_exit_does_not_repeat_the_last_pause() {
+    let root = TempRepoDir::new("warm-pauses");
+    let (bare, work, _) = setup_origin_and_clone(root.path(), "work");
+    let issue = "ENG-41";
+    let log_ref = format!("refs/rig/devlog/{issue}");
+    let wip_file = format!("{}:work.rs", wip_ref_for(&log_ref));
+    let (mut app, _) = build_app(
+        DevlogSettings {
+            enabled: Some(true),
+            repo: Some(work.clone()),
+            issue: Some(issue.to_owned()),
+            ..Default::default()
+        },
+        None,
+    );
+
+    for (summary, content) in [
+        ("First question", "first\n"),
+        ("Second question", "second\n"),
+    ] {
+        write_file(&work.join("work.rs"), content);
+        app.insert_resource(ReportedOutcome {
+            status: OutcomeKind::NeedsInput,
+            summary: summary.to_owned(),
+            options: Vec::new(),
+        });
+        let wait = app.world_mut().spawn(SessionInputWait).id();
+        app.update();
+        assert_eq!(git(&bare, &["show", &wip_file]), content);
+        app.world_mut().despawn(wait);
+    }
+
+    let before_exit = git(&bare, &["rev-parse", &log_ref]);
+    app.world_mut().write_message(AppExit::Success);
+    app.update();
+    assert_eq!(git(&bare, &["rev-parse", &log_ref]), before_exit);
+    let state = &app.world().resource::<DevlogRuntime>().state;
+    assert_eq!(state.runs.len(), 2);
 }
 
 #[test]

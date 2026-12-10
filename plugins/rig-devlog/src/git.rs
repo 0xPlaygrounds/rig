@@ -564,6 +564,16 @@ impl GitStore {
         })
     }
 
+    pub(crate) fn observe_save(&mut self, saved: &SavedDevlog, wip: Option<String>) {
+        self.observed = RefPair {
+            devlog: Some(saved.commit.clone()),
+            wip,
+        };
+        if saved.pushed {
+            self.remote_at_load = Some(self.observed.clone());
+        }
+    }
+
     fn local_refs(&self, launcher: &Launcher) -> Result<RefPair, GitError> {
         let wip = wip_ref_for(&self.ref_name);
         Ok(RefPair {
