@@ -21,9 +21,9 @@ use bevy_ecs::query::QueryData;
 use bevy_ecs::system::SystemParam;
 use rig_core::conversation::short_id;
 use rig_ecs::agent::{ActiveTurn, Agent, AgentId, Notice, Spawned, SpawnedBy};
+use rig_ecs::commands::{AppCommandsExt, CommandArgs};
 use rig_ecs::fork::ForkedFrom;
 use rig_ecs::model::ModelChoice;
-use rig_harness::commands::{AppCommandsExt, CommandArgs};
 use rig_harness::pick::{PickItem, Picker};
 use rig_harness::prelude::{
     AppPluginExt, CurrentAgentPlugin, CurrentAgentSystems, MainAgentQuery, ShownAgent, main_agent,

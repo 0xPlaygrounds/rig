@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use rig_basics::coding_tools::{EditTool, WriteTool};
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
-use rig_harness::commands::CommandPlugin;
 use rig_harness::pick::PickPlugin;
+use rig_harness::rig_ecs::commands::CommandPlugin;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Ended, app_on, first_agent, log_ended, reply, run_until, scratch_dir, scripted_models,

@@ -30,7 +30,7 @@ use futures::channel::oneshot;
 use futures::future::Shared;
 use rig_core::tool::{Scope, ToolExecutionError, ToolResult, Touches};
 use rig_ecs::agent::AgentId;
-use rig_ecs::harness::{CODE_MODE_TOOLS, Harness};
+use rig_ecs::caller::AgentCaller;
 use rig_ecs::tasks::{Running, Wake};
 use rig_ecs::tools::{AppToolsExt, ToolCalled, ToolOptions};
 use rig_harness::services::RigHome;
@@ -48,7 +48,7 @@ impl Plugin for RustCodeModePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<RigHome>();
         app.add_setting::<Limits>("rust_codemode");
-        app.add_open_tool(
+        app.add_program_tool(
             RUN_RUST,
             "Run a safe Rust function body or `fn main()` without extra crates. Use `println!` \
              to return text and `call_tool(name, args_json)` to call a Rig tool and receive its \
@@ -168,7 +168,7 @@ enum RunError {
 
 fn on_call(
     called: On<ToolCalled<RustArgs>>,
-    harness: Res<Harness>,
+    caller: Res<AgentCaller>,
     home: Res<RigHome>,
     limits: Res<Limits>,
     wake: Res<Wake>,
@@ -177,7 +177,7 @@ fn on_call(
     let run = run(
         called.args.code.clone(),
         home.0.root().join("cache/rust-codemode/runs"),
-        harness.within(called.call),
+        caller.within(called.call),
         called.agent_id.clone(),
         *limits,
     );
@@ -191,7 +191,7 @@ fn on_call(
 async fn run(
     code: String,
     runs: PathBuf,
-    harness: Harness,
+    caller: AgentCaller,
     agent: AgentId,
     limits: Limits,
 ) -> ToolResult {
@@ -203,7 +203,7 @@ async fn run(
             let output = (|| {
                 let source = guard::check(&code)?;
                 let wasm = compile::compile(source, &runs, &control)?;
-                Ok::<_, RunError>(runtime::execute(&wasm, harness, agent, limits, control))
+                Ok::<_, RunError>(runtime::execute(&wasm, caller, agent, limits, control))
             })();
             let _ = done.send(output);
         });

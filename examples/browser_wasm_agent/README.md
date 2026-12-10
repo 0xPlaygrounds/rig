@@ -28,8 +28,8 @@ most 32 entries and 4,096 bytes per note.
 
 ## How it works
 
-`rig-ecs` runs the turn and tool effects, and the portable `rig-harness` handles
-slash commands through its Gate. The stateless demo model emits a `run_js` call
+`rig-ecs` runs the turn and tool effects, and handles slash commands through its
+Gate. The stateless demo model emits a `run_js` call
 with the prompt encoded as JSON data. `rig-js` creates a hidden
 `<iframe sandbox="allow-scripts">` with an opaque origin. Inside it, a `blob:` Web
 Worker executes the program and sends the two reads and the write through the

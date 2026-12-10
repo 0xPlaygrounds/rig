@@ -42,40 +42,11 @@ fn added(plugin: &str) -> String {
 
 #[test]
 fn the_core_crates_are_rig_harness_and_its_rig_dependencies() {
-    let dir = checkout().join("crates/rig-harness");
-    let mut core: BTreeSet<String> = dependencies(&dir)
+    let mut core: BTreeSet<String> = dependencies(&checkout().join("crates/rig-harness"))
         .unwrap_or_default()
         .into_iter()
         .filter(|name| name == "rig" || name.starts_with("rig-"))
         .collect();
-    // `rig-cli` depends on `rig-harness` with default features (`native`), so
-    // optional `rig-*` crates pulled in by `default` are also core crates.
-    if let Ok(manifest) = Manifest::read(&dir)
-        && let Some(features) = manifest
-            .document
-            .get("features")
-            .and_then(Item::as_table_like)
-    {
-        let mut seen = BTreeSet::new();
-        let mut queue = vec!["default".to_owned()];
-        while let Some(feature) = queue.pop() {
-            if !seen.insert(feature.clone()) {
-                continue;
-            }
-            let Some(entries) = features.get(&feature).and_then(Item::as_array) else {
-                continue;
-            };
-            for entry in entries.iter().filter_map(Value::as_str) {
-                if let Some(dep) = entry.strip_prefix("dep:") {
-                    if dep == "rig" || dep.starts_with("rig-") {
-                        core.insert(dep.to_owned());
-                    }
-                } else if features.contains_key(entry) {
-                    queue.push(entry.to_owned());
-                }
-            }
-        }
-    }
     core.insert("rig-harness".to_owned());
     assert_eq!(core, CORE_CRATES.map(str::to_owned).into());
 }

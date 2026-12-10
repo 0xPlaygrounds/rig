@@ -5,7 +5,7 @@ use bevy_app::prelude::*;
 use bevy_ecs::system::RunSystemOnce;
 use rig_core::completion::Message;
 use rig_core::conversation::{self, Author, Entry};
-use rig_harness::commands::{AppCommandsExt, CommandArgs};
+use rig_ecs::commands::{AppCommandsExt, CommandArgs};
 use rig_harness::pick::{Picked, Picker};
 use rig_harness::rig_ecs::spawn::spawn_root;
 use rig_harness::rig_memory::MemoryStore;

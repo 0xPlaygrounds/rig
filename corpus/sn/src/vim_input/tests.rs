@@ -1,8 +1,8 @@
 use rig_core::completion::CompletionRequest;
 use rig_core::message::{Message, UserContent};
 use rig_core::test_utils::MockCompletionModel;
-use rig_harness::commands::CommandPlugin;
 use rig_harness::harness_protocol::SessionId;
+use rig_harness::rig_ecs::commands::CommandPlugin;
 use rig_harness_test_support::{
     Ended, app_in, calls, first_agent, log_ended, reply, run_until, scratch_home, scripted_models,
     tui_view,

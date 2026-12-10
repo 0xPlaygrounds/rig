@@ -1,10 +1,10 @@
 use bevy_app::TaskPoolPlugin;
 use rig_core::completion::Message;
 use rig_core::message::UserContent;
-use rig_ecs::AgentPlugin;
-use rig_ecs::prelude::*;
 
 use super::*;
+use crate::AgentPlugin;
+use crate::prelude::*;
 
 /// The arguments `/echo` ran with, and how each line was sent.
 #[derive(Resource, Default)]

@@ -19,7 +19,7 @@
 //! error notice.
 //!
 //! ```
-//! use rig_harness::prelude::*;
+//! use rig_ecs::prelude::*;
 //!
 //! App::new().add_command("hello", "Say hello", greet);
 //! fn greet(In(args): In<NoArgs>, mut notices: MessageWriter<Notice>) {
@@ -37,9 +37,10 @@ use bevy_ecs::system::SystemId;
 use bevy_log::warn;
 use bevy_reflect::prelude::*;
 use rig_core::effect::Decider;
-use rig_ecs::agent::{Notice, NoticeLevel};
-use rig_ecs::inbox::{DeliveryMode, Incoming, Recalled};
-use rig_ecs::stage::{
+
+use crate::agent::{Notice, NoticeLevel};
+use crate::inbox::{DeliveryMode, Incoming, Recalled};
+use crate::stage::{
     AgentPass, Decision, Effect, ForAgent, IncomingMessages, Outcome, ReadyToStart, Stage,
 };
 
@@ -164,7 +165,7 @@ fn run_typed(
         .collect();
     lines.sort_unstable_by_key(|(id, ..)| *id);
     for (_, line, mode, agent, mut decision) in lines {
-        if decision.decide(Decider::plugin("rig-harness"), Outcome::custom("command")) {
+        if decision.decide(Decider::plugin("rig-ecs"), Outcome::custom("command")) {
             commands.trigger(RunCommand {
                 mode,
                 ..RunCommand::new(agent, line)
@@ -328,7 +329,7 @@ fn run_command(world: &mut World, agent: Entity, line: String, mode: DeliveryMod
 
 /// While it exists, a command runs, with everything it triggers.
 #[derive(Resource)]
-pub(crate) struct CommandRuns;
+pub struct CommandRuns;
 
 /// Runs the registered system with its declared input type.
 fn run<A: CommandInput>(

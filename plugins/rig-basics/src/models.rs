@@ -24,7 +24,7 @@
 use std::borrow::Cow;
 
 use bevy_ecs::name::Name;
-use rig_harness::commands::SlashCommand;
+use rig_ecs::commands::SlashCommand;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::catalog::{Connector, ReasoningSupport};
 use rig_harness::rig_core::providers::{chatgpt::PROVIDER_NAME, registry::ConnectError};

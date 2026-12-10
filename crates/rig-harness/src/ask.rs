@@ -46,7 +46,7 @@ use rig_ecs::stage::{
     ReadyToStart, Settled, Stage,
 };
 
-use crate::commands::CommandSystems;
+use rig_ecs::commands::CommandSystems;
 use serde::{Deserialize, Serialize};
 
 /// A question for the user. Spawn it with the agent it is about

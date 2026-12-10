@@ -444,7 +444,7 @@ fn an_already_cancelled_run_never_spawns_a_worker() {
     }
 
     let (app, _, _) = app(None, Limits::default());
-    let harness = app.world().resource::<Harness>().clone();
+    let caller = app.world().resource::<AgentCaller>().clone();
     let spawned = Arc::new(AtomicBool::new(false));
     let spawner = WorkerSpawner::new(RecordSpawn(spawned.clone()));
     let (stop, stopped) = oneshot::channel();
@@ -454,7 +454,7 @@ fn an_already_cancelled_run_never_spawns_a_worker() {
         spawner,
         Limits::default().max_output_bytes,
         bridge,
-        harness,
+        caller,
         AgentId("a".to_owned()),
         stopped,
     ));

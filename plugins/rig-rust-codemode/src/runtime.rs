@@ -4,13 +4,13 @@ use futures::future::{Either, select};
 use futures_timer::Delay;
 use rig_core::tool::ToolResult;
 use rig_ecs::agent::AgentId;
-use rig_ecs::harness::Harness;
+use rig_ecs::caller::AgentCaller;
 use wasmi::{
     Caller, Config, Engine, Error, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
     TypedResumableCall,
 };
 
-use crate::{CODE_MODE_TOOLS, Control, Limits, RunError, failure};
+use crate::{Control, Limits, RunError, failure};
 
 const FUEL_SLICE: u64 = 250_000;
 const MAX_OUTPUT: usize = 64 * 1024;
@@ -19,7 +19,7 @@ const MAX_RESPONSE: usize = 64 * 1024;
 
 struct Host {
     limits: StoreLimits,
-    harness: Harness,
+    caller: AgentCaller,
     agent: AgentId,
     control: Control,
     deadline: Instant,
@@ -31,7 +31,7 @@ struct Host {
 
 pub(crate) fn execute(
     wasm: &[u8],
-    harness: Harness,
+    caller: AgentCaller,
     agent: AgentId,
     limits: Limits,
     control: Control,
@@ -48,7 +48,7 @@ pub(crate) fn execute(
                 .tables(1)
                 .trap_on_grow_failure(true)
                 .build(),
-            harness,
+            caller,
             agent,
             control,
             deadline: Instant::now() + Duration::from_secs(limits.max_seconds.get().into()),
@@ -201,16 +201,13 @@ fn call(
     let name = read(&caller, a, a_len)?.to_owned();
     let json = read(&caller, b, b_len)?.to_owned();
     let host = caller.data_mut();
-    if CODE_MODE_TOOLS.contains(&name.as_str()) {
-        return host.stage(false, "Recursive code-mode calls are not allowed");
-    }
     let args = match serde_json::from_str::<serde_json::Value>(&json) {
         Ok(args) if args.is_object() => args,
         Ok(_) => return host.stage(false, "Tool arguments must be a JSON object"),
         Err(error) => return host.stage(false, &format!("Invalid tool arguments: {error}")),
     };
     let result = {
-        let wait = host.harness.call_tool(host.agent.clone(), &name, args);
+        let wait = host.caller.call_tool(host.agent.clone(), &name, args);
         let timeout = Delay::new(host.deadline.saturating_duration_since(Instant::now()));
         match futures::executor::block_on(select(
             std::pin::pin!(wait),

@@ -9,8 +9,8 @@ use rig_core::http_client::{
     self, BoxedStream, Bytes, DynHttpClient, HttpClientExt, Request, RequestBody, Response,
 };
 use rig_core::wasm_compat::WasmCompatSend;
+use rig_ecs::commands::RunCommand;
 use rig_ecs::prelude::*;
-use rig_harness::commands::RunCommand;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::host::launcher::Invoked;
 use rig_harness_test_support::{

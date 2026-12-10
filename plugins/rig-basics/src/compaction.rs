@@ -24,11 +24,11 @@ use rig_core::completion::{self, CompletionRequest, Reasoning, UnsupportedOption
 use rig_core::conversation::Change;
 use rig_core::error::{ErrorKind, ErrorReport, FailureClass};
 use rig_core::message::StopReason;
+use rig_ecs::commands::{AppCommandsExt, CommandArgs};
 use rig_ecs::prelude::*;
 use rig_ecs::retry::Verdict;
 use rig_ecs::session_log::ConversationChanged;
 use rig_harness::AppKeepsExt;
-use rig_harness::commands::{AppCommandsExt, CommandArgs};
 use rig_harness::settings::AppSettingsExt;
 use rig_harness::{PluginEntity, ProvidedBy};
 use rig_memory::{

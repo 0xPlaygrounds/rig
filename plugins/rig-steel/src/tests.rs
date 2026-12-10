@@ -351,7 +351,7 @@ fn a_queued_job_whose_call_was_stopped_does_nothing() {
         .next()
         .unwrap_or(Entity::PLACEHOLDER);
     let id = world.get::<AgentId>(agent).cloned().unwrap_or_default();
-    let harness = world.resource::<Harness>().within(call);
+    let harness = world.resource::<AgentCaller>().within(call);
     let author = Author::agent(id.0.clone(), None);
     let before = harness.send(id.clone(), "Sent before.".to_owned(), author.clone());
     let before = answered(&mut app, &wakes, before).and_then(Result::ok);
@@ -370,10 +370,10 @@ fn a_queued_job_whose_call_was_stopped_does_nothing() {
     assert!(!heard(app.world(), agent, text));
     // The receipt of what it sent before went with the call.
     assert!(before.is_some());
-    let unbound = app.world().resource::<Harness>().clone();
+    let unbound = app.world().resource::<AgentCaller>().clone();
     let reply = unbound.reply(before.unwrap_or(RequestId(String::new())));
     let reply = answered(&mut app, &wakes, reply);
-    let gone = matches!(&reply, Some(Err(HarnessError::RequestNotFound(_))));
+    let gone = matches!(&reply, Some(Err(CallerError::RequestNotFound(_))));
     assert!(gone, "{reply:?}");
 }
 
@@ -386,7 +386,7 @@ fn a_reply_read_after_a_compaction_still_arrives_and_only_once() {
         .get::<AgentId>(agent)
         .cloned()
         .unwrap_or_default();
-    let harness = app.world().resource::<Harness>().clone();
+    let harness = app.world().resource::<AgentCaller>().clone();
     let author = Author::agent(id.0.clone(), None);
     let sent = answered(
         &mut app,
@@ -448,17 +448,14 @@ fn ran_in(app: &mut App, wakes: &Receiver<()>, (agent, id): (Entity, &str), code
         .unwrap_or_default()
 }
 
-/// A program cannot start another code mode's program, so code modes never
-/// nest.
+/// A program cannot start a program-hosting tool, so code modes never nest.
 #[test]
 fn a_program_cannot_call_a_code_mode() {
-    for tool in ["run_js", "run_rust", RUN_STEEL] {
-        let said = ran_with(crate::Limits::default(), &format!("(call-tool \"{tool}\")"));
-        assert!(
-            said.contains(&format!("a program cannot call {tool}")),
-            "{said}"
-        );
-    }
+    let said = ran_with(
+        crate::Limits::default(),
+        &format!("(call-tool \"{RUN_STEEL}\")"),
+    );
+    assert!(said.contains("recursive code-mode"), "{said}");
 }
 
 /// A program's calls are limited by `[steel] max_calls`, and the refusal

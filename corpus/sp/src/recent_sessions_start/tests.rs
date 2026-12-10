@@ -5,9 +5,9 @@ use std::sync::mpsc::Receiver;
 
 use rig_basics::sessions::SessionsPlugin;
 use rig_core::test_utils::MockCompletionModel;
-use rig_harness::commands::CommandPlugin;
 use rig_harness::pick::PickPlugin;
 use rig_harness::rig_core::message::Message;
+use rig_harness::rig_ecs::commands::CommandPlugin;
 use rig_harness_test_support::{
     Ended, app_in, first_agent, log_ended, press, reply, run_until, say, scratch_home,
     scripted_models, tui_view,

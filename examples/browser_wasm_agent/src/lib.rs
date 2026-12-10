@@ -20,7 +20,6 @@ use rig_core::message::{Origin as ModelOrigin, ToolName};
 use rig_core::providers::registry::{ProviderId, SelectionError};
 use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
 use rig_ecs::{Persist, WriteLogs, effects::Handler, prelude::*};
-use rig_harness::commands::{AppCommandsExt, NoArgs};
 use rig_js::{JsCodeModePlugin, RUN_JS, bridge::Limits};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

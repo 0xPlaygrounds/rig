@@ -41,54 +41,35 @@ pub mod plugin_guide {}
 pub mod agent_title;
 pub mod ask;
 pub mod clock;
-pub mod commands;
-#[cfg(feature = "native")]
 pub mod describe;
-#[cfg(feature = "native")]
 pub mod host;
 mod load;
 pub mod main_agent;
-#[cfg(feature = "native")]
 pub mod per_call;
-#[cfg(feature = "native")]
 pub mod pick;
-#[cfg(feature = "native")]
 pub mod plugin_data;
-#[cfg(feature = "native")]
 pub mod progress;
-#[cfg(feature = "native")]
 pub mod run;
-#[cfg(feature = "native")]
 pub mod secrets;
-#[cfg(feature = "native")]
 pub mod services;
-#[cfg(feature = "native")]
 pub mod settings;
 pub mod successor;
 pub mod timings;
-#[cfg(feature = "native")]
 pub mod watch;
-#[cfg(feature = "native")]
 pub mod workspace;
 
-#[cfg(feature = "native")]
 pub use describe::run;
 pub use load::{
     AppKeepsExt, Keeps, Loaded, PluginEntity, PluginSource, PluginSystems, ProvidedBy, Provides,
     SavedAs, check_stages_at_start, load, stage_conflicts,
 };
 
-#[cfg(feature = "native")]
 use bevy::MinimalPlugins;
-#[cfg(feature = "native")]
 use bevy::diagnostic::FrameCountPlugin;
-#[cfg(feature = "native")]
 use bevy::time::TimePlugin;
-#[cfg(feature = "native")]
 use bevy_app::{
     Plugin, ScheduleRunnerPlugin, TaskPoolOptions, TaskPoolPlugin, TaskPoolThreadAssignmentPolicy,
 };
-#[cfg(feature = "native")]
 use bevy_log::LogPlugin;
 
 pub use bevy_app::{App, AppExit, PluginGroup, PluginGroupBuilder};
@@ -102,7 +83,6 @@ pub use rig_core;
 pub use rig_ecs;
 /// The `rig` launcher protocol: the `RIG_HOME` layout, sessions, and the
 /// environment and exit codes the launcher and the agent share.
-#[cfg(feature = "native")]
 pub use rig_harness_protocol as harness_protocol;
 /// Session storage and compaction. Use [`rig_memory::Session::read`] and
 /// [`rig_memory::Session::save`] with a store such as `DirStore` to work with
@@ -113,7 +93,6 @@ pub use rig_memory;
 /// [`Processes`](services::Processes) hands out
 /// (`rig_harness::rig_tools::process::Spawn`) and the file tools' rules
 /// (`<dyn rig_harness::rig_tools::workspace::Workspace>::place`).
-#[cfg(feature = "native")]
 pub use rig_tools;
 
 /// What a plugin needs, so a typical one imports only this: the kernel's
@@ -135,72 +114,46 @@ pub mod prelude {
     pub use crate::agent_title::AgentTitle;
     pub use crate::ask::{Answer, AnswerRefused, Answerer, Answerers, Ask, AskSystems, Choice};
     pub use crate::clock::{Due, KeepAwake, WakeAt};
-    pub use crate::commands::{
-        AppCommandsExt, Args, CommandArgs, CommandSystems, NoArgs, RunCommand, SlashCommand,
-    };
-    pub use crate::main_agent::{
-        CurrentAgent, CurrentAgentPlugin, CurrentAgentSystems, MainAgentQuery, ShownAgent,
-        main_agent,
-    };
-    pub use crate::successor::resend;
-    pub use crate::timings::{PluginTimings, SystemTimings};
-    pub use crate::{
-        AppKeepsExt, Keeps, PluginEntity, PluginSource, PluginSystems, ProvidedBy, Provides,
-        SavedAs,
-    };
-    pub use rig_core::conversation::Note;
-
-    #[cfg(feature = "native")]
     pub use crate::harness_protocol::end::FailCode;
-    #[cfg(feature = "native")]
     pub use crate::harness_protocol::{Home, StartReason};
-    #[cfg(feature = "native")]
     pub use crate::host::cli::{AppCliExt, Declared, Flag, Front};
-    #[cfg(feature = "native")]
     pub use crate::host::exit::{Exit, ExitReason, ExitRequest};
-    #[cfg(feature = "native")]
     pub use crate::host::launcher::{self, Invoked};
-    #[cfg(feature = "native")]
     pub use crate::host::session::{
         AppStart, DeleteSession, Logged, LoggedQueue, Scratch, SessionDeleted, SessionPaths,
         StoreOpener, rewrite_stopped,
     };
-    #[cfg(feature = "native")]
     pub use crate::host::signals::{self, ExitWhenUnread};
-    #[cfg(feature = "native")]
+    pub use crate::main_agent::{
+        CurrentAgent, CurrentAgentPlugin, CurrentAgentSystems, MainAgentQuery, ShownAgent,
+        main_agent,
+    };
     pub use crate::per_call::{
         AppPerCallExt, CallPlace, FilesSeen, PerCall, PerCallShell, PerCallSystems, PerCallTool,
         PerCallTools, ShellOutput,
     };
-    #[cfg(feature = "native")]
     pub use crate::pick::{
         Chosen, Highlighted, Pick, PickItem, PickPreview, Picked, Picker, ShowsPickers,
     };
-    #[cfg(feature = "native")]
     pub use crate::plugin_data::PluginData;
-    #[cfg(feature = "native")]
     pub use crate::progress::{CallOutput, ToolProgress};
-    #[cfg(feature = "native")]
     pub use crate::run::{AppRunExt, KeepRunning, RunStart, Starting, Work};
-    #[cfg(feature = "native")]
     pub use crate::secrets::{Secret, Secrets};
-    #[cfg(feature = "native")]
     pub use crate::services::{Processes, Project, ProjectRoot, RigHome, TokioRuntime, WorkDir};
-    #[cfg(feature = "native")]
     pub use crate::settings::{AppSettingsExt, Settings};
-    #[cfg(feature = "native")]
+    pub use crate::successor::resend;
+    pub use crate::timings::{PluginTimings, SystemTimings};
     pub use crate::watch::{FileChanges, FileWatch, WatchEvent};
-    #[cfg(feature = "native")]
     pub use crate::workspace::ProjectWorkspace;
-    #[cfg(feature = "native")]
-    pub use crate::{HeadlessPlugins, RigHarnessPlugins};
-    #[cfg(feature = "native")]
+    pub use crate::{
+        AppKeepsExt, HeadlessPlugins, Keeps, PluginEntity, PluginSource, PluginSystems, ProvidedBy,
+        Provides, RigHarnessPlugins, SavedAs,
+    };
+    pub use rig_core::conversation::Note;
     pub use rig_tools::attach::{first_typed, typed};
-    #[cfg(feature = "native")]
     pub use rig_tools::{Spill, blocking};
 }
 
-#[cfg(feature = "native")]
 /// The harness: the session and its log, the kernel
 /// ([`rig_ecs::AgentPlugin`], [`rig_ecs::session_log::SessionLogPlugin`]),
 /// the launcher protocol, and the services every agent uses: slash
@@ -210,7 +163,6 @@ pub mod prelude {
 /// plugin the settings turn on, which can leave it out.
 pub struct RigHarnessPlugins;
 
-#[cfg(feature = "native")]
 impl PluginGroup for RigHarnessPlugins {
     fn build(self) -> PluginGroupBuilder {
         PluginGroupBuilder::start::<Self>()
@@ -218,7 +170,7 @@ impl PluginGroup for RigHarnessPlugins {
             .add(host::session::SessionPlugin)
             .add(rig_ecs::AgentPlugin)
             .add(rig_ecs::session_log::SessionLogPlugin)
-            .add(commands::CommandPlugin)
+            .add(rig_ecs::commands::CommandPlugin)
             .add(host::launcher::LauncherPlugin)
             .add(host::exit::ExitPlugin)
             .add(clock::ClockPlugin)
@@ -230,7 +182,6 @@ impl PluginGroup for RigHarnessPlugins {
     }
 }
 
-#[cfg(feature = "native")]
 /// What a terminal app takes from Bevy where a windowed one has
 /// `DefaultPlugins`: Bevy's `MinimalPlugins` with task pools sized for an
 /// agent and the frame count and clock, the log written to the session
@@ -243,7 +194,6 @@ impl PluginGroup for RigHarnessPlugins {
 /// in place of this loop (see [`plugin_guide`]).
 pub struct HeadlessPlugins;
 
-#[cfg(feature = "native")]
 impl PluginGroup for HeadlessPlugins {
     fn build(self) -> PluginGroupBuilder {
         MinimalPlugins
@@ -262,7 +212,6 @@ impl PluginGroup for HeadlessPlugins {
     }
 }
 
-#[cfg(feature = "native")]
 /// `plugins`, such as Bevy's `DefaultPlugins`, without what
 /// [`HeadlessPlugins`] already sets: the log, the task pools, the frame
 /// count, the clock, the signal handler and the loop. Its windowing plugin
@@ -289,7 +238,6 @@ pub fn windowed(plugins: impl PluginGroup) -> PluginGroupBuilder {
     plugins
 }
 
-#[cfg(feature = "native")]
 /// `plugins` with `P` disabled, if it has `P`.
 fn without<P: Plugin>(plugins: PluginGroupBuilder) -> PluginGroupBuilder {
     if plugins.contains::<P>() {
@@ -299,7 +247,6 @@ fn without<P: Plugin>(plugins: PluginGroupBuilder) -> PluginGroupBuilder {
     }
 }
 
-#[cfg(feature = "native")]
 /// Bevy's pools sized for an agent rather than a game. Model calls stream
 /// on the IO pool and tool calls run on the async compute pool, each with
 /// 2 to 4 threads, so a few agents' calls run side by side; blocking tool

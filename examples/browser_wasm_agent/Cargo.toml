@@ -18,7 +18,6 @@ bevy_app = { workspace = true }
 bevy_ecs = { workspace = true }
 rig-core = { path = "../../crates/rig-core", default-features = false }
 rig-ecs = { path = "../../crates/rig-ecs" }
-rig-harness = { path = "../../crates/rig-harness", default-features = false }
 rig-js = { path = "../../crates/rig-js" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
