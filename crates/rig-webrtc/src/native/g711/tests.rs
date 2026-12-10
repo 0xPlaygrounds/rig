@@ -114,3 +114,20 @@ fn the_digital_milliwatt_is_a_tone_at_its_level() {
         assert_eq!(law.encode(&law.decode(&bytes)), bytes);
     }
 }
+
+#[test]
+fn encode_into_and_decode_into_reuse_buffers() {
+    let samples: Vec<i16> = (-1000..1000).step_by(7).collect();
+    let mut encoded = Vec::with_capacity(samples.len());
+    let mut decoded = Vec::with_capacity(samples.len());
+    let enc_ptr = encoded.as_ptr();
+    let dec_ptr = decoded.as_ptr();
+    for law in LAWS {
+        law.encode_into(&samples, &mut encoded);
+        law.decode_into(&encoded, &mut decoded);
+        assert_eq!(encoded, law.encode(&samples));
+        assert_eq!(decoded, law.decode(&encoded));
+    }
+    assert_eq!(encoded.as_ptr(), enc_ptr);
+    assert_eq!(decoded.as_ptr(), dec_ptr);
+}

@@ -53,15 +53,19 @@ use std::marker::PhantomData;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json, value::RawValue};
 
 use super::OpenAIConfig;
 use crate::error::{EncodeError, ProviderError};
 use crate::http_client::{MultipartForm, NoBody, Request};
+#[cfg(test)]
+use crate::live::encode;
 use crate::live::{
     Answer, AudioFormat, AudioRoute, LiveChannel, LiveError, LiveEvent, LiveLane, LiveRequest,
-    LiveSetup, LiveSideband, LiveSocket, LiveWire, Offer, Replies, ReplyStatus, Voice, admit,
-    closed, decode, encode, merged, parse, send, send_mic, text,
+    LiveSetup, LiveSideband, LiveSocket, LiveWire, Offer, OptObj, OptStr, OptU64, Replies,
+    ReplyStatus, Voice, admit, closed, decode, encode_audio_frame, merged, parse_object, send,
+    send_mic_frame, send_typed, text,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -263,18 +267,29 @@ impl<W: LiveWire> Realtime<W> {
         send(out, json!({"type": "session.update", "session": session}))
     }
 
-    /// The session is set up, as `event` describes it. A later description
+    /// The session is set up, as `session` describes it. A later description
     /// is read for who ends the turns: an attached socket may change that.
-    fn set_up(&mut self, event: &Value, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
+    fn set_up(
+        &mut self,
+        session: Option<&RawValue>,
+        out: &mut Tx<W, LiveEvent>,
+    ) -> Result<(), ProviderError> {
+        let parsed: Option<Value> = session.and_then(|raw| serde_json::from_str(raw.get()).ok());
         let described = |session: &&Value| session.pointer("/audio/input/turn_detection").is_some();
-        if let Some(session) = event.get("session").filter(described) {
+        if let Some(session) = parsed.as_ref().filter(described) {
             self.detects(session);
         }
         if std::mem::replace(&mut self.ready, true) {
             return Ok(());
         }
-        let session = Some(text(event, "/session/id").to_owned()).filter(|id| !id.is_empty());
-        let model = text(event, "/session/model").to_owned();
+        let session = parsed
+            .as_ref()
+            .map(|s| text(s, "/id").to_owned())
+            .filter(|id| !id.is_empty());
+        let model = parsed
+            .as_ref()
+            .map(|s| text(s, "/model").to_owned())
+            .unwrap_or_default();
         out.emit(LiveEvent::Ready { session, model })
     }
 
@@ -299,26 +314,130 @@ impl<W: LiveWire> Realtime<W> {
     /// reply is asked to go on once none of that reply's calls is left.
     fn answer(&mut self, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
         while let Some(due) = self.replies.due() {
-            let item =
-                json!({"type": "function_call_output", "call_id": due.call, "output": due.output});
-            send(
+            send_typed(
                 out,
-                json!({"type": "conversation.item.create", "item": item}),
+                &ItemCreate {
+                    kind: "conversation.item.create",
+                    item: OutputItem {
+                        kind: "function_call_output",
+                        call_id: &due.call,
+                        output: &due.output,
+                    },
+                },
             )?;
             if due.last {
-                send(out, json!({"type": "response.create"}))?;
+                out.send(
+                    LiveLane::Control,
+                    r#"{"type":"response.create"}"#.to_owned(),
+                )?;
             }
         }
         Ok(())
     }
 }
 
-/// The provider's `error` object as an event.
-pub(super) fn refused(error: Option<&Value>) -> LiveEvent {
-    let field = |name: &str| error.and_then(|error| error.get(name)?.as_str());
+/// The provider's `error` object as an event, parsed lazily from its raw slice.
+pub(super) fn refused_raw(error: Option<&RawValue>) -> LiveEvent {
+    let parsed: Option<Value> = error.and_then(|raw| serde_json::from_str(raw.get()).ok());
+    let field = |name: &str| parsed.as_ref().and_then(|error| error.get(name)?.as_str());
     let code = field("code").map(str::to_owned);
     let message = field("message").unwrap_or_default().to_owned();
     LiveEvent::Error(LiveError::Provider { code, message })
+}
+
+#[derive(Deserialize)]
+struct RealtimeFrame<'a> {
+    #[serde(rename = "type", default, borrow)]
+    kind: OptStr<'a>,
+    #[serde(default, borrow)]
+    response_id: OptStr<'a>,
+    #[serde(default, borrow)]
+    item_id: OptStr<'a>,
+    #[serde(default)]
+    content_index: OptU64,
+    #[serde(default, borrow)]
+    delta: OptStr<'a>,
+    #[serde(default, borrow)]
+    transcript: OptStr<'a>,
+    #[serde(default, borrow)]
+    call_id: OptStr<'a>,
+    #[serde(default, borrow)]
+    name: OptStr<'a>,
+    #[serde(default, borrow)]
+    arguments: OptStr<'a>,
+    #[serde(default)]
+    audio_end_ms: OptU64,
+    #[serde(default, borrow)]
+    response: OptObj<RealtimeResponse<'a>>,
+    #[serde(default, borrow)]
+    part: OptObj<RealtimePart<'a>>,
+    #[serde(default, borrow)]
+    item: OptObj<RealtimeItem<'a>>,
+    #[serde(default, borrow)]
+    session: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    error: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct RealtimeResponse<'a> {
+    #[serde(default, borrow)]
+    id: OptStr<'a>,
+    #[serde(default, borrow)]
+    status: OptStr<'a>,
+}
+
+#[derive(Deserialize)]
+struct RealtimePart<'a> {
+    #[serde(rename = "type", default, borrow)]
+    kind: OptStr<'a>,
+}
+
+#[derive(Deserialize)]
+struct RealtimeItem<'a> {
+    #[serde(rename = "type", default, borrow)]
+    kind: OptStr<'a>,
+    #[serde(default, borrow)]
+    call_id: OptStr<'a>,
+}
+
+#[derive(Serialize)]
+struct ItemCreate<T: Serialize> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    item: T,
+}
+
+#[derive(Serialize)]
+struct OutputItem<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    call_id: &'a str,
+    output: &'a str,
+}
+
+#[derive(Serialize)]
+struct UserTextItem<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    role: &'static str,
+    content: [InputTextPart<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct InputTextPart<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+struct ItemTruncate<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    item_id: &'a str,
+    content_index: u64,
+    audio_end_ms: u64,
 }
 
 impl Voice for Realtime {
@@ -353,31 +472,37 @@ impl<W: LiveWire> Machine for Realtime<W> {
                 return Ok(ControlFlow::Continue(()));
             }
         };
-        let event = parse(&frame)?;
-        let reply = |replies: &Replies| replies.of(text(&event, "/response_id"));
+        let Some(event) = parse_object::<RealtimeFrame<'_>>(&frame)? else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        let response_id = event.response_id.as_str();
+        let reply = |replies: &Replies| replies.of(response_id);
         // The part of a reply's audio an event names. No index is the first.
-        let index = event.get("content_index").and_then(Value::as_u64);
-        let part = (text(&event, "/item_id"), index.unwrap_or_default());
-        match text(&event, "/type") {
+        let part = (
+            event.item_id.as_str(),
+            event.content_index.0.unwrap_or_default(),
+        );
+        match event.kind.as_str() {
             "session.created" => self.configure(out)?,
-            "session.updated" if self.setup.is_none() => self.set_up(&event, out)?,
+            "session.updated" if self.setup.is_none() => self.set_up(event.session, out)?,
             "input_audio_buffer.speech_started" => {
                 self.interrupting = self.interrupts && self.replies.open().is_some();
                 out.emit(LiveEvent::PersonStarted)?;
             }
             "input_audio_buffer.speech_stopped" => out.emit(LiveEvent::PersonStopped)?,
             "conversation.item.input_audio_transcription.completed" => {
-                out.emit(LiveEvent::Heard(text(&event, "/transcript").to_owned()))?;
+                out.emit(LiveEvent::Heard(event.transcript.into_owned()))?;
             }
             "response.created" => {
-                if let Some(reply) = self.replies.named(text(&event, "/response/id"))? {
+                let id = event.response.0.as_ref().map_or("", |r| r.id.as_str());
+                if let Some(reply) = self.replies.named(id)? {
                     self.interrupting = false;
                     out.emit(LiveEvent::ReplyStarted { reply })?;
                 }
             }
             // Where the audio is on a track or elsewhere, none is taken from an event.
             "response.output_audio.delta" if W::AUDIO == AudioRoute::Events => {
-                let data = decode(text(&event, "/delta"))?;
+                let data = decode(event.delta.as_str())?;
                 // Audio names its own reply: a late chunk is not the next
                 // reply's, and audio that names none is held back.
                 let reply = reply(&self.replies);
@@ -386,16 +511,16 @@ impl<W: LiveWire> Machine for Realtime<W> {
                 }
             }
             "response.output_audio_transcript.delta" => {
-                if let Some(reply) = self.replies.saying(text(&event, "/response_id")) {
+                if let Some(reply) = self.replies.saying(response_id) {
                     out.emit(LiveEvent::Said {
                         reply,
-                        text: text(&event, "/delta").to_owned(),
+                        text: event.delta.into_owned(),
                     })?;
                 }
             }
             "response.function_call_arguments.done" => {
-                let call = (text(&event, "/call_id"), text(&event, "/name"));
-                let arguments = text(&event, "/arguments").to_owned();
+                let call = (event.call_id.as_str(), event.name.as_str());
+                let arguments = event.arguments.into_owned();
                 if let Some(reply) = reply(&self.replies)
                     && let Some(called) = self.replies.call(reply, call, arguments)?
                 {
@@ -403,10 +528,13 @@ impl<W: LiveWire> Machine for Realtime<W> {
                 }
             }
             "response.done" => {
-                let Some(reply) = self.replies.of(text(&event, "/response/id")) else {
+                let Some(resp) = event.response.0 else {
                     return Ok(ControlFlow::Continue(()));
                 };
-                let status = match text(&event, "/response/status") {
+                let Some(reply) = self.replies.of(resp.id.as_str()) else {
+                    return Ok(ControlFlow::Continue(()));
+                };
+                let status = match resp.status.as_str() {
                     "completed" => ReplyStatus::Completed,
                     "cancelled" => ReplyStatus::Cut,
                     other => ReplyStatus::Other(other.to_owned()),
@@ -421,7 +549,12 @@ impl<W: LiveWire> Machine for Realtime<W> {
             }
             // A track's frames name no part: the channel names the one they are of.
             "response.content_part.added"
-                if W::AUDIO == AudioRoute::Track && text(&event, "/part/type") == "audio" =>
+                if W::AUDIO == AudioRoute::Track
+                    && event
+                        .part
+                        .0
+                        .as_ref()
+                        .is_some_and(|p| p.kind.as_str() == "audio") =>
             {
                 if let Some(reply) = reply(&self.replies) {
                     self.replies.part(reply, part.0, part.1);
@@ -429,7 +562,7 @@ impl<W: LiveWire> Machine for Realtime<W> {
             }
             "output_audio_buffer.started" if W::AUDIO == AudioRoute::Track => {
                 // A start that names no reply in progress and uncut is late: the one playing goes on.
-                let named = self.replies.saying(text(&event, "/response_id"));
+                let named = self.replies.saying(response_id);
                 let Some(reply) = named.filter(|reply| !self.replies.is_cut(*reply)) else {
                     return Ok(ControlFlow::Continue(()));
                 };
@@ -443,36 +576,36 @@ impl<W: LiveWire> Machine for Realtime<W> {
             kind @ ("output_audio_buffer.stopped" | "output_audio_buffer.cleared")
                 if W::AUDIO == AudioRoute::Track =>
             {
-                let id = text(&event, "/response_id");
                 // A reply the provider cleared before its end is cut, whoever asked and
                 // whether or not it plays. It has not ended, so it is kept and the cut is taken.
                 if kind == "output_audio_buffer.cleared"
-                    && let Some(reply) = self.replies.saying(id)
+                    && let Some(reply) = self.replies.saying(response_id)
                 {
                     let _unheard = self.replies.cut(reply, Duration::MAX);
                 }
-                let named = self.replies.of(id);
+                let named = self.replies.of(response_id);
                 // A stop that names another reply than the one playing is late: that one goes on.
                 let stopped = self.playing.take_if(|playing| Some(playing.0) == named);
                 if let Some((reply, Some(status))) = stopped {
                     self.finish(reply, status, out)?;
                 }
             }
-            "conversation.item.added" | "conversation.item.done"
-                if text(&event, "/item/type") == "function_call_output" =>
-            {
-                // Whichever connection gave the result, the call waits for none.
-                self.replies.cancel(text(&event, "/item/call_id"));
+            "conversation.item.added" | "conversation.item.done" => {
+                if let Some(item) = event.item.0
+                    && item.kind.as_str() == "function_call_output"
+                {
+                    // Whichever connection gave the result, the call waits for none.
+                    self.replies.cancel(item.call_id.as_str());
+                }
             }
             "conversation.item.truncated" => {
-                let end = event.get("audio_end_ms").and_then(Value::as_u64);
                 // No position is the start.
-                let end = Duration::from_millis(end.unwrap_or_default());
+                let end = Duration::from_millis(event.audio_end_ms.0.unwrap_or_default());
                 if let Some((reply, played)) = self.replies.truncated(part.0, part.1, end) {
                     out.emit(LiveEvent::Truncated { reply, played })?;
                 }
             }
-            "error" => out.emit(refused(event.get("error")))?,
+            "error" => out.emit(refused_raw(event.error))?,
             _ => {}
         }
         Ok(ControlFlow::Continue(()))
@@ -496,9 +629,12 @@ impl<W: LiveWire> Realtime<W> {
                 }
             }
             LiveRequest::Audio(samples) => {
-                let audio = encode(&samples);
-                let append = json!({"type": "input_audio_buffer.append", "audio": audio});
-                send_mic(out, now, append)?;
+                let append = encode_audio_frame(
+                    r#"{"audio":""#,
+                    &samples,
+                    r#"","type":"input_audio_buffer.append"}"#,
+                );
+                send_mic_frame(out, now, append)?;
             }
             // The provider ends the turn itself unless turns are manual.
             LiveRequest::EndOfSpeech if !self.manual => {}
@@ -508,20 +644,28 @@ impl<W: LiveWire> Realtime<W> {
                     AudioRoute::Events => LiveLane::Audio,
                     AudioRoute::Track | AudioRoute::Elsewhere => LiveLane::Control,
                 };
-                out.send(
-                    lane,
-                    json!({"type": "input_audio_buffer.commit"}).to_string(),
-                )?;
-                out.send(lane, json!({"type": "response.create"}).to_string())?;
+                out.send(lane, r#"{"type":"input_audio_buffer.commit"}"#.to_owned())?;
+                out.send(lane, r#"{"type":"response.create"}"#.to_owned())?;
             }
             LiveRequest::Text(said) => {
-                let content = json!([{"type": "input_text", "text": said}]);
-                let item = json!({"type": "message", "role": "user", "content": content});
-                send(
+                send_typed(
                     out,
-                    json!({"type": "conversation.item.create", "item": item}),
+                    &ItemCreate {
+                        kind: "conversation.item.create",
+                        item: UserTextItem {
+                            kind: "message",
+                            role: "user",
+                            content: [InputTextPart {
+                                kind: "input_text",
+                                text: &said,
+                            }],
+                        },
+                    },
                 )?;
-                send(out, json!({"type": "response.create"}))?;
+                out.send(
+                    LiveLane::Control,
+                    r#"{"type":"response.create"}"#.to_owned(),
+                )?;
             }
             LiveRequest::Cut { reply, played } => {
                 let playing = self.playing.as_ref().filter(|playing| playing.0 == reply);
@@ -541,20 +685,31 @@ impl<W: LiveWire> Realtime<W> {
                 };
                 // A reply the provider is cancelling itself takes no cancel.
                 if generating && !self.interrupting {
-                    send(out, json!({"type": "response.cancel"}))?;
+                    out.send(
+                        LiveLane::Control,
+                        r#"{"type":"response.cancel"}"#.to_owned(),
+                    )?;
                 }
                 // The provider paces a track itself: it drops what it has
                 // not sent of the reply it plays, and no other reply's.
                 if playing {
-                    send(out, json!({"type": "output_audio_buffer.clear"}))?;
+                    out.send(
+                        LiveLane::Control,
+                        r#"{"type":"output_audio_buffer.clear"}"#.to_owned(),
+                    )?;
                 } else if !in_events || unheard.is_empty() {
                     out.emit(LiveEvent::NotTruncated { reply })?;
                 }
                 for (item, index, heard) in unheard.into_iter().filter(|_| in_events) {
                     let end = u64::try_from(heard.as_millis()).unwrap_or(u64::MAX);
-                    send(
+                    send_typed(
                         out,
-                        json!({"type": "conversation.item.truncate", "item_id": item, "content_index": index, "audio_end_ms": end}),
+                        &ItemTruncate {
+                            kind: "conversation.item.truncate",
+                            item_id: &item,
+                            content_index: index,
+                            audio_end_ms: end,
+                        },
                     )?;
                 }
             }

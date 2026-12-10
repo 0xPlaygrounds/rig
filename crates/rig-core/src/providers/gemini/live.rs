@@ -24,14 +24,19 @@
 use std::ops::ControlFlow;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json, value::RawValue};
 
 use super::GeminiConfig;
 use crate::error::EncodeError;
 use crate::http_client::{NoBody, Request};
+#[cfg(test)]
+use crate::live::encode;
 use crate::live::{
-    AudioFormat, AudioRoute, LiveEvent, LiveLane, LiveRequest, LiveSetup, LiveSocket, Replies,
-    ReplyStatus, Voice, admit, closed, decode, encode, merged, parse, send, send_mic, text,
+    AudioFormat, AudioRoute, InlineList, LiveEvent, LiveLane, LiveRequest, LiveSetup, LiveSocket,
+    OptBool, OptObj, OptStr, Replies, ReplyStatus, Voice, admit, closed, decode,
+    encode_audio_frame, merged, parse_object, send, send_mic_frame, send_typed, text,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -131,6 +136,130 @@ fn setup_message(setup: LiveSetup) -> Value {
     json!({"setup": message})
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiFrame<'a> {
+    #[serde(default)]
+    setup_complete: Option<IgnoredAny>,
+    #[serde(default, borrow)]
+    tool_call: OptObj<GeminiToolCall<'a>>,
+    #[serde(default, borrow)]
+    tool_call_cancellation: OptObj<GeminiToolCancel<'a>>,
+    #[serde(default, borrow)]
+    server_content: OptObj<GeminiServerContent<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiToolCall<'a> {
+    #[serde(default, borrow)]
+    function_calls: InlineList<GeminiFunctionCall<'a>>,
+}
+
+#[derive(Deserialize)]
+struct GeminiFunctionCall<'a> {
+    #[serde(default, borrow)]
+    id: OptStr<'a>,
+    #[serde(default, borrow)]
+    name: OptStr<'a>,
+    #[serde(default, borrow)]
+    args: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct GeminiToolCancel<'a> {
+    #[serde(default, borrow)]
+    ids: InlineList<OptStr<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiServerContent<'a> {
+    #[serde(default, borrow)]
+    input_transcription: OptObj<GeminiTranscription<'a>>,
+    #[serde(default, borrow)]
+    output_transcription: OptObj<GeminiTranscription<'a>>,
+    #[serde(default, borrow)]
+    model_turn: OptObj<GeminiModelTurn<'a>>,
+    #[serde(default)]
+    interrupted: OptBool,
+    #[serde(default)]
+    turn_complete: OptBool,
+}
+
+#[derive(Deserialize)]
+struct GeminiTranscription<'a> {
+    #[serde(default, borrow)]
+    text: OptStr<'a>,
+}
+
+#[derive(Deserialize)]
+struct GeminiModelTurn<'a> {
+    #[serde(default, borrow)]
+    parts: InlineList<OptObj<GeminiPart<'a>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiPart<'a> {
+    #[serde(default, borrow)]
+    inline_data: OptObj<GeminiInlineData<'a>>,
+}
+
+#[derive(Deserialize)]
+struct GeminiInlineData<'a> {
+    #[serde(default, borrow)]
+    data: OptStr<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClientContentFrame<'a> {
+    client_content: ClientContent<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClientContent<'a> {
+    turns: [ClientTurn<'a>; 1],
+    turn_complete: bool,
+}
+
+#[derive(Serialize)]
+struct ClientTurn<'a> {
+    role: &'static str,
+    parts: [ClientTextPart<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct ClientTextPart<'a> {
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolResponseFrame<'a, R: Serialize> {
+    tool_response: ToolResponseBody<'a, R>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolResponseBody<'a, R: Serialize> {
+    function_responses: [FunctionResponse<'a, R>; 1],
+}
+
+#[derive(Serialize)]
+struct FunctionResponse<'a, R: Serialize> {
+    id: &'a str,
+    name: &'a str,
+    response: R,
+}
+
+#[derive(Serialize)]
+struct OutputObject<'a> {
+    output: &'a str,
+}
+
 impl Voice for GeminiLive {
     const INPUT: AudioFormat = AudioFormat::pcm16(16_000);
     const OUTPUT: AudioFormat = AudioFormat::pcm16(24_000);
@@ -165,76 +294,76 @@ impl Machine for GeminiLive {
                 return Ok(ControlFlow::Continue(()));
             }
         };
-        let event = parse(&frame)?;
-        if event.get("setupComplete").is_some() && !std::mem::replace(&mut self.ready, true) {
+        let Some(event) = parse_object::<GeminiFrame<'_>>(&frame)? else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        if event.setup_complete.is_some() && !std::mem::replace(&mut self.ready, true) {
             out.emit(LiveEvent::Ready {
                 session: None,
                 model: self.model.clone(),
             })?;
         }
-        for call in event
-            .pointer("/toolCall/functionCalls")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let (id, name) = (text(call, "/id"), text(call, "/name"));
-            // No arguments are told as none.
-            let arguments = call.get("args").map(Value::to_string).unwrap_or_default();
-            // A call named again is no new one, and begins no reply.
-            if self.replies.made(id) {
-                continue;
-            }
-            let reply = self.reply(out)?;
-            if let Some(called) = self.replies.call(reply, (id, name), arguments)? {
-                out.emit(called)?;
+        if let Some(tool_call) = event.tool_call.0 {
+            for call in tool_call.function_calls.as_slice() {
+                let (id, name) = (call.id.as_str(), call.name.as_str());
+                // No arguments are told as none.
+                let arguments = call
+                    .args
+                    .map(|raw| raw.get().to_owned())
+                    .unwrap_or_default();
+                // A call named again is no new one, and begins no reply.
+                if self.replies.made(id) {
+                    continue;
+                }
+                let reply = self.reply(out)?;
+                if let Some(called) = self.replies.call(reply, (id, name), arguments)? {
+                    out.emit(called)?;
+                }
             }
         }
         // A call the provider took back waits for no result.
-        let taken_back = event.pointer("/toolCallCancellation/ids");
-        let taken_back = taken_back.and_then(Value::as_array).into_iter().flatten();
-        for id in taken_back.filter_map(Value::as_str) {
-            self.replies.cancel(id);
-        }
-        let Some(content) = event.get("serverContent") else {
-            return Ok(ControlFlow::Continue(()));
-        };
-        if let Some(heard) = content
-            .pointer("/inputTranscription/text")
-            .and_then(Value::as_str)
-        {
-            out.emit(LiveEvent::Heard(heard.to_owned()))?;
-        }
-        for part in content
-            .pointer("/modelTurn/parts")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let Some(data) = part.pointer("/inlineData/data").and_then(Value::as_str) else {
-                continue;
-            };
-            let (data, reply) = (decode(data)?, self.reply(out)?);
-            if let Some(chunk) = self.replies.audio(Some(reply), None, data) {
-                out.emit(LiveEvent::Audio(chunk))?;
+        if let Some(cancel) = event.tool_call_cancellation.0 {
+            for id in cancel.ids.as_slice() {
+                if let Some(id) = id.as_option() {
+                    self.replies.cancel(id);
+                }
             }
         }
-        if let Some(said) = content
-            .pointer("/outputTranscription/text")
-            .and_then(Value::as_str)
-        {
+        let Some(content) = event.server_content.0 else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        if let Some(heard) = content.input_transcription.0.and_then(|t| t.text.0) {
+            out.emit(LiveEvent::Heard(heard.into_owned()))?;
+        }
+        if let Some(turn) = content.model_turn.0 {
+            for part in turn.parts.as_slice() {
+                let Some(data) = part
+                    .0
+                    .as_ref()
+                    .and_then(|part| part.inline_data.0.as_ref())
+                    .and_then(|inline| inline.data.as_option())
+                else {
+                    continue;
+                };
+                let (data, reply) = (decode(data)?, self.reply(out)?);
+                if let Some(chunk) = self.replies.audio(Some(reply), None, data) {
+                    out.emit(LiveEvent::Audio(chunk))?;
+                }
+            }
+        }
+        if let Some(said) = content.output_transcription.0.and_then(|t| t.text.0) {
             let reply = self.reply(out)?;
             out.emit(LiveEvent::Said {
                 reply,
-                text: said.to_owned(),
+                text: said.into_owned(),
             })?;
         }
         // The provider heard the person over its reply and stopped it.
-        if content.get("interrupted").and_then(Value::as_bool) == Some(true) {
+        if content.interrupted.0 {
             out.emit(LiveEvent::PersonStarted)?;
             self.end(true, out)?;
         }
-        if content.get("turnComplete").and_then(Value::as_bool) == Some(true) {
+        if content.turn_complete.0 {
             self.end(false, out)?;
         }
         Ok(ControlFlow::Continue(()))
@@ -254,22 +383,36 @@ impl GeminiLive {
         }
         match command {
             LiveRequest::Audio(samples) => {
-                let mime = format!("audio/pcm;rate={}", Self::INPUT.rate);
-                let audio = json!({"data": encode(&samples), "mimeType": mime});
-                send_mic(out, now, json!({"realtimeInput": {"audio": audio}}))?;
+                // `Self::INPUT` is compile-time constant 16 kHz PCM16.
+                const { assert!(Self::INPUT.rate == 16_000) };
+                let frame = encode_audio_frame(
+                    r#"{"realtimeInput":{"audio":{"data":""#,
+                    &samples,
+                    r#"","mimeType":"audio/pcm;rate=16000"}}}"#,
+                );
+                send_mic_frame(out, now, frame)?;
             }
             // A socket has no track: the frame was refused.
             LiveRequest::Track(_) => {}
             // After the audio before it, on its lane.
             LiveRequest::EndOfSpeech => {
-                let end = json!({"realtimeInput": {"audioStreamEnd": true}});
-                out.send(LiveLane::Audio, end.to_string())?;
+                out.send(
+                    LiveLane::Audio,
+                    r#"{"realtimeInput":{"audioStreamEnd":true}}"#.to_owned(),
+                )?;
             }
             LiveRequest::Text(said) => {
-                let turns = json!([{"role": "user", "parts": [{"text": said}]}]);
-                send(
+                send_typed(
                     out,
-                    json!({"clientContent": {"turns": turns, "turnComplete": true}}),
+                    &ClientContentFrame {
+                        client_content: ClientContent {
+                            turns: [ClientTurn {
+                                role: "user",
+                                parts: [ClientTextPart { text: &said }],
+                            }],
+                            turn_complete: true,
+                        },
+                    },
                 )?;
             }
             // The provider takes no cut: the rest of the reply is held back here.
@@ -280,16 +423,38 @@ impl GeminiLive {
             },
             LiveRequest::ToolResult { call, output } => match self.replies.take(&call) {
                 Ok(name) => {
-                    // The provider takes an object: other output is wrapped as one.
-                    let response = match serde_json::from_str::<Value>(&output) {
-                        Ok(object @ Value::Object(_)) => object,
-                        Ok(_) | Err(_) => json!({"output": output}),
-                    };
-                    let answered = json!([{"id": call, "name": name, "response": response}]);
-                    send(
-                        out,
-                        json!({"toolResponse": {"functionResponses": answered}}),
-                    )?;
+                    // The provider takes an object: pass valid JSON objects through
+                    // directly as raw JSON without DOM parsing; wrap anything else.
+                    let trimmed = output.trim();
+                    if trimmed.starts_with('{')
+                        && let Ok(raw) = serde_json::from_str::<&RawValue>(trimmed)
+                    {
+                        send_typed(
+                            out,
+                            &ToolResponseFrame {
+                                tool_response: ToolResponseBody {
+                                    function_responses: [FunctionResponse {
+                                        id: &call,
+                                        name,
+                                        response: raw,
+                                    }],
+                                },
+                            },
+                        )?;
+                    } else {
+                        send_typed(
+                            out,
+                            &ToolResponseFrame {
+                                tool_response: ToolResponseBody {
+                                    function_responses: [FunctionResponse {
+                                        id: &call,
+                                        name,
+                                        response: OutputObject { output: &output },
+                                    }],
+                                },
+                            },
+                        )?;
+                    }
                 }
                 Err(unknown) => out.emit(LiveEvent::Error(unknown))?,
             },

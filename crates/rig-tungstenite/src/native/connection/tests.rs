@@ -78,7 +78,7 @@ async fn a_write_waker_made_before_the_other_half_waited_wakes_it_too() {
     }
     let flushed = down
         .shared
-        .poll(|socket| socket.poll_flush(&mut Context::from_waker(&earlier)));
+        .poll(|socket| socket.poll_flush(&mut Context::from_waker(earlier)));
     assert!(flushed.is_pending());
     read_tx.send(()).expect("the server waits");
     let woken = tokio::time::timeout(std::time::Duration::from_secs(5), sender.0.notified());

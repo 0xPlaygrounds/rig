@@ -23,6 +23,9 @@ struct Shared {
     socket: Mutex<Socket>,
     handle: Handle,
     writers: Arc<Writers>,
+    /// Pre-built waker for `writers`, reused across write polls so no `Arc`
+    /// clone or `Waker` construction runs on every `poll_ready` / `poll_flush`.
+    write_waker: Waker,
 }
 
 /// The task each half last polled a write from: the sender, and the reader
@@ -53,17 +56,20 @@ impl Shared {
         poll(Pin::new(&mut socket))
     }
 
-    /// Note that the half `me` waits on a write: the waker to poll it with.
-    fn register(&self, me: usize, cx: &Context<'_>) -> Waker {
+    /// Note that the half `me` waits on a write without cloning the waker if
+    /// the stored one already wakes the same task.
+    fn register(&self, me: usize, cx: &Context<'_>) -> &Waker {
         let mut writers = self
             .writers
             .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(mine) = writers.get_mut(me) {
+        if let Some(mine) = writers.get_mut(me)
+            && !mine.as_ref().is_some_and(|w| w.will_wake(cx.waker()))
+        {
             *mine = Some(cx.waker().clone());
         }
-        Waker::from(self.writers.clone())
+        &self.write_waker
     }
 
     /// One poll of the socket's write side for the half `me`, which wakes
@@ -75,7 +81,7 @@ impl Shared {
         poll: impl FnOnce(Pin<&mut Socket>, &mut Context<'_>) -> Poll<T>,
     ) -> Poll<T> {
         let both = self.register(me, cx);
-        let polled = self.poll(|socket| poll(socket, &mut Context::from_waker(&both)));
+        let polled = self.poll(|socket| poll(socket, &mut Context::from_waker(both)));
         if polled.is_ready() {
             let mut writers = self
                 .writers
@@ -100,11 +106,13 @@ pub(crate) struct Down {
 /// `socket` as its two halves, polled in the context of `handle`.
 pub(crate) fn split(socket: Socket, handle: Handle) -> (Up, Down) {
     let socket = Mutex::new(socket);
-    let writers = Arc::default();
+    let writers: Arc<Writers> = Arc::default();
+    let write_waker = Waker::from(writers.clone());
     let shared = Arc::new(Shared {
         socket,
         handle,
         writers,
+        write_waker,
     });
     let closed = None;
     (Up(shared.clone()), Down { shared, closed })
@@ -180,7 +188,16 @@ fn into_message(frame: Frame) -> Message {
 /// frames without a session-level protocol payload.
 fn from_message(message: Message) -> Option<Frame> {
     Some(match message {
-        Message::Text(text) => Frame::Text(text.to_string()),
+        Message::Text(text) => {
+            // Transfer the underlying Bytes buffer into a String without
+            // copying when uniquely owned (the common case for incoming frames).
+            let bytes: tungstenite::Bytes = text.into();
+            let text = match String::from_utf8(bytes.into()) {
+                Ok(text) => text,
+                Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+            };
+            Frame::Text(text)
+        }
         Message::Binary(bytes) => Frame::Binary(bytes),
         Message::Ping(bytes) => Frame::Ping(bytes),
         Message::Pong(bytes) => Frame::Pong(bytes),
