@@ -102,8 +102,9 @@ skill = "reproduce"
 ## What it sends
 
 At startup it creates the session (or reads the existing one), prints its
-link on stderr, posts the thought "Working on it." at once, so the session
-never sits pending, sends the plan with every step pending, claims the issue
+link on stderr, posts the thought "Working on it." (naming the main agent's model when
+known, as `Working on it (<model>).`) at once, so the session never sits
+pending, sends the plan with every step pending, claims the issue
 when asked, and publishes the link as a `rig_linear::SessionLink`. The agent's system prompt gets a
 `linear` section: the run is shown on the issue, the harness posts its
 result, so it posts no comment of its own, and it ends the run with
@@ -125,9 +126,10 @@ session switch ends the outgoing session.
 From the main agent's effect records (a subagent's own are skipped):
 
 - each reply's text: a thought, cut at about 2,000 characters;
-- its reasoning, when the provider returned any: a passing (ephemeral)
-  thought;
-- each settled tool call: a passing action, `Ran`, `Read`, `Edited`,
+- its reasoning, when the provider returned any: a thought, cut at about
+  2,000 characters;
+- each settled tool call: an action in the session trace, `Ran`, `Read`,
+  `Edited`,
   `Searched`, `Delegated`, `Called <tool>` for an MCP tool, else the tool's
   name, with the command, path or arguments (cut at about 300 characters),
   and on failure the exit code or error kind and the end of the output.
@@ -135,9 +137,10 @@ From the main agent's effect records (a subagent's own are skipped):
 On a new session, a `[linear] plan` step starts when its trigger fires and
 it comes after the current step; the steps before it complete. `done`
 completes every step; `gave_up` or an error cancels the current one and
-those after it; `needs_input` leaves the plan as it is. Attaching to an
-existing session (`--linear-session` or reload) leaves the session's
-existing plan intact rather than overwriting it. When another plugin sets
+those after it; `needs_input` leaves the plan as it is. Attaching with `--linear-session` initializes `[linear] plan` when the
+Linear session has no plan yet (such as a brand-new webhook session) and
+leaves an existing remote plan intact; a reload also leaves the session's
+plan intact. When another plugin sets
 `SessionPlan` (`rig_basics::external_session`, re-exported here),
 `rig-linear` mirrors those updates instead and skips `[linear] plan`
 triggers. Each change sends the plan whole.
@@ -157,7 +160,7 @@ coalesced to the last. A 429 is sent again after its `Retry-After`. When
 nothing was added to the session for `heartbeat_minutes`, a passing "Still
 working…" thought
 keeps the session from going stale. A failure is a warning and never stops
-or slows the run. On exit the plugin waits at most 10 s for the queue.
+or slows the run. On exit the plugin waits at most 30 s for the queue.
 The plugin's own supplied token and client secret (and any exchanged app
 token, and the webhook secret) are scrubbed from everything it sends before
 any truncation. Other secrets are `rig_basics::redact::RedactPlugin`'s,
@@ -171,10 +174,14 @@ The plugin reads the session's `prompt` activities once, as it creates or
 attaches to the session. On a session the run creates, the prompts there
 were then, such as the one Linear adds as it creates a session, are left
 alone. On a session given with `--linear-session`, so are those up to its
-last answer; the later ones, which no run answered yet, are told at once. A
-run that reattaches to its own session after a reload tells none of those
-already there. Prompts from an app, such as Linear's synthetic "Work on …",
-are never told.
+last answer; the later ones, which no run answered yet, are told at once —
+except that when `-p` already gave the run its initial prompt on a
+never-answered session, the session's creation prompt (`createdAt <=
+session.createdAt`, such as Linear's delegation "Work on …") is skipped so
+it is not echoed or delivered twice, while any follow-up prompt sent after
+the session was created is still told. A run that reattaches to its own
+session after a reload tells none of those already there. Prompts from an
+app are never told.
 
 After that it learns of new prompts only through its webhook port, which
 it opens with `[linear] listen` (or `RIG_LINEAR_LISTEN`) and the secret

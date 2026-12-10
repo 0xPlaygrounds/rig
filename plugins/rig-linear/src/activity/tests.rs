@@ -119,7 +119,9 @@ fn secrets_straddling_truncation_cutoffs_are_scrubbed_before_cutting() {
     };
     let activities = reply.activities(&redactor);
     assert_eq!(activities.len(), 2);
+    assert!(!act.ephemeral());
     for activity in activities {
+        assert!(!activity.ephemeral());
         assert!(
             matches!(
                 &activity,
@@ -145,7 +147,7 @@ fn ephemerality_and_outcome_per_activity() {
     };
     for (activity, expected) in [
         (Activity::Passing("thinking".into()), (true, None)),
-        (action, (true, None)),
+        (action, (false, None)),
         (Activity::Note("note".into()), (false, None)),
         (question, (false, Some(NeedsInput))),
         (Activity::Response("done".into()), (false, Some(Done))),

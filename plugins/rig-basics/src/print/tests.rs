@@ -2084,6 +2084,26 @@ fn a_failed_one_shot_run_ends_with_exit_last_naming_its_error() {
     }
 }
 
+#[test]
+fn only_the_print_front_reports_a_nonblank_initial_prompt() {
+    for (argument, piped, supplied) in [
+        ("", &b"Work on ENG-1\n"[..], true),
+        ("Work on ENG-1", &b""[..], true),
+        (" ", &b" \n"[..], false),
+    ] {
+        let model = MockCompletionModel::from_stream_turns([reply("Done.")]);
+        let (app, lines) = one_shot(argument, None, &model, true, |app| {
+            app.insert_resource(PipedIn(Box::new(piped)));
+        });
+        assert_eq!(app.world().contains_resource::<InitialPrompt>(), supplied);
+        let exit = lines.of("exit").first().cloned().unwrap_or_default();
+        assert_eq!(at(&exit, "code"), if supplied { 0 } else { 2 }, "{exit}");
+    }
+
+    let headless = started("A different front's prompt", None, |_, _| {});
+    assert!(!headless.world().contains_resource::<InitialPrompt>());
+}
+
 /// A run refused before it starts, as for what was piped in, says why in
 /// its `exit` line, where a driver such as `helper` reads it.
 #[test]

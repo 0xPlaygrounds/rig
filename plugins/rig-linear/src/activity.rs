@@ -23,14 +23,13 @@ const ACTION_MOST: usize = 300;
 /// What stands for a secret in what is sent.
 const REDACTED: &str = "[REDACTED]";
 
-/// One agent activity sent to Linear. Only passing thoughts and actions are
+/// One agent activity sent to Linear. Only heartbeats (`Activity::Passing`) are
 /// ephemeral.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Activity {
     /// A thought that stays.
     Note(String),
-    /// A thought the next activity replaces, such as reasoning or a
-    /// heartbeat.
+    /// A thought the next activity replaces, such as a heartbeat.
     Passing(String),
     /// A question to the people watching, with the answers offered to pick
     /// from, if any.
@@ -44,7 +43,7 @@ pub(crate) enum Activity {
     Response(String),
     /// Why the run failed.
     Error(String),
-    /// A tool call, which the next activity replaces.
+    /// A tool call, which stays in the session trace.
     Action {
         /// A short verb, such as `Ran`.
         action: String,
@@ -58,7 +57,7 @@ pub(crate) enum Activity {
 impl Activity {
     /// Whether the next activity replaces this one.
     pub(crate) fn ephemeral(&self) -> bool {
-        matches!(self, Self::Passing(_) | Self::Action { .. })
+        matches!(self, Self::Passing(_))
     }
 
     /// The JSON Linear takes.
@@ -236,13 +235,13 @@ impl Reply {
         reply
     }
 
-    /// The activities it becomes: the reasoning as a passing thought, then
-    /// the text as a note, each scrubbed before it is cut short.
+    /// The activities it becomes: the reasoning and the text, each as a
+    /// lasting note scrubbed before it is cut short.
     pub(crate) fn activities(&self, redactor: &Redactor) -> Vec<Activity> {
         let mut activities = Vec::new();
         if !self.reasoning.is_empty() {
             let scrubbed = redactor.text(&self.reasoning);
-            activities.push(Activity::Passing(head(&scrubbed, NOTE_MOST)));
+            activities.push(Activity::Note(head(&scrubbed, NOTE_MOST)));
         }
         if !self.text.is_empty() {
             let scrubbed = redactor.text(&self.text);

@@ -83,6 +83,11 @@ pub const ANSWER: &str = "answer";
 /// The version of the JSON lines, `v` on every line both ways.
 pub const VERSION: u64 = 3;
 
+/// The print front has a nonblank initial prompt, after reading any piped input.
+/// Available at startup so another source of prompts can avoid delivering it again.
+#[derive(Resource)]
+pub struct InitialPrompt;
+
 /// What a print run writes to stdout after the answer, such as a todo
 /// list: spawn one and keep its `text` current. Sections follow the
 /// answer by `tag`, each after an empty line; an empty `text`, or Bevy's
@@ -336,6 +341,9 @@ impl Plugin for PrintPlugin {
         if let Some(mut run) = app.world_mut().get_resource_mut::<Run>() {
             run.interrupted = interrupted;
             run.unread = unread;
+            if run.prompt.is_some() {
+                app.insert_resource(InitialPrompt);
+            }
         }
     }
 }
