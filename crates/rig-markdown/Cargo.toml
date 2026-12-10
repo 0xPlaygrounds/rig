@@ -19,5 +19,10 @@ unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
 
 [dev-dependencies]
+divan = { workspace = true }
 # Generated words for the wrapping property test, from a fixed seed.
 fastrand = { workspace = true }
+
+[[bench]]
+name = "markdown"
+harness = false

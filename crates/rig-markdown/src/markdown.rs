@@ -129,6 +129,10 @@ pub fn render<H: Highlight>(
 /// Whether `text` as markdown has a table, so its lines depend on the
 /// width they are rendered at.
 pub fn has_table(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if !bytes.contains(&b'|') || !bytes.contains(&b'-') {
+        return false;
+    }
     Parser::new_ext(text, options()).any(|event| matches!(event, Event::Start(Tag::Table(_))))
 }
 
@@ -173,15 +177,25 @@ impl<H: Highlight> Writer<'_, H> {
 
     /// The indent of the current line: the quote depth and the list depth.
     fn prefix(&mut self) -> Vec<Span<'static>> {
-        let mut prefix = vec![Span::from("  ".repeat(self.alerts.len()))];
         let depth = self.lists.len();
+        let alerts = self.alerts.len();
+        if alerts == 0 && depth == 0 {
+            return Vec::new();
+        }
+        let mut prefix =
+            Vec::with_capacity(usize::from(alerts > 0) + if depth > 0 { 2 } else { 0 });
+        if alerts > 0 {
+            prefix.push(Span::from(crate::wrap::spaces(alerts * 2)));
+        }
         if depth > 0 {
             match self.item_marker.take() {
                 Some(marker) => {
-                    prefix.push(Span::from("  ".repeat(depth - 1)));
+                    if depth > 1 {
+                        prefix.push(Span::from(crate::wrap::spaces((depth - 1) * 2)));
+                    }
                     prefix.push(Span::from(marker).cyan());
                 }
-                None => prefix.push(Span::from("  ".repeat(depth))),
+                None => prefix.push(Span::from(crate::wrap::spaces(depth * 2))),
             }
         }
         prefix
@@ -201,9 +215,15 @@ impl<H: Highlight> Writer<'_, H> {
         if self.line.is_empty() {
             return;
         }
-        let mut spans = self.prefix();
-        spans.append(&mut self.line);
-        self.lines.push((Line::from(spans), Kind::Text));
+        if self.alerts.is_empty() && self.lists.is_empty() {
+            self.lines
+                .push((Line::from(std::mem::take(&mut self.line)), Kind::Text));
+            return;
+        }
+        let mut prefix = self.prefix();
+        prefix.reserve(self.line.len());
+        prefix.append(&mut self.line);
+        self.lines.push((Line::from(prefix), Kind::Text));
     }
 
     /// The spans being written: the current table cell's line, or the
@@ -227,7 +247,16 @@ impl<H: Highlight> Writer<'_, H> {
             code.push_str(text);
             return;
         }
-        self.push(Span::styled(text.to_owned(), self.style()));
+        let style = self.style();
+        if let Some(spans) = self.spans() {
+            if let Some(last) = spans.last_mut()
+                && last.style == style
+            {
+                last.content.to_mut().push_str(text);
+            } else {
+                spans.push(Span::styled(text.to_owned(), style));
+            }
+        }
     }
 
     /// Writes a code block's `code` on the code tint, each line kept, empty
@@ -238,15 +267,20 @@ impl<H: Highlight> Writer<'_, H> {
         let code = code.strip_suffix('\n').unwrap_or(code);
         let tint = self.palette.code;
         let first = self.prefix();
-        let mut rest = self.prefix();
-        rest.push(Span::from("  "));
-        let colored = match language {
-            "" => None,
-            language => self.highlight.block(code, language, &rest),
+        let rest_base = self.prefix();
+        let colored = if language.is_empty() {
+            None
+        } else {
+            let mut rest = rest_base.clone();
+            rest.push(Span::from("  "));
+            self.highlight.block(code, language, &rest)
         };
         let Some(colored) = colored else {
-            let prefixes = std::iter::once(first).chain(std::iter::repeat(self.prefix()));
-            for (line, mut spans) in code.split('\n').zip(prefixes) {
+            let mut first = Some(first);
+            for line in code.split('\n') {
+                let prefix = first.take().unwrap_or_else(|| rest_base.clone());
+                let mut spans = Vec::with_capacity(prefix.len() + 2);
+                spans.extend(prefix);
                 spans.push(Span::from("  "));
                 spans.push(Span::from(crate::code::untabbed(line)));
                 self.lines
@@ -292,7 +326,7 @@ impl<H: Highlight> Writer<'_, H> {
             Event::Rule => {
                 self.block();
                 // A hairline: blank cells underlined.
-                let rule = Line::from(" ".repeat(40)).dark_gray().underlined();
+                let rule = Line::from(crate::wrap::spaces(40)).dark_gray().underlined();
                 self.lines.push((rule, Kind::Text));
                 self.gap = true;
             }
@@ -496,11 +530,17 @@ impl<H: Highlight> Writer<'_, H> {
 
 /// Whether `html` is a line break: `<br>`, `<br/>` or `<br />`, in any case.
 fn is_break(html: &str) -> bool {
-    let tag: String = html
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '/')
-        .collect();
-    tag.eq_ignore_ascii_case("<br>")
+    let mut chars = html.chars().filter(|c| !c.is_whitespace() && *c != '/');
+    matches!(
+        (
+            chars.next(),
+            chars.next(),
+            chars.next(),
+            chars.next(),
+            chars.next()
+        ),
+        (Some('<'), Some('b' | 'B'), Some('r' | 'R'), Some('>'), None)
+    )
 }
 
 #[cfg(test)]

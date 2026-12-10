@@ -66,7 +66,21 @@ fn column(rows: &[Vec<Cell>], at: usize) -> impl Iterator<Item = &Cell> {
 
 /// The widest of `cell`'s lines, as drawn.
 fn cell_width(cell: &Cell) -> usize {
-    let width = |span: &Span<'static>| untabbed(&span.content).width();
+    let width = |span: &Span<'static>| {
+        let s = span.content.as_ref();
+        if !s.as_bytes().contains(&b'\t') {
+            s.width()
+        } else {
+            let mut total = 0;
+            for (idx, part) in s.split('\t').enumerate() {
+                if idx > 0 {
+                    total += 4;
+                }
+                total += part.width();
+            }
+            total
+        }
+    };
     let line = |spans: &Vec<Span<'static>>| spans.iter().map(width).sum();
     cell.iter().map(line).max().unwrap_or(0)
 }
@@ -117,7 +131,13 @@ fn fit(rows: &[Vec<Cell>], natural: &[usize], room: usize) -> Option<Vec<usize>>
 /// `cell`'s lines wrapped to `width`.
 fn wrapped(cell: Option<&Cell>, width: usize) -> Vec<Line<'static>> {
     let lines = cell.into_iter().flatten();
-    let rows = lines.flat_map(|spans| wrap(&Line::from(spans.clone()), width));
+    let rows = lines.flat_map(|spans| {
+        let borrowed: Vec<Span<'_>> = spans
+            .iter()
+            .map(|span| Span::styled(span.content.as_ref(), span.style))
+            .collect();
+        wrap(&Line::from(borrowed), width)
+    });
     rows.map(|(row, _)| row).collect()
 }
 
@@ -167,7 +187,7 @@ fn grid(
                 }
                 if column + 1 < widths.len() {
                     let used = line.map_or(0, Line::width);
-                    spans.push(Span::from(" ".repeat(width.saturating_sub(used))));
+                    spans.push(Span::from(crate::wrap::spaces(width.saturating_sub(used))));
                 }
             }
             lines.push(Line::from(spans));
@@ -213,7 +233,7 @@ fn records(
             let mut spans = prefixes.next().unwrap_or_default();
             if beside {
                 let value = wrapped(Some(cell), room - label_width - 2);
-                let pad = " ".repeat(label_width - label.width() + 2);
+                let pad = crate::wrap::spaces(label_width - label.width() + 2);
                 spans.push(Span::from(label).bold());
                 spans.push(Span::from(pad));
                 let mut value = value.into_iter();
@@ -221,7 +241,7 @@ fn records(
                 lines.push(Line::from(spans));
                 for line in value {
                     let mut spans = prefixes.next().unwrap_or_default();
-                    spans.push(Span::from(" ".repeat(label_width + 2)));
+                    spans.push(Span::from(crate::wrap::spaces(label_width + 2)));
                     spans.extend(line.spans);
                     lines.push(Line::from(spans));
                 }
