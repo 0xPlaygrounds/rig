@@ -1,6 +1,9 @@
-use serde::Deserialize;
 use serde::de::Deserializer;
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::sync::LazyLock;
 
 use crate::tool::decode::{Whole, whole};
@@ -142,9 +145,56 @@ pub fn canonical(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// Borrows a [`serde_json::Value`] and serializes object keys in
+/// lexicographic order without cloning or rebuilding the value tree.
+struct CanonicalRef<'a>(&'a serde_json::Value);
+
+impl Serialize for CanonicalRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            serde_json::Value::Object(map) => {
+                const INLINE: usize = 16;
+                let len = map.len();
+                if len <= 1 {
+                    let mut out = serializer.serialize_map(Some(len))?;
+                    for (key, value) in map {
+                        out.serialize_entry(key, &Self(value))?;
+                    }
+                    return out.end();
+                }
+                if len <= INLINE {
+                    let mut entries = [("", &serde_json::Value::Null); INLINE];
+                    for (slot, (key, value)) in entries.iter_mut().zip(map.iter()) {
+                        *slot = (key.as_str(), value);
+                    }
+                    let used = entries.get_mut(..len).unwrap_or(&mut []);
+                    used.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+                    let mut out = serializer.serialize_map(Some(len))?;
+                    for (key, value) in used.iter() {
+                        out.serialize_entry(key, &Self(value))?;
+                    }
+                    return out.end();
+                }
+                let mut entries: Vec<(&str, &serde_json::Value)> = map
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value))
+                    .collect();
+                entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+                let mut out = serializer.serialize_map(Some(len))?;
+                for (key, value) in entries {
+                    out.serialize_entry(key, &Self(value))?;
+                }
+                out.end()
+            }
+            serde_json::Value::Array(items) => serializer.collect_seq(items.iter().map(Self)),
+            other => other.serialize(serializer),
+        }
+    }
+}
+
 /// Renders [`canonical`] JSON compactly.
 pub fn to_canonical_string(value: &serde_json::Value) -> String {
-    canonical(value.clone()).to_string()
+    serde_json::to_string(&CanonicalRef(value)).unwrap_or_default()
 }
 
 /// Removes `key` from `map`, returning its value or `None` if absent.
@@ -392,6 +442,91 @@ pub fn is_whole_object(arguments: &str) -> bool {
         )
 }
 
+/// Compact snapshot of open JSON containers (`{` = 0 bit, `[` = 1 bit) up to
+/// 128 levels deep without heap allocation; deeper inputs spill to a `Vec`.
+#[derive(Clone)]
+enum StackSnap {
+    Inline { bits: u128, len: u8 },
+    Deep { bits: u128, overflow: Vec<u8> },
+}
+
+struct OpenContainers {
+    bits: u128,
+    len: u8,
+    overflow: Vec<u8>,
+}
+
+impl OpenContainers {
+    fn new() -> Self {
+        Self {
+            bits: 0,
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, container: u8) {
+        if self.overflow.is_empty() && self.len < 128 {
+            if container == b'[' {
+                self.bits |= 1_u128 << self.len;
+            } else {
+                self.bits &= !(1_u128 << self.len);
+            }
+            self.len += 1;
+        } else {
+            self.overflow.push(container);
+        }
+    }
+
+    fn pop(&mut self) {
+        if !self.overflow.is_empty() {
+            self.overflow.pop();
+        } else if self.len > 0 {
+            self.len -= 1;
+            self.bits &= !(1_u128 << self.len);
+        }
+    }
+
+    fn snapshot(&self) -> StackSnap {
+        if self.overflow.is_empty() {
+            StackSnap::Inline {
+                bits: self.bits,
+                len: self.len,
+            }
+        } else {
+            StackSnap::Deep {
+                bits: self.bits,
+                overflow: self.overflow.clone(),
+            }
+        }
+    }
+}
+
+impl StackSnap {
+    fn close_into(&self, candidate: &mut String) {
+        let (bits, inline_len) = match self {
+            Self::Inline { bits, len } => (*bits, *len),
+            Self::Deep { bits, overflow } => {
+                for &container in overflow.iter().rev() {
+                    candidate.push(if container == b'{' { '}' } else { ']' });
+                }
+                (*bits, 128)
+            }
+        };
+        for depth in (0..inline_len).rev() {
+            let is_array = ((bits >> depth) & 1) != 0;
+            candidate.push(if is_array { ']' } else { '}' });
+        }
+    }
+
+    fn depth(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => usize::from(*len),
+            Self::Deep { overflow, .. } => 128 + overflow.len(),
+        }
+    }
+}
+
 /// The longest object a cut-off JSON text `text` still states: open strings,
 /// arrays and objects are closed and a dangling key or separator dropped, as
 /// pi's streaming JSON parse does. `None` when no prefix states an object.
@@ -399,11 +534,17 @@ pub fn parse_partial_object(text: &str) -> Option<serde_json::Map<String, serde_
     // Bounds the work on a large cut-off input: the last valid cut is
     // almost always near its end.
     const MAX_ATTEMPTS: usize = 256;
-    let mut stack = Vec::new();
+    let mut stack = OpenContainers::new();
     let mut in_string = false;
     let mut escaped = false;
-    // Prefix lengths a value just ended at, with the containers open there.
-    let mut cuts: Vec<(usize, Vec<u8>, bool)> = Vec::new();
+    // Keep only the trailing `MAX_ATTEMPTS` cut points that `.rev().take(MAX_ATTEMPTS)` visits.
+    let mut cuts: VecDeque<(usize, StackSnap, bool)> = VecDeque::with_capacity(MAX_ATTEMPTS);
+    let mut record = |at: usize, stack: &OpenContainers, quote: bool| {
+        if cuts.len() == MAX_ATTEMPTS {
+            cuts.pop_front();
+        }
+        cuts.push_back((at, stack.snapshot(), quote));
+    };
     let bytes = text.as_bytes();
     for (at, byte) in bytes.iter().enumerate() {
         if in_string {
@@ -412,7 +553,7 @@ pub fn parse_partial_object(text: &str) -> Option<serde_json::Map<String, serde_
                 (false, b'\\') => escaped = true,
                 (false, b'"') => {
                     in_string = false;
-                    cuts.push((at + 1, stack.clone(), false));
+                    record(at + 1, &stack, false);
                 }
                 (false, _) => {}
             }
@@ -422,18 +563,18 @@ pub fn parse_partial_object(text: &str) -> Option<serde_json::Map<String, serde_
             b'"' => in_string = true,
             b'{' | b'[' => {
                 stack.push(*byte);
-                cuts.push((at + 1, stack.clone(), false));
+                record(at + 1, &stack, false);
             }
             b'}' | b']' => {
                 stack.pop();
-                cuts.push((at + 1, stack.clone(), false));
+                record(at + 1, &stack, false);
             }
             b if b.is_ascii_alphanumeric() || *b == b'.' || *b == b'-' || *b == b'+' => {
                 let next = bytes.get(at + 1).copied();
                 if !next.is_some_and(|n| {
                     n.is_ascii_alphanumeric() || n == b'.' || n == b'-' || n == b'+'
                 }) {
-                    cuts.push((at + 1, stack.clone(), false));
+                    record(at + 1, &stack, false);
                 }
             }
             _ => {}
@@ -441,24 +582,31 @@ pub fn parse_partial_object(text: &str) -> Option<serde_json::Map<String, serde_
     }
     if in_string {
         let at = text.len() - usize::from(escaped);
-        cuts.push((at, stack.clone(), true));
+        record(at, &stack, true);
     }
-    cuts.iter()
-        .rev()
-        .take(MAX_ATTEMPTS)
-        .find_map(|(at, open, quote)| {
-            let mut candidate = text.get(..*at)?.to_owned();
-            if *quote {
-                candidate.push('"');
-            }
-            for container in open.iter().rev() {
-                candidate.push(if *container == b'{' { '}' } else { ']' });
-            }
-            match serde_json::from_str(&candidate) {
-                Ok(serde_json::Value::Object(object)) => Some(object),
-                _ => None,
-            }
-        })
+    let mut candidate = String::with_capacity(text.len() + 16);
+    cuts.iter().rev().find_map(|(at, open, quote)| {
+        let prefix = text.get(..*at)?;
+        candidate.clear();
+        candidate.reserve(prefix.len() + usize::from(*quote) + open.depth());
+        candidate.push_str(prefix);
+        if *quote {
+            candidate.push('"');
+        }
+        open.close_into(&mut candidate);
+        match serde_json::from_str(&candidate) {
+            Ok(serde_json::Value::Object(object)) => Some(object),
+            _ => None,
+        }
+    })
+}
+
+/// Whether `text`'s last non-whitespace byte can end a valid RFC 8259 JSON value.
+fn can_be_complete_json(text: &str) -> bool {
+    matches!(
+        text.trim_end().as_bytes().last(),
+        Some(b'}' | b']' | b'"' | b'e' | b'l' | b'0'..=b'9')
+    )
 }
 
 /// The best object a tool call's argument text states so far, for showing a
@@ -482,11 +630,19 @@ pub fn parse_partial_arguments(text: &str) -> serde_json::Map<String, serde_json
     if text.trim().is_empty() {
         return serde_json::Map::new();
     }
+    if can_be_complete_json(text)
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(text)
+    {
+        return match value {
+            serde_json::Value::Object(object) => object,
+            _ => serde_json::Map::new(),
+        };
+    }
     let repaired = repair_json(text);
-    let complete = serde_json::from_str(text)
-        .ok()
-        .or_else(|| serde_json::from_str(&repaired).ok());
-    if let Some(value) = complete {
+    if matches!(repaired, Cow::Owned(_))
+        && can_be_complete_json(&repaired)
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&repaired)
+    {
         return match value {
             serde_json::Value::Object(object) => object,
             _ => serde_json::Map::new(),
@@ -494,17 +650,65 @@ pub fn parse_partial_arguments(text: &str) -> serde_json::Map<String, serde_json
     }
     let cut = without_partial_escape(&repaired);
     parse_partial_object(cut)
-        .or_else(|| parse_partial_object(text))
+        .or_else(|| (cut != text).then(|| parse_partial_object(text)).flatten())
         .unwrap_or_default()
 }
 
 /// `text` with raw control characters inside strings escaped and each
 /// backslash that starts no valid escape doubled, as models sometimes write
-/// them.
-fn repair_json(text: &str) -> String {
-    let mut repaired = String::with_capacity(text.len());
+/// them. Borrows `text` without allocating when no repair is needed.
+fn repair_json(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
     let mut in_string = false;
-    let mut chars = text.chars().peekable();
+    let mut i = 0;
+    let mut needs_repair_at = None;
+    while let Some(&b) = bytes.get(i) {
+        if !in_string {
+            if b == b'"' {
+                in_string = true;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_string = false;
+                i += 1;
+            }
+            b'\\' => match bytes.get(i + 1) {
+                Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' | b'u') => {
+                    i += 2;
+                }
+                // A trailing backslash may begin an escape the next fragment ends.
+                None => i += 1,
+                Some(_) => {
+                    needs_repair_at = Some(i);
+                    break;
+                }
+            },
+            0x00..=0x1f | 0x7f => {
+                needs_repair_at = Some(i);
+                break;
+            }
+            0xc2 if bytes
+                .get(i + 1)
+                .is_some_and(|next| (0x80..=0x9f).contains(next)) =>
+            {
+                needs_repair_at = Some(i);
+                break;
+            }
+            _ => i += 1,
+        }
+    }
+    let Some(start) = needs_repair_at else {
+        return Cow::Borrowed(text);
+    };
+    let mut repaired = String::with_capacity(text.len() + 8);
+    if let Some(prefix) = text.get(..start) {
+        repaired.push_str(prefix);
+    }
+    let mut in_string = true;
+    let mut chars = text.get(start..).unwrap_or_default().chars().peekable();
     while let Some(c) = chars.next() {
         if !in_string {
             in_string = c == '"';
@@ -538,7 +742,7 @@ fn repair_json(text: &str) -> String {
             c => repaired.push(c),
         }
     }
-    repaired
+    Cow::Owned(repaired)
 }
 
 /// `text` without a `\u` escape its end cuts short, which would otherwise
@@ -594,7 +798,7 @@ where
     T: serde::de::DeserializeOwned,
     D: Deserializer<'de>,
 {
-    if !deserializer.is_human_readable() {
+    if !deserializer.is_human_readable() || !holds_literals() {
         return T::deserialize(deserializer);
     }
     T::deserialize(serde_json::Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
@@ -625,7 +829,7 @@ pub fn from_value_seed<S, V>(seed: S, value: &serde_json::Value) -> serde_json::
 where
     S: for<'de> serde::de::DeserializeSeed<'de, Value = V>,
 {
-    if !holds_wide_integer(value) {
+    if !holds_literals() || !holds_wide_integer(value) {
         return seed.deserialize(value);
     }
     let text = value.to_string();
@@ -718,7 +922,7 @@ impl Lenient for serde_json::Value {
     }
 
     fn at(&self, pointer: &str) -> Option<&serde_json::Value> {
-        pointer_zero_alloc(self, pointer).filter(|value| !value.is_null())
+        resolve_pointer(self, pointer).filter(|value| !value.is_null())
     }
 
     fn as_u64_lenient(&self) -> Option<u64> {
@@ -733,35 +937,62 @@ impl Lenient for serde_json::Value {
     }
 }
 
-/// RFC 6901 JSON Pointer lookup matching [`serde_json::Value::pointer`] without
-/// allocating per path segment when no `~` escape is present.
-fn pointer_zero_alloc<'a>(
-    root: &'a serde_json::Value,
+/// Resolves an RFC 6901 JSON Pointer without per-segment `String` allocations
+/// in the common unescaped case.
+fn resolve_pointer<'a>(
+    mut target: &'a serde_json::Value,
     pointer: &str,
 ) -> Option<&'a serde_json::Value> {
     if pointer.is_empty() {
-        return Some(root);
+        return Some(target);
     }
     let rest = pointer.strip_prefix('/')?;
-    let mut target = root;
     for token in rest.split('/') {
-        let key: std::borrow::Cow<'_, str> = if token.contains('~') {
-            std::borrow::Cow::Owned(token.replace("~1", "/").replace("~0", "~"))
-        } else {
-            std::borrow::Cow::Borrowed(token)
-        };
         target = match target {
-            serde_json::Value::Object(map) => map.get(key.as_ref())?,
-            serde_json::Value::Array(list) => {
-                let s = key.as_ref();
-                if s.starts_with('+') || (s.starts_with('0') && s.len() != 1) {
-                    return None;
+            serde_json::Value::Object(map) => {
+                if token.contains('~') {
+                    let unescaped = unescape_pointer_token(token);
+                    map.get(unescaped.as_str())?
+                } else {
+                    map.get(token)?
                 }
-                let index = s.parse::<usize>().ok()?;
+            }
+            serde_json::Value::Array(list) => {
+                let index = parse_pointer_index(token)?;
                 list.get(index)?
             }
             _ => return None,
         };
     }
     Some(target)
+}
+
+fn parse_pointer_index(token: &str) -> Option<usize> {
+    if token.starts_with('+') || (token.len() > 1 && token.starts_with('0')) {
+        return None;
+    }
+    token.parse::<usize>().ok()
+}
+
+fn unescape_pointer_token(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    let mut rest = token;
+    while let Some(tilde) = rest.find('~') {
+        if let Some(before) = rest.get(..tilde) {
+            out.push_str(before);
+        }
+        let after = rest.get(tilde + 1..).unwrap_or_default();
+        if let Some(tail) = after.strip_prefix('1') {
+            out.push('/');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix('0') {
+            out.push('~');
+            rest = tail;
+        } else {
+            out.push('~');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }

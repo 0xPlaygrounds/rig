@@ -783,3 +783,122 @@ fn redact_streamed_bound(bencher: divan::Bencher) {
         total + streamed.finish().len()
     });
 }
+
+#[divan::bench]
+fn json_partial_args_8k(bencher: divan::Bencher) {
+    let mut text = String::from(r#"{"path":"src/main.rs","edits":["#);
+    for i in 0..80 {
+        if i > 0 {
+            text.push(',');
+        }
+        text.push_str(&format!(
+            r#"{{"line":{i},"old":"let x_{i} = foo({i});","new":"let x_{i} = bar({i}, true);"}}"#
+        ));
+    }
+    text.push_str(r#"],"content":"partial trailing text that has not closed yet"#);
+    bencher.bench_local(|| rig_core::json_utils::parse_partial_arguments(divan::black_box(&text)));
+}
+#[divan::bench]
+fn json_partial_args_complete_8k(bencher: divan::Bencher) {
+    let mut text = String::from(r#"{"path":"src/main.rs","edits":["#);
+    for i in 0..80 {
+        if i > 0 {
+            text.push(',');
+        }
+        text.push_str(&format!(
+            r#"{{"line":{i},"old":"let x_{i} = foo({i});","new":"let x_{i} = bar({i}, true);"}}"#
+        ));
+    }
+    text.push_str(r#"],"summary":"all edits complete"}"#);
+    bencher.bench_local(|| rig_core::json_utils::parse_partial_arguments(divan::black_box(&text)));
+}
+#[divan::bench]
+fn json_to_canonical_string_nested(bencher: divan::Bencher) {
+    let items: Vec<serde_json::Value> = (0..30)
+        .map(|i| {
+            json!({
+                "z_flag": i % 2 == 0,
+                "m_id": format!("item-{i}"),
+                "a_score": i * 3,
+                "nested": {
+                    "zebra": "last",
+                    "alpha": [1, 2, 3, i],
+                    "middle": { "b": true, "a": null }
+                }
+            })
+        })
+        .collect();
+    let value = json!({
+        "version": 2,
+        "tools": items,
+        "config": { "temperature": 0.2, "max_tokens": 4096, "active": true }
+    });
+    bencher.bench_local(|| rig_core::json_utils::to_canonical_string(divan::black_box(&value)));
+}
+#[divan::bench]
+fn json_lenient_at_500(bencher: divan::Bencher) {
+    use rig_core::json_utils::Lenient as _;
+    let reply = json!({
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": [{ "text": "hello world" }]
+            },
+            "finishReason": "STOP"
+        }],
+        "usageMetadata": {
+            "promptTokenCount": 120,
+            "candidatesTokenCount": 42
+        }
+    });
+    bencher.bench_local(|| {
+        let mut total = 0usize;
+        for _ in 0..500 {
+            if let Some(v) = divan::black_box(&reply).at("/candidates/0/content/parts/0/text") {
+                total += v.as_str().map_or(0, str::len);
+            }
+            if let Some(v) = divan::black_box(&reply).at("/usageMetadata/promptTokenCount") {
+                total += v.as_u64_lenient().unwrap_or(0) as usize;
+            }
+        }
+        total
+    });
+}
+#[divan::bench]
+fn json_from_value_nested(bencher: divan::Bencher) {
+    #[derive(serde::Deserialize)]
+    struct Item {
+        id: String,
+        score: i64,
+        tags: Vec<String>,
+        active: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct Payload {
+        items: Vec<Item>,
+    }
+    let items: Vec<serde_json::Value> = (0..50)
+        .map(|i| {
+            json!({
+                "id": format!("doc-{i}"),
+                "score": i,
+                "tags": ["alpha", "beta", "gamma"],
+                "active": i % 2 == 0
+            })
+        })
+        .collect();
+    let value = json!({ "items": items });
+    bencher.bench_local(|| {
+        let parsed: Payload = or_exit(
+            rig_core::json_utils::from_value(divan::black_box(&value)),
+            "from_value",
+        );
+        parsed
+            .items
+            .iter()
+            .map(|item| {
+                item.id.len() + item.tags.len() + usize::from(item.active) + item.score as usize
+            })
+            .sum::<usize>()
+    });
+}

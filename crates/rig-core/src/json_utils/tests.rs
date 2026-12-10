@@ -272,3 +272,50 @@ fn object_completeness_tracks_streamed_fragments() {
     tracker.reset(r#"{"ok":true}"#);
     assert!(tracker.is_candidate());
 }
+
+#[test]
+fn lenient_at_matches_rfc6901_pointer_edge_cases() {
+    use serde_json::json;
+    let doc = json!({
+        "a/b": 1,
+        "m~n": 2,
+        "~1": 3,
+        "~/": 4,
+        "": 5,
+        "arr": [10, 20, null],
+        "nested": { "null": null }
+    });
+    for ptr in [
+        "",
+        "/a~1b",
+        "/m~0n",
+        "/~01",
+        "/~~1",
+        "/",
+        "/arr/0",
+        "/arr/1",
+        "/arr/01",
+        "/arr/+0",
+        "/arr/2",
+        "/arr/-",
+        "/nested/null",
+        "no-leading-slash",
+    ] {
+        let expected = doc.pointer(ptr).filter(|v| !v.is_null());
+        assert_eq!(doc.at(ptr), expected, "pointer {ptr:?}");
+    }
+}
+
+#[test]
+fn to_canonical_string_matches_canonical_value() {
+    use serde_json::json;
+    let mut big = serde_json::Map::new();
+    for i in (0..25).rev() {
+        big.insert(format!("k{i:02}"), json!({ "z": i, "a": [i, null, true] }));
+    }
+    let value = serde_json::Value::Object(big);
+    assert_eq!(
+        to_canonical_string(&value),
+        canonical(value.clone()).to_string()
+    );
+}
