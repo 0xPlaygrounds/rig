@@ -1342,7 +1342,7 @@ fn webhook_session_with_print_initializes_empty_plan_skips_creation_prompt_and_s
         })
     });
     let mut cli = invoked(&[(SESSION_FLAG, SESSION_ID)]);
-    cli.args.print = Some("Diagnose the Linear issue ENG-1".to_owned());
+    cli.args.print = Some(String::new());
     cli.args.model = Some("gcp.gemini/gemini-4-neon".to_owned());
     let mut app = App::new();
     app.insert_resource(Settings::from_toml(&format!(
@@ -1351,6 +1351,7 @@ fn webhook_session_with_print_initializes_empty_plan_skips_creation_prompt_and_s
     )))
     .insert_resource(Secrets::from_iter([(TOKEN_SECRET, "lin_api_key")]))
     .insert_resource(cli)
+    .insert_resource(InitialPrompt)
     .insert_resource(TokioRuntime(runtime.handle().clone()))
     .init_resource::<Delivered>()
     .add_message::<EffectRecorded>()
