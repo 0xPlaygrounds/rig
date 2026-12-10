@@ -83,7 +83,7 @@ pub const ANSWER: &str = "answer";
 /// The version of the JSON lines, `v` on every line both ways.
 pub const VERSION: u64 = 3;
 
-/// A headless run has a nonblank initial prompt, after reading any piped input.
+/// The print front has a nonblank initial prompt, after reading any piped input.
 /// Available at startup so another source of prompts can avoid delivering it again.
 #[derive(Resource)]
 pub struct InitialPrompt;
@@ -341,6 +341,9 @@ impl Plugin for PrintPlugin {
         if let Some(mut run) = app.world_mut().get_resource_mut::<Run>() {
             run.interrupted = interrupted;
             run.unread = unread;
+            if run.prompt.is_some() {
+                app.insert_resource(InitialPrompt);
+            }
         }
     }
 }
@@ -536,12 +539,8 @@ impl AppHeadlessExt for App {
         let model = invoked.is_some_and(|invoked| invoked.args.model.is_some());
         let world = self.world_mut();
         let kept = world.query::<&KeepRunning>().iter(world).next().is_some();
-        let prompt = prompt.filter(|prompt| !prompt.trim().is_empty());
-        if prompt.is_some() {
-            self.insert_resource(InitialPrompt);
-        }
         self.insert_resource(Run {
-            prompt,
+            prompt: prompt.filter(|prompt| !prompt.trim().is_empty()),
             model,
             kept,
             ..Run::default()

@@ -2085,7 +2085,7 @@ fn a_failed_one_shot_run_ends_with_exit_last_naming_its_error() {
 }
 
 #[test]
-fn initial_prompt_includes_stdin_and_ignores_blank_input() {
+fn only_the_print_front_reports_a_nonblank_initial_prompt() {
     for (argument, piped, supplied) in [
         ("", &b"Work on ENG-1\n"[..], true),
         ("Work on ENG-1", &b""[..], true),
@@ -2099,6 +2099,9 @@ fn initial_prompt_includes_stdin_and_ignores_blank_input() {
         let exit = lines.of("exit").first().cloned().unwrap_or_default();
         assert_eq!(at(&exit, "code"), if supplied { 0 } else { 2 }, "{exit}");
     }
+
+    let headless = started("A different front's prompt", None, |_, _| {});
+    assert!(!headless.world().contains_resource::<InitialPrompt>());
 }
 
 /// A run refused before it starts, as for what was piped in, says why in
