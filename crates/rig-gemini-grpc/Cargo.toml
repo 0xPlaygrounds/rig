@@ -29,8 +29,13 @@ protoc-bin-vendored = "3"
 [dev-dependencies]
 rig-history-conformance = { path = "../../test-support/rig-history-conformance" }
 anyhow = { workspace = true }
+divan = { workspace = true }
 rig-agent.workspace = true
 rig-core = { path = "../rig-core", version = "0.47.2", default-features = false, features = [
     "test-utils",
 ] }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
+
+[[bench]]
+name = "rest"
+harness = false
