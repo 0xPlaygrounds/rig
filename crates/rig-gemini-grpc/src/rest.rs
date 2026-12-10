@@ -88,7 +88,7 @@ pub trait Rest: prost::Message + Default {
 }
 
 macro_rules! rest_messages {
-    ($($message:ident),+ $(,)?) => {
+    ($($message:ident $(=> $fast:ident)?),+ $(,)?) => {
         $(impl Rest for proto::$message {
             const NAME: &'static str =
                 concat!("google.ai.generativelanguage.v1beta.", stringify!($message));
@@ -98,41 +98,31 @@ macro_rules! rest_messages {
                     DESCRIPTORS
                         .as_ref()
                         .ok()
-                        .and_then(|pool| pool.get_message_by_name(
-                            concat!("google.ai.generativelanguage.v1beta.", stringify!($message))
-                        ))
+                        .and_then(|pool| {
+                            pool.get_message_by_name(concat!(
+                                "google.ai.generativelanguage.v1beta.",
+                                stringify!($message)
+                            ))
+                        })
                 });
                 DESCRIPTOR
                     .as_ref()
                     .cloned()
                     .ok_or(TranscodeError::Descriptor(Self::NAME))
             }
+
+            $(fn fast_to_rest(&self) -> Option<Value> {
+                $fast(self).map(Value::Object)
+            })?
         })+
     };
 }
 
-rest_messages!(Content, GenerateContentRequest);
-
-impl Rest for proto::GenerateContentResponse {
-    const NAME: &'static str = "google.ai.generativelanguage.v1beta.GenerateContentResponse";
-
-    fn descriptor() -> Result<MessageDescriptor, TranscodeError> {
-        static DESCRIPTOR: LazyLock<Option<MessageDescriptor>> = LazyLock::new(|| {
-            DESCRIPTORS
-                .as_ref()
-                .ok()
-                .and_then(|pool| pool.get_message_by_name(proto::GenerateContentResponse::NAME))
-        });
-        DESCRIPTOR
-            .as_ref()
-            .cloned()
-            .ok_or(TranscodeError::Descriptor(Self::NAME))
-    }
-
-    fn fast_to_rest(&self) -> Option<Value> {
-        direct_response_to_map(self).map(Value::Object)
-    }
-}
+rest_messages!(
+    Content,
+    GenerateContentRequest,
+    GenerateContentResponse => direct_response_to_map,
+);
 
 /// `message` as its REST JSON. A value of an enum the proto does not list
 /// is spelled as its number, as proto3 JSON spells it. A whole-number

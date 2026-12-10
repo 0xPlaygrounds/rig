@@ -227,6 +227,14 @@ pub(super) fn all() -> Vec<Check> {
                     "--bench",
                     "session",
                 ]),
+                cargo(&[
+                    "check",
+                    "--locked",
+                    "-p",
+                    "rig-gemini-grpc",
+                    "--bench",
+                    "rest",
+                ]),
                 cargo(&["check", "--locked", "-p", "rig-tools", "--bench", "tools"]),
                 cargo(&[
                     "check",
