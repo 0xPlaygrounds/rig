@@ -21,6 +21,98 @@ use super::wire::Chat;
 
 type Policy = OptionPolicy<Chat>;
 
+/// Parsed OpenAI model identifier for catalog-absent fallbacks, parsed once
+/// from the last `/`-separated segment.
+#[derive(Clone, Copy)]
+struct OpenAiName<'a> {
+    name: &'a str,
+    version: Option<(u32, u32)>,
+    reasons_by_name: bool,
+    o_series: bool,
+    pro: bool,
+}
+
+impl<'a> OpenAiName<'a> {
+    fn parse(model: &'a str) -> Self {
+        let name = model.rsplit('/').next().unwrap_or(model);
+        let (version, single_digit_gpt_5_plus) = parse_gpt(name);
+        let o_series = matches!(
+            name.as_bytes(),
+            [b'o', b'0'..=b'9'] | [b'o', b'0'..=b'9', b'-' | b'0'..=b'9', ..]
+        );
+        let pro = name.ends_with("-pro") || name.contains("-pro-");
+        Self {
+            name,
+            version,
+            reasons_by_name: single_digit_gpt_5_plus || o_series,
+            o_series,
+            pro,
+        }
+    }
+
+    /// Whether `self` reasons by its id alone: `Some(true)` for a single-digit
+    /// GPT major of 5 or more and the o-series, `Some(false)` for any other
+    /// numbered GPT, `None` for an id that names neither.
+    fn reasons(self) -> Option<bool> {
+        if self.reasons_by_name {
+            Some(true)
+        } else {
+            self.version.map(|_| false)
+        }
+    }
+
+    /// Whether an unlisted model can turn reasoning off on Chat or Responses:
+    /// non-reasoning and unknown ids always can; o-series, `-pro`, GPT-5.0,
+    /// GPT-6 Astra, GPT-6.1 Sol, and GPT-6.2 cannot.
+    fn can_disable(self) -> bool {
+        if self.reasons() != Some(true) {
+            return true;
+        }
+        let gpt6_always_on = [
+            super::completion::GPT_6_ASTRA,
+            super::completion::GPT_6_1_SOL,
+            super::completion::GPT_6_2_ASTRA,
+            super::completion::GPT_6_2_SOL,
+        ]
+        .iter()
+        .any(|prefix| self.name.starts_with(prefix));
+        !(self.o_series || self.pro || self.version == Some((5, 0)) || gpt6_always_on)
+    }
+
+    fn caches_by_options(self) -> bool {
+        self.version.is_some_and(|version| version >= (5, 6))
+    }
+}
+
+/// Parses `gpt-<major>[.<minor>]` in one pass, returning `(version, single_digit_gpt_5_plus)`.
+fn parse_gpt(name: &str) -> (Option<(u32, u32)>, bool) {
+    let Some(rest) = name.strip_prefix("gpt-") else {
+        return (None, false);
+    };
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let Some(major) = rest.get(..end).and_then(|s| s.parse::<u32>().ok()) else {
+        return (None, false);
+    };
+    let single_digit_sep = end == 1
+        && rest
+            .as_bytes()
+            .get(1)
+            .is_none_or(|b| matches!(b, b'.' | b'-'));
+    let minor = rest
+        .get(end..)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(|rest| {
+            let mend = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            rest.get(..mend)?.parse().ok()
+        })
+        .unwrap_or(0);
+    (Some((major, minor)), single_digit_sep && major >= 5)
+}
+
 /// The catalog entry of OpenAI's `model`, read past a `vendor/` prefix and
 /// a dated snapshot suffix. `None` for a model the catalog does not list (an
 /// Azure deployment name, a fine-tune).
@@ -29,118 +121,49 @@ pub(crate) fn openai_spec<'f>(facts: &'f ModelFacts, model: &str) -> Option<&'f 
     facts.for_model(super::wire::OPENAI.name, name)
 }
 
-/// Whether OpenAI's `model` reasons, as its catalog entry says. For a model
-/// the catalog does not list, by its id: `Some(true)` for GPT-5 and later
-/// and the o-series (see [`named_reasoning`]), `Some(false)` for an earlier
-/// numbered GPT, `None` for an id that names neither (an Azure deployment
-/// name, a fine-tune).
+/// Whether OpenAI's `model` reasons, as its catalog entry says, else by its
+/// id ([`OpenAiName::reasons`]).
 pub(crate) fn reasons(facts: &ModelFacts, model: &str) -> Option<bool> {
-    match openai_spec(facts, model) {
+    openai_reasons(openai_spec(facts, model), OpenAiName::parse(model))
+}
+
+fn openai_reasons(spec: Option<&ModelSpec>, parsed: OpenAiName<'_>) -> Option<bool> {
+    match spec {
         Some(spec) => Some(spec.reasoning.supported()),
-        None => named_reasons(model),
+        None => parsed.reasons(),
     }
 }
 
-/// Whether `model` reasons by its id alone: `Some(true)` for a single-digit
-/// GPT major of 5 or more and the o-series, `Some(false)` for any other
-/// numbered GPT, `None` for an id that names neither.
-fn named_reasons(model: &str) -> Option<bool> {
-    match named_reasoning(model) {
-        true => Some(true),
-        false => gpt_version(model).map(|_| false),
+/// `top_p` on OpenAI's Chat Completions and Responses: the catalog's
+/// sampling rule, or a model id's generation rule when the catalog has no
+/// rule for it.
+fn openai_top_p(
+    spec: Option<&ModelSpec>,
+    parsed: OpenAiName<'_>,
+    top_p: f64,
+    reasoning: Option<&Reasoning>,
+) -> Mapping {
+    let reasoning_off = matches!(reasoning, Some(Reasoning::Off));
+    if let Some(spec) = spec
+        && let Some(sampling) = spec.sampling
+    {
+        return match sampling {
+            Sampling::Any => send("top_p", top_p),
+            Sampling::Never => Mapping::unsupported("this model takes no sampling parameters"),
+            Sampling::ReasoningOff if reasoning_off || !spec.reasons_by_default() => {
+                send("top_p", top_p)
+            }
+            Sampling::ReasoningOff => {
+                Mapping::unsupported("a reasoning model takes `top_p` only at effort `none`")
+            }
+        };
     }
-}
-
-/// The GPT generation `model` names (`gpt-5.5-pro` is `(5, 5)`, `gpt-6-sol`
-/// is `(6, 0)`), read past a `vendor/` prefix. `None` for a model that is
-/// not a numbered GPT. The rules for an id the catalog does not list read
-/// it.
-fn gpt_version(model: &str) -> Option<(u32, u32)> {
-    let model = model.rsplit('/').next().unwrap_or(model);
-    let rest = model.strip_prefix("gpt-")?;
-    let major_end = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(rest.len());
-    let major = rest.get(..major_end)?.parse().ok()?;
-    let minor = rest
-        .get(major_end..)
-        .and_then(|rest| rest.strip_prefix('.'))
-        .map(|rest| {
-            let end = rest
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(rest.len());
-            rest.get(..end)
-                .and_then(|minor| minor.parse().ok())
-                .unwrap_or(0)
-        })
-        .unwrap_or(0);
-    Some((major, minor))
-}
-
-/// Whether `model`'s id names an OpenAI reasoning model: a single-digit GPT
-/// major version of 5 or more, or `o` and a digit (`o3`, `o4-mini`). The
-/// fallback for an id the catalog does not list, such as a `-codex` or
-/// `-deep-research` variant.
-fn named_reasoning(model: &str) -> bool {
-    let name = model.rsplit('/').next().unwrap_or(model);
-    let gpt = name
-        .strip_prefix("gpt-")
-        .and_then(|rest| rest.split(['.', '-']).next())
-        .filter(|major| major.len() == 1)
-        .and_then(|major| major.parse::<u32>().ok())
-        .is_some_and(|major| major >= 5);
-    gpt || named_o_series(name)
-}
-
-/// Whether `name` is `o` and a digit, then its end, a digit or a hyphen.
-fn named_o_series(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars.next() == Some('o')
-        && chars.next().is_some_and(|digit| digit.is_ascii_digit())
-        && chars
-            .next()
-            .is_none_or(|next| next == '-' || next.is_ascii_digit())
-}
-
-/// Whether a reasoning model the catalog does not list can turn reasoning
-/// off, by its id: not the o-series, a `-pro` model or GPT-5 itself (`gpt-5`
-/// and its `gpt-5-*` variants), which take no effort `none`.
-fn named_can_disable(model: &str) -> bool {
-    let name = model.rsplit('/').next().unwrap_or(model);
-    let gpt_5_0 = name == "gpt-5" || name.starts_with("gpt-5-");
-    let pro = name.ends_with("-pro") || name.contains("-pro-");
-    !(named_o_series(name) || pro || gpt_5_0)
-}
-
-/// Whether a model the catalog does not list can turn reasoning off on
-/// Responses, by its id: not the o-series, a `-pro` model, GPT-5 itself
-/// (`gpt-5` and its `gpt-5-*` variants), GPT-6 Astra, GPT-6.1 Sol or
-/// GPT-6.2, whether or not its id names a reasoning model.
-fn named_responses_can_disable(model: &str) -> bool {
-    let name = model.rsplit('/').next().unwrap_or(model);
-    let o_series = named_reasons(model) == Some(true) && gpt_version(model).is_none();
-    let pro = name.ends_with("-pro") || name.contains("-pro-");
-    !(o_series
-        || pro
-        || gpt_version(model) == Some((5, 0))
-        || name.starts_with(super::completion::GPT_6_ASTRA)
-        || name.starts_with(super::completion::GPT_6_1_SOL)
-        || name.starts_with(super::completion::GPT_6_2_ASTRA)
-        || name.starts_with(super::completion::GPT_6_2_SOL))
-}
-
-/// `top_p` on Responses for a model whose catalog entry gives no sampling
-/// rule (or that the catalog does not list), by its id: a model that does
-/// not reason by its name takes it; the o-series, `-pro` models and GPT-5
-/// take none; GPT-5.5 takes none, since OpenAI rejects it with no effort
-/// set; the rest take it only at effort `none`.
-fn named_top_p(model: &str, top_p: f64, reasoning_off: bool) -> Mapping {
-    match named_reasons(model) {
+    match openai_reasons(spec, parsed) {
         Some(false) | None => send("top_p", top_p),
-        Some(true) if !named_responses_can_disable(model) => {
+        Some(true) if off_refusal(spec, parsed).is_some() => {
             Mapping::unsupported("this model takes no sampling parameters")
         }
-        Some(true) if gpt_version(model) == Some((5, 5)) => {
+        Some(true) if parsed.version == Some((5, 5)) => {
             Mapping::unsupported("GPT-5.5 rejects `top_p`")
         }
         Some(true) if reasoning_off => send("top_p", top_p),
@@ -148,113 +171,67 @@ fn named_top_p(model: &str, top_p: f64, reasoning_off: bool) -> Mapping {
     }
 }
 
-/// `top_p` on OpenAI's Chat Completions and Responses, by the sampling
-/// rule of the model's catalog entry, the one [`ModelSpec::refusals`]
-/// applies. A model whose entry gives no rule, or that the catalog does
-/// not list, goes by its id ([`named_top_p`]), with reasoning off when
-/// `reasoning` is `Off` or, with no `reasoning` set, when the entry says
-/// the model can turn reasoning off and names no default effort.
-fn openai_top_p(
-    facts: &ModelFacts,
-    model: &str,
-    top_p: f64,
-    reasoning: Option<&Reasoning>,
-) -> Mapping {
-    let spec = openai_spec(facts, model);
-    if let Some(spec) = spec.filter(|spec| spec.sampling.is_some()) {
-        return spec
-            .sampling_refusal("top_p", spec.reasons_with(reasoning))
-            .map_or_else(|| send("top_p", top_p), Mapping::unsupported);
-    }
-    let reasoning_off = match reasoning {
-        Some(reasoning) => matches!(reasoning, Reasoning::Off),
-        None => spec.is_some_and(|spec| {
-            spec.reasoning.can_disable() == Some(true) && spec.reasoning.default_effort().is_none()
-        }),
-    };
-    match spec {
-        Some(spec) if !spec.reasoning.supported() => send("top_p", top_p),
-        _ => named_top_p(model, top_p, reasoning_off),
-    }
-}
-
 /// `stop` on OpenAI's Chat Completions: at most 4 sequences, and none on a
 /// reasoning model (the o-series and the GPT-5 family), at any effort.
-fn openai_stop(facts: &ModelFacts, model: &str, stop: &[String]) -> Mapping {
-    match reasons(facts, model) {
+fn openai_stop(reasons: Option<bool>, stop: &[String]) -> Mapping {
+    match reasons {
         Some(true) => Mapping::unsupported("an OpenAI reasoning model takes no `stop`"),
-        _ => stop_list(stop, Some(4)),
+        Some(false) | None => stop_list(stop, Some(4)),
     }
 }
 
-/// `verbosity` on OpenAI's Chat Completions and Responses, sent by `send`.
-/// A model that does not reason takes only `medium`, its default, so
-/// `Medium` sends nothing there and the other levels are refused.
-fn openai_verbosity(
-    facts: &ModelFacts,
-    model: &str,
-    verbosity: &Verbosity,
-    send: impl FnOnce(&Verbosity) -> Mapping,
-) -> Mapping {
-    match (reasons(facts, model), verbosity) {
+/// `verbosity` on OpenAI's Chat Completions and Responses. A model that
+/// does not reason takes only `medium`, its default, so `Medium` sends
+/// nothing there and the other levels are refused.
+fn openai_verbosity(reasons: Option<bool>, verbosity: &Verbosity, endpoint: Endpoint) -> Mapping {
+    match (reasons, verbosity) {
         (Some(false), Verbosity::Medium) => Mapping::Omit("`medium` is the model's only verbosity"),
-        (Some(false), _) => Mapping::unsupported("this model takes only `medium` verbosity"),
-        _ => send(verbosity),
+        (Some(false), Verbosity::Low | Verbosity::High) => {
+            Mapping::unsupported("this model takes only `medium` verbosity")
+        }
+        (Some(true) | None, _) => endpoint.verbosity(verbosity),
     }
 }
 
 /// Why OpenAI's `model` cannot turn reasoning off, or `None` when it can (or
-/// does not reason): its catalog entry's `can_disable`, else (no entry, or
-/// one that does not say) its id.
-fn off_refusal(facts: &ModelFacts, spec: Option<&ModelSpec>, model: &str) -> Option<Mapping> {
-    let can_disable = match spec {
-        Some(spec) => spec
-            .reasoning
-            .can_disable()
-            .unwrap_or_else(|| named_can_disable(model)),
-        None => reasons(facts, model) != Some(true) || named_can_disable(model),
-    };
+/// does not reason): its catalog entry's `can_disable`, else its parsed id.
+fn off_refusal(spec: Option<&ModelSpec>, parsed: OpenAiName<'_>) -> Option<Mapping> {
+    let can_disable = spec
+        .and_then(|spec| spec.reasoning.can_disable())
+        .unwrap_or_else(|| parsed.can_disable());
     (!can_disable).then(|| Mapping::unsupported("this model cannot turn reasoning off"))
 }
 
 /// Whether `model`'s prompt cache takes `prompt_cache_options` (GPT-5.6 and
-/// later, which keep prompts for 30 minutes, or 12 hours on Responses): its
-/// catalog entry's, or for
-/// a model the catalog does not list, its GPT generation's.
+/// later).
 pub(crate) fn caches_by_options(facts: &ModelFacts, model: &str) -> bool {
-    match openai_spec(facts, model) {
+    openai_caches_by_options(openai_spec(facts, model), OpenAiName::parse(model))
+}
+
+fn openai_caches_by_options(spec: Option<&ModelSpec>, parsed: OpenAiName<'_>) -> bool {
+    match spec {
         Some(spec) => spec.compat.prompt_cache_options,
-        None => gpt_version(model).is_some_and(|version| version >= (5, 6)),
+        None => parsed.caches_by_options(),
     }
 }
 
-/// OpenAI's prompt cache retention for `model`, from the retentions its
-/// catalog entry honours. Where it takes `prompt_cache_retention`, `Short`
-/// is `in_memory` and `Long` is `24h`; a listed model with no retention
-/// data takes `Short` only. Where it takes `prompt_cache_options`, `Short`
-/// sends nothing (the default 30 minute `ttl`), `Long` is `long` (Responses
-/// sends the 12 hour `ttl`; Chat refuses), and `None` stops caching through
-/// explicit mode with no breakpoints. A model the
-/// catalog does not list is read by its GPT generation: `Long` on GPT-4.1
-/// and GPT-5 to 5.5, `24h` only on GPT-5.5, and `prompt_cache_options` from
-/// GPT-5.6 on.
-pub(crate) fn openai_cache(
-    facts: &ModelFacts,
-    model: &str,
+/// OpenAI's prompt cache retention for `model`, from its catalog entry or
+/// parsed GPT generation.
+fn openai_cache(
+    spec: Option<&ModelSpec>,
+    parsed: OpenAiName<'_>,
     cache: &CacheRetention,
     long: Mapping,
 ) -> Mapping {
-    let spec = openai_spec(facts, model);
-    let options = caches_by_options(facts, model);
-    let version = gpt_version(model);
+    let options = openai_caches_by_options(spec, parsed);
     let honours = |retention: CacheRetention| match spec.map(|spec| &spec.caching.retention) {
         Some(listed) if !listed.is_empty() => listed.contains(&retention),
         Some(_) => retention == CacheRetention::Short,
         None => match retention {
-            CacheRetention::Short => version != Some((5, 5)),
-            CacheRetention::Long => {
-                version.is_some_and(|version| version == (4, 1) || version.0 == 5)
-            }
+            CacheRetention::Short => parsed.version != Some((5, 5)),
+            CacheRetention::Long => parsed
+                .version
+                .is_some_and(|version| version == (4, 1) || version.0 == 5),
             CacheRetention::None => false,
         },
     };
@@ -278,11 +255,58 @@ pub(crate) fn openai_cache(
     }
 }
 
-/// The OpenAI endpoint a request body is for.
+/// The OpenAI-shaped endpoint a request or option mapping targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Endpoint {
     ChatCompletions,
     Responses,
+}
+
+impl Endpoint {
+    fn effort(self, effort: &str) -> Mapping {
+        match self {
+            Self::ChatCompletions => send("reasoning_effort", effort),
+            Self::Responses => reasoning_object(effort),
+        }
+    }
+
+    fn verbosity(self, verbosity: &Verbosity) -> Mapping {
+        match self {
+            Self::ChatCompletions => send("verbosity", verbosity.as_str()),
+            Self::Responses => text_verbosity(verbosity),
+        }
+    }
+
+    fn seed(self, seed: Option<u64>, chat: impl FnOnce(u64) -> Mapping) -> Mapping {
+        match self {
+            Self::ChatCompletions => Mapping::of(seed, chat),
+            Self::Responses => no_seed(seed),
+        }
+    }
+
+    fn stop(self, stop: &[String], chat: impl FnOnce(&[String]) -> Mapping) -> Mapping {
+        match self {
+            Self::ChatCompletions => Mapping::of_stop(stop, chat),
+            Self::Responses => no_stop(stop),
+        }
+    }
+}
+
+/// OpenAI's own endpoints plus Azure Chat Completions.
+#[derive(Clone, Copy)]
+enum OpenAiRoute {
+    Chat,
+    Azure { dated: bool },
+    Responses,
+}
+
+impl OpenAiRoute {
+    fn endpoint(self) -> Endpoint {
+        match self {
+            Self::Chat | Self::Azure { .. } => Endpoint::ChatCompletions,
+            Self::Responses => Endpoint::Responses,
+        }
+    }
 }
 
 /// `body` after the refusals of OpenAI's catalog entry for its model, by
@@ -297,9 +321,7 @@ pub(crate) enum Endpoint {
 /// Completions, `logprobs`). One rule is the route's own: a model whose
 /// `chat_tools` is [`ChatTools::Never`], or [`ChatTools::ReasoningOff`]
 /// while its reasoning cannot be turned off, takes no tools on Chat
-/// Completions at all. (One that can turn it off takes them at effort
-/// `none`; the API's own error names that fix, and a recorded session pins
-/// it.)
+/// Completions at all.
 ///
 /// # Errors
 ///
@@ -318,43 +340,52 @@ pub(crate) fn check_body(
 /// The parts of `body` the catalog entry of its model refuses on
 /// `endpoint`, as [`check_body`] describes.
 fn body_refusals(facts: &ModelFacts, body: &FinalBody, endpoint: Endpoint) -> Vec<BodyRefusal> {
-    let mut refusals = Vec::new();
     let Some(model) = body.get("model").and_then(serde_json::Value::as_str) else {
-        return refusals;
+        return Vec::new();
     };
     let Some(spec) = facts.for_model(super::wire::OPENAI.name, model) else {
-        return refusals;
+        return Vec::new();
     };
-    let (effort, effort_field) = match endpoint {
-        Endpoint::ChatCompletions => (body.get("reasoning_effort"), "reasoning_effort"),
-        Endpoint::Responses => (body.pointer("/reasoning/effort"), "reasoning.effort"),
+    let (effort, effort_field, sampling): (_, _, &[&'static str]) = match endpoint {
+        Endpoint::ChatCompletions => (
+            body.get("reasoning_effort"),
+            "reasoning_effort",
+            &["temperature", "top_p", "top_logprobs", "logprobs"],
+        ),
+        Endpoint::Responses => (
+            body.pointer("/reasoning/effort"),
+            "reasoning.effort",
+            &["temperature", "top_p", "top_logprobs"],
+        ),
     };
-    let reasons = match effort.and_then(serde_json::Value::as_str) {
-        Some(effort) => effort != "none",
-        None => spec.reasons_by_default(),
-    };
+    let reasons = effort
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(|| spec.reasons_by_default(), |effort| effort != "none");
     let present = |field: &str| body.get(field).is_some_and(|value| !value.is_null());
-    let sampling: &[&'static str] = match endpoint {
-        Endpoint::ChatCompletions => &["temperature", "top_p", "top_logprobs", "logprobs"],
-        Endpoint::Responses => &["temperature", "top_p", "top_logprobs"],
-    };
     // `Sampling::Never` is the shared rule's alone: it refuses the typed
     // fields before the wire encodes.
-    if reasons && spec.sampling == Some(Sampling::ReasoningOff) {
-        for field in sampling.iter().copied().filter(|field| present(field)) {
-            let fix = match spec.reasoning.can_disable() == Some(true) {
-                true => format!("remove `{field}` or set `{effort_field}` to `none`"),
-                false => format!("remove `{field}`"),
-            };
-            refusals.push(BodyRefusal {
-                field,
-                reason: format!(
-                    "the model rejects `{field}` while it reasons, which it does unless \
-                     `{effort_field}` is `none`; {fix}"
-                ),
-            });
-        }
-    }
+    let sampling_refusals = (reasons && spec.sampling == Some(Sampling::ReasoningOff))
+        .then(|| {
+            sampling
+                .iter()
+                .copied()
+                .filter(|field| present(field))
+                .map(|field| {
+                    let fix = match spec.reasoning.can_disable() == Some(true) {
+                        true => format!("remove `{field}` or set `{effort_field}` to `none`"),
+                        false => format!("remove `{field}`"),
+                    };
+                    BodyRefusal {
+                        field,
+                        reason: format!(
+                            "the model rejects `{field}` while it reasons, which it does unless \
+                             `{effort_field}` is `none`; {fix}"
+                        ),
+                    }
+                })
+        })
+        .into_iter()
+        .flatten();
     let carries_tools = body
         .get("tools")
         .and_then(serde_json::Value::as_array)
@@ -364,14 +395,13 @@ fn body_refusals(facts: &ModelFacts, body: &FinalBody, endpoint: Endpoint) -> Ve
         Some(ChatTools::ReasoningOff) => spec.reasoning.can_disable() == Some(false),
         Some(ChatTools::Any) | None => false,
     };
-    if endpoint == Endpoint::ChatCompletions && carries_tools && tools_refused {
-        refusals.push(BodyRefusal {
+    let tool_refusal = (endpoint == Endpoint::ChatCompletions && carries_tools && tools_refused)
+        .then(|| BodyRefusal {
             field: "tools",
             reason: "the model cannot call tools through Chat Completions; use the Responses API"
                 .to_owned(),
         });
-    }
-    refusals
+    sampling_refusals.chain(tool_refusal).collect()
 }
 
 /// Why the model `spec` describes cannot take effort `effort`, from its
@@ -397,9 +427,9 @@ fn catalog_reasoning<'f>(
     Some(&facts.for_model(dialect, model)?.reasoning)
 }
 
-/// Why `dialect`'s `model` cannot take `reasoning`, as its catalog row says
-/// (the check [`ModelSpec::validate`] makes), or `None` when it can, the
-/// catalog does not list it or does not know its reasoning controls.
+/// Why `dialect`'s `model` cannot take `reasoning`, as its catalog row says,
+/// or `None` when it can, the catalog does not list it or does not know its
+/// reasoning controls.
 fn catalog_refusal(
     facts: &ModelFacts,
     dialect: &str,
@@ -414,40 +444,26 @@ fn catalog_refusal(
 /// `cache_key` as `prompt_cache_key`, the key the provider routes cached
 /// prompts by.
 fn prompt_cache_key(cache_key: Option<&str>) -> Mapping {
-    Mapping::of(cache_key, |key| send("prompt_cache_key", key))
+    send_opt(cache_key, "prompt_cache_key")
 }
 
-/// `reasoning_effort` for `reasoning` on a dialect whose catalog rows
-/// decide the levels a model takes and whether it can turn reasoning off,
-/// `none` for `Off`; a model the catalog does not list takes every value.
-fn catalog_effort(
-    facts: &ModelFacts,
-    dialect: &str,
-    model: &str,
-    reasoning: &Reasoning,
-    budget: &str,
-) -> Mapping {
-    catalog_level(facts, dialect, model, reasoning, budget, |effort| {
-        send("reasoning_effort", effort)
-    })
-}
-
-/// [`catalog_effort`]'s rule, with the level's word sent by `effort`.
+/// Reasoning effort on a dialect whose catalog rows decide the levels a
+/// model takes and whether it can turn reasoning off, `none` for `Off`.
 fn catalog_level(
     facts: &ModelFacts,
     dialect: &str,
     model: &str,
     reasoning: &Reasoning,
     budget: &str,
-    effort: impl FnOnce(&str) -> Mapping,
+    endpoint: Endpoint,
 ) -> Mapping {
-    if let Reasoning::Budget { .. } = reasoning {
-        return Mapping::unsupported(budget);
+    match reasoning {
+        Reasoning::Budget { .. } => Mapping::unsupported(budget),
+        Reasoning::Off => catalog_refusal(facts, dialect, model, reasoning)
+            .unwrap_or_else(|| endpoint.effort("none")),
+        Reasoning::Effort(level) => catalog_refusal(facts, dialect, model, reasoning)
+            .unwrap_or_else(|| endpoint.effort(level.as_str())),
     }
-    catalog_refusal(facts, dialect, model, reasoning).unwrap_or_else(|| match reasoning {
-        Reasoning::Effort(level) => effort(level.as_str()),
-        _ => effort("none"),
-    })
 }
 
 /// A `stop` list, refused past `limit` sequences.
@@ -463,6 +479,26 @@ fn stop_list(stop: &[String], limit: Option<usize>) -> Mapping {
 /// `value` sent under `key`.
 fn send(key: &str, value: impl Into<serde_json::Value>) -> Mapping {
     Mapping::Send(json!({ key: value.into() }))
+}
+
+/// Sends `value` under `key` when set.
+fn send_opt<T: Into<serde_json::Value>>(value: Option<T>, key: &str) -> Mapping {
+    Mapping::of(value, |value| send(key, value))
+}
+
+/// Refuses an optional field with `reason` when set.
+fn refuse<T>(value: Option<T>, reason: &str) -> Mapping {
+    Mapping::of(value, |_| Mapping::unsupported(reason))
+}
+
+/// Refuses `stop` with `reason` when non-empty.
+fn refuse_stop(stop: &[String], reason: &str) -> Mapping {
+    Mapping::of_stop(stop, |_| Mapping::unsupported(reason))
+}
+
+/// Maps `stop` to a stop list with optional sequence `limit`.
+fn stop_opt(stop: &[String], limit: Option<usize>) -> Mapping {
+    Mapping::of_stop(stop, |stop| stop_list(stop, limit))
 }
 
 /// `parallel_tool_calls` sent as set.
@@ -486,45 +522,108 @@ fn reasoning_effort(effort: &Effort) -> Mapping {
     send("reasoning_effort", effort.as_str())
 }
 
-/// A cache the provider keeps without being asked, for a fixed time:
-/// `Short` is honoured by sending nothing, the rest refused.
-fn automatic_cache(cache: &CacheRetention) -> Mapping {
-    match cache {
-        CacheRetention::Short => Mapping::Omit("the provider caches prompts automatically"),
-        CacheRetention::None => {
-            Mapping::unsupported("automatic caching cannot be turned off per request")
-        }
-        CacheRetention::Long => Mapping::unsupported("the provider has no longer retention"),
+/// `reasoning` on the Responses API, as `reasoning.effort`.
+fn reasoning_object(effort: &str) -> Mapping {
+    send("reasoning", json!({"effort": effort}))
+}
+
+/// `verbosity` for the Responses API, inside `text`.
+fn text_verbosity(verbosity: &Verbosity) -> Mapping {
+    send("text", json!({"verbosity": verbosity.as_str()}))
+}
+
+fn no_seed(seed: Option<u64>) -> Mapping {
+    refuse(seed, "Responses has no seed parameter")
+}
+
+fn no_stop(stop: &[String]) -> Mapping {
+    refuse_stop(stop, "Responses has no stop parameter")
+}
+
+/// `thinking: enabled` paired with `reasoning_effort` for DeepSeek and Z.AI.
+fn thinking_effort(effort: &Effort) -> Mapping {
+    Mapping::Send(json!({
+        "thinking": {"type": "enabled"},
+        "reasoning_effort": effort.as_str(),
+    }))
+}
+
+/// Effort-only Chat reasoning that maps `Off` to `none` and refuses budgets.
+fn effort_only(reasoning: &Reasoning, budget: &str) -> Mapping {
+    match reasoning {
+        Reasoning::Off => send("reasoning_effort", "none"),
+        Reasoning::Effort(effort) => reasoning_effort(effort),
+        Reasoning::Budget { .. } => Mapping::unsupported(budget),
     }
+}
+
+/// A passive short-only cache: omits `Short` and refuses `None` and `Long`.
+fn passive_cache(cache: &CacheRetention, omit: &'static str, unsupported: &str) -> Mapping {
+    match cache {
+        CacheRetention::Short => Mapping::Omit(omit),
+        CacheRetention::None | CacheRetention::Long => Mapping::unsupported(unsupported),
+    }
+}
+
+/// A cache that is always on at its default retention: `Short` sends
+/// nothing; `None` and `Long` cannot be honoured.
+fn automatic_cache(cache: &CacheRetention) -> Mapping {
+    passive_cache(
+        cache,
+        "prompt caching is automatic",
+        "prompt caching is automatic, with no retention setting",
+    )
+}
+
+fn effective_model<'a>(request: &'a CompletionRequest, default: &'a str) -> &'a str {
+    request
+        .model
+        .as_deref()
+        .filter(|model| !model.is_empty())
+        .unwrap_or(default)
 }
 
 /// The model `request` names, else the one `chat` was built for.
 fn model<'a>(chat: &'a Chat, request: &'a CompletionRequest) -> &'a str {
-    request.model.as_deref().unwrap_or(&chat.model)
+    effective_model(request, &chat.model)
 }
 
 // Each dialect's Chat Completions option policy (section 2.2 of
 // `TYPED_OPTIONS.md`), which its `Quirks::option_policy` names.
 pub(crate) static OPENAI: Policy =
-    OptionPolicy(|c, r, f| openai_chat(&c.facts, model(c, r), f, None));
+    OptionPolicy(|c, r, f| openai(&c.facts, model(c, r), f, OpenAiRoute::Chat));
 pub(crate) static AZURE: Policy = OptionPolicy(|chat, request, fields| {
-    let version = Some(chat.provider.api_version.as_deref());
-    openai_chat(&chat.facts, model(chat, request), fields, version)
+    let dated = chat
+        .provider
+        .api_version
+        .as_deref()
+        .is_some_and(|version| version <= super::wire::AZURE_DEFAULT_API_VERSION);
+    openai(
+        &chat.facts,
+        model(chat, request),
+        fields,
+        OpenAiRoute::Azure { dated },
+    )
 });
-pub(crate) static OPENROUTER: Policy = OptionPolicy(|c, r, f| openrouter(&c.facts, model(c, r), f));
+pub(crate) static OPENROUTER: Policy =
+    OptionPolicy(|c, r, f| openrouter(&c.facts, model(c, r), f, Endpoint::ChatCompletions));
 pub(crate) static DEEPSEEK: Policy = OptionPolicy(|_, _, fields| deepseek(fields));
 pub(crate) static MISTRAL: Policy = OptionPolicy(|c, r, f| mistral(&c.facts, model(c, r), f));
-pub(crate) static GROQ: Policy = OptionPolicy(|c, r, f| groq(&c.facts, model(c, r), f));
-pub(crate) static XAI: Policy = OptionPolicy(|c, r, f| xai(&c.facts, model(c, r), f));
+pub(crate) static GROQ: Policy =
+    OptionPolicy(|c, r, f| groq(&c.facts, model(c, r), f, Endpoint::ChatCompletions));
+pub(crate) static XAI: Policy =
+    OptionPolicy(|c, r, f| xai(&c.facts, model(c, r), f, Endpoint::ChatCompletions));
 pub(crate) static TOGETHER: Policy = OptionPolicy(|_, _, fields| together(fields));
 pub(crate) static VENICE: Policy = OptionPolicy(|c, r, f| venice(&c.facts, model(c, r), f));
-pub(crate) static MOONSHOT: Policy = OptionPolicy(|c, r, f| moonshot(model(c, r), f));
+pub(crate) static MOONSHOT: Policy =
+    OptionPolicy(|c, r, f| moonshot(model(c, r), f, Endpoint::ChatCompletions));
 pub(crate) static ZAI: Policy = OptionPolicy(|c, r, f| zai(model(c, r), f));
 pub(crate) static LLAMACPP: Policy = OptionPolicy(|_, _, fields| llamacpp(fields));
 pub(crate) static OLLAMA: Policy = OptionPolicy(|_, _, fields| ollama(fields));
 pub(crate) static COHERE: Policy = OptionPolicy(|c, r, f| cohere(&c.facts, model(c, r), f));
 pub(crate) static PERPLEXITY: Policy = OptionPolicy(|c, r, f| perplexity(model(c, r), f));
-pub(crate) static MINIMAX: Policy = OptionPolicy(|c, r, f| minimax(model(c, r), f));
+pub(crate) static MINIMAX: Policy =
+    OptionPolicy(|c, r, f| minimax(model(c, r), f, Endpoint::ChatCompletions));
 pub(crate) static XIAOMIMIMO: Policy = OptionPolicy(|_, _, fields| xiaomimimo(fields));
 pub(crate) static MIRA: Policy =
     OptionPolicy(|_, _, fields| refuse_all(fields, "Mira rejects every pass-through parameter"));
@@ -541,42 +640,48 @@ pub(crate) static GATEWAY: Policy = OptionPolicy(|_, _, fields| {
     )
 });
 
-/// OpenAI's own Chat Completions, and Azure's when `azure` names the
-/// deployment's `api-version`.
-fn openai_chat(
+/// OpenAI's Chat Completions, Azure Chat Completions, and Responses routes.
+fn openai(
     facts: &ModelFacts,
     model: &str,
     fields: OptionFields<'_>,
-    azure: Option<Option<&str>>,
+    route: OpenAiRoute,
 ) -> OptionMap {
+    let endpoint = route.endpoint();
     // rig's default Azure `api-version` predates these fields.
-    let dated = azure
-        .flatten()
-        .is_some_and(|version| version <= super::wire::AZURE_DEFAULT_API_VERSION);
+    let dated = matches!(route, OpenAiRoute::Azure { dated: true });
     let refuse_dated = || {
         Mapping::unsupported(format!(
             "unverified on Azure `api-version` {}; set a later one",
             super::wire::AZURE_DEFAULT_API_VERSION
         ))
     };
+    let spec = openai_spec(facts, model);
+    let parsed = OpenAiName::parse(model);
+    let reasons = openai_reasons(spec, parsed);
     OptionMap {
         reasoning: Mapping::of(fields.reasoning, |reasoning| {
             if dated {
                 return refuse_dated();
             }
-            let spec = openai_spec(facts, model);
             match reasoning {
-                Reasoning::Budget { .. } => {
-                    Mapping::unsupported("Chat Completions takes an effort level, not a budget")
+                Reasoning::Budget { .. } => Mapping::unsupported(match route {
+                    OpenAiRoute::Responses => "Responses takes an effort level, not a budget",
+                    OpenAiRoute::Chat | OpenAiRoute::Azure { .. } => {
+                        "Chat Completions takes an effort level, not a budget"
+                    }
+                }),
+                Reasoning::Off | Reasoning::Effort(_) if reasons == Some(false) => {
+                    Mapping::does_not_reason(reasoning)
                 }
-                _ if reasons(facts, model) == Some(false) => Mapping::does_not_reason(reasoning),
-                Reasoning::Off => off_refusal(facts, spec, model)
-                    .unwrap_or_else(|| send("reasoning_effort", "none")),
-                Reasoning::Effort(Effort::Max) if azure.is_some() => {
+                Reasoning::Off => {
+                    off_refusal(spec, parsed).unwrap_or_else(|| endpoint.effort("none"))
+                }
+                Reasoning::Effort(Effort::Max) if matches!(route, OpenAiRoute::Azure { .. }) => {
                     Mapping::unsupported("Azure takes `max` effort only on Responses")
                 }
                 Reasoning::Effort(effort) => {
-                    effort_refusal(spec, effort).unwrap_or_else(|| reasoning_effort(effort))
+                    effort_refusal(spec, effort).unwrap_or_else(|| endpoint.effort(effort.as_str()))
                 }
             }
         }),
@@ -584,34 +689,35 @@ fn openai_chat(
             if dated {
                 return refuse_dated();
             }
-            openai_cache(
-                facts,
-                model,
-                cache,
-                Mapping::unsupported("Chat Completions has no longer retention from GPT-5.6 on"),
-            )
+            let long = match route {
+                OpenAiRoute::Responses => send("prompt_cache_options", json!({"ttl": "12h"})),
+                OpenAiRoute::Chat | OpenAiRoute::Azure { .. } => {
+                    Mapping::unsupported("Chat Completions has no longer retention from GPT-5.6 on")
+                }
+            };
+            openai_cache(spec, parsed, cache, long)
         }),
-        service_tier: Mapping::of(fields.service_tier, |tier| match azure {
-            Some(_) => Mapping::unsupported("unverified for azure.openai"),
-            None => openai_tier(tier),
-        }),
+        service_tier: match route {
+            OpenAiRoute::Azure { .. } => refuse(fields.service_tier, "unverified for azure.openai"),
+            OpenAiRoute::Chat | OpenAiRoute::Responses => {
+                Mapping::of(fields.service_tier, openai_tier)
+            }
+        },
         verbosity: Mapping::of(fields.verbosity, |verbosity| {
             if dated {
                 return refuse_dated();
             }
-            openai_verbosity(facts, model, verbosity, |verbosity| {
-                send("verbosity", verbosity.as_str())
-            })
+            openai_verbosity(reasons, verbosity, endpoint)
         }),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, send_parallel),
         top_p: Mapping::of(fields.top_p, |top_p| {
-            openai_top_p(facts, model, top_p, fields.reasoning)
+            openai_top_p(spec, parsed, top_p, fields.reasoning)
         }),
-        seed: Mapping::of(fields.seed, |seed| send("seed", seed)),
-        stop: Mapping::of_stop(fields.stop, |stop| openai_stop(facts, model, stop)),
-        cache_key: match azure {
-            None => prompt_cache_key(fields.cache_key),
-            Some(_) => Mapping::unrouted(fields.cache_key),
+        seed: endpoint.seed(fields.seed, |seed| send("seed", seed)),
+        stop: endpoint.stop(fields.stop, |stop| openai_stop(reasons, stop)),
+        cache_key: match route {
+            OpenAiRoute::Azure { .. } => Mapping::unrouted(fields.cache_key),
+            OpenAiRoute::Chat | OpenAiRoute::Responses => prompt_cache_key(fields.cache_key),
         },
     }
 }
@@ -622,7 +728,7 @@ const AUTOMATIC_UPSTREAMS: [&str; 4] = ["openai/", "deepseek/", "x-ai/", "groq/"
 /// OpenRouter's `cache` for `model`, shared by its Chat and Responses
 /// routes: a top-level marker for an upstream that takes one, nothing for
 /// one that caches by itself.
-pub(crate) fn openrouter_cache(model: &str, cache: &CacheRetention) -> Mapping {
+fn openrouter_cache(model: &str, cache: &CacheRetention) -> Mapping {
     let automatic = AUTOMATIC_UPSTREAMS
         .iter()
         .any(|prefix| model.starts_with(prefix));
@@ -645,11 +751,7 @@ pub(crate) fn openrouter_cache(model: &str, cache: &CacheRetention) -> Mapping {
 /// OpenRouter's `reasoning` object for `model`, shared by its two routes.
 /// `Off` is refused where the upstream's catalog row lists its reasoning
 /// options and none turns reasoning off.
-pub(crate) fn openrouter_reasoning(
-    facts: &ModelFacts,
-    model: &str,
-    reasoning: &Reasoning,
-) -> Mapping {
+fn openrouter_reasoning(facts: &ModelFacts, model: &str, reasoning: &Reasoning) -> Mapping {
     let cannot_disable = || {
         catalog_reasoning(facts, super::wire::OPENROUTER.name, model).is_some_and(|reasoning| {
             reasoning.supported() && reasoning.can_disable() == Some(false)
@@ -676,20 +778,30 @@ fn openrouter_tier(tier: &ServiceTier) -> Mapping {
     }
 }
 
-fn openrouter(facts: &ModelFacts, model: &str, fields: OptionFields<'_>) -> OptionMap {
+fn openrouter(
+    facts: &ModelFacts,
+    model: &str,
+    fields: OptionFields<'_>,
+    endpoint: Endpoint,
+) -> OptionMap {
     OptionMap {
         reasoning: Mapping::of(fields.reasoning, |reasoning| {
             openrouter_reasoning(facts, model, reasoning)
         }),
-        cache: Mapping::of(fields.cache, |cache| openrouter_cache(model, cache)),
-        service_tier: Mapping::of(fields.service_tier, openrouter_tier),
-        verbosity: Mapping::of(fields.verbosity, |verbosity| {
-            send("verbosity", verbosity.as_str())
+        cache: Mapping::of(fields.cache, |cache| match (endpoint, cache) {
+            (Endpoint::Responses, CacheRetention::None)
+                if model.starts_with("openai/") && caches_by_options(facts, model) =>
+            {
+                send("prompt_cache_options", json!({"mode": "explicit"}))
+            }
+            (_, cache) => openrouter_cache(model, cache),
         }),
+        service_tier: Mapping::of(fields.service_tier, openrouter_tier),
+        verbosity: Mapping::of(fields.verbosity, |verbosity| endpoint.verbosity(verbosity)),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, send_parallel),
-        top_p: Mapping::of(fields.top_p, |top_p| send("top_p", top_p)),
-        seed: Mapping::of(fields.seed, |seed| send("seed", seed)),
-        stop: Mapping::of_stop(fields.stop, |stop| stop_list(stop, Some(4))),
+        top_p: send_opt(fields.top_p, "top_p"),
+        seed: endpoint.seed(fields.seed, |seed| send("seed", seed)),
+        stop: endpoint.stop(fields.stop, |stop| stop_list(stop, Some(4))),
         cache_key: Mapping::unrouted(fields.cache_key),
     }
 }
@@ -700,10 +812,7 @@ fn deepseek(fields: OptionFields<'_>) -> OptionMap {
         reasoning: Mapping::of(fields.reasoning, |reasoning| match reasoning {
             Reasoning::Off => send("thinking", json!({"type": "disabled"})),
             Reasoning::Effort(effort @ (Effort::Low | Effort::High | Effort::Max)) => {
-                Mapping::Send(json!({
-                    "thinking": {"type": "enabled"},
-                    "reasoning_effort": effort.as_str(),
-                }))
+                thinking_effort(effort)
             }
             Reasoning::Effort(effort) => Mapping::unsupported(format!(
                 "DeepSeek takes `low`, `high` and `max`, not `{}`",
@@ -713,20 +822,19 @@ fn deepseek(fields: OptionFields<'_>) -> OptionMap {
                 Mapping::unsupported("DeepSeek takes an effort level, not a budget")
             }
         }),
-        cache: Mapping::of(fields.cache, |cache| match cache {
-            CacheRetention::Short => Mapping::Omit("the disk cache is always on"),
-            CacheRetention::None | CacheRetention::Long => {
-                Mapping::unsupported("the disk cache is always on, with a fixed retention")
-            }
+        cache: Mapping::of(fields.cache, |cache| {
+            passive_cache(
+                cache,
+                "the disk cache is always on",
+                "the disk cache is always on, with a fixed retention",
+            )
         }),
-        service_tier: Mapping::of(fields.service_tier, |_| Mapping::unsupported(UNDOCUMENTED)),
-        verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(UNDOCUMENTED)),
-        parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |_| {
-            Mapping::unsupported(UNDOCUMENTED)
-        }),
-        top_p: Mapping::of(fields.top_p, |top_p| send("top_p", top_p)),
-        seed: Mapping::of(fields.seed, |_| Mapping::unsupported(UNDOCUMENTED)),
-        stop: Mapping::of_stop(fields.stop, |stop| stop_list(stop, Some(16))),
+        service_tier: refuse(fields.service_tier, UNDOCUMENTED),
+        verbosity: refuse(fields.verbosity, UNDOCUMENTED),
+        parallel_tool_calls: refuse(fields.parallel_tool_calls, UNDOCUMENTED),
+        top_p: send_opt(fields.top_p, "top_p"),
+        seed: refuse(fields.seed, UNDOCUMENTED),
+        stop: stop_opt(fields.stop, Some(16)),
         cache_key: Mapping::unrouted(fields.cache_key),
     }
 }
@@ -734,12 +842,13 @@ fn deepseek(fields: OptionFields<'_>) -> OptionMap {
 fn mistral(facts: &ModelFacts, model: &str, fields: OptionFields<'_>) -> OptionMap {
     OptionMap {
         reasoning: Mapping::of(fields.reasoning, |reasoning| {
-            catalog_effort(
+            catalog_level(
                 facts,
                 super::wire::MISTRAL.name,
                 model,
                 reasoning,
                 "Mistral takes an effort level, not a budget",
+                Endpoint::ChatCompletions,
             )
         }),
         cache: Mapping::of(fields.cache, automatic_cache),
@@ -750,23 +859,21 @@ fn mistral(facts: &ModelFacts, model: &str, fields: OptionFields<'_>) -> OptionM
                 Mapping::unsupported("Mistral takes the `auto` and standard tiers only")
             }
         }),
-        verbosity: Mapping::of(fields.verbosity, |_| {
-            Mapping::unsupported("Mistral has no verbosity setting")
-        }),
+        verbosity: refuse(fields.verbosity, "Mistral has no verbosity setting"),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, send_parallel),
-        top_p: Mapping::of(fields.top_p, |top_p| send("top_p", top_p)),
-        seed: Mapping::of(fields.seed, |seed| send("random_seed", seed)),
-        stop: Mapping::of_stop(fields.stop, |stop| stop_list(stop, None)),
+        top_p: send_opt(fields.top_p, "top_p"),
+        seed: send_opt(fields.seed, "random_seed"),
+        stop: stop_opt(fields.stop, None),
         cache_key: prompt_cache_key(fields.cache_key),
     }
 }
 
-/// Groq's `reasoning` on either route, its level's word sent by `effort`.
+/// Groq's `reasoning` on either route.
 fn groq_reasoning(
     facts: &ModelFacts,
     model: &str,
     reasoning: &Reasoning,
-    effort: impl FnOnce(&str) -> Mapping,
+    endpoint: Endpoint,
 ) -> Mapping {
     match reasoning {
         // An id the catalog does not list keeps the name rule.
@@ -782,17 +889,20 @@ fn groq_reasoning(
             model,
             reasoning,
             "Groq takes an effort level, not a budget",
-            effort,
+            endpoint,
         ),
     }
 }
 
-fn groq(facts: &ModelFacts, model: &str, fields: OptionFields<'_>) -> OptionMap {
+fn groq(
+    facts: &ModelFacts,
+    model: &str,
+    fields: OptionFields<'_>,
+    endpoint: Endpoint,
+) -> OptionMap {
     OptionMap {
         reasoning: Mapping::of(fields.reasoning, |reasoning| {
-            groq_reasoning(facts, model, reasoning, |effort| {
-                send("reasoning_effort", effort)
-            })
+            groq_reasoning(facts, model, reasoning, endpoint)
         }),
         cache: Mapping::of(fields.cache, automatic_cache),
         service_tier: Mapping::of(fields.service_tier, |tier| match tier {
@@ -801,48 +911,36 @@ fn groq(facts: &ModelFacts, model: &str, fields: OptionFields<'_>) -> OptionMap 
             ServiceTier::Flex => send("service_tier", "flex"),
             ServiceTier::Priority => send("service_tier", "performance"),
         }),
-        verbosity: Mapping::of(fields.verbosity, |_| {
-            Mapping::unsupported("Groq has no verbosity setting")
-        }),
+        verbosity: refuse(fields.verbosity, "Groq has no verbosity setting"),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, send_parallel),
-        top_p: Mapping::of(fields.top_p, |top_p| send("top_p", top_p)),
-        seed: Mapping::of(fields.seed, |seed| send("seed", seed)),
-        stop: Mapping::of_stop(fields.stop, |stop| stop_list(stop, Some(4))),
+        top_p: send_opt(fields.top_p, "top_p"),
+        seed: endpoint.seed(fields.seed, |seed| send("seed", seed)),
+        stop: endpoint.stop(fields.stop, |stop| stop_list(stop, Some(4))),
         cache_key: Mapping::unrouted(fields.cache_key),
     }
 }
 
-/// The catalog entry of xAI's `model`.
-fn xai_spec<'f>(facts: &'f ModelFacts, model: &str) -> Option<&'f ModelSpec> {
-    facts.for_model(crate::providers::xai::DIALECT.name, model)
-}
-
 /// Whether xAI's `model` reasons, as its catalog entry says; a Grok model
 /// the catalog does not list reasons unless its id says `non-reasoning`.
-fn grok_reasons(facts: &ModelFacts, model: &str) -> bool {
-    xai_spec(facts, model).map_or(!model.contains("non-reasoning"), |spec| {
+fn grok_reasons(spec: Option<&ModelSpec>, model: &str) -> bool {
+    spec.map_or(!model.contains("non-reasoning"), |spec| {
         spec.reasoning.supported()
     })
 }
 
-/// xAI's `reasoning` on either route: `effort` spells a level (`none` for
-/// `Off` on a model whose catalog entry can turn reasoning off) as the route
-/// takes it. The levels a model takes are its catalog entry's; one whose
-/// entry does not list them takes every xAI level.
-pub(crate) fn xai_reasoning(
-    facts: &ModelFacts,
+/// xAI's `reasoning` on either route. The levels a model takes are its
+/// catalog entry's; one whose entry does not list them takes every xAI level.
+fn xai_reasoning(
+    spec: Option<&ModelSpec>,
     model: &str,
     reasoning: &Reasoning,
-    effort: impl FnOnce(&str) -> Mapping,
+    endpoint: Endpoint,
 ) -> Mapping {
     match reasoning {
-        Reasoning::Off
-            if xai_spec(facts, model)
-                .is_some_and(|spec| spec.reasoning.can_disable() == Some(true)) =>
-        {
-            effort("none")
+        Reasoning::Off if spec.is_some_and(|spec| spec.reasoning.can_disable() == Some(true)) => {
+            endpoint.effort("none")
         }
-        Reasoning::Off if grok_reasons(facts, model) => {
+        Reasoning::Off if grok_reasons(spec, model) => {
             Mapping::unsupported("a reasoning Grok model cannot turn reasoning off")
         }
         Reasoning::Off => Mapping::Omit("the model does not reason"),
@@ -850,14 +948,14 @@ pub(crate) fn xai_reasoning(
             Mapping::unsupported(format!("xAI has no `{}` effort level", level.as_str()))
         }
         Reasoning::Effort(level) => {
-            effort_refusal(xai_spec(facts, model), level).unwrap_or_else(|| effort(level.as_str()))
+            effort_refusal(spec, level).unwrap_or_else(|| endpoint.effort(level.as_str()))
         }
         Reasoning::Budget { .. } => Mapping::unsupported("xAI takes an effort level, not a budget"),
     }
 }
 
 /// xAI's `service_tier` on either route.
-pub(crate) fn xai_tier(tier: &ServiceTier) -> Mapping {
+fn xai_tier(tier: &ServiceTier) -> Mapping {
     match tier {
         ServiceTier::Default => send("service_tier", "default"),
         ServiceTier::Priority => send("service_tier", "priority"),
@@ -867,25 +965,40 @@ pub(crate) fn xai_tier(tier: &ServiceTier) -> Mapping {
     }
 }
 
-fn xai(facts: &ModelFacts, model: &str, fields: OptionFields<'_>) -> OptionMap {
+fn xai(facts: &ModelFacts, model: &str, fields: OptionFields<'_>, endpoint: Endpoint) -> OptionMap {
+    const RESPONSES_UNSUPPORTED: &str = "xAI's Responses API does not support it";
+    let spec = facts.for_model(crate::providers::xai::DIALECT.name, model);
     OptionMap {
         reasoning: Mapping::of(fields.reasoning, |reasoning| {
-            xai_reasoning(facts, model, reasoning, |effort| {
-                send("reasoning_effort", effort)
-            })
+            xai_reasoning(spec, model, reasoning, endpoint)
         }),
         cache: Mapping::of(fields.cache, automatic_cache),
         service_tier: Mapping::of(fields.service_tier, xai_tier),
-        verbosity: Mapping::of(fields.verbosity, |_| {
-            Mapping::unsupported("xAI has no verbosity setting")
-        }),
+        verbosity: refuse(
+            fields.verbosity,
+            match endpoint {
+                Endpoint::ChatCompletions => "xAI has no verbosity setting",
+                Endpoint::Responses => RESPONSES_UNSUPPORTED,
+            },
+        ),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, send_parallel),
-        top_p: Mapping::of(fields.top_p, |top_p| send("top_p", top_p)),
-        seed: Mapping::of(fields.seed, |_| Mapping::unsupported("unverified for xai")),
-        stop: Mapping::of_stop(fields.stop, |stop| match grok_reasons(facts, model) {
-            true => Mapping::unsupported("a reasoning Grok model takes no stop sequences"),
-            false => stop_list(stop, None),
-        }),
+        top_p: send_opt(fields.top_p, "top_p"),
+        seed: refuse(
+            fields.seed,
+            match endpoint {
+                Endpoint::ChatCompletions => "unverified for xai",
+                Endpoint::Responses => RESPONSES_UNSUPPORTED,
+            },
+        ),
+        stop: match endpoint {
+            Endpoint::ChatCompletions => {
+                Mapping::of_stop(fields.stop, |stop| match grok_reasons(spec, model) {
+                    true => Mapping::unsupported("a reasoning Grok model takes no stop sequences"),
+                    false => stop_list(stop, None),
+                })
+            }
+            Endpoint::Responses => refuse_stop(fields.stop, RESPONSES_UNSUPPORTED),
+        },
         cache_key: prompt_cache_key(fields.cache_key),
     }
 }
@@ -909,18 +1022,12 @@ fn together(fields: OptionFields<'_>) -> OptionMap {
             }
         }),
         cache: Mapping::of(fields.cache, automatic_cache),
-        service_tier: Mapping::of(fields.service_tier, |_| {
-            Mapping::unsupported("Together has no service tiers")
-        }),
-        verbosity: Mapping::of(fields.verbosity, |_| {
-            Mapping::unsupported("Together has no verbosity setting")
-        }),
-        parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |_| {
-            Mapping::unsupported("unverified for together")
-        }),
-        top_p: Mapping::of(fields.top_p, |top_p| send("top_p", top_p)),
-        seed: Mapping::of(fields.seed, |seed| send("seed", seed)),
-        stop: Mapping::of_stop(fields.stop, |stop| stop_list(stop, None)),
+        service_tier: refuse(fields.service_tier, "Together has no service tiers"),
+        verbosity: refuse(fields.verbosity, "Together has no verbosity setting"),
+        parallel_tool_calls: refuse(fields.parallel_tool_calls, "unverified for together"),
+        top_p: send_opt(fields.top_p, "top_p"),
+        seed: send_opt(fields.seed, "seed"),
+        stop: stop_opt(fields.stop, None),
         cache_key: Mapping::unrouted(fields.cache_key),
     }
 }
@@ -928,12 +1035,13 @@ fn together(fields: OptionFields<'_>) -> OptionMap {
 fn venice(facts: &ModelFacts, model: &str, fields: OptionFields<'_>) -> OptionMap {
     OptionMap {
         reasoning: Mapping::of(fields.reasoning, |reasoning| {
-            catalog_effort(
+            catalog_level(
                 facts,
                 super::wire::VENICE.name,
                 model,
                 reasoning,
                 "Venice takes an effort level, not a budget",
+                Endpoint::ChatCompletions,
             )
         }),
         cache: Mapping::of(fields.cache, |cache| match cache {
@@ -943,16 +1051,12 @@ fn venice(facts: &ModelFacts, model: &str, fields: OptionFields<'_>) -> OptionMa
             CacheRetention::Short => send("prompt_cache_retention", "default"),
             CacheRetention::Long => send("prompt_cache_retention", "24h"),
         }),
-        service_tier: Mapping::of(fields.service_tier, |_| {
-            Mapping::unsupported("Venice has no service tiers")
-        }),
-        verbosity: Mapping::of(fields.verbosity, |_| {
-            Mapping::unsupported("Venice has no verbosity setting")
-        }),
+        service_tier: refuse(fields.service_tier, "Venice has no service tiers"),
+        verbosity: refuse(fields.verbosity, "Venice has no verbosity setting"),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, send_parallel),
-        top_p: Mapping::of(fields.top_p, |top_p| send("top_p", top_p)),
-        seed: Mapping::of(fields.seed, |seed| send("seed", seed)),
-        stop: Mapping::of_stop(fields.stop, |stop| stop_list(stop, Some(4))),
+        top_p: send_opt(fields.top_p, "top_p"),
+        seed: send_opt(fields.seed, "seed"),
+        stop: stop_opt(fields.stop, Some(4)),
         cache_key: prompt_cache_key(fields.cache_key),
     }
 }
@@ -974,17 +1078,22 @@ fn moonshot_cache(cache: &CacheRetention) -> Mapping {
     }
 }
 
-fn moonshot(model: &str, fields: OptionFields<'_>) -> OptionMap {
-    const UNVERIFIED: &str = "unverified for moonshot";
+fn moonshot(model: &str, fields: OptionFields<'_>, endpoint: Endpoint) -> OptionMap {
+    let unsupported = match endpoint {
+        Endpoint::ChatCompletions => "unverified for moonshot",
+        Endpoint::Responses => "Moonshot's Responses API does not take it",
+    };
     let name = model.rsplit('/').next().unwrap_or(model);
     let k3 = name.starts_with(crate::providers::moonshot::KIMI_K3);
     let k2_6 = name.starts_with(crate::providers::moonshot::KIMI_K2_6);
     OptionMap {
         reasoning: Mapping::of(fields.reasoning, |reasoning| match reasoning {
-            Reasoning::Off if k2_6 => send("thinking", json!({"type": "disabled"})),
+            Reasoning::Off if endpoint == Endpoint::ChatCompletions && k2_6 => {
+                send("thinking", json!({"type": "disabled"}))
+            }
             Reasoning::Off => Mapping::unsupported("this model cannot turn thinking off"),
             Reasoning::Effort(effort @ (Effort::Low | Effort::High | Effort::Max)) if k3 => {
-                reasoning_effort(effort)
+                endpoint.effort(effort.as_str())
             }
             Reasoning::Effort(_) => Mapping::unsupported("this model takes no such effort level"),
             Reasoning::Budget { .. } => {
@@ -992,14 +1101,12 @@ fn moonshot(model: &str, fields: OptionFields<'_>) -> OptionMap {
             }
         }),
         cache: Mapping::of(fields.cache, moonshot_cache),
-        service_tier: Mapping::of(fields.service_tier, |_| Mapping::unsupported(UNVERIFIED)),
-        verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(UNVERIFIED)),
-        parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |_| {
-            Mapping::unsupported(UNVERIFIED)
-        }),
-        top_p: Mapping::of(fields.top_p, |_| Mapping::unsupported(UNVERIFIED)),
-        seed: Mapping::of(fields.seed, |_| Mapping::unsupported(UNVERIFIED)),
-        stop: Mapping::of_stop(fields.stop, |stop| {
+        service_tier: refuse(fields.service_tier, unsupported),
+        verbosity: refuse(fields.verbosity, unsupported),
+        parallel_tool_calls: refuse(fields.parallel_tool_calls, unsupported),
+        top_p: refuse(fields.top_p, unsupported),
+        seed: endpoint.seed(fields.seed, |_| Mapping::unsupported(unsupported)),
+        stop: endpoint.stop(fields.stop, |stop| {
             if stop.iter().any(|sequence| sequence.len() > 32) {
                 Mapping::unsupported("Moonshot takes stop sequences of at most 32 bytes")
             } else {
@@ -1020,10 +1127,7 @@ fn zai(model: &str, fields: OptionFields<'_>) -> OptionMap {
             Reasoning::Effort(effort @ (Effort::Low | Effort::High | Effort::Max))
                 if !toggle_only =>
             {
-                Mapping::Send(json!({
-                    "thinking": {"type": "enabled"},
-                    "reasoning_effort": effort.as_str(),
-                }))
+                thinking_effort(effort)
             }
             Reasoning::Effort(_) => Mapping::unsupported("this model takes no such effort level"),
             Reasoning::Budget { .. } => {
@@ -1031,11 +1135,9 @@ fn zai(model: &str, fields: OptionFields<'_>) -> OptionMap {
             }
         }),
         cache: Mapping::of(fields.cache, automatic_cache),
-        service_tier: Mapping::of(fields.service_tier, |_| Mapping::unsupported(UNSUPPORTED)),
-        verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(UNSUPPORTED)),
-        parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |_| {
-            Mapping::unsupported(UNSUPPORTED)
-        }),
+        service_tier: refuse(fields.service_tier, UNSUPPORTED),
+        verbosity: refuse(fields.verbosity, UNSUPPORTED),
+        parallel_tool_calls: refuse(fields.parallel_tool_calls, UNSUPPORTED),
         top_p: Mapping::of(fields.top_p, |top_p| {
             if (0.01..=1.0).contains(&top_p) {
                 send("top_p", top_p)
@@ -1043,36 +1145,31 @@ fn zai(model: &str, fields: OptionFields<'_>) -> OptionMap {
                 Mapping::unsupported("Z.AI takes `top_p` from 0.01 to 1.0")
             }
         }),
-        seed: Mapping::of(fields.seed, |_| Mapping::unsupported(UNSUPPORTED)),
-        stop: Mapping::of_stop(fields.stop, |stop| stop_list(stop, Some(4))),
+        seed: refuse(fields.seed, UNSUPPORTED),
+        stop: stop_opt(fields.stop, Some(4)),
         cache_key: Mapping::unrouted(fields.cache_key),
     }
 }
 
 fn llamacpp(fields: OptionFields<'_>) -> OptionMap {
     OptionMap {
-        reasoning: Mapping::of(fields.reasoning, |reasoning| match reasoning {
-            Reasoning::Off => send("reasoning_effort", "none"),
-            Reasoning::Effort(effort) => reasoning_effort(effort),
-            Reasoning::Budget { .. } => Mapping::unsupported(
+        reasoning: Mapping::of(fields.reasoning, |reasoning| {
+            effort_only(
+                reasoning,
                 "llama.cpp sets a reasoning budget per server, not per request",
-            ),
+            )
         }),
         cache: Mapping::of(fields.cache, |cache| match cache {
             CacheRetention::None => send("cache_prompt", false),
             CacheRetention::Short => Mapping::Omit("llama-server reuses the prompt cache"),
             CacheRetention::Long => Mapping::unsupported("llama.cpp has no cache retention"),
         }),
-        service_tier: Mapping::of(fields.service_tier, |_| {
-            Mapping::unsupported("llama.cpp has no service tiers")
-        }),
-        verbosity: Mapping::of(fields.verbosity, |_| {
-            Mapping::unsupported("llama.cpp has no verbosity setting")
-        }),
+        service_tier: refuse(fields.service_tier, "llama.cpp has no service tiers"),
+        verbosity: refuse(fields.verbosity, "llama.cpp has no verbosity setting"),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, send_parallel),
-        top_p: Mapping::of(fields.top_p, |top_p| send("top_p", top_p)),
-        seed: Mapping::of(fields.seed, |seed| send("seed", seed)),
-        stop: Mapping::of_stop(fields.stop, |stop| stop_list(stop, None)),
+        top_p: send_opt(fields.top_p, "top_p"),
+        seed: send_opt(fields.seed, "seed"),
+        stop: stop_opt(fields.stop, None),
         cache_key: Mapping::unrouted(fields.cache_key),
     }
 }
@@ -1080,25 +1177,18 @@ fn llamacpp(fields: OptionFields<'_>) -> OptionMap {
 fn ollama(fields: OptionFields<'_>) -> OptionMap {
     const UNSUPPORTED: &str = "Ollama's OpenAI-compatible API does not support it";
     OptionMap {
-        reasoning: Mapping::of(fields.reasoning, |reasoning| match reasoning {
-            Reasoning::Off => send("reasoning_effort", "none"),
-            Reasoning::Effort(effort) => reasoning_effort(effort),
-            Reasoning::Budget { .. } => {
-                Mapping::unsupported("Ollama takes an effort level, not a budget")
-            }
+        reasoning: Mapping::of(fields.reasoning, |reasoning| {
+            effort_only(reasoning, "Ollama takes an effort level, not a budget")
         }),
-        cache: Mapping::of(fields.cache, |cache| match cache {
-            CacheRetention::Short => Mapping::Omit("Ollama reuses the loaded prompt"),
-            CacheRetention::None | CacheRetention::Long => Mapping::unsupported(UNSUPPORTED),
+        cache: Mapping::of(fields.cache, |cache| {
+            passive_cache(cache, "Ollama reuses the loaded prompt", UNSUPPORTED)
         }),
-        service_tier: Mapping::of(fields.service_tier, |_| Mapping::unsupported(UNSUPPORTED)),
-        verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(UNSUPPORTED)),
-        parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |_| {
-            Mapping::unsupported(UNSUPPORTED)
-        }),
-        top_p: Mapping::of(fields.top_p, |top_p| send("top_p", top_p)),
-        seed: Mapping::of(fields.seed, |seed| send("seed", seed)),
-        stop: Mapping::of_stop(fields.stop, |stop| stop_list(stop, None)),
+        service_tier: refuse(fields.service_tier, UNSUPPORTED),
+        verbosity: refuse(fields.verbosity, UNSUPPORTED),
+        parallel_tool_calls: refuse(fields.parallel_tool_calls, UNSUPPORTED),
+        top_p: send_opt(fields.top_p, "top_p"),
+        seed: send_opt(fields.seed, "seed"),
+        stop: stop_opt(fields.stop, None),
         cache_key: Mapping::unrouted(fields.cache_key),
     }
 }
@@ -1121,17 +1211,13 @@ fn cohere(facts: &ModelFacts, model: &str, fields: OptionFields<'_>) -> OptionMa
                 Mapping::unsupported("the Compatibility API takes no thinking budget")
             }
         }),
-        cache: Mapping::of(fields.cache, |_| {
-            Mapping::unsupported("the Compatibility API has no cache control")
-        }),
-        service_tier: Mapping::of(fields.service_tier, |_| Mapping::unsupported(UNSUPPORTED)),
-        verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(UNSUPPORTED)),
-        parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |_| {
-            Mapping::unsupported(UNSUPPORTED)
-        }),
-        top_p: Mapping::of(fields.top_p, |top_p| send("top_p", top_p)),
-        seed: Mapping::of(fields.seed, |seed| send("seed", seed)),
-        stop: Mapping::of_stop(fields.stop, |stop| stop_list(stop, None)),
+        cache: refuse(fields.cache, "the Compatibility API has no cache control"),
+        service_tier: refuse(fields.service_tier, UNSUPPORTED),
+        verbosity: refuse(fields.verbosity, UNSUPPORTED),
+        parallel_tool_calls: refuse(fields.parallel_tool_calls, UNSUPPORTED),
+        top_p: send_opt(fields.top_p, "top_p"),
+        seed: send_opt(fields.seed, "seed"),
+        stop: stop_opt(fields.stop, None),
         cache_key: Mapping::unrouted(fields.cache_key),
     }
 }
@@ -1146,68 +1232,98 @@ fn perplexity(model: &str, fields: OptionFields<'_>) -> OptionMap {
             {
                 reasoning_effort(effort)
             }
-            _ => Mapping::unsupported(
-                "only `sonar-deep-research` takes a reasoning effort, `low` to `high`",
-            ),
+            Reasoning::Off | Reasoning::Effort(_) | Reasoning::Budget { .. } => {
+                Mapping::unsupported(
+                    "only `sonar-deep-research` takes a reasoning effort, `low` to `high`",
+                )
+            }
         }),
-        cache: Mapping::of(fields.cache, |_| Mapping::unsupported(UNSUPPORTED)),
-        service_tier: Mapping::of(fields.service_tier, |_| Mapping::unsupported(UNSUPPORTED)),
-        verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(UNSUPPORTED)),
-        parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |_| {
-            Mapping::unsupported(UNSUPPORTED)
-        }),
-        top_p: Mapping::of(fields.top_p, |top_p| send("top_p", top_p)),
-        seed: Mapping::of(fields.seed, |_| {
-            Mapping::unsupported("unverified for perplexity")
-        }),
-        stop: Mapping::of_stop(fields.stop, |stop| stop_list(stop, None)),
+        cache: refuse(fields.cache, UNSUPPORTED),
+        service_tier: refuse(fields.service_tier, UNSUPPORTED),
+        verbosity: refuse(fields.verbosity, UNSUPPORTED),
+        parallel_tool_calls: refuse(fields.parallel_tool_calls, UNSUPPORTED),
+        top_p: send_opt(fields.top_p, "top_p"),
+        seed: refuse(fields.seed, "unverified for perplexity"),
+        stop: stop_opt(fields.stop, None),
         cache_key: Mapping::unrouted(fields.cache_key),
     }
 }
 
-/// MiniMax's prompt cache on either route: passive, with a fixed retention.
-fn minimax_cache(cache: &CacheRetention) -> Mapping {
-    match cache {
-        CacheRetention::Short => Mapping::Omit("MiniMax caches prompts passively"),
-        CacheRetention::None | CacheRetention::Long => {
-            Mapping::unsupported("MiniMax does not support it")
-        }
-    }
-}
-
-fn minimax(model: &str, fields: OptionFields<'_>) -> OptionMap {
-    const UNSUPPORTED: &str = "MiniMax does not support it";
+fn minimax(model: &str, fields: OptionFields<'_>, endpoint: Endpoint) -> OptionMap {
+    let unsupported = match endpoint {
+        Endpoint::ChatCompletions => "MiniMax does not support it",
+        Endpoint::Responses => "MiniMax's Responses API does not support it",
+    };
     let family = minimax_family(model);
     OptionMap {
-        reasoning: Mapping::of(fields.reasoning, |reasoning| match reasoning {
-            Reasoning::Off if family == MiniMaxFamily::M3 => {
-                send("thinking", json!({"type": "disabled"}))
+        reasoning: Mapping::of(fields.reasoning, |reasoning| match (reasoning, family) {
+            (Reasoning::Off, MiniMaxFamily::M3) => match endpoint {
+                Endpoint::ChatCompletions => send("thinking", json!({"type": "disabled"})),
+                Endpoint::Responses => reasoning_object("none"),
+            },
+            (Reasoning::Off, MiniMaxFamily::M31Flash | MiniMaxFamily::Other) => {
+                Mapping::unsupported("thinking cannot be disabled on this model")
             }
-            Reasoning::Off => Mapping::unsupported("thinking cannot be disabled on this model"),
-            Reasoning::Effort(Effort::Minimal) => {
+            (Reasoning::Effort(Effort::Minimal), _) => {
                 Mapping::unsupported("MiniMax has no `minimal` effort level")
             }
-            Reasoning::Effort(effort) if family == MiniMaxFamily::M31Flash => {
-                Mapping::Send(json!({
+            (Reasoning::Effort(effort), MiniMaxFamily::M31Flash) => match endpoint {
+                Endpoint::ChatCompletions => Mapping::Send(json!({
                     "thinking": {"type": "adaptive"},
                     "reasoning_effort": effort.as_str(),
-                }))
+                })),
+                Endpoint::Responses => reasoning_object(effort.as_str()),
+            },
+            (Reasoning::Effort(_), MiniMaxFamily::M3 | MiniMaxFamily::Other) => {
+                Mapping::unsupported("this model takes no effort level")
             }
-            Reasoning::Effort(_) => Mapping::unsupported("this model takes no effort level"),
-            Reasoning::Budget { .. } => Mapping::unsupported(UNSUPPORTED),
+            (Reasoning::Budget { .. }, _) => Mapping::unsupported(unsupported),
         }),
-        cache: Mapping::of(fields.cache, minimax_cache),
-        service_tier: Mapping::of(fields.service_tier, |_| Mapping::unsupported(UNSUPPORTED)),
-        verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(UNSUPPORTED)),
-        parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |_| {
+        cache: Mapping::of(fields.cache, |cache| {
+            passive_cache(
+                cache,
+                "MiniMax caches prompts passively",
+                "MiniMax does not support it",
+            )
+        }),
+        service_tier: match endpoint {
+            Endpoint::ChatCompletions => refuse(fields.service_tier, unsupported),
+            Endpoint::Responses => Mapping::of(fields.service_tier, |tier| match (tier, family) {
+                (ServiceTier::Default, MiniMaxFamily::M31Flash) => {
+                    Mapping::Omit("the standard tier is the only one")
+                }
+                (ServiceTier::Default, MiniMaxFamily::M3 | MiniMaxFamily::Other) => {
+                    send("service_tier", "standard")
+                }
+                (ServiceTier::Priority, MiniMaxFamily::M3 | MiniMaxFamily::Other) => {
+                    send("service_tier", "priority")
+                }
+                (ServiceTier::Priority, MiniMaxFamily::M31Flash)
+                | (ServiceTier::Auto | ServiceTier::Flex, _) => {
+                    Mapping::unsupported("MiniMax takes the standard and priority tiers only")
+                }
+            }),
+        },
+        verbosity: refuse(fields.verbosity, unsupported),
+        parallel_tool_calls: refuse(
+            fields.parallel_tool_calls,
+            match endpoint {
+                Endpoint::ChatCompletions => "unverified for minimax",
+                Endpoint::Responses => "MiniMax ignores `parallel_tool_calls`",
+            },
+        ),
+        top_p: match endpoint {
+            Endpoint::ChatCompletions => send_opt(fields.top_p, "top_p"),
+            Endpoint::Responses => refuse(fields.top_p, "MiniMax's Responses API ignores `top_p`"),
+        },
+        seed: endpoint.seed(fields.seed, |_| {
             Mapping::unsupported("unverified for minimax")
         }),
-        top_p: Mapping::of(fields.top_p, |top_p| send("top_p", top_p)),
-        seed: Mapping::of(fields.seed, |_| {
-            Mapping::unsupported("unverified for minimax")
-        }),
-        stop: Mapping::of_stop(fields.stop, |stop| stop_list(stop, None)),
-        cache_key: Mapping::unrouted(fields.cache_key),
+        stop: endpoint.stop(fields.stop, |stop| stop_list(stop, None)),
+        cache_key: match endpoint {
+            Endpoint::ChatCompletions => Mapping::unrouted(fields.cache_key),
+            Endpoint::Responses => prompt_cache_key(fields.cache_key),
+        },
     }
 }
 
@@ -1217,32 +1333,27 @@ fn xiaomimimo(fields: OptionFields<'_>) -> OptionMap {
     OptionMap {
         reasoning: Mapping::of(fields.reasoning, |reasoning| match reasoning {
             Reasoning::Off => send("thinking", json!({"type": "disabled"})),
-            _ => Mapping::unsupported("MiMo takes only thinking enabled or disabled"),
+            Reasoning::Effort(_) | Reasoning::Budget { .. } => {
+                Mapping::unsupported("MiMo takes only thinking enabled or disabled")
+            }
         }),
-        cache: Mapping::of(fields.cache, |cache| match cache {
-            CacheRetention::Short => Mapping::Omit("MiMo caches prompts implicitly"),
-            CacheRetention::None | CacheRetention::Long => Mapping::unsupported(UNSUPPORTED),
+        cache: Mapping::of(fields.cache, |cache| {
+            passive_cache(cache, "MiMo caches prompts implicitly", UNSUPPORTED)
         }),
-        service_tier: Mapping::of(fields.service_tier, |_| Mapping::unsupported(UNSUPPORTED)),
-        verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(UNSUPPORTED)),
-        parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |_| {
-            Mapping::unsupported("MiMo has no `parallel_tool_calls` parameter")
-        }),
+        service_tier: refuse(fields.service_tier, UNSUPPORTED),
+        verbosity: refuse(fields.verbosity, UNSUPPORTED),
+        parallel_tool_calls: refuse(
+            fields.parallel_tool_calls,
+            "MiMo has no `parallel_tool_calls` parameter",
+        ),
         top_p: Mapping::of(fields.top_p, |top_p| match thinking_off {
             true => send("top_p", top_p),
             false => Mapping::unsupported("MiMo fixes `top_p` at 0.95 while thinking"),
         }),
-        seed: Mapping::of(fields.seed, |_| {
-            Mapping::unsupported("MiMo has no `seed` parameter")
-        }),
-        stop: Mapping::of_stop(fields.stop, |stop| stop_list(stop, Some(4))),
+        seed: refuse(fields.seed, "MiMo has no `seed` parameter"),
+        stop: stop_opt(fields.stop, Some(4)),
         cache_key: Mapping::unrouted(fields.cache_key),
     }
-}
-
-/// `verbosity` for the Responses API, inside `text`.
-fn text_verbosity(verbosity: &Verbosity) -> Mapping {
-    send("text", json!({"verbosity": verbosity.as_str()}))
 }
 
 /// How the Responses wire answers `fields` for `request`, by dialect
@@ -1255,18 +1366,23 @@ pub(crate) fn responses_options(
 ) -> OptionMap {
     use super::responses_api::wire::ResponsesContract;
     use super::wire::{DOUBLEWORD, GROQ, MINIMAX, MOONSHOT, OPENAI, OPENROUTER};
-    let model = request.model.as_deref().unwrap_or(&responses.model);
+
+    let model = effective_model(request, &responses.model);
     let facts = &responses.facts;
     let dialect = &responses.provider.dialect;
     let is = |other: &super::wire::Dialect| dialect.name == other.name;
     match dialect.quirks.responses.contract {
         ResponsesContract::Codex => codex(fields),
-        ResponsesContract::Xai => xai_responses(facts, model, fields),
-        ResponsesContract::OpenAi if is(&OPENAI) => openai_responses(facts, model, fields),
-        ResponsesContract::OpenAi if is(&OPENROUTER) => openrouter_responses(facts, model, fields),
-        ResponsesContract::OpenAi if is(&GROQ) => groq_responses(facts, model, fields),
-        ResponsesContract::OpenAi if is(&MINIMAX) => minimax_responses(model, fields),
-        ResponsesContract::OpenAi if is(&MOONSHOT) => moonshot_responses(model, fields),
+        ResponsesContract::Xai => xai(facts, model, fields, Endpoint::Responses),
+        ResponsesContract::OpenAi if is(&OPENAI) => {
+            openai(facts, model, fields, OpenAiRoute::Responses)
+        }
+        ResponsesContract::OpenAi if is(&OPENROUTER) => {
+            openrouter(facts, model, fields, Endpoint::Responses)
+        }
+        ResponsesContract::OpenAi if is(&GROQ) => groq(facts, model, fields, Endpoint::Responses),
+        ResponsesContract::OpenAi if is(&MINIMAX) => minimax(model, fields, Endpoint::Responses),
+        ResponsesContract::OpenAi if is(&MOONSHOT) => moonshot(model, fields, Endpoint::Responses),
         ResponsesContract::OpenAi if is(&DOUBLEWORD) => doubleword_responses(facts, model, fields),
         ResponsesContract::OpenAi if is(&crate::providers::copilot::wire::DIALECT) => {
             copilot_responses(fields)
@@ -1279,203 +1395,38 @@ pub(crate) fn responses_options(
     }
 }
 
-/// `reasoning` on the Responses API, as `reasoning.effort`.
-fn reasoning_object(effort: &str) -> Mapping {
-    send("reasoning", json!({"effort": effort}))
-}
-
-fn no_seed(seed: Option<u64>) -> Mapping {
-    Mapping::of(seed, |_| {
-        Mapping::unsupported("Responses has no seed parameter")
-    })
-}
-
-fn no_stop(stop: &[String]) -> Mapping {
-    Mapping::of_stop(stop, |_| {
-        Mapping::unsupported("Responses has no stop parameter")
-    })
-}
-
-fn openai_responses(facts: &ModelFacts, model: &str, fields: OptionFields<'_>) -> OptionMap {
-    let spec = openai_spec(facts, model);
-    OptionMap {
-        reasoning: Mapping::of(fields.reasoning, |reasoning| match reasoning {
-            Reasoning::Budget { .. } => {
-                Mapping::unsupported("Responses takes an effort level, not a budget")
-            }
-            _ if reasons(facts, model) == Some(false) => Mapping::does_not_reason(reasoning),
-            Reasoning::Off if spec.is_none() && !named_responses_can_disable(model) => {
-                Mapping::unsupported("this model cannot turn reasoning off")
-            }
-            Reasoning::Off => {
-                off_refusal(facts, spec, model).unwrap_or_else(|| reasoning_object("none"))
-            }
-            Reasoning::Effort(effort) => {
-                effort_refusal(spec, effort).unwrap_or_else(|| reasoning_object(effort.as_str()))
-            }
-        }),
-        cache: Mapping::of(fields.cache, |cache| {
-            openai_cache(
-                facts,
-                model,
-                cache,
-                send("prompt_cache_options", json!({"ttl": "12h"})),
-            )
-        }),
-        service_tier: Mapping::of(fields.service_tier, openai_tier),
-        verbosity: Mapping::of(fields.verbosity, |verbosity| {
-            openai_verbosity(facts, model, verbosity, text_verbosity)
-        }),
-        parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, send_parallel),
-        top_p: Mapping::of(fields.top_p, |top_p| {
-            openai_top_p(facts, model, top_p, fields.reasoning)
-        }),
-        seed: no_seed(fields.seed),
-        stop: no_stop(fields.stop),
-        cache_key: prompt_cache_key(fields.cache_key),
-    }
-}
-
-/// xAI's Responses route: Chat's cells, with reasoning as an object and no
-/// `verbosity`, `seed` or `stop`.
-fn xai_responses(facts: &ModelFacts, model: &str, fields: OptionFields<'_>) -> OptionMap {
-    const UNSUPPORTED: &str = "xAI's Responses API does not support it";
-    let mut options = xai(facts, model, fields);
-    options.reasoning = Mapping::of(fields.reasoning, |reasoning| {
-        xai_reasoning(facts, model, reasoning, reasoning_object)
-    });
-    options.verbosity = Mapping::of(fields.verbosity, |_| Mapping::unsupported(UNSUPPORTED));
-    options.seed = Mapping::of(fields.seed, |_| Mapping::unsupported(UNSUPPORTED));
-    options.stop = Mapping::of_stop(fields.stop, |_| Mapping::unsupported(UNSUPPORTED));
-    options
-}
-
-/// OpenRouter's Responses route: Chat's cells, with an explicit-cache
-/// opt-out for OpenAI models, `text.verbosity` and no `seed` or `stop`.
-fn openrouter_responses(facts: &ModelFacts, model: &str, fields: OptionFields<'_>) -> OptionMap {
-    let mut options = openrouter(facts, model, fields);
-    options.cache = Mapping::of(fields.cache, |cache| match cache {
-        CacheRetention::None if model.starts_with("openai/") && caches_by_options(facts, model) => {
-            send("prompt_cache_options", json!({"mode": "explicit"}))
-        }
-        cache => openrouter_cache(model, cache),
-    });
-    options.verbosity = Mapping::of(fields.verbosity, text_verbosity);
-    options.seed = no_seed(fields.seed);
-    options.stop = no_stop(fields.stop);
-    options
-}
-
-/// Groq's Responses route (beta): Chat's cells, with reasoning as an
-/// object and no `seed` or `stop`.
-fn groq_responses(facts: &ModelFacts, model: &str, fields: OptionFields<'_>) -> OptionMap {
-    let mut options = groq(facts, model, fields);
-    options.reasoning = Mapping::of(fields.reasoning, |reasoning| {
-        groq_reasoning(facts, model, reasoning, reasoning_object)
-    });
-    options.seed = no_seed(fields.seed);
-    options.stop = no_stop(fields.stop);
-    options
-}
-
-/// MiniMax's Responses route: `reasoning.effort` in place of Chat's
-/// `thinking`, `standard` and `priority` tiers, and a fixed `top_p` and
-/// parallel tool calling it ignores.
-fn minimax_responses(model: &str, fields: OptionFields<'_>) -> OptionMap {
-    const UNSUPPORTED: &str = "MiniMax's Responses API does not support it";
-    let family = minimax_family(model);
-    OptionMap {
-        reasoning: Mapping::of(fields.reasoning, |reasoning| match reasoning {
-            Reasoning::Off if family == MiniMaxFamily::M3 => reasoning_object("none"),
-            Reasoning::Off => Mapping::unsupported("thinking cannot be disabled on this model"),
-            Reasoning::Effort(Effort::Minimal) => {
-                Mapping::unsupported("MiniMax has no `minimal` effort level")
-            }
-            Reasoning::Effort(effort) if family == MiniMaxFamily::M31Flash => {
-                reasoning_object(effort.as_str())
-            }
-            Reasoning::Effort(_) => Mapping::unsupported("this model takes no effort level"),
-            Reasoning::Budget { .. } => Mapping::unsupported(UNSUPPORTED),
-        }),
-        cache: Mapping::of(fields.cache, minimax_cache),
-        service_tier: Mapping::of(fields.service_tier, |tier| match tier {
-            ServiceTier::Default if family == MiniMaxFamily::M31Flash => {
-                Mapping::Omit("the standard tier is the only one")
-            }
-            ServiceTier::Default => send("service_tier", "standard"),
-            ServiceTier::Priority if family != MiniMaxFamily::M31Flash => {
-                send("service_tier", "priority")
-            }
-            _ => Mapping::unsupported("MiniMax takes the standard and priority tiers only"),
-        }),
-        verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(UNSUPPORTED)),
-        parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |_| {
-            Mapping::unsupported("MiniMax ignores `parallel_tool_calls`")
-        }),
-        top_p: Mapping::of(fields.top_p, |_| {
-            Mapping::unsupported("MiniMax's Responses API ignores `top_p`")
-        }),
-        seed: no_seed(fields.seed),
-        stop: no_stop(fields.stop),
-        cache_key: prompt_cache_key(fields.cache_key),
-    }
-}
-
-/// Moonshot's Responses route, which serves the Kimi K3 family only: it
-/// always reasons, and takes Chat's `prompt_cache_options`.
-fn moonshot_responses(model: &str, fields: OptionFields<'_>) -> OptionMap {
-    const UNSUPPORTED: &str = "Moonshot's Responses API does not take it";
-    let name = model.rsplit('/').next().unwrap_or(model);
-    let k3 = name.starts_with(crate::providers::moonshot::KIMI_K3);
-    OptionMap {
-        reasoning: Mapping::of(fields.reasoning, |reasoning| match reasoning {
-            Reasoning::Effort(effort @ (Effort::Low | Effort::High | Effort::Max)) if k3 => {
-                reasoning_object(effort.as_str())
-            }
-            Reasoning::Off => Mapping::unsupported("this model cannot turn thinking off"),
-            Reasoning::Effort(_) => Mapping::unsupported("this model takes no such effort level"),
-            Reasoning::Budget { .. } => {
-                Mapping::unsupported("Moonshot takes an effort level, not a budget")
-            }
-        }),
-        cache: Mapping::of(fields.cache, moonshot_cache),
-        service_tier: Mapping::of(fields.service_tier, |_| Mapping::unsupported(UNSUPPORTED)),
-        verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(UNSUPPORTED)),
-        parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |_| {
-            Mapping::unsupported(UNSUPPORTED)
-        }),
-        top_p: Mapping::of(fields.top_p, |_| Mapping::unsupported(UNSUPPORTED)),
-        seed: no_seed(fields.seed),
-        stop: no_stop(fields.stop),
-        cache_key: prompt_cache_key(fields.cache_key),
-    }
-}
-
 /// Doubleword's Responses route: the flex tier, which the call waits for
 /// unless `additional_params` sets `background`, the realtime `priority`
 /// tier, the effort levels the model's catalog row lists, and `top_p`. It
 /// ignores the rest, and rejects `parallel_tool_calls: false`.
 fn doubleword_responses(facts: &ModelFacts, model: &str, fields: OptionFields<'_>) -> OptionMap {
-    let mut options = refuse_all(fields, "Doubleword's Responses route does not take it");
-    options.top_p = Mapping::of(fields.top_p, |top_p| send("top_p", top_p));
-    options.reasoning = Mapping::of(fields.reasoning, |reasoning| {
-        catalog_level(
-            facts,
-            super::wire::DOUBLEWORD.name,
-            model,
-            reasoning,
-            "Doubleword takes an effort level, not a budget",
-            reasoning_object,
-        )
-    });
-    options.service_tier = Mapping::of(fields.service_tier, |tier| match tier {
-        ServiceTier::Flex => send("service_tier", "flex"),
-        ServiceTier::Priority => send("service_tier", "priority"),
-        ServiceTier::Auto | ServiceTier::Default => {
-            Mapping::unsupported("Doubleword takes the flex and priority tiers only")
-        }
-    });
-    options
+    const UNSUPPORTED: &str = "Doubleword's Responses route does not take it";
+    OptionMap {
+        reasoning: Mapping::of(fields.reasoning, |reasoning| {
+            catalog_level(
+                facts,
+                super::wire::DOUBLEWORD.name,
+                model,
+                reasoning,
+                "Doubleword takes an effort level, not a budget",
+                Endpoint::Responses,
+            )
+        }),
+        cache: refuse(fields.cache, UNSUPPORTED),
+        service_tier: Mapping::of(fields.service_tier, |tier| match tier {
+            ServiceTier::Flex => send("service_tier", "flex"),
+            ServiceTier::Priority => send("service_tier", "priority"),
+            ServiceTier::Auto | ServiceTier::Default => {
+                Mapping::unsupported("Doubleword takes the flex and priority tiers only")
+            }
+        }),
+        verbosity: refuse(fields.verbosity, UNSUPPORTED),
+        parallel_tool_calls: refuse(fields.parallel_tool_calls, UNSUPPORTED),
+        top_p: send_opt(fields.top_p, "top_p"),
+        seed: refuse(fields.seed, UNSUPPORTED),
+        stop: refuse_stop(fields.stop, UNSUPPORTED),
+        cache_key: Mapping::unrouted(fields.cache_key),
+    }
 }
 
 /// The ChatGPT (Codex) backend: no public reference; the cells follow the
@@ -1508,9 +1459,9 @@ fn codex(fields: OptionFields<'_>) -> OptionMap {
         }),
         verbosity: Mapping::of(fields.verbosity, text_verbosity),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, send_parallel),
-        top_p: Mapping::of(fields.top_p, |_| Mapping::unsupported(UNSUPPORTED)),
-        seed: Mapping::of(fields.seed, |_| Mapping::unsupported(UNSUPPORTED)),
-        stop: Mapping::of_stop(fields.stop, |_| Mapping::unsupported(UNSUPPORTED)),
+        top_p: refuse(fields.top_p, UNSUPPORTED),
+        seed: refuse(fields.seed, UNSUPPORTED),
+        stop: refuse_stop(fields.stop, UNSUPPORTED),
         cache_key: prompt_cache_key(fields.cache_key),
     }
 }
@@ -1536,10 +1487,10 @@ fn copilot_responses(fields: OptionFields<'_>) -> OptionMap {
             CacheRetention::Long => Mapping::Omit("Copilot echoes a 24 hour retention"),
             CacheRetention::None | CacheRetention::Short => Mapping::unsupported(UNVERIFIED),
         }),
-        service_tier: Mapping::of(fields.service_tier, |_| Mapping::unsupported(UNVERIFIED)),
-        verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(UNVERIFIED)),
+        service_tier: refuse(fields.service_tier, UNVERIFIED),
+        verbosity: refuse(fields.verbosity, UNVERIFIED),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, send_parallel),
-        top_p: Mapping::of(fields.top_p, |top_p| send("top_p", top_p)),
+        top_p: send_opt(fields.top_p, "top_p"),
         seed: no_seed(fields.seed),
         stop: no_stop(fields.stop),
         cache_key: Mapping::unrouted(fields.cache_key),
