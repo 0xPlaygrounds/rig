@@ -55,8 +55,9 @@ It runs on Linux and macOS with Rust 1.97.1 or newer.
 The [agent guide](docs/agent.md) covers the rest, and the
 [plugin guide](crates/rig-harness/PLUGINS.md) shows how to write a plugin.
 
-On Linux, the optional [Rust code mode plugin](plugins/rig-rust-codemode)
-lets a model run a sandboxed Rust snippet that calls its Rig tools.
+The optional [Rust code mode plugin](plugins/rig-rust-codemode) lets a model
+build and run a native Rust program, with any crates.io crates, that calls
+its Rig tools.
 
 Already paying for another coding agent? The optional
 [`rig-bridge`](plugins/rig-bridge) plugin uses Claude Code, Codex, Grok

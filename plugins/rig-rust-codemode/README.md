@@ -1,48 +1,51 @@
 # Rig Rust code mode
 
-`run_rust` compiles a Rust function body or `fn main()` to WebAssembly and
-returns the text it prints. It runs on Linux and is off by default. Install
-`bubblewrap` (at `/usr/bin/bwrap`), enable Linux user namespaces, and install the
-Wasm target for the Rust toolchain used by Rig:
+`run_rust` builds a Rust program with cargo and runs it natively, in the
+agent's working directory, the way `shell` runs a command. Nothing is
+sandboxed or limited: the program can read and write files, use the network,
+start processes and threads, use `unsafe` and FFI, and depend on any crate
+from crates.io. It runs on Linux and macOS with a Rust toolchain on `PATH`,
+and is off by default:
 
 ```sh
-rustup target add wasm32-unknown-unknown
 rig plugin enable rig_rust_codemode::RustCodeModePlugin
 ```
 
-A `fn main()` returning `Err` fails the tool call. A snippet can use the Rust
-standard library but cannot load additional crates.
-The guest has no filesystem, network, process, or clock access. Use
-`call_tool(name, args_json)` to call a tool the agent already has permission to
-use. The call goes through the same gates as a direct tool call; cancellation
-cannot undo effects already performed. Recursive calls to `run_rust`,
-`run_steel`, and `run_js` are refused.
+`code` is a whole program with `fn main()`, or the body of one, in which `?`
+works. `dependencies` names crates as Cargo.toml's `[dependencies]` does, and
+`timeout_secs` stops a program that runs too long:
 
-```rust,ignore
-match call_tool("inspect", "{}") {
-    Ok(text) => println!("{text}"),
-    Err(error) => eprintln!("{error}"),
+```json
+{
+  "code": "let re = regex::Regex::new(r\"\\d+\")?; println!(\"{}\", re.is_match(\"a1\"));",
+  "dependencies": {"regex": "1"}
 }
 ```
 
-`call_tool` accepts a JSON object and returns the tool's text or an error.
-`json_str(s)` quotes a single JSON string. The prelude captures `print!`,
-`println!`, `eprint!`, `eprintln!`, and panic messages.
+Every program can call the agent's Rig tools with the `rig_host` crate. A
+call goes through the same gates as the agent's own calls, and it ends when
+the `run_rust` call ends. Calls from several threads run at once. Recursive
+calls to `run_rust`, `run_steel` and `run_js` are refused.
 
-```toml
-[rust_codemode]
-max_seconds = 30     # Runtime wall time, including waits for child tools
-max_calls = 100
-max_memory_mb = 32
-max_fuel = 100000000
+```rust,ignore
+let text = rig_host::call_tool("read", rig_host::json!({"path": "Cargo.toml"}))?;
+println!("{}", text.lines().count());
 ```
 
-Compilation has a separate 15-second deadline, a two-compiler process-wide
-limit, and 64 KiB source and 4 MiB artifact limits. The source gate rejects
-compile-time file and environment access, FFI, and user-defined macros. The
-compiler runs with a cleared environment, resource limits and a private mount
-and network namespace, not in the guest VM. It sees its toolchain and system
-libraries read-only and writes to a private directory under the Rig home cache.
-Use a trusted Rust toolchain on `PATH` and a disk-backed `RIG_HOME`. If the
-compiler sandbox is unavailable there is no unsandboxed fallback. Guest requests,
-responses and accumulated output are each limited to 64 KiB.
+`call_tool` blocks until the tool answers; in async code, call it from
+`spawn_blocking`. Its error says whether the tool failed
+(`ToolError::Failed`) or the call could not be made (`ToolError::Unreachable`).
+In a body, return early with `return Ok(())`.
+
+The tool returns cargo's errors when the program does not build, else its
+stdout and stderr, interleaved, and its exit code. The output is cut and
+spilled the way `shell`'s is. An exit code other than 0 fails the call.
+
+Builds happen under `RIG_HOME/cache/rust-codemode`, in one target directory
+every build shares, so a dependency builds once; cargo runs from the working
+directory, so the project's cargo configuration applies. Up to four programs
+build at once, also across rig processes, taking turns on the shared target
+directory; each then runs from a copy of its own, so any number run at once. The first build fetches
+`serde` and `serde_json` for `rig_host`, and needs crates.io. A launcher
+wrapper set for every process (a sandbox with a private `/tmp`, say) also
+wraps cargo and the program, which then may not reach the tool socket.

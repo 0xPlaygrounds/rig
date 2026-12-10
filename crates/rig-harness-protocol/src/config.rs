@@ -248,9 +248,10 @@ agents, messages them and waits on their reports. Adds the agent picker.";
                 "The run_steel tool: one Scheme program that makes several tool calls and \
 branches on their results; with Subagents on, it also runs agents.";
             off rig_rust_codemode::RustCodeModePlugin, "rig-rust-codemode", "Rust programs",
-                ["linux"], None,
-                "The run_rust tool: compiles a Rust snippet to sandboxed WebAssembly and calls \
-Rig tools through the usual gates.";
+                ["linux", "macos"], None,
+                "The run_rust tool: builds a Rust program with cargo and any crates.io crates and \
+runs it natively, unsandboxed, as shell runs a command; it calls Rig tools through the usual \
+gates.";
             off rig_basics::telemetry::effect_log::EffectLogPlugin, "rig-basics",
                 "Effect log", [], None,
                 "The effect log: every model call, tool call and message, as a record in the \
