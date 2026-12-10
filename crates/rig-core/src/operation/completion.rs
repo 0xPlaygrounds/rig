@@ -123,19 +123,17 @@ impl Operation for Completion {
         crate::completion::options::check(target, &mut request)?;
         // Message cache points name the history as written; they are moved
         // with it once it is adapted.
-        let written = request.cache_points.iter().any(|point| {
+        let has_message_cache_points = request.cache_points.iter().any(|point| {
             matches!(
                 point,
                 crate::completion::CachePoint::Messages(_)
                     | crate::completion::CachePoint::Within { .. }
             )
         });
-        let written = written.then(|| {
-            let documents = (!target.takes_documents())
-                .then(|| request.normalized_documents())
-                .flatten();
-            (request.chat_history.clone(), documents)
-        });
+        let mut documents = (!target.takes_documents())
+            .then(|| request.normalized_documents())
+            .flatten();
+        let written = has_message_cache_points.then(|| request.chat_history.clone());
         let stored = target.continues_stored(&request);
         let model = request.model.as_deref().unwrap_or(target.model());
         // Only a target that binds items to the context reads it.
@@ -154,8 +152,13 @@ impl Operation for Completion {
         // itself.
         let mut history = std::mem::take(&mut request.chat_history);
         if !target.takes_documents() {
-            if let Some(documents) = request.normalized_documents() {
-                crate::completion::request::insert_after_leading_system(&mut history, documents);
+            let docs = if has_message_cache_points {
+                documents.clone()
+            } else {
+                documents.take()
+            };
+            if let Some(docs) = docs {
+                crate::completion::request::insert_after_leading_system(&mut history, docs);
             }
             request.documents.clear();
         }
@@ -165,7 +168,7 @@ impl Operation for Completion {
         let memo = kept.as_deref_mut().unwrap_or(&mut fresh);
         let adapted = crate::completion::history::adapt_for(history, target, &shape, memo);
         drop(kept);
-        if let Some((written, documents)) = written {
+        if let Some(written) = written {
             request.cache_points = crate::completion::history::cache_points(
                 &request.cache_points,
                 &written,
