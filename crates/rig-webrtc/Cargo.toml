@@ -30,9 +30,15 @@ opus-pure = { version = "0.2.6", optional = true }
 
 [dev-dependencies]
 rig-core = { path = "../rig-core", version = "0.47.2", default-features = false, features = ["kit"] }
+divan = { workspace = true }
 futures = { workspace = true }
 web-time = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
+
+[[bench]]
+name = "audio"
+harness = false
+required-features = ["opus"]
 
 [features]
 # Opus encoding and decoding, through the pure-Rust `opus-pure`. Without it

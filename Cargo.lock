@@ -15190,6 +15190,7 @@ dependencies = [
 name = "rig-webrtc"
 version = "0.47.2"
 dependencies = [
+ "divan",
  "futures",
  "opus-pure",
  "rig-core",
