@@ -1,0 +1,36 @@
+[package]
+name = "rig-hidden-desktop-wayland"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+readme = "README.md"
+description = "An optional Linux rig-harness plugin that runs and drives GUI applications and browsers on an isolated headless Wayland desktop."
+repository = "https://github.com/0xPlaygrounds/rig"
+
+[lints]
+workspace = true
+
+[dependencies]
+rig-harness = { path = "../../crates/rig-harness", version = "0.47.2", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rig-harness = { path = "../../crates/rig-harness", version = "0.47.2" }
+base64 = { workspace = true }
+bevy_ecs = { workspace = true }
+bevy_tasks = { workspace = true }
+libc = { workspace = true }
+png = "0.18"
+rig-basics = { path = "../rig-basics", version = "0.47.2", default-features = false }
+schemars = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-scanner = "0.31.2"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rig-core = { workspace = true, features = ["test-utils"] }
+rig-harness-test-support = { path = "../../test-support/rig-harness-test-support", default-features = false }

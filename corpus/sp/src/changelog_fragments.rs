@@ -54,9 +54,7 @@ pub struct ChangelogFragmentsPlugin;
 
 impl Plugin for ChangelogFragmentsPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<ClockPlugin>() {
-            app.add_plugins(ClockPlugin);
-        }
+        app.ensure_plugin(ClockPlugin);
         app.add_setting::<ChangelogSettings>(NAME)
             .init_resource::<ProjectRoot>()
             .init_resource::<ProjectWorkspace>()

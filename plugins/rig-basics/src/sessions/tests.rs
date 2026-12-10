@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use bevy_ecs::message::Messages;
 use rig_core::completion::Message;
 use rig_ecs::AgentPlugin;
+use rig_ecs::commands::RunCommand;
 use rig_ecs::inbox::Recalled;
 use rig_ecs::prelude::{SavedAgent, Session, Store};
 use rig_ecs::session_log::SessionLogPlugin;
-use rig_harness::commands::RunCommand;
 use rig_harness::harness_protocol::Home;
 use rig_harness::prelude::{AppKeepsExt, ReflectSaved, StoreOpener};
 use rig_harness_test_support::{MemoryStore, app_in, commit_message, first_agent, scratch_home};
@@ -225,7 +225,7 @@ fn resume_opens_the_session_picker() {
     };
     let world = app.world_mut();
     let agent = spawn_root(world, ()).id();
-    let resume = || rig_harness::commands::RunCommand::new(agent, "resume".to_owned());
+    let resume = || rig_ecs::commands::RunCommand::new(agent, "resume".to_owned());
     world.trigger(resume());
     world.flush();
     assert_eq!(world.query::<&SessionPicker>().iter(world).count(), 0);
@@ -494,7 +494,7 @@ fn resume_runs_the_session_a_name_names() {
     let world = app.world_mut();
     let agent = spawn_root(world, ()).id();
     for args in ["resume Parser", "resume Nobody"] {
-        world.trigger(rig_harness::commands::RunCommand::new(agent, args));
+        world.trigger(rig_ecs::commands::RunCommand::new(agent, args));
     }
     world.flush();
     let exits = world.resource::<Exits>().0.clone();

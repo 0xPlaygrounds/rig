@@ -21,8 +21,23 @@ Subagents, compaction, usage and the effect log are plugins on its public API.
 - `model`: the agent's catalog model and how it is connected.
 - `tasks`, `effects`: work off the main thread on Bevy's task pools, and the
   one path every effect is dispatched and recorded through.
+- `harness`: `Harness`, the handle a code mode drives agents with from async
+  code: it spawns agents, sends them requests, awaits their replies and calls
+  their tools, each a job the next frame runs, so it never blocks the loop.
 - `session_log`, `restore`: the session log in any rig-memory `Store`, the
   restore after a restart, and state kept with the session (`Saved`).
+
+For a database-backed world, await `Replica::hydrate(&store)` before running the
+app, pass the replica in an `Arc` to `session_log::open_session`, and await
+`replica.drain(&store)` from the host at persistence boundaries and after the
+final frame. Use one writer per session. An ECS flush, including the pre-tool
+flush, reaches the replica, not the database. This path does not guarantee that
+a side effect waits for its interruption marker to reach the database.
+
+To inspect history, read `Session::as_of(&replica, until)` and call
+`restore::project_session` in a fresh `World` with saved types registered but
+no live agent or plugin observers. It restores state without running turns or
+starting a logger.
 
 The basics of a plugin, with links to working examples, are in rig-harness's
 [plugin guide](../rig-harness/PLUGINS.md).

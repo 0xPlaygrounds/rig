@@ -1,0 +1,253 @@
+use std::path::Path;
+use std::sync::mpsc::Receiver;
+
+use rig_core::test_utils::MockCompletionModel;
+use rig_ecs::prelude::*;
+use rig_harness::prelude::Home;
+use rig_harness_test_support::{MemoryStore, app_on, calls, connect, scratch_dir, start_call};
+use serde_json::json;
+
+use super::*;
+
+#[derive(Deserialize, JsonSchema)]
+struct Echo {
+    text: String,
+}
+
+fn echo(called: On<ToolCalled<Echo>>, mut commands: Commands) {
+    commands
+        .entity(called.call)
+        .insert(Outcome::from(ToolResult::success(
+            called.args.text.clone().into(),
+        )));
+}
+
+#[derive(Component)]
+struct HeldEcho;
+
+fn hold_echo(calls: Query<(Entity, &ToolRequest), ReadyToStart>, mut commands: Commands) {
+    for (call, request) in &calls {
+        if request.call.function.name.as_str() == "echo" {
+            commands.spawn((HeldEcho, HoldOf(call)));
+        }
+    }
+}
+
+fn app(root: &Path, model: &MockCompletionModel) -> (App, Receiver<()>, Entity) {
+    let (mut app, wake) = app_on(&MemoryStore::default());
+    app.insert_resource(RigHome(Home::at(root)))
+        .add_plugins((AgentPlugin, SessionLogPlugin, RustCodeModePlugin))
+        .add_open_tool("echo", "Echo text.", ToolOptions::default(), echo);
+    let agent = match connect(model) {
+        Some(connection) => {
+            let choice = ModelChoice(connection.spec.reference());
+            spawn_root(app.world_mut(), (connection, choice)).id()
+        }
+        None => spawn_root(app.world_mut(), ()).id(),
+    };
+    (app, wake, agent)
+}
+
+/// What `program` with `args` printed and how it ended.
+fn command_output(program: &str, args: &[&str]) -> Option<std::process::Output> {
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    rig_tools::process::Process::start(command, rig_tools::process::Spawn::default())
+        .and_then(|process| process.output(None))
+        .ok()
+}
+
+/// Runs `app` until `done`, for as long as a cold build of a program's
+/// dependencies may take on a slow machine: the shared helper's deadline
+/// is for work that does not compile crates.
+fn run_until(app: &mut App, wakes: &Receiver<()>, done: impl Fn(&World) -> bool) {
+    let started = std::time::Instant::now();
+    while !done(app.world()) && started.elapsed() < std::time::Duration::from_secs(300) {
+        app.update();
+        wakes
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .ok();
+    }
+}
+
+fn no_model() -> MockCompletionModel {
+    MockCompletionModel::from_stream_turns(Vec::<Vec<rig_core::test_utils::MockStreamEvent>>::new())
+}
+
+/// The answer to a `run_rust` call of `args`: whether it succeeded, and its text.
+fn ran(app: &mut App, wake: &Receiver<()>, agent: Entity, args: Value) -> (bool, String) {
+    let call =
+        start_call(app.world_mut(), agent, (RUN_RUST, "rust"), args).unwrap_or(Entity::PLACEHOLDER);
+    run_until(app, wake, |world| world.get::<Outcome>(call).is_some());
+    let result = app.world().get::<Outcome>(call).map(Outcome::tool_result);
+    let text = result
+        .as_ref()
+        .map(|result| result.output().render())
+        .unwrap_or_default();
+    (result.is_some_and(|result| result.is_success()), text)
+}
+
+#[test]
+fn real_cargo_builds_and_runs_programs_that_call_rig_tools() {
+    let root = scratch_dir("rust-codemode-real");
+    let (mut app, wake, agent) = app(&root, &no_model());
+    // Every HostsProgram tool is refused to a program, centrally.
+    app.add_program_tool("run_js", "Test stand-in.", ToolOptions::default(), echo);
+    app.finish();
+    app.update();
+
+    // A body, with `?`, a crates.io dependency, a tool call and a thread.
+    let (ok, text) = ran(
+        &mut app,
+        &wake,
+        agent,
+        json!({
+            "code": r#"
+                // Four calls at once, each from a thread of its own.
+                let calls: Vec<_> = (0..4)
+                    .map(|n| std::thread::spawn(move || {
+                        rig_host::call_tool("echo", rig_host::json!({"text": format!("hi 🌱 {n}")}))
+                    }))
+                    .collect();
+                let mut texts = Vec::new();
+                for call in calls {
+                    texts.push(call.join().map_err(|_| "a thread panicked")??);
+                }
+                let mut buffer = itoa::Buffer::new();
+                println!("{} {}", texts.join(","), buffer.format(42));
+                let refused = rig_host::call_tool("run_js", rig_host::json!({}));
+                eprintln!("{}", refused.map_err(|error| error.to_string()).unwrap_err());
+            "#,
+            "dependencies": {"itoa": "1"},
+        }),
+    );
+    assert!(ok, "{text}");
+    assert!(
+        text.contains("hi 🌱 0,hi 🌱 1,hi 🌱 2,hi 🌱 3 42"),
+        "{text}"
+    );
+    assert!(text.contains("recursive code-mode"), "{text}");
+    assert!(text.contains("[exit code 0]"), "{text}");
+
+    // A main that fails fails the call, with what it printed.
+    let (ok, text) = ran(
+        &mut app,
+        &wake,
+        agent,
+        json!({"code": "fn main() -> Result<(), String> { println!(\"before\"); Err(\"main failed\".into()) }"}),
+    );
+    assert!(
+        !ok && text.contains("before") && text.contains("main failed"),
+        "{text}"
+    );
+    assert!(text.contains("[exit code 1]"), "{text}");
+
+    // A program that does not build answers with cargo's errors.
+    let (ok, text) = ran(
+        &mut app,
+        &wake,
+        agent,
+        json!({"code": "let x: usize = \"no\";"}),
+    );
+    assert!(
+        !ok && text.contains("did not build") && text.contains("mismatched types"),
+        "{text}"
+    );
+
+    // A dependency that is no Cargo.toml value is refused before cargo runs.
+    let (ok, text) = ran(
+        &mut app,
+        &wake,
+        agent,
+        json!({"code": "", "dependencies": {"rig_host": "1"}}),
+    );
+    assert!(!ok && text.contains("always there"), "{text}");
+
+    // A program past its timeout is stopped.
+    let (ok, text) = ran(
+        &mut app,
+        &wake,
+        agent,
+        json!({"code": "std::thread::sleep(std::time::Duration::from_secs(60));", "timeout_secs": 1}),
+    );
+    assert!(!ok && text.contains("timed out after 1s"), "{text}");
+
+    // A build target named in cargo's environment puts the program
+    // elsewhere, and the user's own flags reach the build.
+    let host = command_output("rustc", &["-vV"])
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("host: ").map(str::to_owned))
+        });
+    assert!(host.is_some(), "rustc names its host");
+    let processes = app.world().resource::<Processes>().clone();
+    processes.set(
+        processes
+            .launcher()
+            .with_env("CARGO_BUILD_TARGET", host.unwrap_or_default())
+            .with_env("RUSTFLAGS", "--cfg rig_run_rust_test"),
+    );
+    let (ok, text) = ran(
+        &mut app,
+        &wake,
+        agent,
+        json!({"code": "if cfg!(rig_run_rust_test) { println!(\"built with the user's flags\"); }"}),
+    );
+    assert!(ok && text.contains("built with the user's flags"), "{text}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn stop_turn_ends_the_program_and_its_waiting_tool_call() {
+    let root = scratch_dir("rust-codemode-stop");
+    let pid_file = root.join("pid");
+    let code = format!(
+        r#"std::fs::write({:?}, std::process::id().to_string())?;
+        let _ = rig_host::call_tool("echo", rig_host::json!({{"text": "wait"}}));
+        std::thread::sleep(std::time::Duration::from_secs(60));"#,
+        pid_file.to_string_lossy()
+    );
+    let model =
+        MockCompletionModel::from_stream_turns([calls("rust", RUN_RUST, json!({"code": code}))]);
+    let (mut app, wake, agent) = app(&root, &model);
+    app.add_systems(AgentPass, hold_echo.in_set(Stage::Gate));
+    app.finish();
+    app.update();
+    app.world_mut()
+        .trigger(Deliver::new(agent, "Echo it.", DeliveryMode::Queue));
+    run_until(&mut app, &wake, |world| {
+        world
+            .try_query::<&HeldEcho>()
+            .is_some_and(|mut holds| holds.iter(world).next().is_some())
+    });
+    let held = |app: &mut App| {
+        app.world_mut()
+            .query::<&HeldEcho>()
+            .iter(app.world())
+            .count()
+    };
+    assert_eq!(held(&mut app), 1);
+    app.world_mut().trigger(StopTurn::new(agent));
+    app.world_mut().flush();
+    assert_eq!(held(&mut app), 0);
+    // The program itself is gone, within the stop's grace.
+    let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
+    assert!(!pid.is_empty(), "the program wrote its pid");
+    let alive =
+        || command_output("kill", &["-0", &pid]).is_some_and(|output| output.status.success());
+    let stopped = std::time::Instant::now();
+    while alive() && stopped.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!alive(), "the program {pid} outlived the stop");
+    // The nested call ended with the run_rust call; only that one is left.
+    assert_eq!(
+        app.world_mut()
+            .query::<&ToolRequest>()
+            .iter(app.world())
+            .count(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(root);
+}

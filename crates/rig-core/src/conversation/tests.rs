@@ -513,6 +513,38 @@ fn normalize_keeps_ids_and_reanchors_asides() {
     assert_eq!(fold(&all), live);
 }
 
+/// A failed turn's record keeps what the failure means, and one saved
+/// before that was recorded reads back without it.
+#[test]
+fn a_failed_turn_record_reads_with_or_without_its_class() {
+    let legacy: Result<TurnEnd, _> = serde_json::from_str(r#"{"how":"failed","why":"boom"}"#);
+    let expected = TurnEnd::Failed {
+        why: "boom".into(),
+        class: None,
+        code: None,
+        http_status: None,
+    };
+    assert_eq!(legacy.ok(), Some(expected));
+    let classed = TurnEnd::Failed {
+        why: "spent".into(),
+        class: Some(crate::error::FailureClass::Final),
+        code: Some("insufficient_quota".into()),
+        http_status: Some(429),
+    };
+    let wire = serde_json::to_value(&classed).unwrap_or_default();
+    assert_eq!(
+        wire,
+        serde_json::json!({
+            "how": "failed",
+            "why": "spent",
+            "class": "final",
+            "code": "insufficient_quota",
+            "http_status": 429,
+        })
+    );
+    assert_eq!(serde_json::from_value::<TurnEnd>(wire).ok(), Some(classed));
+}
+
 /// A turn record opens after the last entry, numbered after the last one,
 /// and ends once: a record already ended, or none, is left alone. The
 /// records fold back from the outbox.
@@ -526,7 +558,12 @@ fn turn_records_open_numbered_and_end_once() {
     assert!(conversation.end_turn(TurnEnd::Answered {
         answer: Some(answer)
     }));
-    assert!(!conversation.end_turn(TurnEnd::Failed { why: "late".into() }));
+    assert!(!conversation.end_turn(TurnEnd::Failed {
+        why: "late".into(),
+        class: None,
+        code: None,
+        http_status: None,
+    }));
     conversation.push(Message::user("and?"));
     assert_eq!(conversation.open_turn().index, 1);
     let stopped = TurnEnd::Stopped {

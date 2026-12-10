@@ -3,7 +3,7 @@ use std::task::{Context, Poll, Waker};
 use rig_core::kit::{Manual, Memory, permute};
 use rig_core::link::{End, Recv};
 use rig_core::live::{LiveChannel, LiveLane};
-use rig_core::session::{Clock, Session};
+use rig_core::session::{Clock, LinkSession};
 
 use super::*;
 use crate::Codec;
@@ -36,7 +36,7 @@ fn frame(time: u64) -> Audio {
     Audio::new(Codec::Pcmu, time, vec![0xff; 160])
 }
 
-fn turn<M: Machine>(session: &mut Session<M>, clock: &Manual) -> Poll<Turn> {
+fn turn<M: Machine>(session: &mut LinkSession<M>, clock: &Manual) -> Poll<Turn> {
     session.poll_turn(&mut Context::from_waker(Waker::noop()), clock)
 }
 
@@ -52,13 +52,13 @@ fn apart(seed: u64) -> (Vec<String>, usize, u64, Vec<u64>, Vec<String>) {
             Memory::<Subscribed>::default(),
         ),
     );
-    let mut events = Session::from_opened(Events, links.0.ordered());
-    let mut mic = Session::from_opened(Microphone, links.1.ordered());
-    let mut speaker = Session::from_opened(Speaker::default(), links.2.ordered());
+    let mut events = LinkSession::from_opened(Events, links.0.ordered());
+    let mut mic = LinkSession::from_opened(Microphone, links.1.ordered());
+    let mut speaker = LinkSession::from_opened(Speaker::default(), links.2.ordered());
     links.1.script().blocked.push(Sent::MAIN);
-    let turns = |events: &mut Session<Events>,
-                 mic: &mut Session<Microphone>,
-                 speaker: &mut Session<Speaker>,
+    let turns = |events: &mut LinkSession<Events>,
+                 mic: &mut LinkSession<Microphone>,
+                 speaker: &mut LinkSession<Speaker>,
                  round: u64| {
         for at in rig_core::kit::interleave(seed + round, vec![vec![0], vec![1], vec![2]]) {
             let _pending = match at {
@@ -156,7 +156,7 @@ fn a_speaker_with_no_lane_left_fails_at_the_hush_that_needs_the_next() {
     };
     let opened = Recv::Lane(Heard(u64::MAX), LaneEvent::Opened);
     link.script().inbound.push_back(opened);
-    let mut speaker = Session::from_opened(last, link.ordered());
+    let mut speaker = LinkSession::from_opened(last, link.ordered());
     (0..2).for_each(|_| drop(turn(&mut speaker, &clock)));
     assert!(speaker.command(clock.now(), Hush).is_err());
     let _flushed = turn(&mut speaker, &clock);
@@ -169,7 +169,7 @@ fn a_track_ends_with_the_connection_and_a_status_it_cannot_carry_fails_it() {
     let over = |close: Option<rig_core::link::Close>| {
         let link = Memory::<Subscribed>::default();
         link.script().inbound.push_back(Recv::Closed(close));
-        let mut speaker = Session::from_opened(Speaker::default(), link.ordered());
+        let mut speaker = LinkSession::from_opened(Speaker::default(), link.ordered());
         // The first turn is the link's opening.
         let _opened = turn(&mut speaker, &clock);
         turn(&mut speaker, &clock)

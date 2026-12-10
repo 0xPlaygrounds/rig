@@ -17,7 +17,9 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, MouseButton
 use ratatui::layout::{Position, Rect};
 
 use super::clipboard;
-use super::complete::{self, Completion, CompletionKind, CompletionSource, CompletionState};
+use super::complete::{
+    self, Completion, CompletionKind, CompletionSource, CompletionState, FileIndex, Sources,
+};
 use super::editor::{Editor, MainEditor};
 use super::history::{PromptHistory, Sent};
 use super::keys::{self, Found, InputAction, KeyBinding, KeyFocus, KeyPress, KeyPressed, KeyScope};
@@ -25,7 +27,7 @@ use super::pane::{MainPane, PaneState};
 use super::panel::{TerminalSize, TuiPanel};
 use super::pick::{self, Choices, PickerInput, Showing};
 use super::render::selectable;
-use super::selection::{Drag, Selection};
+use super::selection::{ClickClock, ClickStreak, Gesture, SelectUnit, Selection};
 use super::status::{AppStatus, Side, StatusItem, Tone};
 use super::terminal::TerminalFocus;
 use super::view::{ItemRow, TranscriptItem, TranscriptView, TuiView};
@@ -285,8 +287,8 @@ pub(crate) fn run_keys(world: &mut World) {
     while let Some(item) = queue.pop_front() {
         let view = world.get_resource::<TuiView>();
         let copying = matches!(
-            view.and_then(|view| view.selection),
-            Some(drag) if drag.phase == Drag::CopyPending
+            view.and_then(|view| view.selection.as_ref()),
+            Some(Selection::CopyPending(_))
         );
         if done == KEYS_PER_FRAME || (done > 0 && copying) {
             queue.push_front(item);
@@ -347,7 +349,13 @@ pub(crate) fn note_input_context(
         _ => KeyScope::Input,
     };
     let choosing = showing.iter().next();
-    let answering = choosing.filter(|(_, c)| c.in_input()).map(|(e, _)| e);
+    // The list and the question are the keys' only in the editor that has
+    // them: the list is the main editor's, the question its answer's.
+    let keyed = editor.and_then(|keyed| editors.get(keyed).ok());
+    let held = keyed.and_then(|(_, input, _)| input.answering());
+    let answering = choosing
+        .filter(|(ask, c)| c.in_input() && held == Some(*ask))
+        .map(|(e, _)| e);
     let picker = choosing.filter(|(_, c)| !c.in_input());
     let picking = picker.map(|(e, _)| e);
     let selection = picker.and_then(|(entity, choosing)| {
@@ -357,10 +365,13 @@ pub(crate) fn note_input_context(
             _ => None,
         }
     });
+    let completion = keyed
+        .filter(|(.., main)| *main)
+        .and_then(|(_, input, _)| view.completion.open_for(input));
     state.set_if_neq(InputContext {
         scope,
         editor,
-        completion: view.completion.open().cloned(),
+        completion: completion.cloned(),
         typed,
         answering,
         picking,
@@ -474,7 +485,8 @@ pub(crate) fn read_input(
         Res<Wake>,
         Res<PromptHistory>,
     ),
-    (mut screen, mut focus): (ResMut<TerminalSize>, ResMut<TerminalFocus>),
+    (mut screen, mut focus, clock): (ResMut<TerminalSize>, ResMut<TerminalFocus>, Res<ClickClock>),
+    (mut index, sources): (ResMut<FileIndex>, Sources),
     mut commands: Commands,
 ) {
     // Taking the resources mutably marks them changed, and a frame with no
@@ -517,8 +529,19 @@ pub(crate) fn read_input(
     };
     // Keys typed with no editor to take them go nowhere.
     let mut none = Editor::default();
-    for item in std::mem::take(&mut events.0) {
+    for (done, item) in std::mem::take(&mut events.0).into_iter().enumerate() {
         forget_changed_refusal(&mut view, &editors);
+        // Of the items a filter made of one key, each acts on the list for
+        // what those before it typed.
+        let main_editor = editors
+            .iter()
+            .find_map(|(_, input, main)| main.then_some(input));
+        if done > 0
+            && let Some(input) = main_editor
+        {
+            let renewed = (&sources, false);
+            complete::update(&mut view, input, &mut index, renewed, &wake, &mut commands);
+        }
         let editor = keymap
             .focus
             .0
@@ -544,7 +567,8 @@ pub(crate) fn read_input(
             KeyInput::Action(action) => Ok(action),
             KeyInput::Event(event) => {
                 // A picker shown, or a visible completion list, takes the wheel as the arrow keys.
-                let picking = (keymap.focus.0.is_none() && view.completion.open().is_some())
+                let listed = main && view.completion.open_for(input).is_some();
+                let picking = (keymap.focus.0.is_none() && listed)
                     || showing.iter().any(|(_, choosing)| !choosing.in_input());
                 let event = match event {
                     Event::Mouse(m) if picking && m.kind == ScrollUp => {
@@ -561,9 +585,7 @@ pub(crate) fn read_input(
                         continue;
                     }
                     Event::Key(key) => {
-                        if view.selection.is_some() {
-                            view.selection = None;
-                        }
+                        clear_mouse(&mut view);
                         // A question answered in the input leaves the keys to it.
                         let picked = showing.iter_mut().find(|(_, c)| !c.in_input()).map(
                             |(entity, mut c)| {
@@ -579,11 +601,15 @@ pub(crate) fn read_input(
                             },
                         );
                         if let Some((entity, chosen)) = picked {
+                            // Its key ends a binding of several begun before it.
+                            if !view.pending.is_empty() {
+                                view.pending.clear();
+                            }
                             if let Some(chosen) = chosen {
                                 close(
                                     entity,
                                     chosen,
-                                    (&mut view, input),
+                                    (&mut view, input, main),
                                     (&context, &showing),
                                     &mut commands,
                                 );
@@ -595,8 +621,14 @@ pub(crate) fn read_input(
                     // A paste arrives whole, newlines included, so it is not sent
                     // line by line. A panel with the keys reads it from the event.
                     Event::Paste(text) => {
+                        clear_mouse(&mut view);
                         match showing.iter_mut().find(|(_, c)| !c.in_input()) {
                             Some((entity, mut choosing)) => {
+                                // As its key does, it ends a binding of
+                                // several begun before it.
+                                if !view.pending.is_empty() {
+                                    view.pending.clear();
+                                }
                                 choosing
                                     .filter
                                     .push_str(text.lines().next().unwrap_or_default());
@@ -614,9 +646,7 @@ pub(crate) fn read_input(
                         continue;
                     }
                     Event::Resize(width, height) => {
-                        if view.selection.is_some() {
-                            view.selection = None;
-                        }
+                        clear_mouse(&mut view);
                         screen.set_if_neq(TerminalSize(Rect::new(0, 0, width, height)));
                         continue;
                     }
@@ -626,7 +656,12 @@ pub(crate) fn read_input(
                     }
                     Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved => continue,
                     Event::Mouse(mouse) => {
-                        moused(mouse, &mut view, target_pane.take().map(|(_, _, s, _)| s));
+                        moused(
+                            mouse,
+                            &clock,
+                            &mut view,
+                            target_pane.take().map(|(_, _, s, _)| s),
+                        );
                         continue;
                     }
                 }
@@ -667,37 +702,60 @@ fn forget_changed_refusal(view: &mut TuiView, editors: &Editors) {
     }
 }
 
+fn clear_mouse(view: &mut ResMut<TuiView>) {
+    if view.selection.is_some() {
+        view.selection = None;
+    }
+    view.bypass_change_detection().click_streak = None;
+}
+
 /// Scrolls `pane` on the wheel, and follows a drag of the left button.
-fn moused(mouse: MouseEvent, view: &mut TuiView, pane: Option<Mut<PaneState>>) {
+fn moused(
+    mouse: MouseEvent,
+    clock: &ClickClock,
+    view: &mut ResMut<TuiView>,
+    pane: Option<Mut<PaneState>>,
+) {
     let at = Position::new(mouse.column, mouse.row);
     match mouse.kind {
         ScrollUp | ScrollDown => {
-            view.selection = None;
+            clear_mouse(view);
             let Some(mut pane) = pane else { return };
             match mouse.kind {
                 ScrollUp => pane.scroll.up(3), // Rows a notch of the wheel.
                 _ => pane.scroll.down(3),
             }
         }
+        MouseEventKind::ScrollLeft
+        | MouseEventKind::ScrollRight
+        | MouseEventKind::Down(MouseButton::Right | MouseButton::Middle) => clear_mouse(view),
         MouseEventKind::Down(MouseButton::Left) => {
-            view.selection = Some(Selection {
+            let streak = ClickStreak::press(
+                view.click_streak,
+                at,
+                view.surfaces.surface_at(at),
+                clock.now(),
+            );
+            view.click_streak = Some(streak);
+            view.selection = Some(Selection::Dragging(Gesture {
                 from: at,
                 to: at,
-                phase: Drag::Dragging,
-            });
+                unit: streak.unit(),
+            }));
         }
         MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
-            if let Some(selection) = view
-                .selection
-                .as_mut()
-                .filter(|drag| drag.phase == Drag::Dragging)
-            {
-                selection.to = at;
-                selection.phase = if matches!(mouse.kind, MouseEventKind::Drag(_)) {
-                    Drag::Dragging
-                } else {
-                    Drag::CopyPending
-                };
+            let Some(Selection::Dragging(mut drag)) = view.selection else {
+                return;
+            };
+            drag.to = at;
+            if matches!(mouse.kind, MouseEventKind::Drag(_)) {
+                view.selection = Some(Selection::Dragging(drag));
+            } else {
+                if drag.from != drag.to {
+                    view.click_streak = None;
+                }
+                view.selection = (drag.from != drag.to || drag.unit != SelectUnit::Char)
+                    .then_some(Selection::CopyPending(drag));
             }
         }
         _ => {}
@@ -710,10 +768,10 @@ pub(crate) const COPIED: StatusItem = StatusItem::new("copied", Side::Left, 95, 
 /// Shows `Copied N lines`, N the lines of the text a drag copied, while
 /// it stays selected, so it goes with the selection.
 pub(crate) fn show_copied(view: Res<TuiView>, mut status: ResMut<AppStatus>) {
-    let copied = view.selection.and_then(|drag| match drag.phase {
-        Drag::Done(lines) => lines,
-        Drag::Dragging | Drag::CopyPending => None,
-    });
+    let copied = match &view.selection {
+        Some(Selection::Done(done)) => Some(done.text.lines().count()),
+        _ => None,
+    };
     let text = match copied {
         None => String::new(),
         Some(1) => "Copied 1 line".to_owned(),
@@ -826,27 +884,42 @@ fn act(
         waiting,
         pane,
     } = target;
-    // A question answered in the input: Enter answers it, Esc refuses it.
+    // The main input's list, open for it as it is now, and whether its
+    // selected item is typed out already; one listed for another text is
+    // not open, and no other editor has one.
+    let open = view.completion.open_for(input).filter(|_| *main);
+    let listed = open.map(Completion::is_exact);
+    // A question answered in the input: Enter answers it, Esc refuses it,
+    // in the editor that holds its answer.
     let editing = showing
         .iter()
         .find(|(_, choosing)| choosing.in_input())
         .map(|(entity, _)| entity);
-    match (action, editing) {
-        (Do::Send, Some(ask)) if view.completion.open().is_none_or(|c| c.is_exact()) => {
+    let answering = editing.filter(|ask| input.answering() == Some(*ask));
+    match (action, answering) {
+        (Do::Send, Some(ask)) if listed != Some(false) => {
             let answer = Chosen::text(input.take_answer());
             return close(
                 ask,
                 Some(answer),
-                (view, input),
+                (view, input, *main),
                 (context, showing),
                 commands,
             );
         }
-        (Do::Stop, Some(ask)) if view.completion.open().is_none() => {
-            return close(ask, None, (view, input), (context, showing), commands);
+        (Do::Stop, Some(ask)) if listed.is_none() => {
+            let target = (&mut **view, &mut **input, *main);
+            return close(ask, None, target, (context, showing), commands);
         }
         _ => {}
     }
+    // The agent's question is being answered in another editor, however it
+    // was first shown: a panel's editor keeps its text and says where to
+    // answer.
+    let answered_elsewhere = !*main
+        && editing.is_some_and(|ask| {
+            answering.is_none() && context.choices.takes_line_of(ask, context.agent)
+        });
     match action {
         Do::Clear => input.clear(),
         Do::Exit if input.is_empty() => commands.trigger(Exit(ExitReason::Quit)),
@@ -865,19 +938,19 @@ fn act(
         Do::DeleteToLineStart => input.delete_to_line_start(),
         Do::DeleteToLineEnd => input.delete_to_line_end(),
         Do::LineUp => {
-            if !recall_waiting(*main, editing, input, waiting, commands) {
+            if !recall_waiting(*main, answering, input, waiting, commands) {
                 input.line_up(context.history);
             }
         }
         Do::LineDown => input.down(context.history),
         Do::Up => {
-            if let Some(completion) = view.completion.open_mut() {
+            if let Some(completion) = view.completion.open_mut().filter(|_| listed.is_some()) {
                 completion.select(-1);
-            } else if !recall_waiting(*main, editing, input, waiting, commands) {
+            } else if !recall_waiting(*main, answering, input, waiting, commands) {
                 input.up(context.history);
             }
         }
-        Do::Down => match view.completion.open_mut() {
+        Do::Down => match view.completion.open_mut().filter(|_| listed.is_some()) {
             Some(completion) => completion.select(1),
             None => input.down(context.history),
         },
@@ -892,21 +965,26 @@ fn act(
                 }
             }
         }
-        Do::Tab if view.completion.open().is_none() && context.busy && editing.is_none() => {
+        Do::Tab if listed.is_none() && context.busy && answering.is_none() => {
+            if answered_elsewhere {
+                commands.write_message(Notice::info(context.agent, ANSWER_FIRST));
+                return;
+            }
             let state = pane.as_mut().map(|(_, state)| &mut **state);
             send(view, input, state, context.agent, commands, true);
         }
         // Tab on a prompt of the history makes it the person's to complete.
-        Do::Tab if view.completion.open().is_none() => input.stop_browsing(),
+        Do::Tab if listed.is_none() => input.stop_browsing(),
         Do::Tab => accept_completion(view, input),
         Do::Send => {
             // Enter completes a partly typed command or path first.
-            if view
-                .completion
-                .open()
-                .is_some_and(|completion| !completion.is_exact())
-            {
+            if listed == Some(false) {
                 accept_completion(view, input);
+                return;
+            }
+            // Refused before a trailing `\` is made a new line.
+            if answered_elsewhere {
+                commands.write_message(Notice::info(context.agent, ANSWER_FIRST));
                 return;
             }
             if input.continue_line() {
@@ -915,7 +993,7 @@ fn act(
             let state = pane.as_mut().map(|(_, state)| &mut **state);
             send(view, input, state, context.agent, commands, false);
         }
-        Do::Stop => match view.completion.take_open() {
+        Do::Stop => match listed.and_then(|_| view.completion.take_open()) {
             Some(completion) => view.completion = CompletionState::DismissedAt(completion.start),
             None => {
                 if let Some(entity) = context.agent {
@@ -961,18 +1039,31 @@ fn act(
     }
 }
 
+/// What a panel's editor says when its text would answer a question held
+/// in the main input.
+const ANSWER_FIRST: &str =
+    "A question is waiting in the main input: answer it there before you send this.";
+
 /// Answers a picker or question with `chosen`, `None` refusing it, and
 /// shows the next one (putting back the draft when one was in the input).
+/// The next one is the `main` input's to answer: closed from a panel's
+/// editor, [`pick::queue_choices`] shows it there this frame.
 fn close(
     ask: Entity,
     chosen: Option<Chosen>,
-    (view, input): (&mut TuiView, &mut Editor),
+    (view, input, main): (&mut TuiView, &mut Editor, bool),
     (context, showing): (&Context, &Showing),
     commands: &mut Commands,
 ) {
     commands.trigger(Pick::person(ask, chosen));
     view.queue.retain(|&queued| queued != ask);
-    pick::show_first(view, context.choices, (showing, input), commands);
+    if main {
+        return pick::show_first(view, context.choices, (showing, input), commands);
+    }
+    if input.answering() == Some(ask) {
+        input.drop_question();
+    }
+    pick::take_down(ask, commands);
 }
 
 /// Moves the selection up or down the items of the pane laid out last:
@@ -1027,12 +1118,15 @@ fn answer_inline(
     } else if index == shown.items.len() && shown.free_text && showing.is_empty() {
         target.view.inline.remove(0);
         target.view.queue.insert(0, ask);
-        pick::show_first(
-            target.view,
-            context.choices,
-            (showing, target.input),
-            commands,
-        );
+        // From a panel's editor, the main input takes it this frame.
+        if target.main {
+            pick::show_first(
+                target.view,
+                context.choices,
+                (showing, target.input),
+                commands,
+            );
+        }
     }
 }
 
@@ -1076,12 +1170,12 @@ pub(crate) fn send(
 /// editing and re-sending replaces it instead of queuing a duplicate.
 fn recall_waiting(
     main: bool,
-    editing: Option<Entity>,
+    answering: Option<Entity>,
     input: &mut Editor,
     waiting: &mut Vec<(Entity, String)>,
     commands: &mut Commands,
 ) -> bool {
-    if !main || editing.is_some() || !input.is_empty() {
+    if !main || answering.is_some() || !input.is_empty() {
         return false;
     }
     let Some((entity, text)) = waiting.pop() else {
@@ -1096,7 +1190,7 @@ fn recall_waiting(
 
 /// Puts the selected completion in place of the token being completed.
 fn accept_completion(view: &mut TuiView, input: &mut Editor) {
-    let Some(completion) = view.completion.take_open() else {
+    let Some(completion) = view.completion.take_open_for(input) else {
         return;
     };
     if let Some(text) = completion.chosen() {

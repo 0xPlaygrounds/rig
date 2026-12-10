@@ -986,8 +986,8 @@ fn the_options_follow_the_agent_shown() {
         let id = new.session_id;
         assert!(driven.model(&id, "test/reply").await);
         assert!(driven.prompt(&id, "Hello.").await.is_ok());
-        assert!(driven.prompt(&id, "/fork").await.is_ok());
-        let forked = "Forked into a new agent";
+        assert!(driven.prompt(&id, "/branch").await.is_ok());
+        let forked = "Branched into a new agent";
         let confirmed = driven.until(|seen| {
             seen.events.iter().any(|event| match event {
                 Event::Update(of, acp::SessionUpdate::AgentMessageChunk(chunk)) => {

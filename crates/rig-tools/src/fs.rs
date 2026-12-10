@@ -293,11 +293,7 @@ pub(crate) fn unread(
     let mut named: Vec<String> = Vec::new();
     let mut bytes = 0;
     for (path, why) in paths.take(MAX_UNREAD) {
-        let cut = |text: &str, chars| {
-            let cut = crate::excerpt(text, None, chars);
-            let mark = if cut.is_cut() { crate::CUT_MARK } else { "" };
-            format!("{}{mark}", cut.kept())
-        };
+        let cut = |text: &str, chars| crate::excerpt(text, None, chars).shown();
         let one = format!(
             "{} ({})",
             cut(&path, MAX_PATH_CHARS),

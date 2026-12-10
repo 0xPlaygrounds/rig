@@ -576,6 +576,8 @@ fn whether_a_reply_ended_whole_is_one_rule() {
     const SSE: Option<&str> = Some("text/event-stream");
     const NDJSON: Option<&str> = Some("application/x-ndjson");
     let event = "data: {\"n\":1}\n\n";
+    // An event that repeats a key ends where its frame does.
+    let repeat = "data: {\"n\":1,\"n\":2}\n\n";
     let record = "{\"done\":true,\"eval_count\":3}\n";
     for (exchange, expected) in [
         (ended(None, None, None, Error, None), Some("got no reply")),
@@ -590,6 +592,7 @@ fn whether_a_reply_ended_whole_is_one_rule() {
             Some("was never read"),
         ),
         (ended(Some(200), Some(&[event]), None, Stopped, SSE), None),
+        (ended(Some(200), Some(&[repeat]), None, Stopped, SSE), None),
         (
             ended(
                 Some(200),

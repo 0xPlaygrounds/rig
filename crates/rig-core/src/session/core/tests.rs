@@ -1187,7 +1187,7 @@ fn a_session_is_no_larger_and_a_decision_is_small() {
         }
     }
     type Real = crate::session::Real<Big>;
-    let session = std::mem::size_of::<crate::session::Session<Big>>();
+    let session = std::mem::size_of::<crate::session::LinkSession<Big>>();
     let tx = std::mem::size_of::<Tx<Downlink<serde_json::Value>, ()>>();
     let act = std::mem::size_of::<Act<'_, Big, Real>>();
     let resume = std::mem::size_of::<Resume<Big, Real>>();

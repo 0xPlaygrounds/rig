@@ -67,7 +67,7 @@ struct Router {
     next: AtomicU64,
     /// The client's `initialize`, which each session process gets too.
     client: Mutex<Option<acp::InitializeRequest>>,
-    sessions: Mutex<HashMap<String, Arc<Child>>>,
+    sessions: Mutex<HashMap<String, SessionSlot>>,
     /// The saved sessions a load or resume is opening, each done once that
     /// request was answered.
     opening: Mutex<HashMap<String, Shared<BoxFuture<'static, ()>>>>,
@@ -87,6 +87,120 @@ struct Router {
     launch: Launch,
     /// The launcher's warnings, until the first session takes them to show.
     warnings: Mutex<Vec<String>>,
+}
+
+/// One slot in [`Router::sessions`]: reserved for run `number` before the
+/// supervisor task spawns, upgraded to `Live` once connected, and removed
+/// by the supervisor task matching `number`.
+enum SessionSlot {
+    Starting(u64),
+    Live(Arc<Child>),
+}
+
+impl SessionSlot {
+    fn run(&self) -> u64 {
+        match self {
+            Self::Starting(run) => *run,
+            Self::Live(child) => child.run,
+        }
+    }
+
+    fn live(&self) -> Option<&Arc<Child>> {
+        match self {
+            Self::Starting(_) => None,
+            Self::Live(child) => Some(child),
+        }
+    }
+}
+
+/// Reserves `key` for generation `run` before spawning its supervisor task.
+fn reserve_session(sessions: &Mutex<HashMap<String, SessionSlot>>, key: String, run: u64) {
+    locked(sessions).insert(key, SessionSlot::Starting(run));
+}
+
+/// Upgrades a reserved `Starting(run)` entry to `Live(child)`. Returns `false`
+/// without inserting if the supervisor already exited and cleared `run`.
+fn publish_session(
+    sessions: &Mutex<HashMap<String, SessionSlot>>,
+    key: &str,
+    run: u64,
+    child: Arc<Child>,
+) -> bool {
+    let mut sessions = locked(sessions);
+    if matches!(sessions.get(key), Some(SessionSlot::Starting(r)) if *r == run) {
+        sessions.insert(key.to_owned(), SessionSlot::Live(child));
+        true
+    } else {
+        false
+    }
+}
+
+/// Removes `key` if its slot belongs to generation `run` (either `Starting` or
+/// `Live`).
+fn remove_session(sessions: &Mutex<HashMap<String, SessionSlot>>, key: &str, run: u64) {
+    let mut sessions = locked(sessions);
+    if sessions.get(key).is_some_and(|slot| slot.run() == run) {
+        sessions.remove(key);
+    }
+}
+
+/// Removes an unsaved session directory while holding its launcher lock,
+/// reporting unexpected non-`NotFound` I/O errors through `writer`.
+fn cleanup_unsaved_locked(home: &Home, id: &SessionId, lock: File, writer: &Writer) {
+    let session = home.session(id);
+    if let Err(error) = session.discard_unsaved_locked(lock)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        let said = format!("rig acp: could not remove unsaved session {id}: {error}\n");
+        writer.write(Stream::Err, said.into_bytes());
+    }
+}
+
+/// Removes a newly allocated session directory if opening fails before the
+/// session is opened and owned by its supervisor, acquiring the session lock
+/// first so a directory owned by another holder or live supervisor is never
+/// touched.
+struct UnsavedSessionGuard {
+    home: Home,
+    id: SessionId,
+    writer: Writer,
+    armed: bool,
+}
+
+impl UnsavedSessionGuard {
+    fn new(home: Home, id: SessionId, writer: Writer) -> Self {
+        Self {
+            home,
+            id,
+            writer,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for UnsavedSessionGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let session = self.home.session(&self.id);
+        match session.hold_existing() {
+            Ok(Some(lock)) => cleanup_unsaved_locked(&self.home, &self.id, lock, &self.writer),
+            Ok(None) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                let said = format!(
+                    "rig acp: could not lock unsaved session {} for cleanup: {error}\n",
+                    self.id
+                );
+                self.writer.write(Stream::Err, said.into_bytes());
+            }
+        }
+    }
 }
 
 /// A session's process, as the router runs it.
@@ -185,7 +299,10 @@ fn internal(why: impl ToString) -> Error {
 impl Router {
     fn child(&self, id: &acp::SessionId) -> Result<Arc<Child>, Error> {
         let sessions = locked(&self.sessions);
-        let child = sessions.get(id.0.as_ref()).cloned();
+        let child = sessions
+            .get(id.0.as_ref())
+            .and_then(SessionSlot::live)
+            .cloned();
         child.ok_or_else(|| Error::session_not_found(id.clone()))
     }
 
@@ -236,10 +353,12 @@ impl Router {
         let output = tokio::process::ChildStdout::from_std(output).map_err(internal)?;
         let (ready, connected) = oneshot::channel();
         let (stop, stopping) = watch::channel(false);
-        let (router, key) = (self.clone(), id.as_str().to_owned());
+        let (router, key, session_id) = (self.clone(), id.as_str().to_owned(), id.clone());
+        let cleanup_unsaved = reason == StartReason::New;
         let pending = Pending::new();
         let (transport, input) = lines(input, output, self.writer.clone(), self.limit);
         let owed = pending.clone();
+        reserve_session(&self.sessions, key.clone(), number);
         let gone = tokio::spawn(async move {
             let connection = forward(client, transport, ready, stopping.clone(), input, owed);
             tokio::pin!(connection);
@@ -272,16 +391,22 @@ impl Router {
                 .await
                 .ok();
             std::fs::remove_dir_all(run.path()).ok();
-            drop((run_lock, lock));
-            let mut sessions = locked(&router.sessions);
-            if sessions.get(&key).is_some_and(|child| child.run == number) {
-                sessions.remove(&key);
+            drop(run_lock);
+            if cleanup_unsaved {
+                cleanup_unsaved_locked(&router.home, &session_id, lock, &router.writer);
+            } else {
+                drop(lock);
             }
+            remove_session(&router.sessions, &key, number);
         });
         let gone = gone.map(drop).boxed().shared();
-        let cx = connected
-            .await
-            .map_err(|_| internal("the session process did not start"))?;
+        let cx = match connected.await {
+            Ok(cx) => cx,
+            Err(_) => {
+                gone.await;
+                return Err(internal("the session process did not start"));
+            }
+        };
         let child = Arc::new(Child {
             cx,
             run: number,
@@ -289,13 +414,10 @@ impl Router {
             gone,
             pending,
         });
-        let mut sessions = locked(&self.sessions);
-        sessions.insert(id.as_str().to_owned(), child.clone());
-        // A process that ended before it was listed is no session.
-        if child.gone.clone().now_or_never().is_some() {
-            sessions.remove(id.as_str());
+        if !publish_session(&self.sessions, id.as_str(), number, child.clone()) {
+            child.gone.clone().await;
+            return Err(internal("the session's process ended before it opened"));
         }
-        drop(sessions);
         Ok(child)
     }
 
@@ -303,6 +425,8 @@ impl Router {
     /// the client's `initialize` and then `request`, whose answer goes to
     /// the client in order with the process's updates: a loaded session's
     /// history before it, and what the session says once open after it.
+    /// Returns `Ok(true)` when the session opened and `Ok(false)` when the
+    /// session process ended before answering (after notifying `reply`).
     async fn open<Request>(
         self: &Arc<Self>,
         id: SessionId,
@@ -312,7 +436,7 @@ impl Router {
         client: ConnectionTo<Client>,
         request: Request,
         reply: Arc<Reply<Request::Response>>,
-    ) -> Result<(), Error>
+    ) -> Result<bool, Error>
     where
         Request: agent_client_protocol::JsonRpcRequest,
     {
@@ -344,10 +468,11 @@ impl Router {
                 "the session's process ended before it opened",
             )));
             child.end().await;
+            Ok(false)
         } else {
             unshown.shown();
+            Ok(true)
         }
-        Ok(())
     }
 
     /// The client's working directory, which must be an existing absolute
@@ -364,10 +489,14 @@ impl Router {
 
     /// A new session in `cwd`, locked, with its directory written.
     fn new_session(&self, cwd: &Path) -> Result<(SessionId, File), Error> {
-        let (id, dir) = self.home.new_session().map_err(internal)?;
-        let lock = dir.hold().map_err(internal)?;
-        let lock = lock.ok_or_else(|| internal(format!("session {id} is already running")))?;
-        dir.set_working_directory(cwd).map_err(internal)?;
+        let (id, dir, lock) = self.home.claim_new_session().map_err(internal)?;
+        let Some(lock) = lock else {
+            return Err(internal(format!("session {id} is already running")));
+        };
+        if let Err(error) = dir.set_working_directory(cwd) {
+            cleanup_unsaved_locked(&self.home, &id, lock, &self.writer);
+            return Err(internal(error));
+        }
         Ok((id, lock))
     }
 
@@ -382,8 +511,18 @@ impl Router {
         if !dir.is_saved() {
             return Err(Error::session_not_found(id.as_str().to_owned()));
         }
-        let lock = dir.hold().map_err(internal)?;
-        let lock = lock.ok_or_else(|| invalid(format!("session {id} is open in another rig")))?;
+        let lock = match dir.hold_existing() {
+            Ok(Some(lock)) => lock,
+            Ok(None) => return Err(invalid(format!("session {id} is open in another rig"))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::session_not_found(id.as_str().to_owned()));
+            }
+            Err(error) => return Err(internal(error)),
+        };
+        if !dir.is_saved() || dir.is_deleting() {
+            drop(lock);
+            return Err(Error::session_not_found(id.as_str().to_owned()));
+        }
         match dir.working_directory().map_err(internal)? {
             Some(directory) => runs_in(&id, &directory, cwd)?,
             None => dir.set_working_directory(cwd).map_err(internal)?,
@@ -397,7 +536,10 @@ impl Router {
         if locked(&self.opening).contains_key(id.0.as_ref()) {
             return None;
         }
-        locked(&self.sessions).get(id.0.as_ref()).cloned()
+        locked(&self.sessions)
+            .get(id.0.as_ref())
+            .and_then(SessionSlot::live)
+            .cloned()
     }
 
     /// Refuses the open session `id` for a client whose directory `cwd` is
@@ -457,7 +599,11 @@ impl Router {
     async fn end(&self) {
         self.stopping.store(true, Ordering::SeqCst);
         loop {
-            let children: Vec<_> = locked(&self.sessions).values().cloned().collect();
+            let children: Vec<_> = locked(&self.sessions)
+                .values()
+                .filter_map(SessionSlot::live)
+                .cloned()
+                .collect();
             futures::future::join_all(children.iter().map(|child| child.end())).await;
             if locked(&self.sessions).is_empty() && self.tasks.is_none() {
                 return;
@@ -822,9 +968,16 @@ where
             refuse_directories(&others)?;
             let cwd = Router::cwd(&cwd)?;
             let (id, lock) = found(&router, &cwd)?;
-            router
+            let mut guard = (reason == StartReason::New).then(|| {
+                UnsavedSessionGuard::new(router.home.clone(), id.clone(), router.writer.clone())
+            });
+            let opened = router
                 .open(id, &cwd, reason, lock, cx, request, reply.clone())
-                .await
+                .await?;
+            if opened && let Some(guard) = &mut guard {
+                guard.disarm();
+            }
+            Ok::<(), Error>(())
         };
         if let Err(error) = opened.await {
             reply.send(Err(error));
@@ -1068,3 +1221,6 @@ fn shutdown(mut served: ResMut<Served>, runtime: Res<TokioRuntime>) {
     }
     served.writer.finish();
 }
+
+#[cfg(test)]
+mod tests;

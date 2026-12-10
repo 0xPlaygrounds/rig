@@ -473,6 +473,8 @@ struct Remote {
     held: std::sync::atomic::AtomicBool,
     /// The next append fails.
     fail_once: std::sync::atomic::AtomicBool,
+    /// The next file append commits locally on the remote, then returns an I/O error.
+    fail_append_file_after_commit: std::sync::atomic::AtomicBool,
 }
 
 impl Remote {
@@ -491,6 +493,29 @@ impl Remote {
 }
 
 impl crate::AsyncStore for Remote {
+    async fn logs_async(&self) -> std::io::Result<Vec<String>> {
+        self.call(Store::logs).await
+    }
+
+    async fn files_async(&self) -> std::io::Result<Vec<String>> {
+        self.call(Files::files).await
+    }
+
+    async fn append_file_async(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+        self.call(|store| store.append_file(name, bytes)).await?;
+        if self
+            .fail_append_file_after_commit
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(std::io::Error::other("connection dropped after commit"));
+        }
+        Ok(())
+    }
+
+    async fn remove_file_async(&self, name: &str) -> std::io::Result<()> {
+        self.call(|store| store.remove_file(name)).await
+    }
+
     async fn read_log_async(&self, name: &str) -> std::io::Result<Vec<u8>> {
         self.call(|store| store.read_log(name)).await
     }
@@ -539,6 +564,141 @@ fn poll<T>(work: impl Future<Output = T>, polls: usize) -> Option<T> {
         std::task::Poll::Ready(output) => Some(output),
         std::task::Poll::Pending => None,
     })
+}
+
+#[test]
+fn a_replica_drains_a_fifo_and_stops_at_remote_divergence() -> Result<(), Box<dyn std::error::Error>>
+{
+    use crate::Replica;
+
+    let remote = Remote::default();
+    let replica = Replica::default();
+    replica.append_log("main", 0, b"abc")?;
+    if !matches!(
+        replica.append_log("main", 0, b"refused"),
+        Err(LogWriteError::Changed)
+    ) {
+        return Err("local stale write was not refused".into());
+    }
+    replica.replace_log("main", 3, b"x")?;
+    replica.append_log("main", 1, b"y")?;
+    replica.write_file("plugin/file", b"old")?;
+    replica.remove_file("plugin/file")?;
+    replica.append_file("plugin/file", b"\0\xff")?;
+    let count = poll(replica.drain(&remote), 100).ok_or("drain stalled")??;
+    let hydrated = poll(Replica::hydrate(&remote), 100).ok_or("hydrate stalled")??;
+    if count != 6
+        || replica.pending() != 0
+        || hydrated.pending() != 0
+        || hydrated.read_log("main")? != b"xy"
+        || hydrated.read_file("plugin/file")? != b"\0\xff"
+    {
+        return Err("drain or hydration lost FIFO ordering".into());
+    }
+
+    remote.store.append_log("main", 2, b"remote")?;
+    replica.write_file("before", b"acknowledged")?;
+    replica.append_log("main", 2, b"local")?;
+    replica.write_file("after", b"blocked")?;
+    let result = poll(replica.drain(&remote), 100).ok_or("drain stalled")?;
+    if !matches!(result, Err(SessionError::Changed { ref log }) if log == "main")
+        || replica.failure()
+            != Some(crate::ReplicaFailure::Conflict {
+                log: "main".to_owned(),
+            })
+        || replica.pending() != 2
+        || remote.store.read_file("before")? != b"acknowledged"
+        || remote.store.read_log("main")? != b"xyremote"
+        || remote.store.read_file("after").is_ok()
+        || replica.remove_file("before").is_ok()
+        || !matches!(
+            replica.append_log("other", 0, b"blocked"),
+            Err(LogWriteError::Io(ref err)) if err.to_string().contains("main")
+        )
+        || replica.read_log("other").is_ok()
+        || !matches!(
+            replica.append_log("main", 7, b"blocked"),
+            Err(LogWriteError::Io(ref err)) if err.to_string().contains("main")
+        )
+        || replica.pending() != 2
+        || !matches!(
+            poll(replica.drain(&remote), 100),
+            Some(Err(SessionError::Changed { log })) if log == "main"
+        )
+    {
+        return Err(
+            "remote conflict did not preserve typed conflict or stop subsequent writes".into(),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cancelling_an_in_flight_drain_poisons_the_unacknowledged_head()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::pin::pin;
+    use std::sync::atomic::Ordering;
+    use std::task::{Context, Poll, Waker};
+
+    let remote = Remote::default();
+    remote.held.store(true, Ordering::SeqCst);
+    let replica = crate::Replica::default();
+    replica.append_log("main", 0, b"held")?;
+    {
+        let mut drain = pin!(replica.drain(&remote));
+        if !matches!(
+            drain.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        ) {
+            return Err("held write was not pending".into());
+        }
+        replica.append_file("queued", b"later")?;
+        let second = poll(replica.drain(&remote), 1);
+        if !matches!(second, Some(Err(SessionError::Io(error))) if error.kind() == std::io::ErrorKind::WouldBlock)
+        {
+            return Err("overlapping drain was not rejected".into());
+        }
+    }
+    remote.held.store(false, Ordering::SeqCst);
+    if replica.pending() != 2
+        || replica.failure() != Some(crate::ReplicaFailure::Cancelled)
+        || !matches!(
+            poll(replica.drain(&remote), 1),
+            Some(Err(SessionError::Io(_)))
+        )
+        || remote.store.read_log("main").is_ok()
+        || remote.store.read_file("queued").is_ok()
+    {
+        return Err("cancelled write could be retried or overtaken".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn remote_failure_after_commit_never_replays_file_append() -> Result<(), Box<dyn std::error::Error>>
+{
+    use std::sync::atomic::Ordering;
+
+    let remote = Remote::default();
+    remote
+        .fail_append_file_after_commit
+        .store(true, Ordering::SeqCst);
+    let replica = crate::Replica::default();
+    replica.append_file("events", b"once\n")?;
+    replica.write_file("after", b"never")?;
+
+    let first = poll(replica.drain(&remote), 100).ok_or("drain stalled")?;
+    let second = poll(replica.drain(&remote), 100).ok_or("second drain stalled")?;
+    if !matches!(first, Err(SessionError::Io(_)))
+        || !matches!(second, Err(SessionError::Io(_)))
+        || !matches!(replica.failure(), Some(crate::ReplicaFailure::Remote(_)))
+        || replica.pending() != 2
+        || remote.store.read_file("events")? != b"once\n"
+        || remote.store.read_file("after").is_ok()
+    {
+        return Err("ambiguous remote append failure was retried or leaked suffix".into());
+    }
+    Ok(())
 }
 
 #[test]

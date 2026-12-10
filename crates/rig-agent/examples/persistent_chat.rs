@@ -22,6 +22,26 @@ use rig_memory::{AsyncStore, DirStore, Files, LogWriteError, MemoryStore, Store}
 struct Remote(MemoryStore);
 
 impl AsyncStore for Remote {
+    async fn logs_async(&self) -> io::Result<Vec<String>> {
+        tokio::task::yield_now().await;
+        self.0.logs()
+    }
+
+    async fn files_async(&self) -> io::Result<Vec<String>> {
+        tokio::task::yield_now().await;
+        self.0.files()
+    }
+
+    async fn append_file_async(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        tokio::task::yield_now().await;
+        self.0.append_file(name, bytes)
+    }
+
+    async fn remove_file_async(&self, name: &str) -> io::Result<()> {
+        tokio::task::yield_now().await;
+        self.0.remove_file(name)
+    }
+
     async fn read_log_async(&self, name: &str) -> io::Result<Vec<u8>> {
         tokio::task::yield_now().await;
         self.0.read_log(name)

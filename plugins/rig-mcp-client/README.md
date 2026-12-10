@@ -145,9 +145,7 @@ use rig_harness::prelude::*;
 use rig_mcp_client::{AddMcpServer, McpCorePlugin, ServerSpec};
 
 fn plugin(app: &mut App) {
-    if !app.is_plugin_added::<McpCorePlugin>() {
-        app.add_plugins(McpCorePlugin);
-    }
+    app.ensure_plugin(McpCorePlugin);
     // Before `Startup`, when the files' servers start.
     app.add_systems(PreStartup, |mut commands: Commands| {
         commands.trigger(AddMcpServer {

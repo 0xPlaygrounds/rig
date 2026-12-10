@@ -579,11 +579,9 @@ struct Kept {
     cutting: bool,
     /// Where the whole output goes once some is cut.
     spill: Option<Spill>,
-    /// The file it goes to, from the first cut on, and its path.
-    spilled: Option<(PathBuf, File)>,
-    /// Why the whole output is not in a file, once making or writing it
-    /// failed.
-    unspilled: Option<String>,
+    /// The file it goes to, from the first cut on, and its path; or why
+    /// it is in none, once making or writing the file failed.
+    spilled: Option<Result<(PathBuf, File), String>>,
     /// Where each line is reported as it comes.
     live: Option<Live>,
     /// What each line goes through first.
@@ -642,11 +640,11 @@ impl Kept {
         if let Some(live) = &self.live {
             live.line(&line);
         }
-        if let Some((path, file)) = &mut self.spilled
+        if let Some(Ok((path, file))) = &mut self.spilled
             && let Err(error) = file.write_all(line.as_bytes())
         {
-            self.unspilled = Some(format!("writing {} failed: {error}", path.display()));
-            self.spilled = None;
+            let why = format!("writing {} failed: {error}", path.display());
+            self.spilled = Some(Err(why));
         }
         let body = line.strip_suffix('\n').unwrap_or(&line);
         let mut line = Line {
@@ -752,18 +750,15 @@ impl Kept {
                 .try_for_each(|line| file.write_all(line.text().as_bytes()))
                 .map(|()| (path, file))
         });
-        match spilled {
-            Ok(spilled) => self.spilled = Some(spilled),
-            Err(error) => self.unspilled = Some(format!("making its file failed: {error}")),
-        }
+        self.spilled = Some(spilled.map_err(|error| format!("making its file failed: {error}")));
     }
 
     /// The file that has the whole output, quoted for `sh`, when a command
     /// run in `shell` would find it: it is written on this machine, so only
     /// when the commands run here too.
     fn spill_path(&self) -> Option<String> {
-        let (path, _) = self.spilled.as_ref().filter(|_| self.local)?;
-        shell_path(&path.to_string_lossy())
+        let (path, _) = self.spilled.as_ref()?.as_ref().ok()?;
+        shell_path(&path.to_string_lossy()).filter(|_| self.local)
     }
 
     /// The kept output: after a cut, a line saying how much was cut and
@@ -806,7 +801,7 @@ impl Kept {
             }
             let what = what.join(", and ");
             match &self.spilled {
-                Some((path, _)) => {
+                Some(Ok((path, _))) => {
                     // The first line cut, from 1, and how many follow it.
                     let mut next = 0;
                     let (first, gap) = kept
@@ -834,20 +829,17 @@ impl Kept {
                         path.display(),
                     ));
                 }
-                None => match &self.unspilled {
-                    Some(why) => text.push_str(&format!(
-                        "[{what}; the whole output could not be kept, as {why}]\n"
-                    )),
-                    None => text.push_str(&format!("[{what}]\n")),
-                },
+                Some(Err(why)) => text.push_str(&format!(
+                    "[{what}; the whole output could not be kept, as {why}]\n"
+                )),
+                None => text.push_str(&format!("[{what}]\n")),
             }
             fact = Some(OutputCut {
                 kept: KeptEnd::Ends,
                 kept_lines,
                 total_lines: self.lines,
-                spill: self
-                    .spilled
-                    .as_ref()
+                spill: (self.spilled.as_ref())
+                    .and_then(|spilled| spilled.as_ref().ok())
                     .map(|(path, _)| path.to_string_lossy().into_owned()),
             });
         }

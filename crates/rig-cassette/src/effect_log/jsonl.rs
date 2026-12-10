@@ -83,8 +83,6 @@ pub const SESSION_EFFECT_LOG: &str = "effects.jsonl";
 pub struct Writer {
     store: Arc<dyn Files>,
     name: String,
-    /// The header last appended, to tell whether the next one changed.
-    given: Option<LogHeader>,
     /// What a reader knows after the file's lines: `None` until they are
     /// read and after a failed append, so it never holds what the file
     /// lacks.
@@ -105,7 +103,6 @@ impl Writer {
         Self {
             store,
             name: name.into(),
-            given: None,
             known: None,
         }
     }
@@ -130,15 +127,19 @@ impl Writer {
             return Ok(());
         }
         let mut known = self.fold()?;
-        let header_due = self.given.as_ref() != Some(header);
+        // A line the file does not end is ended first, never continued.
         let mut lines = Vec::new();
-        if header_due {
+        if known.unterminated {
+            lines.push(b'\n');
+        }
+        if known.given.as_ref() != Some(header) {
             let delta = delta(&known.header, header);
             if !known.has_lines || delta != LogHeader::default() {
                 serde_json::to_writer(&mut lines, &HeaderLine { header: &delta })?;
                 lines.push(b'\n');
                 merge(&mut known.header, delta);
             }
+            known.given = Some(header.clone());
         }
         for record in records {
             Self::encode(&mut known, record, &mut lines)?;
@@ -146,11 +147,8 @@ impl Writer {
             lines.push(b'\n');
         }
         self.store.append_file(&self.name, &lines)?;
-        known.has_lines = true;
+        (known.has_lines, known.unterminated) = (true, false);
         self.known = Some(known);
-        if header_due {
-            self.given = Some(header.clone());
-        }
         Ok(())
     }
 
@@ -172,7 +170,10 @@ impl Writer {
         match self.known.take() {
             Some(known) => Ok(known),
             None => match self.store.read_file(&self.name) {
-                Ok(bytes) => Known::of(&bytes[..]),
+                Ok(bytes) => Known::of(&bytes[..]).map(|known| Known {
+                    unterminated: bytes.last().is_some_and(|last| *last != b'\n'),
+                    ..known
+                }),
                 Err(failure) if failure.kind() == io::ErrorKind::NotFound => Ok(Known::default()),
                 Err(failure) => Err(failure),
             },
@@ -328,6 +329,11 @@ struct Known {
     highest: Option<EffectId>,
     /// Whether there is a line that is not blank.
     has_lines: bool,
+    /// Whether the file's last line has no `\n`, such as one torn by a crash.
+    unterminated: bool,
+    /// The header this writer last appended, to tell whether the next one
+    /// changed; `None` after a reading of the file, which may lack it.
+    given: Option<LogHeader>,
 }
 
 /// A completion request's history and tools as JSON text.

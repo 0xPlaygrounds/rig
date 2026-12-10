@@ -293,14 +293,14 @@ impl McpFile {
     ///
     /// # Errors
     ///
-    /// When it cannot be read, is not JSON, or its `mcpServers` is not an
-    /// object, saying so with its path.
+    /// When it cannot be read, is not a JSON object, or its `mcpServers` is
+    /// not an object, saying so with its path.
     pub fn servers(&self) -> Result<Vec<(String, Value)>, String> {
         let Some(text) = self.text()? else {
             return Ok(Vec::new());
         };
-        let root = self.parse(&text)?;
-        match root.get(SERVERS) {
+        let object = self.parse_object(&text)?;
+        match object.get(SERVERS) {
             None => Ok(Vec::new()),
             Some(Value::Object(servers)) => Ok(servers.clone().into_iter().collect()),
             Some(_) => Err(self.not_servers()),
@@ -333,13 +333,12 @@ impl McpFile {
     fn change(&self, change: Change) -> Result<bool, String> {
         let _lock = self.locked()?;
         let path = self.path();
-        let text = self.text()?.filter(|text| !text.trim().is_empty());
-        let mut root = match &text {
-            Some(text) => self.parse(text)?,
-            None => Value::Object(Map::new()),
-        };
-        let Value::Object(object) = &mut root else {
-            return Err(format!("{} is not a JSON object", path.display()));
+        let (text, mut object) = match self.text()?.filter(|text| !text.trim().is_empty()) {
+            Some(text) => {
+                let object = self.parse_object(&text)?;
+                (Some(text), object)
+            }
+            None => (None, Map::new()),
         };
         let servers = object
             .entry(SERVERS)
@@ -360,6 +359,7 @@ impl McpFile {
                 }
             }
         }
+        let root = Value::Object(object);
         let layout = Layout::of(text.as_deref().unwrap_or_default());
         let spliced = text
             .as_deref()
@@ -371,6 +371,14 @@ impl McpFile {
         };
         self.write(bytes.as_bytes())?;
         Ok(true)
+    }
+
+    /// Parses `text` as a JSON object.
+    fn parse_object(&self, text: &str) -> Result<Map<String, Value>, String> {
+        match self.parse(text)? {
+            Value::Object(object) => Ok(object),
+            _ => Err(format!("{} is not a JSON object", self.path().display())),
+        }
     }
 
     /// The lock, held until it is dropped.

@@ -8,6 +8,7 @@ use rig_harness::rig_core::completion::{
     Reasoning, ToolDefinition, Usage,
 };
 use rig_harness::rig_core::effect::{Answered, EffectId, EffectKind};
+use rig_harness::rig_core::error::FailureClass;
 use rig_harness::rig_core::message::{
     AssistantMessage, ToolCall, ToolFunction, ToolName, ToolResultContent, UserContent,
 };
@@ -17,8 +18,12 @@ use rig_harness::rig_core::streaming::Relayed;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
-use super::{Bridge, Model, STOPPED, SettleState, TurnUsage, budgeted_opening, digested};
-use crate::harness::{Event, Harness, Launch, Part, Prompt, Running, Steer, Vendor};
+use super::{
+    Bridge, CacheHealth, Model, STOPPED, SettleState, TurnUsage, digested, opening, replay_budget,
+};
+use crate::harness::{
+    Event, Harness, Launch, Part, Prompt, Running, Steer, ToolChannel, Vendor, failure, refusal,
+};
 use crate::mcp::tests::{post, request};
 
 /// What the scripted harness saw: each start's system prompt and prompts.
@@ -60,6 +65,8 @@ struct Scripted {
     saves: bool,
     /// Whether a harness started on a saved session finds none.
     forgets: bool,
+    /// Optional single-prompt byte cap enforced before launch.
+    opening_prompt_bytes: Option<usize>,
 }
 
 /// Holds a notification stream open on the server at `url` and lists the
@@ -132,12 +139,12 @@ impl Harness for Scripted {
         "Tools are `x__read`.".to_owned()
     }
 
-    fn relists(&self) -> bool {
+    fn retools_saved(&self) -> bool {
         !self.fixed_tools
     }
 
-    fn retools_saved(&self) -> bool {
-        !self.fixed_tools
+    fn opening_prompt_bytes(&self) -> Option<usize> {
+        self.opening_prompt_bytes
     }
 
     fn start(&self, launch: Launch<'_>) -> Result<Running, String> {
@@ -158,7 +165,8 @@ impl Harness for Scripted {
                 .map_or_else(|| format!("saved-{index}"), str::to_owned);
             let _ = events.send(Event::Saved(name));
         }
-        let (url, token) = (launch.mcp.url().to_owned(), launch.mcp.token().to_owned());
+        let (entry, calls) = launch.mcp.open(Arc::clone(launch.tools))?;
+        let (url, token) = (entry.url().to_owned(), entry.token().to_owned());
         if self.listens {
             tokio::spawn(listen(
                 url.clone(),
@@ -202,7 +210,7 @@ impl Harness for Scripted {
                     .filter_map(|rest| rest.split_whitespace().next())
                     .collect();
                 if forgot {
-                    let _ = events.send(Event::Done(Err("no such session".to_owned())));
+                    let _ = events.send(Event::Done(Err(failure("no such session"))));
                     return;
                 }
                 let _ = events.send(Event::Began);
@@ -211,7 +219,7 @@ impl Harness for Scripted {
                     let _ = events.send(Event::Text("Waiting.".to_owned()));
                     let _ = stopped.recv().await;
                     let _ = events.send(match asked.contains("crash") {
-                        true => Event::Done(Err("it crashed".to_owned())),
+                        true => Event::Done(Err(failure("it crashed"))),
                         false => Event::Stopped,
                     });
                     continue;
@@ -288,6 +296,7 @@ impl Harness for Scripted {
             steers,
             stops,
             events: reported,
+            tools: ToolChannel::mcp(entry, calls, !self.fixed_tools),
             _alive: Box::new(Ended(self.ended.clone())),
         })
     }
@@ -1033,11 +1042,12 @@ async fn a_harness_that_cannot_be_told_or_fixes_its_tools_is_replaced() {
     assert_eq!((unchanged, listed), (2, Vec::new()));
 }
 
-#[test]
-fn budgeted_opening_always_preserves_latest_user_turn_under_huge_tool_history() {
-    let huge_output = "🚀".repeat(40_000); // 160 KB of 4-byte UTF-8
+/// A history whose one tool output is about 160 KB of four-byte characters,
+/// then the user's `latest` message.
+fn huge_tool_history(latest: &str) -> Vec<Message> {
+    let huge_output = format!("HEAD {} TAIL", "🚀".repeat(40_000));
     let Ok(shell_name) = ToolName::new("shell") else {
-        return;
+        return Vec::new();
     };
     let call = ToolCall::new(
         rig_harness::rig_core::message::CallId::from_wire("call-1"),
@@ -1050,27 +1060,157 @@ fn budgeted_opening_always_preserves_latest_user_turn_under_huge_tool_history() 
         Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(
             call,
         )]));
-    let latest_canary = "LATEST_USER_CANARY_998877";
-    let history = vec![
-        Arc::new(Message::user("first turn")),
-        Arc::new(assistant_call),
-        Arc::new(tool_result),
-        Arc::new(Message::user(latest_canary)),
-    ];
+    vec![
+        Message::user("first turn"),
+        assistant_call,
+        tool_result,
+        Message::user(latest),
+    ]
+}
 
-    let (parts, trimmed) = budgeted_opening(&history, 16 * 1024);
-    assert!(trimmed.is_some());
-    let joined: String = parts
+/// A new session's opening replays the whole history, however large, the
+/// user's latest message last: nothing is elided or omitted.
+#[test]
+fn a_cold_opening_replays_the_whole_history() {
+    let history: Vec<Arc<Message>> = huge_tool_history("LATEST_USER_CANARY")
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+    let parts = opening(&history);
+    let texts: Vec<&str> = parts
         .iter()
         .filter_map(|part| match part {
             Part::Text(text) => Some(text.as_str()),
             Part::Image { .. } => None,
         })
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(joined.contains(latest_canary));
-    assert!(joined.contains("tool output elided"));
-    assert!(joined.len() < 20 * 1024);
+        .collect();
+    let joined = texts.join("\n");
+    assert!(joined.contains(&"🚀".repeat(40_000)), "{}", joined.len());
+    assert!(joined.contains("HEAD") && joined.contains("TAIL"));
+    assert!(
+        texts
+            .last()
+            .is_some_and(|last| *last == "LATEST_USER_CANARY")
+    );
+    assert!(!joined.contains("elided") && !joined.contains("omitted"));
+}
+
+/// A cold opening within the model's input limit goes to the harness whole,
+/// past the 160 KB the bridge once cut it to; one over the limit is refused
+/// as an overflow before any harness starts, so compaction can shorten the
+/// conversation and the call can go again, and none of it is left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_opening_goes_whole_within_the_limit_and_is_refused_as_an_overflow_over_it() {
+    let history = huge_tool_history("LATEST_USER_CANARY");
+    let (model, seen, _) = model(4);
+    let answered = answer(&model, asks("", &history)).await;
+    assert!(answered.is_some());
+    let sent = prompts(&seen).concat().concat();
+    assert!(sent.contains(&"🚀".repeat(40_000)), "{}", sent.len());
+    assert!(sent.contains("LATEST_USER_CANARY"));
+
+    let (small, seen, _) = self::model(4);
+    let model = Model {
+        context_limit: Some(5_000),
+        ..small
+    };
+    let refused = reply(&model, asks("", &history)).await.into_outcome().await;
+    let report = refused.err();
+    assert!(
+        report
+            .as_ref()
+            .is_some_and(|report| report.is_context_overflow()
+                && report.failure_class() == FailureClass::ContextOverflow
+                && !report.is_retryable()),
+        "{report:?}"
+    );
+    assert!(prompts(&seen).is_empty(), "no harness started");
+    assert_eq!(replay_budget(None), replay_budget(Some(200_000)));
+    assert_eq!(replay_budget(Some(0)), replay_budget(None));
+}
+
+/// Whether a cold opening of `history` under `system` to a model whose
+/// input limit is `limit` is refused as an overflow before any harness starts.
+async fn refused_cold(system: &str, history: &[Message], limit: u32) -> bool {
+    let (model, seen, _) = model(4);
+    let model = Model {
+        context_limit: Some(limit),
+        ..model
+    };
+    let outcome = reply(&model, asks(system, history))
+        .await
+        .into_outcome()
+        .await;
+    let overflow = outcome.err().is_some_and(|it| it.is_context_overflow());
+    overflow && prompts(&seen).is_empty()
+}
+
+/// A cold opening counts the system prompt and the tools it starts with,
+/// not only the conversation: a short conversation under a system prompt
+/// over the limit is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_opening_counts_its_system_prompt() {
+    let history = [Message::user("hello")];
+    assert!(!refused_cold("short", &history, 20_000).await);
+    assert!(refused_cold(&"s".repeat(100_000), &history, 20_000).await);
+}
+
+/// A cold opening counts text in UTF-16 code units, as Rig's estimator
+/// does: 40 000 rockets are 80 000 units, about 20 000 tokens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_opening_counts_utf16_units() {
+    let history = huge_tool_history("LATEST_USER_CANARY");
+    assert!(refused_cold("", &history, 15_000).await);
+    assert!(!refused_cold("", &history, 25_000).await);
+}
+
+/// A harness with a single-prompt byte cap refuses an oversized cold opening
+/// with `CONTEXT_OVERFLOW` before launching, even when the model's context
+/// window is much larger (as with Antigravity's ~191 KiB `USER_INPUT` cap).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_opening_respects_harness_opening_prompt_bytes_cap() {
+    let antigravity = crate::acp::Acp(Arc::new(crate::antigravity::Antigravity));
+    assert_eq!(
+        antigravity.opening_prompt_bytes(),
+        Some(crate::antigravity::OPENING_PROMPT_BYTES)
+    );
+
+    let (base, seen, _) = on(
+        Scripted {
+            opening_prompt_bytes: Some(512),
+            ..Scripted::default()
+        },
+        4,
+    );
+    let model = Model {
+        vendor: Vendor::Antigravity,
+        model: "gemini-4-neon-high".to_owned(),
+        context_limit: Some(1_000_000),
+        ..base
+    };
+
+    // Over the harness byte cap -> refused with ContextOverflow before launch.
+    let big = [
+        Message::user("x".repeat(400)),
+        Message::assistant("y".repeat(400)),
+        Message::user("LATEST_PROMPT"),
+    ];
+    let outcome = reply(&model, asks("", &big)).await.into_outcome().await;
+    let report = outcome.err();
+    assert!(
+        report
+            .as_ref()
+            .is_some_and(|report| report.is_context_overflow()
+                && report.failure_class() == FailureClass::ContextOverflow
+                && !report.is_retryable()),
+        "{report:?}"
+    );
+    assert!(prompts(&seen).is_empty(), "no harness started over cap");
+
+    // Under the harness byte cap -> starts and answers normally.
+    let small = [Message::user("hello")];
+    assert!(answer(&model, asks("", &small)).await.is_some());
+    assert_eq!(prompts(&seen).len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1218,7 +1358,7 @@ async fn a_prompt_the_harness_refuses_fails_alone_and_its_session_takes_the_next
                         .push(text.join("\n"));
                     turn += 1;
                     let _ = events.send(match turn {
-                        2 => Event::Refused("rate limited".to_owned()),
+                        2 => Event::Refused(failure("rate limited")),
                         _ => Event::Text(format!("turn-{turn}")),
                     });
                     if turn != 2 {
@@ -1285,18 +1425,20 @@ async fn a_refused_prompt_after_reopening_a_saved_session_restores_its_stand() {
                         .unwrap_or_else(PoisonError::into_inner)
                         .push(text.join("\n"));
                     if run == 2 {
-                        let _ = events.send(Event::Refused("rate limited".to_owned()));
+                        let _ = events.send(Event::Refused(failure("rate limited")));
                     } else {
                         let _ = events.send(Event::Text(format!("run-{run}")));
                         let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
                     }
                 }
             });
+            let (_call_tx, calls) = mpsc::unbounded_channel();
             Ok(Running {
                 prompts,
                 steers: None,
                 stops: mpsc::unbounded_channel().0,
                 events: reported,
+                tools: ToolChannel::Direct(calls),
                 _alive: Box::new(()),
             })
         }
@@ -1384,40 +1526,6 @@ async fn a_reply_that_counts_nothing_leaves_the_context_last_counted() {
     assert_eq!(stats.and_then(|stats| stats.last_context_tokens), Some(12));
 }
 
-#[test]
-fn budgeted_opening_pins_leading_compaction_summary_before_dropping_middle_turns() {
-    let summary = "The conversation history before this point was compacted into the following summary:\n<summary>\nPINNED_SUMMARY_CANARY\n</summary>";
-    let filler = "x".repeat(4_000);
-    let ack = || {
-        Arc::new(Message::Assistant(AssistantMessage::new(vec![
-            AssistantContent::text("ok"),
-        ])))
-    };
-    let history = vec![
-        Arc::new(Message::user(summary)),
-        ack(),
-        Arc::new(Message::user(format!("middle-1 {filler}"))),
-        ack(),
-        Arc::new(Message::user(format!("middle-2 {filler}"))),
-        ack(),
-        Arc::new(Message::user("LATEST_USER_TURN")),
-    ];
-
-    let (parts, trimmed) = budgeted_opening(&history, 5_000);
-    assert!(trimmed.is_some());
-    let joined: String = parts
-        .iter()
-        .filter_map(|part| match part {
-            Part::Text(text) => Some(text.as_str()),
-            Part::Image { .. } => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(joined.contains("PINNED_SUMMARY_CANARY"));
-    assert!(joined.contains("LATEST_USER_TURN"));
-    assert!(!joined.contains("middle-1"));
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn duplicate_tool_results_do_not_reuse_waiting_session() {
     let (model, seen, _) = model(4);
@@ -1479,10 +1587,11 @@ where
         let run = self.starts.fetch_add(1, Ordering::SeqCst);
         let (prompts, prompted) = mpsc::unbounded_channel::<Prompt>();
         let (events, reported) = mpsc::unbounded_channel();
+        let (entry, calls) = launch.mcp.open(Arc::clone(launch.tools))?;
         tokio::spawn((self.run)(
             run,
-            launch.mcp.url().to_owned(),
-            launch.mcp.token().to_owned(),
+            entry.url().to_owned(),
+            entry.token().to_owned(),
             prompted,
             events,
         ));
@@ -1491,6 +1600,7 @@ where
             steers: None,
             stops: mpsc::unbounded_channel().0,
             events: reported,
+            tools: ToolChannel::mcp(entry, calls, true),
             _alive: Box::new(()),
         })
     }
@@ -1635,8 +1745,8 @@ async fn warm_prompt_failing_before_output_recovers_on_fresh_session() {
                         .push(text);
                     turn += 1;
                     if run == 0 && turn == 2 {
-                        let _ = events
-                            .send(Event::Done(Err("corrupted thinking signature".to_owned())));
+                        let _ =
+                            events.send(Event::Done(Err(failure("corrupted thinking signature"))));
                         return;
                     }
                     let _ = events.send(Event::Text(format!("run-{run}-turn-{turn}")));
@@ -1717,7 +1827,7 @@ async fn warm_prompt_does_not_retry_after_partial_output_or_tool_call() {
                                 tokio::time::sleep(std::time::Duration::from_millis(30)).await;
                             }
                         }
-                        let _ = events.send(Event::Done(Err("mid-turn boom".to_owned())));
+                        let _ = events.send(Event::Done(Err(failure("mid-turn boom"))));
                         return;
                     }
                     let _ = events.send(Event::Text(format!("ok-{run}-{turn}")));
@@ -1754,28 +1864,57 @@ async fn warm_prompt_does_not_retry_after_partial_output_or_tool_call() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn warm_prompt_retries_at_most_once_and_skips_non_recoverable_errors() {
+    use crate::claude::result_failure;
     for (error, expected_starts) in [
-        ("corrupted thinking signature", 2),
-        ("the model refused to answer", 1),
+        (Event::Done(Err(failure("corrupted thinking signature"))), 2),
+        (Event::Done(Err(failure("reset").with_retryable(true))), 2),
+        (Event::Done(Err(refusal())), 1),
         // A turn the harness says was stopped, though Rig stopped none.
-        ("the turn was stopped", 1),
+        (Event::Stopped, 1),
+        // An overload, a rate limit and a spent quota meet a new session the
+        // same way: the kernel's retry owns them.
+        (
+            Event::Done(Err(result_failure("API Error: 529 Overloaded".to_owned()))),
+            1,
+        ),
+        (
+            Event::Done(Err(result_failure("API Error: 429 Slow down".to_owned()))),
+            1,
+        ),
+        (
+            Event::Done(Err(result_failure(
+                "You've hit your weekly limit.".to_owned(),
+            ))),
+            1,
+        ),
+        // An upstream timeout the provider answered is the kernel's to retry.
+        (
+            Event::Done(Err(failure("late")
+                .with_http_status(504)
+                .with_retryable(true))),
+            1,
+        ),
+        (
+            Event::Done(Err(result_failure("API Error: 401 Invalid key".to_owned()))),
+            1,
+        ),
     ] {
         let (_, model, starts) = fn_model(
             Vendor::Antigravity,
             false,
-            move |run, _, _, mut prompted, events| async move {
-                let mut turn = 0;
-                while prompted.recv().await.is_some() {
-                    turn += 1;
-                    if run == 0 && turn == 1 {
-                        let _ = events.send(Event::Text("ok-0".to_owned()));
-                        let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
-                    } else {
-                        let _ = events.send(match error {
-                            "the turn was stopped" => Event::Stopped,
-                            error => Event::Done(Err(error.to_owned())),
-                        });
-                        return;
+            move |run, _, _, mut prompted, events| {
+                let error = error.clone();
+                async move {
+                    let mut turn = 0;
+                    while prompted.recv().await.is_some() {
+                        turn += 1;
+                        if run == 0 && turn == 1 {
+                            let _ = events.send(Event::Text("ok-0".to_owned()));
+                            let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
+                        } else {
+                            let _ = events.send(error);
+                            return;
+                        }
                     }
                 }
             },
@@ -1864,4 +2003,45 @@ async fn warm_session_reuses_harness_across_effort_changes_only_when_supported()
         assert_eq!(snap.warm.len(), expected_warm);
         assert_eq!(snap.warm.last().and_then(|w| w.effort), Some(Effort::High));
     }
+}
+
+#[test]
+fn cache_health_warns_once_after_two_consecutive_warm_zero_cache_prompts() {
+    let usage = |input: u64, cached: Option<u64>| {
+        let mut u = Usage::new();
+        u.input_tokens = Some(input);
+        u.cached_input_tokens = cached;
+        u
+    };
+    let h = CacheHealth::Healthy;
+    // Prompt 1 (cold) never transitions.
+    assert_eq!(
+        h.observe(1, &usage(4096, Some(0))),
+        (CacheHealth::Healthy, None)
+    );
+    // Below threshold stays healthy.
+    assert_eq!(
+        h.observe(2, &usage(100, Some(0))),
+        (CacheHealth::Healthy, None)
+    );
+    // First warm zero-cache prompt records prompt 2; repeated step on prompt 2 does not double-count.
+    let (h, note) = h.observe(2, &usage(4096, Some(0)));
+    assert_eq!((h, note), (CacheHealth::ZeroOnce(2), None));
+    assert_eq!(
+        h.observe(2, &usage(4096, Some(0))),
+        (CacheHealth::ZeroOnce(2), None)
+    );
+    // A cache hit resets back to Healthy.
+    let (h, note) = h.observe(3, &usage(4096, Some(500)));
+    assert_eq!((h, note), (CacheHealth::Healthy, None));
+    // Two consecutive warm zero-cache prompts emit one warning, then stay Warned.
+    let (h, note) = h.observe(4, &usage(4096, Some(0)));
+    assert_eq!((h, note), (CacheHealth::ZeroOnce(4), None));
+    let (h, note) = h.observe(5, &usage(4096, Some(0)));
+    assert_eq!(h, CacheHealth::Warned);
+    assert!(note.is_some());
+    assert_eq!(
+        h.observe(6, &usage(4096, Some(0))),
+        (CacheHealth::Warned, None)
+    );
 }

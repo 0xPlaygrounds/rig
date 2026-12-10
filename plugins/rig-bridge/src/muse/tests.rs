@@ -4,7 +4,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 use super::{Codec, Opening, Wire, converse, models, token_usage, uuidv7};
-use crate::harness::{Event, Part, Prompt};
+use crate::harness::{Event, Part, Prompt, failure};
 use crate::rpc::RpcCodec;
 
 #[test]
@@ -136,53 +136,52 @@ fn a_turn_ends_as_the_program_says_and_forgets_its_items() {
     );
     assert_eq!(
         ends(json!({ "terminal": "failed", "error": { "message": "no quota" } })),
-        ended(Event::Done(Err("no quota".to_owned())))
+        ended(Event::Done(Err(failure("no quota"))))
     );
     assert_eq!(
         ends(json!({ "terminal": "failed", "reason": "overloaded" })),
-        ended(Event::Done(Err("overloaded".to_owned())))
+        ended(Event::Done(Err(failure("overloaded"))))
     );
     assert_eq!(
         ends(json!({})),
-        ended(Event::Done(Err("the turn failed".to_owned())))
+        ended(Event::Done(Err(failure("the turn failed"))))
     );
 }
 
 #[test]
 fn only_a_call_of_rig_s_tools_is_approved() {
-    let codec = Codec::default();
+    let mut codec = Codec::default();
     let asked = |tool: &str| {
         json!({ "subject": { "tool": tool }, "availableChoices": [
             { "choiceId": "no", "decision": "denied" },
             { "choiceId": "yes", "decision": "approved" },
         ] })
     };
-    let decided = |params: &Value| codec.decide("approval/request", params);
+    let mut decided =
+        |method: &str, params: &Value| codec.decide(&json!(1), method, params).unwrap_or_default();
 
     assert_eq!(
-        decided(&asked("mcp__rig__read")),
+        decided("approval/request", &asked("mcp__rig__read")),
         json!({ "result": { "choiceId": "yes" } })
     );
     assert_eq!(
-        decided(&asked("mcp__rig.read")),
+        decided("approval/request", &asked("mcp__rig.read")),
         json!({ "result": { "choiceId": "yes" } })
     );
     for other in ["mcp__rigged__read", "shell"] {
         assert_eq!(
-            decided(&asked(other)),
+            decided("approval/request", &asked(other)),
             json!({ "result": { "choiceId": "no" } })
         );
     }
     // The tool's name may be under another key, and no choice may fit.
     let named = json!({ "subject": { "toolName": "mcp__rig__read" }, "availableChoices": [] });
     assert_eq!(
-        decided(&named).pointer("/error/message"),
+        decided("approval/request", &named).pointer("/error/message"),
         Some(&json!("approval declined"))
     );
     assert_eq!(
-        codec
-            .decide("userInput/request", &json!({}))
-            .pointer("/error/code"),
+        decided("userInput/request", &json!({})).pointer("/error/code"),
         Some(&json!(-32601))
     );
 }
@@ -254,7 +253,7 @@ async fn a_turn_the_program_refuses_to_start_fails_alone() {
         reported,
         [
             Event::Saved("s1".to_owned()),
-            Event::Refused(refused),
+            Event::Refused(failure(refused)),
             Event::Done(Ok(FinishReason::Stop)),
         ]
     );

@@ -35,7 +35,7 @@ rig-harness-protocol = { path = "../rig-harness-protocol", version = "0.47.2" }
 rig-core = { workspace = true, features = ["reqwest"] }
 # The kernel.
 rig-ecs = { path = "../rig-ecs", version = "0.47.2" }
-# The session's store, kept by default in its directory (`fs`).
+# The session's store, kept by default in its directory.
 rig-memory = { path = "../rig-memory", version = "0.47.2", features = ["fs"] }
 # The file and process helpers, and spill files.
 rig-tools = { path = "../rig-tools", version = "0.47.2" }

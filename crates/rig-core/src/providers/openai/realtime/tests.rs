@@ -533,7 +533,7 @@ fn a_calls_offer_carries_the_setup_and_its_channel_sends_none() {
     // On a channel that never opens a frame is nobody's and a request is refused too, and nothing waits.
     let (unopened, _) = Realtime::for_call(setup(), AudioFormat::pcm16(8_000));
     let never = crate::driver::Opening::new(std::future::pending());
-    let mut never = crate::session::Session::new(unopened, never);
+    let mut never = crate::session::LinkSession::new(unopened, never);
     for request in [frame(), LiveRequest::Text("hello".into())] {
         assert!(never.command(Duration::ZERO, request).is_ok());
     }

@@ -9,8 +9,8 @@ use rig_ecs::stage::{EffectRecorded, ForAgent, Outcome, Started};
 use rig_memory::MemoryStore;
 
 use super::{Answer, Answerer, Answerers, Ask, AskPlugin, Choice};
-use crate::commands::CommandPlugin;
 use crate::pick::{Chosen, Pick, PickPlugin};
+use rig_ecs::commands::CommandPlugin;
 
 /// The kernel's records, frame after frame.
 #[derive(Resource, Default)]

@@ -6,9 +6,9 @@ use rig_harness_protocol::Invocation;
 
 use super::*;
 use crate::ask::AskPlugin;
-use crate::commands::{AppCommandsExt, CommandArgs, RunCommand};
 use crate::host::cli::{AppCliExt, Front};
 use crate::host::launcher::Invoked;
+use rig_ecs::commands::{AppCommandsExt, CommandArgs, RunCommand};
 
 /// The command lines run, with the agent each ran for, and what each
 /// picker reported.

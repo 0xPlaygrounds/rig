@@ -23,6 +23,7 @@ use std::time::Duration;
 use async_channel::{Receiver, Sender};
 use bevy_log::warn;
 use rig_basics::models::ModelLabel;
+use rig_basics::print::InitialPrompt;
 use rig_basics::redact::{RecordRedactSystems, RedactPlugin};
 use rig_core::effect::{Answered, EffectKind, EffectRecord};
 use rig_core::tool::{ToolExecutionError, ToolOutput};
@@ -949,6 +950,7 @@ fn start(
     saved: Res<SavedLinearSession>,
     plan: Option<Res<SessionPlan>>,
     invoked: Option<Res<Invoked>>,
+    initial_prompt: Option<Res<InitialPrompt>>,
     agents: MainAgentQuery,
     models: Query<(Option<&ModelLabel>, Option<&ModelChoice>)>,
     runtime: Option<Res<TokioRuntime>>,
@@ -967,10 +969,7 @@ fn start(
         }
         return;
     };
-    config.skip_creation_prompt = invoked
-        .as_deref()
-        .and_then(|invoked| invoked.args.print.as_deref())
-        .is_some_and(|prompt| !prompt.trim().is_empty());
+    config.skip_creation_prompt = initial_prompt.is_some();
     let model = chosen_model(&agents, &models)
         .or_else(|| invoked.and_then(|invoked| given(invoked.args.model.clone())));
     config.model = model.clone();

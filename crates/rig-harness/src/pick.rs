@@ -44,13 +44,14 @@ use bevy_ecs::prelude::*;
 use bevy_reflect::prelude::*;
 use rig_core::conversation::{Conversation, MessageId};
 use rig_core::effect::Decider;
+use rig_ecs::AppPluginExt;
 use rig_ecs::agent::Notice;
 use rig_ecs::stage::{Decision, Outcome, Settled};
 
 use crate::ask::{Answer, Ask};
-use crate::commands::{CommandRuns, run_chosen};
 use crate::host::cli::Cli;
 use crate::main_agent::{CurrentAgentPlugin, ShownAgent};
+use rig_ecs::commands::{CommandRuns, run_chosen};
 
 /// One choice of a picker: what it shows, and the command line, without
 /// its `/`, that choosing it runs for the agent, such as
@@ -112,6 +113,8 @@ pub struct Picker {
     pub items: Vec<PickItem>,
     /// The position of the choice selected at first.
     pub selected: usize,
+    /// Open every branch when the picker first appears.
+    pub open_all: bool,
     /// Whether what the user types may be the answer itself
     /// ([`Chosen`]'s `text`), besides filtering the items.
     pub free_text: bool,
@@ -338,9 +341,7 @@ pub struct PickPlugin;
 
 impl Plugin for PickPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<CurrentAgentPlugin>() {
-            app.add_plugins(CurrentAgentPlugin);
-        }
+        app.ensure_plugin(CurrentAgentPlugin);
         app.add_observer(pick).add_observer(refuse_unshown);
     }
 }

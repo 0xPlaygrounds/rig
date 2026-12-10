@@ -22,9 +22,9 @@ use rig_core::tool::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::fs::{diff, io_error};
+use crate::fs::diff;
 use crate::workspace::{Endings, Root, Workspace, text_error, text_of};
-use crate::{CUT_MARK, Seen, Source, blocking, excerpt, shell_path};
+use crate::{Seen, Source, blocking, excerpt, shell_path};
 
 /// Most matches an ambiguity error lists by line, and most changed places
 /// a reply lists.
@@ -33,6 +33,8 @@ const MAX_LISTED: usize = 8;
 /// characters of each.
 const MAX_CLOSEST: usize = 20;
 const MAX_CLOSEST_CHARS: usize = 300;
+/// Most guarded write rounds before reporting a concurrent-edit conflict.
+const MAX_WRITE_TRIES: usize = 4;
 
 /// Replaces text in a file. Publishes the file it changed
 /// ([`FilesChanged`]): its [resolved](Workspace) path, and the
@@ -151,38 +153,39 @@ fn edit(
     args: EditArgs,
 ) -> Result<(String, FileChange), ToolExecutionError> {
     let path = resolved.to_string_lossy();
-    // From the text seen last, the edit is one write, made only while the
-    // file still holds that text; else it is made from what the file holds.
-    let mut held = None;
-    if let Some((hash, text)) = seen.text(&resolved)
-        && let Ok(applied) = apply_to(&path, &text, &args.edits, false)
-    {
+    // From the text seen last, the edit is one write; else it is made from
+    // what the file holds. Either is written only while the file still
+    // holds the text it was made from, and made again from what it holds
+    // instead.
+    let mut held = seen.text(&resolved).map(|(_, text)| text.to_string());
+    for _ in 0..MAX_WRITE_TRIES {
+        let read = held.is_none();
+        let raw = match held.take() {
+            Some(raw) => raw,
+            None => workspace.read_text(&resolved)?,
+        };
+        let hash = content_hash(raw.as_bytes());
+        let changed = seen.hash(&resolved).is_some_and(|seen| seen != hash);
+        let applied = match apply_to(&path, &raw, &args.edits, changed) {
+            Err(_) if !read => continue,
+            applied => applied?,
+        };
+        let failed = |error| {
+            seen.forget(&resolved);
+            text_error(&path, error)
+        };
         let now = workspace
             .write_if(&resolved, applied.text.as_bytes(), Some(&hash))
-            .map_err(|error| {
-                seen.forget(&resolved);
-                text_error(&path, error)
-            })?;
-        match now {
+            .map_err(failed)?;
+        match now.map(text_of).transpose().map_err(failed)? {
             None => return Ok(reply(seen, &resolved, &args, applied)),
-            Some(now) => held = Some(text_of(now).map_err(|error| text_error(&path, error))?),
+            Some(now) => held = Some(now),
         }
     }
-    let raw = match held {
-        Some(raw) => raw,
-        None => workspace.read_text(&resolved)?,
-    };
-    let changed = seen
-        .hash(&resolved)
-        .is_some_and(|hash| hash != content_hash(raw.as_bytes()));
-    let applied = apply_to(&path, &raw, &args.edits, changed)?;
-    workspace
-        .write(&resolved, applied.text.as_bytes())
-        .map_err(|error| {
-            seen.forget(&resolved);
-            io_error(&path, error)
-        })?;
-    Ok(reply(seen, &resolved, &args, applied))
+    seen.forget(&resolved);
+    Err(ToolExecutionError::other(format!(
+        "{path} kept changing while editing; read it again and try once more"
+    )))
 }
 
 /// What an edit that wrote `applied` to `resolved` answers and publishes,
@@ -329,22 +332,22 @@ fn text(line: &HunkLine) -> &str {
 /// The bytes of `new` that differ from `old`: after what both start with
 /// and before what both then end with.
 fn differs(old: &str, new: &str) -> Range<usize> {
-    let start: usize = old
-        .chars()
-        .zip(new.chars())
-        .take_while(|(a, b)| a == b)
-        .map(|(a, _)| a.len_utf8())
-        .sum();
-    let (old, rest) = (old.get(start..), new.get(start..));
-    let end: usize = old
-        .unwrap_or_default()
-        .chars()
-        .rev()
-        .zip(rest.unwrap_or_default().chars().rev())
-        .take_while(|(a, b)| a == b)
-        .map(|(a, _)| a.len_utf8())
-        .sum();
-    start..new.len() - end
+    let (start, end) = common_ends(new, old);
+    start.len()..new.len() - end.len()
+}
+
+/// What `one` starts with as `other` does, and what the rest of it ends
+/// with as the rest of `other` does.
+fn common_ends<'a>(one: &'a str, other: &str) -> (&'a str, &'a str) {
+    let same = |(a, b): &(char, char)| a == b;
+    let bytes = |(a, _): (char, char)| a.len_utf8();
+    let starts = one.chars().zip(other.chars());
+    let start: usize = starts.take_while(same).map(bytes).sum();
+    let (head, rest) = one.split_at_checked(start).unwrap_or_default();
+    let others = other.get(start..).unwrap_or_default().chars().rev();
+    let ends = rest.chars().rev().zip(others);
+    let end: usize = ends.take_while(same).map(bytes).sum();
+    (head, rest.get(rest.len() - end..).unwrap_or_default())
 }
 
 /// Each run of changed lines in `change`'s hunks, in order, and the
@@ -499,7 +502,9 @@ fn apply_to(
                     ));
                 }
             }
-            Err(miss) => failed.push(format!("{label}{}", miss.explain())),
+            Err(Miss::Ambiguous { lines, loose }) => {
+                failed.push(format!("{label}{}", ambiguous(&lines, loose)));
+            }
             Ok(found) => {
                 if let Some(note) = found.note {
                     notes.push(format!("{label}{note}"));
@@ -669,42 +674,31 @@ enum Miss {
     Ambiguous { lines: Vec<usize>, loose: bool },
 }
 
-impl Miss {
-    /// What went wrong and what to send instead.
-    fn explain(&self) -> String {
-        match self {
-            Miss::Ambiguous { lines, loose } => {
-                let listed: Vec<String> = lines
-                    .iter()
-                    .take(MAX_LISTED)
-                    .map(ToString::to_string)
-                    .collect();
-                let more = lines.len().saturating_sub(MAX_LISTED);
-                let more = if more > 0 {
-                    format!(" and {more} more")
-                } else {
-                    String::new()
-                };
-                // `replace_all` takes exact matches only.
-                let all = match loose {
-                    true => "",
-                    false => ", or set `replace_all` to change every one",
-                };
-                format!(
-                    "`old_text` {}matches {} places, starting at lines {}{more}; add the lines \
-                     around the one to change so it matches once{all}",
-                    if *loose {
-                        "does not match exactly, and loosely "
-                    } else {
-                        ""
-                    },
-                    lines.len(),
-                    listed.join(", ")
-                )
-            }
-            Miss::NotFound => not_found("the file", false, false),
-        }
-    }
+/// What an `old_text` that matches at `lines` ([`Miss::Ambiguous`]) got
+/// wrong, and what to send instead.
+fn ambiguous(lines: &[usize], loose: bool) -> String {
+    let listed: Vec<String> = lines
+        .iter()
+        .take(MAX_LISTED)
+        .map(ToString::to_string)
+        .collect();
+    let more = lines.len().saturating_sub(MAX_LISTED);
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    // `replace_all` takes exact matches only.
+    let (how, all) = match loose {
+        true => ("does not match exactly, and loosely ", ""),
+        false => ("", ", or set `replace_all` to change every one"),
+    };
+    format!(
+        "`old_text` {how}matches {} places, starting at lines {}{more}; add the lines around the \
+         one to change so it matches once{all}",
+        lines.len(),
+        listed.join(", ")
+    )
 }
 
 /// Why an `old_text` matched nowhere in `path`, which `changed` since it
@@ -770,13 +764,7 @@ fn nearest(text: &str, old: &str) -> Option<Near> {
     }
     let shown: Vec<String> = (start..start + size)
         .take(MAX_CLOSEST)
-        .map(|index| {
-            let cut = excerpt(file.line(index), None, MAX_CLOSEST_CHARS);
-            match cut.is_cut() {
-                true => format!("{}{CUT_MARK}", cut.kept()),
-                false => cut.kept().to_owned(),
-            }
-        })
+        .map(|index| excerpt(file.line(index), None, MAX_CLOSEST_CHARS).shown())
         .collect();
     let mut text = shown.join("\n");
     if size > MAX_CLOSEST {
@@ -797,16 +785,8 @@ fn alike(one: &str, other: &str) -> f64 {
     if longest == 0 {
         return 1.0;
     }
-    let pairs = one.chars().zip(other.chars());
-    let start = pairs.take_while(|(a, b)| a == b).count();
-    let end = one
-        .chars()
-        .rev()
-        .zip(other.chars().rev())
-        .take(ones.min(others) - start)
-        .take_while(|(a, b)| a == b)
-        .count();
-    (start + end) as f64 / longest as f64
+    let (start, end) = common_ends(one, other);
+    (start.chars().count() + end.chars().count()) as f64 / longest as f64
 }
 
 /// Finds `old` in `text`: exactly, else line by line with trailing

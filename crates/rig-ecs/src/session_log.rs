@@ -1,8 +1,8 @@
-//! The session log in the app. Each agent's log, in the session's
-//! [`SessionStore`], gets every change of the agent's [`Conversation`] and
-//! of its [`ReflectSaved`] components, such as its model, reasoning
-//! setting, system prompt, tool access and last usage. The format, its
-//! writer and its readers are rig-memory's.
+//! Each [`Agent`] entity owns one [`Conversation`] component. There is no
+//! session entity: [`SessionLog`] writes to [`SessionStore`], which holds every
+//! agent's log (conversation changes and [`ReflectSaved`] components) and
+//! the session-wide `ReflectSaved` resources in the [`SESSION`] log.
+//! The format, writer and readers are rig-memory's.
 //!
 //! Each change waits in the conversation's outbox until the kernel saves
 //! it: between the stages of every pass, at the end of the frame, before a
@@ -201,6 +201,17 @@ impl SessionLog {
     /// logging stopped.
     pub(crate) fn flush(&self) -> Result<(), SessionError> {
         self.0.flush()
+    }
+
+    /// Saves one live conversation and flushes it before reading its history.
+    pub fn checkpoint(
+        &self,
+        id: &AgentId,
+        conversation: &mut Conversation,
+    ) -> Result<Vec<ChangeRecord>, SessionError> {
+        let changes = self.0.save(&id.0, conversation);
+        self.0.flush()?;
+        Ok(changes)
     }
 
     /// Whether a write stored a record ([`Writer::has_written`]), such as

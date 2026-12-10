@@ -7,8 +7,9 @@ kind. Its tools, commands, subagents, compaction, sessions and terminal view
 are plugins built on the same public API, and `[plugins]` in
 `RIG_HOME/settings.toml` turns each on or off.
 
-The kernel, `rig-ecs`, runs agents and their work; this crate, the harness,
-adds sessions, settings, commands and fronts (how a user drives the agent).
+The kernel, `rig-ecs`, runs agents and their work and dispatches slash
+commands; this crate, the harness, adds sessions, settings and fronts (how a
+user drives the agent).
 `use rig_harness::prelude::*;` brings in Bevy's preludes, the kernel's
 components and stages, and the harness's services. The default plugins live
 in `rig-basics`, the terminal view in `rig-tui`, and `rig_core`,
@@ -215,7 +216,11 @@ plugin adds to it with ordinary systems and entities:
   schedule that writes their lines;
 - a status line item, shown in `StatusSystems::Show`;
 - a panel, a `TuiPanel` entity drawn in `TuiSystems::Draw`;
-- a key binding, `app.add_key_binding(binding, observer)`.
+- a key binding, `app.add_key_binding(binding, observer)`;
+- a hint for its key in the row over an empty input, after the default
+  keys, `app.add_key_hint(KeyHint::new("Ctrl+G desktop", 5))`
+  (`rig_tui::AppKeyHintsExt`); `.when(HintWhen::Running)` shows it only
+  while a turn runs.
 
 The mouse comes in with the keys, in `rig_tui::PendingInput`, whose
 documentation says what the view does with it. A plugin that takes a drag
@@ -232,12 +237,13 @@ The line under the input is a plugin of its own,
   `PINNED` being the part's `StatusItem`.
 - A part drawn without one shows in `/plugins` by its name once it is drawn.
 
-Two more parts of the view are plugins of their own: the key list over an
-empty input, `rig_tui::hints::KeyHintsPlugin`, and the sticky prompt bar that
-pins the most recent off-screen user message over the top row of a transcript
-pane, `rig_tui::sticky::StickyPromptPlugin`. Code that adds
-`rig_tui::TuiPlugin` itself gets the view without them; `rig_tui::TuiPlugins`
-adds the view with its optional parts, each unless the app already has it.
+Two more parts of the view are plugins of their own: the default keys over an
+empty input, `rig_tui::hints::KeyHintsPlugin` (with it off, that row lists
+only the hints plugins add), and the sticky prompt bar that pins the most
+recent off-screen user message over the top row of a transcript pane,
+`rig_tui::sticky::StickyPromptPlugin`. Code that adds `rig_tui::TuiPlugin`
+itself gets the view without them; `rig_tui::TuiPlugins` adds the view with
+its optional parts, each unless the app already has it.
 
 The window title and the OSC 133 prompt marks around each turn come from
 `rig_tui::title::TerminalTitlePlugin`, which works only with `TuiPlugin`;

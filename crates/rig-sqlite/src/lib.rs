@@ -5,7 +5,7 @@
 //! document table schemas by implementing [`SqliteVectorStoreTable`].
 //!
 //! With the `memory` feature, `SqliteSessionStore` keeps rig-memory
-//! sessions in the same database.
+//! sessions in the same database with separate named scopes.
 //!
 //! The root `rig` facade re-exports this crate as `rig::sqlite` when the
 //! `sqlite` feature is enabled, and enables `memory` when its own `memory`

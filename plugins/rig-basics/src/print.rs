@@ -83,6 +83,11 @@ pub const ANSWER: &str = "answer";
 /// The version of the JSON lines, `v` on every line both ways.
 pub const VERSION: u64 = 3;
 
+/// The print front has a nonblank initial prompt, after reading any piped input.
+/// Available at startup so another source of prompts can avoid delivering it again.
+#[derive(Resource)]
+pub struct InitialPrompt;
+
 /// What a print run writes to stdout after the answer, such as a todo
 /// list: spawn one and keep its `text` current. Sections follow the
 /// answer by `tag`, each after an empty line; an empty `text`, or Bevy's
@@ -138,12 +143,8 @@ impl Plugin for PrintPlugin {
         let json = "Write the run as JSON lines; without -p, read requests as JSON lines on \
                     stdin (rig help-agents)";
         let answer = "Answer the questions of a -p run with these choices";
-        if !app.is_plugin_added::<RunPlugin>() {
-            app.add_plugins(RunPlugin);
-        }
-        if !app.is_plugin_added::<FirstPickPlugin>() {
-            app.add_plugins(FirstPickPlugin);
-        }
+        app.ensure_plugin(RunPlugin);
+        app.ensure_plugin(FirstPickPlugin);
         app.add_front(Front::new(FRONT).headless())
             .add_front(Front::new(JSON).on_flag(JSON, json))
             .add_flag(Flag::new(ANSWER, answer).value("ID[,ID…]"));
@@ -340,6 +341,9 @@ impl Plugin for PrintPlugin {
         if let Some(mut run) = app.world_mut().get_resource_mut::<Run>() {
             run.interrupted = interrupted;
             run.unread = unread;
+            if run.prompt.is_some() {
+                app.insert_resource(InitialPrompt);
+            }
         }
     }
 }
@@ -472,7 +476,8 @@ const INTERRUPT_CHECK: Duration = Duration::from_millis(50);
 /// `prompt` with what `piped` holds after it, read to its end. At most
 /// `limit` bytes are read: more is refused ([`Unpiped::TooLarge`])
 /// without holding more than one byte past it, as are a failed read and
-/// bytes that are not UTF-8, and a `reader` thread that could not start.
+/// bytes that are not UTF-8, and a `reader` thread that could not start or
+/// stopped before it reported.
 /// `None` once `interrupted` says the run is, however long the wait was.
 fn with_piped(
     prompt: &str,
@@ -503,7 +508,9 @@ fn with_piped(
         }
         match read.recv_timeout(INTERRUPT_CHECK) {
             Ok(piped) => break piped?,
-            Err(RecvTimeoutError::Disconnected) => break String::new(),
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(Unpiped::Failed("the stdin reader stopped".into()));
+            }
             Err(RecvTimeoutError::Timeout) => {}
         }
     };
@@ -527,9 +534,7 @@ pub trait AppHeadlessExt {
 
 impl AppHeadlessExt for App {
     fn run_headless(&mut self, prompt: Option<String>) -> &mut Self {
-        if !self.is_plugin_added::<FirstPickPlugin>() {
-            self.add_plugins(FirstPickPlugin);
-        }
+        self.ensure_plugin(FirstPickPlugin);
         let invoked = self.world().get_resource::<Invoked>();
         let model = invoked.is_some_and(|invoked| invoked.args.model.is_some());
         let world = self.world_mut();
@@ -630,7 +635,7 @@ impl Run {
         match ended {
             TurnEnd::Answered(answer) => self.pending = Some(Pending::Answered(answer)),
             TurnEnd::Unanswered => self.pending = Some(Pending::Unanswered),
-            TurnEnd::Failed(why) => {
+            TurnEnd::Failed(why, _) => {
                 self.fail(1, why, true);
                 self.pending = None;
             }
@@ -694,8 +699,8 @@ enum TurnEnd {
     /// Answered with no final text, such as a reply of reasoning alone: a
     /// failed turn, [`NO_ANSWER`].
     Unanswered,
-    /// For this reason.
-    Failed(String),
+    /// For this reason, and what the failure means.
+    Failed(String, FailureClass),
     /// Stopped, and why when it was not the user.
     Stopped(Option<String>),
 }
@@ -706,7 +711,7 @@ impl TurnEnd {
             TurnOutcome::Answered(message) => message
                 .final_answer()
                 .map_or(Self::Unanswered, Self::Answered),
-            TurnOutcome::Failed(why) => Self::Failed(why.clone()),
+            TurnOutcome::Failed(failure) => Self::Failed(failure.why().to_owned(), failure.class()),
             TurnOutcome::Stopped(stop) => Self::Stopped(match stop.cause() {
                 StopCause::User => None,
                 cause => Some(cause.to_string()),
@@ -1720,19 +1725,23 @@ fn turn_end_fields(
     used: Option<&TurnUsage>,
     first: Option<&FirstStreamed>,
 ) -> Value {
-    let (outcome, answer, error) = match ended {
-        TurnEnd::Answered(answer) => ("answered", Some(answer), None),
-        TurnEnd::Unanswered => ("failed", None, Some(NO_ANSWER.to_owned())),
-        TurnEnd::Failed(why) => ("failed", None, Some(why)),
-        TurnEnd::Stopped(why) => ("stopped", None, why),
+    let (outcome, answer, error, class) = match ended {
+        TurnEnd::Answered(answer) => ("answered", Some(answer), None, None),
+        TurnEnd::Unanswered => ("failed", None, Some(NO_ANSWER.to_owned()), None),
+        TurnEnd::Failed(why, class) => ("failed", None, Some(why), Some(class)),
+        TurnEnd::Stopped(why) => ("stopped", None, why, None),
     };
-    json!({
+    let mut fields = json!({
         "outcome": outcome,
         "answer": answer,
         "error": error,
         "usage": used.map(|used| used.0),
         "first_token_ms": first.map(|first| rig_harness::rig_core::millis(first.0)),
-    })
+    });
+    if let (Some(class), Some(fields)) = (class, fields.as_object_mut()) {
+        fields.insert("failure_class".to_owned(), json!(class));
+    }
+    fields
 }
 
 /// Writes the text that streamed and the notices written this frame.

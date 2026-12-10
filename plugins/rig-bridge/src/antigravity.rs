@@ -10,7 +10,7 @@ use std::process::Command;
 use serde_json::{Value, json};
 
 use crate::acp::{Agent, Opening, SERVER, Steering};
-use crate::harness::{Part, link};
+use crate::harness::{Part, link_auth};
 
 #[cfg(test)]
 mod tests;
@@ -34,6 +34,14 @@ const FELL_BACK: &str = "falling back to default";
 /// How long the program waits for one of Rig's tools, in seconds. Its own
 /// limit is three minutes.
 const TOOL_TIMEOUT_SECS: u64 = 86_400;
+
+/// Safe ceiling for a single opening prompt sent to `agy acp`, in bytes.
+/// `antigravity-cli` silently truncates single `USER_INPUT` prompts around
+/// ~191 KiB (dropping the closing `</conversation>` and latest user message),
+/// well below Gemini's 1M-token context window. Refusing oversized openings
+/// with `CONTEXT_OVERFLOW` lets compaction summarize first instead of losing
+/// the user's prompt.
+pub(crate) const OPENING_PROMPT_BYTES: usize = 160_000;
 
 /// Antigravity.
 pub(crate) struct Antigravity;
@@ -95,10 +103,7 @@ impl Agent for Antigravity {
         written.map_err(|why| format!("could not write the session's files: {why}"))?;
         // The sign-in is shared, so a token the program renews is renewed
         // for the user's own sessions too.
-        if let Some(token) = signed_in().filter(|token| token.is_file()) {
-            link(&token, &app_data.join(TOKEN))
-                .map_err(|why| format!("could not reach the sign-in: {why}"))?;
-        }
+        link_auth(signed_in(), &app_data.join(TOKEN))?;
         command
             .arg("acp")
             .arg("--gemini-dir")
@@ -178,6 +183,10 @@ impl Agent for Antigravity {
 
     fn input_leaves_out_cache(&self) -> bool {
         true
+    }
+
+    fn opening_prompt_bytes(&self) -> Option<usize> {
+        Some(OPENING_PROMPT_BYTES)
     }
 
     /// From 1.5.0 the program takes the next prompt while it answers one,

@@ -137,7 +137,13 @@ fn a_prompt_ends_as_its_last_turn_did_and_a_plugins_stop_is_no_cancel() {
     let exit = StopCause::Exit("the run ended".to_owned());
     assert_eq!(stopped(&exit), acp::StopReason::Cancelled);
     assert_eq!(stop(false, None), Some(acp::StopReason::EndTurn));
-    assert!(stop_reason(false, Some(&TurnOutcome::Failed("why".to_owned()))).is_err());
+    assert!(
+        stop_reason(
+            false,
+            Some(&TurnOutcome::Failed(TurnFailure::final_failure("why")))
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -173,4 +179,17 @@ fn a_reasoning_budget_set_by_hand_is_shown_as_itself() {
     let (current, values) = shown(16384);
     assert_eq!(current, "high");
     assert_eq!(values, ["default", "off", "low", "medium", "high"]);
+}
+
+#[test]
+fn startup_wait_returns_signal_exit_reason_when_interrupted() {
+    let (_sender, requests) = async_channel::bounded::<Request>(4);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let signalled = wait_for_open(&requests, &|| true, deadline);
+    assert!(matches!(signalled, Err(ExitReason::Signal)));
+
+    let (sender, requests) = async_channel::bounded::<Request>(4);
+    drop(sender);
+    let closed = wait_for_open(&requests, &|| false, deadline);
+    assert!(matches!(closed, Err(ExitReason::Quit)));
 }

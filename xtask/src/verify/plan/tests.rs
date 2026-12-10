@@ -152,6 +152,14 @@ fn the_kernel_alone_runs_its_own_checks() {
     assert!(!planned(&["crates/rig-qdrant/src/lib.rs"]).contains_key("kernel-only"));
 }
 
+/// The browser build of JavaScript code mode runs when its package changes.
+#[test]
+fn the_browser_builds_run_for_their_packages() {
+    let js = planned(&["plugins/rig-js-codemode/src/bridge.rs"]);
+    assert!(js.contains_key("wasm-rig-js-codemode"));
+    assert!(!planned(&["crates/rig-qdrant/src/lib.rs"]).contains_key("wasm-rig-js-codemode"));
+}
+
 #[test]
 fn a_core_change_runs_the_isolated_graphs_and_every_store() {
     let plan = planned(&["crates/rig-core/src/lib.rs"]);

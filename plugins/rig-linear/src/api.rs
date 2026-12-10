@@ -304,8 +304,8 @@ impl Session {
     /// The prompts on the session at attach time that no run answered yet,
     /// oldest first: those after its last answer, such as a follow-up on a
     /// session a webhook created. When `skip_creation_prompt` holds on a
-    /// never-answered session (because the caller already passed the
-    /// triggering request with `-p`), the session's creation prompt is left
+    /// never-answered session (because the front already has the triggering
+    /// request from `-p` or stdin), the session's creation prompt is left
     /// out while any later prompt sent while the run started is still told.
     /// None when not `catch_up`.
     pub(crate) fn unanswered(&self, catch_up: bool, skip_creation_prompt: bool) -> Vec<Seen> {

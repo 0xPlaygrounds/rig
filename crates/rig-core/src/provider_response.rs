@@ -8,6 +8,8 @@
 //! ```
 use http::StatusCode;
 
+use crate::error::FailureClass;
+
 /// A raw provider error body with captured transport metadata.
 /// Callers must supply the provider's actual payload, not a generated diagnostic.
 /// Serialization omits headers and route; deserialization restores them as `None`.
@@ -114,33 +116,64 @@ impl ProviderResponseError {
         self
     }
 
-    /// Whether the same request may reasonably be sent again, decided in
-    /// this order: a refusal never is; nor is a provider code the one table
-    /// lists as final (the explicit [`Self::code`], else the code the body's
-    /// error envelope names), whatever the status, as a spent quota answers
-    /// 429; a non-success HTTP status decides through
-    /// [`crate::error::retryable_status`]; then any other code the table
-    /// knows; then the `transient` hint; otherwise not.
+    /// Whether the same request may reasonably be sent again: whether its
+    /// [`failure_class`](Self::failure_class) is transient.
+    pub fn is_retryable(&self) -> bool {
+        self.failure_class().is_transient()
+    }
+
+    /// What this reply means, decided in this order: a refusal is
+    /// [`FailureClass::Refusal`]; a provider code the one table (`CODES`)
+    /// classes as final or an overflow decides whatever the status, as a
+    /// spent quota answers 429 (the explicit [`Self::code`], else the code
+    /// the body's error envelope names, which also outranks an explicit
+    /// transient code); a non-success HTTP status decides, named more closely
+    /// by a code on the same side of retrying; then a code; then the number
+    /// the envelope names, read as a status; then a `transient` hint is
+    /// [`FailureClass::Transport`]; otherwise [`FailureClass::Final`]. A class
+    /// that is not transient is [`FailureClass::ContextOverflow`] when the
+    /// status is 413 or the body says the context is full.
     ///
     /// The body is read on every call, so the same envelope gets the same
     /// verdict from every decoder and transport, streamed or unary.
-    pub fn is_retryable(&self) -> bool {
+    pub fn failure_class(&self) -> FailureClass {
         if self.refusal {
-            return false;
+            return FailureClass::Refusal;
         }
-        let read = |envelope: Envelope<'_>| Some((envelope.is_final(), envelope.verdict()));
-        let (is_final, known) = match &self.code {
-            Some(code) => read(Envelope::default().named(code)),
-            None => self.located(read),
+        let envelope = self
+            .located(|envelope| Some((envelope.class(), envelope.http_status())))
+            .unwrap_or_default();
+        let (named, number) = match self.code.as_deref().map(classify_code) {
+            // A transport's own label, such as Codex's `server_error` beside
+            // a spent quota, yields to a final code the body names.
+            Some(explicit) => {
+                let mut named = [explicit, envelope.0].into_iter().flatten();
+                let decisive = named.find(|class| outranks_status(*class));
+                (decisive.or(explicit), None)
+            }
+            None => envelope,
+        };
+        let class = match (named, self.status.filter(|status| !status.is_success())) {
+            (Some(class), _) if outranks_status(class) => class,
+            (named, Some(status)) => {
+                let by_status = classify_status(status.as_u16()).unwrap_or(FailureClass::Final);
+                named
+                    .filter(|class| class.is_transient() == by_status.is_transient())
+                    .unwrap_or(by_status)
+            }
+            (named, None) => named
+                .or_else(|| number.and_then(classify_status))
+                .or_else(|| (self.transient == Some(true)).then_some(FailureClass::Transport))
+                .unwrap_or(FailureClass::Final),
+        };
+        let overflow = || {
+            self.status == Some(StatusCode::PAYLOAD_TOO_LARGE)
+                || crate::error::says_context_overflow(&self.body)
+        };
+        if !class.is_transient() && overflow() {
+            return FailureClass::ContextOverflow;
         }
-        .unwrap_or_default();
-        if is_final {
-            return false;
-        }
-        if let Some(status) = self.status.filter(|status| !status.is_success()) {
-            return crate::error::retryable_status(Some(status.as_u16()));
-        }
-        known.or(self.transient).unwrap_or(false)
+        class
     }
 
     /// Returns the explicit code, else the code the body's error envelope
@@ -236,38 +269,74 @@ struct Envelope<'a> {
     nested: bool,
 }
 
-/// Codes naming a transient condition, in any case, from every transport:
-/// HTTP envelopes, gRPC status names, AWS exception types.
-const TRANSIENT: &[&str] = &[
-    "overloaded",
-    "overloaded_error",
-    "api_error",
-    "rate_limit_error",
-    "rate_limit_exceeded",
-    "too_many_requests",
-    "server_error",
-    "server_is_overloaded",
-    "slow_down",
-    "unavailable",
-    "resource_exhausted",
-    "deadline_exceeded",
-    "aborted",
-    "ThrottlingException",
-    "ServiceUnavailableException",
-    "InternalServerException",
-    "ModelNotReadyException",
-    "ModelTimeoutException",
-    "ModelStreamErrorException",
+/// The one provider code → failure class table, matched in any case, for
+/// every transport: HTTP envelopes, gRPC status names, AWS exception types.
+/// gRPC `INTERNAL` stays out, as its transports have always left it.
+const CODES: &[(&str, FailureClass)] = &[
+    ("overloaded", FailureClass::Overloaded),
+    ("overloaded_error", FailureClass::Overloaded),
+    ("api_error", FailureClass::Overloaded),
+    ("server_error", FailureClass::Overloaded),
+    ("server_is_overloaded", FailureClass::Overloaded),
+    ("unavailable", FailureClass::Overloaded),
+    ("ServiceUnavailableException", FailureClass::Overloaded),
+    ("InternalServerException", FailureClass::Overloaded),
+    ("ModelNotReadyException", FailureClass::Overloaded),
+    ("rate_limit_error", FailureClass::RateLimited),
+    ("rate_limit_exceeded", FailureClass::RateLimited),
+    ("too_many_requests", FailureClass::RateLimited),
+    ("slow_down", FailureClass::RateLimited),
+    ("resource_exhausted", FailureClass::RateLimited),
+    ("ThrottlingException", FailureClass::RateLimited),
+    ("deadline_exceeded", FailureClass::Timeout),
+    ("ModelTimeoutException", FailureClass::Timeout),
+    ("aborted", FailureClass::Transport),
+    ("ModelStreamErrorException", FailureClass::Transport),
+    ("insufficient_quota", FailureClass::Final),
+    ("quota_exceeded", FailureClass::Final),
+    ("billing_hard_limit_reached", FailureClass::Final),
+    ("invalid_prompt", FailureClass::Final),
+    ("context_length_exceeded", FailureClass::ContextOverflow),
+    ("authentication_error", FailureClass::Auth),
+    ("permission_error", FailureClass::Auth),
+    ("invalid_api_key", FailureClass::Auth),
+    ("unauthenticated", FailureClass::Auth),
+    ("permission_denied", FailureClass::Auth),
+    // Rig's own code for a context cache that is gone, whatever its reply says.
+    (CACHE_EXPIRED, FailureClass::Final),
 ];
 
-/// Codes naming a condition the same request meets again.
-const FINAL: &[&str] = &[
-    "insufficient_quota",
-    "quota_exceeded",
-    "billing_hard_limit_reached",
-    "context_length_exceeded",
-    "invalid_prompt",
-];
+/// The code a report of an expired context cache carries.
+pub(crate) const CACHE_EXPIRED: &str = "cached_content_expired";
+
+/// Whether a code of `class` decides whatever the HTTP status says: a
+/// final failure or an overflow, which no retry or new credentials cure.
+const fn outranks_status(class: FailureClass) -> bool {
+    matches!(class, FailureClass::Final | FailureClass::ContextOverflow)
+}
+
+/// The class [`CODES`] gives `code`, whatever its case.
+pub(crate) fn classify_code(code: &str) -> Option<FailureClass> {
+    CODES
+        .iter()
+        .find(|(known, _)| known.eq_ignore_ascii_case(code))
+        .map(|&(_, class)| class)
+}
+
+/// The class of a non-success HTTP status, `None` outside 400..=599. The
+/// transient ones are those [`crate::error::retryable_status`] retries.
+pub(crate) const fn classify_status(status: u16) -> Option<FailureClass> {
+    Some(match status {
+        401 | 403 => FailureClass::Auth,
+        408 | 504 => FailureClass::Timeout,
+        413 => FailureClass::ContextOverflow,
+        425 => FailureClass::Transport,
+        429 => FailureClass::RateLimited,
+        500..=599 => FailureClass::Overloaded,
+        400..=499 => FailureClass::Final,
+        _ => return None,
+    })
+}
 
 /// The one reader of where a provider puts its error. In order: the
 /// Responses `response.failed` nesting (`response.error`); a top-level
@@ -311,11 +380,6 @@ fn delivered(doc: &serde_json::Value) -> Option<Envelope<'_>> {
 }
 
 impl<'a> Envelope<'a> {
-    fn named(mut self, name: &'a str) -> Self {
-        self.name = Some(name);
-        self
-    }
-
     fn of(error: &'a serde_json::Value, fields: &[&str], nested: bool) -> Self {
         let values = || fields.iter().filter_map(|field| error.get(field));
         Self {
@@ -332,28 +396,9 @@ impl<'a> Envelope<'a> {
         self.name.map(str::to_owned).or_else(number)
     }
 
-    /// The one provider code → retry verdict table, beside
-    /// [`crate::error::retryable_status`]: what the name says, else what
-    /// the number says read as an HTTP status, else nothing. gRPC
-    /// `INTERNAL` stays out, as its transports have always left it.
-    fn verdict(&self) -> Option<bool> {
-        let status = || {
-            self.http_status()
-                .map(|s| crate::error::retryable_status(Some(s)))
-        };
-        (self.named_in(TRANSIENT).then_some(true))
-            .or_else(|| self.is_final().then_some(false))
-            .or_else(status)
-    }
-
-    /// Whether the name is one of [`FINAL`].
-    fn is_final(&self) -> bool {
-        self.named_in(FINAL)
-    }
-
-    fn named_in(&self, codes: &[&str]) -> bool {
-        let name = self.name.unwrap_or_default();
-        codes.iter().any(|code| code.eq_ignore_ascii_case(name))
+    /// The class [`CODES`] gives the name.
+    fn class(&self) -> Option<FailureClass> {
+        self.name.and_then(classify_code)
     }
 
     fn http_status(&self) -> Option<u16> {

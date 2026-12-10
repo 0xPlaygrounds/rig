@@ -24,7 +24,7 @@
 use std::borrow::Cow;
 
 use bevy_ecs::name::Name;
-use rig_harness::commands::SlashCommand;
+use rig_ecs::commands::SlashCommand;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::catalog::{Connector, ReasoningSupport};
 use rig_harness::rig_core::providers::{chatgpt::PROVIDER_NAME, registry::ConnectError};
@@ -71,9 +71,7 @@ impl Plugin for ModelsPlugin {
         )
         .init_resource::<TypedChoices>()
         .add_systems(First, choose_invoked_model);
-        if !app.is_plugin_added::<FirstPickPlugin>() {
-            app.add_plugins(FirstPickPlugin);
-        }
+        app.ensure_plugin(FirstPickPlugin);
         let relist = pick::relist.run_if(any_with_component::<pick::ModelList>);
         #[cfg(feature = "tui")]
         let relist = relist.before(rig_tui::ChoiceSystems);

@@ -24,7 +24,7 @@ use rig_core::error::{ErrorKind, ErrorReport};
 use rig_core::serve::{
     Dispatch, DispatchContext, ErasedHandler, RecordBuffer, Recorder, Reply, catch_panics,
 };
-use rig_core::tool::{PublishedContext, ToolContext, ToolResultContext};
+use rig_core::tool::{CancelToken, PublishedContext, ToolContext, ToolResultContext};
 
 /// What a handler's run left: its answer, and what a tool published beside
 /// it, if anything.
@@ -64,12 +64,14 @@ impl Effects {
     /// into the outcome, such as `Reply::into_outcome`. A panic in the
     /// handler or its stream becomes an internal error, recorded as its
     /// outcome. What a tool publishes into its context comes back beside it.
+    /// The handler finds `cancel` among its scopes.
     pub(crate) fn run<F>(
         &self,
         id: EffectId,
         origin: DispatchContext,
         handler: ErasedHandler,
         kind: EffectKind,
+        cancel: CancelToken,
         consume: impl FnOnce(Reply) -> F + Send + 'static,
     ) -> impl ConditionalSendFuture<Output = Ran> + 'static
     where
@@ -97,6 +99,7 @@ impl Effects {
             }
             let dispatch = Dispatch::new(id, kind.streams())
                 .with_scope(work_published)
+                .with_scope(Arc::new(cancel))
                 .recorded_by(rec);
             consume(handler.handle(kind, dispatch).await).await
         };

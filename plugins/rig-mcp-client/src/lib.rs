@@ -81,9 +81,7 @@ pub struct McpPlugin;
 
 impl Plugin for McpPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<McpCorePlugin>() {
-            app.add_plugins(McpCorePlugin);
-        }
+        app.ensure_plugin(McpCorePlugin);
         app.insert_resource(Files);
     }
 }
@@ -91,7 +89,7 @@ impl Plugin for McpPlugin {
 /// Connects the MCP servers code adds ([`AddMcpServer`]) and offers their
 /// tools, with `/mcp`, and reads no `mcp.json`: what a front adds for the
 /// servers its client names, so the user's own join only with [`McpPlugin`]
-/// on. Add it unless `app.is_plugin_added::<McpCorePlugin>()`.
+/// on. Add it with `app.ensure_plugin(McpCorePlugin)`.
 #[derive(Default)]
 pub struct McpCorePlugin;
 
@@ -309,6 +307,7 @@ impl Outbox {
 pub const LINE_LIMIT: usize = 64 * 1024 * 1024;
 
 /// A server as the files name it.
+#[derive(Clone)]
 struct Configured {
     scope: Scope,
     /// Its object as written.
@@ -333,14 +332,41 @@ impl Configured {
     }
 }
 
-/// What the files name: the server each name stands for, and what was
+/// What the files name: each scope's read result in precedence order,
+/// the server each name stands for from readable files, and what was
 /// wrong with a file or a server in one.
 struct Read {
+    scopes: Vec<(Scope, Result<BTreeMap<String, Configured>, String>)>,
     servers: BTreeMap<String, Configured>,
     problems: Vec<String>,
 }
 
+/// Desired state of one server after precedence resolution across scopes.
+enum Desired {
+    Present(Configured),
+    Absent,
+    Indeterminate(String),
+}
+
 impl Read {
+    /// Resolves `name` from highest-precedence scope to lowest. When a
+    /// higher-precedence scope failed to read or parse before `name` was
+    /// found, returns [`Desired::Indeterminate`] rather than falling back
+    /// to a shadowed lower-precedence scope or treating it as absent.
+    fn desired(&mut self, name: &str) -> Desired {
+        for (_, scope) in self.scopes.iter_mut().rev() {
+            match scope {
+                Ok(servers) => {
+                    if let Some(configured) = servers.remove(name) {
+                        return Desired::Present(configured);
+                    }
+                }
+                Err(why) => return Desired::Indeterminate(why.clone()),
+            }
+        }
+        Desired::Absent
+    }
+
     /// Takes out the servers of the names a client gave, which do not
     /// start: each name and the file it is in.
     fn give_way(&mut self, clients: &HashSet<String>) -> Vec<(String, Scope)> {
@@ -408,16 +434,19 @@ impl Connect<'_> {
     /// user's of the same name; and what was wrong with a file, or with a
     /// server in one.
     fn configured(&self) -> Read {
+        let mut scopes = Vec::new();
         let mut servers = BTreeMap::new();
         let mut problems = Vec::new();
         for file in self.files() {
             let named = match file.servers() {
                 Ok(named) => named,
                 Err(why) => {
-                    problems.push(why);
+                    problems.push(why.clone());
+                    scopes.push((file.scope, Err(why)));
                     continue;
                 }
             };
+            let mut in_scope = BTreeMap::new();
             for (name, written) in named {
                 let spec = config::check_name(&name).and_then(|()| ServerSpec::parse(&written));
                 if let Err(why) = &spec {
@@ -429,10 +458,16 @@ impl Connect<'_> {
                     written,
                     spec,
                 };
-                servers.insert(name, configured);
+                servers.insert(name.clone(), configured.clone());
+                in_scope.insert(name, configured);
             }
+            scopes.push((file.scope, Ok(in_scope)));
         }
-        Read { servers, problems }
+        Read {
+            scopes,
+            servers,
+            problems,
+        }
     }
 
     /// Spawns the server `name`, connecting it unless it is disabled or
@@ -1202,7 +1237,11 @@ impl Servers<'_, '_> {
         if self.clients().contains(name) {
             return Ok(false);
         }
-        let configured = self.connect.configured().servers.remove(name);
+        let configured = match self.connect.configured().desired(name) {
+            Desired::Present(configured) => Some(configured),
+            Desired::Absent => None,
+            Desired::Indeterminate(why) => return Err(why),
+        };
         let mut kept = false;
         for (entity, server, ..) in &self.servers {
             if server.name != name {

@@ -27,9 +27,13 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use super::agent::{AgentId, CallOf, Notice, RunTools, SpawnedBy, ToolAccess};
+use super::agent::{AgentId, CallOf, Notice, RunTools, SpawnedBy, ToolAccess, TurnFailure};
 use super::effects::Handler;
-use super::stage::{Admitted, Decision, Effect, ForAgent, Outcome, Settled, Started, SupersededBy};
+use super::session_log::ReflectSaved;
+use super::stage::{
+    Admitted, CallCancel, Decision, Effect, ForAgent, Outcome, Settled, Started, SupersededBy,
+};
+use super::tasks::Wake;
 use super::turn::fail;
 
 /// What the model is told about a tool. A call naming an argument its
@@ -98,7 +102,8 @@ fn open<A: DeserializeOwned + Send + Sync + 'static>(
         tool_call: tool_call.clone(),
         args,
     };
-    world.entity_mut(call).insert(started);
+    let cancel = CallCancel::new(world.get_resource::<Wake>());
+    world.entity_mut(call).insert((started, cancel));
     world.trigger(called);
     Ok(())
 }
@@ -174,7 +179,8 @@ pub struct CallHandler(pub Handler);
 /// registered handles it. The call stays open until its
 /// [`Decision`] is decided, such as with
 /// `Outcome::from(ToolResult::success("Done.".into()))`; despawning it, as
-/// a [`StopTurn`](super::agent::StopTurn) does, cancels it.
+/// a [`StopTurn`](super::agent::StopTurn) does, cancels it. The call
+/// carries its [`CallCancel`] by then, for the work to observe.
 #[derive(EntityEvent, Clone)]
 pub struct ToolCalled<A: Send + Sync + 'static> {
     /// The tool.
@@ -243,6 +249,24 @@ pub struct Footprint(pub Touches);
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct DeclaredFootprint;
 
+/// Marker on a tool entity that hosts a program driving agents (such as a
+/// code-mode tool). Calls dispatched through [`AgentCaller`](crate::caller::AgentCaller)
+/// refuse tools carrying this marker, and subagents spawned under a program
+/// call receive [`NoProgramTools`] so they are neither offered nor allowed to
+/// start marked tools. (Messaging an existing peer that already holds a
+/// program tool is separate from spawning a subagent.)
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct HostsProgram;
+
+/// Marker on an agent spawned inside a code-mode program (or descended from
+/// one): the kernel never offers [`HostsProgram`] tools in its model requests
+/// and refuses to start them, without altering its saved [`ToolAccess`] or
+/// blocking ordinary tools registered later. Saved with the session and copied
+/// into forks.
+#[derive(Component, Reflect, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[reflect(Component, Saved, Default, Clone, Debug)]
+pub struct NoProgramTools;
+
 /// How a tool is registered with [`AppToolsExt::add_tool_with`].
 #[derive(Clone, Debug, Default)]
 pub struct ToolOptions {
@@ -291,6 +315,20 @@ pub trait AppToolsExt {
     ) -> &mut Self
     where
         A: DeserializeOwned + JsonSchema + Send + Sync + 'static;
+
+    /// As [`add_open_tool`](Self::add_open_tool), and marks the tool entity
+    /// with [`HostsProgram`] so it cannot be invoked recursively through
+    /// [`AgentCaller`](crate::caller::AgentCaller) or inherited by subagents
+    /// spawned under a program call.
+    fn add_program_tool<A, M>(
+        &mut self,
+        name: &str,
+        description: &str,
+        options: ToolOptions,
+        observer: impl IntoObserverSystem<ToolCalled<A>, M>,
+    ) -> &mut Self
+    where
+        A: DeserializeOwned + JsonSchema + Send + Sync + 'static;
 }
 
 impl AppToolsExt for App {
@@ -313,19 +351,48 @@ impl AppToolsExt for App {
     where
         A: DeserializeOwned + JsonSchema + Send + Sync + 'static,
     {
+        register_open_tool(self.world_mut(), name, description, options, observer);
+        self
+    }
+
+    fn add_program_tool<A, M>(
+        &mut self,
+        name: &str,
+        description: &str,
+        options: ToolOptions,
+        observer: impl IntoObserverSystem<ToolCalled<A>, M>,
+    ) -> &mut Self
+    where
+        A: DeserializeOwned + JsonSchema + Send + Sync + 'static,
+    {
         let world = self.world_mut();
-        let Ok(tool_name) = ToolName::new(name) else {
-            warn!("tool not registered: `{name}` is not a valid tool name");
-            return self;
-        };
-        let definition = ToolDefinition::new(tool_name, description, args_schema::<A>());
-        let serves = Serves::Open(open::<A>);
-        let changes = Touches::default();
-        if let Some(tool) = register_tool(world, definition, serves, options, changes) {
-            world.entity_mut(tool).observe(observer);
+        if let Some(tool) = register_open_tool(world, name, description, options, observer) {
+            world.entity_mut(tool).insert(HostsProgram);
         }
         self
     }
+}
+
+fn register_open_tool<A, M>(
+    world: &mut World,
+    name: &str,
+    description: &str,
+    options: ToolOptions,
+    observer: impl IntoObserverSystem<ToolCalled<A>, M>,
+) -> Option<Entity>
+where
+    A: DeserializeOwned + JsonSchema + Send + Sync + 'static,
+{
+    let Ok(tool_name) = ToolName::new(name) else {
+        warn!("tool not registered: `{name}` is not a valid tool name");
+        return None;
+    };
+    let definition = ToolDefinition::new(tool_name, description, args_schema::<A>());
+    let serves = Serves::Open(open::<A>);
+    let changes = Touches::default();
+    let tool = register_tool(world, definition, serves, options, changes)?;
+    world.entity_mut(tool).observe(observer);
+    Some(tool)
 }
 
 /// Registers tools while the app runs, such as those an MCP server lists
@@ -577,30 +644,38 @@ pub(crate) fn keep_within_parents(
 /// access to them.
 #[derive(SystemParam)]
 pub(crate) struct ToolStarts<'w, 's> {
-    tools: Query<'w, 's, (Entity, &'static ToolDef, &'static Serves)>,
-    defs: Query<'w, 's, &'static ToolDef>,
-    agents: Query<'w, 's, Option<&'static ToolAccess>, With<AgentId>>,
+    tools: Query<'w, 's, (Entity, &'static ToolDef, &'static Serves, Has<HostsProgram>)>,
+    defs: Query<'w, 's, (&'static ToolDef, Has<HostsProgram>)>,
+    agents: Query<'w, 's, (Option<&'static ToolAccess>, Has<NoProgramTools>), With<AgentId>>,
 }
 
 impl ToolStarts<'_, '_> {
     /// The tool that runs `call` for `agent`, or why the kernel refuses
     /// it: no agent, no tool of its name is registered, the agent may not
-    /// use it (a refusal, `Denied`), or its arguments do not fit the tool's
-    /// parameters; with the refusal, whether the agent's request offers a
-    /// tool of that name, served or not.
+    /// use it (a refusal, `Denied`), a program or [`NoProgramTools`] agent
+    /// tried to call a [`HostsProgram`] tool (`Denied`), or its arguments do
+    /// not fit the tool's parameters; with the refusal, whether the agent's
+    /// request offers a tool of that name, served or not.
     fn tool(
         &self,
         call: &ToolCall,
         agent: Option<Entity>,
+        from_caller: bool,
     ) -> Result<(Entity, &Serves), (ErrorReport, bool)> {
         let name = call.function.name.as_str();
         let tool_error = |kind, why| ErrorReport::new(ErrorKind::Tool(kind), why);
-        let Some(access) = agent.and_then(|agent| self.agents.get(agent).ok()) else {
+        let Some((access, no_program_tools)) = agent.and_then(|agent| self.agents.get(agent).ok())
+        else {
             let why = "a tool call needs an agent".to_owned();
             return Err((tool_error(ToolErrorKind::NotFound, why), false));
         };
         let missing = |kind| {
-            let offered = access.map(|access| offered(self.defs.iter(), access));
+            let defs = self
+                .defs
+                .iter()
+                .filter(|&(_, hosts_program)| !(no_program_tools && hosts_program))
+                .map(|(def, _)| def);
+            let offered = access.map(|access| offered(defs, access));
             let offered = offered.unwrap_or_default();
             let named = offered.iter().any(|def| def.0.name.as_str() == name);
             let names = offered.iter().map(|def| def.0.name.as_str());
@@ -609,16 +684,20 @@ impl ToolStarts<'_, '_> {
                 named,
             )
         };
-        let Some((tool, def, serves)) = self
+        let Some((tool, def, serves, hosts_program)) = self
             .tools
             .iter()
-            .find(|(_, def, _)| def.0.name.as_str() == name)
+            .find(|(_, def, _, _)| def.0.name.as_str() == name)
         else {
             return Err(missing(ErrorKind::Tool(ToolErrorKind::NotFound)));
         };
         if !access.is_some_and(|access| access.allows(name)) {
             let (report, named) = missing(ErrorKind::Denied);
             return Err((report.refused(), named));
+        }
+        if hosts_program && (from_caller || no_program_tools) {
+            let why = format!("recursive code-mode tool `{name}` cannot be called from a program");
+            return Err((ErrorReport::new(ErrorKind::Denied, why).refused(), false));
         }
         if let Some(why) = arguments_refusal(&def.0.parameters, call) {
             return Err((tool_error(ToolErrorKind::InvalidArgs, why), false));
@@ -634,8 +713,9 @@ impl ToolStarts<'_, '_> {
         call: &ToolCall,
         handler: Option<&CallHandler>,
         agent: Option<Entity>,
+        from_caller: bool,
     ) -> ToolStart {
-        match (self.tool(call, agent), handler) {
+        match (self.tool(call, agent, from_caller), handler) {
             (Err((report, _)), _) => ToolStart::Refused(report),
             (Ok(_), Some(CallHandler(handler))) | (Ok((_, Serves::Handler(handler))), None) => {
                 ToolStart::Run(handler.clone(), EffectKind::from(call))
@@ -674,6 +754,7 @@ pub(crate) fn refuse_calls(
             &Decision,
             Option<&ForAgent>,
             Option<&CallOf>,
+            Has<crate::caller::CallerCall>,
         ),
         (
             With<Admitted>,
@@ -688,11 +769,11 @@ pub(crate) fn refuse_calls(
     mut turns: Query<&mut MissingTools>,
     mut commands: Commands,
 ) {
-    for (entity, ToolRequest { call }, decision, agent, turn) in &calls {
+    for (entity, ToolRequest { call }, decision, agent, turn, from_caller) in &calls {
         if decision.is_decided() {
             continue;
         }
-        if let Err((report, offered)) = tools.tool(call, agent.map(|agent| agent.0)) {
+        if let Err((report, offered)) = tools.tool(call, agent.map(|agent| agent.0), from_caller) {
             if matches!(
                 report.kind,
                 ErrorKind::Tool(ToolErrorKind::NotFound) | ErrorKind::Denied
@@ -712,7 +793,7 @@ pub(crate) fn refuse_calls(
                          (`[tools] max_unavailable_calls` is {})",
                         most.0
                     );
-                    fail(&mut commands, turn, why);
+                    fail(&mut commands, turn, TurnFailure::final_failure(why));
                 }
             }
             commands

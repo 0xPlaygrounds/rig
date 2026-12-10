@@ -1120,7 +1120,7 @@ fn next_message(
         return;
     }
     if let TurnOutcome::Failed(why) = outcome {
-        replay.failed = Some(why.clone());
+        replay.failed = Some(why.to_string());
     }
     if let Some(first) = replay.divergences().first() {
         notices.write(Notice::error(agent, first.to_string()));

@@ -29,19 +29,20 @@ use rig_harness::rig_memory::{SessionMeta, title_of};
 
 use crate::session_picker::{SessionPicker, SessionPickerPlugin};
 use rig_ecs::agent::{Agent, AgentId, Conversation, Notice, SpawnedBy, TurnOf};
+use rig_ecs::commands::{AppCommandsExt, CommandArgs, NoArgs};
 use rig_ecs::model::ModelChoice;
 use rig_ecs::prelude::{SavedKeys, now_ms};
 use rig_ecs::session_log::{ConversationChanged, SessionStore};
 use rig_ecs::{Persist, WriteLogs};
-use rig_harness::commands::{AppCommandsExt, CommandArgs, NoArgs};
 use rig_harness::host::session::MarkSaved;
 use rig_harness::pick::Picker;
 use rig_harness::prelude::{
-    CurrentAgent, Exit, ExitReason, Files, MainAgentQuery, RigHome, SessionPaths, first_typed,
-    main_agent,
+    AppPluginExt, CurrentAgent, Exit, ExitReason, Files, MainAgentQuery, RigHome, SessionPaths,
+    first_typed, main_agent,
 };
 
 pub mod forks;
+pub mod replay;
 #[cfg(feature = "tui")]
 mod tui;
 
@@ -53,9 +54,7 @@ pub struct SessionsPlugin;
 
 impl Plugin for SessionsPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<SessionPickerPlugin>() {
-            app.add_plugins(SessionPickerPlugin);
-        }
+        app.ensure_plugin(SessionPickerPlugin);
         app.init_resource::<SessionTitle>()
             .init_resource::<Listed>()
             .init_resource::<ListedValues>()
@@ -104,8 +103,13 @@ impl Plugin for SessionsPlugin {
                     .run_if(resource_exists::<SessionStore>)
                     .run_if(resource_changed::<SessionTitle>),
             );
+        replay::add(app);
         #[cfg(feature = "tui")]
         tui::add(app);
+    }
+
+    fn finish(&self, app: &mut App) {
+        replay::finish(app);
     }
 }
 

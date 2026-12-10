@@ -215,74 +215,70 @@ pub(crate) fn prune(root: &Path) -> usize {
     prune_with(root, SystemTime::now(), None, 0)
 }
 
+/// Acquires `path`'s session lock, rechecks `still_valid` under the lock, and
+/// removes the directory if the condition still holds.
+fn remove_if_locked(path: &Path, still_valid: impl FnOnce() -> bool) -> bool {
+    let Some(_lock) = locked(path) else {
+        return false;
+    };
+    still_valid() && std::fs::remove_dir_all(path).is_ok()
+}
+
+fn modified_time(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+}
+
 fn prune_with(root: &Path, now: SystemTime, max_age: Option<Duration>, max_kept: usize) -> usize {
     let Ok(entries) = std::fs::read_dir(root) else {
         return 0;
     };
-    let mut removed = 0;
+    let mut removed = 0usize;
     let mut kept = Vec::new();
+    let unresumable = |dir: &Path| read(dir).is_none_or(|record| record.stands.is_none());
 
     for entry in entries.flatten() {
         let path = entry.path();
-        let name = entry.file_name();
-        let Some(made_by) = name.to_str().and_then(bridge_pid) else {
+        let Some(made_by) = entry.file_name().to_str().and_then(bridge_pid) else {
             continue;
         };
-
         let record_path = path.join(RECORD);
         if !record_path.exists() {
-            // A directory without a record whose creator lives may be one
-            // it is still making.
+            // A directory without a record whose creator lives may still be starting.
             if made_by != std::process::id()
                 && !process_alive(made_by)
-                && let Some(_lock) = locked(&path)
-                && !record_path.exists()
-                && std::fs::remove_dir_all(&path).is_ok()
+                && remove_if_locked(&path, || !record_path.exists())
             {
                 removed += 1;
             }
             continue;
         }
-
-        let unresumable = |dir: &Path| read(dir).is_none_or(|record| record.stands.is_none());
         if unresumable(&path) {
             // A session that ended mid-turn, or whose record cannot be read,
             // can never be resumed.
-            if let Some(_lock) = locked(&path)
-                && record_path.exists()
-                && unresumable(&path)
-                && std::fs::remove_dir_all(&path).is_ok()
-            {
+            if remove_if_locked(&path, || record_path.exists() && unresumable(&path)) {
                 removed += 1;
             }
             continue;
         }
-
-        let modified = std::fs::metadata(&record_path)
-            .and_then(|meta| meta.modified())
-            .ok();
+        let modified = modified_time(&record_path);
         let expired = max_age.is_some_and(|limit| {
             modified
                 .and_then(|time| now.duration_since(time).ok())
                 .is_some_and(|age| age > limit)
         });
         if expired || max_kept == 0 {
-            if let Some(_lock) = locked(&path) {
-                let still_removable = if max_kept == 0 {
+            let ok = remove_if_locked(&path, || {
+                if max_kept == 0 {
                     record_path.exists()
                 } else {
-                    std::fs::metadata(&record_path)
-                        .and_then(|meta| meta.modified())
-                        .ok()
-                        == modified
-                };
-                if still_removable && std::fs::remove_dir_all(&path).is_ok() {
-                    removed += 1;
+                    modified_time(&record_path) == modified
                 }
-            }
+            });
+            removed += usize::from(ok);
             continue;
         }
-
         kept.push((modified.unwrap_or(SystemTime::UNIX_EPOCH), path));
     }
 
@@ -290,20 +286,12 @@ fn prune_with(root: &Path, now: SystemTime, max_age: Option<Duration>, max_kept:
         // Newest first; everything past `max_kept` is removed.
         kept.sort_by_key(|entry| std::cmp::Reverse(entry.0));
         let start = kept.len() - excess;
-        if let Some(to_remove) = kept.get(start..) {
-            for (recorded_time, path) in to_remove {
-                let record_path = path.join(RECORD);
-                if let Some(_lock) = locked(path)
-                    && std::fs::metadata(&record_path)
-                        .and_then(|meta| meta.modified())
-                        .ok()
-                        .unwrap_or(SystemTime::UNIX_EPOCH)
-                        == *recorded_time
-                    && std::fs::remove_dir_all(path).is_ok()
-                {
-                    removed += 1;
-                }
-            }
+        for (recorded_time, path) in kept.get(start..).unwrap_or_default() {
+            let record_path = path.join(RECORD);
+            let ok = remove_if_locked(path, || {
+                modified_time(&record_path).unwrap_or(SystemTime::UNIX_EPOCH) == *recorded_time
+            });
+            removed += usize::from(ok);
         }
     }
 

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rig browser notes agent</title>
+<link rel="stylesheet" href="./style.css">
+<h1>Rig browser notes agent</h1>
+<p>Give the demo a prompt. It reads two virtual notes and writes a summary, entirely in this tab.</p>
+<main>
+  <section aria-label="Conversation">
+    <p id="status" role="status">Loading WebAssembly…</p>
+    <pre id="transcript" role="log" aria-label="Transcript" tabindex="0"></pre>
+    <form id="form">
+      <label for="prompt">Prompt or slash command</label>
+      <textarea id="prompt" rows="2" maxlength="1000" placeholder="What should I put in the summary?"></textarea>
+      <button id="send" disabled>Send</button>
+      <button id="stop" type="button" disabled>Stop</button>
+      <button id="clear" type="button" disabled>Clear</button>
+      <button id="help" type="button" disabled>Help</button>
+    </form>
+  </section>
+  <aside aria-labelledby="notes-heading">
+    <h2 id="notes-heading">Notes</h2>
+    <div id="notes"></div>
+  </aside>
+</main>
+<script type="module" src="./app.js"></script>
+</html>

@@ -71,6 +71,10 @@ fn a_home_without_plugins_builds_exactly_rigs_defaults() {
     assert!(manifest.contains("\nrig-tui = "), "{manifest}");
     assert!(!manifest.contains("\nrig-steel = "), "off: {manifest}");
     assert!(
+        !manifest.contains("\nrig-rust-codemode = "),
+        "off: {manifest}"
+    );
+    assert!(
         manifest.contains("default-features = false, features = [\"tui\"] }\n"),
         "{manifest}"
     );
@@ -79,6 +83,16 @@ fn a_home_without_plugins_builds_exactly_rigs_defaults() {
         assert!(used.contains(name), "{name} is used");
     }
     assert!(!used.contains("rig-steel") && !used.contains("rig-agent"));
+    assert!(!used.contains("rig-rust-codemode"));
+    // No SQL driver in the default agent: the session stores come only
+    // with rig-db-sessions.
+    for sql in ["rig-db-sessions", "rig-sqlite", "rig-postgres"] {
+        assert!(!used.contains(sql), "{sql} is not used by default");
+        assert!(
+            !manifest.contains(&format!("\n{sql} = ")),
+            "off: {manifest}"
+        );
+    }
     let patch = rig_patch(&checkout, &used);
     assert_eq!(patch.lines().count(), used.len() + 1);
     let tui = quoted_path(&checkout.join("plugins/rig-tui"));
@@ -92,6 +106,26 @@ fn a_home_without_plugins_builds_exactly_rigs_defaults() {
         rig_source(&RigSource::Registry, "rig-tui").ok(),
         Some(format!("version = \"={VERSION}\""))
     );
+}
+
+/// Enabling the database sessions plugin adds it, and its session stores,
+/// to the agent's build.
+#[test]
+fn enabling_database_sessions_builds_the_sql_stores() {
+    const DB: &str = "rig_db_sessions::DbSessionsPlugin";
+    let checkout = checkout();
+    let source = RigSource::Local(checkout.clone());
+    let home = Home::at("/home/rig");
+    let plugins = home_with(&format!("[plugins]\nenable = [\"{DB}\"]\n"));
+    assert!(plugins.is_ok(), "{plugins:?}");
+    let plugins = plugins.unwrap_or_default();
+    assert!(main_rs(&home, &plugins, &source).contains(&added(DB)));
+    let manifest = manifest(&home, &plugins, &source).unwrap_or_default();
+    assert!(manifest.contains("\nrig-db-sessions = "), "{manifest}");
+    let used = rig_crates(&plugins, &source).unwrap_or_default();
+    for name in ["rig-db-sessions", "rig-sqlite", "rig-postgres"] {
+        assert!(used.contains(name), "{name} is used");
+    }
 }
 
 #[test]
@@ -265,7 +299,8 @@ fn the_lock_is_seeded_again_when_the_checkouts_changes() {
     let lock = home.project().join("Cargo.lock");
     let generated = |checkouts: &str| {
         fs::write(checkout.join("Cargo.lock"), checkouts).ok();
-        generate(&home, &only(&[]), &source).map_err(|why| why.to_string())?;
+        generate(&home, &home.project(), &only(&[]), &source, || {})
+            .map_err(|why| why.to_string())?;
         Ok::<_, String>(fs::read_to_string(&lock).unwrap_or_default())
     };
     let first = generated("first");
@@ -273,7 +308,14 @@ fn the_lock_is_seeded_again_when_the_checkouts_changes() {
     let kept = generated("first");
     let pulled = generated("pulled");
     // A start from crates.io in between resolves the lock to its graph.
-    let registry = generate(&home, &only(&[]), &RigSource::Registry).map_err(|why| why.to_string());
+    let registry = generate(
+        &home,
+        &home.project(),
+        &only(&[]),
+        &RigSource::Registry,
+        || {},
+    )
+    .map_err(|why| why.to_string());
     fs::write(&lock, "crates.io's").ok();
     let back = generated("pulled");
     fs::remove_dir_all(&root).ok();
@@ -379,8 +421,14 @@ fn a_home_with_a_line_break_is_refused_before_building() {
     let root = std::env::temp_dir().join(format!("rig-line\nbreak-{}", std::process::id()));
     fs::remove_dir_all(&root).ok();
     let home = Home::at(&root);
-    let generated =
-        generate(&home, &only(&[]), &RigSource::Registry).map_err(|why| why.to_string());
+    let generated = generate(
+        &home,
+        &home.project(),
+        &only(&[]),
+        &RigSource::Registry,
+        || {},
+    )
+    .map_err(|why| why.to_string());
     let written = home.project().exists();
     fs::remove_dir_all(&root).ok();
     assert!(

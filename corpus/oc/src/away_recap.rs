@@ -64,9 +64,7 @@ pub struct AwayRecapPlugin;
 
 impl Plugin for AwayRecapPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<rig_harness::clock::ClockPlugin>() {
-            app.add_plugins(rig_harness::clock::ClockPlugin);
-        }
+        app.ensure_plugin(rig_harness::clock::ClockPlugin);
         app.add_setting::<RecapConfig>(NAME)
             .init_resource::<LatestRecap>()
             .add_command(

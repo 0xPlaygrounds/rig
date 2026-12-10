@@ -2,11 +2,11 @@ use std::sync::mpsc::Receiver;
 
 use rig_core::test_utils::MockCompletionModel;
 use rig_ecs::AgentPlugin;
+use rig_ecs::commands::RunCommand;
 use rig_ecs::fork::{Ancestor, ForkedFrom};
 use rig_ecs::prelude::{AgentId, MessageId, TurnOf};
 use rig_ecs::session_log::SessionLogPlugin;
 use rig_ecs::spawn::spawn_root;
-use rig_harness::commands::RunCommand;
 use rig_harness::pick::{PickPlugin, Picker};
 use rig_harness::prelude::ShownAgent;
 use rig_harness::settings::Settings;
@@ -49,6 +49,7 @@ fn agents_shows_the_columns_other_plugins_add_to_an_agents_line() {
 fn agents_marks_the_current_agent_and_forks_and_follows_their_state() {
     let mut app = App::new();
     app.add_plugins((AgentPlugin, AgentPickerPlugin));
+    app.insert_resource(BranchGrouping(true));
     let first = AgentId("00000000-0000-4000-8000-000000000000".to_owned());
     let source = spawn_root(app.world_mut(), (Name::new("agent"), first)).id();
     let id = |app: &App, agent: Entity| {
@@ -86,13 +87,66 @@ fn agents_marks_the_current_agent_and_forks_and_follows_their_state() {
         lines.sort();
         lines
     };
-    assert_eq!(labels(&mut app), lines([" · current", ""], "idle"));
+    assert_eq!(
+        labels(&mut app),
+        [line(&source_short, " · current · 1 branch (/tree)", "idle")]
+    );
 
-    app.world_mut().resource_mut::<ShownAgent>().0 = Some(fork);
     let turn = app.world_mut().spawn(TurnOf(fork)).id();
-    assert_eq!(labels(&mut app), lines(["", " · current"], "working"));
+    assert_eq!(labels(&mut app), lines([" · current", ""], "working"));
     app.world_mut().despawn(turn);
-    assert_eq!(labels(&mut app), lines(["", " · current"], "idle"));
+    app.world_mut().resource_mut::<ShownAgent>().0 = Some(fork);
+    let hint = format!(" · current · fork of {source_short} · 1 branch (/tree)");
+    assert_eq!(labels(&mut app), [line(&fork_short, &hint, "idle")]);
+}
+
+#[test]
+fn a_grouped_idle_fork_does_not_leave_its_idle_child_under_another_root() {
+    use rig_ecs::spawn::{AgentSpec, Origin, spawn};
+
+    let mut app = App::new();
+    app.add_plugins((AgentPlugin, AgentPickerPlugin));
+    app.insert_resource(BranchGrouping(true));
+    let world = app.world_mut();
+    let source = spawn_root(world, AgentId("source".into())).id();
+    let fork = spawn_root(
+        world,
+        ForkedFrom(vec![Ancestor {
+            agent: "source".into(),
+            since: MessageId::default(),
+        }]),
+    )
+    .id();
+    let child = spawn(
+        world,
+        Origin::ChildOf(fork),
+        AgentSpec {
+            name: "idle helper".into(),
+            ..Default::default()
+        },
+    );
+    assert!(child.is_ok(), "{child:?}");
+    app.update();
+    app.world_mut().resource_mut::<ShownAgent>().0 = Some(source);
+    app.world_mut().trigger(RunCommand::new(source, "agents"));
+    app.update();
+    let world = app.world_mut();
+    let mut pickers = world.query::<&Picker>();
+    let labels: Vec<_> = pickers
+        .iter(world)
+        .flat_map(|picker| &picker.items)
+        .map(|item| item.label.as_str())
+        .collect();
+    assert!(
+        !labels.iter().any(|label| label.contains("idle helper")),
+        "{labels:?}"
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.contains("1 branch (/tree)")),
+        "{labels:?}"
+    );
 }
 
 /// When a line above the selected one leaves an open `/agents`, such as a

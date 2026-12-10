@@ -3547,6 +3547,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "browser_wasm_agent"
+version = "0.47.2"
+dependencies = [
+ "bevy_app",
+ "bevy_ecs",
+ "rig-core",
+ "rig-ecs",
+ "rig-js-codemode",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "bs58"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -14326,6 +14342,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "rig-db-sessions"
+version = "0.47.2"
+dependencies = [
+ "bevy_ecs",
+ "bevy_log",
+ "percent-encoding",
+ "rig-basics",
+ "rig-harness",
+ "rig-harness-test-support",
+ "rig-memory",
+ "rig-postgres",
+ "rig-sqlite",
+ "serde",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rusqlite",
+ "url",
+]
+
+[[package]]
 name = "rig-defaults-test-support"
 version = "0.0.0"
 dependencies = [
@@ -14341,6 +14378,7 @@ dependencies = [
  "rig-fold",
  "rig-harness",
  "rig-harness-test-support",
+ "rig-hidden-desktop-wayland",
  "rig-inspect",
  "rig-linear",
  "rig-mcp-client",
@@ -14400,6 +14438,7 @@ dependencies = [
  "bevy_time",
  "fastrand",
  "futures",
+ "log",
  "rig-core",
  "rig-memory",
  "schemars 1.2.1",
@@ -14525,6 +14564,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "rig-hidden-desktop-wayland"
+version = "0.47.2"
+dependencies = [
+ "base64 0.23.1",
+ "bevy_ecs",
+ "bevy_tasks",
+ "libc",
+ "png",
+ "rig-basics",
+ "rig-core",
+ "rig-harness",
+ "rig-harness-test-support",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
+ "wayland-client",
+ "wayland-protocols-wlr",
+ "wayland-scanner",
+]
+
+[[package]]
 name = "rig-history-conformance"
 version = "0.0.0"
 dependencies = [
@@ -14564,6 +14626,27 @@ dependencies = [
  "schemars 1.2.1",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "rig-js-codemode"
+version = "0.47.2"
+dependencies = [
+ "async-channel",
+ "bevy_app",
+ "bevy_ecs",
+ "bevy_tasks",
+ "futures",
+ "js-sys",
+ "rig-core",
+ "rig-ecs",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "wasm-bindgen",
+ "web-sys",
+ "web-time",
 ]
 
 [[package]]
@@ -14786,6 +14869,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "rig-rust-codemode"
+version = "0.47.2"
+dependencies = [
+ "bevy_app",
+ "bevy_ecs",
+ "bevy_tasks",
+ "futures",
+ "futures-timer",
+ "proc-macro2",
+ "rig-core",
+ "rig-ecs",
+ "rig-harness",
+ "rig-harness-test-support",
+ "rig-tools",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toml",
+]
+
+[[package]]
 name = "rig-s3vectors"
 version = "0.47.2"
 dependencies = [
@@ -14848,9 +14953,12 @@ name = "rig-sqlite"
 version = "0.47.2"
 dependencies = [
  "anyhow",
+ "bevy_ecs",
+ "bevy_reflect",
  "futures",
  "httpmock",
  "rig-core",
+ "rig-ecs",
  "rig-memory",
  "rusqlite",
  "serde",
@@ -14870,7 +14978,6 @@ dependencies = [
  "bevy_app",
  "bevy_ecs",
  "bevy_tasks",
- "crossbeam-channel",
  "futures",
  "futures-timer",
  "rig-core",
@@ -14881,7 +14988,6 @@ dependencies = [
  "serde",
  "serde_json",
  "steel-core",
- "uuid",
 ]
 
 [[package]]
@@ -16595,6 +16701,7 @@ dependencies = [
  "log",
  "memchr",
  "percent-encoding",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -16605,6 +16712,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "webpki-roots 1.0.7",
 ]
 
 [[package]]

@@ -26,7 +26,7 @@ use rig::link::socket::Sockets;
 use rig::link::{Ordered, Protocol};
 use rig::live::{LiveEvent, LiveLane, LiveRequest, LiveSetup, ReplyStatus, Voice};
 use rig::rig_tungstenite::TungsteniteClient;
-use rig::session::{Clock, Session};
+use rig::session::{Clock, LinkSession};
 use serde_json::json;
 
 /// The clip the examples speak when none is named: "What is the weather in Paris right now".
@@ -75,7 +75,7 @@ pub fn setup(model: &str) -> Result<LiveSetup> {
 pub(crate) const LINGER: Duration = Duration::from_secs(3);
 
 /// Ask `request` of a session that goes on.
-fn ask<M: Voice>(session: &mut Session<M>, now: Duration, request: LiveRequest) -> Result<()> {
+fn ask<M: Voice>(session: &mut LinkSession<M>, now: Duration, request: LiveRequest) -> Result<()> {
     match session.command(now, request)? {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(()) => bail!("the session is over"),
@@ -99,7 +99,7 @@ where
     let mut speaker = audio::Sink::open(out, M::OUTPUT.rate)?;
 
     let clock = Instant::now();
-    let mut session = Session::open(machine, &Sockets::new(TungsteniteClient::new()), dial);
+    let mut session = LinkSession::open(machine, &Sockets::new(TungsteniteClient::new()), dial);
     let mut next_frame = None::<Duration>;
     // Whether the reply in progress has sounded, and when a spoken reply last ended with none after it.
     let (mut spoke, mut quiet_since) = (false, None::<Duration>);

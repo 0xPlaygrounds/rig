@@ -16,16 +16,17 @@
 //! }
 //! ```
 
+use crate::sessions::forks::tree::family;
 use bevy_ecs::query::QueryData;
 use bevy_ecs::system::SystemParam;
 use rig_core::conversation::short_id;
 use rig_ecs::agent::{ActiveTurn, Agent, AgentId, Notice, Spawned, SpawnedBy};
+use rig_ecs::commands::{AppCommandsExt, CommandArgs};
 use rig_ecs::fork::ForkedFrom;
 use rig_ecs::model::ModelChoice;
-use rig_harness::commands::{AppCommandsExt, CommandArgs};
 use rig_harness::pick::{PickItem, Picker};
 use rig_harness::prelude::{
-    CurrentAgentPlugin, CurrentAgentSystems, MainAgentQuery, ShownAgent, main_agent,
+    AppPluginExt, CurrentAgentPlugin, CurrentAgentSystems, MainAgentQuery, ShownAgent, main_agent,
 };
 
 use bevy_app::prelude::*;
@@ -38,9 +39,8 @@ pub struct AgentPickerPlugin;
 
 impl Plugin for AgentPickerPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<CurrentAgentPlugin>() {
-            app.add_plugins(CurrentAgentPlugin);
-        }
+        app.ensure_plugin(CurrentAgentPlugin)
+            .init_resource::<BranchGrouping>();
         app.add_command(
             "agents",
             "Pick an agent to show; /agents <id> shows it",
@@ -116,11 +116,15 @@ struct Listed {
     columns: Option<&'static AgentColumns>,
 }
 
+#[derive(Resource, Default)]
+pub(crate) struct BranchGrouping(pub bool);
+
 /// What `/agents` lists: every agent, each under the agent that spawned
 /// it, with the main agent and its columns.
 #[derive(SystemParam)]
 struct Agents<'w, 's> {
     agents: Query<'w, 's, Listed, With<Agent>>,
+    grouping: Res<'w, BranchGrouping>,
     main: MainAgentQuery<'w, 's>,
     columns: Query<'w, 's, &'static AgentColumn>,
     spawned: Query<'w, 's, &'static Spawned>,
@@ -136,10 +140,42 @@ impl Agents<'_, '_> {
             .filter(|agent| !self.parents.contains(agent.entity))
             .collect();
         roots.sort_by(|a, b| a.id.0.cmp(&b.id.0));
-        let listed = roots.iter().flat_map(|root| {
-            let spawned = self.spawned.iter_descendants_depth_first(root.entity);
-            std::iter::once(root.entity).chain(spawned)
-        });
+        let mut representatives = std::collections::HashMap::new();
+        for root in &roots {
+            let owner = representatives
+                .entry(family(root.id, root.from))
+                .or_insert(root.entity);
+            if Some(root.entity) == main || (Some(*owner) != main && root.from.is_none()) {
+                *owner = root.entity;
+            }
+        }
+        let mut counts = std::collections::HashMap::<Entity, usize>::new();
+        let mut hidden = std::collections::HashSet::new();
+        let working = |agent| {
+            self.agents.get(agent).is_ok_and(|agent| agent.busy)
+                || self
+                    .spawned
+                    .iter_descendants_depth_first(agent)
+                    .any(|child| self.agents.get(child).is_ok_and(|child| child.busy))
+        };
+        if self.grouping.0 {
+            for root in &roots {
+                if let Some(&owner) = representatives.get(family(root.id, root.from))
+                    && owner != root.entity
+                    && !working(root.entity)
+                {
+                    hidden.insert(root.entity);
+                    *counts.entry(owner).or_default() += 1;
+                }
+            }
+        }
+        let listed = roots
+            .iter()
+            .filter(|root| !hidden.contains(&root.entity))
+            .flat_map(|root| {
+                std::iter::once(root.entity)
+                    .chain(self.spawned.iter_descendants_depth_first(root.entity))
+            });
         let (mut items, mut selected) = (Vec::new(), 0);
         for listed in listed.filter_map(|listed| self.agents.get(listed).ok()) {
             if Some(listed.entity) == agent {
@@ -155,7 +191,11 @@ impl Agents<'_, '_> {
                 ""
             };
             let model = listed.model.map_or("no model", |model| model.0.as_str());
-            let state = if listed.busy { "working" } else { "idle" };
+            let state = if working(listed.entity) {
+                "working"
+            } else {
+                "idle"
+            };
             let mut own: Vec<&AgentColumn> = (listed.columns.into_iter())
                 .flat_map(|of| of.iter())
                 .filter_map(|column| self.columns.get(column).ok())
@@ -166,8 +206,14 @@ impl Agents<'_, '_> {
                 .iter()
                 .map(|column| format!(" · {}", column.text))
                 .collect();
+            let branches = counts
+                .get(&listed.entity)
+                .map_or_else(String::new, |count| {
+                    let noun = if *count == 1 { "branch" } else { "branches" };
+                    format!(" · {count} {noun} (/tree)")
+                });
             let label = format!(
-                "{}{} {} · {model} · {state}{current}{from}{own}",
+                "{}{} {} · {model} · {state}{current}{from}{own}{branches}",
                 "  ".repeat(depth),
                 listed.name,
                 listed.id.short(),

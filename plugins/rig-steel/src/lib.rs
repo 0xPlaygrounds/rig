@@ -8,7 +8,7 @@
 //! and the tool's description leaves them out.
 //!
 //! The program reaches the host only through its host functions, each one
-//! call of the [`Harness`] handle: `call-tool`, and `spawn-agent`, `send`
+//! call of the [`AgentCaller`] handle: `call-tool`, and `spawn-agent`, `send`
 //! and `reply`. It runs on a thread of its own, so the agents it messages
 //! run concurrently and sending to several before waiting on any fans out;
 //! the app's loop and its task pool never wait on a program, since a pool
@@ -34,7 +34,6 @@
 //! enable = ["rig_steel::SteelPlugin"]
 //! ```
 
-mod harness;
 mod program;
 
 use std::num::NonZeroU64;
@@ -58,8 +57,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use steel::steel_vm::ThreadStateController;
 
-pub use harness::Harness;
 use program::{Ended, Host};
+pub use rig_ecs::caller::{AgentCaller, CallerError};
 
 /// The tool that runs a program.
 pub const RUN_STEEL: &str = "run_steel";
@@ -175,7 +174,7 @@ pub struct SteelPlugin;
 impl Plugin for SteelPlugin {
     fn build(&self, app: &mut App) {
         app.add_setting::<Limits>("steel");
-        app.add_plugins(harness::HarnessPlugin).add_open_tool(
+        app.add_program_tool(
             RUN_STEEL,
             &description(false),
             ToolOptions {
@@ -211,11 +210,11 @@ struct SteelArgs {
 
 /// Starts a `run_steel` call's program as the call's [`Running`] task; its
 /// result becomes the call's `Outcome`, and Esc, which ends the call,
-/// cancels it, and the tool calls it has open. [`SteelPlugin`] inserts the
-/// [`Harness`] before any turn runs.
+/// cancels it, and the tool calls it has open. The kernel inserts the
+/// [`AgentCaller`] before any turn runs.
 fn on_run_steel(
     called: On<ToolCalled<SteelArgs>>,
-    harness: Res<Harness>,
+    caller: Res<AgentCaller>,
     limits: Res<Limits>,
     subagents: Option<Res<Subagents>>,
     wake: Res<Wake>,
@@ -223,7 +222,7 @@ fn on_run_steel(
 ) {
     let program = run_program(
         called.tool_call.id.to_string(),
-        harness.within(called.call),
+        caller.within(called.call),
         (called.agent_id.clone(), subagents.is_some()),
         called.args.code.clone(),
         *limits,
@@ -242,7 +241,7 @@ fn on_run_steel(
 /// it waits in, so the thread stops soon after.
 async fn run_program(
     call: String,
-    harness: Harness,
+    caller: AgentCaller,
     (me, agents): (AgentId, bool),
     code: String,
     limits: Limits,
@@ -254,7 +253,7 @@ async fn run_program(
         _cancel: cancel,
     };
     let host = Host::new(
-        harness,
+        caller,
         (me, call, agents),
         control.clone(),
         cancelled.shared(),

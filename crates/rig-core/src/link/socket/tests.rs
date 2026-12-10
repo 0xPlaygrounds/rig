@@ -9,7 +9,7 @@ use super::*;
 use crate::http_client::Error;
 use crate::kit::Manual;
 use crate::link::{Ordered, Protocol, Sole};
-use crate::session::{Input, Machine, Session, Turn, Tx};
+use crate::session::{Input, LinkSession, Machine, Turn, Tx};
 
 struct Text;
 
@@ -69,7 +69,7 @@ type Sent = Arc<Mutex<Vec<Frame>>>;
 const OPENED: &str = r#"Some(101) Some("req_1")"#;
 
 /// A socket that reads `frames`, then ends or stays open, and records what it is sent.
-fn socket(frames: Vec<Result<Frame, Error>>, ends: bool) -> (Session<Relay>, Sent) {
+fn socket(frames: Vec<Result<Frame, Error>>, ends: bool) -> (LinkSession<Relay>, Sent) {
     let sent = Sent::default();
     let sink = futures::sink::unfold(sent.clone(), |sent, frame| async move {
         sent.lock().expect("lock").push(frame);
@@ -88,7 +88,7 @@ fn socket(frames: Vec<Result<Frame, Error>>, ends: bool) -> (Session<Relay>, Sen
             false => Box::pin(frames.chain(stream::pending())),
         },
     };
-    (Session::from_opened(Relay, opened(socket)), sent)
+    (LinkSession::from_opened(Relay, opened(socket)), sent)
 }
 
 fn closes(sent: &Sent) -> Vec<Frame> {
@@ -103,7 +103,7 @@ fn status(code: u16, reason: &str) -> CloseFrame {
 }
 
 /// The session's events after `turns` turns, and how the last turn went.
-fn turns(session: &mut Session<Relay>, turns: usize) -> (Vec<String>, Turn) {
+fn turns(session: &mut LinkSession<Relay>, turns: usize) -> (Vec<String>, Turn) {
     let clock = Manual::default();
     let mut last = Ok(ControlFlow::Continue(()));
     for _ in 0..turns {
@@ -114,7 +114,7 @@ fn turns(session: &mut Session<Relay>, turns: usize) -> (Vec<String>, Turn) {
 
 /// `session.close`, on a thread the test can leave behind: a close that
 /// never settles fails here, and hangs nothing.
-fn close(session: Session<Relay>) -> Result<Relay, ProviderError> {
+fn close(session: LinkSession<Relay>) -> Result<Relay, ProviderError> {
     let (done, closed) = std::sync::mpsc::channel();
     std::thread::spawn(move || done.send(block_on(session.close(&Manual::default()))));
     let closed = closed.recv_timeout(Duration::from_secs(10));
@@ -327,7 +327,7 @@ fn a_flood_of_pings_yields_after_sixty_four() {
         sink: Box::pin(sink.sink_map_err(|never| match never {})),
         stream: Box::pin(pings.chain(stream::pending())),
     };
-    let mut session = Session::from_opened(Relay, opened::<Sole>(socket));
+    let mut session = LinkSession::from_opened(Relay, opened::<Sole>(socket));
     let (clock, mut cx) = (Manual::default(), Context::from_waker(Waker::noop()));
     // The first poll that reads the socket stops at the bound, and asked to be polled again.
     for _ in 0..4 {

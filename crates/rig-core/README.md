@@ -300,7 +300,7 @@ mapping, so authorization failures do not become recreation loops.
 their reply, tool calls, how each reply ended, the provider's errors). Each
 provider is one machine that, on a wire with audio in its events, implements `Voice`:
 `providers::openai::realtime::Realtime`, `providers::openai::gpt_live::GptLive`
-and `providers::gemini::live::GeminiLive`. A `Session` runs a machine on a
+and `providers::gemini::live::GeminiLive`. A `LinkSession` runs a machine on a
 link; `link::socket::Sockets` opens one over a WebSocket backend, and the
 provider's configuration builds the handshake request.
 
@@ -308,13 +308,13 @@ provider's configuration builds the handshake request.
 use rig_core::link::socket::Sockets;
 use rig_core::live::{LiveEvent, LiveRequest, LiveSetup};
 use rig_core::providers::openai::{OpenAIConfig, realtime::Realtime};
-use rig_core::session::{Clock, Session};
+use rig_core::session::{Clock, LinkSession};
 
 # async fn talk(backend: impl rig_core::ws_client::WebSocketClientExt) -> Result<(), Box<dyn std::error::Error>> {
 let (config, model) = (OpenAIConfig::from_env()?, "gpt-realtime-mini");
 let setup = LiveSetup { model: model.into(), instructions: "Be brief.".into(), ..LiveSetup::default() };
 let clock = web_time::Instant::now();
-let mut session = Session::open(Realtime::new(setup), &Sockets::new(backend), config.realtime_socket(model)?);
+let mut session = LinkSession::open(Realtime::new(setup), &Sockets::new(backend), config.realtime_socket(model)?);
 while session.turn(&clock).await?.is_continue() {
     while let Some(event) = session.event() {
         match event {
@@ -363,13 +363,13 @@ for that wire, and what differs is where three things travel.
 ```rust,ignore
 // Before: a WebSocket. The machine sends the setup and carries the audio.
 let machine = Realtime::new(setup);
-let session = Session::open(machine, &sockets, config.realtime_socket(model)?);
+let session = LinkSession::open(machine, &sockets, config.realtime_socket(model)?);
 
 // After: a call. The offer carries the setup, and the tracks carry the audio.
 let (machine, offered) = Realtime::for_call(setup, AudioFormat::pcm16(8_000));
 let exchange = async |offer| config.realtime_offer(&offered, offer)?.post(&http).await;
 let connection = rig_webrtc::WebRtc::new(socket, clock).label("oai-events").dial(exchange).await?;
-let session = Session::new(machine, connection.channel.opening());
+let session = LinkSession::new(machine, connection.channel.opening());
 ```
 
 - **The setup** goes with the offer (`OpenAIConfig::realtime_offer`,
@@ -401,7 +401,7 @@ provider cleared before it ended is cut from then: it ends as `Cut` whatever
 status the provider then reports, and its tool calls take no result.
 
 A server can attach a second connection to a Realtime call by the id of the
-offer's answer: `Session::open(Realtime::sideband(setup), &sockets,
+offer's answer: `LinkSession::open(Realtime::sideband(setup), &sockets,
 config.realtime_sideband(call_id)?)`. That machine sets the fields its setup
 holds and leaves the rest as the call has them, reads the call's events, and
 takes `Text`, `ToolResult` and `Close`. It hears and plays nothing: once it

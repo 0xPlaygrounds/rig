@@ -19,7 +19,7 @@ use rig::link::Protocol;
 use rig::live::{Answer, LiveChannel, LiveEvent, LiveLane, LiveRequest, ReplyStatus};
 use rig::rig_webrtc::g711::Law;
 use rig::rig_webrtc::{Audio, Hush, Microphone, Speaker, Udp, WebRtc};
-use rig::session::{Clock, Machine, Session};
+use rig::session::{Clock, LinkSession, Machine};
 use serde_json::json;
 
 use crate::audio::{Sink, Source};
@@ -42,12 +42,12 @@ pub trait Live: Machine<Command = LiveRequest, Event = LiveEvent> {}
 impl<M: Machine<Command = LiveRequest, Event = LiveEvent>> Live for M {}
 
 /// What a session told and its owner has not taken.
-fn told<M: Machine>(session: &mut Session<M>) -> Vec<M::Event> {
+fn told<M: Machine>(session: &mut LinkSession<M>) -> Vec<M::Event> {
     std::iter::from_fn(|| session.event()).collect()
 }
 
 /// Ask `request` of a session that goes on.
-fn ask<M: Live>(session: &mut Session<M>, now: Duration, request: LiveRequest) -> Result<()> {
+fn ask<M: Live>(session: &mut LinkSession<M>, now: Duration, request: LiveRequest) -> Result<()> {
     match session.command(now, request)? {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(()) => bail!("the session is over"),
@@ -66,7 +66,7 @@ pub async fn call<M, S>(
     machine: M,
     label: &str,
     exchange: impl AsyncFnOnce(String) -> Result<Answer, ProviderError>,
-    attach: impl FnOnce(Option<&str>) -> Result<Option<Session<S>>>,
+    attach: impl FnOnce(Option<&str>) -> Result<Option<LinkSession<S>>>,
     (clip, out): (&Path, &Path),
 ) -> Result<M>
 where
@@ -91,10 +91,10 @@ where
 
     let mut microphone = Source::open(clip, 8_000, FRAME)?;
     let mut sink = Sink::open(out, 8_000)?;
-    let mut control = Session::new(machine, connection.channel.opening::<LiveLane>());
-    let mut mic = Session::new(Microphone, connection.publish.opening());
-    let mut speaker = Session::new(Speaker::default(), connection.subscribe.opening());
-    let (mut attach, mut sideband) = (Some(attach), None::<Session<S>>);
+    let mut control = LinkSession::new(machine, connection.channel.opening::<LiveLane>());
+    let mut mic = LinkSession::new(Microphone, connection.publish.opening());
+    let mut speaker = LinkSession::new(Speaker::default(), connection.subscribe.opening());
+    let (mut attach, mut sideband) = (Some(attach), None::<LinkSession<S>>);
 
     let (mut next_frame, mut sent) = (None::<Duration>, 0_u64);
     // Whether the reply in progress has sounded, and when a spoken reply last ended with none after it.
@@ -248,7 +248,7 @@ where
 }
 
 /// No socket is attached to the call.
-pub fn alone(_: Option<&str>) -> Result<Option<Session<Unattached>>> {
+pub fn alone(_: Option<&str>) -> Result<Option<LinkSession<Unattached>>> {
     Ok(None)
 }
 

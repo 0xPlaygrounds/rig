@@ -375,16 +375,60 @@ pub(crate) fn restore_session(world: &mut World) {
     let Some(SessionLog(log)) = world.get_resource::<SessionLog>().cloned() else {
         return;
     };
-    let Session {
-        agents,
-        saved: state,
-        repairs,
-        ..
-    } = session;
-    let mut notices: Vec<Notice> = repairs
+    let mut notices: Vec<Notice> = session
+        .repairs
         .iter()
         .map(|repair| Notice::warn(None, format!("While resuming the session: {repair}.")))
         .collect();
+    let agents = populate_world(world, &session, &mut notices);
+    let mut parents = world.query::<&SpawnedBy>();
+    let parents = parents.query(world);
+    let bound = agents.len();
+    let restored = agents
+        .into_iter()
+        .map(|entity| {
+            // A loop cannot happen, but a bound costs nothing.
+            let depth = parents.iter_ancestors(entity).take(bound).count();
+            (depth, entity)
+        })
+        .collect();
+    // What restoring set off, such as connecting each model, is not logged.
+    world.flush();
+    log.start();
+    world.insert_resource(RestoredAgents(restored));
+    world.insert_resource(SessionRestored {
+        repairs: session.repairs,
+    });
+    for notice in notices {
+        world.write_message(notice);
+    }
+}
+
+/// Projects active agents, conversations, saved components and resources into
+/// an inert inspection `World`. Register the saved types and keys there, but
+/// do not install `AgentPlugin` or other effectful insert observers.
+/// Unreadable saved values are skipped with a warning. No store is attached,
+/// no logger is started and no interrupted work is reconciled.
+///
+/// ```
+/// use rig_ecs::{prelude::World, restore::project_session};
+/// use rig_memory::{MemoryStore, Session};
+///
+/// let snapshot = Session::as_of(&MemoryStore::default(), 10)?;
+/// let agents = project_session(&mut World::new(), &snapshot);
+/// assert!(agents.is_empty());
+/// # Ok::<(), rig_memory::SessionError>(())
+/// ```
+pub fn project_session(world: &mut World, session: &Session) -> Vec<Entity> {
+    let mut notices = Vec::new();
+    let agents = populate_world(world, session, &mut notices);
+    for notice in notices {
+        warn!("{}", notice.text);
+    }
+    agents
+}
+
+fn populate_world(world: &mut World, session: &Session, notices: &mut Vec<Notice>) -> Vec<Entity> {
     let registry = world.get_resource::<AppTypeRegistry>().cloned();
     let registry = registry.unwrap_or_default();
     let registry = registry.read();
@@ -400,7 +444,7 @@ pub(crate) fn restore_session(world: &mut World) {
             format!("Skipped saved {what} `{key}`: {failure}; its next save replaces it."),
         )),
     };
-    for (key, value) in &state {
+    for (key, value) in &session.saved {
         let restored = read_saved(&keys, &registry, key, value).and_then(|(component, value)| {
             let mut resource = resource_entity(world, component).map_err(Unread::Failed)?;
             component.insert(&mut resource, value.as_partial_reflect(), &registry);
@@ -412,9 +456,9 @@ pub(crate) fn restore_session(world: &mut World) {
     }
     let mut entities = HashMap::new();
     let mut links = Vec::new();
-    for agent in agents {
-        let conversation = Conversation(agent.conversation);
-        let id = AgentId(agent.id);
+    for agent in session.active_agents() {
+        let conversation = Conversation(agent.conversation.clone());
+        let id = AgentId(agent.id.clone());
         let mut read = Vec::new();
         for (key, value) in &agent.saved {
             match read_saved(&keys, &registry, key, value) {
@@ -428,34 +472,16 @@ pub(crate) fn restore_session(world: &mut World) {
         }
         let entity = spawned.id();
         entities.insert(id.0, entity);
-        links.push((entity, agent.parent));
+        links.push((entity, agent.parent.as_deref()));
     }
     for (child, parent) in &links {
-        if let Some(&parent) = parent.as_ref().and_then(|parent| entities.get(parent))
+        if let Some(&parent) = parent.and_then(|parent| entities.get(parent))
             && let Ok(mut child) = world.get_entity_mut(*child)
         {
             child.insert(SpawnedBy::new(parent));
         }
     }
-    let mut parents = world.query::<&SpawnedBy>();
-    let parents = parents.query(world);
-    let bound = links.len();
-    let restored = links
-        .into_iter()
-        .map(|(entity, _)| {
-            // A loop cannot happen, but a bound costs nothing.
-            let depth = parents.iter_ancestors(entity).take(bound).count();
-            (depth, entity)
-        })
-        .collect();
-    // What restoring set off, such as connecting each model, is not logged.
-    world.flush();
-    log.start();
-    world.insert_resource(RestoredAgents(restored));
-    world.insert_resource(SessionRestored { repairs });
-    for notice in notices {
-        world.write_message(notice);
-    }
+    links.into_iter().map(|(entity, _)| entity).collect()
 }
 
 /// The stable keys saved types are logged and restored under instead of

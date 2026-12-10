@@ -827,3 +827,106 @@ fn a_word_that_is_not_utf8_is_refused_by_name() {
         Err(words.get(1).map_or(OsStr::new(""), OsString::as_os_str))
     );
 }
+
+/// A new session whose lock file cannot be made leaves no empty directory
+/// behind, and one that holds something is not removed with it. Root makes
+/// the file anyway, so the first half proves nothing under root and stops.
+#[cfg(unix)]
+#[test]
+fn a_new_session_whose_lock_cannot_be_opened_leaves_no_empty_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("rig-claim-rollback-{}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    let home = Home::at(&root);
+    let made: Vec<_> = (0..2).filter_map(|_| home.new_session().ok()).collect();
+    let (Some((_, empty)), Some((_, full))) = (made.first(), made.last()) else {
+        return assert_eq!(made.len(), 2);
+    };
+    // A lock path that is a directory cannot be opened, and fills its own.
+    std::fs::create_dir(full.launcher_lock()).ok();
+    let kept = (full.hold_created().is_err(), full.path().is_dir());
+    std::fs::set_permissions(empty.path(), std::fs::Permissions::from_mode(0o555)).ok();
+    let rolled_back = match empty.hold_created() {
+        Ok(_) => None,
+        Err(_) => Some(!empty.path().exists()),
+    };
+    std::fs::remove_dir_all(&root).ok();
+    assert_eq!(kept, (true, true));
+    assert!(rolled_back.is_none_or(|gone| gone), "{rolled_back:?}");
+}
+
+/// The lock a claimed new session comes with is the one on its directory.
+#[test]
+fn a_claimed_new_session_is_locked() {
+    let root = std::env::temp_dir().join(format!("rig-claim-new-{}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    let claimed = Home::at(&root).claim_new_session();
+    let held = claimed
+        .as_ref()
+        .map(|(_, dir, lock)| (lock.is_some(), dir.runs_elsewhere()));
+    std::fs::remove_dir_all(&root).ok();
+    assert!(matches!(held, Ok((true, true))), "{held:?}");
+}
+
+/// Taking a lock that must already be there makes no lock file, takes a
+/// free one and leaves a held one.
+#[test]
+fn holding_an_existing_lock_never_makes_one() {
+    let root = std::env::temp_dir().join(format!("rig-hold-lock-{}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    let made = Home::at(&root).new_session();
+    let Ok((_, dir)) = &made else {
+        return assert!(made.is_ok(), "{made:?}");
+    };
+    let missing = dir.hold_existing_lock().map_err(|why| why.kind());
+    let made_none = !dir.launcher_lock().exists();
+    let held = dir.hold_existing();
+    let taken = dir.hold_existing_lock();
+    drop(held);
+    let free = dir.hold_existing_lock();
+    std::fs::remove_dir_all(&root).ok();
+    assert_eq!(missing.err(), Some(std::io::ErrorKind::NotFound));
+    assert!(made_none);
+    assert!(matches!(taken, Ok(None)), "{taken:?}");
+    assert!(matches!(free, Ok(Some(_))), "{free:?}");
+}
+
+/// The working directory written under a held lock goes only into the
+/// directory the lock was taken in: a session removed since, or made again
+/// at the same path, is neither recreated nor written, and the session
+/// made again outlives the removal the old lock's holder then asks for.
+#[test]
+fn a_working_directory_written_under_a_lock_never_recreates_the_session() {
+    let root = std::env::temp_dir().join(format!("rig-cwd-locked-{}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    let made = Home::at(&root).claim_new_session();
+    let Ok((_, dir, Some(lock))) = made else {
+        return assert!(matches!(made, Ok((_, _, Some(_)))), "{made:?}");
+    };
+    let here = root.join("here");
+    let written = dir.set_working_directory_locked(&lock, &here).ok();
+    let read = dir.saved_directory().ok().flatten();
+    std::fs::remove_dir_all(dir.path()).ok();
+    let removed = dir.set_working_directory_locked(&lock, &here).ok();
+    let recreated = dir.path().exists();
+    // Another program's session at that path, with a lock of its own.
+    let other = dir.hold().ok().flatten();
+    let replaced = dir.set_working_directory_locked(&lock, &here).ok();
+    let untouched = dir.saved_directory().ok().flatten();
+    let discarded = dir.discard_unsaved_locked(lock).ok();
+    let survives = dir.launcher_lock().exists() && dir.runs_elsewhere();
+    // The session's own lock still removes it.
+    let own = other.and_then(|other| dir.discard_unsaved_locked(other).ok());
+    let gone = !dir.path().exists();
+    std::fs::remove_dir_all(&root).ok();
+    assert_eq!((written, read), (Some(true), Some(here)));
+    assert_eq!((removed, recreated), (Some(false), false));
+    assert_eq!((replaced, untouched), (Some(false), None));
+    assert_eq!((discarded, survives), (Some(false), true));
+    // Only unix always renames a directory that holds an open lock file.
+    // Elsewhere the detach may be refused, which leaves the directory.
+    #[cfg(unix)]
+    assert_eq!((own, gone), (Some(true), true));
+    #[cfg(not(unix))]
+    assert_eq!(own == Some(true), gone);
+}

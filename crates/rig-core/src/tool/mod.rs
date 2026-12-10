@@ -9,6 +9,7 @@
 //! ```
 
 pub mod builtin;
+mod cancel;
 pub mod context;
 pub mod contextual;
 pub(crate) mod decode;
@@ -20,6 +21,7 @@ mod output;
 mod result;
 pub mod schema;
 pub mod validate;
+pub use cancel::{CancelReason, CancelScope, CancelToken, Cancelled, CleanupGuard};
 pub use context::{
     ContextValue, PublishedContext, ToolContext, ToolContextError, ToolResultContext,
 };

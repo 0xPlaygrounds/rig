@@ -55,9 +55,7 @@ impl Plugin for OutputStylesPlugin {
             .register_type::<OutputStyle>()
             .keeps_saved::<OutputStyle>()
             .saved_as::<OutputStyle>("output-styles.style");
-        if !app.is_plugin_added::<WatchPlugin>() {
-            app.add_plugins(WatchPlugin);
-        }
+        app.ensure_plugin(WatchPlugin);
         app.init_resource::<Styles>()
             .init_resource::<ProjectWorkspace>()
             .init_resource::<ProjectRoot>()

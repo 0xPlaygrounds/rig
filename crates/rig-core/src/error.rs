@@ -28,8 +28,77 @@ mod retry;
 
 pub(crate) use rate_limits::rfc3339;
 pub use rate_limits::{Allowance, RateLimits};
+pub(crate) use retry::{CONTEXT_OVERFLOW, says_context_overflow};
 
-/// Normalized classification of an [`ErrorReport`].
+/// What a failure means for whoever decides what to do next: retry, wait,
+/// compact, sign in, or give up. A transient class
+/// ([`is_transient`](Self::is_transient)) is exactly a retryable failure.
+///
+/// Match `FailureClass` for retry and UX decisions; match [`ErrorKind`] when
+/// diagnosing which layer failed (for example, a 429 reply carries
+/// [`ErrorKind::ProviderResponse`] alongside [`FailureClass::RateLimited`],
+/// while a transient HTTP transport error carries [`ErrorKind::Http`]
+/// alongside [`FailureClass::Transport`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureClass {
+    /// The same request meets the same failure again, such as a spent quota
+    /// or a request the provider rejects.
+    Final,
+    /// The request does not fit the model's context window.
+    ContextOverflow,
+    /// The provider asks the caller to slow down.
+    RateLimited,
+    /// The provider is overloaded or failed on its side.
+    Overloaded,
+    /// The connection or the stream broke before the provider answered.
+    Transport,
+    /// The request or the stream timed out.
+    Timeout,
+    /// The credentials were rejected.
+    Auth,
+    /// The model or the provider refused the content.
+    Refusal,
+    /// The operation was cancelled.
+    Cancelled,
+}
+
+impl FailureClass {
+    /// Stable snake-case name, as serialized.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Final => "final",
+            Self::ContextOverflow => "context_overflow",
+            Self::RateLimited => "rate_limited",
+            Self::Overloaded => "overloaded",
+            Self::Transport => "transport",
+            Self::Timeout => "timeout",
+            Self::Auth => "auth",
+            Self::Refusal => "refusal",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Whether the same request may pass if sent again later.
+    pub const fn is_transient(self) -> bool {
+        matches!(
+            self,
+            Self::RateLimited | Self::Overloaded | Self::Transport | Self::Timeout
+        )
+    }
+}
+
+impl fmt::Display for FailureClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Structural origin of an [`ErrorReport`]: which layer failed (for example,
+/// HTTP transport, JSON codec, provider reply, tool, timeout, or cancellation).
+/// For retry, compaction, auth, or user-facing recovery policy, match
+/// [`FailureClass`] instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
@@ -106,7 +175,7 @@ impl ErrorKind {
 /// - `code`, `http_status`, `refusal` are copied when the source had them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorReport {
-    /// Normalized classification.
+    /// Structural origin of the failure (see [`ErrorKind`]).
     pub kind: ErrorKind,
     /// Whether the same operation may reasonably be retried.
     pub retryable: bool,
@@ -182,6 +251,73 @@ impl ErrorReport {
     /// Whether the same operation may reasonably be retried.
     pub const fn is_retryable(&self) -> bool {
         self.retryable
+    }
+
+    /// What this failure means, read from the report's own fields: a
+    /// refusal, a cancellation and a context overflow first; then, among
+    /// the classes on the side of `retryable`, a final code of its own (as
+    /// rejected credentials or an expired cache stamp it), the class of the
+    /// provider reply it preserves
+    /// ([`ProviderResponseError::failure_class`]), and the class its code or
+    /// its status (else a status its code spells) names; else
+    /// [`FailureClass::Timeout`] or [`FailureClass::Transport`] when
+    /// retryable and [`FailureClass::Final`] when not. So a retryable report
+    /// is never [`FailureClass::Final`], past those first three only a
+    /// retryable one is transient, and the report of a [`ProviderError`]
+    /// has its class.
+    pub fn failure_class(&self) -> FailureClass {
+        if self.refusal {
+            return FailureClass::Refusal;
+        }
+        if self.kind == ErrorKind::Cancelled {
+            return FailureClass::Cancelled;
+        }
+        let code = self.code.as_deref();
+        let named = code.and_then(crate::provider_response::classify_code);
+        let fits = |class: &FailureClass| class.is_transient() == self.retryable;
+        // A code stamped onto the report over its preserved reply (for
+        // `InvalidAuthentication` or `CacheExpired`) outranks the reply and
+        // overflow heuristics.
+        let stamped = named.filter(|class| {
+            !class.is_transient()
+                && (code == Some(crate::provider_response::CACHE_EXPIRED)
+                    || self
+                        .provider_response
+                        .as_ref()
+                        .is_some_and(|response| response.machine_code().as_deref() != code))
+        });
+        if let Some(class) = stamped.filter(fits) {
+            return class;
+        }
+        if code.is_some_and(|code| code.eq_ignore_ascii_case(CONTEXT_OVERFLOW)) {
+            return FailureClass::ContextOverflow;
+        }
+        let replied = self
+            .provider_response
+            .as_ref()
+            .map(ProviderResponseError::failure_class);
+        if replied
+            .filter(|class| *class == FailureClass::ContextOverflow)
+            .is_some_and(|class| fits(&class))
+        {
+            return FailureClass::ContextOverflow;
+        }
+        if !self.retryable && self.has_overflow_signal() {
+            return FailureClass::ContextOverflow;
+        }
+        let by_status = self
+            .http_status
+            .or_else(|| code?.parse().ok())
+            .and_then(crate::provider_response::classify_status);
+        let mut found = [replied, named, by_status].into_iter().flatten();
+        if let Some(class) = found.find(fits) {
+            return class;
+        }
+        match (self.retryable, self.kind) {
+            (true, ErrorKind::Timeout) => FailureClass::Timeout,
+            (true, _) => FailureClass::Transport,
+            (false, _) => FailureClass::Final,
+        }
     }
 }
 
@@ -591,23 +727,34 @@ impl ProviderError {
         }
     }
 
-    /// Classifies transport failures with
-    /// [`http_client::Error::is_transient`] and
-    /// preserved replies with [`ProviderResponseError::is_retryable`]; a
-    /// truncated or stalled reply is retryable. Every other failure, rejected
-    /// credentials and expired caches included, is not retryable.
+    /// Whether its [`failure_class`](Self::failure_class) is transient; a
+    /// relayed report keeps its own verdict.
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Http(error) => error.is_transient(),
-            Self::ProviderResponse(response) => response.is_retryable(),
             Self::Relayed(report) => report.retryable,
-            // A reply cut short, by its transport or its runtime, may end on
-            // the next attempt.
-            Self::Truncated => true,
-            // A stalled stream is dropped, so the next attempt starts afresh.
-            Self::Stalled(_) => true,
-            Self::Link(LinkError::Stuck { .. }) => true,
-            _ => false,
+            other => other.failure_class().is_transient(),
+        }
+    }
+
+    /// What this failure means. A transport failure the transport called
+    /// [transient](http_client::Error::is_transient) is
+    /// [`FailureClass::Transport`]; a preserved reply is classified by
+    /// [`ProviderResponseError::failure_class`]; rejected credentials are
+    /// [`FailureClass::Auth`]; a truncated reply is a transport failure and a
+    /// stalled stream or a stuck lane a timeout, as the next attempt starts
+    /// afresh. Every other failure, expired caches included, is final.
+    pub fn failure_class(&self) -> FailureClass {
+        match self {
+            Self::Http(error) if error.is_transient() => FailureClass::Transport,
+            Self::ProviderResponse(response) => response.failure_class(),
+            Self::InvalidAuthentication(_) => FailureClass::Auth,
+            Self::Relayed(report) => report.failure_class(),
+            Self::Truncated => FailureClass::Transport,
+            Self::Stalled(_) | Self::Link(LinkError::Stuck { .. }) => FailureClass::Timeout,
+            Self::Provider(message) | Self::Response(message) if says_context_overflow(message) => {
+                FailureClass::ContextOverflow
+            }
+            _ => FailureClass::Final,
         }
     }
 
@@ -822,7 +969,28 @@ impl From<&ProviderError> for ErrorReport {
             return (**report).clone();
         }
         let response = error.provider_response().cloned();
-        Self::of(error.kind(), error.is_retryable(), error, response)
+        let mut report = Self::of(error.kind(), error.is_retryable(), error, response);
+        // The variant outranks what its reply says, so its report says so too.
+        match error {
+            ProviderError::InvalidAuthentication(_) => {
+                report.refusal = false;
+                if report.failure_class() != FailureClass::Auth {
+                    let stamp = match report.code.as_deref() {
+                        Some(code) if code.eq_ignore_ascii_case("authentication_error") => {
+                            "invalid_api_key"
+                        }
+                        _ => "authentication_error",
+                    };
+                    report.code = Some(stamp.to_owned());
+                }
+            }
+            ProviderError::CacheExpired { .. } => {
+                report.refusal = false;
+                report.code = Some(crate::provider_response::CACHE_EXPIRED.to_owned());
+            }
+            _ => {}
+        }
+        report
     }
 }
 
@@ -974,12 +1142,12 @@ impl From<&VectorStoreError> for ErrorReport {
                 )),
             ),
         };
-        let retryable = match error {
-            VectorStoreError::Http(inner) => inner.is_transient(),
-            VectorStoreError::ExternalAPIError(status, _) => {
-                retryable_status(Some(status.as_u16()))
-            }
-            _ => false,
+        // A preserved provider reply owns its own retryability (so a 429 quota
+        // is final and a 200 error envelope with code 503 is retryable); plain
+        // transport errors fall back to `http_client::Error::is_transient`.
+        let retryable = match provider_response.as_ref() {
+            Some(response) => response.is_retryable(),
+            None => matches!(error, VectorStoreError::Http(inner) if inner.is_transient()),
         };
         Self::of(kind, retryable, error, provider_response)
     }
@@ -997,6 +1165,7 @@ const _: fn() = || {
     fn assert_wire<T: Send + Sync + 'static + Serialize + serde::de::DeserializeOwned>() {}
     assert_wire::<ErrorReport>();
     assert_wire::<ErrorKind>();
+    assert_wire::<FailureClass>();
 };
 
 #[cfg(test)]

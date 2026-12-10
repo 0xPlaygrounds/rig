@@ -23,7 +23,7 @@ use super::editor::{Editor, MainEditor};
 use super::jsonl::{self, Kept};
 use super::keys::KeyPress;
 use super::pane::{PaneState, TranscriptPane, TranscriptSource};
-use super::selection::Selection;
+use super::selection::{ClickStreak, Selection, Surfaces};
 use rig_ecs::agent::{Agent, AgentId, Conversation, Notice, NoticeLevel};
 use rig_ecs::inbox::Recalled;
 use rig_ecs::model::Connection;
@@ -72,6 +72,9 @@ pub(crate) struct TuiView {
     pub(crate) inline: Vec<Entity>,
     /// What the mouse dragged over, until the next click, key or scroll.
     pub(crate) selection: Option<Selection>,
+    pub(crate) click_streak: Option<ClickStreak>,
+    /// The last painted surfaces, used to identify where a press landed.
+    pub(crate) surfaces: Surfaces,
 }
 
 /// An item of a transcript, as plugins name it.
@@ -343,6 +346,29 @@ pub struct DrawnLine {
     pub starts: Vec<usize>,
 }
 
+/// Restores wrap gaps and leaves out the synthetic continuation indent.
+pub(crate) fn join_rows<'a>(
+    rows: Range<usize>,
+    source: impl Iterator<Item = (impl AsRef<str>, Option<&'a RowWrap>)>,
+) -> DrawnLine {
+    let mut text = String::new();
+    let mut starts = Vec::with_capacity(rows.len());
+    for (row, joint) in source {
+        let (gap, content) = unwrapped_row(row.as_ref(), joint);
+        text.push_str(gap);
+        starts.push(text.len());
+        text.push_str(content);
+    }
+    DrawnLine { rows, text, starts }
+}
+
+/// The dropped gap before `row` and its content without hanging indent.
+pub(crate) fn unwrapped_row<'a>(row: &'a str, joint: Option<&'a RowWrap>) -> (&'a str, &'a str) {
+    joint.map_or(("", row), |joint| {
+        (joint.gap.as_str(), row.get(joint.indent..).unwrap_or(row))
+    })
+}
+
 impl DrawnLine {
     /// The row of the transcript byte `at` of its text is drawn in.
     pub fn row_at(&self, at: usize) -> usize {
@@ -411,28 +437,12 @@ impl DrawnTranscript {
         let mut start = 0;
         let lines = self.rows.chunk_by(|_, next| next.continues.is_some());
         lines.map(move |rows| {
-            let mut text = String::new();
-            let mut starts = Vec::with_capacity(rows.len());
-            for row in rows {
-                match &row.continues {
-                    Some(joint) => {
-                        text.push_str(&joint.gap);
-                        starts.push(text.len());
-                        text.push_str(row.text.get(joint.indent..).unwrap_or(&row.text));
-                    }
-                    None => {
-                        starts.push(text.len());
-                        text.push_str(&row.text);
-                    }
-                }
-            }
-            let line = start..start + rows.len();
-            start = line.end;
-            DrawnLine {
-                rows: line,
-                text,
-                starts,
-            }
+            let range = start..start + rows.len();
+            start = range.end;
+            join_rows(
+                range,
+                rows.iter().map(|row| (&row.text, row.continues.as_ref())),
+            )
         })
     }
 
@@ -823,7 +833,7 @@ pub(crate) fn recall_messages(
     let Ok(mut input) = input.single_mut() else {
         return;
     };
-    if input.answering() {
+    if input.answering().is_some() {
         return;
     }
     let (now, later) = waiting

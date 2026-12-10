@@ -15,8 +15,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use rig_harness::commands::run_chosen;
 use rig_harness::prelude::*;
+use rig_harness::rig_ecs::commands::run_chosen;
 use rig_tools::fs::write_atomic;
 use rig_tools::{Edit, Shell, Write};
 use similar::{Algorithm, DiffTag, TextDiff, capture_diff_slices};

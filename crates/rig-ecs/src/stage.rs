@@ -61,7 +61,7 @@ use rig_core::effect::{
 };
 use rig_core::error::{ErrorKind, ErrorReport};
 use rig_core::serve::{DispatchContext, Recorder, Reply, cancelled};
-use rig_core::tool::{ToolResult, ToolResultContext};
+use rig_core::tool::{CancelReason, CancelScope, CancelToken, ToolResult, ToolResultContext};
 use rig_core::{millis, now_ms};
 use web_time::SystemTime;
 
@@ -72,7 +72,7 @@ use super::inbox::{Inboxes, Incoming, accept, carry_on_accepted, message_kind, s
 use super::requests::RequestOf;
 use super::restore::{Interrupted, answer_interrupted, mark_started, stop_restored};
 use super::session_log::{Drain, SessionLog, save_now};
-use super::tasks::{Running, Wake, finish};
+use super::tasks::{Running, Wake, drain_or_drop, finish};
 use super::tools::{
     CallHandler, Footprint, InReply, ToolRequest, ToolStart, ToolStarts, complete_calls,
     compute_footprints, refuse_calls,
@@ -447,6 +447,38 @@ impl Decision {
 #[derive(Component, Clone, Debug)]
 pub struct IfStopped(pub Outcome);
 
+/// The cancellation of an effect's work, on each effect Start runs with a
+/// handler, whose handler finds its [`CancelToken`] among its scopes, and
+/// on each open tool's call, whose work reads [`token`](Self::token). The
+/// kernel fires it before it drops the work: for the stop's
+/// [`CancelReason`] when a stop or a cancellation settles the effect or
+/// its stopped turn answers it, for [`CancelReason::ParentEnded`] when the
+/// effect it is a `ChildOf` settles ([`despawn_open_children`]) or its
+/// failed turn answers it, and for the exit's reason on every effect at
+/// exit. Work that holds a [`CleanupGuard`](rig_core::tool::CleanupGuard)
+/// then runs on as [`Draining`](super::tasks::Draining); other work is
+/// dropped at once. The work of an effect that settles answered otherwise,
+/// or superseded, is dropped without a cancel, so its guard grants no
+/// cleanup.
+#[derive(Component, Debug)]
+pub struct CallCancel(pub(crate) CancelScope);
+
+impl CallCancel {
+    /// A scope that wakes the loop when its work drops its last cleanup
+    /// guard.
+    pub(crate) fn new(wake: Option<&Wake>) -> Self {
+        match wake.cloned() {
+            Some(wake) => Self(CancelScope::notifying(move || wake.wake())),
+            None => Self(CancelScope::new()),
+        }
+    }
+
+    /// The token the effect's work observes.
+    pub fn token(&self) -> CancelToken {
+        self.0.token()
+    }
+}
+
 /// What a handler published beside its answer, on its effect once
 /// answered, and recorded with it: a tool's facts, such as rig-core's
 /// `FilesChanged` and `ExitStatus`, or a fact a layer of a model call's
@@ -571,7 +603,9 @@ pub fn follow_successor<M: Component>(
 /// When an effect settles, despawns its `ChildOf` children carrying `M`
 /// that are still open, such as a request a gate holds when a stop ends
 /// the call that made it: each is recorded as cancelled, which ends
-/// whatever held it. `app.add_observer(despawn_open_children::<TaskCall>)`.
+/// whatever held it. First each one's [`CallCancel`], and that of every
+/// open effect below it, fires for [`CancelReason::ParentEnded`].
+/// `app.add_observer(despawn_open_children::<TaskCall>)`.
 pub fn despawn_open_children<M: Component>(
     settled: On<Add<Settled>>,
     children: Query<&Children>,
@@ -580,7 +614,34 @@ pub fn despawn_open_children<M: Component>(
 ) {
     let children = children.get(settled.entity).into_iter().flatten();
     for &child in children.filter(|&&child| open.contains(child)) {
-        commands.entity(child).despawn();
+        commands.queue(move |world: &mut World| end_open(world, child));
+    }
+}
+
+/// Cancels the work of `child` and of every open effect below it for
+/// [`CancelReason::ParentEnded`], then despawns `child`, and with it those
+/// below, unless `child` settled since its parent did. Each entity is
+/// visited once, so `ChildOf` edges that loop end.
+fn end_open(world: &mut World, child: Entity) {
+    if world.get::<Settled>(child).is_some() {
+        return;
+    }
+    let mut seen = HashSet::new();
+    let mut below = vec![child];
+    while let Some(entity) = below.pop() {
+        if !seen.insert(entity) {
+            continue;
+        }
+        let Ok(effect) = world.get_entity(entity) else {
+            continue;
+        };
+        below.extend(effect.get::<Children>().into_iter().flatten().copied());
+        if effect.contains::<Effect>() && !effect.contains::<Settled>() {
+            stop_running(world, entity, Some(CancelReason::ParentEnded));
+        }
+    }
+    if let Ok(child) = world.get_entity_mut(child) {
+        child.despawn();
     }
 }
 
@@ -1320,11 +1381,13 @@ fn start(
             let wake_up = wake.clone();
             let consume = move |reply| stream_reply(reply, sender, wake_up);
             let handler = connection.handler.0.clone();
-            let work = effects.run(effect.id, origin, handler, kind, consume);
+            let cancel = CallCancel::new(Some(&wake));
+            let work = effects.run(effect.id, origin, handler, kind, cancel.token(), consume);
             let running = Running::finishing(model_pool(), &wake, work.instrument(span), answer);
             started.try_remove::<Adapted>().try_insert((
                 Started { at },
                 running,
+                cancel,
                 feed,
                 SentTo(connection),
             ));
@@ -1338,23 +1401,25 @@ fn start(
                 }),
                 _,
             ) => (handler.clone(), kind.clone()),
-            (_, Some(ToolRequest { call })) => match tools.start(call, item.handler, agent) {
-                ToolStart::Run(handler, kind) => (handler, kind),
-                ToolStart::Open(open, tool) => {
-                    commands.queue(move |world: &mut World| {
-                        if let Err(report) = open(world, tool, entity, Started { at })
-                            && let Ok(mut call) = world.get_entity_mut(entity)
-                        {
-                            call.insert_if_new(Outcome(Err(report)));
-                        }
-                    });
-                    continue;
+            (_, Some(ToolRequest { call })) => {
+                match tools.start(call, item.handler, agent, item.from_caller) {
+                    ToolStart::Run(handler, kind) => (handler, kind),
+                    ToolStart::Open(open, tool) => {
+                        commands.queue(move |world: &mut World| {
+                            if let Err(report) = open(world, tool, entity, Started { at })
+                                && let Ok(mut call) = world.get_entity_mut(entity)
+                            {
+                                call.insert_if_new(Outcome(Err(report)));
+                            }
+                        });
+                        continue;
+                    }
+                    ToolStart::Refused(report) => {
+                        started.try_insert_if_new(Outcome(Err(report)));
+                        continue;
+                    }
                 }
-                ToolStart::Refused(report) => {
-                    started.try_insert_if_new(Outcome(Err(report)));
-                    continue;
-                }
-            },
+            }
             _ => {
                 started.try_insert(Started { at });
                 continue;
@@ -1366,9 +1431,18 @@ fn start(
             }
             other => info_span!("effect", kind = other.name()),
         };
-        let work = effects.run(effect.id, origin, handler.0, kind, Reply::into_outcome);
+        let cancel = CallCancel::new(Some(&wake));
+        let token = cancel.token();
+        let work = effects.run(
+            effect.id,
+            origin,
+            handler.0,
+            kind,
+            token,
+            Reply::into_outcome,
+        );
         let running = Running::finishing(effect_pool(), &wake, work.instrument(span), answer);
-        started.try_insert((Started { at }, running));
+        started.try_insert((Started { at }, running, cancel));
     }
 }
 
@@ -1408,6 +1482,7 @@ struct StartItem {
     footprint: Option<&'static Footprint>,
     agent: Option<&'static ForAgent>,
     of: Option<&'static CallOf>,
+    from_caller: Has<crate::caller::CallerCall>,
 }
 
 /// Plugin effects run on the async compute pool, as tool calls do.
@@ -1449,21 +1524,52 @@ fn settle(
     settling.sort_unstable();
     for (_, entity) in settling {
         let superseded = world.get::<SupersededBy>(entity).is_some();
-        settle_now(world, entity, superseded.then_some(Disposition::Superseded));
+        settle_now(
+            world,
+            entity,
+            superseded.then_some(Disposition::Superseded),
+            None,
+        );
     }
     record_nested(world, live);
 }
 
 /// Settles `entity` now, its record's disposition overridden by
-/// `disposition`: a task still running is dropped, which cancels it, it is
-/// [`Settled`], and its record is written.
-fn settle_now(world: &mut World, entity: Entity, disposition: Option<Disposition>) {
+/// `disposition`: its work is stopped ([`stop_running`]) for `reason`, it
+/// is [`Settled`], and its record is written.
+fn settle_now(
+    world: &mut World,
+    entity: Entity,
+    disposition: Option<Disposition>,
+    reason: Option<CancelReason>,
+) {
     let record = assemble(world, entity, disposition);
+    stop_running(world, entity, reason);
     if let Ok(mut effect) = world.get_entity_mut(entity) {
-        effect.remove::<Running>().insert(Settled);
+        effect.insert(Settled);
     }
     if let Some(record) = record {
         world.write_message(EffectRecorded(record));
+    }
+}
+
+/// Fires `entity`'s [`CallCancel`] for `reason`, if any, then takes its
+/// running task: dropped at once, which cancels it, unless the cancel
+/// fired and the work holds a cleanup guard, when it drains instead
+/// ([`drain_or_drop`]).
+pub(crate) fn stop_running(world: &mut World, entity: Entity, reason: Option<CancelReason>) {
+    let Ok(mut effect) = world.get_entity_mut(entity) else {
+        return;
+    };
+    let running = effect.take::<Running>();
+    let agent = effect.get::<ForAgent>().map(|agent| agent.0);
+    let scope = reason.and_then(|reason| {
+        let scope = effect.get::<CallCancel>()?.0.clone();
+        scope.cancel(reason);
+        Some(scope)
+    });
+    if let (Some(running), Some(scope)) = (running, scope) {
+        drain_or_drop(world, agent, running, scope);
     }
 }
 
@@ -1477,8 +1583,8 @@ pub(crate) fn release(commands: &mut Commands, holds: Option<&Holds>) {
 /// Settles `entity` at once, cancelled, if it is an unsettled effect, such
 /// as a call of a turn being interrupted: whatever holds it is despawned,
 /// it is answered with its [`IfStopped`], else `why`, unless it has an
-/// answer, its task is cancelled, and its record is written.
-pub(crate) fn cancel(world: &mut World, entity: Entity, why: &str) {
+/// answer, its work is cancelled for `reason`, and its record is written.
+pub(crate) fn cancel(world: &mut World, entity: Entity, why: &str, reason: CancelReason) {
     let unsettled = world
         .get_entity(entity)
         .is_ok_and(|effect| effect.contains::<Effect>() && !effect.contains::<Settled>());
@@ -1498,7 +1604,7 @@ pub(crate) fn cancel(world: &mut World, entity: Entity, why: &str) {
         };
         effect.insert(stopped);
     }
-    settle_now(world, entity, Some(Disposition::Cancelled));
+    settle_now(world, entity, Some(Disposition::Cancelled), Some(reason));
 }
 
 /// Writes the resolved records that belong to no unsettled effect: the
@@ -1637,3 +1743,6 @@ fn scope_of(world: &World, entity: Entity) -> Option<Arc<str>> {
         .get::<AgentId>(agent)
         .map(|id| Arc::from(id.0.as_str()))
 }
+
+#[cfg(test)]
+mod tests;

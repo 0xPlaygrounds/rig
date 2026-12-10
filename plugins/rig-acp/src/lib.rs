@@ -69,15 +69,9 @@ pub struct AcpPlugin;
 #[cfg(not(target_family = "wasm"))]
 impl Plugin for AcpPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<McpCorePlugin>() {
-            app.add_plugins(McpCorePlugin);
-        }
-        if !app.is_plugin_added::<RunPlugin>() {
-            app.add_plugins(RunPlugin);
-        }
-        if !app.is_plugin_added::<FirstPickPlugin>() {
-            app.add_plugins(FirstPickPlugin);
-        }
+        app.ensure_plugin(McpCorePlugin);
+        app.ensure_plugin(RunPlugin);
+        app.ensure_plugin(FirstPickPlugin);
         app.add_front(Front::new("acp").sessionless().on_command(
             "acp",
             "",

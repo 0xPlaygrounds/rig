@@ -8,7 +8,9 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use bevy_ecs::change_detection::Tick;
+use bevy_ecs::entity_disabling::Disabled;
 use bevy_ecs::prelude::*;
+use bevy_ecs::query::Allow;
 use bevy_ecs::schedule::ScheduleLabel;
 use bevy_ecs::system::{SystemChangeTick, SystemParam};
 use crossterm::cursor::MoveTo;
@@ -23,6 +25,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::complete::Completion;
 use super::editor::{Caret, Editor};
+use super::hints::KeyHint;
 use super::input::InputContext;
 use super::keys::KeyFocus;
 use super::pane::{PaneState, TranscriptPane};
@@ -35,6 +38,7 @@ use super::pick::{
 use super::renderers::{
     CallState, LookLine, Place, Renderers, ToolRender, UNNAMED_HOLD, reasoning_lines, reply_lines,
 };
+use super::selection::{Selection, SurfaceId, Surfaces};
 use super::status::{AppStatus, StatusItems, StatusLine};
 use super::terminal::{CopyToClipboard, Tui, TuiTestScreen};
 use super::theme::Theme;
@@ -92,6 +96,7 @@ pub(crate) fn needs_redraw(
             Changed<Calls>,
             Changed<StatusItems>,
             Changed<TuiPanel>,
+            Changed<KeyHint>,
         )>,
     >,
     widgets: Query<
@@ -169,11 +174,34 @@ pub(crate) fn redraw_on_remove(
             TranscriptPane,
             Editor,
             PickerInput,
+            KeyHint,
         )>,
     >,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     redraw.write(RequestRedraw);
+}
+
+/// Redraws when a [`KeyHint`] is disabled at runtime.
+pub(crate) fn redraw_on_hint_disabled(
+    event: On<Add<Disabled>>,
+    hints: Query<(), (With<KeyHint>, Allow<Disabled>)>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if hints.contains(event.entity) {
+        redraw.write(RequestRedraw);
+    }
+}
+
+/// Redraws when a [`KeyHint`] is re-enabled at runtime.
+pub(crate) fn redraw_on_hint_enabled(
+    event: On<Remove<Disabled>>,
+    hints: Query<(), (With<KeyHint>, Allow<Disabled>)>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if hints.contains(event.entity) {
+        redraw.write(RequestRedraw);
+    }
 }
 
 /// Whether [`layout`] laid out a frame that [`render`] did not draw yet.
@@ -349,7 +377,6 @@ impl CallStates<'_, '_> {
 
 /// An agent, as its transcript draws it.
 pub(crate) struct ShownConversation<'a> {
-    pub(crate) entity: Entity,
     /// Its id; `None` for a conversation no agent of this app holds,
     /// which shows no notices.
     pub(crate) id: Option<&'a AgentId>,
@@ -378,11 +405,10 @@ pub(crate) struct ShownConversation<'a> {
 }
 
 impl<'a> ShownConversation<'a> {
-    /// `conversation`, which no agent of this app holds, drawn as
-    /// `entity`'s: no live parts, no notices.
-    pub(crate) fn value(conversation: &'a conversation::Conversation, entity: Entity) -> Self {
+    /// `conversation`, which no agent of this app holds: no live parts, no
+    /// notices.
+    pub(crate) fn value(conversation: &'a conversation::Conversation) -> Self {
         Self {
-            entity,
             id: None,
             forked_from: None,
             conversation,
@@ -465,8 +491,8 @@ pub(crate) enum Showing<'v> {
     /// This agent, live; its conversation changed since the last frame or
     /// not.
     Agent(Entity, bool),
-    /// A conversation no agent holds, in this pane; changed or not.
-    Value(&'v conversation::Conversation, Entity, bool),
+    /// A conversation no agent holds; changed or not.
+    Value(&'v conversation::Conversation, bool),
     /// No agent: the notices about every agent.
     Nothing,
 }
@@ -496,8 +522,8 @@ pub(crate) fn lay_out_rendered(
         let from = state.0.get(world).ok()?;
         let shown = match *showing {
             Showing::Agent(agent, changed) => from.agent(agent, changed),
-            Showing::Value(conversation, pane, changed) => {
-                let mut value = ShownConversation::value(conversation, pane);
+            Showing::Value(conversation, changed) => {
+                let mut value = ShownConversation::value(conversation);
                 value.changed = changed;
                 Some(value)
             }
@@ -576,7 +602,6 @@ impl LayoutSources<'_, '_> {
         let forked_from = self.forks.get(entity).ok();
         let live = self.live_calls();
         Some(ShownConversation {
-            entity,
             id: Some(id),
             conversation,
             replaced,
@@ -638,6 +663,8 @@ pub(crate) fn lay_out_transcript(
     let wrap_width = usize::from(width.max(1));
     let mut parts = Vec::new();
     let Some(shown) = shown else {
+        // Rows kept from a conversation are not its rows once it is back.
+        transcript.clear();
         let (mut extra, mut marks) = (Vec::new(), Marks::new());
         let notices = notices.numbered();
         for notice in notices.filter(|(_, notice)| notice.is_for_every_agent()) {
@@ -731,7 +758,7 @@ pub(crate) fn lay_out_transcript(
             at.push(aside);
         }
     }
-    transcript.update(shown.entity, &entries, shown.changed, &look, width);
+    transcript.update(&entries, shown.changed, &look, width);
     renderers.at(Place::default());
     let mut after = after.into_iter().zip(asides_after);
     for index in 0..=count {
@@ -1042,7 +1069,11 @@ pub(crate) fn render(
     mut view: ResMut<TuiView>,
     (state, focus, choices): (Res<InputContext>, Res<KeyFocus>, Choices),
     mut frame_layout: ResMut<FrameLayout>,
-    (panels, carets): (Query<(Entity, &TuiPanel, &PanelCanvas)>, Query<&Caret>),
+    (panels, carets, panes): (
+        Query<(Entity, &TuiPanel, &PanelCanvas)>,
+        Query<&Caret>,
+        Query<&PaneState, With<TranscriptPane>>,
+    ),
     (spawns, ticks): (PanelSpawns, SystemChangeTick),
     mut showing: Query<(Entity, &mut PickerInput, Option<&PickPreview>)>,
     (mut repaints, mut copies): (MessageReader<RedrawArea>, MessageWriter<CopyToClipboard>),
@@ -1074,39 +1105,36 @@ pub(crate) fn render(
     let (under, over_picker): (Vec<_>, Vec<_>) = panels
         .into_iter()
         .partition(|(_, panel, _)| layer(panel) < 3);
-    let edit = showing
-        .iter()
-        .find(|(_, c, _)| c.in_input())
-        .and_then(|(e, ..)| choices.shown(e));
+    // The question the editor with the keys holds the answer to.
+    let edit = state.answering().and_then(|ask| choices.shown(ask));
     let cursor = carets
         .iter()
         .find_map(|caret| caret.0)
         .map(|at| MoveTo(at.x, at.y));
-    // Copying it once is drawing's own bookkeeping, not a change to redraw for.
-    let selection = view.bypass_change_detection().selection.as_mut();
-    let released = selection.is_some_and(|selection| {
-        let pending = selection.phase == super::selection::Drag::CopyPending;
-        if pending {
-            selection.phase = super::selection::Drag::Done(None);
-        }
-        pending
-    });
-    let mut copied = None;
+    let pending = matches!(view.selection, Some(Selection::CopyPending(_)));
+    let mut released = None;
     let mut areas = TuiFrame::default();
+    let mut surfaces = Surfaces::default();
     let draw_frame = |frame: &mut Frame| {
         let screen = frame.area();
         let mut overlays = Vec::new();
         let mut drawn = Vec::new();
-        let mut copy =
-            |frame: &mut Frame, (entity, panel, canvas): &(Entity, &TuiPanel, &PanelCanvas)| {
-                canvas.copy_to(frame.buffer_mut());
-                drawn.push((*entity, canvas.area()));
-                if layer(panel) > 0 {
-                    overlays.push(canvas.area());
-                }
-            };
+        surfaces.0.push((SurfaceId::Screen, screen));
+        let mut copy = |frame: &mut Frame,
+                        (entity, panel, canvas): &(Entity, &TuiPanel, &PanelCanvas),
+                        surfaces: &mut Surfaces| {
+            canvas.copy_to(frame.buffer_mut());
+            drawn.push((*entity, canvas.area()));
+            surfaces.0.push((
+                SurfaceId::Panel(*entity),
+                canvas.area().intersection(screen),
+            ));
+            if layer(panel) > 0 {
+                overlays.push(canvas.area());
+            }
+        };
         for panel in &under {
-            copy(frame, panel);
+            copy(frame, panel, &mut surfaces);
         }
         let body = edit.as_ref().zip(keyed);
         let body = body.and_then(|(edit, at)| draw_body(frame, &theme, edit.body, at));
@@ -1117,17 +1145,27 @@ pub(crate) fn render(
             Some((choices.shown(picker)?, choosing, preview))
         });
         let mut over = body.into_iter().collect::<Vec<_>>();
+        surfaces
+            .0
+            .extend(body.map(|area| (SurfaceId::Overlay(0), area)));
         match (shown, view.completion.open(), keyed) {
             (Some((shown, mut choosing, preview)), ..) => {
                 let preview = preview.zip(frame_layout.picker);
                 let choosing = choosing.bypass_change_detection();
-                over.push(draw_choice(frame, &theme, choosing, &shown, preview));
-                for panel in &over_picker {
-                    copy(frame, panel);
+                let area = draw_choice(frame, &theme, choosing, &shown, preview);
+                over.push(area);
+                surfaces.0.push((SurfaceId::Overlay(1), area));
+                if side_by_side(&shown, preview) {
+                    for panel in &over_picker {
+                        copy(frame, panel, &mut surfaces);
+                    }
                 }
             }
             (None, Some(completion), Some(at)) if focus.0.is_none() => {
-                over.extend(draw_completion(frame, &theme, completion, at));
+                if let Some(area) = draw_completion(frame, &theme, completion, at) {
+                    surfaces.0.push((SurfaceId::Overlay(2), area));
+                    over.push(area);
+                }
             }
             _ => {}
         }
@@ -1138,9 +1176,21 @@ pub(crate) fn render(
                     (Color::Reset, Color::Reset, Color::Reset);
             }
         }
-        if let Some(selection) = view.selection.filter(|drag| drag.from != drag.to) {
-            let text = selection.mark(frame.buffer_mut());
-            copied = released.then_some(text);
+        let pane = |entity: Option<Entity>| panes.get(entity?).ok();
+        let buffer = frame.buffer_mut();
+        match &view.selection {
+            Some(Selection::Dragging(drag)) | Some(Selection::CopyPending(drag)) => {
+                let hit = pane(surfaces.panel_at(drag.from));
+                let resolved = drag.resolve(buffer, &surfaces, hit);
+                if let Some(resolved) = &resolved {
+                    resolved.mark(buffer, &surfaces, hit);
+                }
+                if pending {
+                    released = resolved;
+                }
+            }
+            Some(Selection::Done(done)) => done.mark(buffer, &surfaces, pane(done.panel())),
+            None => {}
         }
         areas = TuiFrame {
             screen,
@@ -1175,18 +1225,20 @@ pub(crate) fn render(
         (None, None) => Ok(()),
     };
     drew.set_if_neq(areas);
-    // The status line, drawn already, says what was copied in the next
-    // frame, which this change to the view asks for.
-    if let Some(text) = copied.filter(|text| !text.is_empty()) {
-        if let Some(selection) = view.selection.as_mut() {
-            selection.phase = super::selection::Drag::Done(Some(text.lines().count()));
-        }
-        if let Some(wake) = wake.as_deref() {
-            wake.wake();
-        }
-        copies.write(CopyToClipboard(text));
-    }
     drawn?;
+    view.bypass_change_detection().surfaces = surfaces;
+    if pending {
+        if let Some(resolved) = released {
+            copies.write(CopyToClipboard(resolved.text.clone()));
+            // The status line has already drawn. Ask for the frame that shows the count.
+            view.selection = Some(Selection::Done(resolved));
+            if let Some(wake) = wake.as_deref() {
+                wake.wake();
+            }
+        } else {
+            view.bypass_change_detection().selection = None;
+        }
+    }
     Ok(())
 }
 
@@ -1313,6 +1365,10 @@ fn draw_completion(
 /// rest of its box.
 const LEAST_LIST: usize = 3;
 
+fn side_by_side(shown: &Listing<'_>, preview: Option<(&PickPreview, Rect)>) -> bool {
+    preview.is_some_and(|(_, at)| !shown.open_all || at.width >= 96)
+}
+
 /// The picker or question on a raised surface centred over the
 /// transcript, titled, its keys on its last row: its body,
 /// scrolled to `choosing.scroll` (kept within it), what is typed, then the
@@ -1330,13 +1386,15 @@ fn draw_choice(
     let area = frame.area();
     // With a preview, the list takes the left of its area, the preview the
     // right: text drawn here, a conversation by its pane.
-    let boxed = preview.map(|(preview, at)| {
-        let [columns, keys] =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(at);
-        let [list, beside] =
-            Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(columns);
-        (at, list, preview, beside, keys)
-    });
+    let boxed = preview
+        .filter(|_| side_by_side(shown, preview))
+        .map(|(preview, at)| {
+            let [columns, keys] =
+                Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(at);
+            let [list, beside] =
+                Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(columns);
+            (at, list, preview, beside, keys)
+        });
     let width = boxed.map_or(area.width.saturating_mul(4) / 5, |(_, list, ..)| list.width);
     let more = shown.more(choosing);
     let body = wrap_all(

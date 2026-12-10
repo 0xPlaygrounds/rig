@@ -41,9 +41,7 @@ impl Plugin for SafetyJudgePlugin {
             });
             app.insert_resource(config);
         }
-        if !app.is_plugin_added::<ClockPlugin>() {
-            app.add_plugins(ClockPlugin);
-        }
+        app.ensure_plugin(ClockPlugin);
         app.init_resource::<ProjectRoot>()
             .init_resource::<JudgeSwitch>()
             .init_resource::<JudgeLog>()

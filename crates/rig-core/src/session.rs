@@ -1,12 +1,15 @@
 //! Sessions: the one shape every model call runs on. A [`Machine`] is the
 //! state of a session: stepped with one [`Input`] and the time, it writes
 //! its events into a [`Tx`], and does no I/O, reads no clock and takes no
-//! lock. A [`Session`] is the only I/O: it polls the link a transport opens
+//! lock. A [`LinkSession`] is the only I/O: it polls the link a transport opens
 //! and a [`Clock`]'s timer, and steps the machine with what came. A plain
 //! HTTP call is the session whose request went with the dial: its
 //! machine takes no command and sends no frame. The rules that span calls
 //! (loss, order, the lane lifecycle, close and drop, the turn) follow the
 //! example: they are the crate's `CONTRACT.md`, kept in that one file.
+//!
+//! `LinkSession<M>` is the low-level wire session for one link driven by a
+//! [`Machine`], unrelated to `rig_memory::Session` or [`crate::conversation::Conversation`].
 //!
 //! ```
 //! use rig_core::session::Tx;
@@ -368,7 +371,7 @@ impl<P: Protocol, E> Tx<P, E> {
     /// [module's contract](self#how-a-session-ends-one-state-table): from
     /// the one after this step when it has one, from the next
     /// turn's for a command's step. A session that ended before it settled,
-    /// with its link kept, leaves it to [`Session::close`]. The table says what follows from
+    /// with its link kept, leaves it to [`LinkSession::close`]. The table says what follows from
     /// not reading.
     pub fn close(&mut self, close: Option<Close>) {
         self.close.ask(close);
@@ -478,7 +481,7 @@ pub trait Machine {
 
 /// Where a session reads the time. "Since the session began" means since
 /// this clock's zero: the session has no other, and the owner gives
-/// [`Session::command`] a time on the same clock. A test's clock moves only
+/// [`LinkSession::command`] a time on the same clock. A test's clock moves only
 /// when the test moves it.
 pub trait Clock {
     /// The time since the session began.
@@ -506,7 +509,7 @@ impl Clock for web_time::Instant {
 /// How a session ends, what each of its calls hands over and what a later
 /// [`close`](Self::close) gives are the ending table of the
 /// [module's contract](self#how-a-session-ends-one-state-table).
-pub struct Session<M: Machine> {
+pub struct LinkSession<M: Machine> {
     pub(crate) machine: M,
     pub(crate) tx: Tx<M::Link, M::Event>,
     phase: Phase<Real<M>>,
@@ -536,7 +539,7 @@ enum Done {
     Closed(Poll<Result<Settled, ProviderError>>),
 }
 
-impl<M: Machine> Session<M> {
+impl<M: Machine> LinkSession<M> {
     /// Over the link `opening` opens. Making it sends nothing: the first
     /// turn, or [`Self::close`], drives the link.
     /// The time is the clock's own, and runs while the link is still opening too.
@@ -559,7 +562,7 @@ impl<M: Machine> Session<M> {
     /// # use std::time::Duration;
     /// # use rig_core::driver::Opened;
     /// # use rig_core::link::{Datagrams, Ordered, Protocol, Sole};
-    /// # use rig_core::session::{Input, Machine, Session, Turn, Tx};
+    /// # use rig_core::session::{Input, Machine, LinkSession, Turn, Tx};
     /// # struct Wire;
     /// # impl Protocol for Wire {
     /// #     type Dial = (); type Up = (); type Down = (); type Lane = Sole; type Mode = Ordered;
@@ -574,14 +577,14 @@ impl<M: Machine> Session<M> {
     /// let ordered: Opened<(), (), Sole> =
     ///     Opened::duplex(futures::sink::drain().sink_map_err(|never| match never {}), futures::stream::pending());
     /// # use futures::SinkExt;
-    /// let _ = Session::from_opened(Talk, ordered);
+    /// let _ = LinkSession::from_opened(Talk, ordered);
     /// ```
     ///
     /// ```compile_fail,E0308
     /// # use std::time::Duration;
     /// # use rig_core::driver::Opened;
     /// # use rig_core::link::{Datagrams, Ordered, Protocol, Sole};
-    /// # use rig_core::session::{Input, Machine, Session, Turn, Tx};
+    /// # use rig_core::session::{Input, Machine, LinkSession, Turn, Tx};
     /// # struct Wire;
     /// # impl Protocol for Wire {
     /// #     type Dial = (); type Up = (); type Down = (); type Lane = Sole; type Mode = Datagrams;
@@ -596,7 +599,7 @@ impl<M: Machine> Session<M> {
     /// let ordered: Opened<(), (), Sole> =
     ///     Opened::duplex(futures::sink::drain().sink_map_err(|never| match never {}), futures::stream::pending());
     /// # use futures::SinkExt;
-    /// let _ = Session::from_opened(Talk, ordered);
+    /// let _ = LinkSession::from_opened(Talk, ordered);
     /// ```
     pub fn from_opened(
         machine: M,
@@ -613,7 +616,7 @@ impl<M: Machine> Session<M> {
     /// # use futures::SinkExt;
     /// # use rig_core::driver::{Exchange, Opened, Opening, Transport};
     /// # use rig_core::link::{Lane, Ordered, Protocol, Sole};
-    /// # use rig_core::session::{Input, Machine, Session, Turn, Tx};
+    /// # use rig_core::session::{Input, Machine, LinkSession, Turn, Tx};
     /// # use rig_core::wasm_compat::WasmCompatSend;
     /// /// A socket: it serves every protocol that needs no datagrams.
     /// #[derive(Clone)]
@@ -635,7 +638,7 @@ impl<M: Machine> Session<M> {
     /// #         Ok(std::ops::ControlFlow::Continue(()))
     /// #     }
     /// # }
-    /// let _ = Session::open(Talk, &Socket, ());
+    /// let _ = LinkSession::open(Talk, &Socket, ());
     /// ```
     ///
     /// ```compile_fail,E0277
@@ -643,7 +646,7 @@ impl<M: Machine> Session<M> {
     /// # use futures::SinkExt;
     /// # use rig_core::driver::{Exchange, Opened, Opening, Transport};
     /// # use rig_core::link::{Datagrams, Lane, Ordered, Protocol, Sole};
-    /// # use rig_core::session::{Input, Machine, Session, Turn, Tx};
+    /// # use rig_core::session::{Input, Machine, LinkSession, Turn, Tx};
     /// #[derive(Clone)]
     /// struct Socket;
     /// impl<P: Protocol<Mode = Ordered>> Transport<P> for Socket {
@@ -663,7 +666,7 @@ impl<M: Machine> Session<M> {
     /// #         Ok(std::ops::ControlFlow::Continue(()))
     /// #     }
     /// # }
-    /// let _ = Session::open(Talk, &Socket, ());
+    /// let _ = LinkSession::open(Talk, &Socket, ());
     /// ```
     pub fn open<T: Transport<M::Link>>(machine: M, edge: &T, dial: DialOf<M>) -> Self {
         Self::new(machine, edge.send(dial, Exchange::duplex()))
@@ -868,7 +871,7 @@ impl<M: Machine> Session<M> {
     /// # use std::time::Duration;
     /// # use rig_core::driver::Opening;
     /// # use rig_core::link::{Ordered, Protocol, Sole};
-    /// # use rig_core::session::{Input, Machine, Session, Turn, Tx};
+    /// # use rig_core::session::{Input, Machine, LinkSession, Turn, Tx};
     /// struct Wire;
     /// impl Protocol for Wire {
     ///     type Dial = ();
@@ -888,7 +891,7 @@ impl<M: Machine> Session<M> {
     ///     }
     /// }
     /// let clock = web_time::Instant::now();
-    /// let mut session = Session::new(Talk, Opening::failed(rig_core::ProviderError::Truncated));
+    /// let mut session = LinkSession::new(Talk, Opening::failed(rig_core::ProviderError::Truncated));
     /// let closing = session.close(&clock);
     /// let _ = session.command(Duration::ZERO, ());
     /// ```

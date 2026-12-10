@@ -158,6 +158,7 @@ async fn appends<S: AsyncStore + ?Sized>(a: &S, b: &S) -> Result<(), Violation> 
     let check = "an empty append at 0 starts an empty log";
     wrote(check, a.append_log_async("empty", 0, b"").await)?;
     reads(check, b.read_log_async("empty").await, b"")?;
+    lists("an empty log is listed", b.logs_async().await, "empty")?;
     wrote(check, b.append_log_async("empty", 0, b"after\n").await)?;
     wrote(check, a.append_log_async("empty", 6, b"").await)?;
     reads(check, a.read_log_async("empty").await, b"after\n")
@@ -191,6 +192,16 @@ async fn replaces<S: AsyncStore + ?Sized>(a: &S, b: &S) -> Result<(), Violation>
     reads(check, b.read_log_async("started").await, b"fresh\n")
 }
 
+fn lists(check: &'static str, names: io::Result<Vec<String>>, name: &str) -> Result<(), Violation> {
+    ensure(
+        names
+            .as_ref()
+            .is_ok_and(|names| names.iter().any(|listed| listed == name)),
+        check,
+        || format!("expected {name:?} in {names:?}"),
+    )
+}
+
 /// A file write replaces the whole file, under a nested name too.
 async fn files<S: AsyncStore + ?Sized>(a: &S, b: &S) -> Result<(), Violation> {
     let check = "a file write replaces the whole file";
@@ -201,6 +212,26 @@ async fn files<S: AsyncStore + ?Sized>(a: &S, b: &S) -> Result<(), Violation> {
     reads(check, a.read_file_async(name).await, b"short")?;
     wrote(check, a.write_file_async("top", b"").await)?;
     reads(check, b.read_file_async("top").await, b"")?;
+    lists("written files are listed", b.files_async().await, name)?;
+    let name = "plugins/append";
+    let check = "file append creates and extends a file with verbatim bytes";
+    wrote(check, a.append_file_async(name, b"first\0\xff").await)?;
+    reads(check, b.read_file_async(name).await, b"first\0\xff")?;
+    wrote(check, b.append_file_async(name, b"\0\xfe").await)?;
+    reads(check, a.read_file_async(name).await, b"first\0\xff\0\xfe")?;
+    let check = "file removal is idempotent";
+    wrote(check, a.remove_file_async(name).await)?;
+    wrote(check, b.remove_file_async(name).await)?;
+    let read = a.read_file_async(name).await;
+    ensure(is_kind(&read, io::ErrorKind::NotFound), check, || {
+        format!("removed file read {read:?}")
+    })?;
+    let remaining = b.files_async().await;
+    ensure(
+        matches!(&remaining, Ok(found) if !found.iter().any(|it| it == name)),
+        check,
+        || format!("removed file `{name}` still listed in {remaining:?}"),
+    )?;
     let check = "a file and a log of one name are apart";
     let read = a.read_file_async("appends").await;
     ensure(is_kind(&read, io::ErrorKind::NotFound), check, || {
@@ -225,6 +256,14 @@ async fn names<S: AsyncStore + ?Sized>(a: &S) -> Result<(), Violation> {
         let write = a.write_file_async(name, b"x").await;
         ensure(is_kind(&write, io::ErrorKind::InvalidInput), check, || {
             format!("write_file_async({name:?}) gave {write:?}")
+        })?;
+        let append = a.append_file_async(name, b"x").await;
+        ensure(is_kind(&append, io::ErrorKind::InvalidInput), check, || {
+            format!("append_file_async({name:?}) gave {append:?}")
+        })?;
+        let remove = a.remove_file_async(name).await;
+        ensure(is_kind(&remove, io::ErrorKind::InvalidInput), check, || {
+            format!("remove_file_async({name:?}) gave {remove:?}")
         })?;
     }
     for name in ["", "..", "../up", "/root", "a\\b", "nested/log"] {

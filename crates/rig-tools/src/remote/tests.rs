@@ -1327,3 +1327,118 @@ fn a_git_listing_there_holds_only_files_there() {
     assert_eq!(listed.ok(), Some(vec![root.join("kept.rs")]));
     assert!(broken.is_err(), "{broken:?}");
 }
+
+/// A batch read whose answer ends inside a file fails that file and every
+/// one after it: the bytes that came are the file's, so a line of them
+/// that reads as `m` does not say the next file is missing.
+#[test]
+fn a_batch_read_cut_inside_a_file_takes_no_bytes_for_the_next_files_line() {
+    let cut = Remote::new("cut", ["sh", "-c", "printf '9\\nm\\n'"], Launcher::default);
+    assert!(cut.is_ok());
+    let Ok(cut) = cut else {
+        return;
+    };
+    let read = cut.read_files(&[PathBuf::from("/a"), PathBuf::from("/b")], 1024);
+    let failed = |file: &crate::workspace::Observation<Vec<u8>>| {
+        matches!(file, crate::workspace::Observation::Failed(_))
+    };
+    assert_eq!(read.iter().map(failed).collect::<Vec<_>>(), [true, true]);
+}
+
+/// A remote host with neither `sha256sum` nor `shasum` refuses a guarded
+/// `write_if` with `ErrorKind::Unsupported` instead of returning equal bytes
+/// or writing unguarded.
+#[cfg(unix)]
+#[test]
+fn a_remote_without_hash_tools_refuses_guarded_write_as_unsupported() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("rig-tools-nohash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bin = dir.join("bin");
+    let _ = std::fs::create_dir_all(&bin);
+    for tool in ["sha256sum", "shasum"] {
+        let stub = bin.join(tool);
+        let _ = std::fs::write(&stub, "#!/bin/sh\nexit 127\n");
+        let _ = std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755));
+    }
+    let path = dir.join("file.txt");
+    let _ = std::fs::write(&path, "original\n");
+    let wrap = format!("PATH='{}':\"$PATH\" eval \"$1\"", bin.display());
+    let remote = Remote::new("nohash", ["sh", "-c", &wrap, "--"], Launcher::default);
+    assert!(remote.is_ok());
+    let Ok(remote) = remote else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    let held = rig_core::tool::content_hash(b"original\n");
+    let res = remote.write_if(&path, b"updated\n", Some(&held));
+    let on_disk = std::fs::read_to_string(&path).ok();
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".rig-write."))
+        .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        res.as_ref()
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::Unsupported),
+        "{res:?}"
+    );
+    assert_eq!(on_disk.as_deref(), Some("original\n"));
+    assert!(leftovers.is_empty(), "temp files leaked: {leftovers:?}");
+}
+
+/// If the target file disappears after staging the temp file and before the
+/// second hash check, `write_if` removes the `.rig-write.*` temp file and
+/// reports `NotFound` rather than leaking it or reporting `Unsupported`.
+#[cfg(unix)]
+#[test]
+fn a_remote_write_cleans_up_temp_file_when_target_vanishes_before_recheck() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("rig-tools-vanish-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bin = dir.join("bin");
+    let _ = std::fs::create_dir_all(&bin);
+    let path = dir.join("file.txt");
+    let _ = std::fs::write(&path, "original\n");
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let cp_stub = bin.join("cp");
+    let _ = std::fs::write(
+        &cp_stub,
+        format!(
+            "#!/bin/sh\nPATH='{}' cp \"$@\" && rm -f '{}'\n",
+            orig_path.replace('\'', "'\\''"),
+            path.display().to_string().replace('\'', "'\\''"),
+        ),
+    );
+    let _ = std::fs::set_permissions(&cp_stub, std::fs::Permissions::from_mode(0o755));
+    let wrap = format!("PATH='{}':\"$PATH\" eval \"$1\"", bin.display());
+    let remote = Remote::new("vanish", ["sh", "-c", &wrap, "--"], Launcher::default);
+    assert!(remote.is_ok());
+    let Ok(remote) = remote else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    let held = rig_core::tool::content_hash(b"original\n");
+    let res = remote.write_if(&path, b"updated\n", Some(&held));
+    let target_exists = path.exists();
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".rig-write."))
+        .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        res.as_ref()
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound),
+        "{res:?}"
+    );
+    assert!(!target_exists);
+    assert!(leftovers.is_empty(), "temp files leaked: {leftovers:?}");
+}

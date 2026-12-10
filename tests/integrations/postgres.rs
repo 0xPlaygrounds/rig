@@ -47,9 +47,81 @@ async fn session_store_keeps_the_contract() {
         PostgresSessionStore::open(pool().await.unwrap()),
         PostgresSessionStore::open(pool().await.unwrap()),
     );
-    rig_memory::conformance::check_store(&first.unwrap(), &second.unwrap())
+    let (first, second) = (first.unwrap(), second.unwrap());
+    rig_memory::conformance::check_store(&first, &second)
         .await
         .unwrap();
+
+    // Scoped sessions keep the contract, isolate sibling prefixes and LIKE
+    // metacharacters, stay hidden from unscoped listings, and reject NUL/slash.
+    use rig_memory::AsyncStore;
+    let s1_a = first.session("s1").unwrap();
+    let s1_b = second.session("s1").unwrap();
+    rig_memory::conformance::check_store(&s1_a, &s1_b)
+        .await
+        .unwrap();
+    let s10 = first.session("s10").unwrap();
+    let s_under = first.session("s_1").unwrap();
+    let s_pct = first.session("s%1").unwrap();
+    s10.append_log_async("only_s10", 0, b"10\n").await.unwrap();
+    s_under.write_file_async("f", b"under").await.unwrap();
+    s_pct.write_file_async("f", b"pct").await.unwrap();
+    assert!(
+        !s1_a
+            .logs_async()
+            .await
+            .unwrap()
+            .contains(&"only_s10".to_owned())
+    );
+    assert!(
+        !first
+            .logs_async()
+            .await
+            .unwrap()
+            .contains(&"only_s10".to_owned())
+    );
+    assert!(!first.files_async().await.unwrap().contains(&"f".to_owned()));
+    assert_eq!(s_under.read_file_async("f").await.unwrap(), b"under");
+    assert_eq!(s_pct.read_file_async("f").await.unwrap(), b"pct");
+    assert!(first.session("a\0b").is_err());
+    assert!(first.session("a/b").is_err());
+}
+
+/// Destroying one session removes its logs and files only (not one its
+/// `_` or `%` would match as a pattern), again succeeds, leaves no chunk a
+/// recreated log would read, and an unscoped store refuses.
+#[tokio::test]
+async fn session_store_destroys_one_session() {
+    use rig_memory::AsyncStore;
+    let container = start_container().await;
+    let host = container.get_host().await.unwrap().to_string();
+    let port = container.get_host_port_ipv4(POSTGRES_PORT).await.unwrap();
+    let db = PostgresSessionStore::open(connect_to_postgres(host, port).await)
+        .await
+        .unwrap();
+    let [a, a1, ax, percent, b] =
+        ["a_1", "a_1x", "ax1", "a%1", "b"].map(|id| db.session(id).unwrap());
+    for store in [&a, &a1, &ax, &percent, &b, &db] {
+        store.append_log_async("main", 0, b"x\n").await.unwrap();
+        store.write_file_async("meta.json", b"{}").await.unwrap();
+    }
+    a.destroy_async().await.unwrap();
+    a.destroy_async().await.unwrap();
+    assert!(a.logs_async().await.unwrap().is_empty());
+    assert!(a.files_async().await.unwrap().is_empty());
+    a.append_log_async("main", 0, b"new\n").await.unwrap();
+    assert_eq!(a.read_log_async("main").await.unwrap(), b"new\n");
+    for kept in [&a1, &ax, &percent, &b, &db] {
+        assert_eq!(kept.read_log_async("main").await.unwrap(), b"x\n");
+        assert_eq!(kept.read_file_async("meta.json").await.unwrap(), b"{}");
+    }
+    percent.destroy_async().await.unwrap();
+    assert!(percent.logs_async().await.unwrap().is_empty());
+    assert_eq!(ax.read_log_async("main").await.unwrap(), b"x\n");
+    assert_eq!(
+        db.destroy_async().await.unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
 }
 
 /// A store opened on a schema of its own makes its tables there, though

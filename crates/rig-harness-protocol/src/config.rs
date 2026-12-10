@@ -141,8 +141,9 @@ other windows reads.";
 Subagents add it.";
             off rig_basics::sessions::forks::ForksPlugin, "rig-basics",
                 "Forks and rewind", [], None,
-                "/fork and rewind (Alt+Up to an earlier message of yours, then Enter): a new agent \
-from the shown one, through the end or an earlier message. Adds the agent picker.";
+                "/tree (browse branches and /tree label), rewind (Alt+Up to an earlier message \
+of yours, then Enter), and /fork (extract an independent session). Adds the agent \
+picker.";
             on rig_basics::compaction::CompactionPlugin, "rig-basics",
                 "Compaction", [], None,
                 "Summarizing a conversation near the context window, and /compact.";
@@ -246,6 +247,11 @@ agents, messages them and waits on their reports. Adds the agent picker.";
             off rig_steel::SteelPlugin, "rig-steel", "Steel programs", [], None,
                 "The run_steel tool: one Scheme program that makes several tool calls and \
 branches on their results; with Subagents on, it also runs agents.";
+            off rig_rust_codemode::RustCodeModePlugin, "rig-rust-codemode", "Rust programs",
+                ["linux", "macos"], None,
+                "The run_rust tool: builds a Rust program with cargo and any crates.io crates and \
+runs it natively, unsandboxed, as shell runs a command; it calls Rig tools through the usual \
+gates.";
             off rig_basics::telemetry::effect_log::EffectLogPlugin, "rig-basics",
                 "Effect log", [], None,
                 "The effect log: every model call, tool call and message, as a record in the \
@@ -283,6 +289,16 @@ or memory, and rig's tools over MCP.";
                 "The watch tool and /watch: the agent says which files it waits on (one there, \
 gone, or holding a text) and is woken with a message when one changes, and every few minutes \
 while none does, until it says it is done.";
+            off rig_db_sessions::DbSessionsPlugin, "rig-db-sessions", "Database sessions",
+                [], None,
+                "Sessions kept in a SQLite file or a Postgres database, named with --session-db or \
+[db_sessions] in settings.toml (a password only through a secret, PGPASSWORD or ~/.pgpass). \
+Nothing changes until one is named.";
+            off rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin,
+                "rig-hidden-desktop-wayland", "rig-hidden-desktop-wayland", ["linux"], None,
+                "Hidden Wayland desktop: the desktop and screen tools and /desktop, running GUI \
+apps and disposable Firefox profiles on an isolated headless Wayland compositor (sway) with \
+persistent virtual input, inline PNG screenshots, isolated clipboard, and crash-safe teardown.";
         }
     };
 }

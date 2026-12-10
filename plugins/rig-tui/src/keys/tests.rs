@@ -7,7 +7,7 @@ use crate::tests::{Delivered, data, key_events, press, type_text, typed, view_ap
 use crate::view::TuiView;
 use crate::{CompletionSource, Placement, TuiPanel, TuiPlugin};
 use ratatui::layout::Constraint;
-use rig_harness::commands::{AppCommandsExt, CommandArgs};
+use rig_ecs::commands::{AppCommandsExt, CommandArgs};
 use rig_harness::prelude::*;
 
 /// What the test bindings heard: for each, whether it was a release.
@@ -313,4 +313,57 @@ fn an_empty_binding_is_refused_and_does_not_block_real_bindings() {
     app.world_mut().resource_mut::<KeyFocus>().0 = Some(panel);
     press(&mut app, "ctrl+g");
     assert_eq!(heard_count(&app), 1);
+}
+
+/// A key a picker takes ends a binding of several keys begun before the
+/// picker opened: its next key, pressed once the picker is closed, does
+/// not finish it.
+#[test]
+fn a_key_a_picker_takes_ends_a_sequence_begun_before_it() {
+    use rig_harness::pick::Picker;
+
+    let (mut app, _) = view_app();
+    app.init_resource::<Heard>();
+    let keys: Result<Keys, String> = "ctrl+x ctrl+e".parse();
+    let Ok(keys) = keys else {
+        return;
+    };
+    app.add_key_binding(KeyBinding::new(keys, "Edit in $EDITOR"), heard);
+    press(&mut app, "ctrl+x");
+    app.world_mut()
+        .spawn(Picker::new("Size").item("small", "").item("large", ""));
+    app.update();
+    press(&mut app, "down esc");
+    press(&mut app, "ctrl+e");
+    assert_eq!(heard_count(&app), 0);
+    press(&mut app, "ctrl+x ctrl+e");
+    assert_eq!(heard_count(&app), 1);
+}
+
+/// A paste a picker takes ends such a binding as its keys do.
+#[test]
+fn a_paste_a_picker_takes_ends_a_sequence_begun_before_it() {
+    use crossterm::event::Event;
+    use rig_harness::pick::Picker;
+
+    use crate::KeyInput;
+    use crate::tests::push;
+
+    let (mut app, _) = view_app();
+    app.init_resource::<Heard>();
+    let keys: Result<Keys, String> = "ctrl+x ctrl+e".parse();
+    let Ok(keys) = keys else {
+        return;
+    };
+    app.add_key_binding(KeyBinding::new(keys, "Edit in $EDITOR"), heard);
+    press(&mut app, "ctrl+x");
+    let sizes = Picker::new("Size").item("small", "").item("large", "");
+    let picker = app.world_mut().spawn(sizes).id();
+    app.update();
+    push(&mut app, KeyInput::Event(Event::Paste("lar".to_owned())));
+    app.update();
+    app.world_mut().entity_mut(picker).despawn();
+    app.update();
+    press(&mut app, "ctrl+e");
+    assert_eq!(heard_count(&app), 0);
 }

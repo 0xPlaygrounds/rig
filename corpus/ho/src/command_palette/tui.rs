@@ -5,7 +5,7 @@
 //! each time it changes. Up and Down (or Tab) select, Enter picks, and Esc
 //! (or Ctrl-P again) closes it.
 
-use rig_harness::commands::run_chosen;
+use rig_harness::rig_ecs::commands::run_chosen;
 use rig_tui::crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use rig_tui::ratatui::layout::Constraint;
 use rig_tui::ratatui::style::Style;

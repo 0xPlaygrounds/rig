@@ -591,7 +591,7 @@ fn turn_settled(
         TurnOutcome::Answered(message) => message
             .final_answer()
             .ok_or_else(|| "it gave no answer".to_owned()),
-        TurnOutcome::Failed(why) => Err(why.clone()),
+        TurnOutcome::Failed(why) => Err(why.to_string()),
         TurnOutcome::Stopped(stop) => Err(match stop.cause() {
             StopCause::User => "stopped".to_owned(),
             cause => cause.to_string(),

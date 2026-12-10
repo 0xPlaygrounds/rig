@@ -11,7 +11,7 @@ use rig_harness::main_agent::ShownAgent;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::hints::{self, Key, KeyHints, fit_keys};
+use super::hints::{self, HintOrder, Key, KeyHint, KeyHints, fit_keys};
 use super::input::InputContext;
 use super::keys::KeyFocus;
 use super::panel::PanelCanvas;
@@ -74,7 +74,11 @@ enum Mode {
     #[default]
     Composing,
     Browsing(usize, String, String),
-    Answering(String),
+    /// The answer to the question `ask`, the person's text kept as `draft`.
+    Answering {
+        ask: Entity,
+        draft: String,
+    },
 }
 
 /// Marks the editor the keys type into while no panel has the
@@ -183,14 +187,15 @@ impl Editor {
         std::mem::take(&mut self.text)
     }
 
-    /// Gives the input to a question answered in it, with its `initial`
-    /// answer, stashing the person's text (the draft behind a recalled prompt,
-    /// else the text). Until [`take_answer`](Self::take_answer) or
+    /// Gives the input to the question `ask` answered in it, with its
+    /// `initial` answer, stashing the person's text (the draft behind a
+    /// recalled prompt, else the text). Until
+    /// [`take_answer`](Self::take_answer) or
     /// [`drop_question`](Self::drop_question), nothing it drops is kept.
-    pub(crate) fn answer(&mut self, initial: impl Into<String>) {
+    pub(crate) fn answer(&mut self, ask: Entity, initial: impl Into<String>) {
         let draft = match std::mem::take(&mut self.mode) {
             Mode::Browsing(_, entry, draft) if entry == self.text => draft,
-            Mode::Answering(draft) => draft,
+            Mode::Answering { draft, .. } => draft,
             Mode::Browsing(_, _, draft) => {
                 self.keep(draft);
                 self.take()
@@ -198,12 +203,23 @@ impl Editor {
             Mode::Composing => self.take(),
         };
         self.show(newlines(initial.into()));
-        self.mode = Mode::Answering(draft);
+        self.mode = Mode::Answering { ask, draft };
     }
 
-    /// Whether it holds a question's answer.
-    pub(crate) fn answering(&self) -> bool {
-        matches!(self.mode, Mode::Answering(_))
+    /// The question whose answer it holds, if any.
+    pub(crate) fn answering(&self) -> Option<Entity> {
+        match self.mode {
+            Mode::Answering { ask, .. } => Some(ask),
+            Mode::Composing | Mode::Browsing(..) => None,
+        }
+    }
+
+    /// Hands the answer it holds to the question `to`, which took the place
+    /// of the one it was for.
+    pub(crate) fn answer_instead(&mut self, to: Entity) {
+        if let Mode::Answering { ask, .. } = &mut self.mode {
+            *ask = to;
+        }
     }
 
     /// Takes a question's answer out when the question closes and restores
@@ -218,7 +234,7 @@ impl Editor {
     /// For a question gone without closing: drops its answer and puts back
     /// the person's text taken out for it.
     pub(crate) fn drop_question(&mut self) {
-        if let Mode::Answering(draft) = &mut self.mode {
+        if let Mode::Answering { draft, .. } = &mut self.mode {
             let draft = std::mem::take(draft);
             self.mode = Mode::Composing;
             self.show(draft);
@@ -235,7 +251,7 @@ impl Editor {
     pub(crate) fn unsent(&self) -> &str {
         match &self.mode {
             Mode::Browsing(_, entry, draft) if *entry == self.text => draft,
-            Mode::Answering(draft) => draft,
+            Mode::Answering { draft, .. } => draft,
             Mode::Composing | Mode::Browsing(..) => &self.text,
         }
     }
@@ -269,7 +285,7 @@ impl Editor {
     /// Keeps `text` for the history as the newest, unless it is blank or an
     /// answer.
     fn keep(&mut self, text: String) {
-        if !self.answering() && !text.trim().is_empty() {
+        if self.answering().is_none() && !text.trim().is_empty() {
             self.kept.push((text, false));
         }
     }
@@ -490,7 +506,11 @@ impl Editor {
     /// Up, going first to the start of the first line if `to_start`. A
     /// question's answer is not a prompt, so Up stays in it.
     fn up_from(&mut self, history: &[String], to_start: bool) {
-        let history = if self.answering() { &[] } else { history };
+        let history = if self.answering().is_some() {
+            &[]
+        } else {
+            history
+        };
         let start = self.line_start();
         if self.walking() || (start == 0 && (self.cursor == 0 || !to_start)) {
             self.history_back(history);
@@ -535,7 +555,7 @@ impl Editor {
                 0 => return,
                 index => (index - 1, draft.clone()),
             },
-            Mode::Answering(_) => return,
+            Mode::Answering { .. } => return,
             Mode::Composing if history.is_empty() => return,
             Mode::Composing => (history.len() - 1, self.text.clone()),
         };
@@ -674,10 +694,10 @@ fn place(index: usize, text: &str, history: &[String]) -> usize {
 /// keep its cursor in sight. The one the keys type into is titled by the
 /// question it answers, if any, and while nothing is typed says over its
 /// text the question's keys, how to take the keys back from a panel, what
-/// the keys do with [`KeyHints`] on, or while it shows a prompt of the
-/// history, that Down goes back; it places the caret, unless a picker or a panel
-/// without an editor has the keys. An editor with a [`StatusLine`] draws
-/// it in its bottom row.
+/// the keys do with [`KeyHints`] on and then each [`KeyHint`], or while it
+/// shows a prompt of the history, that Down goes back; it places the caret,
+/// unless a picker or a panel without an editor has the keys. An editor with
+/// a [`StatusLine`] draws it in its bottom row.
 pub(crate) fn draw_editors(
     mut editors: Query<(
         Entity,
@@ -689,9 +709,11 @@ pub(crate) fn draw_editors(
     (state, choices, focus): (Res<InputContext>, Choices, Res<KeyFocus>),
     (shown, active): (Res<ShownAgent>, Query<(), With<ActiveTurn>>),
     (theme, status, key_hints): (Res<Theme>, StatusSources, Option<Res<KeyHints>>),
+    added: Query<(Entity, &KeyHint, Option<&HintOrder>)>,
 ) {
     let answering = state.answering().and_then(|ask| choices.shown(ask));
     let busy = shown.0.is_some_and(|agent| active.contains(agent));
+    let mut idle_keys: Option<Vec<Key>> = None;
     for (entity, editor, line, mut canvas, mut caret) in &mut editors {
         let caret = &mut caret.bypass_change_detection().0;
         *caret = None;
@@ -714,8 +736,9 @@ pub(crate) fn draw_editors(
                     ]
                 }
                 None if elsewhere => &[("A panel has the keys", 1), ("Esc gives them back", 2)],
-                None if key_hints.is_some() => hints::keys(busy),
-                None => &[],
+                None => idle_keys
+                    .get_or_insert_with(|| hints::row(key_hints.is_some(), busy, added.iter()))
+                    .as_slice(),
             };
             let keyed = !elsewhere && state.picking().is_none();
             if let Mode::Browsing(_, entry, draft) = &editor.mode

@@ -11,6 +11,9 @@
 //! a frame. [`ratatui`] and [`crossterm`] are re-exported so a plugin uses
 //! the same versions.
 //!
+//! Drag to copy text, double-click for a word, path or URL, triple-click
+//! for a logical line, or click four times for a nonblank transcript block.
+//!
 //! [`TuiPlugin`] is [`TuiViewPlugin`] plus [`DefaultScreenPlugin`];
 //! [`TuiPlugins`] adds it with the parts a user may leave out, such as
 //! the [`status`] line, the [`hints`], the terminal's title ([`title`])
@@ -28,9 +31,9 @@
 //!   blocks, asides, message text and decorations; [`BuildFailedLooks`].
 //! - **Status line:** [`StatusItems`], [`AppStatus`] ([`status`]); the
 //!   [`StatusLinePlugin`](status::StatusLinePlugin) draws it under the input.
-//! - **Keys:** [`KeyBinding`], [`KeyFocus`] ([`keys`]); [`PendingInput`]
-//!   in [`InputSystems::Filter`] for keys before any binding, with the
-//!   [`InputContext`].
+//! - **Keys:** [`KeyBinding`], [`KeyFocus`] ([`keys`]); [`KeyHint`] over
+//!   the input ([`hints`]); [`PendingInput`] in [`InputSystems::Filter`]
+//!   for keys before any binding, with the [`InputContext`].
 //! - **Input:** [`Editor`], [`MainInput`], [`PromptHistory`],
 //!   [`CompletionSource`].
 //! - **The terminal:** [`RunInTerminal`], [`TerminalWrite`],
@@ -73,11 +76,14 @@ use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::common_conditions::any_match_filter;
 use rig_ecs::stage::AgentLoop;
 use rig_harness::prelude::launcher::{BUILD_ORIGIN, Refused};
-use rig_harness::prelude::{Answerer, AppCliExt, AppKeepsExt, Front, RigHome, ShownAgent};
+use rig_harness::prelude::{
+    Answerer, AppCliExt, AppKeepsExt, AppPluginExt, Front, RigHome, ShownAgent,
+};
 
 pub use complete::{Candidate, Completion, CompletionKind, CompletionSource, CompletionTrigger};
 pub use crossterm;
 pub use editor::{Editor, MainEditor, MainInput};
+pub use hints::{AppKeyHintsExt, HintWhen, KeyHint};
 pub use history::{HistorySystems, PromptHistory, Sent};
 pub use input::{InputContext, InputSystems, KeyInput, PendingInput, TuiKeys};
 pub use keys::{
@@ -137,16 +143,11 @@ pub struct TuiPlugins;
 
 impl Plugin for TuiPlugins {
     fn build(&self, app: &mut App) {
-        fn add<P: Plugin + Default>(app: &mut App) {
-            if !app.is_plugin_added::<P>() {
-                app.add_plugins(P::default());
-            }
-        }
-        add::<TuiPlugin>(app);
-        add::<status::StatusLinePlugin>(app);
-        add::<hints::KeyHintsPlugin>(app);
-        add::<title::TerminalTitlePlugin>(app);
-        add::<sticky::StickyPromptPlugin>(app);
+        app.ensure_plugin(TuiPlugin)
+            .ensure_plugin(status::StatusLinePlugin)
+            .ensure_plugin(hints::KeyHintsPlugin)
+            .ensure_plugin(title::TerminalTitlePlugin)
+            .ensure_plugin(sticky::StickyPromptPlugin);
     }
 
     // Each part is added once, so it is no harm to add this again.
@@ -188,6 +189,7 @@ impl Plugin for TuiViewPlugin {
             .init_resource::<PromptHistory>()
             .init_resource::<TerminalFocus>()
             .init_resource::<PendingInput>()
+            .init_resource::<selection::ClickClock>()
             .init_resource::<InputContext>()
             .add_message::<RequestRedraw>()
             .add_message::<RedrawArea>()
@@ -269,6 +271,8 @@ pub fn add_view(app: &mut App) {
         .add_observer(clipboard::type_pasted)
         .add_observer(clipboard::warn_copy_missed)
         .add_observer(render::redraw_on_remove)
+        .add_observer(render::redraw_on_hint_disabled)
+        .add_observer(render::redraw_on_hint_enabled)
         .add_systems(
             Startup,
             (
@@ -297,6 +301,9 @@ pub fn add_view(app: &mut App) {
             (
                 input::note_input_context.before(InputSystems::Filter),
                 input::read_input.in_set(InputSystems::Dispatch),
+                // The next key of the frame acts on the list for what this
+                // one typed.
+                complete::follow_input.after(InputSystems::Dispatch),
             ),
         )
         .add_systems(
@@ -366,6 +373,13 @@ pub fn add_view(app: &mut App) {
         .add_systems(
             Last,
             view::keep_draft
+                .in_set(bevy_app::OnAppExitSystems)
+                .run_if(on_message::<AppExit>),
+        )
+        // One more try at the prompts a failed save left.
+        .add_systems(
+            Last,
+            history::save
                 .in_set(bevy_app::OnAppExitSystems)
                 .run_if(on_message::<AppExit>),
         )

@@ -2084,6 +2084,26 @@ fn a_failed_one_shot_run_ends_with_exit_last_naming_its_error() {
     }
 }
 
+#[test]
+fn only_the_print_front_reports_a_nonblank_initial_prompt() {
+    for (argument, piped, supplied) in [
+        ("", &b"Work on ENG-1\n"[..], true),
+        ("Work on ENG-1", &b""[..], true),
+        (" ", &b" \n"[..], false),
+    ] {
+        let model = MockCompletionModel::from_stream_turns([reply("Done.")]);
+        let (app, lines) = one_shot(argument, None, &model, true, |app| {
+            app.insert_resource(PipedIn(Box::new(piped)));
+        });
+        assert_eq!(app.world().contains_resource::<InitialPrompt>(), supplied);
+        let exit = lines.of("exit").first().cloned().unwrap_or_default();
+        assert_eq!(at(&exit, "code"), if supplied { 0 } else { 2 }, "{exit}");
+    }
+
+    let headless = started("A different front's prompt", None, |_, _| {});
+    assert!(!headless.world().contains_resource::<InitialPrompt>());
+}
+
 /// A run refused before it starts, as for what was piped in, says why in
 /// its `exit` line, where a driver such as `helper` reads it.
 #[test]
@@ -2596,7 +2616,9 @@ fn a_recovered_error_does_not_fail_a_later_settlement() {
 fn a_failed_turn_fails_the_run_whatever_turn_settles_with_it() {
     let (answered, failed, stopped) = (
         TurnEnd::of(&TurnOutcome::Answered(Message::assistant("done"))),
-        TurnEnd::of(&TurnOutcome::Failed("out of credit".to_owned())),
+        TurnEnd::of(&TurnOutcome::Failed(TurnFailure::final_failure(
+            "out of credit",
+        ))),
         TurnEnd::Stopped(None),
     );
     let failure = Some(Failure {
@@ -2616,6 +2638,19 @@ fn a_failed_turn_fails_the_run_whatever_turn_settles_with_it() {
         assert_eq!(run.settled().as_deref(), answer);
         assert_eq!(run.failed, fails);
     }
+}
+
+/// A failed turn's `turn_end` line says what its failure means; any other
+/// line has no such field.
+#[test]
+fn a_failed_turn_end_line_names_its_failure_class() {
+    let quota = TurnFailure::new(FailureClass::Final, "out of credit");
+    let failed = turn_end_fields(TurnEnd::of(&TurnOutcome::Failed(quota)), None, None);
+    assert_eq!(failed.get("failure_class"), Some(&json!("final")));
+    assert_eq!(failed.get("error"), Some(&json!("out of credit")));
+    let answered = TurnEnd::of(&TurnOutcome::Answered(Message::assistant("done")));
+    let answered = turn_end_fields(answered, None, None);
+    assert_eq!(answered.get("failure_class"), None);
 }
 
 #[test]
@@ -3033,4 +3068,50 @@ fn stopped_clears_pending_unanswered_and_keeps_pending_answer() {
     run.turn_ended(TurnEnd::Stopped(Some("interrupted".to_owned())));
     assert_eq!(run.settled().as_deref(), Some("done"));
     assert_eq!(run.failed, None);
+}
+
+/// A reader thread that dies before it reports refuses the run rather than
+/// reading as nothing piped in.
+#[test]
+fn a_reader_thread_that_dies_refuses_the_run() {
+    /// A reader whose thread unwinds on its first read.
+    struct Dying;
+    impl Read for Dying {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            std::panic::resume_unwind(Box::new("the reader died"))
+        }
+    }
+    let read = with_piped("Review", Dying, 64, Builder::new(), || false);
+    let stopped = Unpiped::Failed("the stdin reader stopped".to_owned());
+    assert_eq!(read, Err(stopped));
+}
+
+/// A turn that gave up on an overload ends its `turn_end` line naming the
+/// overload, not a final failure.
+#[test]
+fn a_turn_that_gave_up_on_an_overload_ends_its_line_as_one() {
+    let Ok(status) = rig_core::http_client::StatusCode::from_u16(529) else {
+        return;
+    };
+    let busy = rig_core::ProviderResponseError::new(
+        status,
+        r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+    );
+    let model = MockCompletionModel::from_stream_turns([vec![MockStreamEvent::Error(
+        rig_core::test_utils::MockError::ProviderResponse(busy),
+    )]]);
+    let (mut app, wakes, lines, input) = json_run(&model, false);
+    app.insert_resource(rig_ecs::retry::RetryPolicy {
+        max_retries: 0,
+        ..rig_ecs::retry::RetryPolicy::DEFAULT
+    });
+    send(
+        &input,
+        json!({ "v": VERSION, "type": "send", "text": "Go." }),
+    );
+    test_support::run_until(&mut app, &wakes, |_| !lines.of("turn_end").is_empty());
+    let ended = lines.of("turn_end");
+    let line = ended.first().cloned().unwrap_or_default();
+    assert_eq!(at(&line, "outcome"), &json!("failed"), "{line}");
+    assert_eq!(at(&line, "failure_class"), &json!("overloaded"), "{line}");
 }

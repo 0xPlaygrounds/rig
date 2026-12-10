@@ -42,7 +42,10 @@ With the `memory` feature, `SqliteSessionStore` keeps
 [rig-memory](../rig-memory) sessions in a SQLite database, so a conversation
 survives a restart and every process that opens the file shares it. It is a
 rig-memory `AsyncStore`: use it with `load_async` and `save_async`, or give it
-to an agent with `AgentBuilder::memory`.
+to an agent with `AgentBuilder::memory`. Use `store.session("my-session")?` to
+isolate a multi-agent session's logs and files in the same database. Existing
+unscoped keys are unchanged. Use `rig_memory::Replica` to attach the store to a
+rig-ecs world.
 
 ```toml
 [dependencies]

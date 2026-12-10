@@ -243,6 +243,42 @@ fn an_interrupt_ends_a_held_tool_call_of_a_program_and_its_hold() {
     );
 }
 
+/// The cancel token of each `wait` call, kept as it starts; the call stays
+/// open.
+#[derive(Resource, Default)]
+struct Waits(Vec<CancelToken>);
+
+fn wait(called: On<ToolCalled<NoArgs>>, cancels: Query<&CallCancel>, mut waits: ResMut<Waits>) {
+    waits
+        .0
+        .extend(cancels.get(called.call).map(CallCancel::token));
+}
+
+#[test]
+fn stopping_a_program_cancels_its_open_tool_call_as_its_parent_ended() {
+    let code = r#"(call-tool "wait")"#;
+    let model =
+        MockCompletionModel::from_stream_turns([calls("s1", RUN_STEEL, json!({ "code": code }))]);
+    let (mut app, wakes, agent) = app(&model);
+    let reads = ToolOptions {
+        footprint: Some(Touches::Reads(Scope::Anything)),
+    };
+    app.init_resource::<Waits>()
+        .add_open_tool("wait", "Wait.", reads, wait);
+    app.world_mut()
+        .trigger(Deliver::new(agent, "Wait.", DeliveryMode::Queue));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Waits>().0.is_empty()
+    });
+    let token = app.world().resource::<Waits>().0.first().cloned();
+    assert_eq!(token.as_ref().map(CancelToken::is_cancelled), Some(false));
+
+    app.world_mut().trigger(StopTurn::new(agent));
+    app.world_mut().flush();
+    let reason = token.as_ref().and_then(CancelToken::reason);
+    assert_eq!(reason, Some(CancelReason::ParentEnded));
+}
+
 #[test]
 fn a_program_never_gives_an_agent_a_tool_its_parent_lacks() {
     let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
@@ -315,7 +351,7 @@ fn a_queued_job_whose_call_was_stopped_does_nothing() {
         .next()
         .unwrap_or(Entity::PLACEHOLDER);
     let id = world.get::<AgentId>(agent).cloned().unwrap_or_default();
-    let harness = world.resource::<Harness>().within(call);
+    let harness = world.resource::<AgentCaller>().within(call);
     let author = Author::agent(id.0.clone(), None);
     let before = harness.send(id.clone(), "Sent before.".to_owned(), author.clone());
     let before = answered(&mut app, &wakes, before).and_then(Result::ok);
@@ -334,10 +370,10 @@ fn a_queued_job_whose_call_was_stopped_does_nothing() {
     assert!(!heard(app.world(), agent, text));
     // The receipt of what it sent before went with the call.
     assert!(before.is_some());
-    let unbound = app.world().resource::<Harness>().clone();
+    let unbound = app.world().resource::<AgentCaller>().clone();
     let reply = unbound.reply(before.unwrap_or(RequestId(String::new())));
     let reply = answered(&mut app, &wakes, reply);
-    let gone = matches!(&reply, Some(Err(why)) if why.starts_with("no request"));
+    let gone = matches!(&reply, Some(Err(CallerError::RequestNotFound(_))));
     assert!(gone, "{reply:?}");
 }
 
@@ -350,7 +386,7 @@ fn a_reply_read_after_a_compaction_still_arrives_and_only_once() {
         .get::<AgentId>(agent)
         .cloned()
         .unwrap_or_default();
-    let harness = app.world().resource::<Harness>().clone();
+    let harness = app.world().resource::<AgentCaller>().clone();
     let author = Author::agent(id.0.clone(), None);
     let sent = answered(
         &mut app,
@@ -410,6 +446,16 @@ fn ran_in(app: &mut App, wakes: &Receiver<()>, (agent, id): (Entity, &str), code
     result
         .map(|result| result.output().render())
         .unwrap_or_default()
+}
+
+/// A program cannot start a program-hosting tool, so code modes never nest.
+#[test]
+fn a_program_cannot_call_a_code_mode() {
+    let said = ran_with(
+        crate::Limits::default(),
+        &format!("(call-tool \"{RUN_STEEL}\")"),
+    );
+    assert!(said.contains("recursive code-mode"), "{said}");
 }
 
 /// A program's calls are limited by `[steel] max_calls`, and the refusal

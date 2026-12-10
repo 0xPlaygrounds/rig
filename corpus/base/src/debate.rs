@@ -377,7 +377,7 @@ fn step(
     };
     let answer = match outcome {
         TurnOutcome::Answered(message) => message.final_answer().ok_or("it gave no answer"),
-        TurnOutcome::Failed(why) => Err(why.as_str()),
+        TurnOutcome::Failed(why) => Err(why.why()),
         TurnOutcome::Stopped(_) => Err("it was stopped"),
     };
     let answer = match answer {

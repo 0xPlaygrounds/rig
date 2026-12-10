@@ -45,7 +45,7 @@ use crate::{RenderBatch, RenderSystems, TranscriptRender};
 const WIDTH: u16 = 80;
 
 fn place(scroll: &mut Scroll, counts: &[usize]) -> (usize, Below) {
-    scroll.place(counts, 10, WIDTH, None)
+    scroll.place(counts, 10, WIDTH, (None, None))
 }
 
 #[test]
@@ -94,19 +94,34 @@ fn a_view_scrolled_up_leaves_its_last_row_to_the_marker() {
 fn scrolling_back_to_the_bottom_follows_again() {
     let mut scroll = Scroll::default();
     scroll.up(10);
-    assert_eq!(scroll.place(&[50], 10, WIDTH, None), (30, Below::More));
+    assert_eq!(
+        scroll.place(&[50], 10, WIDTH, (None, None)),
+        (30, Below::More)
+    );
     scroll.down(4);
-    assert_eq!(scroll.place(&[60], 10, WIDTH, None), (34, Below::New));
+    assert_eq!(
+        scroll.place(&[60], 10, WIDTH, (None, None)),
+        (34, Below::New)
+    );
     scroll.down(100);
-    assert_eq!(scroll.place(&[60], 10, WIDTH, None), (50, Below::Nothing));
-    assert_eq!(scroll.place(&[70], 10, WIDTH, None), (60, Below::Nothing));
+    assert_eq!(
+        scroll.place(&[60], 10, WIDTH, (None, None)),
+        (50, Below::Nothing)
+    );
+    assert_eq!(
+        scroll.place(&[70], 10, WIDTH, (None, None)),
+        (60, Below::Nothing)
+    );
 }
 
 #[test]
 fn scrolling_up_stops_at_the_top() {
     let mut scroll = Scroll::default();
     scroll.up(100);
-    assert_eq!(scroll.place(&[50], 10, WIDTH, None), (0, Below::More));
+    assert_eq!(
+        scroll.place(&[50], 10, WIDTH, (None, None)),
+        (0, Below::More)
+    );
 }
 
 #[test]
@@ -117,18 +132,101 @@ fn a_resize_keeps_the_same_part_on_top() {
     assert_eq!(place(&mut scroll, &[20, 10, 30]), (25, Below::More));
     // At half the width every part takes twice the rows.
     assert_eq!(
-        scroll.place(&[40, 20, 60], 10, WIDTH / 2, None),
+        scroll.place(&[40, 20, 60], 10, WIDTH / 2, (None, None)),
         (50, Below::More)
     );
+}
+
+/// A view held in an item stays on it while rows come above it, such as an
+/// earlier call's output, and takes only rows below it for new output.
+#[test]
+fn a_view_held_in_an_item_stays_on_it_while_rows_come_above_it() {
+    let part = |name: &str, rows: usize, notice: usize| {
+        let lines: Vec<LookLine> = (0..rows)
+            .map(|row| Line::from(format!("{name}-{row}")).into())
+            .collect();
+        let marks = [(TranscriptItem::Notice(notice), 0..rows)];
+        Part::rows(&lines, &marks, usize::from(WIDTH))
+    };
+    let transcript = Transcript::default();
+    let shown = |scroll: &mut Scroll, earlier: usize, later: usize| {
+        let parts = [part("earlier", earlier, 0), part("later", later, 1)];
+        let visible = transcript.visible(&parts, (WIDTH, 10), scroll, &[]);
+        let top = visible.rows.first().map(ToString::to_string);
+        (top.unwrap_or_default(), visible.below)
+    };
+    let mut scroll = Scroll::default();
+    scroll.up(15);
+    let held = ("later-5".to_owned(), Below::More);
+    assert_eq!(shown(&mut scroll, 20, 30), held);
+    assert_eq!(shown(&mut scroll, 24, 30), held);
+    assert_eq!(shown(&mut scroll, 21, 30), held);
+    let new = ("later-5".to_owned(), Below::New);
+    assert_eq!(shown(&mut scroll, 21, 33), new);
+}
+
+/// A view held in an item that is left with no rows stays at the row it
+/// was at, not at a row of the item's neighbour.
+#[test]
+fn a_view_held_in_an_item_left_with_no_rows_stays_where_it_is() {
+    let part = |notice: usize, rows: usize, marked: usize| {
+        let lines: Vec<LookLine> = (0..rows)
+            .map(|row| Line::from(format!("{notice}-{row}")).into())
+            .collect();
+        let marks = [(TranscriptItem::Notice(notice), 0..marked)];
+        Part::rows(&lines, &marks, usize::from(WIDTH))
+    };
+    let transcript = Transcript::default();
+    let top = |scroll: &mut Scroll, earlier: usize, marked: usize| {
+        let parts = [part(0, earlier, earlier), part(1, 30, marked)];
+        let visible = transcript.visible(&parts, (WIDTH, 10), scroll, &[]);
+        visible.first
+    };
+    let mut scroll = Scroll::default();
+    scroll.up(15);
+    assert_eq!(top(&mut scroll, 20, 30), 25);
+    assert_eq!(top(&mut scroll, 24, 0), 25);
+}
+
+/// A resize finds the item held again too: a part that comes above it at
+/// the same time does not leave the view in the part before it.
+#[test]
+fn a_resize_keeps_the_item_held_on_top_while_a_part_comes_above_it() {
+    let part = |name: &str, rows: usize, notice: usize| {
+        let lines: Vec<LookLine> = (0..rows)
+            .map(|row| Line::from(format!("{name}-{row}")).into())
+            .collect();
+        let marks = [(TranscriptItem::Notice(notice), 0..rows)];
+        Part::rows(&lines, &marks, usize::from(WIDTH))
+    };
+    let transcript = Transcript::default();
+    let top = |scroll: &mut Scroll, parts: &[Part], width: u16| {
+        let visible = transcript.visible(parts, (width, 10), scroll, &[]);
+        visible.rows.first().map(ToString::to_string)
+    };
+    let before = [part("earlier", 20, 0), part("later", 30, 1)];
+    let mut scroll = Scroll::default();
+    scroll.up(15);
+    let held = Some("later-5".to_owned());
+    assert_eq!(top(&mut scroll, &before, WIDTH), held);
+    let [earlier, later] = before;
+    let parts = [part("new", 7, 2), earlier, later];
+    assert_eq!(top(&mut scroll, &parts, WIDTH - 1), held);
 }
 
 #[test]
 fn following_again_drops_the_held_row() {
     let mut scroll = Scroll::default();
     scroll.up(10);
-    assert_eq!(scroll.place(&[50], 10, WIDTH, None), (30, Below::More));
+    assert_eq!(
+        scroll.place(&[50], 10, WIDTH, (None, None)),
+        (30, Below::More)
+    );
     scroll.follow();
-    assert_eq!(scroll.place(&[55], 10, WIDTH, None), (45, Below::Nothing));
+    assert_eq!(
+        scroll.place(&[55], 10, WIDTH, (None, None)),
+        (45, Below::Nothing)
+    );
 }
 
 /// The rows `transcript` draws of `conversation`'s first message with the
@@ -167,7 +265,7 @@ fn drawn_at(
         marks: &[],
         stops: &Stops::of(conversation, &entries),
     };
-    transcript.update(Entity::PLACEHOLDER, &entries, false, &look, width);
+    transcript.update(&entries, false, &look, width);
     let parts = [Part::Message(0)];
     let visible = transcript.visible(&parts, (width, 10), &mut Scroll::default(), &[]);
     let rows: Vec<String> = visible.rows.iter().map(ToString::to_string).collect();
@@ -244,25 +342,21 @@ fn a_call_is_drawn_again_as_its_holds_go_and_its_progress_moves() {
 fn a_table_in_reasoning_is_laid_out_again_when_the_width_changes() {
     let table = "| Tool | What it did |\n| --- | --- |\n| read | Read the first five lines of the \
                  workspace manifest, which name the package and its edition |\n";
-    let reasoning = AssistantContent::Reasoning(Reasoning::new(table));
-    let reply = Message::Assistant(AssistantMessage::new(vec![reasoning]));
-    let conversation = Conversation(rig_core::conversation::Conversation::from_messages([reply]));
-    let none = (BTreeMap::new(), BTreeMap::new(), Renderers::default());
-    let drawn = |transcript: &mut Transcript, width| {
-        drawn_at(
-            transcript,
-            &conversation,
-            (&none.0, &none.1),
-            &none.2,
-            width,
-        )
+    // A pane's rows at the last of `widths`, laid out at each in turn.
+    let rows = |widths: &[u16]| {
+        let (mut app, agent) = view_app();
+        let reasoning = AssistantContent::Reasoning(Reasoning::new(table));
+        let reply = AssistantMessage::new(vec![reasoning]);
+        say(&mut app, agent, Message::Assistant(reply));
+        let laid_out = widths.iter().map(|width| rows_at(&mut app, agent, *width));
+        laid_out.last().unwrap_or_default()
     };
-    let mut resized = Transcript::default();
-    drawn(&mut resized, 100);
-    assert_eq!(
-        drawn(&mut resized, 50),
-        drawn(&mut Transcript::default(), 50)
+    let resized = rows(&[100, 50]);
+    assert!(
+        resized.iter().any(|row| row.contains("Tool")),
+        "{resized:#?}"
     );
+    assert_eq!(resized, rows(&[50]));
 }
 
 #[test]

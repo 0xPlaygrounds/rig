@@ -44,6 +44,8 @@ It runs on Linux and macOS with Rust 1.97.1 or newer.
 
 - `/plugins` lists the plugins and turns each one on or off.
 - `/help` lists every command.
+- In the terminal, drag to copy text. Double-click a word, path or URL,
+  triple-click a logical line, or click four times to copy a transcript block.
 - `rig -p "fix the failing test"` answers one prompt and exits. Add `--json`
   to get the run as JSON lines.
 - `rig --json` stays running for a script or another agent to drive: one
@@ -52,6 +54,10 @@ It runs on Linux and macOS with Rust 1.97.1 or newer.
 
 The [agent guide](docs/agent.md) covers the rest, and the
 [plugin guide](crates/rig-harness/PLUGINS.md) shows how to write a plugin.
+
+The optional [Rust code mode plugin](plugins/rig-rust-codemode) lets a model
+build and run a native Rust program, with any crates.io crates, that calls
+its Rig tools.
 
 Already paying for another coding agent? The optional
 [`rig-bridge`](plugins/rig-bridge) plugin uses Claude Code, Codex, Grok
@@ -113,6 +119,8 @@ and the tool stay as they are.
 Integrations such as vector stores, local models and saved conversations are
 Cargo features, for example `cargo add rig --features memory,fastembed`.
 [docs.rs lists every feature](https://docs.rs/crate/rig/latest/features).
+For scoped SQLite or PostgreSQL sessions, see [rig-memory](crates/rig-memory)
+and the [rig-ecs persistence guide](crates/rig-ecs#rig-ecs).
 
 ## Community
 

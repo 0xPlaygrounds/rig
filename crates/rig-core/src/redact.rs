@@ -15,11 +15,12 @@
 //! ```
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 
-use serde_json::Value;
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Value};
 
 #[cfg(test)]
 mod tests;
@@ -294,81 +295,251 @@ fn settled(input: &str) -> usize {
 /// Every string in `value` redacted as [`text`] redacts it, and one that
 /// holds a JSON object or array (it starts with `{` or `[`), such as a
 /// provider's raw tool-call arguments, as that JSON too: an escape such as
-/// `\n` would hide where a secret starts. A string that holds a JSON scalar
-/// or no JSON is redacted as text only. Whether any was. Object keys are
-/// left as they are, but those of an object a string holds, which are text
-/// of that string; the string under a key named as a secret is redacted
-/// whole, as [`Kind::Assigned`] is in text.
+/// `\n` would hide where a secret starts. Such a string is written back as
+/// its redacted JSON, then redacted as text once more for a secret that
+/// spans its syntax, such as a number under a secret-named key; that pass
+/// may leave it no longer JSON. A string that holds a JSON scalar or no
+/// JSON is redacted as text only. Whether any was. Object keys are left as
+/// they are, but those of an object a string holds, which are text of that
+/// string; the string under a key named as a secret is redacted whole, as
+/// [`Kind::Assigned`] is in text.
 pub fn json(value: &mut Value) -> bool {
-    value_with(value, &mut |_| REDACTED.to_owned(), false)
+    json_with(value, &mut Plain)
 }
 
-/// [`json`], each secret replaced by what `replace` gives for it, and the
-/// object keys redacted too when `keys` says so.
-fn value_with(value: &mut Value, replace: &mut impl FnMut(&str) -> String, keys: bool) -> bool {
+/// How [`json_with`] redacts: what a secret becomes, how a string is
+/// redacted, and which values it leaves whole.
+///
+/// ```
+/// use rig_core::redact::{self, Redactor};
+/// use serde_json::json;
+///
+/// struct Numbered(Vec<String>);
+///
+/// impl Redactor for Numbered {
+///     fn replace(&mut self, secret: &str) -> String {
+///         self.0.push(secret.to_owned());
+///         format!("<{}>", self.0.len())
+///     }
+/// }
+///
+/// let mut value = json!({ "DB_PASSWORD": "correct-horse-battery" });
+/// assert!(redact::json_with(&mut value, &mut Numbered(Vec::new())));
+/// assert_eq!(value, json!({ "DB_PASSWORD": "<1>" }));
+/// ```
+pub trait Redactor {
+    /// What takes the place of `secret`: a secret [`find`] found, or the
+    /// whole string under a key named as a secret.
+    fn replace(&mut self, secret: &str) -> String;
+
+    /// `input` with each secret replaced; borrowed when it has none. By
+    /// default [`text_with`] and [`Self::replace`]; a redactor that also
+    /// knows secrets by their value finds them here.
+    fn text<'a>(&mut self, input: &'a str) -> Cow<'a, str> {
+        text_with(input, |secret| self.replace(secret))
+    }
+
+    /// Whether the value under `key` in `object` is left whole, such as a
+    /// file's base64, which a key's shape could match by chance. None is,
+    /// by default.
+    fn keeps(&self, object: &Map<String, Value>, key: &str) -> bool {
+        let _ = (object, key);
+        false
+    }
+
+    /// The part of the string `text` left whole, such as a `data:` URL's
+    /// base64 after `;base64,`, in bytes on character boundaries; what is
+    /// before and after it is redacted on its own. None is, by default.
+    fn kept(&self, text: &str) -> Option<Range<usize>> {
+        let _ = text;
+        None
+    }
+}
+
+/// [`json`], each string redacted as `redactor` says: an object or array a
+/// string holds is redacted as that JSON, then as its text, and the string
+/// under a key named as a secret is given to [`Redactor::replace`] whole,
+/// but one with a part [`Redactor::kept`] leaves whole, which is redacted
+/// as text around it. What [`Redactor::keeps`] and [`Redactor::kept`] leave
+/// whole is never searched, in a string that holds JSON too, at any depth.
+/// Whether any was.
+pub fn json_with(value: &mut Value, redactor: &mut impl Redactor) -> bool {
+    value_with(value, redactor, false, &mut Written::default())
+}
+
+/// What one JSON value left whole, by where in it, so an enclosing JSON
+/// text leaves it whole too: the redactor alone cannot tell once strings
+/// changed, and an equal value elsewhere is not left whole by it.
+#[derive(Default)]
+struct Written {
+    /// Where the value being redacted is.
+    at: Vec<Step>,
+    /// The spans left whole of each string with any, such as JSON a string
+    /// holds or a `data:` URL whose header was redacted.
+    spans: HashMap<Vec<Step>, Vec<Range<usize>>>,
+    /// Each field [`Redactor::keeps`] left whole: a changed sibling may no
+    /// longer tell it.
+    fields: HashSet<Vec<Step>>,
+}
+
+/// A step from a JSON value to one in it: a field by its key, or an item.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Step {
+    Key(String),
+    Index(usize),
+}
+
+impl Written {
+    /// Notes `spans` of the string at [`Self::at`]; none is noted when empty.
+    fn keep(&mut self, spans: Vec<Range<usize>>) {
+        if !spans.is_empty() {
+            self.spans.insert(self.at.clone(), spans);
+        }
+    }
+
+    /// Moves what is noted under each field of the object at [`Self::at`]
+    /// that `moved` renames to its new key.
+    fn rename(&mut self, moved: &HashMap<String, String>) {
+        let depth = self.at.len();
+        let at = self.at.clone();
+        let to = |mut path: Vec<Step>| {
+            if path.starts_with(&at)
+                && let Some(Step::Key(key)) = path.get_mut(depth)
+                && let Some(name) = moved.get(key.as_str())
+            {
+                key.clone_from(name);
+            }
+            path
+        };
+        let spans = std::mem::take(&mut self.spans);
+        self.spans = spans.into_iter().map(|(path, s)| (to(path), s)).collect();
+        let fields = std::mem::take(&mut self.fields);
+        self.fields = fields.into_iter().map(to).collect();
+    }
+}
+
+/// The [`Redactor`] of [`json`]: each secret becomes [`REDACTED`].
+struct Plain;
+
+impl Redactor for Plain {
+    fn replace(&mut self, _: &str) -> String {
+        REDACTED.to_owned()
+    }
+}
+
+/// [`json_with`], and the object keys redacted too when `keys` says so: the
+/// keys of an object a string holds are text of that string. What is left
+/// whole goes in `written`, by where it is from `written.at`, the place of
+/// `value`.
+fn value_with(
+    value: &mut Value,
+    redactor: &mut impl Redactor,
+    keys: bool,
+    written: &mut Written,
+) -> bool {
     match value {
         Value::String(string) => {
             // A JSON object or array is redacted as the value it reads as,
             // keys and all, and written back: a secret that runs to the end
             // of its string, such as a cut-off private key, then ends with
-            // that string and not with the JSON around it. If the parsed
-            // value holds no secret (for instance, a duplicate key shadowed
-            // a secret under an earlier entry) but the raw string does, write
-            // back the clean parsed value so the JSON stays valid and the
-            // shadowed secret is dropped; only fall back to raw text if the
-            // re-encoded value would still contain a secret.
+            // that string and not with the JSON around it. The value written
+            // back is searched as text again, but for what the redactor
+            // keeps, for a secret its syntax splits, such as a known number.
             if string.trim_start().starts_with(['{', '['])
                 && let Ok(mut inner) = serde_json::from_str::<Value>(string)
             {
-                if value_with(&mut inner, replace, true) {
-                    *string = inner.to_string();
-                    return true;
+                let mut left = Written::default();
+                let changed = value_with(&mut inner, redactor, true, &mut left);
+                let mut cleaned = String::with_capacity(string.len());
+                let mut kept = Vec::new();
+                encode(&inner, &left, &mut Vec::new(), &mut cleaned, &mut kept);
+                if let Some((rescanned, spans)) = text_around(&cleaned, &kept, redactor) {
+                    return write(string, rescanned, spans, written);
                 }
-                if !has_secret(string) {
-                    return false;
+                // The raw text stays when it is what was written, or reads as
+                // it with nothing kept, no key given twice (whose shadowed
+                // value only the raw text holds) and no secret in it. Where
+                // something is kept in another form, the cleaned text goes,
+                // so the raw text is never searched near it.
+                let raw = !changed
+                    && (cleaned == *string
+                        || (kept.is_empty()
+                            && !duplicated(string)
+                            && matches!(redactor.text(string), Cow::Borrowed(_))));
+                if !raw {
+                    return write(string, cleaned, kept, written);
                 }
-                let cleaned = inner.to_string();
-                if !has_secret(&cleaned) {
-                    *string = cleaned;
-                    return true;
-                }
+                written.keep(kept);
+                return false;
             }
-            match text_with(string, &mut *replace) {
-                Cow::Owned(redacted) => {
-                    *string = redacted;
-                    true
+            let kept = redactor.kept(string);
+            match text_around(string, kept.as_slice(), redactor) {
+                Some((redacted, spans)) => write(string, redacted, spans, written),
+                None => {
+                    written.keep(kept.into_iter().collect());
+                    false
                 }
-                Cow::Borrowed(_) => false,
             }
         }
-        Value::Array(items) => items
-            .iter_mut()
-            .fold(false, |any, item| value_with(item, replace, keys) | any),
+        Value::Array(items) => items.iter_mut().enumerate().fold(false, |any, (at, item)| {
+            written.at.push(Step::Index(at));
+            let changed = value_with(item, redactor, keys, written);
+            written.at.pop();
+            changed | any
+        }),
         Value::Object(fields) => {
+            let exempt: HashSet<String> = fields
+                .keys()
+                .filter(|key| redactor.keeps(fields, key))
+                .cloned()
+                .collect();
             let mut any = false;
             for (key, field) in fields.iter_mut() {
+                written.at.push(Step::Key(key.clone()));
                 any |= match field {
-                    Value::String(value) if secret_named(key) && plausible(value) => {
-                        *value = replace(value);
-                        true
+                    _ if exempt.contains(key) => {
+                        written.fields.insert(written.at.clone());
+                        false
                     }
-                    field => value_with(field, replace, keys),
+                    Value::String(value)
+                        if secret_named(key)
+                            && plausible(value)
+                            && redactor.kept(value).is_none() =>
+                    {
+                        let replaced = redactor.replace(value);
+                        write(value, replaced, Vec::new(), written)
+                    }
+                    field => value_with(field, redactor, keys, written),
                 };
+                written.at.pop();
             }
-            if keys && fields.keys().any(|key| has_secret(key)) {
+            let renames: Vec<Option<String>> = match keys {
+                true => fields
+                    .keys()
+                    .map(|key| match redactor.text(key) {
+                        Cow::Owned(redacted) => Some(redacted),
+                        Cow::Borrowed(_) => None,
+                    })
+                    .collect(),
+                false => Vec::new(),
+            };
+            if renames.iter().any(Option::is_some) {
                 // A key is redacted as the string it is, so a secret cut
                 // off in it ends with the key. A key with no secret keeps
                 // its name; a redacted one that would take a name in use
                 // gets a number after it, so no field is lost.
                 let mut used: HashSet<String> = fields
                     .keys()
-                    .filter(|key| !has_secret(key))
-                    .cloned()
+                    .zip(&renames)
+                    .filter(|(_, renamed)| renamed.is_none())
+                    .map(|(key, _)| key.clone())
                     .collect();
+                let mut moved = HashMap::new();
                 let renamed = std::mem::take(fields)
                     .into_iter()
-                    .map(|(key, field)| {
-                        let Cow::Owned(redacted) = text_with(&key, &mut *replace) else {
+                    .zip(renames)
+                    .map(|((key, field), redacted)| {
+                        let Some(redacted) = redacted else {
                             return (key, field);
                         };
                         let mut name = redacted.clone();
@@ -377,15 +548,215 @@ fn value_with(value: &mut Value, replace: &mut impl FnMut(&str) -> String, keys:
                             name = format!("{redacted}_{n}");
                             n += 1;
                         }
+                        moved.insert(key, name.clone());
                         (name, field)
                     })
                     .collect();
                 *fields = renamed;
+                written.rename(&moved);
                 any = true;
             }
             any
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+/// Puts `redacted`, whose spans `spans` are left whole, in place of
+/// `string`, noting the spans in `written`; whether it changed.
+fn write(
+    string: &mut String,
+    redacted: String,
+    spans: Vec<Range<usize>>,
+    written: &mut Written,
+) -> bool {
+    written.keep(spans);
+    let changed = redacted != *string;
+    *string = redacted;
+    changed
+}
+
+/// Writes `value`, at `at`, to `out` as [`Value::to_string`] does, putting
+/// in `kept` where each field `written` leaves whole is, and each span of a
+/// string it leaves whole, escaped as it is written.
+fn encode(
+    value: &Value,
+    written: &Written,
+    at: &mut Vec<Step>,
+    out: &mut String,
+    kept: &mut Vec<Range<usize>>,
+) {
+    match value {
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                at.push(Step::Index(index));
+                encode(item, written, at, out, kept);
+                at.pop();
+            }
+            out.push(']');
+        }
+        Value::Object(fields) => {
+            out.push('{');
+            for (index, (key, field)) in fields.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(key.clone()).to_string());
+                out.push(':');
+                let start = out.len();
+                at.push(Step::Key(key.clone()));
+                match written.fields.contains(at.as_slice()) {
+                    true => {
+                        out.push_str(&field.to_string());
+                        kept.push(start..out.len());
+                    }
+                    false => encode(field, written, at, out, kept),
+                }
+                at.pop();
+            }
+            out.push('}');
+        }
+        Value::String(string) => {
+            let spans = written.spans.get(at.as_slice());
+            let spans = valid(string, spans.map_or(&[], Vec::as_slice));
+            // JSON escapes each character alone, so the pieces escaped one
+            // by one join as the whole string escaped.
+            let escaped = |text: &str, out: &mut String| {
+                let quoted = Value::from(text).to_string();
+                out.push_str(quoted.get(1..quoted.len() - 1).unwrap_or_default());
+            };
+            out.push('"');
+            let mut from = 0;
+            for span in spans {
+                escaped(string.get(from..span.start).unwrap_or_default(), out);
+                let start = out.len();
+                escaped(string.get(span.clone()).unwrap_or_default(), out);
+                kept.push(start..out.len());
+                from = span.end;
+            }
+            escaped(string.get(from..).unwrap_or_default(), out);
+            out.push('"');
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => out.push_str(&value.to_string()),
+    }
+}
+
+/// The spans of `kept` that are ordered, apart, not empty, and on
+/// character boundaries of `text`: any other is searched.
+fn valid(text: &str, kept: &[Range<usize>]) -> Vec<Range<usize>> {
+    let mut from = 0;
+    kept.iter()
+        .filter(|span| {
+            let fits =
+                from <= span.start && !span.is_empty() && text.get((*span).clone()).is_some();
+            if fits {
+                from = span.end;
+            }
+            fits
+        })
+        .cloned()
+        .collect()
+}
+
+/// `text` redacted by `redactor` around `kept`, spans of it left whole,
+/// each stretch between them on its own, and where the kept spans are in
+/// it; `None` when none held a secret.
+fn text_around(
+    text: &str,
+    kept: &[Range<usize>],
+    redactor: &mut impl Redactor,
+) -> Option<(String, Vec<Range<usize>>)> {
+    let mut out = String::with_capacity(text.len());
+    let mut spans = Vec::new();
+    let mut from = 0;
+    let mut any = false;
+    for span in valid(text, kept) {
+        let redacted = redactor.text(text.get(from..span.start).unwrap_or_default());
+        any |= matches!(redacted, Cow::Owned(_));
+        out.push_str(&redacted);
+        let start = out.len();
+        out.push_str(text.get(span.clone()).unwrap_or_default());
+        spans.push(start..out.len());
+        from = span.end;
+    }
+    let redacted = redactor.text(text.get(from..).unwrap_or_default());
+    any |= matches!(redacted, Cow::Owned(_));
+    out.push_str(&redacted);
+    any.then_some((out, spans))
+}
+
+/// Whether the JSON text `raw` gives a key twice in one object: the value
+/// it reads as holds the last only.
+fn duplicated(raw: &str) -> bool {
+    serde_json::from_str::<Unique>(raw).is_err()
+}
+
+/// JSON that gives no key twice in one object.
+struct Unique;
+
+impl<'de> Deserialize<'de> for Unique {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Unique)
+    }
+}
+
+impl<'de> Visitor<'de> for Unique {
+    type Value = Unique;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("JSON with no key given twice in one object")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Unique, E> {
+        Ok(Unique)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Unique, E> {
+        Ok(Unique)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Unique, E> {
+        Ok(Unique)
+    }
+
+    fn visit_i128<E>(self, _: i128) -> Result<Unique, E> {
+        Ok(Unique)
+    }
+
+    fn visit_u128<E>(self, _: u128) -> Result<Unique, E> {
+        Ok(Unique)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Unique, E> {
+        Ok(Unique)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Unique, E> {
+        Ok(Unique)
+    }
+
+    fn visit_unit<E>(self) -> Result<Unique, E> {
+        Ok(Unique)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Unique, A::Error> {
+        while items.next_element::<Unique>()?.is_some() {}
+        Ok(Unique)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Unique, A::Error> {
+        let mut seen = HashSet::new();
+        while let Some(key) = fields.next_key::<String>()? {
+            if !seen.insert(key) {
+                return Err(de::Error::custom("a key given twice"));
+            }
+            fields.next_value::<Unique>()?;
+        }
+        Ok(Unique)
     }
 }
 

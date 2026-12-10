@@ -134,7 +134,7 @@ fn a_scripted_app_lists_only_its_models_and_sends_no_http() {
     });
     let ended = &app.world().resource::<Ended>().0;
     assert!(
-        matches!(ended.as_slice(), [TurnOutcome::Failed(why)] if why.contains("sends no HTTP")),
+        matches!(ended.as_slice(), [TurnOutcome::Failed(why)] if why.why().contains("sends no HTTP")),
         "{ended:?}"
     );
     assert_eq!(model.request_count(), 0);

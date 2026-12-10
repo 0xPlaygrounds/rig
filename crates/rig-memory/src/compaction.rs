@@ -26,11 +26,12 @@ use crate::{SessionError, Store};
 mod pi;
 
 pub use pi::{
-    CompactionPreparation, CompactionSettings, FileLists, SUMMARIZATION_SYSTEM_PROMPT,
-    SummaryFailure, clamp_max_tokens, estimate_message_tokens, estimate_tokens, find_cut_point,
-    merge_split_turn, no_history, prepare_compaction, prepare_compaction_at, request_tokens,
-    serialize_conversation, summarization_request, summary_request, summary_text,
-    turn_prefix_request,
+    CompactionPreparation, CompactionSettings, FileLists, MIN_SUMMARY_OUTPUT,
+    SUMMARIZATION_SYSTEM_PROMPT, SummaryFailure, clamp_max_tokens, estimate_message_tokens,
+    estimate_tokens, find_cut_point, fit_prefix, merge_split_turn, no_history, prepare_compaction,
+    prepare_compaction_at, request_tokens, serialize_bounded, serialize_conversation,
+    summarization_request, summary_budget, summary_input_budget, summary_request, summary_text,
+    turn_prefix_budget, turn_prefix_request,
 };
 
 /// What the summary's text opens with in the conversation.

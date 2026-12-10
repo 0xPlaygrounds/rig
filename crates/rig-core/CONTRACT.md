@@ -166,7 +166,7 @@ What the tables answer, case by case:
   entry, and a `send(..)?` on it ends the session.
 - **A two-way lane is held until both halves are over.** A machine that only reads a lane the peer opened
   still finishes its SEND half; otherwise the entry, and the edge's stream, stay until the session ends.
-  `Session::close` finishes every lane.
+  `LinkSession::close` finishes every lane.
 - **A folded link** runs the same table: the session does not know its link is folded. Whatever the table hands
   to the edge other than `End::Finish` of `MAIN` the folded link refuses with `Unsupported`, which fails the
   session at that hand-over; so does a frame handed over after `MAIN` was finished, or after a close sent
@@ -243,7 +243,7 @@ application status.
 
 The session's private core (`src/session/core.rs`, with the close in `src/session/close.rs`) owns every rule
 here: the close's bound, expiry and the stuck bound, the hand-over, the shutdown, and the record of how the
-link ended. The hand-over before a turn reads, the hand-over after a step and every poll of `Session::close`
+link ended. The hand-over before a turn reads, the hand-over after a step and every poll of `LinkSession::close`
 are its one hand-over, and none of them repeats a part of it. "How the shell is built" below says what the
 core is.
 
@@ -251,15 +251,15 @@ A session is **over** after a turn or a command that returned `Break` or an erro
 link's `Closed` or `Failed`. Every later turn is `Break`, a later command is `Break` and does not step the
 machine, and neither hands anything over or checks a bound. Its link is in one of these states:
 
-| Link | It is there when | A later `Session::close` |
+| Link | It is there when | A later `LinkSession::close` |
 |---|---|---|
 | opening | the dial is pending | waits for the dial, under the close's bound when there is one, then closes; the machine is not stepped with `Opened` |
 | open | the dial gave a link | closes it |
-| close begun | a step called `Tx::close`, or `Session::close` was called, on a link that is opening or open | goes on with the same close, the same status and the same bound |
+| close begun | a step called `Tx::close`, or `LinkSession::close` was called, on a link that is opening or open | goes on with the same close, the same status and the same bound |
 | ended by the peer | the link's `Closed` was stepped and that step returned `Ok`. The link is kept: this side's shutdown is still owed. A step that returned an error dropped it | closes it, with what the session still holds. Where the peer's close ended the whole connection (QUIC, WebTransport: it is draining) nothing more can be sent, and the edge's shutdown is local: `Ok` with nothing owed, the edge's error with a reliable frame or a status still to send. A folded link's sending side stays writable after the peer's end |
 | settled in order | the shutdown of a close settled | `Ok` |
 | never opened | the dial failed, or the link was let go of (an abort, an error, a bound) while the dial was pending | `Ok` when nothing is owed: no reliable frame is queued and no close status was asked for. `Unsupported` otherwise |
-| dropped | the link opened and was let go of with no close that settled: a read error, an error of the edge, a refused close status, a close refused on a plain reply for a lane end, a failed step, `Stuck`, `CloseTimedOut`, `abort()`, a drop. A link the session was given open (`Session::from_opened`, `Opening::ready`) had opened, before its first turn too | `Unsupported` |
+| dropped | the link opened and was let go of with no close that settled: a read error, an error of the edge, a refused close status, a close refused on a plain reply for a lane end, a failed step, `Stuck`, `CloseTimedOut`, `abort()`, a drop. A link the session was given open (`LinkSession::from_opened`, `Opening::ready`) had opened, before its first turn too | `Unsupported` |
 
 So success of a close means one of two things: an orderly settlement, in which every queued reliable frame
 was taken, every lane end handed over and the edge's shutdown settled with the status asked for; or a dial
@@ -269,7 +269,7 @@ the session holds no frame and no lane end, and there is nothing to shut down.
 A **hand-over** does these steps, in this order, and stops at the first that ends the link:
 
 1. **The close's bound.** With a close asked for, the bound begins at the first hand-over that sees it, by a
-   turn or by `Session::close`, and there is one bound for the one close. A check made once `Limits::stuck`
+   turn or by `LinkSession::close`, and there is one bound for the one close. A check made once `Limits::stuck`
    has passed since ends the close as `CloseTimedOut`: nothing more is handed over, the dial is not polled
    and no shutdown is polled, also when it would have been ready. `Some(ZERO)` is spent as the close
    begins. `None` is no bound: no check ends the close, and it waits as long as the edge does. The bound is
@@ -281,7 +281,7 @@ A **hand-over** does these steps, in this order, and stops at the first that end
    is pending is polled again only by a later hand-over, after that hand-over's checks.
 2. **Expiry and the stuck bound.** A close drops every expirable frame and stops the stuck bound; otherwise
    frames at or past `until` are dropped, and a lane stuck for `Limits::stuck`, when that is set, is `Stuck`.
-3. **The dial**, in `Session::close` only: a link that opened is taken without stepping the machine, and a
+3. **The dial**, in `LinkSession::close` only: a link that opened is taken without stepping the machine, and a
    dial that failed ends the close with its error.
 4. **Frames, lane ends, a flush**, as turn steps 2 to 4 say, on an open link with lanes. A plain reply and
    a link that is still opening are handed nothing: what the session holds for them waits.
@@ -297,7 +297,7 @@ A close status the link cannot carry is `Unsupported` before that status is sent
 begins, and the link is dropped. Frames, lane ends, datagrams and the flush of that hand-over come before the
 call that finds it, and may have gone. It is found on a plain reply at step 5; on a folded link whose sink refuses it, or whose main lane was finished
 so that the sink is closed or closing; on a link with real lanes from its `poll_close`. It is never a success
-without the status. The first `Tx::close` decides the status; a later one, and `Session::close`, change
+without the status. The first `Tx::close` decides the status; a later one, and `LinkSession::close`, change
 nothing.
 
 A folded link's sink is given things in one order: frames, then the close status, then its close. Once the
@@ -320,34 +320,34 @@ before each thing it asks of the edge.
 | A step returns `Break`, on any input but `Closed` or `Failed` | the same hand-over | `Break`; the error | kept, and the session is over; settled; dropped | the same |
 | A step returns an error | nothing | the error | dropped (never opened, if the dial was pending) | an abort, after what was taken before |
 | `command`, however its step returns | nothing: a command hands nothing over | the step's result; `Break`, unstepped, on a session that is over | `Continue`: as it was. `Break`: kept, and the session is over. An error: dropped | nothing new; an abort for an error |
-| A step calls `Tx::close`, with or without a status | from the hand-over after that step, when it has one (a turn's step that returned `Ok` on an input other than `Closed` or `Failed`): the reliable frames, the lane ends, the flush, then the shutdown with the status. A command's step that returned `Continue`: from the next turn's hand-over. A step that left the session over with its link kept (a command's `Break`, a step given `Closed`): only from `Session::close`'s. A step that failed, or was given `Failed`: never, the link is dropped | the turn in which it settles is `Break`; one that ends it otherwise is `CloseTimedOut`, `Unsupported` or the edge's error | close begun, then settled or dropped | frames, FINs, the status; an abort after them if it did not settle |
+| A step calls `Tx::close`, with or without a status | from the hand-over after that step, when it has one (a turn's step that returned `Ok` on an input other than `Closed` or `Failed`): the reliable frames, the lane ends, the flush, then the shutdown with the status. A command's step that returned `Continue`: from the next turn's hand-over. A step that left the session over with its link kept (a command's `Break`, a step given `Closed`): only from `LinkSession::close`'s. A step that failed, or was given `Failed`: never, the link is dropped | the turn in which it settles is `Break`; one that ends it otherwise is `CloseTimedOut`, `Unsupported` or the edge's error | close begun, then settled or dropped | frames, FINs, the status; an abort after them if it did not settle |
 | A close whose frames the edge took, with its flush pending | the frames and lane ends; the flush is polled, and no shutdown is asked for | pending; `CloseTimedOut` once a check finds the bound spent, which with `stuck: None` none does | close begun; dropped | what the edge pushed on, then an abort if the bound passed |
 | A frame is offered to a folded link after its close status went, or after its sink began to shut | nothing | `Unsupported`, at that hand-over | dropped | the status if it went, then an abort |
-| `Session::close` on a link that is opening or open | a hand-over in every poll | `Ok` with the machine once it settled; `CloseTimedOut`; `Unsupported` for a status the link cannot carry, or for a lane end on a plain reply; the dial's or the edge's error; pending otherwise | settled; dropped; never opened | the same |
-| `Session::close` on a link that is gone | nothing, and no bound is checked | as the state table says | as it was | nothing new |
+| `LinkSession::close` on a link that is opening or open | a hand-over in every poll | `Ok` with the machine once it settled; `CloseTimedOut`; `Unsupported` for a status the link cannot carry, or for a lane end on a plain reply; the dial's or the edge's error; pending otherwise | settled; dropped; never opened | the same |
+| `LinkSession::close` on a link that is gone | nothing, and no bound is checked | as the state table says | as it was | nothing new |
 | `abort()`, a drop, a `close` future dropped | nothing | nothing | never opened if the dial was pending; dropped if open, or given open and not turned yet; as it was if gone | an abort; what a close or a `finish` had sent stays sent |
-| The dial fails | nothing | what the step given `Failed` returns; from `Session::close`, the dial's error | never opened | nothing |
+| The dial fails | nothing | what the step given `Failed` returns; from `LinkSession::close`, the dial's error | never opened | nothing |
 | The link's `Closed` is read | the hand-over before the read; nothing after the step | what the step given `Closed` returns, and the session is over | kept if the step returned `Ok`: ended by the peer. Dropped if it returned an error | what was taken before the read; an abort for an error |
 | A read fails | the hand-over before the read; nothing after the step | what the step given `Failed` returns, and the session is over | dropped, before the step | an abort, after what was taken before |
 | The edge fails in a hand-over: readiness, a send, a lane end, a datagram, a flush, the shutdown, a status it refuses | what went before the error | the error | dropped | what was taken, then an abort |
 | The edge refuses at readiness and `Link::holds` says it has a frame, a datagram or a lane event to read, in a turn's hand-over with no close asked for and no step that returned `Break` | what went before the refusal, and nothing after it | the turn goes on: to its input before a read, `Continue` after a step. The refusal waits: every later hand-over asks that lane's readiness again, with a frame queued or none, and a step has a hand-over after it for that alone | open | what was taken |
 | A lane is stuck, with no close begun | nothing in that hand-over | `Stuck` | dropped (never opened, if the dial was pending) | an abort |
-| A check of the close's bound finds it spent | nothing more: a hand-over in progress stops before its next act, and the next hand-over, of a turn or of `Session::close`, ends at once. An act asked inside the bound keeps its answer: a shutdown's `Ok` settles the close | `CloseTimedOut` | dropped (never opened, if the dial was pending) | what the close had sent, then an abort |
+| A check of the close's bound finds it spent | nothing more: a hand-over in progress stops before its next act, and the next hand-over, of a turn or of `LinkSession::close`, ends at once. An act asked inside the bound keeps its answer: a shutdown's `Ok` settles the close | `CloseTimedOut` | dropped (never opened, if the dial was pending) | what the close had sent, then an abort |
 
 What follows from the table:
 
 - No act of a hand-over begins once a check has found a close's bound spent, on any path: a turn before it reads, a turn after a
-  step that returned `Continue` or `Break`, and `Session::close` all run the one hand-over, and a later turn
+  step that returned `Continue` or `Break`, and `LinkSession::close` all run the one hand-over, and a later turn
   on a session that is over hands nothing over.
 - A turn's step that ends a session with `Break`, on an input other than `Closed` or `Failed`, still has what
   it queued offered to the edge in that turn's hand-over, as readiness and the poll's budget allow, and a
   close it asked for driven there, under the bound. What the edge did not take then, and a close that did
-  not settle, no later turn drives: `Session::close` does, under the bound that began in that turn.
+  not settle, no later turn drives: `LinkSession::close` does, under the bound that began in that turn.
 - A step given the link's `Closed` or `Failed`, a step that fails and a command's step have nothing handed
   over after them, whatever they return and whatever they asked for: the hand-overs before a turn's reads are
   the only ones in that call, and a command has none. What a command's step queued with `Continue` is offered
   at the next turn's hand-over, as readiness and budget allow. After a command's `Break`, and after a step given `Closed` that returned `Ok`, the link is
-  kept, so what was queued is handed over by `Session::close`. After `Failed`, a failed step (one given
+  kept, so what was queued is handed over by `LinkSession::close`. After `Failed`, a failed step (one given
   `Closed` too) or an abort the link is dropped, and it is abandoned.
 - A completed dial and a stream that ended or failed are not polled again, by a later close either.
 - An edge that learns of its connection's end before its session read what came before it refuses at
@@ -357,7 +357,7 @@ What follows from the table:
   A refusal that waits outlives the frame it was for: the frame may expire, be cleared or be dropped by a
   close, and the lane's readiness is still asked at each hand-over until the edge answers otherwise. The
   error the session ends with is the one the edge gives then. A command hands nothing over, so after a
-  command's `Break` the refusal is `Session::close`'s.
+  command's `Break` the refusal is `LinkSession::close`'s.
   A folded link learns of its end by reading it and a plain reply is offered nothing, so neither ever holds.
 
 Once a step called `Tx::close` the link is not read (turn rule 5). Two things follow:
@@ -451,7 +451,7 @@ Nothing in this section is public: it says where the rules above are kept. Every
 in one private core, `src/session/core.rs`. It is a function of the session's state, one event and the time:
 `advance(now, what happened)` returns the one thing to do next (poll the dial, ask a lane's readiness, hand
 over a frame, flush, shut down, make or poll the timer, wake the task, or return) and does no I/O itself.
-`Session::poll_turn` and `Session::close` are a driver: a loop that reads the clock, performs the act the
+`LinkSession::poll_turn` and `LinkSession::close` are a driver: a loop that reads the clock, performs the act the
 core returned on the link, the timer or the waker, and gives the answer back. The driver holds no state of
 its own and chooses nothing. The lane table (`src/session/lanes.rs`) and the two sides of a folded link
 (`src/link/fold.rs`) are pure in the same way, so each rule is tested by plain calls as well as through a

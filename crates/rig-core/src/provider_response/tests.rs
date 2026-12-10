@@ -1,4 +1,5 @@
 use super::ProviderResponseError;
+use crate::error::FailureClass;
 use http::StatusCode;
 
 /// The one funnel preserves a provider's status and body across every route:
@@ -870,4 +871,76 @@ fn serde_preserves_wire_struct_name() {
     };
     assert_eq!(de_name, Some("ProviderResponseErrorWire"));
     assert_eq!(back, reply);
+}
+
+/// The status half of the table agrees with the retry table: a status's
+/// class is transient exactly when [`crate::error::retryable_status`]
+/// retries it.
+#[test]
+fn a_status_class_is_transient_exactly_when_the_status_is_retried() {
+    for status in 100..=599 {
+        let transient = super::classify_status(status).is_some_and(FailureClass::is_transient);
+        assert_eq!(
+            transient,
+            crate::error::retryable_status(Some(status)),
+            "{status}"
+        );
+    }
+}
+
+/// Replies as providers send them, each with the class a caller acts on: a
+/// spent quota answered with 429 is final, a bare 429 a rate limit.
+#[test]
+fn real_replies_get_the_class_a_caller_acts_on() {
+    let quota =
+        r#"{"error":{"type":"insufficient_quota","message":"You exceeded your current quota."}}"#;
+    let billing = r#"{"error":{"code":"billing_hard_limit_reached","message":"Billing limit."}}"#;
+    let overloaded =
+        r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
+    let cases = [
+        (StatusCode::TOO_MANY_REQUESTS, quota, FailureClass::Final),
+        (StatusCode::TOO_MANY_REQUESTS, billing, FailureClass::Final),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            "slow down",
+            FailureClass::RateLimited,
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy",
+            FailureClass::Overloaded,
+        ),
+        (StatusCode::GATEWAY_TIMEOUT, "late", FailureClass::Timeout),
+        (StatusCode::UNAUTHORIZED, "bad key", FailureClass::Auth),
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too big",
+            FailureClass::ContextOverflow,
+        ),
+        (StatusCode::BAD_REQUEST, "bad", FailureClass::Final),
+        (StatusCode::BAD_REQUEST, overloaded, FailureClass::Final),
+    ];
+    for (status, body, class) in cases {
+        let reply = ProviderResponseError::new(status, body);
+        assert_eq!(reply.failure_class(), class, "{status} {body}");
+        assert_eq!(
+            reply.is_retryable(),
+            class.is_transient(),
+            "{status} {body}"
+        );
+    }
+    let Some(status) = StatusCode::from_u16(529).ok() else {
+        return;
+    };
+    let reply = ProviderResponseError::new(status, overloaded);
+    assert_eq!(reply.failure_class(), FailureClass::Overloaded);
+    assert!(reply.is_retryable());
+    let refused = ProviderResponseError::new(StatusCode::OK, "no").with_refusal(true);
+    assert_eq!(refused.failure_class(), FailureClass::Refusal);
+    let overflow = ProviderResponseError::without_status(
+        r#"{"error":{"code":"context_length_exceeded","message":"too long"}}"#,
+    );
+    assert_eq!(overflow.failure_class(), FailureClass::ContextOverflow);
+    let hinted = ProviderResponseError::without_status("reset").with_transient(Some(true));
+    assert_eq!(hinted.failure_class(), FailureClass::Transport);
 }

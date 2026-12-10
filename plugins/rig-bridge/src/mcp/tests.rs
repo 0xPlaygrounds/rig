@@ -5,7 +5,8 @@ use rig_harness::rig_core::message::ToolName;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::{Outcome, Server};
+use super::Server;
+use crate::harness::{Outcome, Part};
 
 fn tools(names: &[&str]) -> Arc<[Arc<ToolDefinition>]> {
     let schema = json!({ "type": "object", "properties": { "path": { "type": "string" } } });
@@ -54,7 +55,7 @@ fn names(listed: &Value) -> Vec<String> {
 #[tokio::test]
 async fn a_door_lists_its_tools_and_only_to_its_token() {
     let listed = async {
-        let server = Server::start().await?;
+        let server = Server::start_sync()?;
         let (entry, _calls) = server.open(tools(&["read"]));
         let (other, _other_calls) = server.open(tools(&["write"]));
         let list = request(1, "tools/list", json!({}));
@@ -82,7 +83,7 @@ async fn a_door_lists_its_tools_and_only_to_its_token() {
 #[tokio::test]
 async fn a_call_stays_open_until_the_session_answers_it() {
     let called = async {
-        let server = Server::start().await?;
+        let server = Server::start_sync()?;
         let (entry, mut calls) = server.open(tools(&["read"]));
         let call = request(
             7,
@@ -98,7 +99,7 @@ async fn a_call_stays_open_until_the_session_answers_it() {
         let asked = (made.name.clone(), Value::Object(made.arguments.clone()));
         let open = !answered.is_finished();
         let _ = made.answer.send(Outcome {
-            content: vec![json!({ "type": "text", "text": "hello" })],
+            content: vec![Part::Text("hello".to_owned())],
             is_error: false,
         });
         let (_, response) = answered.await??;
@@ -124,7 +125,7 @@ async fn a_call_stays_open_until_the_session_answers_it() {
 #[tokio::test]
 async fn a_call_fails_when_its_tool_is_unknown_or_its_session_ended() {
     let failed = async {
-        let server = Server::start().await?;
+        let server = Server::start_sync()?;
         let (entry, calls) = server.open(tools(&["read"]));
         let call = |name: &str| request(1, "tools/call", json!({ "name": name, "arguments": {} }));
         let (_, unknown) = post(entry.url(), entry.token(), &call("bash")).await?;
@@ -147,7 +148,7 @@ async fn a_call_fails_when_its_tool_is_unknown_or_its_session_ended() {
 #[tokio::test]
 async fn the_handshake_is_answered_and_a_notification_is_only_accepted() {
     let shook = async {
-        let server = Server::start().await?;
+        let server = Server::start_sync()?;
         let (entry, _calls) = server.open(tools(&[]));
         let hello = request(0, "initialize", json!({ "protocolVersion": "2025-11-25" }));
         let (_, initialized) = post(entry.url(), entry.token(), &hello).await?;

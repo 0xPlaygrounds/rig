@@ -116,6 +116,20 @@ pub(super) fn all() -> Vec<Check> {
                         "examples/candle_wasm_chat/www/worker-runtime.test.mjs",
                     ],
                 ),
+                Step::new(
+                    "node",
+                    &[
+                        "--test",
+                        "plugins/rig-js-codemode/tests/worker_runtime.test.mjs",
+                    ],
+                ),
+                Step::new(
+                    "node",
+                    &[
+                        "--test",
+                        "examples/browser_wasm_agent/tests/notes_js.test.mjs",
+                    ],
+                ),
             ],
         ),
         check(
@@ -603,6 +617,7 @@ pub(super) fn all() -> Vec<Check> {
         "rig",
         "rig-candle",
         "candle_wasm_chat",
+        "browser_wasm_agent",
     ] {
         let mut steps = vec![cargo(&[
             "check",
@@ -694,6 +709,18 @@ pub(super) fn all() -> Vec<Check> {
                 "test(/^kernel_only::/)",
             ]),
         ],
+    ));
+    // JavaScript code mode, with its browser workers.
+    checks.push(check(
+        "wasm-rig-js-codemode",
+        vec![cargo(&[
+            "check",
+            "--locked",
+            "-p",
+            "rig-js-codemode",
+            "--target",
+            "wasm32-unknown-unknown",
+        ])],
     ));
     for (package, message) in [
         ("rig-rmcp", "the `rmcp` feature is native-only"),

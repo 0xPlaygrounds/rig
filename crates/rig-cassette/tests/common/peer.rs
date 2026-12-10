@@ -32,7 +32,7 @@ use rig::rig_webrtc::g711::Law;
 use rig::rig_webrtc::{
     Audio, Codec, Heard, Hush, Microphone, Publish, Sent, Speaker, Subscribe, Udp, WebRtc,
 };
-use rig::session::{Input, Machine, Session, Turn, Tx};
+use rig::session::{Input, LinkSession, Machine, Turn, Tx};
 use rig::ws_client::{ConnectOptions, Frame, FrameSink, WebSocket, WebSocketClientExt};
 use rig_cassette::http::link::{Kind, Layout, Message};
 use serde_json::{Value, json};
@@ -340,7 +340,7 @@ impl<W> Peers<W> {
 /// makes of its events, and gives it what `up` makes of each frame sent.
 /// The link's end, and this side's close, are answered with a close.
 fn socket<M: Machine + Send + 'static>(
-    mut session: Session<M>,
+    mut session: LinkSession<M>,
     mut down: impl FnMut(Option<M::Event>) -> Option<Frame> + Send + 'static,
     mut up: impl FnMut(Frame) -> Result<Vec<M::Command>> + Send + 'static,
     headers: http::HeaderMap,
@@ -348,7 +348,7 @@ fn socket<M: Machine + Send + 'static>(
 where
     M::Event: Send,
     M::Command: Send,
-    Session<M>: Send,
+    LinkSession<M>: Send,
 {
     let (to_task, mut sent) = mpsc::unbounded::<Frame>();
     let (to_cell, read) = mpsc::unbounded::<Result<Frame>>();
@@ -418,7 +418,7 @@ impl<W: WebSocketClientExt> WebSocketClientExt for Peers<W> {
                     .0
                     .take()
                     .ok_or_else(twice)?;
-                let session = Session::new(Microphone, publish.opening());
+                let session = LinkSession::new(Microphone, publish.opening());
                 let mut time = 0;
                 let up = move |frame| match frame {
                     Frame::Text(text) => frames(&text, &mut time),
@@ -434,7 +434,7 @@ impl<W: WebSocketClientExt> WebSocketClientExt for Peers<W> {
                     .1
                     .take()
                     .ok_or_else(twice)?;
-                let session = Session::new(Speaker::default(), subscribe.opening());
+                let session = LinkSession::new(Speaker::default(), subscribe.opening());
                 let up = |_| Ok(Vec::<Hush>::new());
                 Ok(socket(session, heard(), up, http::HeaderMap::new()))
             }
@@ -450,7 +450,7 @@ impl<W: WebSocketClientExt> WebSocketClientExt for Peers<W> {
                 let connection = dialled.await.map_err(failed)?;
                 *self.tracks.lock().expect("the tracks") =
                     (Some(connection.publish), Some(connection.subscribe));
-                let session = Session::new(Pipe, connection.channel.opening::<LiveLane>());
+                let session = LinkSession::new(Pipe, connection.channel.opening::<LiveLane>());
                 let up = |frame| match frame {
                     Frame::Text(text) => Ok(vec![Some(text)]),
                     Frame::Close(None) => Ok(vec![None]),

@@ -48,10 +48,10 @@ use rig_harness::settings::AppSettingsExt;
 use serde::Deserialize;
 
 use rig_ecs::agent::{ActiveTurn, Agent, Notice};
+use rig_ecs::commands::{AppCommandsExt, CommandArgs};
 use rig_ecs::model::{ChoiceKind, Connection, ModelChoice, Models, SetModel};
 use rig_ecs::requests::RequestOf;
 use rig_ecs::tasks::{Done, PollTasks, Running, Wake};
-use rig_harness::commands::{AppCommandsExt, CommandArgs};
 use rig_tools::process::Process;
 
 /// The provider `/login` signs in to: the ChatGPT plan, the catalog's
@@ -453,11 +453,20 @@ fn on_logout(
     if named.is_empty() {
         let signed_in = session.file.is_file().then_some((TITLE, PROVIDER));
         match keys::logout_picker(agent, signed_in, &keys) {
-            Some(picker) => {
+            Ok(Some(picker)) => {
                 commands.spawn(picker);
             }
-            None => {
+            Ok(None) => {
                 notices.write(Notice::info(agent, keys::NOTHING_STORED));
+            }
+            Err(why) => {
+                notices.write(Notice::error(
+                    agent,
+                    format!(
+                        "Could not list the saved keys in {}: {why}",
+                        keys.dir().display()
+                    ),
+                ));
             }
         }
         return;

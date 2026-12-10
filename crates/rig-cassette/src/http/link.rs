@@ -582,8 +582,8 @@ type Live =
 /// The links of one cassette session: its sockets, its clock and its driver.
 /// As a websocket backend, recording dials the real upstream origin, whatever
 /// host the request names, and copies each message to the tape through the
-/// rules, and replay returns taped sockets. As the clock of `Session::turn`,
-/// `Session::close` and the time given to `Session::command`, it is wall time
+/// rules, and replay returns taped sockets. As the clock of `LinkSession::turn`,
+/// `LinkSession::close` and the time given to `LinkSession::command`, it is wall time
 /// while recording and virtual time on replay, both from the start of the
 /// first [`Self::drive`].
 #[derive(Clone)]
@@ -897,7 +897,8 @@ async fn replay(
         let body = String::from_utf8_lossy(body).into_owned();
         let reply = (reply.status, reply.headers.clone(), body);
         // An `end` is a tape's only where the wire's rules keep one.
-        let ended = |tape: &Vec<Entry>| tape.last().is_some_and(|last| last.kind() == "end");
+        let ended =
+            |tape: &[Entry]| matches!(tape.last().map(|it| &it.what), Some(What::End { .. }));
         let ends = matches!(&link.dial, Dial::Accepted { tape } if ended(tape));
         if ends && (links.0.rules.classify)(Dir::Down, &Message::End).is_none() {
             let ended = "the tape ends with an `end`, which this wire's rules do not keep";

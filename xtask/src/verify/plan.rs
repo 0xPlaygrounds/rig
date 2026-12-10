@@ -57,10 +57,12 @@ pub(crate) const OWN_CHECK: [&str; 4] = [
     "xtask",
 ];
 
-/// The vector-store crates. Their unit tests run beside the Docker suites
-/// (`service-tests`), which compile them anyway, and the main test run
-/// compiles none of them: it leaves out every feature that brings one in.
-pub(crate) const STORES: [&str; 13] = [
+/// The vector-store crates, and rig-db-sessions, which builds two of them.
+/// Their unit tests run beside the Docker suites (`service-tests`), which
+/// compile them anyway, and the main test run compiles none of them: it
+/// leaves out every feature that brings one in.
+pub(crate) const STORES: [&str; 14] = [
+    "rig-db-sessions",
     "rig-fastembed",
     "rig-helixdb",
     "rig-lancedb",

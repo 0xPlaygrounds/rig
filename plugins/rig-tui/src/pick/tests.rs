@@ -1403,3 +1403,231 @@ fn a_picker_filled_again_keeps_the_row_selected_among_rows_of_one_label() {
         Some(rig_harness::pick::Highlighted(1))
     );
 }
+
+/// A picker filled again with an item more above the ticked ones keeps the
+/// ticks and the open branch on their items, not on their places.
+#[test]
+fn a_picker_filled_again_keeps_its_ticks_and_open_branches_on_their_items() {
+    let (mut app, _) = view_app();
+    let filled = |first: &[&str]| {
+        let item = |label: &str, parent: Option<usize>| PickItem {
+            parent,
+            ..PickItem::new(label, format!("run {label}"))
+        };
+        let mut picker = Picker::new("Plugins").multiple();
+        picker.items = first.iter().map(|label| item(label, None)).collect();
+        let fruit = picker.items.len();
+        let under = [item("apple", Some(fruit)), item("pear", Some(fruit))];
+        picker.items.push(item("fruit", None));
+        picker.items.extend(under);
+        picker
+    };
+    let picker = app.world_mut().spawn(filled(&["water"])).id();
+    app.update();
+    // Open the branch and tick the pear under it.
+    press(&mut app, "down right down down tab");
+    let state = |app: &App| {
+        let state = app.world().get::<PickerInput>(picker);
+        state.map(|state| (state.ticked.clone(), state.open.clone()))
+    };
+    assert_eq!(state(&app), Some((vec![3], vec![1])));
+    let more = filled(&["bread", "water"]);
+    app.world_mut().entity_mut(picker).insert(more);
+    app.update();
+    assert_eq!(state(&app), Some((vec![4], vec![2])));
+    // An item gone takes its tick with it.
+    let mut fewer = filled(&["water"]);
+    fewer.items.pop();
+    app.world_mut().entity_mut(picker).insert(fewer);
+    app.update();
+    assert_eq!(state(&app), Some((vec![], vec![1])));
+}
+
+/// A picker filled again finds each ticked item once: two alike keep two
+/// ticks, items that share a command are told apart by their labels, and
+/// a label never stands for the command of an item gone.
+#[test]
+fn a_picker_filled_again_finds_each_ticked_item_once() {
+    let (mut app, _) = view_app();
+    let filled = |items: &[(&str, &str)]| {
+        let mut picker = Picker::new("Plugins").multiple();
+        let items = items.iter();
+        picker.items = (items.map(|(label, command)| PickItem::new(*label, *command))).collect();
+        picker
+    };
+    let ticked = |app: &mut App, was: &[(&str, &str)], keys: &str, now: &[(&str, &str)]| {
+        let picker = app.world_mut().spawn(filled(was)).id();
+        app.update();
+        press(app, keys);
+        app.world_mut().entity_mut(picker).insert(filled(now));
+        app.update();
+        let state = app.world().get::<PickerInput>(picker);
+        let ticked = state.map(|state| state.ticked.clone());
+        app.world_mut().entity_mut(picker).despawn();
+        app.update();
+        ticked
+    };
+    let alike = [("x", ""), ("x", "")];
+    let more = [("new", ""), ("x", ""), ("x", "")];
+    assert_eq!(
+        ticked(&mut app, &alike, "tab down tab", &more),
+        Some(vec![1, 2])
+    );
+    assert_eq!(ticked(&mut app, &alike, "tab", &more), Some(vec![1]));
+    let shared = [("first", "run"), ("second", "run")];
+    let above = [("other", "walk"), ("first", "run"), ("second", "run")];
+    assert_eq!(ticked(&mut app, &shared, "down tab", &above), Some(vec![2]));
+    let renamed = [("other", "walk"), ("first", "run"), ("2nd", "run")];
+    assert_eq!(
+        ticked(&mut app, &shared, "down tab", &renamed),
+        Some(vec![2])
+    );
+    let gone = [("x", "")];
+    assert_eq!(ticked(&mut app, &[("a", "x")], "tab", &gone), Some(vec![]));
+}
+
+/// A question of choices only that takes the place of one answered in the
+/// input, one shown beside the work too, is picked over the transcript
+/// with Enter, and the input has the draft back.
+#[test]
+fn a_choice_question_taking_the_place_of_one_in_the_input_is_picked() {
+    use rig_ecs::stage::SupersededBy;
+
+    use crate::tests::{input, typed};
+
+    let which = Ask::new("Which?")
+        .with(Choice::new("yes", "A"))
+        .with(Choice::new("b", "B"));
+    for new in [which, Ask::yes_no("Continue?").inline()] {
+        let (mut app, agent) = view_app();
+        app.init_resource::<Answered>().add_observer(record_answers);
+        type_text(&mut app, "my draft");
+        let old = Ask::new("Title?").initial("Fix the parser");
+        let old = app.world_mut().spawn((old, ForAgent(agent))).id();
+        app.update();
+        assert_eq!(typed(&app), "Fix the parser");
+        let title = new.title.clone();
+        let new = app.world_mut().spawn((new, ForAgent(agent))).id();
+        app.world_mut().entity_mut(old).insert(SupersededBy(new));
+        app.update();
+        let state = app.world().get::<PickerInput>(new);
+        assert_eq!(state.map(PickerInput::in_input), Some(false), "{title}");
+        assert_eq!(input(&app).answering(), None, "{title}");
+        assert_eq!(typed(&app), "my draft", "{title}");
+        press(&mut app, "enter");
+        let answer = Some(Answer::choice("yes".to_owned()));
+        let answered = app.world().resource::<Answered>().0.last().cloned();
+        assert_eq!(answered, Some((title, answer)));
+        assert_eq!(typed(&app), "my draft");
+    }
+}
+
+/// A question answered in the input that takes the place of one picked
+/// over the transcript takes the input with its own text, and Enter
+/// answers it with that.
+#[test]
+fn a_question_in_the_input_taking_the_place_of_a_choice_question_takes_the_input() {
+    use rig_ecs::stage::SupersededBy;
+
+    use crate::tests::{input, typed};
+
+    let (mut app, agent) = view_app();
+    app.init_resource::<Answered>().add_observer(record_answers);
+    type_text(&mut app, "my draft");
+    let old = app.world_mut();
+    let old = old.spawn((Ask::yes_no("Continue?"), ForAgent(agent))).id();
+    app.update();
+    let new = Ask::new("Title?").initial("Fix the parser");
+    let new = app.world_mut().spawn((new, ForAgent(agent))).id();
+    app.world_mut().entity_mut(old).insert(SupersededBy(new));
+    app.update();
+    let state = app.world().get::<PickerInput>(new);
+    assert_eq!(state.map(PickerInput::in_input), Some(true));
+    assert_eq!(input(&app).answering(), Some(new));
+    assert_eq!(typed(&app), "Fix the parser");
+    press(&mut app, "enter");
+    let answer = Some(Answer::text("Fix the parser"));
+    let answered = app.world().resource::<Answered>().0.last().cloned();
+    assert_eq!(answered, Some(("Title?".to_owned(), answer)));
+    assert_eq!(typed(&app), "my draft");
+}
+
+/// Gives the answer of the question the main input answers to `editor`
+/// instead.
+fn hold_in(app: &mut App, editor: Entity, ask: Entity, initial: &str) {
+    crate::tests::edit(app, Editor::drop_question);
+    if let Some(mut editor) = app.world_mut().get_mut::<Editor>(editor) {
+        editor.answer(ask, initial);
+    }
+}
+
+/// A question in the input whose editor is gone, such as a closed panel's,
+/// goes to the main input, which keeps its draft for when it is answered.
+#[test]
+fn a_question_whose_editor_is_gone_goes_to_the_main_input() {
+    use crate::tests::{input, typed};
+
+    let (mut app, agent) = view_app();
+    type_text(&mut app, "my draft");
+    let panel = app.world_mut().spawn(Editor::default()).id();
+    let ask = Ask::new("Title?").initial("Fix the parser");
+    let ask = app.world_mut().spawn((ask, ForAgent(agent))).id();
+    app.update();
+    hold_in(&mut app, panel, ask, "Fix the parser");
+    app.update();
+    assert_eq!(typed(&app), "my draft");
+    app.world_mut().entity_mut(panel).despawn();
+    app.update();
+    assert_eq!(input(&app).answering(), Some(ask));
+    assert_eq!(typed(&app), "Fix the parser");
+    press(&mut app, "enter");
+    assert!(app.world().get::<Outcome>(ask).is_some());
+    assert_eq!(typed(&app), "my draft");
+}
+
+/// A question in a panel's editor that is answered elsewhere leaves that
+/// editor with its own text, answering nothing.
+#[test]
+fn a_question_closed_elsewhere_leaves_no_editor_answering_it() {
+    let (mut app, agent) = view_app();
+    let mut search = Editor::default();
+    search.set("my search");
+    let panel = app.world_mut().spawn(search).id();
+    let ask = Ask::new("Title?").initial("Fix the parser");
+    let ask = app.world_mut().spawn((ask, ForAgent(agent))).id();
+    app.update();
+    hold_in(&mut app, panel, ask, "Fix the parser");
+    app.update();
+    let held = |app: &App| {
+        let editor = app.world().get::<Editor>(panel);
+        editor.map(|editor| (editor.answering(), editor.text().to_owned()))
+    };
+    assert_eq!(held(&app), Some((Some(ask), "Fix the parser".to_owned())));
+    let elsewhere = Outcome::custom("answered elsewhere");
+    app.world_mut().entity_mut(ask).insert(elsewhere);
+    app.update();
+    assert_eq!(held(&app), Some((None, "my search".to_owned())));
+}
+
+#[test]
+fn r1_a_narrow_branch_picker_is_not_painted_over_by_its_conversation_preview() {
+    use rig_core::completion::Message;
+    use rig_harness::pick::PickPreview;
+
+    let (mut app, _) = view_app();
+    app.insert_resource(crate::TuiTestScreen::new(80, 30));
+    let mut picker = Picker::new("Session branches").item("the current branch tip", "");
+    picker.open_all = true;
+    let preview = PickPreview::Conversation {
+        conversation: rig_core::conversation::Conversation::from_messages([Message::user(
+            "preview-only transcript",
+        )]),
+        at: None,
+    };
+    app.world_mut().spawn((picker, preview));
+    app.update();
+    app.update();
+    let screen = screen_rows(&app).join("\n");
+    assert!(screen.contains("the current branch tip"), "{screen}");
+    assert!(!screen.contains("preview-only transcript"), "{screen}");
+}

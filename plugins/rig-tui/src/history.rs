@@ -10,7 +10,7 @@ use rig_harness::prelude::{Files, PluginData, ShownAgent};
 use rig_tools::attach::typed_prompts;
 
 use super::editor::Editor;
-use super::jsonl::{self, Kept};
+use super::jsonl::{self, FailedAppend, Kept};
 
 /// The file of the history in its [`PromptHistory::file`].
 const HISTORY_FILE: &str = "tui/history.jsonl";
@@ -56,8 +56,9 @@ pub struct PromptHistory {
     pub file: Option<Arc<dyn Files>>,
     /// The prompts recorded since the last save.
     unsaved: Vec<String>,
-    /// Whether the last append failed and may have left a partial line on disk.
-    append_failed: bool,
+    /// Exact byte range left behind when the last append failed, so a
+    /// retry reconciles only what this session wrote.
+    failed: Option<FailedAppend>,
 }
 
 impl PromptHistory {
@@ -83,7 +84,7 @@ impl PromptHistory {
             entries,
             file: Some(files),
             unsaved: Vec::new(),
-            append_failed: false,
+            failed: None,
         }
     }
 
@@ -224,7 +225,10 @@ pub(crate) fn record(
 
 /// Adds the prompts recorded since the last save that are still kept to
 /// the file. Pending prompts stay queued when the write fails, so a later
-/// save retries them against the current filter.
+/// save retries them against the current filter: the next one that records
+/// a prompt, and one last try as the app exits. A retry adds only what the
+/// failed write left out, so the file holds each line once, and takes out
+/// what it left of a prompt the filter has changed or dropped since.
 pub(crate) fn save(mut history: ResMut<PromptHistory>) {
     if history.unsaved.is_empty() {
         return;
@@ -235,20 +239,25 @@ pub(crate) fn save(mut history: ResMut<PromptHistory>) {
             .iter()
             .filter(|text| history.entries.contains(text))
             .collect();
-        if !kept.is_empty() {
-            let target = Kept(file, HISTORY_FILE);
-            let result = if history.append_failed {
-                jsonl::append_from_new_line(&target, kept)
-            } else {
-                jsonl::append(&target, kept)
-            };
-            if let Err(failure) = result {
-                history.bypass_change_detection().append_failed = true;
-                warn!("could not save the prompt history: {failure}");
-                return;
-            }
-            history.append_failed = false;
+        let target = Kept(file, HISTORY_FILE);
+        let mut failed = history.failed.clone();
+        let result = match &mut failed {
+            Some(failed) => jsonl::append_rest(&target, kept, failed),
+            None if kept.is_empty() => Ok(()),
+            None => match jsonl::append_tracked(&target, kept) {
+                Ok(()) => Ok(()),
+                Err((failure, recorded)) => {
+                    failed = recorded;
+                    Err(failure)
+                }
+            },
+        };
+        if let Err(failure) = result {
+            history.bypass_change_detection().failed = failed;
+            warn!("could not save the prompt history: {failure}");
+            return;
         }
+        history.failed = None;
     }
     history.unsaved.clear();
 }
