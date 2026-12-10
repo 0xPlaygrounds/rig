@@ -797,7 +797,7 @@ impl ReplyFold {
                 // last fragment arrives.
                 let mut text = Text::new(text);
                 let provider = &self.origin.provider;
-                let dropped = citation::attach(&mut text, Vec::new(), citations);
+                let dropped = citation::attach_in_place(&mut text, true, citations);
                 notes.extend(dropped.into_iter().map(|reason| {
                     Note::Citation("dropped a citation", provider.clone(), index, Some(reason))
                 }));
@@ -925,12 +925,7 @@ impl ReplyFold {
         let content = ended_content(&mut self.choice, items, position);
         match content {
             Some(AssistantContent::Text(text)) => {
-                let kept = if replace {
-                    Vec::new()
-                } else {
-                    text.citations().to_vec()
-                };
-                let reasons = citation::attach(text, kept, citations);
+                let reasons = citation::attach_in_place(text, replace, citations);
                 let reasons = reasons.into_iter().map(Some);
                 notes.extend(reasons.map(|reason| dropped("dropped a citation", reason)));
             }

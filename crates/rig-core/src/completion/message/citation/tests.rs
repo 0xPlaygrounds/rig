@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use super::{Citation, Source, SourceLocation, Span, attach, resolve};
+use super::{Citation, Source, SourceLocation, Span, attach, attach_in_place, resolve};
 use crate::message::{AssistantContent, Text};
 use crate::wire::{SpanUnit, WireCitation, WireSpan};
 
@@ -165,4 +165,131 @@ fn citations_round_trip_and_unreadable_ones_load_as_none() {
     overrun["citations"]["list"][0]["span"] = json!({"start": 0, "end": 99});
     let loaded: Text = serde_json::from_value(overrun).expect("loads");
     assert!(loaded.citations().is_empty());
+}
+
+#[test]
+fn multi_citation_unicode_checkpoints_match_exact_slices() {
+    // Mix 1-, 2-, 3-, and 4-byte UTF-8 characters (including surrogate pairs
+    // crossing the 64-unit UTF-16 checkpoint stride).
+    let mut body = String::new();
+    let mut char_offsets = Vec::new();
+    let mut utf16_offsets = Vec::new();
+    let mut chars_seen = 0u64;
+    let mut utf16_seen = 0u64;
+
+    for i in 0..40 {
+        let piece = match i % 4 {
+            0 => "Dock é ",
+            1 => "𝄞 clef ",
+            2 => "中文 ",
+            _ => "Seven! ",
+        };
+        let byte_start = body.len();
+        let char_start = chars_seen;
+        let utf16_start = utf16_seen;
+        body.push_str(piece);
+        for ch in piece.chars() {
+            chars_seen += 1;
+            utf16_seen += ch.len_utf16() as u64;
+        }
+        char_offsets.push((char_start, chars_seen, byte_start..body.len(), piece));
+        utf16_offsets.push((utf16_start, utf16_seen, byte_start..body.len(), piece));
+    }
+
+    // Build a batch of Chars + Utf16 + Bytes + invalid citations covering
+    // start, checkpoint boundaries, end == len, surrogate splits, and overruns.
+    let mut wire = Vec::new();
+    let mut expected_quotes = Vec::new();
+
+    for &(cs, ce, _, quote) in &char_offsets {
+        wire.push(WireCitation::new(
+            Some(span(cs, ce, SpanUnit::Chars).quoted(quote)),
+            vec![url("https://chars.example")],
+        ));
+        expected_quotes.push(quote);
+    }
+    for &(us, ue, _, quote) in &utf16_offsets {
+        wire.push(WireCitation::new(
+            Some(span(us, ue, SpanUnit::Utf16).quoted(quote)),
+            vec![url("https://utf16.example")],
+        ));
+        expected_quotes.push(quote);
+    }
+    // Empty span at the very end in both Chars and Utf16.
+    wire.push(WireCitation::new(
+        Some(span(chars_seen, chars_seen, SpanUnit::Chars).quoted("")),
+        vec![url("https://end-char.example")],
+    ));
+    expected_quotes.push("");
+    wire.push(WireCitation::new(
+        Some(span(utf16_seen, utf16_seen, SpanUnit::Utf16).quoted("")),
+        vec![url("https://end-utf16.example")],
+    ));
+    expected_quotes.push("");
+
+    // Surrogate-pair splits (on the first "𝄞" at utf16_offsets[1].0) and overruns.
+    let surrogate_unit = utf16_offsets.get(1).map_or(0, |&(start, _, _, _)| start) + 1;
+    wire.push(WireCitation::new(
+        Some(span(surrogate_unit, surrogate_unit + 2, SpanUnit::Utf16)),
+        vec![url("https://split-start.example")],
+    ));
+    wire.push(WireCitation::new(
+        Some(span(surrogate_unit - 1, surrogate_unit, SpanUnit::Utf16)),
+        vec![url("https://split-end.example")],
+    ));
+    wire.push(WireCitation::new(
+        Some(span(10, 5, SpanUnit::Chars)),
+        vec![url("https://reversed.example")],
+    ));
+    wire.push(WireCitation::new(
+        Some(span(0, chars_seen + 1, SpanUnit::Chars)),
+        vec![url("https://overrun.example")],
+    ));
+
+    let mut text = Text::new(body);
+    let dropped = attach_in_place(&mut text, true, wire);
+    assert_eq!(dropped.len(), 4);
+    let cited: Vec<Option<&str>> = text.citations().iter().map(|c| text.cited(c)).collect();
+    let expected: Vec<Option<&str>> = expected_quotes.into_iter().map(Some).collect();
+    assert_eq!(cited, expected);
+}
+
+#[test]
+fn attach_in_place_appends_and_replaces() {
+    let mut text = Text::new(TEXT);
+
+    // Appending empty wire to empty leaves none.
+    assert!(attach_in_place(&mut text, false, Vec::new()).is_empty());
+    assert!(text.citations().is_empty());
+
+    // First append binds fingerprint.
+    let dropped = attach_in_place(
+        &mut text,
+        false,
+        vec![WireCitation::new(
+            Some(span(4, 14, SpanUnit::Chars).quoted("Dock Seven")),
+            vec![url("https://first.example")],
+        )],
+    );
+    assert!(dropped.is_empty());
+    assert_eq!(text.citations().len(), 1);
+
+    // Subsequent append extends in place without dropping prior entries.
+    let dropped = attach_in_place(
+        &mut text,
+        false,
+        vec![WireCitation::new(None, vec![url("https://second.example")])],
+    );
+    assert!(dropped.is_empty());
+    assert_eq!(text.citations().len(), 2);
+    let cited: Vec<_> = text.citations().iter().map(|c| text.cited(c)).collect();
+    assert_eq!(cited, [Some("Dock Seven"), Some(TEXT)]);
+
+    // Empty append keeps existing citations.
+    assert!(attach_in_place(&mut text, false, Vec::new()).is_empty());
+    assert_eq!(text.citations().len(), 2);
+
+    // Replace with empty clears citations.
+    assert!(attach_in_place(&mut text, true, Vec::new()).is_empty());
+    assert!(text.citations().is_empty());
 }
