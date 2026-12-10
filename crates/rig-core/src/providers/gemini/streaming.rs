@@ -81,7 +81,9 @@ impl Decoder<Completion> for GenerateContentDecoder {
     type Event = GenerateContentChunk;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<GenerateContentChunk> {
-        match wire::classify_marker_keyed_frame(&frame.as_str(), RECOGNIZABLE_CHUNK_KEYS) {
+        match wire::classify_marker_keyed_map(&frame.as_str(), RECOGNIZABLE_CHUNK_KEYS)
+            .map(GenerateContentChunk)
+        {
             chunk @ WireEvent::Known(_) => chunk,
             // ID-only metadata must not create an unknown-content truncation tail.
             _ if Self::is_analysis_only(&frame) => {

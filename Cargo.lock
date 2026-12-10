@@ -14586,6 +14586,7 @@ dependencies = [
  "futures",
  "futures-timer",
  "http",
+ "memchr",
  "mime",
  "serde",
  "thiserror 2.0.21",
