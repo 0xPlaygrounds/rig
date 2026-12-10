@@ -100,62 +100,47 @@ enum State {
     Settled,
 }
 
-/// One model step: open the completion dispatch (its effect, patched or not,
-/// keeps the medium's `stream` flag), run `source`'s model turn through it,
-/// and close it, observe-only, if the turn did not settle it. An error from
-/// the turn is yielded after the close. A `Cancelled` denial cancels the run
-/// and any other denial fails it; a denied completion has no outcome.
-pub(crate) fn model_step<'a, S: TurnSource>(
-    source: &'a mut S,
-    runner: &'a AgentRunner,
-    hook_ctx: &'a HookContext,
-    run: &'a mut AgentRun,
-    request: CompletionRequest,
-    prepared: PreparedCompletionRequest,
-    chat_span: tracing::Span,
-) -> DriveStream<'a> {
-    Box::pin(async_stream::stream! {
-        hook_ctx.set_output_tool(prepared.policy.output_tool());
-        let kind = EffectKind::Completion { request: request.into(), stream: S::STREAMS };
-        let opened = DispatchScope::open(runner, hook_ctx, kind, None)
-            .instrument(chat_span.clone())
-            .await;
-        let mut scope = match opened {
-            Ok(scope) => scope,
-            Err((_, report)) => {
-                yield Err(match report.kind {
-                    ErrorKind::Cancelled => run.cancel_error(report.message),
-                    _ => PromptError::Report(report),
-                });
-                return;
-            }
+impl<S> CompletionScope<S> {
+    /// Open one completion dispatch (its effect, patched or not, keeps the
+    /// medium's `stream` flag) and record tool definitions on `chat_span`.
+    /// A `Cancelled` denial cancels the run and any other denial fails it.
+    pub(crate) async fn open(
+        runner: &AgentRunner,
+        hook_ctx: &HookContext,
+        run: &AgentRun,
+        request: CompletionRequest,
+        output_tool: Option<&str>,
+        chat_span: &tracing::Span,
+        streams: bool,
+    ) -> Result<Self, PromptError> {
+        hook_ctx.set_output_tool(output_tool);
+        let kind = EffectKind::Completion {
+            request: request.into(),
+            stream: streams,
         };
+        let mut scope = DispatchScope::open(runner, hook_ctx, kind, None)
+            .instrument(chat_span.clone())
+            .await
+            .map_err(|(_, report)| match report.kind {
+                ErrorKind::Cancelled => run.cancel_error(report.message),
+                _ => PromptError::Report(report),
+            })?;
         if let EffectKind::Completion { request, stream } = &mut scope.kind {
-            *stream = S::STREAMS;
+            *stream = streams;
             // After dispatch hooks, so the span shows the tools actually sent.
             rig_core::telemetry::record_tool_definitions(
-                &chat_span,
+                chat_span,
                 request,
                 runner.config.record_telemetry_content,
             );
         }
-        let (answer, state, source_marker) = (None, State::Open, PhantomData);
-        let mut scope = CompletionScope::<S> { scope, answer, state, source: source_marker };
-        let mut turn =
-            source.run_model_turn(runner, hook_ctx, run, prepared, chat_span, &mut scope);
-        let error = loop {
-            match turn.next().await {
-                Some(Ok(item)) => yield Ok(item),
-                Some(Err(err)) => break Some(err),
-                None => break None,
-            }
-        };
-        drop(turn);
-        scope.fire(runner, hook_ctx, error.as_ref()).await;
-        if let Some(err) = error {
-            yield Err(err);
-        }
-    })
+        Ok(Self {
+            scope,
+            answer: None,
+            state: State::Open,
+            source: PhantomData,
+        })
+    }
 }
 
 impl<M> CompletionScope<M> {
@@ -194,7 +179,7 @@ impl<M> CompletionScope<M> {
     /// Fire the outcome once: the recorded answer, else `error`. No-op once
     /// settled. Outside [`Self::close`] it is observe-only, so a replacement
     /// is ignored.
-    async fn fire(
+    pub(crate) async fn fire(
         &mut self,
         runner: &AgentRunner,
         ctx: &HookContext,
@@ -260,12 +245,15 @@ impl CompletionScope<StreamingTurnSource> {
 
     /// End `stream` and record its response or error here and, with the
     /// reply's usage, in `run`. The recorded response is returned so the turn
-    /// can amend the choice the hooks see.
+    /// can amend the choice the hooks see. When `observe_outcome` is false,
+    /// `response.raw` is moved out instead of cloned because no outcome hook
+    /// reads it.
     pub(crate) async fn finish_stream(
         &mut self,
         stream: CompletionStream,
         run: &mut AgentRun,
         span: &tracing::Span,
+        observe_outcome: bool,
     ) -> Result<(&mut CompletionResponse, CompletionCall), PromptError> {
         let response = match stream.finish().await {
             Ok(response) => self.answer.insert(Ok(response)),
@@ -279,7 +267,12 @@ impl CompletionScope<StreamingTurnSource> {
             return Err(PromptError::Report(no_answer()));
         };
         span.record_token_usage(&response.usage);
-        let (usage, identity, raw) = (response.usage, response.identity(), response.raw.clone());
+        let raw = if observe_outcome {
+            response.raw.clone()
+        } else {
+            std::mem::take(&mut response.raw)
+        };
+        let (usage, identity) = (response.usage, response.identity());
         let call =
             run.record_streamed_completion_call(usage, identity, response.finish_reason(), raw)?;
         Ok((response, call))

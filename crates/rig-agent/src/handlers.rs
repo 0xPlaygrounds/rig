@@ -430,47 +430,14 @@ impl Handlers {
             );
             return Box::pin(futures::stream::iter([Err(report)]));
         }
-        let this = self.clone();
-        let beside = Beside {
-            handler,
-            ..Beside::default()
-        };
-        let events = async_stream::stream! {
-            yield_once().await;
-            let (handler, dispatch, _) = match this.open(id, &key, &kind, beside) {
-                Ok(opened) => opened,
-                Err(report) => {
-                    yield Err(report);
-                    return;
-                }
-            };
-            let mut events = handler.handle(kind, dispatch).await.into_stream();
-            let (mut ahead, mut drained, mut ended) = (VecDeque::new(), false, false);
-            loop {
-                // What the handler has ready is read, and recorded, before
-                // the next item is handed on, up to `READ_AHEAD` items.
-                let next = std::future::poll_fn(|cx| {
-                    while !drained && ahead.len() < READ_AHEAD {
-                        match events.poll_next_unpin(cx) {
-                            Poll::Ready(Some(item)) => ahead.push_back(item),
-                            Poll::Ready(None) => drained = true,
-                            Poll::Pending => break,
-                        }
-                    }
-                    match ahead.pop_front() {
-                        Some(item) => Poll::Ready(Some(item)),
-                        None if drained => Poll::Ready(None),
-                        None => Poll::Pending,
-                    }
-                })
-                .await;
-                let Some(item) = next else { break };
-                ended |= matches!(item, Ok(Relayed::Done(_)) | Err(_));
-                yield item;
-            }
-            if !ended {
-                yield Err(rig_core::serve::stream_truncated());
-            }
+        let events = ServeStream {
+            state: ServeStreamState::YieldOnce(Some(ServeStreamStart {
+                handlers: self.clone(),
+                id,
+                key,
+                kind,
+                handler,
+            })),
         };
         Box::pin(tracing_futures::Instrument::instrument(
             events,
@@ -545,6 +512,120 @@ type Opened = Result<
 
 /// How many items of a streamed reply are read ahead of its consumer.
 const READ_AHEAD: usize = 64;
+
+struct ServeStreamStart {
+    handlers: Handlers,
+    id: EffectId,
+    key: HandlerKey,
+    kind: EffectKind,
+    handler: Option<ErasedHandler>,
+}
+
+enum ServeStreamState {
+    YieldOnce(Option<ServeStreamStart>),
+    ReadyToOpen(Option<ServeStreamStart>),
+    Opening(rig_core::wasm_compat::WasmBoxedFuture<'static, rig_core::serve::Reply>),
+    Streaming {
+        events: WasmBoxedStream<'static, Result<Relayed, ErrorReport>>,
+        ahead: VecDeque<Result<Relayed, ErrorReport>>,
+        drained: bool,
+        ended: bool,
+    },
+    Done,
+}
+
+/// Concrete stream powering [`Handlers::serve_stream`] without an extra
+/// `async_stream` generator layer per streamed delta.
+struct ServeStream {
+    state: ServeStreamState,
+}
+
+impl futures::Stream for ServeStream {
+    type Item = Result<Relayed, ErrorReport>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            match &mut this.state {
+                ServeStreamState::YieldOnce(start) => {
+                    let start = start.take();
+                    this.state = ServeStreamState::ReadyToOpen(start);
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                ServeStreamState::ReadyToOpen(start) => {
+                    let Some(start) = start.take() else {
+                        this.state = ServeStreamState::Done;
+                        return Poll::Ready(None);
+                    };
+                    let beside = Beside {
+                        handler: start.handler,
+                        ..Beside::default()
+                    };
+                    match start
+                        .handlers
+                        .open(start.id, &start.key, &start.kind, beside)
+                    {
+                        Ok((handler, dispatch, _)) => {
+                            let kind = start.kind;
+                            this.state = ServeStreamState::Opening(Box::pin(async move {
+                                handler.handle(kind, dispatch).await
+                            }));
+                        }
+                        Err(report) => {
+                            this.state = ServeStreamState::Done;
+                            return Poll::Ready(Some(Err(report)));
+                        }
+                    }
+                }
+                ServeStreamState::Opening(fut) => match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(reply) => {
+                        this.state = ServeStreamState::Streaming {
+                            events: reply.into_stream(),
+                            ahead: VecDeque::with_capacity(READ_AHEAD),
+                            drained: false,
+                            ended: false,
+                        };
+                    }
+                },
+                ServeStreamState::Streaming {
+                    events,
+                    ahead,
+                    drained,
+                    ended,
+                } => {
+                    // What the handler has ready is read, and recorded, before
+                    // the next item is handed on, up to `READ_AHEAD` items.
+                    while !*drained && ahead.len() < READ_AHEAD {
+                        match events.poll_next_unpin(cx) {
+                            Poll::Ready(Some(item)) => ahead.push_back(item),
+                            Poll::Ready(None) => *drained = true,
+                            Poll::Pending => break,
+                        }
+                    }
+                    if let Some(item) = ahead.pop_front() {
+                        *ended |= matches!(item, Ok(Relayed::Done(_)) | Err(_));
+                        return Poll::Ready(Some(item));
+                    }
+                    if *drained {
+                        let was_ended = *ended;
+                        this.state = ServeStreamState::Done;
+                        if !was_ended {
+                            return Poll::Ready(Some(Err(rig_core::serve::stream_truncated())));
+                        }
+                        return Poll::Ready(None);
+                    }
+                    return Poll::Pending;
+                }
+                ServeStreamState::Done => return Poll::Ready(None),
+            }
+        }
+    }
+}
 
 /// Pending once, waking itself: the dispatches a caller makes in one pass
 /// all begin, in the order made, before any of them is answered.

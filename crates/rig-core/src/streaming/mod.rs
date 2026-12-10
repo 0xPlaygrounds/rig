@@ -24,16 +24,16 @@ use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 
 use crate::completion::CompletionResponse;
-use crate::driver::{Opened, Opening, Reply, record_request_id};
+use crate::driver::{Reply, record_request_id};
 use crate::error::{ErrorReport, ProviderError};
 pub use crate::json_utils::parse_partial_arguments;
 use crate::operation::{Completion, ReplyFold};
 use crate::providers::internal::{LogTarget, trace_json};
 use crate::session::{LinkSession, Turn};
 use crate::wasm_compat::{WasmBoxedStream, WasmCompatSend};
-use crate::wire::document::{Reassemble, Unreassembled};
+use crate::wire::document::Reassemble;
 use crate::wire::reply::Items;
-use crate::wire::{Decoder, Flow, Operation, Out, State, WireEvent};
+use crate::wire::{Decoder, Operation, State};
 pub use event::{Item, Part, PartKind, SequenceError, StreamEvent, StreamRecord};
 use web_time::Instant;
 
@@ -251,6 +251,10 @@ impl<Op: Operation> Streamed<Op> {
     /// reply that failed.
     pub(crate) async fn finish_routed(mut self) -> Result<Op::Response, (ProviderError, String)> {
         while self.next().await.is_some() {}
+        self.finish_drained_routed()
+    }
+
+    fn finish_drained_routed(self) -> Result<Op::Response, (ProviderError, String)> {
         let mut state = self.reading.into_state();
         let path = std::mem::take(&mut state.route);
         let ended = self
@@ -291,9 +295,11 @@ impl Streamed<Completion> {
         events: WasmBoxedStream<'static, Result<Relayed, ErrorReport>>,
     ) -> Self {
         let label = label.into();
-        let reply = Reply::new(ReplyFold::relayed(&*label), Relay, None::<Unreassembled>);
-        let events = events.map(|event| event.map_err(|why| ProviderError::Relayed(Box::new(why))));
-        let reading = LinkSession::new(reply, Opening::ready(Opened::new(events)));
+        let reading = RelayedReading {
+            events: Some(events),
+            state: State::new(ReplyFold::relayed(&*label)),
+            items: Items::<Completion>::default(),
+        };
         Self::new(Box::new(reading), tracing::Span::none(), label)
     }
 
@@ -301,32 +307,11 @@ impl Streamed<Completion> {
     /// provider reported before the end, then the response it folds into,
     /// or the error that ended it. A reply cut short closes the
     /// relay without a response, as its transport closed.
-    pub fn into_relay(mut self) -> WasmBoxedStream<'static, Result<Relayed, ErrorReport>> {
+    pub fn into_relay(self) -> WasmBoxedStream<'static, Result<Relayed, ErrorReport>> {
         let origin = self.reading.state().fold.origin().clone();
-        Box::pin(async_stream::stream! {
-            yield Ok(Relayed::Origin(origin));
-            while let Some(taken) = futures::future::poll_fn(|cx| self.poll_taken(cx, true)).await {
-                let item = match taken {
-                    Taken::Usage(usage) => {
-                        yield Ok(Relayed::Usage(usage));
-                        continue;
-                    }
-                    Taken::Item(item) => item,
-                };
-                match item {
-                    Ok(item) => yield Ok(Relayed::Item(item)),
-                    Err(ProviderError::Truncated) => return,
-                    Err(error) => {
-                        yield Err(ErrorReport::from(&error));
-                        return;
-                    }
-                }
-            }
-            match self.finish().await {
-                Ok(response) => yield Ok(Relayed::Done(Arc::new(response))),
-                Err(ProviderError::Truncated) => {}
-                Err(error) => yield Err(ErrorReport::from(&error)),
-            }
+        Box::pin(RelayStream {
+            origin: Some(origin),
+            stream: Some(self),
         })
     }
 
@@ -346,29 +331,107 @@ impl Streamed<Completion> {
     }
 }
 
-/// The decoder of a relayed reply: its items pass through, and the response
-/// its origin folded ends it. A relay that ends without one was cut short.
-struct Relay;
+/// Direct [`Reading`] over a relayed completion stream, avoiding a nested
+/// [`LinkSession`] and decoder round-trip per streamed item.
+struct RelayedReading {
+    events: Option<WasmBoxedStream<'static, Result<Relayed, ErrorReport>>>,
+    state: State<Completion>,
+    items: Items<Completion>,
+}
 
-impl Decoder<Completion, Relayed> for Relay {
-    type Event = Relayed;
-
-    fn classify(&self, relayed: Relayed) -> WireEvent<Relayed> {
-        WireEvent::Known(relayed)
+impl Reading<Completion> for RelayedReading {
+    fn poll_turn(&mut self, cx: &mut Context<'_>, _clock: &Instant) -> Poll<Turn> {
+        loop {
+            let Some(events) = self.events.as_mut() else {
+                return Poll::Ready(Ok(ControlFlow::Break(())));
+            };
+            match ready!(events.as_mut().poll_next(cx)) {
+                Some(Ok(Relayed::Origin(origin))) => {
+                    ReplyFold::set_origin(&mut self.state.fold, origin);
+                }
+                Some(Ok(Relayed::Usage(usage))) => {
+                    self.state.usage = Some(usage);
+                    return Poll::Ready(Ok(ControlFlow::Continue(())));
+                }
+                Some(Ok(Relayed::Item(item))) => {
+                    self.items.push_back(Ok(item));
+                    return Poll::Ready(Ok(ControlFlow::Continue(())));
+                }
+                Some(Ok(Relayed::Done(response))) => {
+                    self.state.response = Some(Arc::unwrap_or_clone(response));
+                    self.events = None;
+                    return Poll::Ready(Ok(ControlFlow::Break(())));
+                }
+                Some(Err(why)) => {
+                    self.events = None;
+                    return Poll::Ready(Err(ProviderError::Relayed(Box::new(why))));
+                }
+                None => {
+                    self.events = None;
+                    return Poll::Ready(Ok(ControlFlow::Break(())));
+                }
+            }
+        }
     }
 
-    fn decode(
-        &mut self,
-        relayed: Relayed,
-        mut out: Out<'_, Completion>,
-    ) -> Result<Flow, ProviderError> {
-        match relayed {
-            Relayed::Origin(origin) => ReplyFold::set_origin(&mut out.state.fold, origin),
-            Relayed::Item(item) => out.items.push_back(Ok(item)),
-            Relayed::Usage(usage) => out.usage(usage),
-            Relayed::Done(response) => return Ok(out.respond(Arc::unwrap_or_clone(response))),
+    fn reply(&mut self) -> (&mut State<Completion>, &mut Items<Completion>) {
+        (&mut self.state, &mut self.items)
+    }
+
+    fn state(&self) -> &State<Completion> {
+        &self.state
+    }
+
+    fn abort(&mut self) {
+        self.events = None;
+        self.items.clear();
+    }
+
+    fn into_state(self: Box<Self>) -> State<Completion> {
+        self.state
+    }
+}
+
+/// Concrete stream powering [`Streamed::into_relay`] without `async_stream`
+/// yield-slot overhead on every delta.
+struct RelayStream {
+    origin: Option<crate::message::Origin>,
+    stream: Option<CompletionStream>,
+}
+
+impl Stream for RelayStream {
+    type Item = Result<Relayed, ErrorReport>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if let Some(origin) = this.origin.take() {
+            return Poll::Ready(Some(Ok(Relayed::Origin(origin))));
         }
-        Ok(Flow::More)
+        let Some(stream) = this.stream.as_mut() else {
+            return Poll::Ready(None);
+        };
+        match ready!(stream.poll_taken(cx, true)) {
+            Some(Taken::Usage(usage)) => Poll::Ready(Some(Ok(Relayed::Usage(usage)))),
+            Some(Taken::Item(Ok(item))) => Poll::Ready(Some(Ok(Relayed::Item(item)))),
+            Some(Taken::Item(Err(ProviderError::Truncated))) => {
+                this.stream = None;
+                Poll::Ready(None)
+            }
+            Some(Taken::Item(Err(error))) => {
+                this.stream = None;
+                Poll::Ready(Some(Err(ErrorReport::from(&error))))
+            }
+            None => {
+                let Some(stream) = this.stream.take() else {
+                    return Poll::Ready(None);
+                };
+                match stream.finish_drained_routed().map_err(|(error, _)| error) {
+                    Ok(response) => Poll::Ready(Some(Ok(Relayed::Done(Arc::new(response))))),
+                    Err(ProviderError::Truncated) => Poll::Ready(None),
+                    Err(error) => Poll::Ready(Some(Err(ErrorReport::from(&error)))),
+                }
+            }
+        }
     }
 }
 

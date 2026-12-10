@@ -26,7 +26,7 @@ use rig_core::{
     },
     telemetry::SpanCombinator,
     tool::Touches,
-    wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend, WasmCompatSync},
+    wasm_compat::{WasmBoxedFuture, WasmCompatSend},
 };
 
 use super::{
@@ -53,16 +53,11 @@ use crate::{
     streaming::{Item, Part, StreamEvent},
     tool::{ToolCatalog, ToolResult},
 };
-use dispatch::{CompletionScope, DispatchScope, model_step};
+use dispatch::{CompletionScope, DispatchScope};
 use projection::{ProjectedItems, committed_stream_items};
 
 mod dispatch;
 mod projection;
-
-/// A boxed, medium-specific item stream for one model turn. Boxed so a generic
-/// [`drive_agent`] can forward it without the per-step future leaking into the
-/// engine's own (`Send`) inference.
-pub(crate) type DriveStream<'a> = WasmBoxedStream<'a, Result<Surfaced, PromptError>>;
 
 /// What a model turn surfaces directly. It has no tool variants: tool items
 /// reach the stream only as [`ProjectedItems`] of committed history.
@@ -92,33 +87,31 @@ pub(crate) enum DriveItem {
 }
 
 /// Medium-specific model turns, span chaining, and final-item
-/// construction. Implementations resolve invalid calls during model ingestion
-/// and feed accepted turns back into the run; the engine runs tool calls.
-pub(crate) trait TurnSource: Sized + WasmCompatSend + WasmCompatSync {
-    /// Whether this source's completions are dispatched as streams.
-    const STREAMS: bool;
+/// construction. Driving both mediums through one enum lets [`drive_agent`]
+/// yield streamed deltas directly without a nested `async_stream` generator.
+pub(crate) enum TurnSource {
+    Unary(UnaryTurnSource),
+    Streaming(StreamingTurnSource),
+}
 
-    /// Run one model turn: issue the provider call through the engine's open
-    /// `scope`, feed the result into the sans-IO machine, and yield any
-    /// intermediate items. Returning normally advances the loop; yielding an
-    /// `Err` terminates the run. Only [`model_step`] calls this, and it closes
-    /// the scope on either exit.
-    fn run_model_turn<'a>(
-        &'a mut self,
-        runner: &'a AgentRunner,
-        hook_ctx: &'a HookContext,
-        run: &'a mut AgentRun,
-        prepared: PreparedCompletionRequest,
-        chat_span: tracing::Span,
-        scope: &'a mut CompletionScope<Self>,
-    ) -> DriveStream<'a>;
+impl TurnSource {
+    fn streams(&self) -> bool {
+        matches!(self, Self::Streaming(_))
+    }
 
-    /// Chain a chat or tool execute span into this medium's span sequence.
-    fn chain_span(&self, span: tracing::Span) -> tracing::Span;
+    fn chain_span(&self, span: tracing::Span) -> tracing::Span {
+        match self {
+            Self::Unary(source) => source.chain_span(span),
+            Self::Streaming(_) => span,
+        }
+    }
 
-    /// The item the run's response ends this medium's surface with: the
-    /// final stream item, or the response the blocking fold returns.
-    fn finish(&mut self, response: PromptResponse) -> DriveItem;
+    fn finish(&mut self, response: PromptResponse) -> DriveItem {
+        match self {
+            Self::Unary(_) => DriveItem::Done(response),
+            Self::Streaming(source) => source.finish(response),
+        }
+    }
 }
 
 pub(crate) fn store_error_usage(runner: &AgentRunner, run: &AgentRun) {
@@ -131,16 +124,13 @@ pub(crate) fn store_error_usage(runner: &AgentRunner, run: &AgentRun) {
 /// `ambient`. Yields stream items and a terminal response, or settles and
 /// yields an error. Only an agent span the run created receives run-level
 /// telemetry, so a caller's span is never polluted.
-pub(crate) fn drive_agent<S>(
+pub(crate) fn drive_agent(
     runner: AgentRunner,
-    mut source: S,
+    mut source: TurnSource,
     ambient: tracing::Span,
-) -> impl Stream<Item = Result<DriveItem, PromptError>>
-where
-    S: TurnSource,
-{
+) -> impl Stream<Item = Result<DriveItem, PromptError>> {
     let (agent_span, created_agent_span) = runner.open_agent_span(ambient);
-    let hook_ctx = runner.hook_context(S::STREAMS);
+    let hook_ctx = runner.hook_context(source.streams());
     let mut run = runner.build_run();
     let driver_span = agent_span.clone();
     let driver = async_stream::stream! {
@@ -340,23 +330,353 @@ where
                     run.set_previous_model(selected_label.clone());
                     previous_model = Some(selected_label);
 
-                    let mut turn_stream = model_step(
-                        &mut source,
-                        &runner,
-                        &hook_ctx,
-                        &mut run,
-                        request,
-                        prepared,
-                        chat_span,
+                    let observe_outcome = runner.config.hooks.observes(
+                        StepEventKind::for_family(rig_core::effect::EffectFamily::Completion),
                     );
-                    let turn_error = loop {
-                        match turn_stream.next().await {
-                            Some(Ok(item)) => yield Ok(DriveItem::Surfaced(item)),
-                            Some(Err(err)) => break Some(err),
-                            None => break None,
+                    let turn_error = match &mut source {
+                        TurnSource::Unary(unary) => {
+                            let mut scope = match CompletionScope::<UnaryTurnSource>::open(
+                                &runner,
+                                &hook_ctx,
+                                &run,
+                                request,
+                                prepared.policy.output_tool(),
+                                &chat_span,
+                                false,
+                            )
+                            .await
+                            {
+                                Ok(scope) => scope,
+                                Err(err) => fail!(err, break 'outer),
+                            };
+                            let err = unary
+                                .run_model_turn(
+                                    &runner,
+                                    &hook_ctx,
+                                    &mut run,
+                                    prepared,
+                                    chat_span,
+                                    &mut scope,
+                                )
+                                .await
+                                .err();
+                            scope.fire(&runner, &hook_ctx, err.as_ref()).await;
+                            err
+                        }
+                        TurnSource::Streaming(streaming) => {
+                            let mut scope = match CompletionScope::<StreamingTurnSource>::open(
+                                &runner,
+                                &hook_ctx,
+                                &run,
+                                request,
+                                prepared.policy.output_tool(),
+                                &chat_span,
+                                true,
+                            )
+                            .await
+                            {
+                                Ok(scope) => scope,
+                                Err(err) => fail!(err, break 'outer),
+                            };
+                            let attempt_max_tokens = prepared.max_tokens;
+                            let mut turn_err: Option<PromptError> = None;
+                            'stream_turn: {
+                                let mut stream = match chat_span
+                                    .in_scope(|| scope.dispatch_stream(&runner, &prepared.model))
+                                {
+                                    Ok(stream) => stream,
+                                    Err(err) => {
+                                        turn_err = Some(err);
+                                        break 'stream_turn;
+                                    }
+                                };
+                                let mut assembler = StreamedTurnAssembler::new(prepared.policy);
+                                let mut deltas = DeltaObserver {
+                                    hooks: &runner.config.hooks,
+                                    ctx: &hook_ctx,
+                                    observes_text: streaming.observes_text_delta,
+                                    observes_reasoning: streaming.observes_reasoning_delta,
+                                    observes_tool_call: streaming.observes_tool_call_delta,
+                                    text: String::new(),
+                                    reasoning: BTreeMap::new(),
+                                    arguments: BTreeMap::new(),
+                                };
+                                let mut turn_recovered = false;
+                                let mut held: BTreeMap<Part, Vec<StreamEvent>> = BTreeMap::new();
+                                let mut ahead = VecDeque::new();
+                                while let Some(item) = match ahead.pop_front() {
+                                    Some(item) => item,
+                                    None => stream.next().await,
+                                } {
+                                    let item = match item {
+                                        Ok(item) => item,
+                                        Err(err) => {
+                                            turn_err = Some(err.into());
+                                            break 'stream_turn;
+                                        }
+                                    };
+                                    let mut next = match assembler.ingest(&item) {
+                                        Ok(event) => Some(event),
+                                        Err(err) => {
+                                            turn_err = Some(err.into());
+                                            break 'stream_turn;
+                                        }
+                                    };
+                                    let mut item_slot = Some(item);
+                                    while let Some(event) = next.take() {
+                                        match event {
+                                            StreamedTurnEvent::EmitIngested
+                                            | StreamedTurnEvent::EmitToolCallDelta => {
+                                                if deltas.any_observed()
+                                                    && let Some(Item::Event(event)) =
+                                                        item_slot.as_ref()
+                                                    && let Some(reason) = deltas
+                                                        .observe(event, |index| {
+                                                            assembler.streaming_tool_name(index)
+                                                        })
+                                                        .await
+                                                {
+                                                    drop(stream);
+                                                    turn_err = Some(run.cancel_error(reason));
+                                                    break 'stream_turn;
+                                                }
+                                                if let Some(item) = item_slot.take() {
+                                                    yield Ok(DriveItem::Surfaced(
+                                                        Surfaced::Provider(item),
+                                                    ));
+                                                }
+                                            }
+                                            StreamedTurnEvent::HoldToolCall => {
+                                                if let Some(Item::Event(event)) = item_slot.take()
+                                                {
+                                                    held.entry(event.part())
+                                                        .or_default()
+                                                        .push(event);
+                                                }
+                                            }
+                                            StreamedTurnEvent::EmitToolCall { call } => {
+                                                let end = match item_slot.take() {
+                                                    Some(Item::Event(StreamEvent::End {
+                                                        part,
+                                                        ..
+                                                    })) => Some(part),
+                                                    _ => None,
+                                                };
+                                                let replay = end
+                                                    .and_then(|part| held.remove(&part))
+                                                    .unwrap_or_default();
+                                                if let Some(part) = end {
+                                                    deltas.arguments.remove(&part.index());
+                                                }
+                                                for mut event in replay {
+                                                    if let StreamEvent::Start { name, .. } =
+                                                        &mut event
+                                                    {
+                                                        *name = Some(call.function.name.clone());
+                                                    }
+                                                    if deltas.any_observed()
+                                                        && let Some(reason) = deltas
+                                                            .observe(&event, |_| {
+                                                                Some(&call.function.name)
+                                                            })
+                                                            .await
+                                                    {
+                                                        drop(stream);
+                                                        turn_err = Some(run.cancel_error(reason));
+                                                        break 'stream_turn;
+                                                    }
+                                                    yield Ok(DriveItem::Surfaced(
+                                                        Surfaced::Provider(Item::Event(event)),
+                                                    ));
+                                                }
+                                                if let Some(part) = end {
+                                                    yield Ok(DriveItem::Surfaced(
+                                                        Surfaced::Provider(Item::Event(
+                                                            StreamEvent::End {
+                                                                part,
+                                                                content:
+                                                                    AssistantContent::ToolCall(
+                                                                        call,
+                                                                    ),
+                                                            },
+                                                        )),
+                                                    ));
+                                                }
+                                            }
+                                            StreamedTurnEvent::InvalidToolCall(invalid) => {
+                                                while !matches!(ahead.back(), Some(None)) {
+                                                    match futures::FutureExt::now_or_never(
+                                                        stream.next(),
+                                                    ) {
+                                                        Some(item) => ahead.push_back(item),
+                                                        None => break,
+                                                    }
+                                                }
+                                                let cut = matches!(ahead.back(), Some(None))
+                                                    && stream
+                                                        .partial()
+                                                        .cut_off_calls()
+                                                        .any(|cut| cut.id == invalid.tool_call.id);
+                                                if cut {
+                                                    next = assembler.keep_pending_cut_off();
+                                                    continue;
+                                                }
+                                                let rejected = match item_slot.as_ref() {
+                                                    Some(Item::Event(event)) => Some(event.part()),
+                                                    _ => None,
+                                                };
+                                                let partial =
+                                                    assembler.partial_turn(&stream.partial());
+                                                let hook_action = if streaming.has_hooks {
+                                                    let context = run
+                                                        .streamed_invalid_tool_call_context(
+                                                            &partial, &invalid,
+                                                        );
+                                                    runner
+                                                        .config
+                                                        .hooks
+                                                        .on_invalid_tool_call(&hook_ctx, &context)
+                                                        .await
+                                                } else {
+                                                    None
+                                                };
+                                                let action = hook_action.or_else(|| {
+                                                    match run.unhandled_invalid_tool_call() {
+                                                        UnhandledInvalidToolCall::Fail => {
+                                                            Some(InvalidToolCallAction::fail())
+                                                        }
+                                                        UnhandledInvalidToolCall::Ignore => None,
+                                                    }
+                                                });
+                                                let resolution = match match action {
+                                                    Some(action) => run
+                                                        .resolve_streamed_invalid_tool_call(
+                                                            &partial, &invalid, action,
+                                                        ),
+                                                    None => run.ignore_streamed_invalid_tool_call(),
+                                                } {
+                                                    Ok(res) => res,
+                                                    Err(err) => {
+                                                        turn_err = Some(err);
+                                                        break 'stream_turn;
+                                                    }
+                                                };
+                                                match resolution {
+                                                    StreamedResolution::Ignored => {
+                                                        assembler
+                                                            .resolve_pending_invalid(&resolution);
+                                                        if let Some(part) = rejected {
+                                                            held.remove(&part);
+                                                        }
+                                                        item_slot = None;
+                                                    }
+                                                    StreamedResolution::Repaired { .. } => {
+                                                        turn_recovered = true;
+                                                        next = assembler
+                                                            .resolve_pending_invalid(&resolution);
+                                                    }
+                                                    StreamedResolution::TurnAbandoned => {
+                                                        assembler
+                                                            .resolve_pending_invalid(&resolution);
+                                                        held.clear();
+                                                        match scope
+                                                            .finish_stream(
+                                                                stream,
+                                                                &mut run,
+                                                                &chat_span,
+                                                                observe_outcome,
+                                                            )
+                                                            .await
+                                                        {
+                                                            Ok((_, call)) => {
+                                                                yield Ok(DriveItem::Surfaced(
+                                                                    Surfaced::CompletionCall(call),
+                                                                ));
+                                                            }
+                                                            Err(err) => turn_err = Some(err),
+                                                        }
+                                                        break 'stream_turn;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                let (response, call) = match scope
+                                    .finish_stream(stream, &mut run, &chat_span, observe_outcome)
+                                    .await
+                                {
+                                    Ok(finished) => finished,
+                                    Err(err) => {
+                                        turn_err = Some(err);
+                                        break 'stream_turn;
+                                    }
+                                };
+                                yield Ok(DriveItem::Surfaced(Surfaced::CompletionCall(call)));
+
+                                let streamed_turn = assembler.finish(response);
+                                streaming.last_response_id =
+                                    response.response_id().map(str::to_owned);
+                                let mut final_turn_content = std::mem::replace(
+                                    &mut response.choice,
+                                    streamed_turn.choice.clone(),
+                                );
+                                if let Err(err) = run.streamed_turn(streamed_turn) {
+                                    turn_err = Some(err);
+                                    break 'stream_turn;
+                                }
+                                let settlement = match settle_model_turn(
+                                    &runner,
+                                    &hook_ctx,
+                                    &mut run,
+                                    &mut scope,
+                                    attempt_max_tokens,
+                                    turn_recovered,
+                                )
+                                .await
+                                {
+                                    Ok(settlement) => settlement,
+                                    Err(err) => {
+                                        turn_err = Some(err);
+                                        break 'stream_turn;
+                                    }
+                                };
+                                match settlement {
+                                    ModelTurnDecision::Advance { replaced } => {
+                                        if let Some(choice) = replaced {
+                                            final_turn_content = choice;
+                                        }
+                                    }
+                                    ModelTurnDecision::Retried => {
+                                        yield Ok(DriveItem::Surfaced(
+                                            Surfaced::ModelTurnRetried {
+                                                turn: hook_ctx.turn(),
+                                            },
+                                        ));
+                                        break 'stream_turn;
+                                    }
+                                    ModelTurnDecision::Terminate(reason) => {
+                                        rig_core::telemetry::record_model_output(
+                                            &chat_span,
+                                            scope.choice(),
+                                            streaming.record_telemetry_content,
+                                        );
+                                        turn_err = Some(run.cancel_error(reason));
+                                        break 'stream_turn;
+                                    }
+                                }
+                                rig_core::telemetry::record_model_output(
+                                    &chat_span,
+                                    scope.choice(),
+                                    streaming.record_telemetry_content,
+                                );
+                                streaming.last_final_choice = final_turn_content;
+                            }
+                            scope.fire(&runner, &hook_ctx, turn_err.as_ref()).await;
+                            turn_err
                         }
                     };
-                    drop(turn_stream);
                     if let Some(err) = turn_error {
                         fail!(err, break 'outer);
                     }
@@ -395,7 +715,7 @@ where
                             calls,
                             tool_snapshot,
                             |span| source.chain_span(span),
-                            S::STREAMS.then_some(report),
+                            source.streams().then_some(report),
                         );
                         loop {
                             match future::select(&mut settle, reports.next()).await {
@@ -803,6 +1123,10 @@ struct DeltaObserver<'a> {
 }
 
 impl DeltaObserver<'_> {
+    fn any_observed(&self) -> bool {
+        self.observes_text || self.observes_reasoning || self.observes_tool_call
+    }
+
     /// Observe one streamed delta through its matching hook, appending to its
     /// aggregated buffer first. Returns the stop reason when a hook cancels.
     async fn observe<'b>(
@@ -869,277 +1193,7 @@ impl StreamingTurnSource {
     }
 }
 
-impl TurnSource for StreamingTurnSource {
-    const STREAMS: bool = true;
-
-    fn run_model_turn<'a>(
-        &'a mut self,
-        runner: &'a AgentRunner,
-        hook_ctx: &'a HookContext,
-        run: &'a mut AgentRun,
-        prepared: PreparedCompletionRequest,
-        chat_span: tracing::Span,
-        scope: &'a mut CompletionScope<Self>,
-    ) -> DriveStream<'a> {
-        Box::pin(async_stream::try_stream! {
-            // Bound before the builder is consumed: the cap this attempt was
-            // prepared with, completion-call patches included.
-            let attempt_max_tokens = prepared.max_tokens;
-
-            let mut stream =
-                chat_span.in_scope(|| scope.dispatch_stream(runner, &prepared.model))?;
-            let mut assembler = StreamedTurnAssembler::new(prepared.policy);
-            let mut deltas = DeltaObserver {
-                hooks: &runner.config.hooks,
-                ctx: hook_ctx,
-                observes_text: self.observes_text_delta,
-                observes_reasoning: self.observes_reasoning_delta,
-                observes_tool_call: self.observes_tool_call_delta,
-                text: String::new(),
-                reasoning: BTreeMap::new(),
-                arguments: BTreeMap::new(),
-            };
-            // A turn whose invalid tool call was repaired is a recovered turn:
-            // neither the response hook nor `ModelTurnFinished` fires for it.
-            let mut turn_recovered = false;
-            // The start and arguments of each call naming a tool the turn
-            // does not allow, by part, held until its end resolves the call.
-            let mut held: BTreeMap<Part, Vec<StreamEvent>> = BTreeMap::new();
-
-            // A delta hook's stop is the run's: the stream is dropped, cancelling
-            // the dispatch in flight before the error surfaces, so the record
-            // is the same cancel on every transport.
-            // The items read ahead to learn whether the stream ended (see the
-            // cut-off check below), taken before the stream is polled again.
-            // `None` in it is the stream's end.
-            let mut ahead = VecDeque::new();
-            while let Some(item) = match ahead.pop_front() {
-                Some(item) => item,
-                None => stream.next().await,
-            } {
-                // A stream error ends the reply. At most one event per item
-                // forwards the item itself, so moving it out of the slot
-                // avoids cloning every streamed fragment.
-                let item = item?;
-                let mut next = Some(assembler.ingest(&item)?);
-                let mut item_slot = Some(item);
-                while let Some(event) = next.take() {
-                    match event {
-                        StreamedTurnEvent::EmitIngested | StreamedTurnEvent::EmitToolCallDelta => {
-                            if let Some(Item::Event(event)) = item_slot.as_ref()
-                                && let Some(reason) = deltas
-                                    .observe(event, |index| assembler.streaming_tool_name(index))
-                                    .await
-                            {
-                                drop(stream);
-                                return Err(run.cancel_error(reason))?;
-                            }
-                            if let Some(item) = item_slot.take() {
-                                yield Surfaced::Provider(item);
-                            }
-                        }
-                        StreamedTurnEvent::HoldToolCall => {
-                            if let Some(Item::Event(event)) = item_slot.take() {
-                                held.entry(event.part()).or_default().push(event);
-                            }
-                        }
-                        StreamedTurnEvent::EmitToolCall { call } => {
-                            // The call's end is the ingested item; a repaired
-                            // call's end carries the repaired name.
-                            let end = match item_slot.take() {
-                                Some(Item::Event(StreamEvent::End { part, .. })) => Some(part),
-                                _ => None,
-                            };
-                            // A repaired call's held items stream now, under
-                            // the repaired name; a live call holds none.
-                            let replay = end
-                                .and_then(|part| held.remove(&part))
-                                .unwrap_or_default();
-                            if let Some(part) = end {
-                                deltas.arguments.remove(&part.index());
-                            }
-                            for mut event in replay {
-                                if let StreamEvent::Start { name, .. } = &mut event {
-                                    *name = Some(call.function.name.clone());
-                                }
-                                if let Some(reason) = deltas
-                                    .observe(&event, |_| Some(&call.function.name))
-                                    .await
-                                {
-                                    drop(stream);
-                                    return Err(run.cancel_error(reason))?;
-                                }
-                                yield Surfaced::Provider(Item::Event(event));
-                            }
-                            if let Some(part) = end {
-                                yield Surfaced::Provider(Item::Event(StreamEvent::End {
-                                    part,
-                                    content: AssistantContent::ToolCall(call),
-                                }));
-                            }
-                        }
-                        StreamedTurnEvent::InvalidToolCall(invalid) => {
-                            // A call the reply was cut off in is answered as
-                            // cut off whatever its name, so it is neither
-                            // offered to the hook nor resolved as invalid.
-                            // rig-core ends such a call in the step that ends
-                            // the reply, so the stream is read ahead through
-                            // what has already arrived to learn whether it
-                            // ended: a stream that stalls never holds the
-                            // decision back.
-                            while !matches!(ahead.back(), Some(None)) {
-                                match futures::FutureExt::now_or_never(stream.next()) {
-                                    Some(item) => ahead.push_back(item),
-                                    None => break,
-                                }
-                            }
-                            let cut = matches!(ahead.back(), Some(None))
-                                && stream
-                                    .partial()
-                                    .cut_off_calls()
-                                    .any(|cut| cut.id == invalid.tool_call.id);
-                            if cut {
-                                next = assembler.keep_pending_cut_off();
-                                continue;
-                            }
-                            // The rejected call's items stay held: a repair
-                            // replays them, and any other resolution drops them.
-                            let rejected = match item_slot.as_ref() {
-                                Some(Item::Event(event)) => Some(event.part()),
-                                _ => None,
-                            };
-                            let partial = assembler.partial_turn(&stream.partial());
-                            // Gated on `has_hooks`: building the diagnostic context
-                            // clones the chat history, so an empty stack skips it and
-                            // fails fast.
-                            let hook_action = if self.has_hooks {
-                                let context =
-                                    run.streamed_invalid_tool_call_context(&partial, &invalid);
-                                runner
-                                    .config.hooks
-                                    .on_invalid_tool_call(hook_ctx, &context)
-                                    .await
-                            } else {
-                                None
-                            };
-                            // No hook resolved it: the run's policy, as the
-                            // unary surface applies it (`Ignore` drops the call
-                            // and goes on; `Fail` fails the run).
-                            let action = hook_action.or_else(|| {
-                                match run.unhandled_invalid_tool_call() {
-                                    UnhandledInvalidToolCall::Fail => {
-                                        Some(InvalidToolCallAction::fail())
-                                    }
-                                    UnhandledInvalidToolCall::Ignore => None,
-                                }
-                            });
-                            let resolved = match action {
-                                Some(action) => {
-                                    run.resolve_streamed_invalid_tool_call(&partial, &invalid, action)
-                                }
-                                None => run.ignore_streamed_invalid_tool_call(),
-                            };
-                            let resolution = resolved?;
-
-                            match resolution {
-                                StreamedResolution::Ignored => {
-                                    assembler.resolve_pending_invalid(&resolution);
-                                    if let Some(part) = rejected {
-                                        held.remove(&part);
-                                    }
-                                    item_slot = None;
-                                }
-                                StreamedResolution::Repaired { .. } => {
-                                    // The repaired call flows through the same event
-                                    // handling above; the turn is now recovered.
-                                    turn_recovered = true;
-                                    next = assembler.resolve_pending_invalid(&resolution);
-                                }
-                                StreamedResolution::TurnAbandoned => {
-                                    assembler.resolve_pending_invalid(&resolution);
-                                    // Only provider fragments are held; the turn's
-                                    // committed calls and answers stream as the
-                                    // engine's projection of history.
-                                    held.clear();
-                                    // The abandoned reply still reports its usage
-                                    // when it ends.
-                                    let (_, call) =
-                                        scope.finish_stream(stream, run, &chat_span).await?;
-                                    yield Surfaced::CompletionCall(call);
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // The reply's end: the response `call` would have returned for it.
-            // A reply the provider did not end is truncated, and never a
-            // successful zero-usage completion.
-            let (response, call) = scope.finish_stream(stream, run, &chat_span).await?;
-            yield Surfaced::CompletionCall(call);
-
-            let streamed_turn = assembler.finish(response);
-            self.last_response_id = response.response_id().map(str::to_owned);
-            // The hooks and run history see the assembled turn: the
-            // response's choice without ignored calls, with repaired names.
-            // The final item keeps the provider's choice.
-            let mut final_turn_content =
-                std::mem::replace(&mut response.choice, streamed_turn.choice.clone());
-            run.streamed_turn(streamed_turn)?;
-            let settlement = settle_model_turn(
-                runner,
-                hook_ctx,
-                run,
-                scope,
-                attempt_max_tokens,
-                turn_recovered,
-            )
-            .await?;
-            match settlement {
-                ModelTurnDecision::Advance { replaced } => {
-                    // The run keeps the replacement, and so does the final
-                    // item the consumer receives: the fragments it saw were
-                    // the provider's, the answer is the hook's.
-                    if let Some(choice) = replaced {
-                        final_turn_content = choice;
-                    }
-                }
-                ModelTurnDecision::Retried => {
-                    yield Surfaced::ModelTurnRetried {
-                        turn: hook_ctx.turn(),
-                    };
-                    return;
-                }
-                ModelTurnDecision::Terminate(reason) => {
-                    // A stop observes an already completed provider turn:
-                    // its content telemetry stays visible before the
-                    // cancellation.
-                    rig_core::telemetry::record_model_output(
-                        &chat_span,
-                        scope.choice(),
-                        self.record_telemetry_content,
-                    );
-                    return Err(run.cancel_error(reason))?;
-                }
-            }
-
-            // Only hook-accepted canonical output belongs in content telemetry.
-            rig_core::telemetry::record_model_output(
-                &chat_span,
-                scope.choice(),
-                self.record_telemetry_content,
-            );
-
-            self.last_final_choice = final_turn_content;
-        })
-    }
-
-    fn chain_span(&self, span: tracing::Span) -> tracing::Span {
-        span
-    }
-
+impl StreamingTurnSource {
     fn finish(&mut self, mut response: PromptResponse) -> DriveItem {
         // In tool output mode, when the finishing turn made the output-tool call,
         // surface the run's structured output as the final content.
@@ -1318,9 +1372,7 @@ pub(crate) struct UnaryTurnSource {
     current_span_id: AtomicU64,
 }
 
-impl TurnSource for UnaryTurnSource {
-    const STREAMS: bool = false;
-
+impl UnaryTurnSource {
     /// Chain `span` onto the previous step's span and record it as the new chain
     /// head, preserving the blocking driver's linear causal trace.
     fn chain_span(&self, span: tracing::Span) -> tracing::Span {
@@ -1337,91 +1389,79 @@ impl TurnSource for UnaryTurnSource {
         span
     }
 
-    fn run_model_turn<'a>(
-        &'a mut self,
-        runner: &'a AgentRunner,
-        hook_ctx: &'a HookContext,
-        run: &'a mut AgentRun,
+    async fn run_model_turn(
+        &mut self,
+        runner: &AgentRunner,
+        hook_ctx: &HookContext,
+        run: &mut AgentRun,
         prepared: PreparedCompletionRequest,
         chat_span: tracing::Span,
-        scope: &'a mut CompletionScope<Self>,
-    ) -> DriveStream<'a> {
-        // A unary turn surfaces nothing but its error.
-        let turn = async move {
-            // Content telemetry for the accepted provider turn. Called at each
-            // terminal site (stop, terminate, accept) rather than hoisted: a
-            // retried turn must not record output for the discarded attempt.
-            let record_accepted_turn = |run: &AgentRun| {
-                if runner.config.record_telemetry_content
-                    && let Some(choice) = run.accepted_turn_choice()
-                {
-                    rig_core::telemetry::record_model_output(&chat_span, &choice, true);
+        scope: &mut CompletionScope<Self>,
+    ) -> Result<(), PromptError> {
+        // Content telemetry for the accepted provider turn. Called at each
+        // terminal site (stop, terminate, accept) rather than hoisted: a
+        // retried turn must not record output for the discarded attempt.
+        let record_accepted_turn = |run: &AgentRun| {
+            if runner.config.record_telemetry_content
+                && let Some(choice) = run.accepted_turn_choice()
+            {
+                rig_core::telemetry::record_model_output(&chat_span, &choice, true);
+            }
+        };
+
+        // Bound before the builder is consumed: this is the cap this exact
+        // attempt was prepared with, patches included, and it is what the
+        // per-turn hook reports. Reading it later off the agent config would
+        // silently drop a completion-call hook's patch.
+        let attempt_max_tokens = prepared.max_tokens;
+
+        let response = scope
+            .dispatch_response(runner, &prepared.model)
+            .instrument(chat_span.clone())
+            .await?;
+        let mut outcome = run.model_response(ModelTurn::from_policy(response, prepared.policy))?;
+
+        loop {
+            match outcome {
+                ModelTurnOutcome::NeedsResolution(context) => {
+                    let action = runner
+                        .config
+                        .hooks
+                        .on_invalid_tool_call(hook_ctx, &context)
+                        .await;
+                    let resolution = match action {
+                        Some(action) => run.resolve_invalid_tool_call(action),
+                        None => run.resolve_unhandled_invalid_tool_call(),
+                    };
+                    outcome = resolution?;
                 }
-            };
-
-            // Bound before the builder is consumed: this is the cap this exact
-            // attempt was prepared with, patches included, and it is what the
-            // per-turn hook reports. Reading it later off the agent config would
-            // silently drop a completion-call hook's patch.
-            let attempt_max_tokens = prepared.max_tokens;
-
-            let response = scope
-                .dispatch_response(runner, &prepared.model)
-                .instrument(chat_span.clone())
-                .await?;
-            let mut outcome =
-                run.model_response(ModelTurn::from_policy(response, prepared.policy))?;
-
-            loop {
-                match outcome {
-                    ModelTurnOutcome::NeedsResolution(context) => {
-                        let action = runner
-                            .config
-                            .hooks
-                            .on_invalid_tool_call(hook_ctx, &context)
-                            .await;
-                        let resolution = match action {
-                            Some(action) => run.resolve_invalid_tool_call(action),
-                            None => run.resolve_unhandled_invalid_tool_call(),
-                        };
-                        outcome = resolution?;
-                    }
-                    ModelTurnOutcome::TurnRetried => break,
-                    ModelTurnOutcome::Continue {
+                ModelTurnOutcome::TurnRetried => break,
+                ModelTurnOutcome::Continue {
+                    response_hook_suppressed,
+                } => {
+                    let settlement = settle_model_turn(
+                        runner,
+                        hook_ctx,
+                        run,
+                        scope,
+                        attempt_max_tokens,
                         response_hook_suppressed,
-                    } => {
-                        let settlement = settle_model_turn(
-                            runner,
-                            hook_ctx,
-                            run,
-                            scope,
-                            attempt_max_tokens,
-                            response_hook_suppressed,
-                        )
-                        .await?;
-                        match settlement {
-                            ModelTurnDecision::Advance { .. } => {}
-                            ModelTurnDecision::Retried => break,
-                            ModelTurnDecision::Terminate(reason) => {
-                                record_accepted_turn(run);
-                                return Err(run.cancel_error(reason));
-                            }
+                    )
+                    .await?;
+                    match settlement {
+                        ModelTurnDecision::Advance { .. } => {}
+                        ModelTurnDecision::Retried => break,
+                        ModelTurnDecision::Terminate(reason) => {
+                            record_accepted_turn(run);
+                            return Err(run.cancel_error(reason));
                         }
-                        record_accepted_turn(run);
-                        break;
                     }
+                    record_accepted_turn(run);
+                    break;
                 }
             }
-            Ok(())
-        };
-        Box::pin(
-            futures::stream::once(turn)
-                .filter_map(|done| std::future::ready(done.err().map(Err::<Surfaced, _>))),
-        )
-    }
-
-    fn finish(&mut self, response: PromptResponse) -> DriveItem {
-        DriveItem::Done(response)
+        }
+        Ok(())
     }
 }
 
