@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use rig_core::json_utils::Lenient;
-use rig_core::json_utils::remove_preserving_order;
 use rig_core::wire::document::Reassemble;
 use serde_json::{Map, Value, json};
 
@@ -55,14 +54,14 @@ enum Block {
 /// chunks do not concatenate. Chunks that are not base64 are joined as
 /// they came.
 fn joined(chunks: &[String]) -> String {
-    let bytes: Result<Vec<Vec<u8>>, _> = chunks
-        .iter()
-        .map(|chunk| BASE64_STANDARD.decode(chunk))
-        .collect();
-    match bytes {
-        Ok(bytes) => BASE64_STANDARD.encode(bytes.concat()),
-        Err(_) => chunks.concat(),
+    let total_b64: usize = chunks.iter().map(String::len).sum();
+    let mut bytes = Vec::with_capacity((total_b64 / 4) * 3 + 3);
+    for chunk in chunks {
+        if BASE64_STANDARD.decode_vec(chunk, &mut bytes).is_err() {
+            return chunks.concat();
+        }
     }
+    BASE64_STANDARD.encode(&bytes)
 }
 
 /// Merge `fields` into `into`, a `null` only filling an absent key.
@@ -147,7 +146,11 @@ impl Block {
                 part => content.push(part.clone()),
             },
             (Self::Image { chunks, .. }, "image") => {
-                if let Some(bytes) = body.at("/source/bytes").and_then(Value::as_str) {
+                if let Some(bytes) = body
+                    .get("source")
+                    .and_then(|source| source.get("bytes"))
+                    .and_then(Value::as_str)
+                {
                     chunks.push(bytes.to_owned());
                 }
             }
@@ -265,9 +268,11 @@ impl Reassemble<ConverseFrame> for ConverseOutput {
             }
             "messageStop" | "metadata" => {
                 if let Some(fields) = payload.as_object() {
-                    let mut fields = fields.clone();
-                    remove_preserving_order(&mut fields, PADDING);
-                    merge(&mut self.top, &fields);
+                    for (key, value) in fields {
+                        if key != PADDING && (!value.is_null() || !self.top.contains_key(key)) {
+                            self.top.insert(key.clone(), value.clone());
+                        }
+                    }
                 }
             }
             _ => {}
