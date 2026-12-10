@@ -38,4 +38,9 @@ anyhow = { workspace = true }
 rig-derive = { path = "../rig-derive", version = "0.47.2" }
 rig-core = { path = "../rig-core", version = "0.47.2", default-features = false, features = ["test-utils"] }
 rig-agent.workspace = true
+divan = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[[bench]]
+name = "streaming"
+harness = false
