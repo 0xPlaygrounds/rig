@@ -186,10 +186,9 @@ impl Transport<GenerateContent> for GeminiGrpc {
 pub fn rest_chunk(
     response: &GenerateContentResponse,
 ) -> Result<GenerateContentChunk, ProviderError> {
-    Ok(match crate::rest::to_rest(response)? {
-        Value::Object(chunk) => GenerateContentChunk(chunk),
-        _ => GenerateContentChunk::default(),
-    })
+    Ok(GenerateContentChunk(crate::rest::response_to_rest_map(
+        response,
+    )?))
 }
 
 /// A unary reply: its one message, whose REST JSON is the response's `raw`.

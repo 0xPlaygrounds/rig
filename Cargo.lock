@@ -14482,6 +14482,7 @@ name = "rig-gemini-grpc"
 version = "0.47.2"
 dependencies = [
  "anyhow",
+ "divan",
  "futures",
  "prost",
  "prost-reflect",
