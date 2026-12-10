@@ -1,4 +1,4 @@
-use rig_harness::commands::{AppCommandsExt, CommandArgs, RunCommand};
+use rig_ecs::commands::{AppCommandsExt, CommandArgs, RunCommand};
 use rig_harness::prelude::*;
 
 use super::BasicCommandsPlugin;

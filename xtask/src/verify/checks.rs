@@ -708,21 +708,6 @@ pub(super) fn all() -> Vec<Check> {
             ]),
         ],
     ));
-    // The harness's portable slice, without its native host, builds for the
-    // web; its default build is native-only.
-    checks.push(check(
-        "wasm-rig-harness",
-        vec![cargo(&[
-            "check",
-            "--locked",
-            "-p",
-            "rig-harness",
-            "--lib",
-            "--no-default-features",
-            "--target",
-            "wasm32-unknown-unknown",
-        ])],
-    ));
     // JavaScript code mode, with its browser workers.
     checks.push(check(
         "wasm-rig-js",

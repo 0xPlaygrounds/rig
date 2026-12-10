@@ -1,7 +1,7 @@
 //! The thread side of a `run_steel` call: the sandboxed Steel engine, the
 //! host functions it calls, and the conversion of Scheme values. Each host
 //! function blocks this thread, never the app's loop or a task pool, on one
-//! [`Harness`] call.
+//! [`AgentCaller`] call.
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex};
 use futures::channel::oneshot;
 use futures::future::Shared;
 use rig_ecs::agent::{AgentId, TurnOutcome};
-use rig_ecs::harness::CODE_MODE_TOOLS;
 use rig_ecs::prelude::{Author, RequestId, StopCause};
 use rig_ecs::spawn::AgentSpec;
 use serde_json::{Map, Value};
@@ -21,7 +20,7 @@ use steel::rerrs::{ErrorKind, SteelErr};
 use steel::steel_vm::builtin::BuiltInModule;
 use steel::steel_vm::engine::Engine;
 
-use crate::{Control, Harness, HarnessError, Limits, RUN_STEEL, capped, wait};
+use crate::{AgentCaller, CallerError, Control, Limits, RUN_STEEL, capped, wait};
 
 /// Steel's modules that reach the host. Steel's sandboxed engine still
 /// registers some of them for `require-builtin`; each is replaced by an
@@ -255,14 +254,14 @@ fn register_host_functions(engine: &mut Engine, host: &Arc<Host>) {
     }
 }
 
-/// A host function: checks its Scheme arguments and makes one [`Harness`]
+/// A host function: checks its Scheme arguments and makes one [`AgentCaller`]
 /// call.
 type HostFunction = fn(&Host, &[SteelVal]) -> Result<SteelVal, String>;
 
-/// One `run_steel` call's way to the host: the [`Harness`] calls its
+/// One `run_steel` call's way to the host: the [`AgentCaller`] calls its
 /// program makes, as the calling agent.
 pub(crate) struct Host {
-    harness: Harness,
+    caller: AgentCaller,
     /// The calling agent.
     me: AgentId,
     /// Whether the agent functions work: Subagents is on.
@@ -285,14 +284,14 @@ pub(crate) struct Host {
 
 impl Host {
     pub(crate) fn new(
-        harness: Harness,
+        caller: AgentCaller,
         (me, call, agents): (AgentId, String, bool),
         control: Arc<Control>,
         cancelled: Shared<oneshot::Receiver<()>>,
         limits: Limits,
     ) -> Self {
         Self {
-            harness,
+            caller,
             me,
             agents,
             call,
@@ -310,9 +309,9 @@ impl Host {
         self.limits.call(made)
     }
 
-    /// Waits for a [`Harness`] call on this thread; its error as text for
+    /// Waits for an [`AgentCaller`] call on this thread; its error as text for
     /// the program.
-    fn wait<T>(&self, work: impl Future<Output = Result<T, HarnessError>>) -> Result<T, String> {
+    fn wait<T>(&self, work: impl Future<Output = Result<T, CallerError>>) -> Result<T, String> {
         wait(&self.control, &self.cancelled, work)
             .ok_or_else(|| CANCELLED.to_owned())?
             .map_err(|error| error.to_string())
@@ -350,7 +349,7 @@ impl Host {
                 }
             }
         }
-        let id = self.wait(self.harness.spawn_agent(spec, Some(self.me.clone())))?;
+        let id = self.wait(self.caller.spawn_agent(spec, Some(self.me.clone())))?;
         if let Ok(mut spawned) = self.spawned.lock() {
             spawned.push(id.clone());
         }
@@ -373,13 +372,13 @@ impl Host {
         let number = self.sent.fetch_add(1, Ordering::Relaxed);
         let request = RequestId(format!("{}.{number}", self.call));
         let author = Author::agent(self.me.clone(), Some(request));
-        let request = self.wait(self.harness.send(to, text, author))?;
+        let request = self.wait(self.caller.send(to, text, author))?;
         Ok(SteelVal::StringV(request.0.into()))
     }
 
     fn reply(&self, request: &SteelVal) -> Result<SteelVal, String> {
         let request = RequestId(string(request, "the request id")?);
-        match self.wait(self.harness.reply(request))? {
+        match self.wait(self.caller.reply(request))? {
             TurnOutcome::Answered(message) => Ok(SteelVal::StringV(
                 message.final_answer().unwrap_or_default().into(),
             )),
@@ -393,11 +392,8 @@ impl Host {
 
     fn call_tool(&self, name: &SteelVal, args: Option<&SteelVal>) -> Result<SteelVal, String> {
         let name = string(name, "the tool name")?;
-        if CODE_MODE_TOOLS.contains(&name.as_str()) {
-            return Err(format!("a program cannot call {name}"));
-        }
         let args = options(args, "the args")?;
-        let result = self.wait(self.harness.call_tool(
+        let result = self.wait(self.caller.call_tool(
             self.me.clone(),
             &name,
             Value::Object(args),

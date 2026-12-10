@@ -7,7 +7,7 @@ use crate::tests::{Delivered, data, key_events, press, type_text, typed, view_ap
 use crate::view::TuiView;
 use crate::{CompletionSource, Placement, TuiPanel, TuiPlugin};
 use ratatui::layout::Constraint;
-use rig_harness::commands::{AppCommandsExt, CommandArgs};
+use rig_ecs::commands::{AppCommandsExt, CommandArgs};
 use rig_harness::prelude::*;
 
 /// What the test bindings heard: for each, whether it was a release.

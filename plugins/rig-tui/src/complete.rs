@@ -12,8 +12,8 @@ use bevy_tasks::{IoTaskPool, TaskPool};
 
 use super::editor::{Editor, MainEditor};
 use super::view::TuiView;
+use rig_ecs::commands::SlashCommand;
 use rig_ecs::tasks::{Running, Wake};
-use rig_harness::commands::SlashCommand;
 use rig_harness::main_agent::ShownAgent;
 use rig_harness::services::{ProjectRoot, WorkDir};
 use rig_harness::watch::{FileChanges, FileWatch};

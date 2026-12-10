@@ -34,7 +34,7 @@ use bevy_ecs::system::IntoObserverSystem;
 use bevy_log::warn;
 use bevy_reflect::prelude::*;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use rig_harness::commands::run_chosen;
+use rig_ecs::commands::run_chosen;
 use rig_harness::prelude::{Notice, NoticeLevel};
 
 use super::view::{Notices, TuiView};

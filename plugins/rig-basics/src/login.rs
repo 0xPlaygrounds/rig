@@ -48,10 +48,10 @@ use rig_harness::settings::AppSettingsExt;
 use serde::Deserialize;
 
 use rig_ecs::agent::{ActiveTurn, Agent, Notice};
+use rig_ecs::commands::{AppCommandsExt, CommandArgs};
 use rig_ecs::model::{ChoiceKind, Connection, ModelChoice, Models, SetModel};
 use rig_ecs::requests::RequestOf;
 use rig_ecs::tasks::{Done, PollTasks, Running, Wake};
-use rig_harness::commands::{AppCommandsExt, CommandArgs};
 use rig_tools::process::Process;
 
 /// The provider `/login` signs in to: the ChatGPT plan, the catalog's

@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use rig_basics::coding_tools::{ReadTool, WriteTool};
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
-use rig_harness::commands::CommandPlugin;
 use rig_harness::harness_protocol::SessionId;
+use rig_harness::rig_ecs::commands::CommandPlugin;
 use rig_harness_test_support::{
     Collected, Ended, app_in, calls, collect, first_agent, log_ended, reply, rewrites, run_until,
     scratch_dir, scratch_home, scripted_models, tui_view,

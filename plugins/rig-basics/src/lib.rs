@@ -14,7 +14,7 @@ use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 
 use rig_ecs::agent::Notice;
-use rig_harness::commands::{AppCommandsExt, NoArgs, SlashCommand};
+use rig_ecs::commands::{AppCommandsExt, NoArgs, SlashCommand};
 use rig_harness::host::exit::{Exit, ExitReason};
 use unicode_width::UnicodeWidthStr;
 

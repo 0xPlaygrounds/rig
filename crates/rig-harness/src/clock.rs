@@ -18,9 +18,7 @@
 //! assert!(app.world().entity(alarm).contains::<Due>());
 //! ```
 
-use std::time::Duration;
-
-use web_time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use bevy_app::prelude::*;
 use bevy_ecs::lifecycle::HookContext;

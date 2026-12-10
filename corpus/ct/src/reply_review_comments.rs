@@ -17,12 +17,12 @@
 
 use std::collections::HashSet;
 
-use rig_harness::commands::run_chosen;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::conversation::{
     Aside, AsideId, Change, Conversation as Thread, MessageId,
 };
 use rig_harness::rig_core::message::{Message, UserContent};
+use rig_harness::rig_ecs::commands::run_chosen;
 use rig_harness::rig_ecs::session_log::SessionStore;
 use rig_harness::rig_memory::{self, LogRecord, Store};
 use rig_tui::{MainPane, TranscriptItem, TranscriptView};

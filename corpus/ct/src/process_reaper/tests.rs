@@ -4,9 +4,9 @@ use std::process::Command;
 
 use rig_basics::coding_tools::ShellTool;
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
-use rig_harness::commands::CommandPlugin;
 use rig_harness::harness_protocol::{Home, SessionId};
 use rig_harness::host::exit::ExitPlugin;
+use rig_harness::rig_ecs::commands::CommandPlugin;
 use rig_harness_test_support::{
     Collected, Ended, ToolOutputs, app_in, calls, collect, connect, first_agent, log_ended,
     log_tool_outputs, reply, run_until, scratch_dir, scratch_home,

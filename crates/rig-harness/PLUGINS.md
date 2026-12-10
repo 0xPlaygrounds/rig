@@ -7,8 +7,9 @@ kind. Its tools, commands, subagents, compaction, sessions and terminal view
 are plugins built on the same public API, and `[plugins]` in
 `RIG_HOME/settings.toml` turns each on or off.
 
-The kernel, `rig-ecs`, runs agents and their work; this crate, the harness,
-adds sessions, settings, commands and fronts (how a user drives the agent).
+The kernel, `rig-ecs`, runs agents and their work and dispatches slash
+commands; this crate, the harness, adds sessions, settings and fronts (how a
+user drives the agent).
 `use rig_harness::prelude::*;` brings in Bevy's preludes, the kernel's
 components and stages, and the harness's services. The default plugins live
 in `rig-basics`, the terminal view in `rig-tui`, and `rig_core`,

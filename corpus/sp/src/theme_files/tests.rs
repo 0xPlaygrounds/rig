@@ -5,8 +5,8 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use rig_core::test_utils::MockCompletionModel;
-use rig_harness::commands::CommandPlugin;
 use rig_harness::pick::PickPlugin;
+use rig_harness::rig_ecs::commands::CommandPlugin;
 use rig_harness::watch::WatchPlugin;
 use rig_harness_test_support::{
     Ended, MemoryStore, app_on, calls, log_ended, press, reply, run_until, scratch_home,

@@ -2,11 +2,11 @@ use std::sync::mpsc::Receiver;
 
 use rig_core::test_utils::{MockCompletionModel, MockHttpResponse, SequencedHttpClient};
 use rig_ecs::AgentPlugin;
+use rig_ecs::commands::RunCommand;
 use rig_ecs::inbox::{Deliver, DeliveryMode};
 use rig_ecs::model::{Connection, ModelChoice};
 use rig_ecs::prelude::{AgentId, Conversation, MessageId, TurnOutcome};
 use rig_ecs::session_log::SessionLogPlugin;
-use rig_harness::commands::RunCommand;
 use rig_harness::prelude::{MainAgentQuery, ShownAgent, main_agent};
 use rig_harness::settings::Settings;
 use rig_harness_test_support::{

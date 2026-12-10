@@ -2,11 +2,11 @@ use std::sync::mpsc::Receiver;
 
 use rig_core::test_utils::MockCompletionModel;
 use rig_ecs::AgentPlugin;
+use rig_ecs::commands::RunCommand;
 use rig_ecs::fork::{Ancestor, ForkedFrom};
 use rig_ecs::prelude::{AgentId, MessageId, TurnOf};
 use rig_ecs::session_log::SessionLogPlugin;
 use rig_ecs::spawn::spawn_root;
-use rig_harness::commands::RunCommand;
 use rig_harness::pick::{PickPlugin, Picker};
 use rig_harness::prelude::ShownAgent;
 use rig_harness::settings::Settings;

@@ -14,7 +14,7 @@ use crate::tests::{
     Delivered as Accepted, input, main_view, press, push, type_text, typed, view_app,
 };
 use crate::{KeyInput, TuiTestScreen};
-use rig_harness::commands::{AppCommandsExt, CommandArgs};
+use rig_ecs::commands::{AppCommandsExt, CommandArgs};
 use rig_harness::main_agent::ShownAgent;
 use rig_harness::pick::Picker;
 use rig_harness::prelude::Conversation;

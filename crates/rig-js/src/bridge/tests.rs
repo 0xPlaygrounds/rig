@@ -2,11 +2,10 @@ use serde_json::json;
 
 use super::*;
 
-/// A running bridge for `code` with the tool `read` and every code mode,
-/// the worker ready and `Exec` sent, offering `read` alone.
+/// A running bridge for `code` with the tool `read`, the worker ready and
+/// `Exec` sent, offering `read` alone.
 fn running(limits: Limits) -> Option<Bridge> {
-    let tools = ["read", "run_js", "run_rust", "run_steel"].map(str::to_owned);
-    let tools = tools.to_vec();
+    let tools = vec!["read".to_owned()];
     let mut bridge = Bridge::new(limits, "return 1".to_owned(), tools).ok()?;
     let exec = bridge.on_message(r#"{"type":"ready"}"#);
     let sent = matches!(exec.as_slice(), [Action::Post(HostToWorker::Exec { tools, .. })] if tools == &["read"]);
@@ -97,16 +96,19 @@ fn a_forged_reused_or_skipped_id_ends_the_run() {
 }
 
 #[test]
-fn code_modes_and_tools_it_was_not_given_are_refused_to_the_program() {
+fn tools_it_was_not_given_are_refused_to_the_program() {
     let bridge = running(Limits::default());
     assert!(bridge.is_some());
     let Some(mut bridge) = bridge else { return };
-    for (id, tool) in [(1, "run_js"), (2, "run_steel"), (3, "run_rust")] {
-        let nested = refusal(&bridge.on_message(&call(id, tool)), id);
-        assert_eq!(nested, Some(format!("a program cannot call {tool}")));
+    for (id, tool) in [
+        (1, "run_js"),
+        (2, "run_steel"),
+        (3, "run_rust"),
+        (4, "shell"),
+    ] {
+        let refused = refusal(&bridge.on_message(&call(id, tool)), id);
+        assert_eq!(refused, Some(format!("`{tool}` is not one of your tools")));
     }
-    let unknown = refusal(&bridge.on_message(&call(4, "shell")), 4);
-    assert_eq!(unknown, Some("`shell` is not one of your tools".to_owned()));
     assert_eq!(bridge.in_flight(), 0);
     assert!(!bridge.is_ended());
 }

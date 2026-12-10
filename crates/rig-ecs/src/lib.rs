@@ -27,9 +27,10 @@
 //! ```
 
 pub mod agent;
+pub mod caller;
+pub mod commands;
 pub mod effects;
 pub mod fork;
-pub mod harness;
 pub mod inbox;
 pub mod model;
 pub mod prompt;
@@ -63,6 +64,11 @@ pub mod prelude {
         SpawnedBy, Stop, StopReached, StopTurn, SystemPrompt, ToolAccess, Turn, TurnFailure,
         TurnOf, TurnOutcome,
     };
+    pub use crate::caller::{AgentCaller, CallerError};
+    pub use crate::commands::{
+        AppCommandsExt, Args, CommandArgs, CommandPlugin, CommandRuns, CommandSystems, NoArgs,
+        RunCommand, SlashCommand,
+    };
     pub use crate::fork::{AgentForked, ForkAgent, ForkError, ForkResult};
     pub use crate::inbox::{
         Attachment, Deliver, DeliveredAs, DeliveredIn, DeliveryMode, Incoming, MessagePart,
@@ -89,8 +95,8 @@ pub mod prelude {
     };
     pub use crate::tasks::{DRAIN_GRACE, Done, Draining, PollTasks, Running, Wake};
     pub use crate::tools::{
-        AppToolsExt, CallHandler, DeclaredFootprint, Footprint, InReply, ToolCalled, ToolDef,
-        ToolOptions, ToolRequest, WorldToolsExt,
+        AppToolsExt, CallHandler, DeclaredFootprint, Footprint, HostsProgram, InReply,
+        NoProgramTools, ToolCalled, ToolDef, ToolOptions, ToolRequest, WorldToolsExt,
     };
     pub use crate::turn::{
         Adapted, Backoff, Exiting, FirstStreamed, ModelRequest, Rebuilt, Recovery, ReportedUsage,
@@ -194,7 +200,7 @@ pub struct Persist;
 pub struct WriteLogs;
 
 /// The kernel: agents, their turn loop, effects and the tool registry, the
-/// [`harness::Harness`] that drives them from async code, and the saving of
+/// [`caller::AgentCaller`] that drives them from async code, and the saving of
 /// every conversation change (announced as
 /// [`session_log::ConversationChanged`]).
 ///
@@ -234,6 +240,7 @@ impl Plugin for AgentPlugin {
             order.labels.push(Persist.intern());
         }
         app.register_type::<fork::ForkBase>()
+            .register_type::<tools::NoProgramTools>()
             .init_resource::<effects::Effects>()
             .init_resource::<SessionLog>()
             .init_resource::<spawn::PendingIds>()
@@ -293,7 +300,7 @@ impl Plugin for AgentPlugin {
             .add_observer(model::check_effort)
             .add_observer(model::on_set_reasoning);
         stage::build(app);
-        harness::build(app);
+        caller::build(app);
     }
 }
 

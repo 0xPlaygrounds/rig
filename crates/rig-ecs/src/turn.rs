@@ -76,7 +76,9 @@ use super::stage::{
     stop_running,
 };
 use super::tasks::{Draining, Leaving, Running, Wake};
-use super::tools::{Footprint, InReply, ResultFilter, ToolDef, ToolRequest, offered};
+use super::tools::{
+    Footprint, HostsProgram, InReply, NoProgramTools, ResultFilter, ToolDef, ToolRequest, offered,
+};
 
 #[cfg(test)]
 mod tests;
@@ -1294,6 +1296,7 @@ pub(crate) struct Builder {
     effort: &'static ReasoningSetting,
     prompt: &'static SystemPrompt,
     access: &'static ToolAccess,
+    no_program_tools: Has<NoProgramTools>,
     conversation: &'static mut Conversation,
     parent: Option<&'static EffectParent>,
 }
@@ -1317,7 +1320,7 @@ pub(crate) struct Unbuilt {
 /// sections.
 #[derive(SystemParam)]
 pub(crate) struct Parts<'w, 's> {
-    tools: Query<'w, 's, &'static ToolDef>,
+    tools: Query<'w, 's, (&'static ToolDef, Has<HostsProgram>)>,
     sections: Query<'w, 's, (&'static PromptSection, Option<&'static SectionOf>)>,
 }
 
@@ -1415,8 +1418,14 @@ fn build(
     history: rig_core::conversation::Conversation,
 ) -> ModelRequest {
     // Offered by access alone: Start takes them away from a final model
-    // that calls none.
-    let offered = offered(parts.tools.iter(), builder.access);
+    // that calls none. Agents with `NoProgramTools` are never offered
+    // `HostsProgram` tools.
+    let defs = parts
+        .tools
+        .iter()
+        .filter(|&(_, hosts_program)| !(builder.no_program_tools && hosts_program))
+        .map(|(def, _)| def);
+    let offered = offered(defs, builder.access);
     // The role, then the sections by order, then tag.
     let mut sections: Vec<&PromptSection> = parts
         .sections

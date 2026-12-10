@@ -3554,7 +3554,6 @@ dependencies = [
  "bevy_ecs",
  "rig-core",
  "rig-ecs",
- "rig-harness",
  "rig-js",
  "schemars 1.2.1",
  "serde",
@@ -14509,7 +14508,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml",
- "web-time",
 ]
 
 [[package]]

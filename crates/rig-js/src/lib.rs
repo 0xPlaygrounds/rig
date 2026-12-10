@@ -13,7 +13,7 @@
 //! every limit ([`bridge::Limits`]) in Rust: the code's size, the number of
 //! tool calls in all and at once, message and output sizes, and a wall
 //! clock timeout after which the iframe and its worker are removed. Tool
-//! calls go through the kernel's [`Harness`] as
+//! calls go through the kernel's [`AgentCaller`] as
 //! tool call effects of the `run_js` call: gated, recorded, and ended with
 //! it. A worker has no memory limit, and the page's own CSP applies to the
 //! iframe too, so it must allow inline scripts, `eval` and `blob:` workers.
@@ -43,10 +43,10 @@ use futures::channel::oneshot;
 use rig_core::tool::{Scope, ToolResult, Touches};
 use rig_core::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
 use rig_ecs::agent::{AgentId, ToolAccess};
-use rig_ecs::harness::{CODE_MODE_TOOLS, Harness};
+use rig_ecs::caller::AgentCaller;
 use rig_ecs::stage::Settled;
 use rig_ecs::tasks::{Running, Wake};
-use rig_ecs::tools::{AppToolsExt, ToolCalled, ToolDef, ToolOptions};
+use rig_ecs::tools::{AppToolsExt, HostsProgram, ToolCalled, ToolDef, ToolOptions};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -85,7 +85,7 @@ impl Plugin for JsCodeModePlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(JsLimits(self.limits))
             .init_resource::<WorkerSpawner>()
-            .add_open_tool(
+            .add_program_tool(
                 RUN_JS,
                 DESCRIPTION,
                 ToolOptions {
@@ -208,14 +208,14 @@ fn end_run(settled: On<Add<Settled>>, runs: Query<(), With<JsRun>>, mut commands
 
 /// Starts a `run_js` call's program as the call's [`Running`] task; its
 /// result becomes the call's outcome. The program may call the calling
-/// agent's tools but the code modes ([`CODE_MODE_TOOLS`]).
+/// agent's tools except those marked [`HostsProgram`].
 fn on_run_js(
     called: On<ToolCalled<JsArgs>>,
-    harness: Res<Harness>,
+    caller: Res<AgentCaller>,
     limits: Res<JsLimits>,
     spawner: Res<WorkerSpawner>,
     wake: Res<Wake>,
-    tools: Query<&ToolDef>,
+    tools: Query<&ToolDef, Without<HostsProgram>>,
     access: Query<&ToolAccess>,
     mut commands: Commands,
 ) {
@@ -223,10 +223,7 @@ fn on_run_js(
     let mut names: Vec<String> = tools
         .iter()
         .map(|tool| tool.0.name.as_str().to_owned())
-        .filter(|name| {
-            !CODE_MODE_TOOLS.contains(&name.as_str())
-                && access.is_none_or(|access| access.allows(name))
-        })
+        .filter(|name| access.is_none_or(|access| access.allows(name)))
         .collect();
     names.sort_unstable();
     names.dedup();
@@ -235,7 +232,7 @@ fn on_run_js(
         spawner.clone(),
         limits.0.max_output_bytes,
         Bridge::new(limits.0, called.args.code.clone(), names),
-        harness.within(called.call),
+        caller.within(called.call),
         called.agent_id.clone(),
         stopped,
     );
@@ -252,7 +249,7 @@ async fn run(
     spawner: WorkerSpawner,
     max_output_bytes: usize,
     bridge: Result<Bridge, bridge::CodeTooLarge>,
-    harness: Harness,
+    caller: AgentCaller,
     agent: AgentId,
     mut stopped: oneshot::Receiver<()>,
 ) -> ToolResult {
@@ -269,7 +266,7 @@ async fn run(
         return bridge.result(&bridge::Ended::Cancelled);
     }
     match spawner.spawn(bridge.limits()) {
-        Ok(worker) => bridge::drive(worker, bridge, harness, agent, stopped).await,
+        Ok(worker) => bridge::drive(worker, bridge, caller, agent, stopped).await,
         Err(error) => bridge::failure_within(
             &format!("The program did not run: {error}."),
             max_output_bytes,

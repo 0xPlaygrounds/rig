@@ -29,11 +29,11 @@ use rig_harness::rig_memory::{SessionMeta, title_of};
 
 use crate::session_picker::{SessionPicker, SessionPickerPlugin};
 use rig_ecs::agent::{Agent, AgentId, Conversation, Notice, SpawnedBy, TurnOf};
+use rig_ecs::commands::{AppCommandsExt, CommandArgs, NoArgs};
 use rig_ecs::model::ModelChoice;
 use rig_ecs::prelude::{SavedKeys, now_ms};
 use rig_ecs::session_log::{ConversationChanged, SessionStore};
 use rig_ecs::{Persist, WriteLogs};
-use rig_harness::commands::{AppCommandsExt, CommandArgs, NoArgs};
 use rig_harness::host::session::MarkSaved;
 use rig_harness::pick::Picker;
 use rig_harness::prelude::{

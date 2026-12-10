@@ -1401,23 +1401,25 @@ fn start(
                 }),
                 _,
             ) => (handler.clone(), kind.clone()),
-            (_, Some(ToolRequest { call })) => match tools.start(call, item.handler, agent) {
-                ToolStart::Run(handler, kind) => (handler, kind),
-                ToolStart::Open(open, tool) => {
-                    commands.queue(move |world: &mut World| {
-                        if let Err(report) = open(world, tool, entity, Started { at })
-                            && let Ok(mut call) = world.get_entity_mut(entity)
-                        {
-                            call.insert_if_new(Outcome(Err(report)));
-                        }
-                    });
-                    continue;
+            (_, Some(ToolRequest { call })) => {
+                match tools.start(call, item.handler, agent, item.from_caller) {
+                    ToolStart::Run(handler, kind) => (handler, kind),
+                    ToolStart::Open(open, tool) => {
+                        commands.queue(move |world: &mut World| {
+                            if let Err(report) = open(world, tool, entity, Started { at })
+                                && let Ok(mut call) = world.get_entity_mut(entity)
+                            {
+                                call.insert_if_new(Outcome(Err(report)));
+                            }
+                        });
+                        continue;
+                    }
+                    ToolStart::Refused(report) => {
+                        started.try_insert_if_new(Outcome(Err(report)));
+                        continue;
+                    }
                 }
-                ToolStart::Refused(report) => {
-                    started.try_insert_if_new(Outcome(Err(report)));
-                    continue;
-                }
-            },
+            }
             _ => {
                 started.try_insert(Started { at });
                 continue;
@@ -1480,6 +1482,7 @@ struct StartItem {
     footprint: Option<&'static Footprint>,
     agent: Option<&'static ForAgent>,
     of: Option<&'static CallOf>,
+    from_caller: Has<crate::caller::CallerCall>,
 }
 
 /// Plugin effects run on the async compute pool, as tool calls do.

@@ -152,15 +152,11 @@ fn the_kernel_alone_runs_its_own_checks() {
     assert!(!planned(&["crates/rig-qdrant/src/lib.rs"]).contains_key("kernel-only"));
 }
 
-/// The browser builds of the harness's portable slice and of JavaScript
-/// code mode run when their packages change.
+/// The browser build of JavaScript code mode runs when its package changes.
 #[test]
 fn the_browser_builds_run_for_their_packages() {
-    let harness = planned(&["crates/rig-harness/src/clock.rs"]);
-    assert!(harness.contains_key("wasm-rig-harness"));
     let js = planned(&["crates/rig-js/src/bridge.rs"]);
     assert!(js.contains_key("wasm-rig-js"));
-    assert!(!js.contains_key("wasm-rig-harness"));
     assert!(!planned(&["crates/rig-qdrant/src/lib.rs"]).contains_key("wasm-rig-js"));
 }
 

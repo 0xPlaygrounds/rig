@@ -1,8 +1,8 @@
 use rig_core::catalog::ModelStatus;
 use rig_core::providers::registry::ProviderId;
+use rig_ecs::commands::RunCommand;
 use rig_ecs::model::{ChoiceKind, ModelChoice, SetModel};
 use rig_ecs::prelude::*;
-use rig_harness::commands::RunCommand;
 use rig_harness::pick::{Chosen, Pick, PickPlugin, Picker};
 use rig_harness::services::RigHome;
 use rig_harness_test_support::{Collected, MemoryStore, app_on, collect, scratch_home};

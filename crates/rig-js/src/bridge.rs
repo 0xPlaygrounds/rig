@@ -1,7 +1,7 @@
 //! The host side of a run: [`Bridge`] reads every message the worker sends
 //! as untrusted input and enforces the run's [`Limits`] in Rust, and
 //! [`drive`] runs one program to its end, calling its tools through the
-//! [`Harness`] of the `run_js` call. The bridge holds no browser handle, so
+//! [`AgentCaller`] of the `run_js` call. The bridge holds no browser handle, so
 //! it runs and is tested natively too.
 //!
 //! ```
@@ -26,7 +26,7 @@ use futures::{FutureExt, StreamExt};
 use rig_core::tool::{ToolExecutionError, ToolResult};
 use rig_core::wasm_compat::WasmBoxedFuture;
 use rig_ecs::agent::AgentId;
-use rig_ecs::harness::{CODE_MODE_TOOLS, Harness};
+use rig_ecs::caller::AgentCaller;
 use serde_json::Value;
 use web_time::Instant;
 
@@ -157,8 +157,7 @@ pub struct Bridge {
 }
 
 impl Bridge {
-    /// A run of `code` that may call `tools`, the code modes
-    /// ([`CODE_MODE_TOOLS`]) left out of them. Refused when `code` is over
+    /// A run of `code` that may call `tools`. Refused when `code` is over
     /// [`Limits::max_code_bytes`].
     pub fn new(limits: Limits, code: String, tools: Vec<String>) -> Result<Self, CodeTooLarge> {
         if code.len() > limits.max_code_bytes {
@@ -167,14 +166,10 @@ impl Bridge {
                 max: limits.max_code_bytes,
             });
         }
-        let tools = tools
-            .into_iter()
-            .filter(|tool| !CODE_MODE_TOOLS.contains(&tool.as_str()))
-            .collect();
         Ok(Self {
             limits,
             code,
-            tools,
+            tools: tools.into_iter().collect(),
             phase: Phase::Booting,
             last_id: 0,
             calls: 0,
@@ -337,8 +332,6 @@ impl Bridge {
                 "too many tool calls: {} at most",
                 self.limits.max_calls
             ))
-        } else if CODE_MODE_TOOLS.contains(&name.as_str()) {
-            Some(format!("a program cannot call {name}"))
         } else if !self.tools.contains(&name) {
             Some(format!("`{name}` is not one of your tools"))
         } else if self.in_flight.len() >= self.limits.max_in_flight {
@@ -404,8 +397,8 @@ pub(crate) fn failure_within(why: &str, max_output_bytes: usize) -> ToolResult {
 }
 
 /// Runs the program `bridge` holds on `worker` to its end and answers with
-/// its result. Its tool calls go through `harness`, the `run_js` call's
-/// own ([`Harness::within`]), as the agent `agent`, so they are children
+/// its result. Its tool calls go through `caller`, the `run_js` call's
+/// own ([`AgentCaller::within`]), as the agent `agent`, so they are children
 /// of that call and end with it. It stops at [`Limits::timeout`], when
 /// `cancelled` resolves (its sender dropped, as the call's entity goes),
 /// or on the worker's first protocol violation, and then kills the worker.
@@ -413,7 +406,7 @@ pub(crate) fn failure_within(why: &str, max_output_bytes: usize) -> ToolResult {
 pub async fn drive(
     mut worker: Box<dyn JsWorker>,
     mut bridge: Bridge,
-    harness: Harness,
+    caller: AgentCaller,
     agent: AgentId,
     cancelled: oneshot::Receiver<()>,
 ) -> ToolResult {
@@ -430,7 +423,7 @@ pub async fn drive(
     let ended = pump(
         worker.as_mut(),
         &mut bridge,
-        (&harness, &agent),
+        (&caller, &agent),
         cancelled,
         deadline,
     )
@@ -442,13 +435,13 @@ pub async fn drive(
     bridge.result(&ended)
 }
 
-/// Passes messages between the worker, the bridge and the harness until
+/// Passes messages between the worker, the bridge and the caller until
 /// the run ends. Past its timeout it accepts no late completion and starts
 /// no more work, though the `deadline` timer fires late.
 async fn pump(
     worker: &mut dyn JsWorker,
     bridge: &mut Bridge,
-    (harness, agent): (&Harness, &AgentId),
+    (caller, agent): (&AgentCaller, &AgentId),
     cancelled: oneshot::Receiver<()>,
     deadline: WasmBoxedFuture<'static, ()>,
 ) -> Ended {
@@ -493,7 +486,7 @@ async fn pump(
                     }
                 }
                 Action::CallTool { id, name, args } => {
-                    calls.push(call_tool(harness, agent.clone(), id, name, args));
+                    calls.push(call_tool(caller, agent.clone(), id, name, args));
                 }
                 Action::End(ended) => return ended,
             }
@@ -501,16 +494,16 @@ async fn pump(
     }
 }
 
-/// Makes the tool call `id` through `harness` and returns its answer for
+/// Makes the tool call `id` through `caller` and returns its answer for
 /// the worker: the tool's text output, or why it failed.
 async fn call_tool(
-    harness: &Harness,
+    caller: &AgentCaller,
     agent: AgentId,
     id: u64,
     name: String,
     args: Value,
 ) -> (u64, ToolReply) {
-    let reply = match harness.call_tool(agent, &name, args).await {
+    let reply = match caller.call_tool(agent, &name, args).await {
         Ok(result) => {
             let text = result
                 .output()

@@ -754,7 +754,7 @@ fn a_model_without_its_key_is_refused_in_the_words_of_model_everywhere() {
                 },
             );
         if login {
-            let login = |_: In<rig_harness::commands::NoArgs>| {};
+            let login = |_: In<rig_ecs::commands::NoArgs>| {};
             app.add_command("login", "Sign in", login);
         }
         run(&mut app, agent, &format!("model {reference}"));
@@ -877,7 +877,7 @@ fn a_model_without_its_key_given_with_model_names_the_login_command_when_there_i
         .add_plugins((AgentPlugin, ModelsPlugin));
         if login {
             // `/login` as `LoginPlugin` registers it, after `ModelsPlugin`.
-            let login = |_: In<rig_harness::commands::NoArgs>| {};
+            let login = |_: In<rig_ecs::commands::NoArgs>| {};
             app.add_command("login", "Sign in", login);
         }
         tell(&mut app);

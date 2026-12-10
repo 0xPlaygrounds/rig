@@ -66,9 +66,9 @@ fn real_rustc_and_wasmi_run_through_the_open_tool() {
             Vec::<Vec<rig_core::test_utils::MockStreamEvent>>::new(),
         ),
     );
-    // Refusal must not depend on these tools being absent from the harness.
-    app.add_open_tool("run_js", "Test stand-in.", ToolOptions::default(), echo)
-        .add_open_tool("run_steel", "Test stand-in.", ToolOptions::default(), echo);
+    // Refusal is enforced centrally by the kernel for every HostsProgram tool.
+    app.add_program_tool("run_js", "Test stand-in.", ToolOptions::default(), echo)
+        .add_program_tool("run_steel", "Test stand-in.", ToolOptions::default(), echo);
     app.finish();
     app.update();
     for (code, success, message) in [
@@ -119,7 +119,7 @@ fn real_rustc_and_wasmi_run_through_the_open_tool() {
         (
             r#"for name in ["run_rust", "run_steel", "run_js"] {
             let answer = call_tool(name, "{}");
-            assert!(matches!(answer, Err(ref error) if error.contains("Recursive code-mode")));
+            assert!(matches!(answer, Err(ref error) if error.contains("recursive code-mode")));
         } eprintln!("recursion refused");"#,
             true,
             "recursion refused",
@@ -228,7 +228,7 @@ fn fuel_slices_stop_a_running_guest_on_cancellation() {
     );
     app.finish();
     app.update();
-    let harness = app.world().resource::<Harness>().clone();
+    let harness = app.world().resource::<AgentCaller>().clone();
     let (control, stop) = Control::new();
     let wasm = guard::check("loop {}");
     let wasm = match wasm {
