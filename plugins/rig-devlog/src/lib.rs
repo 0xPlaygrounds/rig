@@ -200,7 +200,11 @@ impl Plugin for DevlogPlugin {
         )
         .add_systems(
             AgentPass,
-            hide_devlog_from_subagents.in_set(PrepareSystems::Edit),
+            // Only removes `devlog` from subagent `ModelRequest.request.tools`,
+            // which commutes with other `PrepareSystems::Edit` systems.
+            hide_devlog_from_subagents
+                .in_set(PrepareSystems::Edit)
+                .ambiguous_with(PrepareSystems::Edit),
         )
         .add_systems(
             Last,

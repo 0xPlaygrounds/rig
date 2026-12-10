@@ -276,7 +276,11 @@ pub(crate) fn build(app: &mut App) {
             AgentPass,
             (
                 refuse_batched_screen_calls.in_set(DesktopGuardSystems),
-                elide_old_screenshots.in_set(DesktopElideSystems),
+                // Only elides older `desktop`/`screen` screenshot blocks in
+                // `ModelRequest.history`, commuting with other `PrepareSystems::Edit` edits.
+                elide_old_screenshots
+                    .in_set(DesktopElideSystems)
+                    .ambiguous_with(PrepareSystems::Edit),
                 gate_privileged_desktop_calls.in_set(DesktopGateSystems),
             ),
         )
