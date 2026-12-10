@@ -4,20 +4,19 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
-description = "Sandboxed Rust code mode for Rig agents."
+description = "Rust code mode for Rig agents: build and run native Rust programs that call Rig tools."
 repository = "https://github.com/0xPlaygrounds/rig"
 readme = "README.md"
 
 [lints]
 workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 bevy_app = { workspace = true }
 bevy_ecs = { workspace = true }
 bevy_tasks = { workspace = true }
 futures = { workspace = true }
 futures-timer = { workspace = true }
-libc = { workspace = true }
 proc-macro2 = { workspace = true }
 rig-core = { workspace = true }
 rig-ecs = { path = "../../crates/rig-ecs", version = "0.47.2", default-features = false }
@@ -27,8 +26,8 @@ schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-wasmi = { workspace = true }
+toml = { workspace = true }
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
+[target.'cfg(unix)'.dev-dependencies]
 rig-core = { workspace = true, features = ["test-utils"] }
 rig-harness-test-support = { path = "../../test-support/rig-harness-test-support", default-features = false }
