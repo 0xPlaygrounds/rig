@@ -119,7 +119,7 @@ impl SqliteSessionStore {
                     "DELETE FROM rig_memory_logs WHERE instr(name, ?1) = 1",
                     "DELETE FROM rig_memory_files WHERE instr(name, ?1) = 1",
                 ] {
-                    tx.execute(delete, [&prefix])?;
+                    tx.prepare_cached(delete)?.execute([&prefix])?;
                 }
                 Ok(tx.commit()?)
             })
@@ -138,7 +138,7 @@ impl SqliteSessionStore {
         let prefix = self.prefix.clone();
         self.conn
             .call(move |conn| {
-                let mut query = conn.prepare(sql)?;
+                let mut query = conn.prepare_cached(sql)?;
                 let names = query.query_map([prefix.as_deref()], |row| row.get::<_, String>(0))?;
                 let names = names.collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(match prefix {
@@ -179,28 +179,26 @@ impl SqliteSessionStore {
             .call(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let now: Option<i64> = tx
-                    .query_row(
-                        "SELECT len FROM rig_memory_logs WHERE name = ?1",
-                        [&name],
-                        |row| row.get(0),
-                    )
+                    .prepare_cached("SELECT len FROM rig_memory_logs WHERE name = ?1")?
+                    .query_row([&name], |row| row.get(0))
                     .optional()?;
                 if now.unwrap_or(0) != held {
                     return Ok(false);
                 }
                 if replace {
-                    tx.execute("DELETE FROM rig_memory_log_chunks WHERE name = ?1", [&name])?;
+                    tx.prepare_cached("DELETE FROM rig_memory_log_chunks WHERE name = ?1")?
+                        .execute([&name])?;
                 }
-                tx.execute(
+                tx.prepare_cached(
                     "INSERT INTO rig_memory_logs (name, len) VALUES (?1, ?2)
                      ON CONFLICT (name) DO UPDATE SET len = excluded.len",
-                    params![name, end],
-                )?;
+                )?
+                .execute(params![name, end])?;
                 if !bytes.is_empty() {
-                    tx.execute(
+                    tx.prepare_cached(
                         "INSERT INTO rig_memory_log_chunks (name, start, bytes) VALUES (?1, ?2, ?3)",
-                        params![name, start, bytes],
-                    )?;
+                    )?
+                    .execute(params![name, start, bytes])?;
                 }
                 tx.commit()?;
                 Ok(true)
@@ -240,6 +238,8 @@ impl AsyncStore for SqliteSessionStore {
     /// The head and the chunks are read in one transaction, so a log is
     /// read as one write left it.
     async fn read_log_async(&self, name: &str) -> io::Result<Vec<u8>> {
+        // Cap pre-allocation so a corrupted `len` row cannot force an OOM.
+        const MAX_PREALLOC: usize = 16 * 1024 * 1024;
         check_log_name(name)?;
         let name = self.key(name);
         let log = self
@@ -247,21 +247,27 @@ impl AsyncStore for SqliteSessionStore {
             .call(move |conn| {
                 let tx = conn.transaction()?;
                 let len: Option<i64> = tx
-                    .query_row(
-                        "SELECT len FROM rig_memory_logs WHERE name = ?1",
-                        [&name],
-                        |row| row.get(0),
-                    )
+                    .prepare_cached("SELECT len FROM rig_memory_logs WHERE name = ?1")?
+                    .query_row([&name], |row| row.get(0))
                     .optional()?;
                 let Some(len) = len else {
                     return Ok(None);
                 };
-                let mut chunks = tx.prepare(
+                let mut chunks = tx.prepare_cached(
                     "SELECT bytes FROM rig_memory_log_chunks WHERE name = ?1 ORDER BY start",
                 )?;
-                let mut log = Vec::new();
-                for chunk in chunks.query_map([&name], |row| row.get::<_, Vec<u8>>(0))? {
-                    log.extend_from_slice(&chunk?);
+                let mut log =
+                    Vec::with_capacity(usize::try_from(len).unwrap_or(0).min(MAX_PREALLOC));
+                let mut rows = chunks.query([&name])?;
+                while let Some(row) = rows.next()? {
+                    let bytes = row.get_ref(0)?.as_blob().map_err(|err| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Blob,
+                            Box::new(err),
+                        )
+                    })?;
+                    log.extend_from_slice(bytes);
                 }
                 Ok(Some((len, log)))
             })
@@ -301,11 +307,8 @@ impl AsyncStore for SqliteSessionStore {
         self.conn
             .call(move |conn| {
                 Ok(conn
-                    .query_row(
-                        "SELECT bytes FROM rig_memory_files WHERE name = ?1",
-                        [&name],
-                        |row| row.get::<_, Vec<u8>>(0),
-                    )
+                    .prepare_cached("SELECT bytes FROM rig_memory_files WHERE name = ?1")?
+                    .query_row([&name], |row| row.get::<_, Vec<u8>>(0))
                     .optional()?)
             })
             .await
@@ -318,11 +321,11 @@ impl AsyncStore for SqliteSessionStore {
         let (name, bytes) = (self.key(name), bytes.to_vec());
         self.conn
             .call(move |conn| {
-                conn.execute(
+                conn.prepare_cached(
                     "INSERT INTO rig_memory_files (name, bytes) VALUES (?1, ?2)
                      ON CONFLICT (name) DO UPDATE SET bytes = excluded.bytes",
-                    params![name, bytes],
-                )?;
+                )?
+                .execute(params![name, bytes])?;
                 Ok(())
             })
             .await
@@ -336,21 +339,18 @@ impl AsyncStore for SqliteSessionStore {
             .call(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 if let Some(mut prior) = tx
-                    .query_row(
-                        "SELECT bytes FROM rig_memory_files WHERE name = ?1",
-                        [&name],
-                        |row| row.get::<_, Vec<u8>>(0),
-                    )
+                    .prepare_cached("SELECT bytes FROM rig_memory_files WHERE name = ?1")?
+                    .query_row([&name], |row| row.get::<_, Vec<u8>>(0))
                     .optional()?
                 {
                     prior.append(&mut bytes);
                     bytes = prior;
                 }
-                tx.execute(
+                tx.prepare_cached(
                     "INSERT INTO rig_memory_files (name, bytes) VALUES (?1, ?2)
                  ON CONFLICT (name) DO UPDATE SET bytes = excluded.bytes",
-                    params![name, bytes],
-                )?;
+                )?
+                .execute(params![name, bytes])?;
                 Ok(tx.commit()?)
             })
             .await
@@ -362,7 +362,8 @@ impl AsyncStore for SqliteSessionStore {
         let name = self.key(name);
         self.conn
             .call(move |conn| {
-                conn.execute("DELETE FROM rig_memory_files WHERE name = ?1", [&name])?;
+                conn.prepare_cached("DELETE FROM rig_memory_files WHERE name = ?1")?
+                    .execute([&name])?;
                 Ok(())
             })
             .await

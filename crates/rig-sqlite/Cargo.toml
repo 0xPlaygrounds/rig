@@ -37,6 +37,7 @@ rig-ecs = { path = "../rig-ecs" }
 rig-memory = { path = "../rig-memory", features = ["test-utils"] }
 rig-core = { path = "../rig-core", version = "0.47.2", features = ["reqwest"] }
 anyhow = { workspace = true }
+divan = { workspace = true }
 futures = { workspace = true }
 httpmock = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
@@ -44,4 +45,9 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 [[example]]
 name = "session_store_sqlite"
+required-features = ["memory"]
+
+[[bench]]
+name = "sqlite"
+harness = false
 required-features = ["memory"]
