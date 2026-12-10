@@ -473,6 +473,8 @@ struct Remote {
     held: std::sync::atomic::AtomicBool,
     /// The next append fails.
     fail_once: std::sync::atomic::AtomicBool,
+    /// The next file append commits locally on the remote, then returns an I/O error.
+    fail_append_file_after_commit: std::sync::atomic::AtomicBool,
 }
 
 impl Remote {
@@ -500,7 +502,14 @@ impl crate::AsyncStore for Remote {
     }
 
     async fn append_file_async(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-        self.call(|store| store.append_file(name, bytes)).await
+        self.call(|store| store.append_file(name, bytes)).await?;
+        if self
+            .fail_append_file_after_commit
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(std::io::Error::other("connection dropped after commit"));
+        }
+        Ok(())
     }
 
     async fn remove_file_async(&self, name: &str) -> std::io::Result<()> {
@@ -592,19 +601,34 @@ fn a_replica_drains_a_fifo_and_stops_at_remote_divergence() -> Result<(), Box<dy
     replica.append_log("main", 2, b"local")?;
     replica.write_file("after", b"blocked")?;
     let result = poll(replica.drain(&remote), 100).ok_or("drain stalled")?;
-    if !matches!(result, Err(SessionError::Changed { log }) if log == "main")
-        || replica.failure().is_none()
+    if !matches!(result, Err(SessionError::Changed { ref log }) if log == "main")
+        || replica.failure()
+            != Some(crate::ReplicaFailure::Conflict {
+                log: "main".to_owned(),
+            })
         || replica.pending() != 2
         || remote.store.read_file("before")? != b"acknowledged"
         || remote.store.read_log("main")? != b"xyremote"
         || remote.store.read_file("after").is_ok()
         || replica.remove_file("before").is_ok()
         || !matches!(
+            replica.append_log("other", 0, b"blocked"),
+            Err(LogWriteError::Io(ref err)) if err.to_string().contains("main")
+        )
+        || replica.read_log("other").is_ok()
+        || !matches!(
+            replica.append_log("main", 7, b"blocked"),
+            Err(LogWriteError::Io(ref err)) if err.to_string().contains("main")
+        )
+        || replica.pending() != 2
+        || !matches!(
             poll(replica.drain(&remote), 100),
-            Some(Err(SessionError::Io(_)))
+            Some(Err(SessionError::Changed { log })) if log == "main"
         )
     {
-        return Err("remote conflict did not stop subsequent writes".into());
+        return Err(
+            "remote conflict did not preserve typed conflict or stop subsequent writes".into(),
+        );
     }
     Ok(())
 }
@@ -637,7 +661,7 @@ fn cancelling_an_in_flight_drain_poisons_the_unacknowledged_head()
     }
     remote.held.store(false, Ordering::SeqCst);
     if replica.pending() != 2
-        || replica.failure().is_none()
+        || replica.failure() != Some(crate::ReplicaFailure::Cancelled)
         || !matches!(
             poll(replica.drain(&remote), 1),
             Some(Err(SessionError::Io(_)))
@@ -646,6 +670,33 @@ fn cancelling_an_in_flight_drain_poisons_the_unacknowledged_head()
         || remote.store.read_file("queued").is_ok()
     {
         return Err("cancelled write could be retried or overtaken".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn remote_failure_after_commit_never_replays_file_append() -> Result<(), Box<dyn std::error::Error>>
+{
+    use std::sync::atomic::Ordering;
+
+    let remote = Remote::default();
+    remote
+        .fail_append_file_after_commit
+        .store(true, Ordering::SeqCst);
+    let replica = crate::Replica::default();
+    replica.append_file("events", b"once\n")?;
+    replica.write_file("after", b"never")?;
+
+    let first = poll(replica.drain(&remote), 100).ok_or("drain stalled")?;
+    let second = poll(replica.drain(&remote), 100).ok_or("second drain stalled")?;
+    if !matches!(first, Err(SessionError::Io(_)))
+        || !matches!(second, Err(SessionError::Io(_)))
+        || !matches!(replica.failure(), Some(crate::ReplicaFailure::Remote(_)))
+        || replica.pending() != 2
+        || remote.store.read_file("events")? != b"once\n"
+        || remote.store.read_file("after").is_ok()
+    {
+        return Err("ambiguous remote append failure was retried or leaked suffix".into());
     }
     Ok(())
 }

@@ -5,10 +5,55 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use crate::writer::refused;
 use crate::{AsyncStore, Files, LogWriteError, MemoryStore, SessionError, Store};
 
+/// Why a [`Replica`] stopped accepting writes and draining to its remote store.
+///
+/// A blocked replica never retries its unacknowledged head: without backend
+/// fencing, a failed or cancelled remote operation may still commit late.
+/// Quiesce outstanding remote requests and reopen from [`Replica::hydrate`]
+/// instead.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ReplicaFailure {
+    /// Another writer changed `log` on the remote store before this replica's
+    /// queued write landed.
+    #[error("log `{log}` changed on the remote store since it was read")]
+    Conflict {
+        /// The log whose compare-and-swap length check failed.
+        log: String,
+    },
+    /// A remote operation failed with an error whose remote commit outcome is
+    /// unknown.
+    #[error("replica drain failed; remote outcome unknown: {0}")]
+    Remote(String),
+    /// An in-flight [`Replica::drain`] future was dropped before the remote
+    /// acknowledged the head operation, leaving its outcome unknown.
+    #[error("replica drain cancelled; remote outcome unknown")]
+    Cancelled,
+}
+
+impl ReplicaFailure {
+    fn from_session_error(error: &SessionError) -> Self {
+        match error {
+            SessionError::Changed { log } => Self::Conflict { log: log.clone() },
+            other => Self::Remote(other.to_string()),
+        }
+    }
+
+    fn to_session_error(&self) -> SessionError {
+        match self {
+            Self::Conflict { log } => SessionError::Changed { log: log.clone() },
+            Self::Remote(_) | Self::Cancelled => SessionError::Io(io::Error::other(self.clone())),
+        }
+    }
+}
+
 /// An in-memory session with ordered write-behind to an [`AsyncStore`].
 /// The remote is never held in the replica, so it can be a non-`Send` browser store.
-/// Use one writer per session. Local writes are not durable until a drain
-/// acknowledges them, and a drain is not an atomic multi-log commit.
+/// Use one writer per session. Reads reflect speculative local state; local writes
+/// are not durable until [`Self::drain`] acknowledges them, and a drain is not an
+/// atomic multi-log commit. A failed remote operation or a cancelled in-flight
+/// drain seals the replica with a typed [`ReplicaFailure`] rather than blindly
+/// replaying uncertain writes.
 #[derive(Default)]
 pub struct Replica {
     local: MemoryStore,
@@ -26,7 +71,7 @@ enum DrainState {
     #[default]
     Idle,
     InFlight,
-    Failed(String),
+    Blocked(ReplicaFailure),
 }
 
 enum PendingOp {
@@ -82,8 +127,7 @@ impl Drop for Drain<'_> {
         let Some(replica) = self.0 else { return };
         let mut state = replica.state();
         if matches!(state.drain, DrainState::InFlight) {
-            state.drain =
-                DrainState::Failed("replica drain cancelled; remote outcome unknown".into());
+            state.drain = DrainState::Blocked(ReplicaFailure::Cancelled);
         }
     }
 }
@@ -118,9 +162,11 @@ impl Replica {
     /// # Errors
     ///
     /// An overlapping drain returns `WouldBlock`. A remote failure or a
-    /// cancelled in-flight drain permanently refuses later writes and drains;
-    /// reopen from the remote rather than retrying an unknown outcome. The
-    /// unacknowledged head and its successors remain pending for inspection.
+    /// cancelled in-flight drain permanently seals the replica with a typed
+    /// [`ReplicaFailure`] and refuses later writes and drains; reopen from
+    /// [`Self::hydrate`] once outstanding remote work is quiesced rather than
+    /// retrying an unknown outcome. The unacknowledged head and its successors
+    /// remain pending for inspection.
     pub async fn drain<S: AsyncStore + ?Sized>(&self, remote: &S) -> Result<usize, SessionError> {
         let guard = {
             let mut state = self.state();
@@ -129,7 +175,7 @@ impl Replica {
                 DrainState::InFlight => {
                     return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
                 }
-                DrainState::Failed(why) => return Err(io::Error::other(why.clone()).into()),
+                DrainState::Blocked(failure) => return Err(failure.to_session_error()),
             }
             Drain(Some(self))
         };
@@ -147,7 +193,9 @@ impl Replica {
                 }
             };
             if let Err(error) = next.apply(remote).await {
-                guard.finish(DrainState::Failed(error.to_string()));
+                guard.finish(DrainState::Blocked(ReplicaFailure::from_session_error(
+                    &error,
+                )));
                 return Err(error);
             }
             self.state().queue.pop_front();
@@ -160,18 +208,18 @@ impl Replica {
         self.state().queue.len()
     }
 
-    /// Why the replica stopped accepting writes, if it has failed.
-    pub fn failure(&self) -> Option<String> {
+    /// Why the replica stopped accepting writes and draining, if it is blocked.
+    pub fn failure(&self) -> Option<ReplicaFailure> {
         match &self.state().drain {
-            DrainState::Failed(why) => Some(why.clone()),
+            DrainState::Blocked(failure) => Some(failure.clone()),
             _ => None,
         }
     }
 
     fn write(&self, op: PendingOp) -> Result<(), LogWriteError> {
         let mut state = self.state();
-        if let DrainState::Failed(why) = &state.drain {
-            return Err(io::Error::other(why.clone()).into());
+        if let DrainState::Blocked(failure) = &state.drain {
+            return Err(LogWriteError::Io(io::Error::other(failure.clone())));
         }
         op.apply_local(&self.local)?;
         state.queue.push_back(Arc::new(op));
