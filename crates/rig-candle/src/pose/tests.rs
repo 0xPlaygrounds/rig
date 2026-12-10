@@ -307,3 +307,57 @@ async fn a_request_without_frames_is_refused_before_anything_runs() {
     assert!(stream.next().await.is_none());
     assert!(model.call(PoseRequest::default()).await.is_err());
 }
+
+#[test]
+fn fused_rgb_to_chw_matches_candle_bilinear_upsample() {
+    let device = Device::Cpu;
+    for ((in_w, in_h), (out_w, out_h)) in
+        [((16, 12), (16, 12)), ((17, 13), (8, 6)), ((5, 7), (12, 10))]
+    {
+        let image = frame(in_w, in_h);
+        let fused = rgb_to_chw_f32(
+            image.pixels(),
+            in_w as usize,
+            in_h as usize,
+            out_w as usize,
+            out_h as usize,
+            &device,
+        )
+        .expect("fused preprocess")
+        .flatten_all()
+        .expect("flatten")
+        .to_vec1::<f32>()
+        .expect("vec");
+        let reference =
+            Tensor::from_slice(image.pixels(), (in_h as usize, in_w as usize, 3), &device)
+                .expect("slice")
+                .permute((2, 0, 1))
+                .expect("permute")
+                .to_dtype(DType::F32)
+                .expect("f32")
+                .affine(1. / 255., 0.)
+                .expect("affine")
+                .unsqueeze(0)
+                .expect("unsqueeze")
+                .contiguous()
+                .expect("contiguous");
+        let reference = if (in_w, in_h) == (out_w, out_h) {
+            reference
+        } else {
+            reference
+                .upsample_bilinear2d(out_h as usize, out_w as usize, false)
+                .expect("upsample")
+        }
+        .flatten_all()
+        .expect("flatten ref")
+        .to_vec1::<f32>()
+        .expect("vec ref");
+        assert_eq!(fused.len(), reference.len());
+        for (i, (a, b)) in fused.iter().zip(&reference).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "mismatch at {i} for {in_w}x{in_h}->{out_w}x{out_h}: fused={a} ref={b}"
+            );
+        }
+    }
+}
