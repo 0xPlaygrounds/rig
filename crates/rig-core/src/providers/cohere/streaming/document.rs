@@ -45,7 +45,12 @@ fn append(into: &mut Map<String, Value>, fields: &Map<String, Value>) {
             (Some(Value::String(text)), Value::String(more)) => text.push_str(more),
             (Some(Value::Object(inner)), Value::Object(more)) => append(inner, more),
             (Some(_), Value::Null) => {}
-            (_, value) => {
+            (Some(held), value) => {
+                if held != value {
+                    *held = value.clone();
+                }
+            }
+            (None, value) => {
                 into.insert(key.clone(), value.clone());
             }
         }

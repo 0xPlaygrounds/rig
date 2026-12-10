@@ -33,33 +33,18 @@ pub trait Reassemble<Event>: Default + WasmCompatSend + 'static {
     fn finish(self) -> serde_json::Value;
 }
 
-/// Replace `held` with `value`, updating objects with matching key sets in
-/// place to avoid cloning unchanged keys and nested values on repeated frames.
-fn replace_value(held: &mut serde_json::Value, value: &serde_json::Value) {
-    if let (serde_json::Value::Object(dst), serde_json::Value::Object(src)) = (&mut *held, value)
-        && dst.len() == src.len()
-        && dst.keys().eq(src.keys())
-    {
-        for (dst_val, src_val) in dst.values_mut().zip(src.values()) {
-            if dst_val != src_val {
-                replace_value(dst_val, src_val);
-            }
-        }
-        return;
-    }
-    *held = value.clone();
-}
-
 /// Keep `value` at `key` of a document being rebuilt: a non-null value
 /// replaces, and `null` only fills an absent field. A value equal to the
 /// one held, as most fields restate in every event, is not copied again.
+/// When both are objects with identical key sets in the same order, changed
+/// fields update in place so unchanged nested subtrees are not cloned.
 pub(crate) fn keep(
     map: &mut serde_json::Map<String, serde_json::Value>,
     key: &str,
     value: &serde_json::Value,
 ) {
     match map.get_mut(key) {
-        Some(held) if !value.is_null() && held != value => replace_value(held, value),
+        Some(held) if !value.is_null() => update_value(held, value),
         Some(_) => {}
         None => {
             map.insert(key.to_owned(), value.clone());
@@ -67,24 +52,38 @@ pub(crate) fn keep(
     }
 }
 
+fn update_value(held: &mut serde_json::Value, value: &serde_json::Value) {
+    if held == value {
+        return;
+    }
+    if let (serde_json::Value::Object(held_map), serde_json::Value::Object(new_map)) =
+        (&mut *held, value)
+        && held_map.len() == new_map.len()
+        && held_map.keys().eq(new_map.keys())
+    {
+        for ((_, held_val), (_, new_val)) in held_map.iter_mut().zip(new_map.iter()) {
+            update_value(held_val, new_val);
+        }
+        return;
+    }
+    *held = value.clone();
+}
+
 /// The value at `key`, made an empty `kind` (a list or an object) when it is
-/// absent or of another type. Avoids allocating `key` when the entry already
-/// exists.
+/// absent or of another type.
 pub(crate) fn slot<'a, T: Default>(
     map: &'a mut serde_json::Map<String, serde_json::Value>,
     key: &str,
     kind: fn(T) -> serde_json::Value,
 ) -> Option<&'a mut serde_json::Value> {
-    let needs_init = match map.get(key) {
-        Some(existing) => {
-            std::mem::discriminant(existing) != std::mem::discriminant(&kind(T::default()))
-        }
-        None => true,
-    };
-    if needs_init {
+    if !map.contains_key(key) {
         map.insert(key.to_owned(), kind(T::default()));
     }
-    map.get_mut(key)
+    let slot = map.get_mut(key)?;
+    if std::mem::discriminant(slot) != std::mem::discriminant(&kind(T::default())) {
+        *slot = kind(T::default());
+    }
+    Some(slot)
 }
 
 /// The list at `key` of `item`, made empty when it is absent or not a

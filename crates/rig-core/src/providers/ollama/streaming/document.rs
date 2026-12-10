@@ -46,7 +46,12 @@ fn fold<'a>(
                 items.extend(more.iter().cloned());
             }
             (Some(_), Value::Null) => {}
-            (_, value) => {
+            (Some(held), value) => {
+                if held != value {
+                    *held = value.clone();
+                }
+            }
+            (None, value) => {
                 into.insert(key.clone(), value.clone());
             }
         }

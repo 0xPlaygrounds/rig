@@ -667,7 +667,7 @@ impl Decoder<Completion> for MessagesDecoder {
 
     fn classify(&self, frame: WireFrame) -> WireEvent<MessagesEvent> {
         let data = frame.as_str();
-        wire::classify_tagged_value(&data, "type", |tag| KNOWN_EVENT_TYPES.contains(&tag)).map(
+        wire::classify_tagged_value(&data, "type", |tag| KNOWN_EVENT_TYPES.contains(&tag), 4).map(
             |fields| {
                 // The one event whose payload leaves this crate as bytes rather
                 // than as decoded fields, so it is captured where the frame is

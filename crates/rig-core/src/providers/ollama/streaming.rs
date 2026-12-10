@@ -99,7 +99,7 @@ impl Decoder<Completion> for ChatDecoder {
     type Event = ChatRecord;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<ChatRecord> {
-        wire::classify_marker_keyed_map(&frame.as_str(), RECORD_KEYS).map(ChatRecord)
+        wire::classify_marker_keyed_map(&frame.as_str(), RECORD_KEYS, 6).map(ChatRecord)
     }
 
     /// Fields are read leniently: one the record leaves out or sends with

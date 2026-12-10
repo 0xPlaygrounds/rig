@@ -82,6 +82,22 @@ impl Message {
         let Some(block) = self.block(index) else {
             return;
         };
+        if kind == "text_delta"
+            && delta.len() == 2
+            && let Some(Value::String(fragment)) = delta.get("text")
+            && let Some(Value::String(existing)) = block.get_mut("text")
+        {
+            existing.push_str(fragment);
+            return;
+        }
+        if kind == "thinking_delta"
+            && delta.len() == 2
+            && let Some(Value::String(fragment)) = delta.get("thinking")
+            && let Some(Value::String(existing)) = block.get_mut("thinking")
+        {
+            existing.push_str(fragment);
+            return;
+        }
         if kind == "citations_delta" {
             let citation = delta.get("citation").cloned().unwrap_or_default();
             if let Some(Value::Array(citations)) = slot(block, "citations", Value::Array) {

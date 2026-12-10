@@ -81,7 +81,7 @@ impl Decoder<Completion> for GenerateContentDecoder {
     type Event = GenerateContentChunk;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<GenerateContentChunk> {
-        match wire::classify_marker_keyed_map(&frame.as_str(), RECOGNIZABLE_CHUNK_KEYS)
+        match wire::classify_marker_keyed_map(&frame.as_str(), RECOGNIZABLE_CHUNK_KEYS, 8)
             .map(GenerateContentChunk)
         {
             chunk @ WireEvent::Known(_) => chunk,
@@ -102,10 +102,7 @@ impl Decoder<Completion> for GenerateContentDecoder {
         // The parts move into their blocks; the rest of the chunk is read
         // in place.
         let parts = data
-            .get_mut("candidates")
-            .and_then(|c| c.get_mut(0))
-            .and_then(|c| c.get_mut("content"))
-            .and_then(|c| c.get_mut("parts"))
+            .pointer_mut("/candidates/0/content/parts")
             .map(Value::take);
         // Gemini repeats both on every chunk. Record a value when it changes:
         // every span record counts against the exporter's attribute limit.
@@ -419,7 +416,13 @@ fn merge_part(item: &mut Value, part: &Value) {
         {
             text.push_str(more);
         } else if key != "thoughtSignature" || value.as_str() != Some("") {
-            held.insert(key.clone(), value.clone());
+            match held.get_mut(key) {
+                Some(existing) if existing == value => {}
+                Some(existing) => *existing = value.clone(),
+                None => {
+                    held.insert(key.clone(), value.clone());
+                }
+            }
         }
     }
 }
