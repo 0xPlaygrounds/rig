@@ -402,7 +402,7 @@ wasm-bindgen-futures = "0.4"
 wasm-bindgen = "0.2"
 # 2.0.5: stable resumable fuel API; portable dispatch does not rely on host tail-call optimization.
 wasmi = { version = "2.0.5", default-features = false, features = ["portable-dispatch", "stable", "std", "validate"] }
-# The browser bindings of rig-js's sandboxed workers.
+# The browser bindings of rig-js-codemode's sandboxed workers.
 js-sys = "0.3.106"
 web-sys = { version = "0.3.106", default-features = false }
 web-time = "1"

@@ -30,27 +30,29 @@ most 32 entries and 4,096 bytes per note.
 
 `rig-ecs` runs the turn and tool effects, and handles slash commands through its
 Gate. The stateless demo model emits a `run_js` call
-with the prompt encoded as JSON data. `rig-js` creates a hidden
-`<iframe sandbox="allow-scripts">` with an opaque origin. Inside it, a `blob:` Web
-Worker executes the program and sends the two reads and the write through the
-Rig tool bridge to the ECS notes workspace. The iframe's own content security
-policy (CSP) blocks network access, and the worker cannot access the page or its
-storage. A run times out after 15 seconds. This demo exposes only virtual notes;
-it is not an isolation promise for arbitrary tools or worker memory usage.
+with the prompt encoded as JSON data. `rig-js-codemode` creates a hidden
+`<iframe sandbox="allow-scripts" src="./sandbox.html">` with an opaque origin.
+Inside it, a `blob:` Web Worker executes the program and sends the two reads and
+the write through the Rig tool bridge to the ECS notes workspace. The iframe's
+own content security policy (CSP) blocks network access, and the worker cannot
+access the page or its storage. A run times out after 15 seconds. This demo
+exposes only virtual notes; it is not an isolation promise for arbitrary tools
+or worker memory usage.
 
-The WASM app stays on the window thread because `rig-js` needs the page's document
-to create the iframe. A queued wake requests a frame without re-entering the app,
-and a 50 ms interval pumps frames only during an active turn. Native builds can
-exercise the ECS path but report that `run_js` needs a browser.
+The WASM app stays on the window thread because `rig-js-codemode` needs the
+page's document to create the iframe. A queued wake requests a frame without
+re-entering the app, and a 50 ms interval pumps frames only during an active
+turn. Native builds require an explicit `WorkerSpawner` to register `run_js`
+and never advertise a non-functional browser tool.
 
-If you add a CSP at the server, the relevant allowances are:
+Because `www/sandbox.html` is loaded by URL rather than `srcdoc`, it enforces
+its own `<meta>` CSP without inheriting the host page's policy. `serve.sh`
+serves the host page with a strict CSP (no `'unsafe-inline'`, `'unsafe-eval'`,
+or `blob:`):
 
 ```text
-script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; worker-src blob:
+default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; style-src 'self'; frame-src 'self'
 ```
 
-These are the sandbox and WASM allowances, not a complete site policy. Also allow
-the page's same-origin ES modules (`'self'` in `script-src`) and its WASM fetch
-(`'self'` in `connect-src` if set). A parent CSP that blocks these resources can
-prevent either the demo or its worker from loading; keep the demo on a separate
-origin rather than relaxing a production site's policy.
+For production deployments, host `sandbox.html` on a dedicated sandbox origin
+and point `frame-src` at that origin.

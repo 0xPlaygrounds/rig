@@ -20,7 +20,7 @@ use rig_core::message::{Origin as ModelOrigin, ToolName};
 use rig_core::providers::registry::{ProviderId, SelectionError};
 use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
 use rig_ecs::{Persist, WriteLogs, effects::Handler, prelude::*};
-use rig_js::{JsCodeModePlugin, RUN_JS, bridge::Limits};
+use rig_js_codemode::{JsCodeModePlugin, RUN_JS, WorkerSpawner, bridge::Limits};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -237,7 +237,27 @@ pub struct BrowserAgent {
 
 impl BrowserAgent {
     /// Creates the agent, with a wake that asks its host for a later frame.
+    ///
+    /// On `wasm32`, this enables `run_js` backed by `./sandbox.html`. On native
+    /// targets, pass an explicit [`WorkerSpawner`] to [`Self::with_spawner`]
+    /// when exercising `run_js`.
     pub fn new(wake: Wake) -> Result<Self, SelectionError> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::with_spawner(wake, WorkerSpawner::sandbox_url("./sandbox.html"))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self::build(wake, None)
+        }
+    }
+
+    /// Creates the agent with `run_js` backed by `spawner`.
+    pub fn with_spawner(wake: Wake, spawner: WorkerSpawner) -> Result<Self, SelectionError> {
+        Self::build(wake, Some(spawner))
+    }
+
+    fn build(wake: Wake, spawner: Option<WorkerSpawner>) -> Result<Self, SelectionError> {
         let provider = ProviderId::declare("browser-demo")?;
         let limits = Limits {
             timeout: Duration::from_secs(15),
@@ -252,9 +272,11 @@ impl BrowserAgent {
         };
         let writes = ToolOptions::default();
         let mut app = App::new();
-        app.add_plugins((TaskPoolPlugin::default(), AgentPlugin))
-            .add_plugins(JsCodeModePlugin { limits })
-            .insert_resource(wake)
+        app.add_plugins((TaskPoolPlugin::default(), AgentPlugin));
+        if let Some(spawner) = spawner {
+            app.add_plugins(JsCodeModePlugin::with_spawner(spawner).with_limits(limits));
+        }
+        app.insert_resource(wake)
             .insert_resource(Notes(notes))
             .add_open_tool("note_read", "Read a note.", read_notes, note_read)
             .add_open_tool("note_write", "Write a note.", writes, note_write)

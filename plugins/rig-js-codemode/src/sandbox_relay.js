@@ -6,6 +6,13 @@
 "use strict";
 let started = false;
 addEventListener("message", (event) => {
+    // Refuse to run unless framed inside an opaque-origin sandbox
+    // (`sandbox="allow-scripts"` without `allow-same-origin`). Otherwise an
+    // unsandboxed cross-site iframe pointing at this URL would execute a
+    // worker inside the host's real origin (IndexedDB/Cache/BroadcastChannel).
+    if (window.origin !== "null") {
+        return;
+    }
     const port = event.ports[0];
     if (started || event.source !== parent || !port || typeof event.data !== "string") {
         return;

@@ -122,7 +122,6 @@ fn full_covers_workspace_and_example_targets() {
         "rig-cli",
         "rig-harness-test-support",
         "rig-defaults-test-support",
-        "rig-js",
         "corpus-*",
     ]
     .into_iter()
