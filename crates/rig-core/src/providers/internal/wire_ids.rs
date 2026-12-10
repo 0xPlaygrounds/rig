@@ -30,7 +30,60 @@ impl<'h> WireIds<'h> {
         target: &dyn crate::completion::ReplayTarget,
         model: &str,
     ) -> Self {
-        let mut ids: Vec<&CallId> = Vec::new();
+        let mut has_local = false;
+        let mut call_count = 0usize;
+        for message in history {
+            match message.borrow() {
+                Message::Assistant(turn) => {
+                    for block in &turn.content {
+                        if let AssistantContent::ToolCall(call) = block {
+                            call_count += 1;
+                            has_local |= matches!(call.id, CallId::Local(_));
+                        }
+                    }
+                }
+                user @ Message::User { .. } => {
+                    for result in user.results() {
+                        call_count += 1;
+                        has_local |= matches!(result.call, CallId::Local(_));
+                    }
+                }
+                Message::System { .. } => {}
+            }
+        }
+        if call_count == 0 {
+            return Self::default();
+        }
+        if !has_local {
+            let mut by_call = HashMap::with_capacity(call_count / 2 + 1);
+            for message in history {
+                match message.borrow() {
+                    Message::Assistant(turn) => {
+                        for block in &turn.content {
+                            if let AssistantContent::ToolCall(call) = block
+                                && let CallId::Provider(provider) = &call.id
+                            {
+                                by_call
+                                    .entry(&call.id)
+                                    .or_insert_with(|| Cow::Borrowed(provider.as_str()));
+                            }
+                        }
+                    }
+                    user @ Message::User { .. } => {
+                        for result in user.results() {
+                            if let CallId::Provider(provider) = &result.call {
+                                by_call
+                                    .entry(&result.call)
+                                    .or_insert_with(|| Cow::Borrowed(provider.as_str()));
+                            }
+                        }
+                    }
+                    Message::System { .. } => {}
+                }
+            }
+            return Self { by_call };
+        }
+        let mut ids: Vec<&CallId> = Vec::with_capacity(call_count);
         let mut used: HashSet<Cow<'h, str>> = HashSet::new();
         for message in history {
             match message.borrow() {
@@ -57,7 +110,7 @@ impl<'h> WireIds<'h> {
             ids.iter()
                 .filter_map(|id| id.provider().map(|id| Cow::Borrowed(id.as_str()))),
         );
-        let mut by_call = HashMap::new();
+        let mut by_call = HashMap::with_capacity(ids.len() / 2 + 1);
         let mut next = 0usize;
         for id in ids {
             if by_call.contains_key(id) {

@@ -168,6 +168,9 @@ pub fn placed<T: Copy>(
 /// adjacent user messages or around system messages, which reset the
 /// consecutive-assistant check but keep calls waiting.
 pub fn validate(messages: &[impl Borrow<Message>]) -> Result<(), PairingError> {
+    if is_canonical_borrowed(messages) {
+        return Ok(());
+    }
     repair(
         messages
             .iter()
@@ -178,6 +181,123 @@ pub fn validate(messages: &[impl Borrow<Message>]) -> Result<(), PairingError> {
     .into_iter()
     .next()
     .map_or(Ok(()), Err)
+}
+
+/// Borrowed read-only fast check that returns `true` only when `repair`
+/// would report zero [`PairingError`]s. Avoids cloning every message (and any
+/// embedded images/tool results) in valid conversations.
+fn is_canonical_borrowed(messages: &[impl Borrow<Message>]) -> bool {
+    // Reject empty assistant turns followed by a tool result (`parting_turns`).
+    let mut saw_result = false;
+    for message in messages.iter().rev() {
+        match message.borrow() {
+            Message::System { .. } => {}
+            Message::User { content } => {
+                if content.iter().any(is_result) {
+                    saw_result = true;
+                }
+            }
+            Message::Assistant(turn) if turn.content.is_empty() => {
+                if saw_result {
+                    return false;
+                }
+            }
+            Message::Assistant(_) => saw_result = false,
+        }
+    }
+
+    let mut after_turn: Option<TurnKindRef<'_>> = None;
+    let mut waiting: Vec<&CallId> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(message) = messages.get(idx).map(Borrow::borrow) {
+        match message {
+            Message::Assistant(turn) => {
+                let kind = TurnKindRef::of(turn);
+                if let Some(before) = &after_turn
+                    && before.merges(&kind)
+                {
+                    return false;
+                }
+                if !waiting.is_empty() {
+                    return false;
+                }
+                after_turn = if turn.content.is_empty() && after_turn.is_some() {
+                    after_turn
+                } else {
+                    Some(kind)
+                };
+                if !turn.stop.as_ref().is_some_and(|stop| stop.is_failure()) {
+                    waiting.extend(turn.tool_calls().map(|call| &call.id));
+                }
+                idx += 1;
+            }
+            Message::System { .. } => {
+                after_turn = None;
+                idx += 1;
+            }
+            Message::User { content } => {
+                after_turn = None;
+                if content.is_empty() {
+                    if !waiting.is_empty() {
+                        return false;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                // Group adjacent non-empty user messages into one step, matching `steps`.
+                let mut only_results = true;
+                while let Some(Message::User { content }) = messages.get(idx).map(Borrow::borrow) {
+                    if content.is_empty() {
+                        break;
+                    }
+                    for part in content {
+                        if let UserContent::ToolResult(result) = part {
+                            let Some(pos) = waiting.iter().position(|id| *id == &result.call)
+                            else {
+                                return false;
+                            };
+                            waiting.remove(pos);
+                        } else {
+                            only_results = false;
+                        }
+                    }
+                    idx += 1;
+                }
+                if !only_results && !waiting.is_empty() {
+                    return false;
+                }
+            }
+        }
+    }
+    waiting.is_empty()
+}
+
+/// Borrowed counterpart of [`TurnKind`] used by [`is_canonical_borrowed`].
+#[derive(Clone, Copy)]
+struct TurnKindRef<'a> {
+    empty: bool,
+    failed: bool,
+    aborted: bool,
+    origin: Option<&'a Origin>,
+}
+
+impl<'a> TurnKindRef<'a> {
+    fn of(turn: &'a AssistantMessage) -> Self {
+        Self {
+            empty: turn.content.is_empty(),
+            failed: matches!(turn.stop, Some(StopReason::Error(_))),
+            aborted: matches!(turn.stop, Some(StopReason::Aborted(_))),
+            origin: turn.origin.as_ref(),
+        }
+    }
+
+    fn merges(&self, later: &Self) -> bool {
+        self.empty
+            || later.empty
+            || (self.failed == later.failed
+                && self.aborted == later.aborted
+                && share_origin(self.origin, later.origin))
+    }
 }
 
 /// The text of the result rig sends for a tool call nothing answered.
