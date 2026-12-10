@@ -708,3 +708,78 @@ fn vector_search(bencher: divan::Bencher, how: &str) {
     });
     bencher.bench_local(search);
 }
+
+/// Redacting a 64 KB clean log/code transcript (no secrets).
+#[divan::bench(sample_count = 30)]
+fn redact_text_64k(bencher: divan::Bencher) {
+    let chunk = "INFO request_id=req_98213 model=claude-sonnet-4-6 STATUS=OK RESULT=READY \
+        The streaming decoder processes SSE frames without copying unchanged fields.\n";
+    let input = chunk.repeat(64 * 1024 / chunk.len());
+    ensure(!rig_core::redact::has_secret(&input), || {
+        "clean transcript had a secret".to_owned()
+    });
+    bencher.bench_local(|| rig_core::redact::text(&input).len());
+}
+
+/// Redacting a 200-entry JSON payload (tool call records with nested JSON strings).
+#[divan::bench(sample_count = 30)]
+fn redact_json_200(bencher: divan::Bencher) {
+    let entries: Vec<Value> = (0..200)
+        .map(|i| {
+            json!({
+                "id": format!("call_{i}"),
+                "name": "read_file",
+                "status": "OK",
+                "arguments": format!(r#"{{"path":"src/mod_{i}.rs","offset":{i},"limit":200}}"#),
+                "output": format!("Line {i}: fn process_item(value: &str) -> Result<(), Error> {{ Ok(()) }}\n").repeat(4),
+            })
+        })
+        .collect();
+    let payload = json!({ "turns": entries });
+    bencher
+        .with_inputs(|| payload.clone())
+        .bench_local_values(|mut value| rig_core::redact::json(&mut value));
+}
+
+/// Streaming redaction of 500 incremental prose deltas (10-15 bytes each).
+#[divan::bench(sample_count = 30)]
+fn redact_streamed_prose(bencher: divan::Bencher) {
+    let pieces: Vec<&str> = [
+        "The ",
+        "streaming ",
+        "decoder ",
+        "parses ",
+        "frames ",
+        "with ",
+        "STATUS=OK ",
+        "in ",
+        "one ",
+        "pass.\n",
+    ]
+    .into_iter()
+    .cycle()
+    .take(500)
+    .collect();
+    bencher.bench_local(|| {
+        let mut streamed = rig_core::redact::Streamed::default();
+        let mut total = 0;
+        for &piece in &pieces {
+            total += rig_core::redact::text(&streamed.push(piece)).len();
+        }
+        total + rig_core::redact::text(&streamed.finish()).len()
+    });
+}
+
+/// Streaming redaction of a long contiguous token (400 x 100 bytes past the 16 KiB hold bound).
+#[divan::bench(sample_count = 20)]
+fn redact_streamed_bound(bencher: divan::Bencher) {
+    let piece = "a".repeat(100);
+    bencher.bench_local(|| {
+        let mut streamed = rig_core::redact::Streamed::default();
+        let mut total = 0;
+        for _ in 0..400 {
+            total += streamed.push(&piece).len();
+        }
+        total + streamed.finish().len()
+    });
+}
