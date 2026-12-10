@@ -282,30 +282,52 @@ mod key;
 
 pub use key::Key;
 
+fn prefixed_key(prefix: &str, suffix: &str) -> HandlerKey {
+    let total = prefix.len() + suffix.len();
+    if total <= 64 {
+        let mut buf = [0u8; 64];
+        if let Some(head) = buf.get_mut(..prefix.len()) {
+            head.copy_from_slice(prefix.as_bytes());
+        }
+        if let Some(tail) = buf.get_mut(prefix.len()..total) {
+            tail.copy_from_slice(suffix.as_bytes());
+        }
+        if let Some(bytes) = buf.get(..total)
+            && let Ok(key) = std::str::from_utf8(bytes)
+        {
+            return HandlerKey::from(key);
+        }
+    }
+    let mut key = String::with_capacity(total);
+    key.push_str(prefix);
+    key.push_str(suffix);
+    HandlerKey::from(key)
+}
+
 /// A key for a model handler: `model:<label>`.
 pub fn model_key(label: &str) -> HandlerKey {
-    HandlerKey::from(format!("model:{label}"))
+    prefixed_key("model:", label)
 }
 
 /// A key for a tool handler: `tool:<name>`.
 pub fn tool_key(name: &str) -> HandlerKey {
-    HandlerKey::from(format!("tool:{name}"))
+    prefixed_key("tool:", name)
 }
 
 /// A key for an embedding handler: `embed:<label>`.
 pub fn embed_key(label: &str) -> HandlerKey {
-    HandlerKey::from(format!("embed:{label}"))
+    prefixed_key("embed:", label)
 }
 
 /// A key for a rerank handler: `rerank:<label>`.
 pub fn rerank_key(label: &str) -> HandlerKey {
-    HandlerKey::from(format!("rerank:{label}"))
+    prefixed_key("rerank:", label)
 }
 
 /// A key for a labelled retrieval handler: `retrieve:<label>`. An agent's
 /// own index is registered under the bare `retrieve` key.
 pub fn retrieve_key(label: &str) -> HandlerKey {
-    HandlerKey::from(format!("retrieve:{label}"))
+    prefixed_key("retrieve:", label)
 }
 
 macro_rules! built_in_family {

@@ -115,46 +115,106 @@ pub trait Serve: WasmCompatSend + WasmCompatSync {
     }
 }
 
-/// Object-safe handler interface implemented for every [`Serve`].
-pub(crate) trait Handler: WasmCompatSend + WasmCompatSync {
+/// Object-safe handler interface behind [`ErasedHandler`].
+trait Handler: WasmCompatSend + WasmCompatSync {
     fn descriptor(&self) -> HandlerDescriptor;
     fn handle(&self, kind: EffectKind, dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply>;
     fn footprint(&self, kind: &EffectKind) -> Option<Touches>;
     fn check(&self, kind: &EffectKind) -> Vec<UnsupportedOption>;
+    fn serves_custom(&self, kind: &str) -> bool;
 }
 
-// A type that is not a `Serve` should be told to implement `Serve`, never
-// the crate-private `Handler` this blanket impl provides.
-#[diagnostic::do_not_recommend]
-impl<T: Serve> Handler for T {
+fn handle_serve<T: Serve>(
+    handler: &T,
+    kind: EffectKind,
+    dispatch: Dispatch,
+) -> WasmBoxedFuture<'_, Reply> {
+    let streaming = dispatch.is_stream();
+    let Some(observer) = dispatch.observer.clone() else {
+        return Box::pin(async move {
+            let reply = handler.serve(kind, dispatch).await;
+            if streaming {
+                Reply::Stream(reply.into_stream())
+            } else {
+                reply
+            }
+        });
+    };
+    let level = Level::enter(observer);
+    Box::pin(async move {
+        let reply = handler.serve(kind, dispatch).await;
+        // A handler that serves the dispatch inside another one, such
+        // as a wrapper's inner handler, leaves the observer to the
+        // outermost: what the wrapper publishes once its inner handler
+        // answered is part of the record.
+        if !level.outermost() {
+            return reply.observed(streaming, None);
+        }
+        let seen = lock(&level.0.observed).take();
+        reply.observed(streaming, seen)
+    })
+}
+
+/// A leaf [`Serve`] handler paired with its lazy custom-kind cache in one allocation.
+struct LeafHandler<T> {
+    handler: T,
+    custom: OnceLock<Option<Arc<str>>>,
+}
+
+impl<T: Serve> Handler for LeafHandler<T> {
     fn descriptor(&self) -> HandlerDescriptor {
-        Serve::descriptor(self)
+        self.handler.descriptor()
     }
 
     fn handle(&self, kind: EffectKind, dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply> {
-        let observer = dispatch.observer.clone();
-        let streaming = dispatch.is_stream();
-        let level = Level::enter(&dispatch.serving);
-        Box::pin(async move {
-            let reply = self.serve(kind, dispatch).await;
-            // A handler that serves the dispatch inside another one, such
-            // as a wrapper's inner handler, leaves the observer to the
-            // outermost: what the wrapper publishes once its inner handler
-            // answered is part of the record.
-            if !level.outermost() {
-                return reply.observed(streaming, None);
-            }
-            let seen = observer.and_then(|slot| lock(&slot).take());
-            reply.observed(streaming, seen)
-        })
+        handle_serve(&self.handler, kind, dispatch)
     }
 
     fn footprint(&self, kind: &EffectKind) -> Option<Touches> {
-        Serve::footprint(self, kind)
+        self.handler.footprint(kind)
     }
 
     fn check(&self, kind: &EffectKind) -> Vec<UnsupportedOption> {
-        Serve::check(self, kind)
+        self.handler.check(kind)
+    }
+
+    fn serves_custom(&self, kind: &str) -> bool {
+        let served = self
+            .custom
+            .get_or_init(|| match self.handler.descriptor().family {
+                FamilyDescriptor::Custom { kind } => Some(kind.into()),
+                _ => None,
+            });
+        served.as_deref() == Some(kind)
+    }
+}
+
+/// A wrapper handler delegating custom-kind lookup to its underlying handler
+/// without re-reading the wrapper's descriptor.
+struct WrappedHandler<T> {
+    wrapper: T,
+    base: ErasedInner,
+}
+
+impl<T: Serve> Handler for WrappedHandler<T> {
+    fn descriptor(&self) -> HandlerDescriptor {
+        self.wrapper.descriptor()
+    }
+
+    fn handle(&self, kind: EffectKind, dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply> {
+        handle_serve(&self.wrapper, kind, dispatch)
+    }
+
+    fn footprint(&self, kind: &EffectKind) -> Option<Touches> {
+        self.wrapper.footprint(kind)
+    }
+
+    fn check(&self, kind: &EffectKind) -> Vec<UnsupportedOption> {
+        self.wrapper.check(kind)
+    }
+
+    fn serves_custom(&self, kind: &str) -> bool {
+        self.base.serves_custom(kind)
     }
 }
 
@@ -186,26 +246,26 @@ impl<H: Serve + ?Sized> Serve for Arc<H> {
     }
 }
 
-/// One handler serving a dispatch, counted in the dispatch's handlers that
-/// serve it one inside another until it answers or is dropped.
-struct Level(Arc<AtomicUsize>);
+/// One handler serving a dispatch, counted in the dispatch's observer slot
+/// until it answers or is dropped.
+struct Level(Arc<ObserverSlot>);
 
 impl Level {
-    fn enter(serving: &Arc<AtomicUsize>) -> Self {
-        serving.fetch_add(1, Ordering::AcqRel);
-        Self(serving.clone())
+    fn enter(slot: Arc<ObserverSlot>) -> Self {
+        slot.serving.fetch_add(1, Ordering::AcqRel);
+        Self(slot)
     }
 
     /// Whether no handler serves the dispatch around this one: the inner
     /// ones answered or were dropped by now.
     fn outermost(&self) -> bool {
-        self.0.load(Ordering::Acquire) == 1
+        self.0.serving.load(Ordering::Acquire) == 1
     }
 }
 
 impl Drop for Level {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.serving.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -218,8 +278,6 @@ pub struct ErasedHandler {
     key: HandlerKey,
     /// Whether the handler [checks requests](Serve::checks_requests) itself.
     checks_requests: bool,
-    /// The custom kind it is sent, cached lazily on first [`Self::serves_custom`] call.
-    custom: Arc<OnceLock<Option<Arc<str>>>>,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -241,8 +299,10 @@ impl ErasedHandler {
         Self {
             key: handler.key(),
             checks_requests: handler.checks_requests(),
-            custom: Arc::new(OnceLock::new()),
-            inner: Arc::new(handler),
+            inner: Arc::new(LeafHandler {
+                handler,
+                custom: OnceLock::new(),
+            }),
         }
     }
 
@@ -250,10 +310,12 @@ impl ErasedHandler {
     /// handler's, so its descriptor is not read again.
     fn wrapped(&self, wrapper: impl Serve + 'static) -> Self {
         Self {
-            inner: Arc::new(wrapper),
+            inner: Arc::new(WrappedHandler {
+                wrapper,
+                base: Arc::clone(&self.inner),
+            }),
             key: self.key.clone(),
             checks_requests: self.checks_requests,
-            custom: Arc::clone(&self.custom),
         }
     }
 
@@ -263,16 +325,7 @@ impl ErasedHandler {
     /// refuses any other custom effect as
     /// [`ErrorKind::HandlerUnavailable`] without running the handler.
     pub fn serves_custom(&self, kind: &str) -> bool {
-        if self.checks_requests {
-            return true;
-        }
-        let served = self
-            .custom
-            .get_or_init(|| match self.inner.descriptor().family {
-                FamilyDescriptor::Custom { kind } => Some(kind.into()),
-                _ => None,
-            });
-        served.as_deref() == Some(kind)
+        self.checks_requests || self.inner.serves_custom(kind)
     }
 
     /// A handler that serves nothing: it is `descriptor`, and every effect
@@ -527,16 +580,30 @@ impl Reply {
     }
 }
 
+/// Shared recording state and nesting counter for an observed dispatch.
+struct ObserverSlot {
+    observed: Mutex<Option<Observed>>,
+    /// How many handlers serve this dispatch now, one inside another: only the
+    /// outermost tells the observer, once it answered.
+    serving: AtomicUsize,
+}
+
+impl ObserverSlot {
+    fn new(observed: Observed) -> Arc<Self> {
+        Arc::new(Self {
+            observed: Mutex::new(Some(observed)),
+            serving: AtomicUsize::new(0),
+        })
+    }
+}
+
 /// An effect's identity, requested delivery mode, and driver-provided scopes.
 /// Reply transport and cancellation remain owned by the driver.
 pub struct Dispatch {
     id: EffectId,
     streaming: bool,
     scopes: Vec<Arc<dyn std::any::Any + Send + Sync>>,
-    observer: Option<Arc<Mutex<Option<Observed>>>>,
-    /// How many handlers serve it now, one inside another: only the
-    /// outermost tells the observer, once it answered.
-    serving: Arc<AtomicUsize>,
+    observer: Option<Arc<ObserverSlot>>,
 }
 
 impl Dispatch {
@@ -547,7 +614,6 @@ impl Dispatch {
             streaming,
             scopes: Vec::new(),
             observer: None,
-            serving: Arc::default(),
         }
     }
 
@@ -591,19 +657,19 @@ impl Dispatch {
     /// it wraps.
     pub fn recorded_by(mut self, recorder: Arc<dyn super::Recorder + Send + Sync>) -> Self {
         let published = self.scope::<crate::tool::PublishedContext>();
-        self.observer = Some(Arc::new(Mutex::new(Some(Observed {
+        self.observer = Some(ObserverSlot::new(Observed {
             recorder,
             id: self.id,
             published,
             streamed: false,
             told: false,
-        }))));
+        }));
         self
     }
 
     pub(crate) fn patched(&mut self, kind: &EffectKind) {
         if let Some(slot) = &self.observer
-            && let Some(seen) = lock(slot).as_mut()
+            && let Some(seen) = lock(&slot.observed).as_mut()
         {
             seen.recorder.patch(seen.id, kind.clone());
         }
@@ -613,7 +679,7 @@ impl Dispatch {
     /// is dropped, since replay reruns the layers.
     pub(crate) fn discard(&mut self) {
         if let Some(slot) = &self.observer
-            && let Some(mut seen) = lock(slot).take()
+            && let Some(mut seen) = lock(&slot.observed).take()
         {
             seen.told = true;
             seen.recorder.discard(seen.id);
@@ -621,13 +687,15 @@ impl Dispatch {
     }
 
     pub(crate) fn inner(&mut self) -> Self {
-        let observer = self.observer.as_ref().and_then(|slot| lock(slot).take());
+        let observer = self
+            .observer
+            .as_ref()
+            .and_then(|slot| lock(&slot.observed).take());
         Self {
             id: self.id,
             streaming: self.streaming,
             scopes: self.scopes.clone(),
-            observer: observer.map(|seen| Arc::new(Mutex::new(Some(seen)))),
-            serving: Arc::default(),
+            observer: observer.map(ObserverSlot::new),
         }
     }
 }
@@ -727,8 +795,6 @@ pub async fn serve_inline_with(
     scopes: Vec<Arc<dyn std::any::Any + Send + Sync>>,
 ) -> Result<Answered, ErrorReport> {
     let mut dispatch = Dispatch::new(EffectId::from_raw(0), false);
-    for scope in scopes {
-        dispatch = dispatch.with_scope(scope);
-    }
+    dispatch.scopes = scopes;
     handler.handle(kind, dispatch).await.into_outcome().await
 }
