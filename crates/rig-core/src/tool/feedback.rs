@@ -171,13 +171,19 @@ pub fn arguments_refusal(parameters: &serde_json::Value, call: &ToolCall) -> Opt
             .collect::<Vec<_>>()
             .join(", ")
     }
-    let unknown = quoted(
-        call.function
+    if let Some(declared) = declared
+        && call
+            .function
             .arguments
             .keys()
-            .filter(|arg| declared.is_some_and(|declared| !declared.contains_key(arg.as_str()))),
-    );
-    if let Some(declared) = declared.filter(|_| !unknown.is_empty()) {
+            .any(|arg| !declared.contains_key(arg.as_str()))
+    {
+        let unknown = quoted(
+            call.function
+                .arguments
+                .keys()
+                .filter(|arg| !declared.contains_key(arg.as_str())),
+        );
         let mut known = quoted(declared.keys());
         if known.is_empty() {
             known = "none".to_owned();
@@ -188,8 +194,8 @@ pub fn arguments_refusal(parameters: &serde_json::Value, call: &ToolCall) -> Opt
         ));
     }
     const SHOWN: usize = 5;
-    let arguments = serde_json::Value::Object(call.function.arguments.clone());
-    let problems = crate::tool::validate::validate(parameters, &arguments).err()?;
+    let problems =
+        crate::tool::validate::validate_object(parameters, &call.function.arguments).err()?;
     let mut named: Vec<String> = problems
         .iter()
         .take(SHOWN)

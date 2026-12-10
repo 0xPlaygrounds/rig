@@ -84,11 +84,97 @@ impl fmt::Display for Problem {
 /// problem, in document order. The [module docs](self) list what is
 /// checked.
 pub fn validate(schema: &Value, value: &Value) -> Result<(), Vec<Problem>> {
-    let problems = Validator { root: schema }.check(schema, value, "", &[]);
+    validate_target(schema, Target::Value(value))
+}
+
+/// Checks an object's `fields` against `schema` without cloning `fields` into
+/// a [`serde_json::Value::Object`].
+pub(crate) fn validate_object(
+    schema: &Value,
+    fields: &Map<String, Value>,
+) -> Result<(), Vec<Problem>> {
+    validate_target(schema, Target::Object(fields))
+}
+
+fn validate_target(schema: &Value, target: Target<'_>) -> Result<(), Vec<Problem>> {
+    let mut problems = Vec::new();
+    Validator { root: schema }.check_into(schema, target, &Path::Root, &Refs::Empty, &mut problems);
     if problems.is_empty() {
         Ok(())
     } else {
         Err(problems)
+    }
+}
+
+/// Borrowed JSON value or borrowed top-level object map so callers holding a
+/// `Map<String, Value>` avoid cloning it into `Value::Object`.
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    Value(&'a Value),
+    Object(&'a Map<String, Value>),
+}
+
+/// Stack-linked JSON pointer segments, formatted into a `String` only when a
+/// [`Problem`] is recorded.
+enum Path<'a> {
+    Root,
+    Key(&'a Path<'a>, &'a str),
+    Index(&'a Path<'a>, usize),
+}
+
+impl Path<'_> {
+    fn write_into(&self, out: &mut String) {
+        use fmt::Write as _;
+        match self {
+            Self::Root => {}
+            Self::Key(parent, key) => {
+                parent.write_into(out);
+                out.push('/');
+                if key.bytes().any(|b| b == b'~' || b == b'/') {
+                    for ch in key.chars() {
+                        match ch {
+                            '~' => out.push_str("~0"),
+                            '/' => out.push_str("~1"),
+                            other => out.push(other),
+                        }
+                    }
+                } else {
+                    out.push_str(key);
+                }
+            }
+            Self::Index(parent, index) => {
+                parent.write_into(out);
+                let _ = write!(out, "/{index}");
+            }
+        }
+    }
+
+    fn to_pointer(&self) -> String {
+        if matches!(self, Self::Root) {
+            return String::new();
+        }
+        let mut out = String::new();
+        self.write_into(&mut out);
+        out
+    }
+}
+
+/// Stack-linked list of `$ref` pointers already followed at the current value.
+enum Refs<'a, 's> {
+    Empty,
+    Cons(&'s str, &'a Refs<'a, 's>),
+}
+
+impl Refs<'_, '_> {
+    fn contains(&self, target: &str) -> bool {
+        let mut cur = self;
+        while let Self::Cons(head, tail) = cur {
+            if *head == target {
+                return true;
+            }
+            cur = tail;
+        }
+        false
     }
 }
 
@@ -98,36 +184,189 @@ struct Validator<'s> {
 }
 
 impl<'s> Validator<'s> {
-    /// The problems of `value`, at pointer `at`, against `schema`. `refs`
-    /// are the references already followed at this value, so a loop of
-    /// them ends.
-    fn check(&self, schema: &'s Value, value: &Value, at: &str, refs: &[&'s str]) -> Vec<Problem> {
+    /// Zero-allocation check whether `value` satisfies `schema`.
+    fn fits(&self, schema: &'s Value, value: Target<'_>, refs: &Refs<'_, 's>) -> bool {
         let schema = match schema {
             Value::Object(schema) => schema,
-            Value::Bool(false) => return vec![problem(at, "no value is allowed here")],
-            _ => return Vec::new(),
+            Value::Bool(false) => return false,
+            _ => return true,
         };
-        let mut problems = Vec::new();
         if let Some(Value::String(reference)) = schema.get("$ref")
-            && !refs.contains(&reference.as_str())
+            && !refs.contains(reference.as_str())
             && let Some(target) = self.resolve(reference)
         {
-            let mut followed = refs.to_vec();
-            followed.push(reference);
-            problems.extend(self.check(target, value, at, &followed));
+            let next_refs = Refs::Cons(reference.as_str(), refs);
+            if !self.fits(target, value, &next_refs) {
+                return false;
+            }
         }
-        if let Some(types) = schema.get("type")
-            && !fits_type(types, value)
+        if let Some(types) = schema.get("type") {
+            if !fits_type(types, value) {
+                return false;
+            }
+            if schema.len() == 1 {
+                return true;
+            }
+        }
+        if let Some(Value::Array(allowed)) = schema.get("enum")
+            && !allowed.iter().any(|it| same(it, value))
         {
-            problems.push(problem(
-                at,
-                format!(
-                    "expected {}, got {}",
-                    expected(types),
-                    got(names_integer(types), value)
-                ),
-            ));
-            return problems;
+            return false;
+        }
+        if let Some(constant) = schema.get("const")
+            && !same(constant, value)
+        {
+            return false;
+        }
+        match value {
+            Target::Object(fields) | Target::Value(Value::Object(fields)) => {
+                if !self.fits_object(schema, fields) {
+                    return false;
+                }
+            }
+            Target::Value(Value::Array(items)) => {
+                if !self.fits_array(schema, items) {
+                    return false;
+                }
+            }
+            Target::Value(Value::String(text)) => {
+                if !count_fits(schema, "minLength", "maxLength", || text.chars().count()) {
+                    return false;
+                }
+            }
+            Target::Value(Value::Number(number)) => {
+                if !bounds_fit(schema, number) {
+                    return false;
+                }
+            }
+            Target::Value(Value::Null | Value::Bool(_)) => {}
+        }
+        if let Some(Value::Array(all)) = schema.get("allOf")
+            && !all.iter().all(|alt| self.fits(alt, value, refs))
+        {
+            return false;
+        }
+        if let Some(Value::Array(alternatives)) = schema.get("anyOf")
+            && !alternatives.iter().any(|alt| self.fits(alt, value, refs))
+        {
+            return false;
+        }
+        if let Some(Value::Array(alternatives)) = schema.get("oneOf") {
+            let mut matched = 0usize;
+            for alt in alternatives {
+                if self.fits(alt, value, refs) {
+                    matched += 1;
+                    if matched > 1 {
+                        return false;
+                    }
+                }
+            }
+            if matched != 1 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn fits_object(&self, schema: &'s Map<String, Value>, fields: &Map<String, Value>) -> bool {
+        let properties = schema.get("properties").and_then(Value::as_object);
+        let additional = schema
+            .get("additionalProperties")
+            .filter(|_| !schema.contains_key("patternProperties"));
+        let required = schema.get("required").and_then(Value::as_array);
+        for (key, field) in fields {
+            match (
+                properties.and_then(|declared| declared.get(key)),
+                additional,
+            ) {
+                (Some(_), _) if field.is_null() && !is_required(required, key) => {}
+                (Some(property), _) => {
+                    if !self.fits(property, Target::Value(field), &Refs::Empty) {
+                        return false;
+                    }
+                }
+                (None, Some(Value::Bool(false))) => return false,
+                (None, Some(additional)) => {
+                    if !self.fits(additional, Target::Value(field), &Refs::Empty) {
+                        return false;
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+        if let Some(required) = required {
+            for name in required.iter().filter_map(Value::as_str) {
+                if !fields.contains_key(name) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn fits_array(&self, schema: &'s Map<String, Value>, items: &[Value]) -> bool {
+        if !count_fits(schema, "minItems", "maxItems", || items.len()) {
+            return false;
+        }
+        let (prefix, rest) = match (schema.get("prefixItems"), schema.get("items")) {
+            (Some(Value::Array(prefix)), rest) => (prefix.as_slice(), rest),
+            (_, Some(Value::Array(prefix))) => (prefix.as_slice(), None),
+            (_, rest) => (&[][..], rest),
+        };
+        for (index, item) in items.iter().enumerate() {
+            let subschema = prefix
+                .get(index)
+                .or_else(|| rest.filter(|_| index >= prefix.len()));
+            if let Some(subschema) = subschema
+                && !self.fits(subschema, Target::Value(item), &Refs::Empty)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Appends every problem of `value`, at `path`, against `schema` into
+    /// `problems`. `refs` are the references already followed at this value,
+    /// so a loop of them ends.
+    fn check_into(
+        &self,
+        schema: &'s Value,
+        value: Target<'_>,
+        path: &Path<'_>,
+        refs: &Refs<'_, 's>,
+        problems: &mut Vec<Problem>,
+    ) {
+        let schema = match schema {
+            Value::Object(schema) => schema,
+            Value::Bool(false) => {
+                problems.push(problem_at(path, "no value is allowed here"));
+                return;
+            }
+            _ => return,
+        };
+        if let Some(Value::String(reference)) = schema.get("$ref")
+            && !refs.contains(reference.as_str())
+            && let Some(target) = self.resolve(reference)
+        {
+            let next_refs = Refs::Cons(reference.as_str(), refs);
+            self.check_into(target, value, path, &next_refs, problems);
+        }
+        if let Some(types) = schema.get("type") {
+            if !fits_type(types, value) {
+                problems.push(problem_at(
+                    path,
+                    format!(
+                        "expected {}, got {}",
+                        expected(types),
+                        got(names_integer(types), value)
+                    ),
+                ));
+                return;
+            }
+            if schema.len() == 1 {
+                return;
+            }
         }
         if let Some(Value::Array(allowed)) = schema.get("enum")
             && !allowed.iter().any(|it| same(it, value))
@@ -138,85 +377,116 @@ impl<'s> Validator<'s> {
                 allowed.join(", "),
                 shown(value)
             );
-            problems.push(problem(at, what));
+            problems.push(problem_at(path, what));
         }
         if let Some(constant) = schema.get("const")
             && !same(constant, value)
         {
-            problems.push(problem(
-                at,
+            problems.push(problem_at(
+                path,
                 format!("expected {constant}, got {}", shown(value)),
             ));
         }
         match value {
-            Value::Object(fields) => problems.extend(self.object(schema, fields, at)),
-            Value::Array(items) => problems.extend(self.array(schema, items, at)),
-            Value::String(text) => {
-                let length = text.chars().count();
-                problems.extend(count(
-                    schema,
-                    "minLength",
-                    "maxLength",
-                    "character",
-                    length,
-                    at,
-                ));
+            Target::Object(fields) | Target::Value(Value::Object(fields)) => {
+                self.object_into(schema, fields, path, problems);
             }
-            Value::Number(number) => problems.extend(bounds(schema, number, at)),
-            Value::Null | Value::Bool(_) => {}
+            Target::Value(Value::Array(items)) => {
+                self.array_into(schema, items, path, problems);
+            }
+            Target::Value(Value::String(text)) => {
+                if schema.contains_key("minLength") || schema.contains_key("maxLength") {
+                    let length = text.chars().count();
+                    count_into(
+                        schema,
+                        "minLength",
+                        "maxLength",
+                        "character",
+                        length,
+                        path,
+                        problems,
+                    );
+                }
+            }
+            Target::Value(Value::Number(number)) => {
+                bounds_into(schema, number, path, problems);
+            }
+            Target::Value(Value::Null | Value::Bool(_)) => {}
         }
         if let Some(Value::Array(all)) = schema.get("allOf") {
             for alternative in all {
-                problems.extend(self.check(alternative, value, at, refs));
+                self.check_into(alternative, value, path, refs, problems);
             }
         }
         for (keyword, exactly_one) in [("anyOf", false), ("oneOf", true)] {
             let Some(Value::Array(alternatives)) = schema.get(keyword) else {
                 continue;
             };
-            let results: Vec<_> = alternatives
-                .iter()
-                .map(|it| self.check(it, value, at, refs))
-                .collect();
-            match results.iter().filter(|it| it.is_empty()).count() {
-                0 => problems.extend(closest(alternatives, results, value, at, keyword)),
-                fitting if exactly_one && fitting > 1 => problems.push(problem(
-                    at,
-                    format!("fits {fitting} of its `oneOf` alternatives, not exactly one"),
-                )),
-                _ => {}
+            if !exactly_one {
+                if alternatives.iter().any(|alt| self.fits(alt, value, refs)) {
+                    continue;
+                }
+            } else {
+                let fitting = alternatives
+                    .iter()
+                    .filter(|alt| self.fits(alt, value, refs))
+                    .count();
+                if fitting == 1 {
+                    continue;
+                }
+                if fitting > 1 {
+                    problems.push(problem_at(
+                        path,
+                        format!("fits {fitting} of its `oneOf` alternatives, not exactly one"),
+                    ));
+                    continue;
+                }
             }
+            let results: Vec<Vec<Problem>> = alternatives
+                .iter()
+                .map(|alt| {
+                    let mut sub = Vec::new();
+                    self.check_into(alt, value, path, refs, &mut sub);
+                    sub
+                })
+                .collect();
+            let at = path.to_pointer();
+            problems.extend(closest(alternatives, results, value, &at, keyword));
         }
-        problems
     }
 
-    /// The problems of an object's fields: each against its property's
+    /// Appends the problems of an object's fields: each against its property's
     /// schema or `additionalProperties`, then each required one missing. A
     /// `null` for a declared property it does not require counts as absent,
     /// as serde reads an `Option`.
-    fn object(
+    fn object_into(
         &self,
         schema: &'s Map<String, Value>,
         fields: &Map<String, Value>,
-        at: &str,
-    ) -> Vec<Problem> {
-        let mut problems = Vec::new();
+        path: &Path<'_>,
+        problems: &mut Vec<Problem>,
+    ) {
         let properties = schema.get("properties").and_then(Value::as_object);
         let additional = schema
             .get("additionalProperties")
             .filter(|_| !schema.contains_key("patternProperties"));
-        let required: Vec<&str> = match schema.get("required") {
-            Some(Value::Array(required)) => required.iter().filter_map(Value::as_str).collect(),
-            _ => Vec::new(),
-        };
+        let required = schema.get("required").and_then(Value::as_array);
         for (key, field) in fields {
-            let at = child(at, key);
+            let child_path = Path::Key(path, key.as_str());
             match (
                 properties.and_then(|declared| declared.get(key)),
                 additional,
             ) {
-                (Some(_), _) if field.is_null() && !required.contains(&key.as_str()) => {}
-                (Some(property), _) => problems.extend(self.check(property, field, &at, &[])),
+                (Some(_), _) if field.is_null() && !is_required(required, key) => {}
+                (Some(property), _) => {
+                    self.check_into(
+                        property,
+                        Target::Value(field),
+                        &child_path,
+                        &Refs::Empty,
+                        problems,
+                    );
+                }
                 (None, Some(Value::Bool(false))) => {
                     let allowed: Vec<String> = properties
                         .into_iter()
@@ -228,27 +498,51 @@ impl<'s> Validator<'s> {
                     } else {
                         format!("not allowed; the keys are {}", allowed.join(", "))
                     };
-                    problems.push(problem(&at, what));
+                    problems.push(problem_at(&child_path, what));
                 }
                 (None, Some(additional)) => {
-                    problems.extend(self.check(additional, field, &at, &[]))
+                    self.check_into(
+                        additional,
+                        Target::Value(field),
+                        &child_path,
+                        &Refs::Empty,
+                        problems,
+                    );
                 }
                 (None, None) => {}
             }
         }
-        for name in required {
-            if !fields.contains_key(name) {
-                problems.push(problem(&child(at, name), "missing"));
+        if let Some(required) = required {
+            for name in required.iter().filter_map(Value::as_str) {
+                if !fields.contains_key(name) {
+                    let missing_path = Path::Key(path, name);
+                    problems.push(problem_at(&missing_path, "missing"));
+                }
             }
         }
-        problems
     }
 
-    /// The problems of an array's items, by position (`prefixItems`, or a
+    /// Appends the problems of an array's items, by position (`prefixItems`, or a
     /// draft-07 `items` list) and then each against `items`, and of its
     /// length.
-    fn array(&self, schema: &'s Map<String, Value>, items: &[Value], at: &str) -> Vec<Problem> {
-        let mut problems = count(schema, "minItems", "maxItems", "item", items.len(), at);
+    fn array_into(
+        &self,
+        schema: &'s Map<String, Value>,
+        items: &[Value],
+        path: &Path<'_>,
+        problems: &mut Vec<Problem>,
+    ) {
+        if schema.contains_key("minItems") || schema.contains_key("maxItems") {
+            count_into(
+                schema,
+                "minItems",
+                "maxItems",
+                "item",
+                items.len(),
+                path,
+                problems,
+            );
+        }
         let (prefix, rest) = match (schema.get("prefixItems"), schema.get("items")) {
             (Some(Value::Array(prefix)), rest) => (prefix.as_slice(), rest),
             (_, Some(Value::Array(prefix))) => (prefix.as_slice(), None),
@@ -259,23 +553,53 @@ impl<'s> Validator<'s> {
                 .get(index)
                 .or_else(|| rest.filter(|_| index >= prefix.len()));
             if let Some(subschema) = subschema {
-                problems.extend(self.check(subschema, item, &child(at, &index.to_string()), &[]));
+                let child_path = Path::Index(path, index);
+                self.check_into(
+                    subschema,
+                    Target::Value(item),
+                    &child_path,
+                    &Refs::Empty,
+                    problems,
+                );
             }
         }
-        problems
     }
 
     /// The subschema a local `$ref` (`#` or `#/a/b`) points to.
     fn resolve(&self, reference: &str) -> Option<&'s Value> {
         let pointer = reference.strip_prefix('#')?;
         if pointer.is_empty() {
-            Some(self.root)
-        } else if pointer.starts_with('/') {
-            self.root.pointer(pointer)
-        } else {
-            None
+            return Some(self.root);
         }
+        let rest = pointer.strip_prefix('/')?;
+        let mut cur = self.root;
+        for token in rest.split('/') {
+            match cur {
+                Value::Object(map) => {
+                    cur = if token.bytes().any(|b| b == b'~') {
+                        let unescaped = token.replace("~1", "/").replace("~0", "~");
+                        map.get(&unescaped)?
+                    } else {
+                        map.get(token)?
+                    };
+                }
+                Value::Array(list) => {
+                    // RFC 6901 rejects leading zeroes on multi-digit array indices.
+                    if token.len() > 1 && token.starts_with('0') {
+                        return None;
+                    }
+                    let idx = token.parse::<usize>().ok()?;
+                    cur = list.get(idx)?;
+                }
+                _ => return None,
+            }
+        }
+        Some(cur)
     }
+}
+
+fn is_required(required: Option<&Vec<Value>>, key: &str) -> bool {
+    required.is_some_and(|arr| arr.iter().any(|item| item.as_str() == Some(key)))
 }
 
 /// When no alternative of `anyOf`/`oneOf` fits: the types they expect, if
@@ -284,7 +608,7 @@ impl<'s> Validator<'s> {
 fn closest(
     alternatives: &[Value],
     results: Vec<Vec<Problem>>,
-    value: &Value,
+    value: Target<'_>,
     at: &str,
     keyword: &str,
 ) -> Vec<Problem> {
@@ -320,21 +644,40 @@ fn closest(
         })
 }
 
-/// The problems of a length, in `unit`s, against `schema`'s `min` and
+fn count_limit(schema: &Map<String, Value>, key: &str) -> Option<u64> {
+    match schema.get(key).and_then(Value::as_number).and_then(whole) {
+        Some(Whole::Unsigned(limit)) => Some(limit),
+        _ => None,
+    }
+}
+
+fn count_fits(
+    schema: &Map<String, Value>,
+    min: &str,
+    max: &str,
+    length: impl FnOnce() -> usize,
+) -> bool {
+    let min_limit = count_limit(schema, min);
+    let max_limit = count_limit(schema, max);
+    if min_limit.is_none() && max_limit.is_none() {
+        return true;
+    }
+    let length = u64::try_from(length()).unwrap_or(u64::MAX);
+    min_limit.is_none_or(|min| length >= min) && max_limit.is_none_or(|max| length <= max)
+}
+
+/// Appends the problems of a length, in `unit`s, against `schema`'s `min` and
 /// `max` keywords. A limit is a count: `2` or `2.0`; any other value
 /// (`2.5`, `-1`, `"2"`) is no limit.
-fn count(
+fn count_into(
     schema: &Map<String, Value>,
     min: &str,
     max: &str,
     unit: &str,
     length: usize,
-    at: &str,
-) -> Vec<Problem> {
-    let limit = |key| match schema.get(key).and_then(Value::as_number).and_then(whole) {
-        Some(Whole::Unsigned(limit)) => Some(limit),
-        _ => None,
-    };
+    path: &Path<'_>,
+    problems: &mut Vec<Problem>,
+) {
     let plural = |n: u64| {
         if n == 1 {
             format!("{n} {unit}")
@@ -343,53 +686,73 @@ fn count(
         }
     };
     let length = u64::try_from(length).unwrap_or(u64::MAX);
-    let mut problems = Vec::new();
-    if let Some(min) = limit(min).filter(|min| length < *min) {
-        problems.push(problem(
-            at,
+    if let Some(min) = count_limit(schema, min).filter(|min| length < *min) {
+        problems.push(problem_at(
+            path,
             format!("expected at least {}, got {length}", plural(min)),
         ));
     }
-    if let Some(max) = limit(max).filter(|max| length > *max) {
-        problems.push(problem(
-            at,
+    if let Some(max) = count_limit(schema, max).filter(|max| length > *max) {
+        problems.push(problem_at(
+            path,
             format!("expected at most {}, got {length}", plural(max)),
         ));
     }
-    problems
 }
 
-/// The problems of a number against `schema`'s bounds.
-fn bounds(schema: &Map<String, Value>, number: &Number, at: &str) -> Vec<Problem> {
-    let checks: [(&str, &str, fn(Ordering) -> bool); 4] = [
-        ("minimum", "at least", Ordering::is_ge),
-        ("maximum", "at most", Ordering::is_le),
-        ("exclusiveMinimum", "more than", Ordering::is_gt),
-        ("exclusiveMaximum", "less than", Ordering::is_lt),
-    ];
-    checks
-        .into_iter()
-        .filter_map(|(key, words, fits)| {
-            let bound = schema.get(key)?.as_number()?;
-            let fit = compare_numbers(number, bound).is_none_or(fits);
-            (!fit).then(|| problem(at, format!("expected {words} {bound}, got {number}")))
-        })
-        .collect()
+const NUMBER_BOUNDS: [(&str, &str, fn(Ordering) -> bool); 4] = [
+    ("minimum", "at least", Ordering::is_ge),
+    ("maximum", "at most", Ordering::is_le),
+    ("exclusiveMinimum", "more than", Ordering::is_gt),
+    ("exclusiveMaximum", "less than", Ordering::is_lt),
+];
+
+fn bounds_fit(schema: &Map<String, Value>, number: &Number) -> bool {
+    NUMBER_BOUNDS.iter().all(|&(key, _, fits)| {
+        let Some(bound) = schema.get(key).and_then(Value::as_number) else {
+            return true;
+        };
+        compare_numbers(number, bound).is_none_or(fits)
+    })
+}
+
+/// Appends the problems of a number against `schema`'s bounds.
+fn bounds_into(
+    schema: &Map<String, Value>,
+    number: &Number,
+    path: &Path<'_>,
+    problems: &mut Vec<Problem>,
+) {
+    for &(key, words, fits) in &NUMBER_BOUNDS {
+        let Some(bound) = schema.get(key).and_then(Value::as_number) else {
+            continue;
+        };
+        if !compare_numbers(number, bound).is_none_or(fits) {
+            problems.push(problem_at(
+                path,
+                format!("expected {words} {bound}, got {number}"),
+            ));
+        }
+    }
 }
 
 /// Whether `value` is of the type `types` names, or one of those it lists.
 /// An unknown type name accepts.
-fn fits_type(types: &Value, value: &Value) -> bool {
-    let is = |name: &str| match name {
-        "string" => value.is_string(),
-        "integer" => value
-            .as_number()
-            .is_some_and(|number| whole(number).is_some()),
-        "number" => value.is_number(),
-        "boolean" => value.is_boolean(),
-        "array" => value.is_array(),
-        "object" => value.is_object(),
-        "null" => value.is_null(),
+fn fits_type(types: &Value, value: Target<'_>) -> bool {
+    let is = |name: &str| match (name, value) {
+        ("string", Target::Value(v)) => v.is_string(),
+        ("integer", Target::Value(v)) => {
+            v.as_number().is_some_and(|number| whole(number).is_some())
+        }
+        ("number", Target::Value(v)) => v.is_number(),
+        ("boolean", Target::Value(v)) => v.is_boolean(),
+        ("array", Target::Value(v)) => v.is_array(),
+        ("object", Target::Object(_)) => true,
+        ("object", Target::Value(v)) => v.is_object(),
+        ("null", Target::Value(v)) => v.is_null(),
+        ("string" | "integer" | "number" | "boolean" | "array" | "null", Target::Object(_)) => {
+            false
+        }
         _ => true,
     };
     match types {
@@ -427,9 +790,9 @@ fn names_integer(types: &Value) -> bool {
 
 /// [`kind`] for a value where an `integer` was or was not expected: a
 /// whole number out of its range says so only where one was.
-fn got(integer: bool, value: &Value) -> &'static str {
+fn got(integer: bool, value: Target<'_>) -> &'static str {
     match value {
-        Value::Number(number)
+        Target::Value(Value::Number(number))
             if integer
                 && whole(number).is_none()
                 && number.as_f64().is_some_and(|n| n.fract() == 0.0) =>
@@ -441,49 +804,60 @@ fn got(integer: bool, value: &Value) -> &'static str {
 }
 
 /// `value`'s type as words, for a problem's "got".
-fn kind(value: &Value) -> &'static str {
+fn kind(value: Target<'_>) -> &'static str {
     match value {
-        Value::Null => "null",
-        Value::Bool(_) => "a boolean",
-        Value::Number(number) if number.as_f64().is_some_and(|n| n.fract() == 0.0) => "a number",
-        Value::Number(_) => "a number with a fraction",
-        Value::String(_) => "a string",
-        Value::Array(_) => "an array",
-        Value::Object(_) => "an object",
+        Target::Object(_) => "an object",
+        Target::Value(Value::Null) => "null",
+        Target::Value(Value::Bool(_)) => "a boolean",
+        Target::Value(Value::Number(number))
+            if number.as_f64().is_some_and(|n| n.fract() == 0.0) =>
+        {
+            "a number"
+        }
+        Target::Value(Value::Number(_)) => "a number with a fraction",
+        Target::Value(Value::String(_)) => "a string",
+        Target::Value(Value::Array(_)) => "an array",
+        Target::Value(Value::Object(_)) => "an object",
     }
 }
 
 /// `value` itself when it is short to quote, else its type.
-fn shown(value: &Value) -> String {
+fn shown(value: Target<'_>) -> String {
     match value {
-        Value::Array(_) | Value::Object(_) => kind(value).to_owned(),
-        Value::String(text) if text.chars().count() > 40 => kind(value).to_owned(),
-        scalar => scalar.to_string(),
+        Target::Object(_) | Target::Value(Value::Array(_) | Value::Object(_)) => {
+            kind(value).to_owned()
+        }
+        Target::Value(Value::String(text)) if text.chars().count() > 40 => kind(value).to_owned(),
+        Target::Value(scalar) => scalar.to_string(),
     }
 }
 
 /// Equality as JSON Schema means it, where `1` and `1.0` are the same
 /// number.
-fn same(a: &Value, b: &Value) -> bool {
+fn same(a: &Value, b: Target<'_>) -> bool {
     match (a, b) {
-        (Value::Number(a), Value::Number(b)) => {
-            a == b || compare_numbers(a, b) == Some(Ordering::Equal)
-        }
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
-        }
-        (Value::Object(a), Value::Object(b)) => {
+        (Value::Object(a), Target::Object(b))
+        | (Value::Object(a), Target::Value(Value::Object(b))) => {
             a.len() == b.len()
                 && a.iter()
-                    .all(|(key, a)| b.get(key).is_some_and(|b| same(a, b)))
+                    .all(|(key, a)| b.get(key).is_some_and(|b| same(a, Target::Value(b))))
         }
-        (a, b) => a == b,
+        (_, Target::Object(_)) => false,
+        (Value::Number(a), Target::Value(Value::Number(b))) => {
+            a == b || compare_numbers(a, b) == Some(Ordering::Equal)
+        }
+        (Value::Array(a), Target::Value(Value::Array(b))) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, Target::Value(b)))
+        }
+        (a, Target::Value(b)) => a == b,
     }
 }
 
-/// The pointer to `key` inside the value at `at`.
-fn child(at: &str, key: &str) -> String {
-    format!("{at}/{}", key.replace('~', "~0").replace('/', "~1"))
+fn problem_at(path: &Path<'_>, what: impl Into<String>) -> Problem {
+    Problem {
+        at: path.to_pointer(),
+        what: what.into(),
+    }
 }
 
 fn problem(at: &str, what: impl Into<String>) -> Problem {
