@@ -98,3 +98,26 @@ fn quotes_indent_by_their_depth() {
     let lines = texts("> outer\n>\n> > [!NOTE]\n> > inner\n\nafter\n", &Plain);
     assert_eq!(lines, ["  outer", "", "  Note", "    inner", "", "after"]);
 }
+
+#[test]
+fn has_table_agrees_with_parser_on_edge_cases() {
+    for sample in [
+        "",
+        "plain paragraph",
+        "foo\n---",
+        "foo\n:---",
+        "a | b\nplain",
+        "a - b\nplain",
+        "| a |\n| --- |\n| 1 |",
+        "a | b\n--- | ---\n1 | 2",
+        "a |\n--- |\n1 |",
+    ] {
+        let parsed = pulldown_cmark::Parser::new_ext(sample, super::options()).any(|event| {
+            matches!(
+                event,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Table(_))
+            )
+        });
+        assert_eq!(super::has_table(sample), parsed, "{sample:?}");
+    }
+}
