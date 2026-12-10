@@ -1,7 +1,7 @@
 use super::{
     Key, Scan, WireEvent, classify_chat_completions_frame, classify_chat_completions_value,
     classify_marker_keyed_frame, classify_marker_keyed_map, classify_or_untagged,
-    classify_or_untagged_value, classify_tagged_frame, classify_tagged_value, parse_value_checked,
+    classify_tagged_frame, classify_tagged_or_markers_value, classify_tagged_value,
 };
 
 #[derive(Debug, serde::Deserialize)]
@@ -127,23 +127,23 @@ fn the_key_scan_names_what_it_expected() {
 #[test]
 fn single_pass_value_classifiers_match_typed_contracts() {
     assert!(matches!(
-        classify_tagged_value(r#"{"type":"text.delta","delta":"hi"}"#, "type", known),
+        classify_tagged_value(r#"{"type":"text.delta","delta":"hi"}"#, "type", known, 4),
         WireEvent::Known(_)
     ));
     assert!(matches!(
-        classify_tagged_value(r#"{"type":"ping"}"#, "type", known),
+        classify_tagged_value(r#"{"type":"ping"}"#, "type", known, 4),
         WireEvent::Unknown { ref event_type, .. } if event_type == "ping"
     ));
     assert!(matches!(
-        classify_tagged_value(r#"{"type":"text.delta","type":"ping"}"#, "type", known),
+        classify_tagged_value(r#"{"type":"text.delta","type":"ping"}"#, "type", known, 4),
         WireEvent::Corrupt(_)
     ));
     assert!(matches!(
-        classify_tagged_value("null", "type", known),
+        classify_tagged_value("null", "type", known, 4),
         WireEvent::Unknown { ref event_type, .. } if event_type.is_empty()
     ));
     assert!(matches!(
-        classify_tagged_value(r#"{"type":"ping","note":"\ud800"}"#, "type", known),
+        classify_tagged_value(r#"{"type":"ping","note":"\ud800"}"#, "type", known, 4),
         WireEvent::Corrupt(_)
     ));
 
@@ -161,52 +161,42 @@ fn single_pass_value_classifiers_match_typed_contracts() {
     ));
 
     assert!(matches!(
-        classify_marker_keyed_map(r#"{"choices":[1],"choices":[]}"#, &["choices"]),
+        classify_marker_keyed_map(r#"{"choices":[1],"choices":[]}"#, &["choices"], 6),
         WireEvent::Known(_)
     ));
     assert!(matches!(
-        classify_marker_keyed_map(r#"{"a":1,"b":2}"#, &["choices"]),
+        classify_marker_keyed_map(r#"{"a":1,"b":2}"#, &["choices"], 6),
         WireEvent::Unknown { ref event_type, .. } if event_type == "a,b"
     ));
 
     assert!(matches!(
-        classify_or_untagged_value(
+        classify_tagged_or_markers_value(
             r#"{"type":"text.delta","delta":"hi"}"#,
             "type",
             known,
             &["id"],
-            |k, _| k,
-            |_| "whole".to_owned(),
-            "missing",
+            true,
+            8,
         ),
-        WireEvent::Known(ref k) if k == "text.delta"
+        WireEvent::Known(_)
     ));
     assert!(matches!(
-        classify_or_untagged_value(
-            r#"{"id":"resp_1"}"#,
+        classify_tagged_or_markers_value(r#"{"id":"resp_1"}"#, "type", known, &["id"], true, 8,),
+        WireEvent::Known(_)
+    ));
+    assert!(matches!(
+        classify_tagged_or_markers_value(r#"{"other":1}"#, "type", known, &["id"], true, 8,),
+        WireEvent::Corrupt(_)
+    ));
+    assert!(matches!(
+        classify_tagged_or_markers_value(
+            r#"{"type":"text.delta","type":"ping"}"#,
             "type",
             known,
             &["id"],
-            |k, _| k,
-            |_| "whole".to_owned(),
-            "missing",
-        ),
-        WireEvent::Known(ref k) if k == "whole"
-    ));
-    assert!(matches!(
-        classify_or_untagged_value(
-            r#"{"other":1}"#,
-            "type",
-            known,
-            &["id"],
-            |k, _| k,
-            |_| "whole".to_owned(),
-            "missing",
+            true,
+            8,
         ),
         WireEvent::Corrupt(_)
     ));
-
-    assert!(parse_value_checked(r#"{"type":"a","type":"b"}"#, &["type"]).is_err());
-    assert!(parse_value_checked(r#"{"type":"a","other":1}"#, &["type"]).is_ok());
-    assert!(parse_value_checked("[1,2,3]", &["type"]).is_ok());
 }

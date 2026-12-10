@@ -187,13 +187,15 @@ impl ChatDecoder {
     ) -> Result<(), ProviderError> {
         out.push(index, text)?;
         out.edit(index, |item| {
-            let Some(map) = item.as_object_mut() else {
-                return;
-            };
-            match map.get_mut(key) {
-                Some(Value::String(existing)) => existing.push_str(text),
-                _ => {
-                    map.insert(key.to_owned(), Value::from(text));
+            if !item.is_object() {
+                *item = Value::Object(Map::new());
+            }
+            if let Value::Object(fields) = item {
+                match fields.get_mut(key) {
+                    Some(Value::String(existing)) => existing.push_str(text),
+                    _ => {
+                        fields.insert(key.to_owned(), Value::from(text));
+                    }
                 }
             }
         })
@@ -511,23 +513,24 @@ impl Decoder<Completion> for ChatDecoder {
     /// reply, recognized by its `message`.
     fn classify(&self, frame: WireFrame) -> WireEvent<ChatEvent> {
         let data = frame.as_str();
-        wire::classify_or_untagged(
+        wire::classify_tagged_or_markers_value(
             &data,
             "type",
             |tag| KNOWN_EVENT_TYPES.contains(&tag),
-            |fields| ChatEvent { fields },
-            |data| {
-                wire::classify_marker_keyed_frame(data, &["message"])
-                    .map(|fields| ChatEvent { fields })
-            },
+            &["message"],
+            false,
+            4,
         )
         // An untagged frame with a `message` string is Cohere's error body,
         // reported as sent.
-        .map(|event| match event.fields.get("message") {
-            Some(Value::String(_)) if event.kind().is_empty() => ChatEvent {
-                fields: Value::String(data.into_owned()),
-            },
-            _ => event,
+        .map(|fields| {
+            let event = ChatEvent { fields };
+            match event.fields.get("message") {
+                Some(Value::String(_)) if event.kind().is_empty() => ChatEvent {
+                    fields: Value::String(data.into_owned()),
+                },
+                _ => event,
+            }
         })
     }
 

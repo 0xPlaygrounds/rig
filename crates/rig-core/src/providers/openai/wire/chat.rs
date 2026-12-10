@@ -1765,10 +1765,11 @@ impl ChatDecoder {
             let index = choice.get("index").and_then(Value::as_u64);
             index.is_none_or(|index| index == 0)
         });
-        if let Some(usage) = frame
-            .at("/usage")
-            .or_else(|| choice.and_then(|choice| choice.at("/usage")))
-            && self.usage.as_ref() != Some(usage)
+        if let Some(usage) = frame.get("usage").filter(|v| !v.is_null()).or_else(|| {
+            choice
+                .and_then(|choice| choice.get("usage"))
+                .filter(|v| !v.is_null())
+        }) && self.usage.as_ref() != Some(usage)
         {
             self.usage = Some(usage.clone());
         }
@@ -2425,21 +2426,19 @@ impl Decoder<Completion> for ChatDecoder {
 /// cannot be trusted ([`Quirks::reliable_reasoning_count`]).
 fn normalized_usage(usage: &Value, quirks: &Quirks) -> crate::completion::Usage {
     let count = |key: &str| usage.get(key).and_then(Value::as_u64);
-    let detail = |object: &str, key: &str| {
+    let nested = |object: &str, key: &str| {
         usage
-            .obj(object)
-            .map(|details| details.get(key).and_then(Value::as_u64).unwrap_or(0))
+            .get(object)
+            .and_then(|obj| obj.get(key))
+            .and_then(Value::as_u64)
     };
+    let detail = |object: &str, key: &str| nested(object, key).or(usage.obj(object).map(|_| 0));
     let (prompt, completion, total) = (
         count("prompt_tokens"),
         count("completion_tokens"),
         count("total_tokens"),
     );
-    let audio = usage
-        .obj("prompt_tokens_details")
-        .and_then(|details| details.get("audio_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let audio = nested("prompt_tokens_details", "audio_tokens").unwrap_or(0);
     let input = prompt.map(|prompt| {
         let beside = prompt.saturating_add(audio);
         let accounted = beside.saturating_add(completion.unwrap_or(0));
@@ -2457,10 +2456,7 @@ fn normalized_usage(usage: &Value, quirks: &Quirks) -> crate::completion::Usage 
         cached_input_tokens: detail("prompt_tokens_details", "cached_tokens")
             .or(count("num_cached_tokens"))
             .or(count("prompt_cache_hit_tokens")),
-        cache_creation_input_tokens: usage
-            .obj("prompt_tokens_details")
-            .and_then(|details| details.get("cache_write_tokens"))
-            .and_then(Value::as_u64),
+        cache_creation_input_tokens: nested("prompt_tokens_details", "cache_write_tokens"),
         reasoning_tokens: detail("completion_tokens_details", "reasoning_tokens")
             .filter(|_| quirks.reliable_reasoning_count),
         ..Default::default()
