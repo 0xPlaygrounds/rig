@@ -1,6 +1,6 @@
 //! Stateful Responses WebSocket sessions. [`ResponsesTurns`] is the machine:
 //! one turn in flight, chained to the response id the last turn left.
-//! [`ResponsesWebSocketSession`] runs it on a [`Session`] over a socket.
+//! [`ResponsesWebSocketSession`] runs it on a [`LinkSession`] over a socket.
 //!
 //! ```
 //! use rig_core::providers::openai::responses_api::websocket::ResponsesWebSocketCreateOptions;
@@ -20,7 +20,7 @@ use crate::providers::openai::responses_api::streaming::{
     ResponsesDecoder, ResponsesEvent, classify_responses_payload, document, is_lifecycle_event,
 };
 use crate::providers::openai::responses_api::wire::Responses;
-use crate::session::{Clock, Input, Machine, Session, Turn, Tx};
+use crate::session::{Clock, Input, LinkSession, Machine, Turn, Tx};
 use crate::streaming::Item;
 use crate::wire::reply::Note;
 use crate::wire::{Call, Mode, Operation, Wire, WireFrame};
@@ -301,7 +301,7 @@ impl ResponsesWebSocketSessionBuilder {
         let opened = opened.map_err(ProviderError::from_transport_error);
         let opening = Opening::new(std::future::ready(opened));
         let machine = ResponsesTurns::new(self.wire, self.event_timeout);
-        let mut session = Session::new(machine, opening);
+        let mut session = LinkSession::new(machine, opening);
         // The first input of a link is its opening, or the failure to open.
         if session.turn(&clock).await.map_err(identified)?.is_break() {
             return Err(closed());
@@ -713,14 +713,14 @@ fn closed() -> ProviderError {
 }
 
 /// Sequential Responses session with automatic response-ID chaining: a
-/// [`Session`] of [`ResponsesTurns`] and the clock it is timed by.
+/// [`LinkSession`] of [`ResponsesTurns`] and the clock it is timed by.
 /// A request's own `previous_response_id` replaces the chain's for that request
 /// only. Call [`Self::close`] to perform a close handshake. A session that
 /// failed has dropped its socket and its chain, and refuses a send or a read.
 /// A turn whose reply is an error leaves the session open.
 pub struct ResponsesWebSocketSession<C = web_time::Instant> {
     /// `None` once the session failed or was closed.
-    session: Option<Session<ResponsesTurns>>,
+    session: Option<LinkSession<ResponsesTurns>>,
     /// A turn was sent, and the caller has not read its terminal event.
     awaited: bool,
     clock: C,
@@ -740,7 +740,7 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
         clock: C,
     ) -> Self {
         let machine = ResponsesTurns::new(wire, event_timeout);
-        let (session, awaited) = (Some(Session::from_opened(machine, opened)), false);
+        let (session, awaited) = (Some(LinkSession::from_opened(machine, opened)), false);
         Self {
             session,
             awaited,

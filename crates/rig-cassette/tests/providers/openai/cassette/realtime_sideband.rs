@@ -7,7 +7,7 @@ use rig::link::socket::Sockets;
 use rig::live::{AudioFormat, LiveChannel, LiveSetup};
 use rig::providers::openai::OpenAIConfig;
 use rig::providers::openai::realtime::Realtime;
-use rig::session::Session;
+use rig::session::LinkSession;
 use rig::ws_client::WebSocketClientExt;
 use rig_cassette::http::link::Links;
 use rig_cassette::http::{CassetteMode, CassetteSpec};
@@ -49,7 +49,7 @@ async fn session(config: OpenAIConfig, links: Links, backend: impl WebSocketClie
         let dial = config.realtime_sideband(call.expect("the answer's id"));
         let sockets = Sockets::new(backend);
         let sideband = Realtime::sideband(setup_for_a_call(MODEL));
-        Some(Session::open(
+        Some(LinkSession::open(
             sideband,
             &sockets,
             dial.expect("a handshake request"),

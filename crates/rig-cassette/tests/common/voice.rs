@@ -19,7 +19,7 @@ use rig::http_client::{NoBody, Request};
 use rig::link::socket::Sockets;
 use rig::link::{Ordered, Protocol};
 use rig::live::{LiveEvent, LiveLane, LiveRequest, LiveSetup, ReplyStatus, Voice};
-use rig::session::{Clock, Session};
+use rig::session::{Clock, LinkSession};
 use rig::ws_client::{ConnectOptions, Frame, WebSocket, WebSocketClientExt};
 use rig_cassette::http::link::{Like, LinkRules, Links};
 use rig_cassette::http::{CassetteError, LinkFault, ProviderCassette};
@@ -188,7 +188,7 @@ where
         let audio = upsampled(&clip(name), factor);
         audio.chunks(frame).map(<[u8]>::to_vec).collect()
     };
-    let mut session = Session::open(machine, &Sockets::new(backend), dial);
+    let mut session = LinkSession::open(machine, &Sockets::new(backend), dial);
     let mut told = Told {
         contiguous: true,
         ..Told::default()
@@ -594,7 +594,7 @@ pub async fn two_turns_a_cut_and_a_tool_on_a_call<M, S>(
     machine: M,
     call: crate::peer::Call,
     links: &Links,
-    attach: impl FnOnce(Option<&str>) -> Option<Session<S>>,
+    attach: impl FnOnce(Option<&str>) -> Option<LinkSession<S>>,
     cut_at_barge: bool,
     held: fn(&M) -> u64,
 ) -> Told
@@ -617,10 +617,10 @@ where
         frames.collect()
     };
     let id = call.id;
-    let mut control = Session::new(machine, call.channel);
-    let mut mic = Session::new(Microphone, call.publish);
-    let mut speaker = Session::new(Speaker::default(), call.subscribe);
-    let (mut attach, mut side) = (Some(attach), None::<Session<S>>);
+    let mut control = LinkSession::new(machine, call.channel);
+    let mut mic = LinkSession::new(Microphone, call.publish);
+    let mut speaker = LinkSession::new(Speaker::default(), call.subscribe);
+    let (mut attach, mut side) = (Some(attach), None::<LinkSession<S>>);
     let mut told = Told {
         contiguous: true,
         ..Told::default()

@@ -1,12 +1,12 @@
 use super::*;
 use crate::kit::{Manual, Memory};
 use crate::link::Recv;
-use crate::session::{Clock, Session};
+use crate::session::{Clock, LinkSession};
 use std::task::Poll;
 
 /// A voice machine on a folded memory link that opened: one socket.
 pub(crate) struct Bench<M: Machine> {
-    pub(crate) session: Session<M>,
+    pub(crate) session: LinkSession<M>,
     pub(crate) link: Memory<M::Link>,
     pub(crate) clock: Manual,
 }
@@ -18,7 +18,7 @@ where
     /// A session whose link opened, before its first turn.
     pub(crate) fn unopened(machine: M) -> Self {
         let (link, clock) = (Memory::default(), Manual::default());
-        let session = Session::from_opened(machine, link.folded());
+        let session = LinkSession::from_opened(machine, link.folded());
         Self {
             session,
             link,

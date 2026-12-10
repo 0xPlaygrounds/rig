@@ -10,13 +10,13 @@
 //! use rig_core::link::socket::Sockets;
 //! use rig_core::live::LiveSetup;
 //! use rig_core::providers::gemini::{GeminiConfig, live::GeminiLive};
-//! use rig_core::session::Session;
+//! use rig_core::session::LinkSession;
 //!
 //! # fn open(backend: impl rig_core::ws_client::WebSocketClientExt) -> Result<(), Box<dyn std::error::Error>> {
 //! let config = GeminiConfig::from_env()?;
 //! let model = "gemini-2.5-flash-native-audio-latest";
 //! let setup = LiveSetup { model: model.into(), instructions: "Be brief.".into(), ..LiveSetup::default() };
-//! let session = Session::open(GeminiLive::new(setup), &Sockets::new(backend), config.live_socket()?);
+//! let session = LinkSession::open(GeminiLive::new(setup), &Sockets::new(backend), config.live_socket()?);
 //! # drop(session); Ok(())
 //! # }
 //! ```

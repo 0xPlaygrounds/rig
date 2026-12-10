@@ -5,7 +5,7 @@ use crate::error::{EndedBy, LinkError, ProviderError};
 use crate::kit::model::{Model, Op, Probe, RESET, STOP, Saw, Went, sequence};
 use crate::kit::{Manual, Memory, located};
 use crate::link::{Dir, End, Lane, LaneEvent, Ordered, Protocol, Recv};
-use crate::session::{Clock, Limits, LinkStats, Session};
+use crate::session::{Clock, Limits, LinkSession, LinkStats};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum L {
@@ -69,7 +69,7 @@ fn limits(seed: u64) -> Limits {
 
 /// A session on the memory link, and what its machine reported.
 struct Real {
-    session: Session<Probe<Wire>>,
+    session: LinkSession<Probe<Wire>>,
     link: Memory<Wire>,
     clock: Manual,
     calls: Vec<Went>,
@@ -87,7 +87,7 @@ impl Real {
             true => link.folded(),
             false => link.ordered(),
         };
-        let session = Session::from_opened(Probe::default(), opened).with_limits(limits);
+        let session = LinkSession::from_opened(Probe::default(), opened).with_limits(limits);
         // A poll that spins on the clock fails the run past this many reads.
         let (clock, calls, seen) = (Manual::capped(100_000), Vec::new(), Vec::new());
         let mut real = Self {
