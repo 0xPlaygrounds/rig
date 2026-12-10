@@ -78,7 +78,7 @@ pub enum TurnEnd {
 }
 
 /// Who or what stopped a turn before it answered.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopCause {
     /// The user stopped it.

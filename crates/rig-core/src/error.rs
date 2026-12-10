@@ -33,6 +33,12 @@ pub(crate) use retry::{CONTEXT_OVERFLOW, says_context_overflow};
 /// What a failure means for whoever decides what to do next: retry, wait,
 /// compact, sign in, or give up. A transient class
 /// ([`is_transient`](Self::is_transient)) is exactly a retryable failure.
+///
+/// Match `FailureClass` for retry and UX decisions; match [`ErrorKind`] when
+/// diagnosing which layer failed (for example, a 429 reply carries
+/// [`ErrorKind::ProviderResponse`] alongside [`FailureClass::RateLimited`],
+/// while a transient HTTP transport error carries [`ErrorKind::Http`]
+/// alongside [`FailureClass::Transport`]).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -89,7 +95,10 @@ impl fmt::Display for FailureClass {
     }
 }
 
-/// Normalized classification of an [`ErrorReport`].
+/// Structural origin of an [`ErrorReport`]: which layer failed (for example,
+/// HTTP transport, JSON codec, provider reply, tool, timeout, or cancellation).
+/// For retry, compaction, auth, or user-facing recovery policy, match
+/// [`FailureClass`] instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
@@ -166,7 +175,7 @@ impl ErrorKind {
 /// - `code`, `http_status`, `refusal` are copied when the source had them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorReport {
-    /// Normalized classification.
+    /// Structural origin of the failure (see [`ErrorKind`]).
     pub kind: ErrorKind,
     /// Whether the same operation may reasonably be retried.
     pub retryable: bool,

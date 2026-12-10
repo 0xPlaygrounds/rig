@@ -41,7 +41,8 @@ fn the_first_reason_wins_and_every_waiter_wakes_once() {
     assert_eq!(waiting(&token), 3);
     assert!(!token.is_cancelled());
 
-    assert!(scope.cancel(CancelReason::UserStop));
+    let user_stop = CancelReason::Stopped(StopCause::User);
+    assert!(scope.cancel(user_stop.clone()));
     assert!(!scope.cancel(CancelReason::ParentEnded));
     let woken: Vec<usize> = counts
         .iter()
@@ -49,15 +50,15 @@ fn the_first_reason_wins_and_every_waiter_wakes_once() {
         .collect();
     assert_eq!(woken, [1, 1, 1]);
     for (future, waker) in &mut waiters {
-        assert_eq!(poll(future, waker), Poll::Ready(CancelReason::UserStop));
+        assert_eq!(poll(future, waker), Poll::Ready(user_stop.clone()));
     }
-    assert_eq!(token.reason(), Some(CancelReason::UserStop));
+    assert_eq!(token.reason(), Some(user_stop.clone()));
     assert_eq!(waiting(&token), 0);
 
     // Awaited after the cancel, it resolves at once.
     let mut late = token.cancelled();
     let waker = Waker::from(Arc::new(Counted::default()));
-    assert_eq!(poll(&mut late, &waker), Poll::Ready(CancelReason::UserStop));
+    assert_eq!(poll(&mut late, &waker), Poll::Ready(user_stop));
 }
 
 #[test]
@@ -90,7 +91,7 @@ fn a_second_waker_replaces_the_first() {
     );
     assert_eq!(waiting(&token), 1);
 
-    assert!(scope.cancel(CancelReason::UserStop));
+    assert!(scope.cancel(CancelReason::Stopped(StopCause::User)));
     assert_eq!(first.0.load(Ordering::Relaxed), 0);
     assert_eq!(second.0.load(Ordering::Relaxed), 1);
 }
@@ -146,12 +147,10 @@ fn a_waker_dropped_by_the_wait_may_read_its_token() {
         let reads = Waker::from(Arc::new(Reads(scope.token())));
         assert_eq!(poll(&mut future, &reads), Poll::Pending);
         drop(reads);
-        scope.cancel(CancelReason::UserStop);
+        let user_stop = CancelReason::Stopped(StopCause::User);
+        scope.cancel(user_stop.clone());
         let other = Waker::from(Arc::new(Counted::default()));
-        assert_eq!(
-            poll(&mut future, &other),
-            Poll::Ready(CancelReason::UserStop)
-        );
+        assert_eq!(poll(&mut future, &other), Poll::Ready(user_stop));
     }));
 }
 
