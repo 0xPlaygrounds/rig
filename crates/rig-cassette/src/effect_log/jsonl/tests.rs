@@ -608,7 +608,7 @@ fn shared_messages_are_written_as_unshared_ones() {
                 .as_ref()
                 .and_then(|known| known.head(record.id));
             let noted: Vec<&str> = head
-                .map(|head| head.history.iter().map(|text| &*text.text).collect())
+                .map(|head| head.history.iter().map(|text| text.text.as_str()).collect())
                 .unwrap_or_default();
             let fresh: Vec<String> = request
                 .chat_history

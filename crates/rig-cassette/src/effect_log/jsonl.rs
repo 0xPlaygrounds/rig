@@ -64,7 +64,7 @@ use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, BufRead};
 use std::sync::{Arc, OnceLock};
 
-use rig_core::completion::{CompletionRequest, Message};
+use rig_core::completion::{CompletionRequest, Message, ToolDefinition};
 use rig_core::effect::{EffectId, EffectKind, EffectRecord, EffectRow};
 use rig_core::json_utils::{from_value, remove_preserving_order};
 use rig_memory::Files;
@@ -241,14 +241,15 @@ impl Writer {
                 },
             )
             .collect::<serde_json::Result<Vec<_>>>()?;
-        let (tools, mut stated) =
-            match latest.and_then(|head| head.sent.as_ref().zip(head.tools.as_ref())) {
-                Some((sent, tools)) if sent.tools == request.tools => (tools.clone(), None),
-                _ => {
-                    let value = serde_json::to_value(&request.tools)?;
-                    (Text::of(&value), Some(value))
-                }
-            };
+        let (tools, mut stated) = match latest
+            .and_then(|head| head.sent.as_ref().zip(head.tools.as_ref()))
+        {
+            Some((sent, tools)) if same_tools(&sent.tools, &request.tools) => (tools.clone(), None),
+            _ => {
+                let value = serde_json::to_value(&request.tools)?;
+                (Text::of(&value), Some(value))
+            }
+        };
         let mut plan: Option<Plan> = None;
         for base in known.bases(&chain) {
             let keep = shared(base, &history);
@@ -343,7 +344,7 @@ type Texts = (Vec<Text>, Option<Text>);
 /// index by.
 #[derive(Clone, Debug)]
 struct Text {
-    text: Arc<str>,
+    text: Arc<String>,
     hash: u64,
 }
 
@@ -355,7 +356,7 @@ impl Text {
         hasher.write(text.as_bytes());
         Self {
             hash: hasher.finish(),
-            text: text.into(),
+            text: Arc::new(text),
         }
     }
 
@@ -612,17 +613,23 @@ impl Known {
     /// without the content and origin it repeats.
     fn reply_in(&self, message: &Value) -> Option<(EffectId, Value)> {
         let fields = message.as_object()?;
-        let origin = fields.get("origin")?.to_string();
-        let content = fields.get("content")?.to_string();
-        let id = self
+        let origin_value = fields.get("origin")?;
+        let content_value = fields.get("content")?;
+        let mut any_reply = self
             .chains
             .values()
             .flat_map(VecDeque::iter)
-            .find(|head| {
-                head.reply
-                    .as_ref()
-                    .is_some_and(|reply| reply.origin == origin && reply.content == content)
-            })?
+            .filter(|head| head.reply.is_some())
+            .peekable();
+        any_reply.peek()?;
+        let origin = origin_value.to_string();
+        let mut matching_origin = any_reply
+            .filter(|head| head.reply.as_ref().is_some_and(|r| r.origin == origin))
+            .peekable();
+        matching_origin.peek()?;
+        let content = content_value.to_string();
+        let id = matching_origin
+            .find(|head| head.reply.as_ref().is_some_and(|r| r.content == content))?
             .id;
         let mut rest = fields.clone();
         remove_preserving_order(&mut rest, "content");
@@ -633,7 +640,19 @@ impl Known {
     /// The recent tool calls whose results `message`'s tool results repeat,
     /// in order, and `message` with those results' content left out.
     fn results_in(&self, message: &Value) -> Option<(Vec<EffectId>, Value)> {
-        let mut fields = message.as_object()?.clone();
+        if self.results.is_empty() {
+            return None;
+        }
+        let fields = message.as_object()?;
+        let items = fields.get("content")?.as_array()?;
+        let has_tool_result = items.iter().any(|item| {
+            item.as_object()
+                .is_some_and(|obj| obj.get("type").and_then(Value::as_str) == Some(TOOL_RESULT))
+        });
+        if !has_tool_result {
+            return None;
+        }
+        let mut fields = fields.clone();
         let mut ids = Vec::new();
         for item in fields.get_mut("content")?.as_array_mut()? {
             let Some(item) = item
@@ -917,6 +936,15 @@ impl Plan {
             cost,
         }))
     }
+}
+
+/// Whether two tool slices are identical, short-circuiting on shared pointers.
+fn same_tools(left: &[Arc<ToolDefinition>], right: &[Arc<ToolDefinition>]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(a, b)| Arc::ptr_eq(a, b) || a == b)
 }
 
 /// How many of `base`'s first messages `history` starts with.
