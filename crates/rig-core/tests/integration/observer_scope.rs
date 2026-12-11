@@ -13,7 +13,7 @@ use futures::StreamExt as _;
 use http::{Request, Response, StatusCode};
 use rig_core::completion::CompletionRequest;
 use rig_core::decision::{DecisionRequest, Question};
-use rig_core::driver::{Backoff, Retry, RetryPolicy};
+use rig_core::driver::{Backoff, RetryPolicy};
 use rig_core::http_client::{BoxedStream, DynHttpClient, HttpClientExt, RequestBody};
 use rig_core::observer::{CallId, Observation, Observed, Observer, observing};
 use rig_core::providers::openai::OpenAIConfig;
@@ -224,9 +224,9 @@ async fn observing_scopes_completions_retries_decisions_spawned_tasks_and_drops(
     let client_main = make_client(http_main);
     let client_spawned = make_client(http_spawned);
 
-    let chat_model = client_main.chat("gpt-4o-mini").layer(Retry::policy(
-        RetryPolicy::new(2).with_backoff(Backoff::fixed(Duration::ZERO)),
-    ));
+    let chat_model = client_main
+        .chat("gpt-4o-mini")
+        .layer(RetryPolicy::new(2).with_backoff(Backoff::fixed(Duration::ZERO)));
     let decide_model = client_main.decisions("gpt-6-luna");
     let spawned_model = client_spawned.chat("gpt-4o-mini");
 

@@ -588,6 +588,21 @@ impl<W: LiveWire> LiveMachine for Realtime<W> {
         }
         Ok(())
     }
+
+    fn is_audio_wire_frame(obj: &serde_json::Map<String, Value>) -> bool {
+        matches!(
+            obj.get("type").and_then(Value::as_str),
+            Some(
+                "input_audio_buffer.append"
+                    | "response.output_audio.delta"
+                    | "response.audio.delta"
+            )
+        )
+    }
+
+    fn is_startup_wire_frame(obj: &serde_json::Map<String, Value>) -> bool {
+        obj.get("type").and_then(Value::as_str) == Some("session.update")
+    }
 }
 
 fn validate_realtime_setup_for_wire<W: LiveWire>(setup: &LiveSetup) -> Result<(), SetupError> {
@@ -716,7 +731,7 @@ impl<W: LiveWire> Machine for Realtime<W> {
                 for command in self.pending_language_updates.drain_expired(now) {
                     out.emit(LiveEvent::Refused {
                         command,
-                        error: LiveError::ReceiptTimedOut { command },
+                        error: LiveError::ReceiptTimedOut,
                     })?;
                 }
                 return Ok(ControlFlow::Continue(()));
@@ -877,7 +892,6 @@ impl<W: LiveWire> Machine for Realtime<W> {
                     code: parsed.code,
                     message: parsed.message,
                     param: parsed.param,
-                    command,
                     class,
                 };
                 if class == ErrorClass::EndsSession {

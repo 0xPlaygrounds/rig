@@ -52,13 +52,14 @@ use crate::link::Close;
 use crate::live::encode;
 use crate::live::{
     Answer, AudioFormat, AudioRoute, BackendEvent, CommandId, CommandIds, ContextChannel,
-    CutSupport, DelegationKind, DelegationTarget, ErrorClass, ErrorPolicy, InputTrack,
-    InputTrackState, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveInput,
-    LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket,
-    LiveWire, Offer, OutputTokens, RawFrame, Receipt, Receipts, Replies, ReplyBoundary,
-    ReplyEndReason, ReplyStatus, SetupError, SilenceLevel, TrackAt, TranscriptFilter,
-    UtteranceTracker, Utterances, Voice, admit, closed, contains_token, decode, encode_audio_frame,
-    filter_fragment, parse_object, send, send_mic_frame_until, send_typed, text,
+    CutSupport, DEFAULT_CLOSE_WAIT, DelegationKind, DelegationTarget, ErrorClass, ErrorMatch,
+    ErrorPolicy, InputTrack, InputTrackState, LiveCapabilities, LiveChannel, LiveControl,
+    LiveError, LiveEvent, LiveInput, LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions,
+    LiveSetup, LiveSideband, LiveSocket, LiveWire, Offer, OutputTokens, RawFrame, Receipt,
+    Receipts, Replies, ReplyBoundary, ReplyEndReason, ReplyStatus, SetupError, SilenceLevel,
+    TrackAt, TranscriptFilter, UtteranceTracker, Utterances, Voice, admit, closed, contains_token,
+    decode, encode_audio_frame, filter_fragment, parse_object, send, send_mic_frame_until,
+    send_typed, text,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -271,6 +272,40 @@ impl GptLive {
         ))
     }
 
+    /// Default [`ErrorPolicy`] for OpenAI GPT Live: survives audio rate-limit
+    /// excess, single native decision failures, append size refusals, and
+    /// moderation (`content_filter`) refusals; all other errors end the session.
+    #[must_use]
+    pub fn default_error_policy() -> ErrorPolicy {
+        ErrorPolicy {
+            survivable: vec![
+                ErrorMatch::code("input_audio_rate_limit_exceeded"),
+                ErrorMatch::code("decision_failed"),
+                ErrorMatch::code("content_filter"),
+                ErrorMatch::code("context_length_exceeded"),
+                ErrorMatch::code("string_above_max_length"),
+                ErrorMatch::code_and_message("invalid_value", "token"),
+                ErrorMatch::code_and_message("invalid_value", "too long"),
+                ErrorMatch::code_and_message("invalid_value", "length"),
+                ErrorMatch::code_and_message("invalid_value", "limit"),
+            ],
+            default_class: ErrorClass::EndsSession,
+        }
+    }
+
+    /// Default [`LiveOptions`] for OpenAI GPT Live (`raw_events: false`,
+    /// `receipt_deadline: None`, [`GptLive::default_error_policy`],
+    /// `close_wait: 10 s`).
+    #[must_use]
+    pub fn default_options() -> LiveOptions {
+        LiveOptions {
+            raw_events: false,
+            receipt_deadline: None,
+            error_policy: Self::default_error_policy(),
+            close_wait: DEFAULT_CLOSE_WAIT,
+        }
+    }
+
     /// A sideband machine attached to an already-started GPT Live session via
     /// [`OpenAIConfig::live_sideband`].
     ///
@@ -298,7 +333,7 @@ impl<W: LiveWire> GptLive<W> {
             setup,
             configured_model,
             backend_history,
-            options: LiveOptions::gpt_live(),
+            options: GptLive::default_options(),
             input_track: InputTrackState::new(InputTrack::as_received(DEFAULT_FORMAT)),
             boundary: ReplyBoundary::default(),
             utterances: None,
@@ -504,6 +539,17 @@ impl<W: LiveWire> LiveMachine for GptLive<W> {
         }
         Ok(())
     }
+
+    fn is_audio_wire_frame(obj: &serde_json::Map<String, Value>) -> bool {
+        matches!(
+            obj.get("type").and_then(Value::as_str),
+            Some("session.input_audio.append" | "session.output_audio.delta")
+        )
+    }
+
+    fn is_startup_wire_frame(obj: &serde_json::Map<String, Value>) -> bool {
+        obj.get("type").and_then(Value::as_str) == Some("session.start")
+    }
 }
 
 impl Voice for GptLive {
@@ -586,7 +632,10 @@ impl<W: LiveWire> Machine for GptLive<W> {
             }
             Input::Tick => {
                 for command in self.receipts.drain_expired(now) {
-                    out.emit(LiveEvent::Error(LiveError::ReceiptTimedOut { command }))?;
+                    out.emit(LiveEvent::Refused {
+                        command,
+                        error: LiveError::ReceiptTimedOut,
+                    })?;
                 }
                 if self.ready
                     && self.closing.is_none()
@@ -798,6 +847,12 @@ impl<W: LiveWire> Machine for GptLive<W> {
                                 for cid in evicted.waiting_calls {
                                     let _ = self.replies.take(&cid);
                                 }
+                                out.emit(LiveEvent::DecisionFailed {
+                                    delegation: Some(evicted.id),
+                                    error: LiveError::TooManyPendingCommands {
+                                        limit: MAX_PENDING_DECISIONS,
+                                    },
+                                })?;
                             }
                             let mut entry = BackendDelegation {
                                 id: call.to_owned(),
@@ -976,7 +1031,6 @@ impl<W: LiveWire> Machine for GptLive<W> {
                             code,
                             message,
                             param,
-                            command: None,
                             class: ErrorClass::Survivable,
                         };
                         out.emit(LiveEvent::DecisionFailed {
@@ -1474,7 +1528,6 @@ impl<W: LiveWire> GptLive<W> {
             code: parsed.code,
             message: parsed.message,
             param: parsed.param,
-            command,
             class,
         };
         match class {
@@ -1482,25 +1535,9 @@ impl<W: LiveWire> GptLive<W> {
                 self.flush_utterance_on_close(out)?;
                 self.fail_all_pending_delegations(&error, out)?;
                 for pending_cmd in self.receipts.drain_all() {
-                    let pending_error = match &error {
-                        LiveError::Provider {
-                            code,
-                            message,
-                            param,
-                            class,
-                            ..
-                        } => LiveError::Provider {
-                            code: code.clone(),
-                            message: message.clone(),
-                            param: param.clone(),
-                            command: Some(pending_cmd),
-                            class: *class,
-                        },
-                        other => other.clone(),
-                    };
                     out.emit(LiveEvent::Refused {
                         command: pending_cmd,
-                        error: pending_error,
+                        error: error.clone(),
                     })?;
                 }
                 match command {
@@ -1531,7 +1568,6 @@ impl<W: LiveWire> GptLive<W> {
                     out.emit(LiveEvent::Refused {
                         command: cmd,
                         error: LiveError::TooLong {
-                            command: cmd,
                             limit: parsed_limit,
                         },
                     })?;
@@ -1722,7 +1758,11 @@ impl<W: LiveWire> GptLive<W> {
                 if about.as_deref().is_some_and(|id| id.trim().is_empty()) {
                     out.emit(LiveEvent::Refused {
                         command,
-                        error: LiveError::Unsupported("delegation id must not be empty"),
+                        error: LiveError::Invalid(SetupError::new(
+                            "delegation_id",
+                            "",
+                            "delegation id must not be empty",
+                        )),
                     })?;
                     return Ok(ControlFlow::Continue(()));
                 }
@@ -1809,7 +1849,11 @@ impl<W: LiveWire> GptLive<W> {
                 if item_id.trim().is_empty() {
                     out.emit(LiveEvent::Refused {
                         command,
-                        error: LiveError::Unsupported("decision item id must not be empty"),
+                        error: LiveError::Invalid(SetupError::new(
+                            "decision_item_id",
+                            &item_id,
+                            "decision item id must not be empty",
+                        )),
                     })?;
                     return Ok(ControlFlow::Continue(()));
                 }
@@ -1936,9 +1980,11 @@ impl<W: LiveWire> GptLive<W> {
                 if !valid_item {
                     out.emit(LiveEvent::Refused {
                         command,
-                        error: LiveError::Unsupported(
+                        error: LiveError::Invalid(SetupError::new(
+                            "backend_item",
+                            item.to_string(),
                             "backend item must be a JSON object with a non-empty string `type`",
-                        ),
+                        )),
                     })?;
                     return Ok(ControlFlow::Continue(()));
                 }

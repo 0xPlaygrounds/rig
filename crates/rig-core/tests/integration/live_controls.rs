@@ -457,13 +457,9 @@ async fn append_too_long_refuses_without_auto_resend_and_accepts_split_parts() -
                 }
                 LiveEvent::Refused {
                     command,
-                    error:
-                        LiveError::TooLong {
-                            command: err_cmd,
-                            limit,
-                        },
+                    error: LiveError::TooLong { limit },
                 } => {
-                    ensure!(Some(command) == long_cmd && command == err_cmd);
+                    ensure!(Some(command) == long_cmd);
                     ensure!(limit == Some(500));
                     saw_too_long = true;
                     if let Some(first) = parts.get(next_part) {

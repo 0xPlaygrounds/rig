@@ -208,6 +208,14 @@ impl AudioPricing {
         self.input.is_none() && self.cache_read.is_none() && self.output.is_none()
     }
 
+    fn from_rates(rates: Rates) -> Self {
+        Self {
+            input: rates.input_audio,
+            cache_read: rates.cache_read_audio,
+            output: rates.output_audio,
+        }
+    }
+
     fn scale(self, factor: f64) -> Option<Self> {
         let scale_opt = |rate: Option<f64>| -> Option<Option<f64>> {
             match rate {
@@ -597,11 +605,7 @@ impl Pricing {
         next.output_rate_listed = rates.output.is_some();
         next.cache_read = rates.cache_read;
         next.cache_write = rates.cache_write;
-        let audio = AudioPricing {
-            input: rates.input_audio,
-            cache_read: rates.cache_read_audio,
-            output: rates.output_audio,
-        };
+        let audio = AudioPricing::from_rates(rates);
         next.audio = (!audio.is_empty()).then_some(audio);
         next.long_context = None;
         next
@@ -717,29 +721,22 @@ impl Pricing {
         self.audio_cost_for(usage, None)
     }
 
-    /// What audio token `usage` costs at `served_tier`, or `None` when audio
-    /// prices are unlisted, the tier is unknown, or any non-zero audio token
+    /// What audio token `usage` costs at `served_tier`, applying
+    /// [`Self::long_context`] and [`Self::tiers`], or `None` when audio prices
+    /// are unlisted, the tier is unknown, or any non-zero audio token
     /// component has no listed rate.
     pub fn audio_cost_for(&self, usage: &AudioUsage, served_tier: Option<&str>) -> Option<Cost> {
-        let audio = match served_tier {
-            None => self.audio?,
-            Some(tier) => match self
-                .tiers
-                .iter()
-                .find(|entry| entry.tier.eq_ignore_ascii_case(tier))
-            {
-                Some(entry) => match entry.rate {
-                    TierRate::Factor(factor) if valid_rate(factor) => self.audio?.scale(factor)?,
-                    TierRate::Factor(_) => return None,
-                    TierRate::Rates(rates) => AudioPricing {
-                        input: rates.input_audio,
-                        cache_read: rates.cache_read_audio,
-                        output: rates.output_audio,
-                    },
-                },
-                None if is_standard_tier(tier) => self.audio?,
-                None => return None,
-            },
+        let total_input = usage.input_tokens.saturating_add(usage.cached_input_tokens);
+        let audio = match self.resolve_tier_schedule(total_input, served_tier)? {
+            ResolvedSchedule::Base {
+                long_context: Some(rates),
+                factor,
+            } => AudioPricing::from_rates(rates).scale(factor)?,
+            ResolvedSchedule::Base {
+                long_context: None,
+                factor,
+            } => self.audio?.scale(factor)?,
+            ResolvedSchedule::Override(rates) => AudioPricing::from_rates(rates),
         };
         if audio.is_empty() {
             return None;
@@ -798,52 +795,84 @@ impl Pricing {
         resolved.price_tokens(input, output, usage, write_cost)
     }
 
-    fn resolve_token_rates(
+    fn resolve_tier_schedule(
         &self,
         input_tokens: u64,
         served_tier: Option<&str>,
-        bills_output: bool,
-    ) -> Option<ResolvedRates> {
+    ) -> Option<ResolvedSchedule> {
         let base_lc = self
             .long_context
             .as_ref()
             .and_then(|schedule| schedule.rates_for(input_tokens));
-        let standard = || -> Option<ResolvedRates> {
-            match base_lc {
-                Some(rates) => ResolvedRates::from_override(rates, bills_output),
-                None => ResolvedRates::from_base(self, bills_output),
-            }
-        };
         let Some(tier) = served_tier else {
-            return standard();
+            return Some(ResolvedSchedule::Base {
+                long_context: base_lc,
+                factor: 1.0,
+            });
         };
         let Some(entry) = self
             .tiers
             .iter()
             .find(|entry| entry.tier.eq_ignore_ascii_case(tier))
         else {
-            return is_standard_tier(tier).then(standard).flatten();
+            return is_standard_tier(tier).then_some(ResolvedSchedule::Base {
+                long_context: base_lc,
+                factor: 1.0,
+            });
         };
         match entry.rate {
-            TierRate::Factor(factor) => {
-                if !valid_rate(factor) {
-                    return None;
-                }
-                let base = standard()?;
-                base.scale(factor)
-            }
+            TierRate::Factor(factor) if valid_rate(factor) => Some(ResolvedSchedule::Base {
+                long_context: base_lc,
+                factor,
+            }),
+            TierRate::Factor(_) => None,
             TierRate::Rates(rates) => {
                 if let Some(schedule) = &entry.long_context {
-                    let chosen = schedule.rates_for(input_tokens).unwrap_or(rates);
-                    ResolvedRates::from_override(chosen, bills_output)
+                    Some(ResolvedSchedule::Override(
+                        schedule.rates_for(input_tokens).unwrap_or(rates),
+                    ))
                 } else if base_lc.is_some() {
                     None
                 } else {
-                    ResolvedRates::from_override(rates, bills_output)
+                    Some(ResolvedSchedule::Override(rates))
                 }
             }
         }
     }
+
+    fn resolve_token_rates(
+        &self,
+        input_tokens: u64,
+        served_tier: Option<&str>,
+        bills_output: bool,
+    ) -> Option<ResolvedRates> {
+        match self.resolve_tier_schedule(input_tokens, served_tier)? {
+            ResolvedSchedule::Base {
+                long_context,
+                factor,
+            } => {
+                let base = match long_context {
+                    Some(rates) => ResolvedRates::from_override(rates, bills_output)?,
+                    None => ResolvedRates::from_base(self, bills_output)?,
+                };
+                if factor == 1.0 {
+                    Some(base)
+                } else {
+                    base.scale(factor)
+                }
+            }
+            ResolvedSchedule::Override(rates) => ResolvedRates::from_override(rates, bills_output),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ResolvedSchedule {
+    Base {
+        long_context: Option<Rates>,
+        factor: f64,
+    },
+    Override(Rates),
 }
 
 #[derive(Clone, Copy)]

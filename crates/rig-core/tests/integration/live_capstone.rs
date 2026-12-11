@@ -23,7 +23,7 @@ use rig_core::link::socket::Sockets;
 use rig_core::live::{
     Activity, AudioFormat, CaptionAdmission, ContextChannel, DecisionItem, Delegation,
     DelegationTarget, HistoryItem, InputTrack, LinkObservation, LinkObserver, LiveControl,
-    LiveEvent, LiveMedia, LiveOptions, LiveSetup, Pacing, ReplyBoundary, Utterances, VoiceId,
+    LiveEvent, LiveMedia, LiveSetup, Pacing, ReplyBoundary, Utterances, VoiceId,
 };
 use rig_core::message::Message;
 use rig_core::providers::openai::gpt_live::GptLive;
@@ -335,7 +335,7 @@ async fn run_capstone() -> Result<()> {
         capacity_bytes: AudioFormat::PCM_16K.bytes_for(Duration::from_secs(10)),
     };
     let machine = GptLive::new(setup)
-        .with_options(LiveOptions::gpt_live())
+        .with_options(GptLive::default_options())
         .with_input_track(track)?
         .with_reply_boundary(ReplyBoundary {
             silence_ends_after: Duration::from_millis(600),

@@ -12,9 +12,9 @@ use http::StatusCode;
 use rig_core::http_client::{self, HttpClientExt, Request, RequestBody};
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::live_api::{
-    ForkOverrides, LiveApiError, LiveApiErrorClass, LiveHttpError, MediaSession, MediaTransport,
-    SipCredentials, decode_ack_reply, decode_fork_reply, decode_media_session,
-    decode_recording_reply, send_bytes_once, send_empty_once,
+    ForkOverrides, LiveApiError, LiveApiErrorClass, MediaSession, MediaTransport, SipCredentials,
+    decode_ack_reply, decode_fork_reply, decode_media_session, decode_recording_reply,
+    send_bytes_once, send_empty_once,
 };
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
 use serde_json::json;
@@ -147,9 +147,9 @@ async fn all_seven_live_http_operations_round_trip_once_against_http_fake() -> R
     ensure!(
         err == LiveApiError::Http {
             status: StatusCode::INTERNAL_SERVER_ERROR,
-            class: LiveApiErrorClass::Server,
         }
     );
+    ensure!(err.class() == Some(LiveApiErrorClass::Server));
     ensure!(!format!("{err}").contains("secret-backend-body-424242"));
     ensure!(!format!("{err:?}").contains("secret-backend-body-424242"));
 
@@ -244,22 +244,13 @@ async fn live_http_requests_never_follow_redirects_and_scrub_transport_status_bo
         .err()
         .ok_or_else(|| anyhow::anyhow!("expected scrubbed error"))?;
     ensure!(
-        err == LiveHttpError::Http {
-            status: StatusCode::BAD_GATEWAY
+        err == LiveApiError::Http {
+            status: StatusCode::BAD_GATEWAY,
         }
     );
-    let api_err = LiveApiError::from(err);
-    ensure!(
-        api_err
-            == LiveApiError::Http {
-                status: StatusCode::BAD_GATEWAY,
-                class: LiveApiErrorClass::Server,
-            }
-    );
+    ensure!(err.class() == Some(LiveApiErrorClass::Server));
     ensure!(!format!("{err}").contains("SECRET_TRANSPORT_BODY_999"));
     ensure!(!format!("{err:?}").contains("SECRET_TRANSPORT_BODY_999"));
-    ensure!(!format!("{api_err}").contains("SECRET_TRANSPORT_BODY_999"));
-    ensure!(!format!("{api_err:?}").contains("SECRET_TRANSPORT_BODY_999"));
 
     Ok(())
 }

@@ -56,8 +56,8 @@ pub enum LinkObservation<'a> {
     /// Completed wire send of a frame (audio frames excluded unless
     /// [`ObserverOptions::observe_audio`] is `true`).
     Sent {
-        /// Lane name (`"control"` or `"audio"`).
-        lane: &'a str,
+        /// Lane the frame was sent on.
+        lane: LiveLane,
         /// Serialized JSON frame.
         frame: &'a str,
         /// Correlated command id when the frame carried `client_event_id`.
@@ -100,12 +100,7 @@ pub struct ObserverOptions {
     pub observe_audio: bool,
 }
 
-fn lane_name(lane: LiveLane) -> &'static str {
-    match lane {
-        LiveLane::Control => "control",
-        LiveLane::Audio => "audio",
-    }
-}
+type FramePredicate = fn(&serde_json::Map<String, Value>) -> bool;
 
 struct FrameClass {
     is_audio: bool,
@@ -113,46 +108,15 @@ struct FrameClass {
     command: Option<CommandId>,
 }
 
-fn is_openai_audio_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "session.input_audio.append"
-            | "session.output_audio.delta"
-            | "input_audio_buffer.append"
-            | "response.output_audio.delta"
-            | "response.audio.delta"
-    )
-}
-
-fn is_gemini_audio_object(map: &serde_json::Map<String, Value>) -> bool {
-    let realtime_audio = map
-        .get("realtimeInput")
-        .and_then(Value::as_object)
-        .is_some_and(|ri| {
-            ri.contains_key("audio")
-                || ri.contains_key("mediaChunks")
-                || ri.contains_key("media_chunks")
-        });
-    if realtime_audio {
-        return true;
-    }
-    map.get("serverContent")
-        .and_then(|sc| sc.get("modelTurn"))
-        .and_then(|mt| mt.get("parts"))
-        .and_then(Value::as_array)
-        .is_some_and(|parts| {
-            parts.iter().any(|part| {
-                part.as_object().is_some_and(|obj| {
-                    obj.contains_key("inlineData") || obj.contains_key("inline_data")
-                })
-            })
-        })
-}
-
-/// Structurally classify a JSON wire frame. Unparseable or non-object frames
-/// fail closed (`is_audio = true`) so truncated audio frames never leak when
-/// `observe_audio` is `false`.
-fn classify_frame(prefix: &str, frame: &str) -> FrameClass {
+/// Structurally classify a JSON wire frame using the owning machine's
+/// predicates. Unparseable or non-object frames fail closed (`is_audio = true`)
+/// so truncated audio frames never leak when `observe_audio` is `false`.
+fn classify_frame(
+    prefix: &str,
+    frame: &str,
+    is_audio_frame: FramePredicate,
+    is_startup_frame: FramePredicate,
+) -> FrameClass {
     let Ok(Value::Object(map)) = serde_json::from_str::<Value>(frame) else {
         return FrameClass {
             is_audio: true,
@@ -160,11 +124,8 @@ fn classify_frame(prefix: &str, frame: &str) -> FrameClass {
             command: None,
         };
     };
-    let kind = map.get("type").and_then(Value::as_str);
-    let is_audio = kind.is_some_and(is_openai_audio_kind) || is_gemini_audio_object(&map);
-    let is_startup = !is_audio
-        && (matches!(kind, Some("session.start" | "session.update"))
-            || (kind.is_none() && map.contains_key("setup")));
+    let is_audio = is_audio_frame(&map);
+    let is_startup = !is_audio && is_startup_frame(&map);
     let command = map
         .get("client_event_id")
         .and_then(Value::as_str)
@@ -189,7 +150,7 @@ fn scrubbed_error_detail(error: &ProviderError) -> String {
 enum PendingSend {
     Startup(String),
     Frame {
-        lane: &'static str,
+        lane: LiveLane,
         frame: String,
         command: Option<CommandId>,
     },
@@ -200,6 +161,8 @@ pub(crate) struct LiveTap {
     observer: Arc<dyn LinkObserver>,
     options: ObserverOptions,
     prefix: &'static str,
+    is_audio_frame: FramePredicate,
+    is_startup_frame: FramePredicate,
     phase: StartupPhase,
     startup_settled: bool,
     saw_startup_frame: bool,
@@ -211,11 +174,15 @@ impl LiveTap {
         observer: Arc<dyn LinkObserver>,
         options: ObserverOptions,
         prefix: &'static str,
+        is_audio_frame: FramePredicate,
+        is_startup_frame: FramePredicate,
     ) -> Self {
         Self {
             observer,
             options,
             prefix,
+            is_audio_frame,
+            is_startup_frame,
             phase: StartupPhase::Dialing,
             startup_settled: false,
             saw_startup_frame: false,
@@ -256,7 +223,12 @@ impl<W: LiveWire> SessionTap<W, LiveEvent> for LiveTap {
 
     fn prepare_send(&mut self, lane: LiveLane, frame: &String) {
         self.pending_send = None;
-        let class = classify_frame(self.prefix, frame);
+        let class = classify_frame(
+            self.prefix,
+            frame,
+            self.is_audio_frame,
+            self.is_startup_frame,
+        );
         if !self.options.observe_audio && class.is_audio {
             return;
         }
@@ -265,7 +237,7 @@ impl<W: LiveWire> SessionTap<W, LiveEvent> for LiveTap {
             return;
         }
         self.pending_send = Some(PendingSend::Frame {
-            lane: lane_name(lane),
+            lane,
             frame: frame.clone(),
             command: class.command,
         });
@@ -299,7 +271,12 @@ impl<W: LiveWire> SessionTap<W, LiveEvent> for LiveTap {
     }
 
     fn on_received(&mut self, frame: &String) {
-        let class = classify_frame(self.prefix, frame);
+        let class = classify_frame(
+            self.prefix,
+            frame,
+            self.is_audio_frame,
+            self.is_startup_frame,
+        );
         if !self.options.observe_audio && class.is_audio {
             return;
         }

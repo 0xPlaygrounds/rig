@@ -374,16 +374,14 @@ fn setup_recovery_close_promotion_validation_and_fatal_call_draining() {
     initial.instructions = "initial".into();
     let mut fallback = setup();
     fallback.instructions = "fallback".into();
-    let machine =
-        GeminiLive::new(initial.clone()).with_setup_recovery(SetupRecovery::new(fallback.clone()));
+    let machine = GeminiLive::new(initial.clone()).with_setup_recovery(fallback.clone());
     let reconnected = machine.for_reconnect();
     assert_eq!(reconnected.active_setup().instructions, "initial");
     assert!(reconnected.phase.pending_recovery().is_some());
 
     // 2. Close code 1007 before setupComplete promotes fallback; network drop (None) does not.
-    let mut bench = Bench::open(
-        GeminiLive::new(initial.clone()).with_setup_recovery(SetupRecovery::new(fallback.clone())),
-    );
+    let mut bench =
+        Bench::open(GeminiLive::new(initial.clone()).with_setup_recovery(fallback.clone()));
     bench.read([json!({
         "sessionResumptionUpdate": {"newHandle": "pre-ready-poison", "resumable": true}
     })]);

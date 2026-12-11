@@ -433,7 +433,6 @@ fn the_session_ends_by_its_own_event_and_then_this_side_closes_the_link() {
         code: Some("input_audio_rate_limit_exceeded".into()),
         message: "too fast".into(),
         param: None,
-        command: None,
         class: ErrorClass::Survivable,
     };
     assert_eq!(bench.told(), [LiveEvent::Error(refused)]);
@@ -1416,7 +1415,7 @@ fn live_controls_monster_barring_regressions() {
     // 5. Bounded removal eviction (> 256 removes) and wrong-kind ack isolation + raw fallback.
     let mut bench = Bench::open(GptLive::new(setup(false)).with_options(LiveOptions {
         raw_events: true,
-        ..LiveOptions::gpt_live()
+        ..GptLive::default_options()
     }));
     bench.read([
         json!({"type": "session.started", "session": {"id": "s_raw", "model": "gpt-live-1"}}),
@@ -1469,7 +1468,7 @@ fn live_controls_monster_barring_regressions() {
     };
     assert!(matches!(
         wire::encode_session_patch(&extra_null_del),
-        Err(LiveError::Unsupported(_))
+        Err(LiveError::Invalid(_))
     ));
 
     let extra_override_keep = SessionPatch {
@@ -1478,7 +1477,7 @@ fn live_controls_monster_barring_regressions() {
     };
     assert!(matches!(
         wire::encode_session_patch(&extra_override_keep),
-        Err(LiveError::Unsupported(_))
+        Err(LiveError::Invalid(_))
     ));
 
     let specific_with_empty_tools = SessionPatch {
@@ -1490,7 +1489,7 @@ fn live_controls_monster_barring_regressions() {
     };
     assert!(matches!(
         wire::encode_session_patch(&specific_with_empty_tools),
-        Err(LiveError::Unsupported(_))
+        Err(LiveError::Invalid(_))
     ));
 
     let specific_with_clear_tools = SessionPatch {
@@ -1502,7 +1501,7 @@ fn live_controls_monster_barring_regressions() {
     };
     assert!(matches!(
         wire::encode_session_patch(&specific_with_clear_tools),
-        Err(LiveError::Unsupported(_))
+        Err(LiveError::Invalid(_))
     ));
 
     // 7. Context blank `about`, DecisionItem empty image URL & assistant image rejected.
@@ -1530,7 +1529,7 @@ fn live_controls_monster_barring_regressions() {
     for expected in [bad_about, bad_img_url, bad_asst_img] {
         assert!(told.iter().any(|ev| matches!(
             ev,
-            LiveEvent::Refused { command, error: LiveError::Unsupported(_) } if *command == expected
+            LiveEvent::Refused { command, error: LiveError::Invalid(_) } if *command == expected
         )));
     }
 
@@ -1598,5 +1597,33 @@ fn live_controls_monster_barring_regressions() {
     assert!(
         ended.contains("CloseTimedOut(0ns)"),
         "zero close_wait should time out on next tick: {ended}"
+    );
+}
+
+#[test]
+fn pending_backend_delegations_eviction_emits_decision_failed() {
+    let mut bench = ready();
+    let frames: Vec<Value> = (0..=MAX_PENDING_DECISIONS)
+        .map(|i| {
+            json!({
+                "type": "session.delegation.created",
+                "delegation": {
+                    "id": format!("resp_dlg_{i}"),
+                    "target": "responses",
+                }
+            })
+        })
+        .collect();
+    bench.read(frames);
+    let told = bench.told();
+    assert!(
+        told.iter().any(|ev| matches!(
+            ev,
+            LiveEvent::DecisionFailed {
+                delegation: Some(id),
+                error: LiveError::TooManyPendingCommands { limit },
+            } if id == "resp_dlg_0" && *limit == MAX_PENDING_DECISIONS
+        )),
+        "evicting oldest pending backend delegation must emit DecisionFailed: {told:?}"
     );
 }

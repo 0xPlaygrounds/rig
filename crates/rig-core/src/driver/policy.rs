@@ -29,7 +29,7 @@ use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync};
 use crate::wire::reply::Items;
 use crate::wire::{Call, Descriptor, Mode, Operation, Request, State, Wire};
 
-/// Monotonic time source driving [`Deadline`], [`Retry`] backoff, [`Hedge`],
+/// Monotonic time source driving [`Deadline`], [`RetryPolicy`] backoff, [`Hedge`],
 /// and [`StallPolicy`] timers on native and WASM targets.
 pub trait PolicyClock: WasmCompatSend + WasmCompatSync + 'static {
     /// Elapsed duration since this clock's epoch.
@@ -321,21 +321,6 @@ impl Drop for AcquirePermit {
     }
 }
 
-/// Concurrency limit layer backed by a shared [`PermitPool`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct Permits {
-    /// Shared pool from which one permit is acquired per logical call.
-    pub pool: PermitPool,
-}
-
-impl Permits {
-    /// Share `pool` across every model wrapped with this layer.
-    #[must_use]
-    pub fn shared(pool: PermitPool) -> Self {
-        Self { pool }
-    }
-}
-
 /// Total wall-time budget covering permit acquisition, retries, hedges,
 /// fallbacks, and decoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -520,27 +505,6 @@ impl RetryPolicy {
     }
 }
 
-impl From<Retry> for RetryPolicy {
-    fn from(retry: Retry) -> Self {
-        retry.policy
-    }
-}
-
-/// Request layer retrying failed pre-commit attempts according to [`RetryPolicy`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct Retry {
-    /// Active retry policy.
-    pub policy: RetryPolicy,
-}
-
-impl Retry {
-    /// Wrap a [`RetryPolicy`] as a request layer.
-    #[must_use]
-    pub fn policy(policy: RetryPolicy) -> Self {
-        Self { policy }
-    }
-}
-
 /// Stream stall bound with optional early resend before the first output item.
 ///
 /// Only decoded wire frames reset `idle`; SSE comments and keepalive whitespace
@@ -718,9 +682,9 @@ pub trait RequestLayer {
     fn apply(self, plan: &mut RequestPlan);
 }
 
-impl RequestLayer for Permits {
+impl RequestLayer for PermitPool {
     fn apply(self, plan: &mut RequestPlan) {
-        plan.permits = Some(self.pool);
+        plan.permits = Some(self);
     }
 }
 
@@ -733,9 +697,9 @@ impl RequestLayer for Deadline {
     }
 }
 
-impl RequestLayer for Retry {
+impl RequestLayer for RetryPolicy {
     fn apply(self, plan: &mut RequestPlan) {
-        plan.retry = Some(self.policy);
+        plan.retry = Some(self);
     }
 }
 
@@ -1271,18 +1235,28 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         if self.clock.0.now() >= deadline_at {
             return Some(ProviderError::TimedOut(total));
         }
-        let timer = self
-            .deadline_timer
-            .get_or_insert_with(|| self.clock.0.sleep_until(deadline_at));
-        if timer.as_mut().poll(cx).is_ready() {
-            if self.clock.0.now() >= deadline_at {
+        let mut prev_now = None;
+        loop {
+            let timer = self
+                .deadline_timer
+                .get_or_insert_with(|| self.clock.0.sleep_until(deadline_at));
+            if timer.as_mut().poll(cx).is_pending() {
+                return None;
+            }
+            let now = self.clock.0.now();
+            if now >= deadline_at {
                 return Some(ProviderError::TimedOut(total));
             }
-            // Spurious or sliced timer wake before `deadline_at`: re-arm.
-            self.deadline_timer = Some(self.clock.0.sleep_until(deadline_at));
-            let _ = self.deadline_timer.as_mut().map(|t| t.as_mut().poll(cx));
+            // Spurious or sliced timer wake before `deadline_at`: re-arm and
+            // re-poll so a waker is always registered; yield if time did not
+            // advance across consecutive ready polls.
+            self.deadline_timer = None;
+            if prev_now == Some(now) {
+                cx.waker().wake_by_ref();
+                return None;
+            }
+            prev_now = Some(now);
         }
-        None
     }
 
     fn cancel_in_flight(&mut self, now: Duration) {
@@ -1476,16 +1450,24 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
                         && let Some(due) = hedge_due
                     {
                         let mut timer_fired = self.clock.0.now() >= due;
-                        if !timer_fired
-                            && let Some(timer) = hedge_timer.as_mut()
-                            && timer.as_mut().poll(cx).is_ready()
-                        {
-                            if self.clock.0.now() >= due {
+                        let mut prev_now = None;
+                        while !timer_fired {
+                            let Some(timer) = hedge_timer.as_mut() else {
+                                break;
+                            };
+                            if timer.as_mut().poll(cx).is_pending() {
+                                break;
+                            }
+                            let now = self.clock.0.now();
+                            if now >= due {
                                 timer_fired = true;
                             } else {
-                                let mut rearmed = self.clock.0.sleep_until(due);
-                                let _ = rearmed.as_mut().poll(cx);
-                                hedge_timer = Some(rearmed);
+                                hedge_timer = Some(self.clock.0.sleep_until(due));
+                                if prev_now == Some(now) {
+                                    cx.waker().wake_by_ref();
+                                    break;
+                                }
+                                prev_now = Some(now);
                             }
                         }
                         if timer_fired {

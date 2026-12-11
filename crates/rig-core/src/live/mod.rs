@@ -247,51 +247,135 @@ impl std::fmt::Debug for RedactedBytes {
     }
 }
 
-/// Content-free error returned by single-attempt live HTTP control-plane calls.
-///
-/// Neither `Debug` nor `Display` ever carries response body text, headers, or
-/// credentials—even when the underlying transport rejects a non-success reply
-/// with [`http_client::Error::InvalidStatusCodeWithDetails`].
+/// Scrubbed HTTP error classification for live HTTP control-plane operations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LiveHttpError {
-    /// Transport surfaced a non-success HTTP status directly (body scrubbed).
-    Http {
-        /// HTTP status code returned by the peer.
-        status: http::StatusCode,
-    },
-    /// Transport failure before a complete HTTP reply was received.
-    Transport {
-        /// Whether the transport classified the failure as transient.
-        retryable: bool,
-    },
+pub enum LiveApiErrorClass {
+    /// HTTP 401 or 403.
+    Auth,
+    /// HTTP 404.
+    NotFound,
+    /// HTTP 409.
+    Conflict,
+    /// HTTP 429.
+    RateLimit,
+    /// Other 4xx status.
+    InvalidRequest,
+    /// 5xx server failure.
+    Server,
+    /// Non-2xx status outside 4xx/5xx.
+    Other,
 }
 
-impl std::fmt::Display for LiveHttpError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Http { status } => write!(f, "live HTTP request rejected ({status})"),
-            Self::Transport { retryable: true } => {
-                f.write_str("live HTTP transport failure (retryable)")
-            }
-            Self::Transport { retryable: false } => f.write_str("live HTTP transport failure"),
+impl LiveApiErrorClass {
+    /// Classify an HTTP status code into a scrubbed [`LiveApiErrorClass`].
+    #[must_use]
+    pub const fn from_status(status: http::StatusCode) -> Self {
+        match status.as_u16() {
+            401 | 403 => Self::Auth,
+            404 => Self::NotFound,
+            409 => Self::Conflict,
+            429 => Self::RateLimit,
+            400..=499 => Self::InvalidRequest,
+            500..=599 => Self::Server,
+            _ => Self::Other,
         }
     }
 }
 
-impl std::error::Error for LiveHttpError {}
+/// Scrubbed error returned by single-attempt live HTTP control-plane calls and
+/// response decoders.
+///
+/// Neither [`std::fmt::Display`] nor [`std::fmt::Debug`] ever includes raw
+/// HTTP response body text or credentials.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum LiveApiError {
+    /// Provider rejected the request with a non-2xx HTTP status.
+    Http {
+        /// HTTP status code returned by the provider.
+        status: http::StatusCode,
+    },
+    /// Response body failed JSON or schema decoding.
+    Decode {
+        /// Short static decode failure category (never includes payload text).
+        category: &'static str,
+    },
+    /// Transport-level failure before a valid HTTP reply was received.
+    Transport {
+        /// Whether the transport marked the error retryable.
+        retryable: bool,
+    },
+}
 
-fn map_live_http_error(err: http_client::Error) -> LiveHttpError {
+impl LiveApiError {
+    /// Construct a scrubbed HTTP refusal error from `status`.
+    #[must_use]
+    pub const fn from_status(status: http::StatusCode) -> Self {
+        Self::Http { status }
+    }
+
+    /// Scrubbed HTTP error class when this is [`Self::Http`].
+    #[must_use]
+    pub const fn class(&self) -> Option<LiveApiErrorClass> {
+        match self {
+            Self::Http { status } => Some(LiveApiErrorClass::from_status(*status)),
+            Self::Decode { .. } | Self::Transport { .. } => None,
+        }
+    }
+}
+
+impl std::fmt::Debug for LiveApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http { status } => f
+                .debug_struct("LiveApiError::Http")
+                .field("status", &status.as_u16())
+                .field("class", &LiveApiErrorClass::from_status(*status))
+                .finish(),
+            Self::Decode { category } => f
+                .debug_struct("LiveApiError::Decode")
+                .field("category", category)
+                .finish(),
+            Self::Transport { retryable } => f
+                .debug_struct("LiveApiError::Transport")
+                .field("retryable", retryable)
+                .finish(),
+        }
+    }
+}
+
+impl std::fmt::Display for LiveApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http { status } => {
+                write!(
+                    f,
+                    "live API refused request with HTTP {} ({:?})",
+                    status.as_u16(),
+                    LiveApiErrorClass::from_status(*status),
+                )
+            }
+            Self::Decode { category } => write!(f, "live API response decode failed: {category}"),
+            Self::Transport { retryable } => {
+                write!(f, "live API transport failed (retryable={retryable})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LiveApiError {}
+
+fn map_live_http_error(err: http_client::Error) -> LiveApiError {
     match err {
         http_client::Error::InvalidStatusCodeWithDetails { status, .. } => {
-            LiveHttpError::Http { status }
+            LiveApiError::Http { status }
         }
         http_client::Error::Transient(_) | http_client::Error::StreamEnded => {
-            LiveHttpError::Transport { retryable: true }
+            LiveApiError::Transport { retryable: true }
         }
         http_client::Error::Protocol(_)
         | http_client::Error::InvalidContentType(_)
         | http_client::Error::Permanent(_)
-        | _ => LiveHttpError::Transport { retryable: false },
+        | _ => LiveApiError::Transport { retryable: false },
     }
 }
 
@@ -301,11 +385,11 @@ fn map_live_http_error(err: http_client::Error) -> LiveHttpError {
 /// Control-plane operations (such as SIP call creation or transfer) are not
 /// safe to retry or redirect automatically, so this helper enforces
 /// [`http_client::NoRedirects`] on the outgoing request, executes one attempt,
-/// and scrubs any transport-level error body into [`LiveHttpError`].
+/// and scrubs any transport-level error body into [`LiveApiError`].
 pub async fn send_bytes_once<H: HttpClientExt>(
     http: &H,
     request: Request<RedactedBytes>,
-) -> Result<(http::StatusCode, Bytes), LiveHttpError> {
+) -> Result<(http::StatusCode, Bytes), LiveApiError> {
     execute_once(http, request.map(|b| RequestBody::Bytes(b.into_bytes()))).await
 }
 
@@ -314,14 +398,14 @@ pub async fn send_bytes_once<H: HttpClientExt>(
 pub async fn send_empty_once<H: HttpClientExt>(
     http: &H,
     request: Request<NoBody>,
-) -> Result<(http::StatusCode, Bytes), LiveHttpError> {
+) -> Result<(http::StatusCode, Bytes), LiveApiError> {
     execute_once(http, request.map(|NoBody| RequestBody::Bytes(Bytes::new()))).await
 }
 
 async fn execute_once<H: HttpClientExt>(
     http: &H,
     mut request: Request<RequestBody>,
-) -> Result<(http::StatusCode, Bytes), LiveHttpError> {
+) -> Result<(http::StatusCode, Bytes), LiveApiError> {
     request.extensions_mut().insert(http_client::NoRedirects);
     let response = http.send(request).await.map_err(map_live_http_error)?;
     let (parts, body) = response.into_parts();
@@ -740,8 +824,6 @@ pub enum LiveError {
         message: String,
         /// The parameter named by the provider, when it gave one.
         param: Option<String>,
-        /// The correlated command id, when the error named one.
-        command: Option<CommandId>,
         /// Whether the session survives this refusal or ends.
         class: ErrorClass,
     },
@@ -768,12 +850,12 @@ pub enum LiveError {
     /// The request cannot be made on this wire or of this provider.
     #[error("{0}")]
     Unsupported(&'static str),
+    /// A caller-supplied runtime argument or patch was malformed.
+    #[error("{0}")]
+    Invalid(#[from] SetupError),
     /// A receipted command received no acknowledgment before [`LiveOptions::receipt_deadline`].
-    #[error("command {command} timed out waiting for a receipt")]
-    ReceiptTimedOut {
-        /// The command whose receipt did not arrive in time.
-        command: CommandId,
-    },
+    #[error("command timed out waiting for a receipt")]
+    ReceiptTimedOut,
     /// Too many unacknowledged commands are already in flight.
     #[error("too many pending commands waiting for receipts (limit {limit})")]
     TooManyPendingCommands {
@@ -781,10 +863,8 @@ pub enum LiveError {
         limit: usize,
     },
     /// A context append exceeded the provider's size or token limit.
-    #[error("command {command} exceeded provider size limit")]
+    #[error("command exceeded provider size limit")]
     TooLong {
-        /// Correlated command id of the refused append.
-        command: CommandId,
         /// Provider limit parsed from the refusal, when available.
         limit: Option<u32>,
     },
@@ -812,6 +892,15 @@ pub trait LiveMachine: Machine<Command = LiveInput, Event = LiveEvent, Link: Liv
     fn validate_setup(&self) -> Result<(), SetupError> {
         Ok(())
     }
+
+    /// Whether a parsed JSON wire object carries audio payload that should be
+    /// withheld from [`LinkObserver`] unless [`ObserverOptions::observe_audio`]
+    /// is enabled.
+    fn is_audio_wire_frame(obj: &serde_json::Map<String, Value>) -> bool;
+
+    /// Whether an outbound control JSON wire object is this machine's initial
+    /// startup configuration frame (reported via [`LinkObservation::Startup`]).
+    fn is_startup_wire_frame(obj: &serde_json::Map<String, Value>) -> bool;
 }
 
 /// A provider's live machine on a wire with audio in its events: any of
@@ -880,7 +969,13 @@ impl<M: LiveMachine> LinkSession<M> {
         options: ObserverOptions,
     ) -> Self {
         let prefix = self.machine.command_id_prefix();
-        self.with_tap(Box::new(LiveTap::new(observer, options, prefix)))
+        self.with_tap(Box::new(LiveTap::new(
+            observer,
+            options,
+            prefix,
+            M::is_audio_wire_frame,
+            M::is_startup_wire_frame,
+        )))
     }
 }
 
@@ -909,7 +1004,7 @@ pub use setup::{
     LiveCapabilities, LiveLimits, OutputTokens, Permissions, ResponsesBackend, SetupError, VoiceId,
 };
 pub use track::{DEFAULT_INPUT_TRACK_CAPACITY_BYTES, InputTrack, MIC_STALE, Pacing, TrackAt};
-pub use transcript::{FilteredFragment, TranscriptFilter, filter_fragment};
+pub use transcript::TranscriptFilter;
 pub use utterance::{
     Activity, ActivityBatch, CaptionAdmission, SpeechDetector, UtteranceClose, Utterances,
 };
@@ -922,6 +1017,7 @@ use replies::{CALLS, KEPT};
 pub(crate) use replies::{Replies, contains_token};
 pub(crate) use setup::{validate_extra_object, validate_named_voice, validate_tool_object_schema};
 pub(crate) use track::InputTrackState;
+pub(crate) use transcript::filter_fragment;
 pub(crate) use utterance::UtteranceTracker;
 
 /// `built` with the setup's extra fields merged over it, object by object.

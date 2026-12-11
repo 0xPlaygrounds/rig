@@ -32,7 +32,9 @@ use super::gpt_live::validate_live_segment;
 use crate::error::EncodeError;
 use crate::http_client::{NoBody, NoRedirects, Request};
 use crate::json_utils::remove_preserving_order;
-pub use crate::live::{LiveHttpError, RedactedBytes, VoiceId, send_bytes_once, send_empty_once};
+pub use crate::live::{
+    LiveApiError, LiveApiErrorClass, RedactedBytes, VoiceId, send_bytes_once, send_empty_once,
+};
 use crate::wire::Secret;
 
 /// SIP authentication credentials.
@@ -166,124 +168,6 @@ impl fmt::Debug for ForkOverrides {
             .finish()
     }
 }
-
-/// Scrubbed HTTP error classification for Live HTTP control-plane operations.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LiveApiErrorClass {
-    /// HTTP 401 or 403.
-    Auth,
-    /// HTTP 404.
-    NotFound,
-    /// HTTP 409.
-    Conflict,
-    /// HTTP 429.
-    RateLimit,
-    /// Other 4xx status.
-    InvalidRequest,
-    /// 5xx server failure.
-    Server,
-    /// Non-2xx status outside 4xx/5xx.
-    Other,
-}
-
-impl LiveApiErrorClass {
-    fn from_status(status: StatusCode) -> Self {
-        match status.as_u16() {
-            401 | 403 => Self::Auth,
-            404 => Self::NotFound,
-            409 => Self::Conflict,
-            429 => Self::RateLimit,
-            400..=499 => Self::InvalidRequest,
-            500..=599 => Self::Server,
-            _ => Self::Other,
-        }
-    }
-}
-
-/// Failure returned by a GPT Live HTTP control-plane call.
-///
-/// Neither [`fmt::Display`] nor [`fmt::Debug`] ever includes raw HTTP response
-/// body text or credentials.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum LiveApiError {
-    /// Provider rejected the request with a non-2xx HTTP status.
-    Http {
-        /// HTTP status code returned by the provider.
-        status: StatusCode,
-        /// Scrubbed error class derived from `status`.
-        class: LiveApiErrorClass,
-    },
-    /// Response body failed JSON or schema decoding.
-    Decode {
-        /// Short static decode failure category (never includes payload text).
-        category: &'static str,
-    },
-    /// Transport-level failure before a valid HTTP reply was received.
-    Transport {
-        /// Whether the transport marked the error retryable.
-        retryable: bool,
-    },
-}
-
-impl LiveApiError {
-    /// Construct a scrubbed HTTP refusal error from `status`.
-    #[must_use]
-    pub fn from_status(status: StatusCode) -> Self {
-        Self::Http {
-            status,
-            class: LiveApiErrorClass::from_status(status),
-        }
-    }
-}
-
-impl From<LiveHttpError> for LiveApiError {
-    fn from(err: LiveHttpError) -> Self {
-        match err {
-            LiveHttpError::Http { status } => Self::from_status(status),
-            LiveHttpError::Transport { retryable } => Self::Transport { retryable },
-        }
-    }
-}
-
-impl fmt::Debug for LiveApiError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Http { status, class } => f
-                .debug_struct("LiveApiError::Http")
-                .field("status", &status.as_u16())
-                .field("class", class)
-                .finish(),
-            Self::Decode { category } => f
-                .debug_struct("LiveApiError::Decode")
-                .field("category", category)
-                .finish(),
-            Self::Transport { retryable } => f
-                .debug_struct("LiveApiError::Transport")
-                .field("retryable", retryable)
-                .finish(),
-        }
-    }
-}
-
-impl fmt::Display for LiveApiError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Http { status, class } => {
-                write!(
-                    f,
-                    "live API refused request with HTTP {} ({class:?})",
-                    status.as_u16()
-                )
-            }
-            Self::Decode { category } => write!(f, "live API response decode failed: {category}"),
-            Self::Transport { retryable } => {
-                write!(f, "live API transport failed (retryable={retryable})")
-            }
-        }
-    }
-}
-
-impl std::error::Error for LiveApiError {}
 
 /// Decoded reply from [`OpenAIConfig::live_media_session`].
 #[derive(Clone, Debug, PartialEq)]

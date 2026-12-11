@@ -179,7 +179,11 @@ async fn receipts_correlate_out_of_order_by_id_and_timeout_on_deadline() -> Resu
                         .await;
                 let mut timed_out = Vec::new();
                 while let Some(ev) = session.event() {
-                    if let LiveEvent::Error(LiveError::ReceiptTimedOut { command }) = ev {
+                    if let LiveEvent::Refused {
+                        command,
+                        error: LiveError::ReceiptTimedOut,
+                    } = ev
+                    {
                         timed_out.push(command);
                     }
                 }
@@ -193,7 +197,11 @@ async fn receipts_correlate_out_of_order_by_id_and_timeout_on_deadline() -> Resu
                 let _ = tokio::time::timeout(Duration::from_secs(5), session.turn(&session_clock))
                     .await??;
                 while let Some(ev) = session.event() {
-                    if let LiveEvent::Error(LiveError::ReceiptTimedOut { command }) = ev {
+                    if let LiveEvent::Refused {
+                        command,
+                        error: LiveError::ReceiptTimedOut,
+                    } = ev
+                    {
                         timed_out.push(command);
                     }
                 }
@@ -210,7 +218,13 @@ async fn receipts_correlate_out_of_order_by_id_and_timeout_on_deadline() -> Resu
                         .await;
                 while let Some(ev) = session.event() {
                     ensure!(
-                        !matches!(ev, LiveEvent::Error(LiveError::ReceiptTimedOut { .. })),
+                        !matches!(
+                            ev,
+                            LiveEvent::Refused {
+                                error: LiveError::ReceiptTimedOut,
+                                ..
+                            } | LiveEvent::Error(LiveError::ReceiptTimedOut)
+                        ),
                         "receipt_deadline: None must never time out: {ev:?}"
                     );
                 }
@@ -370,7 +384,7 @@ async fn pending_receipts_are_bounded_and_custom_prefix_isolates_wire_ids() -> R
         tx.take(),
         Some(LiveEvent::Refused {
             command,
-            error: LiveError::Unsupported(_),
+            error: LiveError::Invalid(_),
         }) if command == dup_id
     ));
 
@@ -472,7 +486,6 @@ async fn staggered_receipt_deadlines_rearm_and_noncanonical_ids_never_correlate(
                 ev,
                 LiveEvent::Error(LiveError::Provider {
                     code: Some(ref c),
-                    command: None,
                     ..
                 }) if c == "content_filter"
             ) {
@@ -501,7 +514,11 @@ async fn staggered_receipt_deadlines_rearm_and_noncanonical_ids_never_correlate(
         let _ =
             tokio::time::timeout(Duration::from_secs(5), session.turn(&session_clock)).await??;
         while let Some(ev) = session.event() {
-            if let LiveEvent::Error(LiveError::ReceiptTimedOut { command }) = ev {
+            if let LiveEvent::Refused {
+                command,
+                error: LiveError::ReceiptTimedOut,
+            } = ev
+            {
                 expired.push(command);
             }
         }
@@ -514,7 +531,11 @@ async fn staggered_receipt_deadlines_rearm_and_noncanonical_ids_never_correlate(
         let _ =
             tokio::time::timeout(Duration::from_secs(5), session.turn(&session_clock)).await??;
         while let Some(ev) = session.event() {
-            if let LiveEvent::Error(LiveError::ReceiptTimedOut { command }) = ev {
+            if let LiveEvent::Refused {
+                command,
+                error: LiveError::ReceiptTimedOut,
+            } = ev
+            {
                 expired.push(command);
             }
         }
@@ -530,7 +551,11 @@ async fn staggered_receipt_deadlines_rearm_and_noncanonical_ids_never_correlate(
         let _ =
             tokio::time::timeout(Duration::from_secs(5), session.turn(&session_clock)).await??;
         while let Some(ev) = session.event() {
-            if let LiveEvent::Error(LiveError::ReceiptTimedOut { command }) = ev {
+            if let LiveEvent::Refused {
+                command,
+                error: LiveError::ReceiptTimedOut,
+            } = ev
+            {
                 expired.push(command);
             }
         }

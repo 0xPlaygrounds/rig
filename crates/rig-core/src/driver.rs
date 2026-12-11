@@ -50,8 +50,8 @@ pub use auth::{HttpCredentialSource, Signed, StaticBearer};
 pub use dyn_model::DynModel;
 pub use local::{Local, Step};
 pub use policy::{
-    AcquirePermit, Backoff, Deadline, Fallback, Hedge, Limits, Permit, PermitPool, Permits,
-    PolicyClock, RequestLayer, RequestPlan, Retry, RetryPolicy, StallPolicy, WallClock,
+    AcquirePermit, Backoff, Deadline, Fallback, Hedge, Limits, Permit, PermitPool, PolicyClock,
+    RequestLayer, RequestPlan, RetryPolicy, StallPolicy, WallClock,
 };
 
 /// An endpoint of one provider: a wire bound to a transport.
@@ -116,8 +116,8 @@ impl<W, T> Model<W, T> {
         self
     }
 
-    /// Compose a request [`RequestLayer`] ([`Permits`], [`Deadline`],
-    /// [`Retry`], [`StallPolicy`], [`Hedge`], [`Fallback`], or [`Limits`])
+    /// Compose a request [`RequestLayer`] ([`PermitPool`], [`Deadline`],
+    /// [`RetryPolicy`], [`StallPolicy`], [`Hedge`], [`Fallback`], or [`Limits`])
     /// onto this model without changing its type.
     #[must_use]
     pub fn layer(mut self, layer: impl RequestLayer) -> Self {
