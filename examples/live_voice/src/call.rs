@@ -7,6 +7,7 @@
 //! decoded and handed to the machine of the data channel, which places it
 //! in a reply.
 
+use std::convert::Infallible;
 use std::future::{Future, poll_fn};
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -16,8 +17,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use rig::ProviderError;
 use rig::live::{
-    Answer, CommandId, LiveChannel, LiveControl, LiveEvent, LiveInput, LiveLane, LiveMachine,
-    LiveMedia, ReplyStatus,
+    Answer, CommandId, LiveChannel, LiveControl, LiveEvent, LiveExtension, LiveInput, LiveLane,
+    LiveMachine, LiveMedia, ReplyStatus,
 };
 use rig::rig_webrtc::g711::Law;
 use rig::rig_webrtc::{Audio, Hush, Microphone, Speaker, Udp, WebRtc};
@@ -49,7 +50,11 @@ fn told<M: Machine>(session: &mut LinkSession<M>) -> Vec<M::Event> {
 }
 
 /// Send a control command to a session that goes on.
-fn control<M: Live>(session: &mut LinkSession<M>, now: Duration, cmd: LiveControl) -> Result<()> {
+fn control<M: Live>(
+    session: &mut LinkSession<M>,
+    now: Duration,
+    cmd: LiveControl<M::NativeControl>,
+) -> Result<()> {
     match session.control(now, cmd)? {
         ControlFlow::Continue(_) => Ok(()),
         ControlFlow::Break(()) => bail!("the session is over"),
@@ -134,8 +139,23 @@ where
         .await;
         let (ended, attached) = (turned?.is_break(), matches!(woke, Woke::Sideband));
         let (events, heard) = match woke {
-            Woke::Control => (told(&mut control_session), Vec::new()),
-            Woke::Sideband => (sideband.as_mut().map(told).unwrap_or_default(), Vec::new()),
+            Woke::Control => (
+                told(&mut control_session)
+                    .into_iter()
+                    .map(LiveEvent::into_common)
+                    .collect(),
+                Vec::new(),
+            ),
+            Woke::Sideband => (
+                sideband
+                    .as_mut()
+                    .map(told)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(LiveEvent::into_common)
+                    .collect(),
+                Vec::new(),
+            ),
             Woke::Speaker => (Vec::new(), told(&mut speaker)),
             Woke::Tick | Woke::Mic => (Vec::new(), Vec::new()),
         };
@@ -181,7 +201,7 @@ where
         let events = events.into_iter().map(|event| (attached, event));
         let placed = told(&mut control_session)
             .into_iter()
-            .map(|event| (false, event));
+            .map(|event| (false, event.into_common()));
         for (attached, event) in events.chain(placed) {
             let who = if attached { "sideband " } else { "" };
             match event {
@@ -222,31 +242,19 @@ where
                 } => {
                     println!("{who}tool call {call}: {name} {arguments}");
                     let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                    let result = LiveControl::ToolResult { call, output };
                     // One owner answers: the attached socket when there is one.
                     match (&mut sideband, attached) {
-                        (Some(side), true) => control(side, now, result)?,
-                        (None, false) => control(&mut control_session, now, result)?,
-                        _ => {}
-                    }
-                    quiet_since = None;
-                }
-                LiveEvent::ToolCallBatch { calls, .. } => {
-                    for item in calls {
-                        println!(
-                            "{who}tool call {}: {} {}",
-                            item.call, item.name, item.arguments
-                        );
-                        let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                        let result = LiveControl::ToolResult {
-                            call: item.call,
-                            output,
-                        };
-                        match (&mut sideband, attached) {
-                            (Some(side), true) => control(side, now, result)?,
-                            (None, false) => control(&mut control_session, now, result)?,
-                            _ => {}
+                        (Some(side), true) => {
+                            control(side, now, LiveControl::ToolResult { call, output })?;
                         }
+                        (None, false) => {
+                            control(
+                                &mut control_session,
+                                now,
+                                LiveControl::ToolResult { call, output },
+                            )?;
+                        }
+                        _ => {}
                     }
                     quiet_since = None;
                 }
@@ -284,6 +292,11 @@ pub fn alone(_: Option<&str>) -> Result<Option<LinkSession<Unattached>>> {
 
 /// The machine of a socket that is never opened.
 pub enum Unattached {}
+
+impl LiveExtension for Unattached {
+    type NativeControl = Infallible;
+    type NativeEvent = Infallible;
+}
 
 impl LiveMachine for Unattached {
     fn next_command_id(&self) -> CommandId {

@@ -51,17 +51,24 @@ use crate::link::Close;
 #[cfg(test)]
 use crate::live::encode;
 use crate::live::{
-    Answer, AudioFormat, AudioRoute, BackendEvent, CommandId, CommandIds, ContextChannel,
-    CutSupport, DEFAULT_CLOSE_WAIT, DelegationKind, DelegationTarget, ErrorClass, ErrorMatch,
-    ErrorPolicy, InputTrack, InputTrackState, LiveCapabilities, LiveChannel, LiveControl,
-    LiveError, LiveEvent, LiveInput, LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions,
-    LiveSetup, LiveSideband, LiveSocket, LiveWire, Offer, OutputTokens, RawFrame, Receipt,
-    Receipts, Replies, ReplyBoundary, ReplyEndReason, ReplyStatus, SetupError, SilenceLevel,
-    TrackAt, TranscriptFilter, UtteranceTracker, Utterances, Voice, admit, closed, contains_token,
-    decode, encode_audio_frame, filter_fragment, parse_object, send, send_mic_frame_until,
-    send_typed, text,
+    Answer, AudioFormat, AudioRoute, CommandId, CommandIds, CutSupport, DEFAULT_CLOSE_WAIT,
+    ErrorClass, ErrorMatch, ErrorPolicy, InputTrack, InputTrackState, LiveCapabilities,
+    LiveChannel, LiveControl, LiveError, LiveEvent, LiveExtension, LiveInput, LiveLane, LiveLimits,
+    LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket, LiveWire, Offer,
+    RawFrame, Receipt, Receipts, Replies, ReplyBoundary, ReplyEndReason, ReplyStatus, SetupError,
+    SilenceLevel, TrackAt, TranscriptFilter, UtteranceTracker, Utterances, Voice, admit, closed,
+    contains_token, decode, encode_audio_frame, filter_fragment, parse_object, send,
+    send_mic_frame_until, send_typed, text,
 };
 use crate::session::{Input, Machine, Turn, Tx};
+
+mod types;
+pub use types::{
+    BackendEvent, ClientPermissions, ContextChannel, DecisionItem, DecisionItemId,
+    DecisionItemPart, DecisionItemRole, DecisionSource, Delegation, DelegationTarget,
+    GptLiveControl, GptLiveEvent, OutputTokens, Patch, Permissions, ResponsesBackend, SessionPatch,
+    SessionSnapshot, TransportEvent,
+};
 
 /// Default audio format of a GPT Live WebSocket session: PCM at 24 kHz.
 const DEFAULT_FORMAT: AudioFormat = AudioFormat::PCM_24K;
@@ -166,6 +173,7 @@ struct BackendDelegation {
 /// The GPT Live machine.
 pub struct GptLive<W = LiveSocket> {
     setup: Option<LiveSetup>,
+    config: GptConfig,
     configured_model: String,
     backend_history: Vec<Value>,
     options: LiveOptions,
@@ -210,36 +218,26 @@ impl GptLive {
         AudioFormat::G711A,
     ];
 
-    /// Validate `setup` against OpenAI GPT Live's pre-connect rules.
+    /// Validate `setup` against OpenAI GPT Live's default pre-connect rules.
     ///
     /// # Errors
     /// Returns [`SetupError`] naming the offending field and a scrubbed value.
     pub fn validate(setup: &LiveSetup) -> Result<(), SetupError> {
-        validate_setup(setup)
-    }
-
-    /// Build the prepared startup `session` payload for `setup` on wire `W`
-    /// without opening a connection or including conversation history.
-    ///
-    /// This uses the exact same producer as [`GptLive::new`] (`session.start.session`)
-    /// and [`GptLive::for_call`].
-    ///
-    /// # Errors
-    /// Returns [`SetupError`] when `setup` or `input_format` fails pre-connect
-    /// validation for wire `W`.
-    pub fn startup<W: LiveWire>(
-        setup: &LiveSetup,
-        input_format: AudioFormat,
-    ) -> Result<Value, SetupError> {
-        validate_setup_for_wire::<W>(setup, input_format)?;
-        startup_session::<W>(setup, input_format)
+        validate_setup(setup, &GptConfig::default())
     }
 
     /// A machine for a WebSocket that starts its session with `setup`.
     #[must_use]
     pub fn new(setup: LiveSetup) -> Self {
         let model = setup.model.clone();
-        Self::on_wire(Some(setup), model, Vec::new(), DEFAULT_FORMAT, "c")
+        Self::on_wire(
+            Some(setup),
+            GptConfig::default(),
+            model,
+            Vec::new(),
+            DEFAULT_FORMAT,
+            "c",
+        )
     }
 
     /// Validate `setup` and construct a WebSocket [`GptLive`] machine.
@@ -248,8 +246,9 @@ impl GptLive {
     /// Returns [`SetupError`] when `setup` fails pre-connect validation for a
     /// WebSocket session.
     pub fn try_new(setup: LiveSetup) -> Result<Self, SetupError> {
-        validate_setup_for_wire::<LiveSocket>(&setup, DEFAULT_FORMAT)?;
-        Ok(Self::new(setup))
+        let machine = Self::new(setup);
+        machine.validate_setup()?;
+        Ok(machine)
     }
 
     /// Validate `setup` and construct a WebRTC data-channel [`GptLive`] machine
@@ -257,19 +256,56 @@ impl GptLive {
     /// The machine sends no `session.start`. `heard` is the format the app
     /// decodes the session's track to.
     ///
+    /// To attach GPT Live–specific options (delegation, client data-channel
+    /// permissions, or `store`) to a WebRTC call, configure them on
+    /// [`GptLive::new`] and call [`GptLive::into_call`].
+    ///
     /// # Errors
     /// Returns [`SetupError`] when `setup` fails pre-connect validation.
     pub fn for_call(
         setup: LiveSetup,
         heard: AudioFormat,
     ) -> Result<(GptLive<LiveChannel>, Value), SetupError> {
-        validate_setup_for_wire::<LiveChannel>(&setup, DEFAULT_FORMAT)?;
-        let model = setup.model.clone();
-        let (session, backend_history) = start_with_history::<LiveChannel>(&setup, DEFAULT_FORMAT)?;
-        Ok((
-            GptLive::on_wire(None, model, backend_history, heard, "c"),
-            session,
-        ))
+        Self::new(setup).into_call(heard)
+    }
+
+    /// Convert this configured WebSocket [`GptLive`] machine into a WebRTC
+    /// data-channel machine together with the session object for
+    /// [`OpenAIConfig::live_offer`]. The returned machine sends no
+    /// `session.start` and preserves options, reply boundary, utterances, and
+    /// transcript filters.
+    ///
+    /// # Errors
+    /// Returns [`SetupError`] when the configured setup fails pre-connect
+    /// validation for [`LiveChannel`].
+    pub fn into_call(
+        self,
+        heard: AudioFormat,
+    ) -> Result<(GptLive<LiveChannel>, Value), SetupError> {
+        let setup = self.setup.ok_or_else(|| {
+            SetupError::new(
+                "setup",
+                "missing",
+                "GptLive::into_call requires an unstarted setup",
+            )
+        })?;
+        validate_setup_for_wire::<LiveChannel>(&setup, &self.config, DEFAULT_FORMAT)?;
+        let (session, backend_history) =
+            start_with_history::<LiveChannel>(&setup, &self.config, DEFAULT_FORMAT)?;
+        let mut machine = GptLive::on_wire(
+            None,
+            self.config,
+            self.configured_model,
+            backend_history,
+            heard,
+            "c",
+        );
+        machine.options = self.options;
+        machine.boundary = self.boundary;
+        machine.utterances = self.utterances;
+        machine.input_filter = self.input_filter;
+        machine.output_filter = self.output_filter;
+        Ok((machine, session))
     }
 
     /// Default [`ErrorPolicy`] for OpenAI GPT Live: survives audio rate-limit
@@ -311,19 +347,27 @@ impl GptLive {
     ///
     /// A sideband sends no `session.start` and refuses audio (`LiveMedia::Audio`
     /// and `LiveMedia::Track`). It becomes ready as soon as the socket opens so
-    /// the caller can immediately issue [`LiveControl::Describe`] or other
+    /// the caller can immediately issue [`GptLiveControl::Describe`] or other
     /// control commands. Dropping the sideband closes only the sideband socket;
     /// an explicit [`LiveControl::Close`] sends `session.close`.
     #[must_use]
     pub fn sideband(options: LiveOptions) -> GptLive<LiveSideband> {
-        GptLive::on_wire(None, String::new(), Vec::new(), DEFAULT_FORMAT, "sb")
-            .with_options(options)
+        GptLive::on_wire(
+            None,
+            GptConfig::default(),
+            String::new(),
+            Vec::new(),
+            DEFAULT_FORMAT,
+            "sb",
+        )
+        .with_options(options)
     }
 }
 
 impl<W: LiveWire> GptLive<W> {
     fn on_wire(
         setup: Option<LiveSetup>,
+        config: GptConfig,
         configured_model: String,
         backend_history: Vec<Value>,
         output_format: AudioFormat,
@@ -331,6 +375,7 @@ impl<W: LiveWire> GptLive<W> {
     ) -> Self {
         Self {
             setup,
+            config,
             configured_model,
             backend_history,
             options: GptLive::default_options(),
@@ -356,6 +401,60 @@ impl<W: LiveWire> GptLive<W> {
             closing: None,
             wire: PhantomData,
         }
+    }
+
+    /// Configure where GPT Live delegates work it does not answer directly
+    /// (client, Decisions model, or Responses backend).
+    #[must_use]
+    pub fn with_delegation(mut self, delegation: Delegation) -> Self {
+        self.config.delegation = delegation;
+        self
+    }
+
+    /// Configure WebRTC client data-channel event allowlists (for use with
+    /// [`GptLive::into_call`]).
+    #[must_use]
+    pub fn with_client_permissions(mut self, permissions: ClientPermissions) -> Self {
+        self.config.client = Some(permissions);
+        self
+    }
+
+    /// Configure whether OpenAI may store/record the session (`false` by
+    /// default on the wire).
+    #[must_use]
+    pub fn with_store(mut self, store: bool) -> Self {
+        self.config.store = Some(store);
+        self
+    }
+
+    /// Build the prepared startup `session` payload for this machine's
+    /// configured setup and input audio format on wire `W2`, without opening a
+    /// connection or including conversation history.
+    ///
+    /// # Errors
+    /// Returns [`SetupError`] when the setup or input format fails pre-connect
+    /// validation for wire `W2`.
+    pub fn startup_for<W2: LiveWire>(&self) -> Result<Value, SetupError> {
+        let setup = self.setup.as_ref().ok_or_else(|| {
+            SetupError::new(
+                "setup",
+                "missing",
+                "startup payload is unavailable after the session starts",
+            )
+        })?;
+        let input_format = self.input_track.format();
+        validate_setup_for_wire::<W2>(setup, &self.config, input_format)?;
+        startup_session::<W2>(setup, &self.config, input_format)
+    }
+
+    /// Build the prepared startup `session` payload for this machine's own
+    /// wire `W` without opening a connection or including conversation history.
+    ///
+    /// # Errors
+    /// Returns [`SetupError`] when the setup or input format fails pre-connect
+    /// validation.
+    pub fn startup(&self) -> Result<Value, SetupError> {
+        self.startup_for::<W>()
     }
 
     /// Configure microphone [`InputTrack`] format, pacing, staleness, and
@@ -474,12 +573,18 @@ mod wire;
 use crate::providers::openai::wire::backend::{BackendTerminal, decode_backend_response_event};
 use wire::{
     CommentaryAppend, ContextAppend, DecisionItemDelete, DecodedDecision, FunctionCallOutputCreate,
-    FunctionCallOutputItem, GptLiveFrame, GptLiveSession, MAX_APPEND_TOKENS, MAX_HISTORY_ITEMS,
-    MAX_INSTRUCTION_TOKENS, RawItemCreate, SimpleCommand, TextItem, TextItemCreate, TextPart,
-    context_channel_event, decode_decision_frame, decode_session_snapshot, decode_transport_event,
-    decode_usage_event, encode_decision_item, encode_session_patch, is_size_refusal,
-    parse_size_limit, start_with_history, startup_session, validate_setup, validate_setup_for_wire,
+    FunctionCallOutputItem, GptConfig, GptLiveFrame, GptLiveSession, MAX_APPEND_TOKENS,
+    MAX_HISTORY_ITEMS, MAX_INSTRUCTION_TOKENS, RawItemCreate, SimpleCommand, TextItem,
+    TextItemCreate, TextPart, context_channel_event, decode_decision_frame,
+    decode_session_snapshot, decode_transport_event, decode_usage_event, encode_decision_item,
+    encode_session_patch, is_size_refusal, parse_size_limit, start_with_history, startup_session,
+    validate_setup, validate_setup_for_wire,
 };
+
+impl<W: LiveWire> LiveExtension for GptLive<W> {
+    type NativeControl = GptLiveControl;
+    type NativeEvent = GptLiveEvent;
+}
 
 impl<W: LiveWire> LiveMachine for GptLive<W> {
     fn next_command_id(&self) -> CommandId {
@@ -505,23 +610,10 @@ impl<W: LiveWire> LiveMachine for GptLive<W> {
             AudioRoute::Elsewhere => (CutSupport::None, Vec::new(), Vec::new()),
         };
         LiveCapabilities {
-            delegation: vec![
-                DelegationKind::Client,
-                DelegationKind::Decisions,
-                DelegationKind::Responses,
-            ],
-            context_channels: vec![
-                ContextChannel::Instructions,
-                ContextChannel::Thinking,
-                ContextChannel::Commentary,
-            ],
-            decision_items: true,
             history_at_start: true,
-            history_mid_session: false,
             text_input: true,
             cut,
             language_in_place: false,
-            mute: true,
             input_formats,
             output_formats,
             limits: LiveLimits {
@@ -535,7 +627,7 @@ impl<W: LiveWire> LiveMachine for GptLive<W> {
 
     fn validate_setup(&self) -> Result<(), SetupError> {
         if let Some(setup) = &self.setup {
-            validate_setup_for_wire::<W>(setup, self.input_track.format())?;
+            validate_setup_for_wire::<W>(setup, &self.config, self.input_track.format())?;
         }
         Ok(())
     }
@@ -559,7 +651,7 @@ impl<W: LiveWire> LiveMachine for GptLive<W> {
 
 impl Voice for GptLive {
     fn validate(setup: &LiveSetup) -> Result<(), SetupError> {
-        validate_setup(setup)
+        validate_setup(setup, &GptConfig::default())
     }
 
     fn input_format(&self) -> AudioFormat {
@@ -573,14 +665,14 @@ impl Voice for GptLive {
 
 impl<W: LiveWire> Machine for GptLive<W> {
     type Link = W;
-    type Command = LiveInput;
-    type Event = LiveEvent;
+    type Command = LiveInput<GptLiveControl>;
+    type Event = LiveEvent<GptLiveEvent>;
 
     fn step(
         &mut self,
         now: Duration,
-        input: Input<LiveInput, W>,
-        out: &mut Tx<W, LiveEvent>,
+        input: Input<LiveInput<GptLiveControl>, W>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Turn {
         let frame = match input {
             Input::Frame(_, frame) => frame,
@@ -600,10 +692,10 @@ impl<W: LiveWire> Machine for GptLive<W> {
                 // The setup is the first frame, unless an offer carried it. A
                 // request before the session started is refused.
                 if let Some(setup) = self.setup.take() {
-                    validate_setup_for_wire::<W>(&setup, self.input_track.format())
+                    validate_setup_for_wire::<W>(&setup, &self.config, self.input_track.format())
                         .map_err(|err| ProviderError::request(err.to_string()))?;
                     let (session, backend_history) =
-                        start_with_history::<W>(&setup, self.input_track.format())
+                        start_with_history::<W>(&setup, &self.config, self.input_track.format())
                             .map_err(|err| ProviderError::request(err.to_string()))?;
                     self.backend_history = backend_history;
                     send(out, json!({"type": "session.start", "session": session}))?;
@@ -808,12 +900,12 @@ impl<W: LiveWire> Machine for GptLive<W> {
                         }
                         // A reply that was cut delegates nothing: the next one does.
                         let reply = self.speaking(true, out)?;
-                        out.emit(LiveEvent::Delegated {
+                        out.emit(LiveEvent::Native(GptLiveEvent::Delegated {
                             delegation: call.to_owned(),
                             target,
                             reply: Some(reply),
                             response,
-                        })?;
+                        }))?;
                         if let Some(called) = self.replies.call(reply, (call, ""), String::new())? {
                             out.emit(called)?;
                         }
@@ -825,20 +917,20 @@ impl<W: LiveWire> Machine for GptLive<W> {
                         if self.pending_decisions.len() >= MAX_PENDING_DECISIONS
                             && let Some(evicted) = self.pending_decisions.pop_front()
                         {
-                            out.emit(LiveEvent::DecisionFailed {
+                            out.emit(LiveEvent::Native(GptLiveEvent::DecisionFailed {
                                 delegation: Some(evicted),
                                 error: LiveError::TooManyPendingCommands {
                                     limit: MAX_PENDING_DECISIONS,
                                 },
-                            })?;
+                            }))?;
                         }
                         self.pending_decisions.push_back(call.to_owned());
-                        out.emit(LiveEvent::Delegated {
+                        out.emit(LiveEvent::Native(GptLiveEvent::Delegated {
                             delegation: call.to_owned(),
                             target,
                             reply: self.replies.open(),
                             response,
-                        })?;
+                        }))?;
                     }
                     DelegationTarget::Responses => {
                         if !self
@@ -852,12 +944,12 @@ impl<W: LiveWire> Machine for GptLive<W> {
                                 for cid in evicted.waiting_calls {
                                     let _ = self.replies.take(&cid);
                                 }
-                                out.emit(LiveEvent::DecisionFailed {
+                                out.emit(LiveEvent::Native(GptLiveEvent::DecisionFailed {
                                     delegation: Some(evicted.id),
                                     error: LiveError::TooManyPendingCommands {
                                         limit: MAX_PENDING_DECISIONS,
                                     },
-                                })?;
+                                }))?;
                             }
                             let mut entry = BackendDelegation {
                                 id: call.to_owned(),
@@ -868,20 +960,20 @@ impl<W: LiveWire> Machine for GptLive<W> {
                             }
                             self.pending_backend_delegations.push_back(entry);
                         }
-                        out.emit(LiveEvent::Delegated {
+                        out.emit(LiveEvent::Native(GptLiveEvent::Delegated {
                             delegation: call.to_owned(),
                             target,
                             reply: self.replies.open(),
                             response,
-                        })?;
+                        }))?;
                     }
                     DelegationTarget::Other(_) => {
-                        out.emit(LiveEvent::Delegated {
+                        out.emit(LiveEvent::Native(GptLiveEvent::Delegated {
                             delegation: call.to_owned(),
                             target,
                             reply: self.replies.open(),
                             response,
-                        })?;
+                        }))?;
                     }
                 }
             }
@@ -931,11 +1023,11 @@ impl<W: LiveWire> Machine for GptLive<W> {
                     {
                         entry.response_ids.push(rid.clone());
                     }
-                    out.emit(LiveEvent::Backend {
+                    out.emit(LiveEvent::Native(GptLiveEvent::Backend {
                         delegation: decoded.delegation,
                         response: decoded.response,
                         event: decoded.event,
-                    })?;
+                    }))?;
                     if let Some((call, name, arguments)) = backend_call
                         && !self.is_known_backend_call(&call)
                     {
@@ -986,7 +1078,7 @@ impl<W: LiveWire> Machine for GptLive<W> {
             | "transport.dtmf.send"
             | "transport.failed" => {
                 if let Some(transport) = decode_transport_event(&event) {
-                    out.emit(LiveEvent::Transport(transport))?;
+                    out.emit(LiveEvent::Native(GptLiveEvent::Transport(transport)))?;
                 }
             }
             "info" => {
@@ -996,7 +1088,7 @@ impl<W: LiveWire> Machine for GptLive<W> {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
                 let message = event.message.into_owned();
-                out.emit(LiveEvent::Info { code, message })?;
+                out.emit(LiveEvent::Native(GptLiveEvent::Info { code, message }))?;
             }
             "decision.event" | "decision.completed" | "decision.failed" => {
                 match decode_decision_frame(event.kind.as_str(), &frame) {
@@ -1010,12 +1102,12 @@ impl<W: LiveWire> Machine for GptLive<W> {
                             self.remove_pending_decision(id);
                             self.replies.cancel(id);
                         }
-                        out.emit(LiveEvent::Decided {
+                        out.emit(LiveEvent::Native(GptLiveEvent::Decided {
                             delegation,
                             trigger,
                             source,
                             decision,
-                        })?;
+                        }))?;
                         self.maybe_release_held_reply(out)?;
                     }
                     DecodedDecision::Failed {
@@ -1038,10 +1130,10 @@ impl<W: LiveWire> Machine for GptLive<W> {
                             param,
                             class: ErrorClass::Survivable,
                         };
-                        out.emit(LiveEvent::DecisionFailed {
+                        out.emit(LiveEvent::Native(GptLiveEvent::DecisionFailed {
                             delegation: resolved,
                             error,
-                        })?;
+                        }))?;
                         self.maybe_release_held_reply(out)?;
                     }
                     DecodedDecision::Ignore => {}
@@ -1060,7 +1152,7 @@ impl<W: LiveWire> Machine for GptLive<W> {
                 {
                     out.emit(LiveEvent::Accepted { command, receipt })?;
                 }
-                out.emit(LiveEvent::Muted(true))?;
+                out.emit(LiveEvent::Native(GptLiveEvent::Muted(true)))?;
             }
             "session.unmuted" => {
                 if let Some((command, receipt, _)) =
@@ -1068,7 +1160,7 @@ impl<W: LiveWire> Machine for GptLive<W> {
                 {
                     out.emit(LiveEvent::Accepted { command, receipt })?;
                 }
-                out.emit(LiveEvent::Muted(false))?;
+                out.emit(LiveEvent::Native(GptLiveEvent::Muted(false)))?;
             }
             "session.updated" => {
                 if let Some((command, receipt, _)) = self.take_receipt_if(&event, |k| {
@@ -1077,7 +1169,7 @@ impl<W: LiveWire> Machine for GptLive<W> {
                     out.emit(LiveEvent::Accepted { command, receipt })?;
                 }
                 if let Some(snapshot) = event.session.and_then(decode_session_snapshot) {
-                    out.emit(LiveEvent::Described(snapshot))?;
+                    out.emit(LiveEvent::Native(GptLiveEvent::Described(snapshot)))?;
                 }
             }
             "decision.item.created" | "session.decision_item.created" => {
@@ -1091,7 +1183,10 @@ impl<W: LiveWire> Machine for GptLive<W> {
                     self.take_receipt_if(&event, |k| matches!(k, PendingKind::AddDecisionItem))
                 {
                     out.emit(LiveEvent::Accepted { command, receipt })?;
-                    out.emit(LiveEvent::DecisionItemAdded { command, item })?;
+                    out.emit(LiveEvent::Native(GptLiveEvent::DecisionItemAdded {
+                        command,
+                        item,
+                    }))?;
                 } else if self.options.raw_events {
                     out.emit(LiveEvent::Raw(RawFrame {
                         kind: event.kind.into_owned(),
@@ -1111,7 +1206,10 @@ impl<W: LiveWire> Machine for GptLive<W> {
                 {
                     out.emit(LiveEvent::Accepted { command, receipt })?;
                     let item = wire_item.unwrap_or(tracked);
-                    out.emit(LiveEvent::DecisionItemRemoved { command, item })?;
+                    out.emit(LiveEvent::Native(GptLiveEvent::DecisionItemRemoved {
+                        command,
+                        item,
+                    }))?;
                 } else if self.options.raw_events {
                     out.emit(LiveEvent::Raw(RawFrame {
                         kind: event.kind.into_owned(),
@@ -1141,7 +1239,7 @@ impl<W: LiveWire> Machine for GptLive<W> {
                 };
                 self.fail_all_pending_delegations(&close_err, out)?;
                 if let Some(snapshot) = event.session.and_then(decode_session_snapshot) {
-                    out.emit(LiveEvent::Described(snapshot))?;
+                    out.emit(LiveEvent::Native(GptLiveEvent::Described(snapshot)))?;
                 }
                 // The provider sends no close frame: this side's close ends the link.
                 out.emit(LiveEvent::Ended(reason))?;
@@ -1291,23 +1389,23 @@ impl<W: LiveWire> GptLive<W> {
     fn fail_all_pending_delegations(
         &mut self,
         error: &LiveError,
-        out: &mut Tx<W, LiveEvent>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
         let mut emitted = Vec::new();
         while let Some(id) = self.pending_decisions.pop_front() {
             emitted.push(id.clone());
-            out.emit(LiveEvent::DecisionFailed {
+            out.emit(LiveEvent::Native(GptLiveEvent::DecisionFailed {
                 delegation: Some(id),
                 error: error.clone(),
-            })?;
+            }))?;
         }
         while let Some(entry) = self.pending_backend_delegations.pop_front() {
             if !emitted.iter().any(|seen| seen == &entry.id) {
                 emitted.push(entry.id.clone());
-                out.emit(LiveEvent::DecisionFailed {
+                out.emit(LiveEvent::Native(GptLiveEvent::DecisionFailed {
                     delegation: Some(entry.id),
                     error: error.clone(),
-                })?;
+                }))?;
             }
         }
         self.standalone_backend_calls.clear();
@@ -1316,10 +1414,10 @@ impl<W: LiveWire> GptLive<W> {
             if emitted.iter().any(|seen| seen == &id) {
                 continue;
             }
-            out.emit(LiveEvent::DecisionFailed {
+            out.emit(LiveEvent::Native(GptLiveEvent::DecisionFailed {
                 delegation: Some(id),
                 error: error.clone(),
-            })?;
+            }))?;
         }
         Ok(())
     }
@@ -1362,7 +1460,7 @@ impl<W: LiveWire> GptLive<W> {
 
     fn flush_utterance_on_close(
         &mut self,
-        out: &mut Tx<W, LiveEvent>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
         if let Some(tracker) = self.utterances.as_mut()
             && let Some((text, why)) = tracker.on_session_close()
@@ -1374,7 +1472,11 @@ impl<W: LiveWire> GptLive<W> {
 
     /// The reply the provider speaks in now. With `next`, a reply that was
     /// cut is not it: that one ends here.
-    fn speaking(&mut self, next: bool, out: &mut Tx<W, LiveEvent>) -> Result<u64, ProviderError> {
+    fn speaking(
+        &mut self,
+        next: bool,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
+    ) -> Result<u64, ProviderError> {
         let cut = |reply: &u64| next && self.replies.is_cut(*reply);
         if let Some(cut) = self.replies.open().filter(cut) {
             self.end(cut, ReplyEndReason::Cut, out)?;
@@ -1394,7 +1496,7 @@ impl<W: LiveWire> GptLive<W> {
         &mut self,
         reply: u64,
         why: ReplyEndReason,
-        out: &mut Tx<W, LiveEvent>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
         (
             self.quiet,
@@ -1412,7 +1514,7 @@ impl<W: LiveWire> GptLive<W> {
 
     fn maybe_release_held_reply(
         &mut self,
-        out: &mut Tx<W, LiveEvent>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
         if self.held_for_backend
             && self.pending_backend_delegations.is_empty()
@@ -1431,7 +1533,7 @@ impl<W: LiveWire> GptLive<W> {
     fn hear(
         &mut self,
         data: bytes::Bytes,
-        out: &mut Tx<W, LiveEvent>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
         // A frame of no bytes is neither sound nor silence.
         if data.is_empty() {
@@ -1505,7 +1607,7 @@ impl<W: LiveWire> GptLive<W> {
         &mut self,
         top_client_event_id: Option<&str>,
         raw_error: Option<&serde_json::value::RawValue>,
-        out: &mut Tx<W, LiveEvent>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
         let parsed = parse_provider_error(raw_error);
         let wire_id = top_client_event_id
@@ -1563,10 +1665,10 @@ impl<W: LiveWire> GptLive<W> {
                         }
                         _ => None,
                     };
-                    out.emit(LiveEvent::DecisionFailed {
+                    out.emit(LiveEvent::Native(GptLiveEvent::DecisionFailed {
                         delegation: matched,
                         error: error.clone(),
-                    })?;
+                    }))?;
                     self.maybe_release_held_reply(out)?;
                 }
                 if is_context_too_long && let Some(cmd) = command {
@@ -1590,7 +1692,12 @@ impl<W: LiveWire> GptLive<W> {
         Ok(())
     }
 
-    fn ask(&mut self, now: Duration, input: LiveInput, out: &mut Tx<W, LiveEvent>) -> Turn {
+    fn ask(
+        &mut self,
+        now: Duration,
+        input: LiveInput<GptLiveControl>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
+    ) -> Turn {
         if let Err(refused) = admit(W::AUDIO, self.ready, &input) {
             match input {
                 LiveInput::Control(command, _) => {
@@ -1754,11 +1861,11 @@ impl<W: LiveWire> GptLive<W> {
             }
             LiveInput::Control(
                 command,
-                LiveControl::Context {
+                LiveControl::Native(GptLiveControl::Context {
                     channel,
                     text,
                     about,
-                },
+                }),
             ) => {
                 if about.as_deref().is_some_and(|id| id.trim().is_empty()) {
                     out.emit(LiveEvent::Refused {
@@ -1814,7 +1921,10 @@ impl<W: LiveWire> GptLive<W> {
                     }
                 }
             }
-            LiveInput::Control(command, LiveControl::AddDecisionItem(item)) => {
+            LiveInput::Control(
+                command,
+                LiveControl::Native(GptLiveControl::AddDecisionItem(item)),
+            ) => {
                 if let Err(limit_err) = self
                     .receipts
                     .check_register(command, self.options.receipt_deadline)
@@ -1850,7 +1960,10 @@ impl<W: LiveWire> GptLive<W> {
                 }
                 send(out, payload)?;
             }
-            LiveInput::Control(command, LiveControl::RemoveDecisionItem(item_id)) => {
+            LiveInput::Control(
+                command,
+                LiveControl::Native(GptLiveControl::RemoveDecisionItem(item_id)),
+            ) => {
                 if item_id.trim().is_empty() {
                     out.emit(LiveEvent::Refused {
                         command,
@@ -1884,7 +1997,7 @@ impl<W: LiveWire> GptLive<W> {
                     },
                 )?;
             }
-            LiveInput::Control(command, LiveControl::Mute(muted)) => {
+            LiveInput::Control(command, LiveControl::Native(GptLiveControl::Mute(muted))) => {
                 if let Err(limit_err) = self.receipts.register_with(
                     command,
                     now,
@@ -1910,7 +2023,7 @@ impl<W: LiveWire> GptLive<W> {
                     },
                 )?;
             }
-            LiveInput::Control(command, LiveControl::Update(patch)) => {
+            LiveInput::Control(command, LiveControl::Native(GptLiveControl::Update(patch))) => {
                 if let Err(limit_err) = self
                     .receipts
                     .check_register(command, self.options.receipt_deadline)
@@ -1953,7 +2066,7 @@ impl<W: LiveWire> GptLive<W> {
                     }),
                 )?;
             }
-            LiveInput::Control(command, LiveControl::Describe) => {
+            LiveInput::Control(command, LiveControl::Native(GptLiveControl::Describe)) => {
                 if let Err(limit_err) = self.receipts.register_with(
                     command,
                     now,
@@ -1976,7 +2089,7 @@ impl<W: LiveWire> GptLive<W> {
                     }),
                 )?;
             }
-            LiveInput::Control(command, LiveControl::BackendItem(item)) => {
+            LiveInput::Control(command, LiveControl::Native(GptLiveControl::BackendItem(item))) => {
                 let valid_item = item
                     .as_object()
                     .and_then(|obj| obj.get("type"))
@@ -2023,7 +2136,7 @@ impl<W: LiveWire> GptLive<W> {
                     },
                 )?;
             }
-            LiveInput::Control(command, LiveControl::RunBackend) => {
+            LiveInput::Control(command, LiveControl::Native(GptLiveControl::RunBackend)) => {
                 if let Err(limit_err) = self.receipts.register_with(
                     command,
                     now,
@@ -2044,22 +2157,6 @@ impl<W: LiveWire> GptLive<W> {
                         client_event_id: &wire_id,
                     },
                 )?;
-            }
-            LiveInput::Control(command, LiveControl::SetLanguage(_)) => {
-                out.emit(LiveEvent::Refused {
-                    command,
-                    error: LiveError::Unsupported(
-                        "GPT Live requires a new session to change language",
-                    ),
-                })?;
-            }
-            LiveInput::Control(command, LiveControl::AppendHistory(_)) => {
-                out.emit(LiveEvent::Refused {
-                    command,
-                    error: LiveError::Unsupported(
-                        "GPT Live does not support appending history mid-session",
-                    ),
-                })?;
             }
             LiveInput::Control(_, LiveControl::Close) if self.ready => {
                 if self.closing.is_some() {

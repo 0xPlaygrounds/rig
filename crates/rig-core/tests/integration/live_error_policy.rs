@@ -12,7 +12,7 @@ use rig_core::live::{
     ErrorClass, ErrorMatch, ErrorPolicy, LiveControl, LiveError, LiveEvent, LiveSetup,
 };
 use rig_core::providers::openai::OpenAIConfig;
-use rig_core::providers::openai::gpt_live::GptLive;
+use rig_core::providers::openai::gpt_live::{GptLive, GptLiveEvent};
 use rig_core::session::{Clock as SessionClock, LinkSession};
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
 use rig_tungstenite::TungsteniteClient;
@@ -134,14 +134,14 @@ async fn default_gpt_live_policy_survives_four_classes_and_ends_on_unknown() -> 
     // Check Case 2: decision_failed fails delegation dlg_1 and is survivable.
     ensure!(events.iter().any(|ev| matches!(
         ev,
-        LiveEvent::DecisionFailed {
+        LiveEvent::Native(GptLiveEvent::DecisionFailed {
             delegation: Some(d),
             error: LiveError::Provider {
                 code: Some(c),
                 class: ErrorClass::Survivable,
                 ..
             },
-        } if d == "dlg_1" && c == "decision_failed"
+        }) if d == "dlg_1" && c == "decision_failed"
     )));
     // Check Case 3: invalid_value size refusal carries param = Some("content") and is survivable.
     ensure!(events.iter().any(|ev| matches!(
@@ -227,27 +227,27 @@ async fn default_gpt_live_policy_survives_four_classes_and_ends_on_unknown() -> 
     let failed_pos_1 = fatal_events.iter().position(|ev| {
         matches!(
             ev,
-            LiveEvent::DecisionFailed {
+            LiveEvent::Native(GptLiveEvent::DecisionFailed {
                 delegation: Some(d),
                 error: LiveError::Provider {
                     code: Some(c),
                     class: ErrorClass::EndsSession,
                     ..
                 },
-            } if d == "dlg_open_1" && c == "something_new"
+            }) if d == "dlg_open_1" && c == "something_new"
         )
     });
     let failed_pos_2 = fatal_events.iter().position(|ev| {
         matches!(
             ev,
-            LiveEvent::DecisionFailed {
+            LiveEvent::Native(GptLiveEvent::DecisionFailed {
                 delegation: Some(d),
                 error: LiveError::Provider {
                     code: Some(c),
                     class: ErrorClass::EndsSession,
                     ..
                 },
-            } if d == "dlg_open_2" && c == "something_new"
+            }) if d == "dlg_open_2" && c == "something_new"
         )
     });
     let refused_pending_pos = fatal_events.iter().position(|ev| {
@@ -393,7 +393,7 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
     // 1. Prefix collision: dlg_1 queued before dlg_10; error naming dlg_10 must
     // retire ONLY dlg_10, leaving dlg_1 open for its tool result.
     let mut gpt = GptLive::new(setup());
-    let mut tx = Tx::<LiveSocket, LiveEvent>::default();
+    let mut tx = Tx::<LiveSocket, LiveEvent<GptLiveEvent>>::default();
     let _ = gpt.step(
         Duration::ZERO,
         Input::Frame(
@@ -432,10 +432,10 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
     )?;
     let mut failed_ids = Vec::new();
     while let Some(ev) = tx.take() {
-        if let LiveEvent::DecisionFailed {
+        if let LiveEvent::Native(GptLiveEvent::DecisionFailed {
             delegation: Some(id),
             ..
-        } = ev
+        }) = ev
         {
             failed_ids.push(id);
         }
@@ -535,24 +535,12 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
     while let Some(ev) = rtx.take() {
         rt_events.push(ev);
     }
-    let pos_given = rt_events.iter().position(|ev| {
-        matches!(
-            ev,
-            LiveEvent::DecisionFailed {
-                delegation: Some(d),
-                ..
-            } if d == "c_given"
-        )
-    });
-    let pos_wait = rt_events.iter().position(|ev| {
-        matches!(
-            ev,
-            LiveEvent::DecisionFailed {
-                delegation: Some(d),
-                ..
-            } if d == "c_wait"
-        )
-    });
+    let pos_given = rt_events
+        .iter()
+        .position(|ev| matches!(ev, LiveEvent::ToolCallFailed { call, .. } if call == "c_given"));
+    let pos_wait = rt_events
+        .iter()
+        .position(|ev| matches!(ev, LiveEvent::ToolCallFailed { call, .. } if call == "c_wait"));
     let pos_err = rt_events
         .iter()
         .position(|ev| matches!(ev, LiveEvent::Error(LiveError::Provider { .. })));

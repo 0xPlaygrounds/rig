@@ -345,13 +345,13 @@ impl Replies {
     /// End `reply` with `status` and `why`, or as cut (`ReplyEndReason::Cut`)
     /// if it was cut, and with `retire` its calls. The event of its end, unless
     /// it had ended.
-    pub(crate) fn end(
+    pub(crate) fn end<E>(
         &mut self,
         reply: u64,
         status: ReplyStatus,
         why: ReplyEndReason,
         retire: bool,
-    ) -> Option<LiveEvent> {
+    ) -> Option<LiveEvent<E>> {
         let ended = self.reply(reply)?;
         let (cut, status, why) = match ended.stage {
             Stage::Open => (None, status, why),
@@ -392,12 +392,12 @@ impl Replies {
     /// Note the call `id` of `reply`. Its announcement, if it is to be
     /// announced: an open reply made it, and no kept reply made a call of
     /// that id before.
-    pub(crate) fn call(
+    pub(crate) fn call<E>(
         &mut self,
         reply: u64,
         (id, name): (&str, &str),
         arguments: String,
-    ) -> Result<Option<LiveEvent>, ProviderError> {
+    ) -> Result<Option<LiveEvent<E>>, ProviderError> {
         let known = self.made(id);
         let open = |reply: &&mut Reply| !known && matches!(reply.stage, Stage::Open);
         let Some(made) = self.reply(reply).filter(open) else {

@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use rig::link::socket::Sockets;
-use rig::live::{ContextChannel, LiveControl, LiveEvent};
+use rig::live::LiveEvent;
 use rig::providers::openai::OpenAIConfig;
-use rig::providers::openai::gpt_live::GptLive;
+use rig::providers::openai::gpt_live::{ContextChannel, GptLive, GptLiveControl, GptLiveEvent};
 use rig::rig_tungstenite::TungsteniteClient;
 use rig::session::{Clock, LinkSession};
 
@@ -53,22 +53,23 @@ async fn main() -> Result<()> {
     }
 
     let ControlFlow::Continue(describe_cmd) =
-        sideband.control(clock.now(), LiveControl::Describe)?
+        sideband.native(clock.now(), GptLiveControl::Describe)?
     else {
         bail!("sideband closed before Describe");
     };
-    let ControlFlow::Continue(mute_cmd) = sideband.control(clock.now(), LiveControl::Mute(true))?
+    let ControlFlow::Continue(mute_cmd) =
+        sideband.native(clock.now(), GptLiveControl::Mute(true))?
     else {
         bail!("sideband closed before Mute(true)");
     };
     let ControlFlow::Continue(unmute_cmd) =
-        sideband.control(clock.now(), LiveControl::Mute(false))?
+        sideband.native(clock.now(), GptLiveControl::Mute(false))?
     else {
         bail!("sideband closed before Mute(false)");
     };
-    let ControlFlow::Continue(commentary_cmd) = sideband.control(
+    let ControlFlow::Continue(commentary_cmd) = sideband.native(
         clock.now(),
-        LiveControl::Context {
+        GptLiveControl::Context {
             channel: ContextChannel::Commentary,
             text: "Confirm the caller's mailing address.".into(),
             about: None,
@@ -100,7 +101,7 @@ async fn main() -> Result<()> {
                         commentary_ack = true;
                     }
                 }
-                LiveEvent::Described(snapshot) => {
+                LiveEvent::Native(GptLiveEvent::Described(snapshot)) => {
                     described = true;
                     println!(
                         "attached session snapshot: has_id={} model={:?}",

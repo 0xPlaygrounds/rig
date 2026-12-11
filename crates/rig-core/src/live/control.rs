@@ -1,19 +1,15 @@
 //! Command identities, receipt tracking, error classification, and raw-frame
 //! options for live voice sessions.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-use crate::completion::{Reasoning, ServiceTier, ToolDefinition, Verbosity};
-use crate::message::{ImageDetail, ToolChoice};
-
-use super::{LiveError, OutputTokens, SetupError};
+use super::{LiveError, SetupError};
 
 /// Default timeout waiting for the provider's close acknowledgment after
 /// sending a session close request.
@@ -424,127 +420,6 @@ pub struct RawFrame {
     pub body: String,
 }
 
-/// Provider-level target of a live session delegation.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum DelegationTarget {
-    /// Delegated directly to the client application.
-    Client,
-    /// Delegated to a native Decisions model.
-    Decisions,
-    /// Delegated to a backend Responses model.
-    Responses,
-    /// Any other provider-reported delegation target.
-    Other(String),
-}
-
-impl DelegationTarget {
-    /// Parse a wire delegation target string.
-    #[must_use]
-    pub fn from_wire(raw: &str) -> Self {
-        match raw {
-            "client" => Self::Client,
-            "decisions" => Self::Decisions,
-            "responses" => Self::Responses,
-            other => Self::Other(other.to_owned()),
-        }
-    }
-}
-
-/// Source event that triggered a provider-initiated native decision when no
-/// explicit delegation started it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum DecisionSource {
-    /// Triggered from an input (person) transcript event.
-    InputTranscript {
-        /// Provider event type or id that triggered the decision.
-        event: String,
-    },
-    /// Triggered from an output (assistant) transcript event.
-    OutputTranscript {
-        /// Provider event type or id that triggered the decision.
-        event: String,
-    },
-}
-
-/// Identifier of a decision context item managed by the provider.
-pub type DecisionItemId = String;
-
-/// Role of a [`DecisionItem`] added to decision context.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DecisionItemRole {
-    /// System context or instructions for subsequent decisions.
-    System,
-    /// User / caller context for subsequent decisions.
-    User,
-    /// Assistant context for subsequent decisions.
-    Assistant,
-}
-
-impl DecisionItemRole {
-    /// Wire role name expected by OpenAI GPT Live (`"system"`, `"user"`, `"assistant"`).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::User => "user",
-            Self::Assistant => "assistant",
-        }
-    }
-}
-
-/// One content part inside a [`DecisionItem`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum DecisionItemPart {
-    /// Plain text content.
-    Text(String),
-    /// Image content by URL or data URI with optional detail level.
-    Image {
-        /// Image URL or data URI.
-        url: String,
-        /// Optional vision detail level.
-        detail: Option<ImageDetail>,
-    },
-}
-
-/// A typed context item added to a live session's decision context without
-/// triggering a decision or speech.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DecisionItem {
-    /// Message role for the context item.
-    pub role: DecisionItemRole,
-    /// Ordered text or image parts.
-    pub content: Vec<DecisionItemPart>,
-}
-
-impl DecisionItem {
-    /// Construct a single-text user decision context item.
-    #[must_use]
-    pub fn user(text: impl Into<String>) -> Self {
-        Self {
-            role: DecisionItemRole::User,
-            content: vec![DecisionItemPart::Text(text.into())],
-        }
-    }
-
-    /// Construct a single-text system decision context item.
-    #[must_use]
-    pub fn system(text: impl Into<String>) -> Self {
-        Self {
-            role: DecisionItemRole::System,
-            content: vec![DecisionItemPart::Text(text.into())],
-        }
-    }
-
-    /// Construct a single-text assistant decision context item.
-    #[must_use]
-    pub fn assistant(text: impl Into<String>) -> Self {
-        Self {
-            role: DecisionItemRole::Assistant,
-            content: vec![DecisionItemPart::Text(text.into())],
-        }
-    }
-}
-
 /// Cumulative token usage reported by a live session.
 ///
 /// Every counter is optional so an omitted field remains `None` and is never
@@ -574,52 +449,7 @@ pub struct ContextFill {
     pub ratio: f64,
 }
 
-/// Tri-state patch for nullable session configuration fields in [`SessionPatch`].
-///
-/// Distinct from `Option<Option<T>>`: [`Patch::Keep`] omits the field from the
-/// update payload, [`Patch::Clear`] writes JSON `null`, and [`Patch::Set`]
-/// writes the encoded value.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub enum Patch<T> {
-    /// Leave the provider's current value untouched (omitted on wire).
-    #[default]
-    Keep,
-    /// Explicitly clear the field (`null` on wire).
-    Clear,
-    /// Replace the field with a new value.
-    Set(T),
-}
-
-/// Mid-session patch sent via [`super::LiveControl::Update`].
-///
-/// On OpenAI GPT Live, updates the backend Responses delegation settings (and
-/// optional extra fields).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct SessionPatch {
-    /// Backend instructions patch.
-    pub instructions: Patch<String>,
-    /// Backend tool list patch.
-    pub tools: Patch<Vec<ToolDefinition>>,
-    /// Backend tool choice policy patch.
-    pub tool_choice: Patch<ToolChoice>,
-    /// Backend parallel tool calls patch.
-    pub parallel_tool_calls: Patch<bool>,
-    /// Backend output token cap patch.
-    pub max_output_tokens: Patch<OutputTokens>,
-    /// Backend service tier patch.
-    pub service_tier: Patch<ServiceTier>,
-    /// Backend reasoning patch.
-    pub reasoning: Patch<Reasoning>,
-    /// Backend reasoning summary patch.
-    pub reasoning_summary: Patch<String>,
-    /// Backend verbosity patch.
-    pub verbosity: Patch<Verbosity>,
-    /// Additional JSON object merged into the `session` update payload.
-    pub extra: Option<Value>,
-}
-
-/// Validated BCP-47 language tag (for example `"en"`, `"es"`, `"en-US"`) used
-/// by [`super::LiveControl::SetLanguage`].
+/// Validated BCP-47 language tag (for example `"en"`, `"es"`, `"en-US"`).
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct LanguageTag(String);
@@ -795,98 +625,6 @@ impl TryFrom<String> for LanguageTag {
     fn try_from(value: String) -> Result<Self, Self::Error> {
         Self::new(value)
     }
-}
-
-/// Decoded telephony/transport event received on a live session
-/// ([`super::LiveEvent::Transport`]).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum TransportEvent {
-    /// Outbound or inbound call is ringing (`transport.ringing`).
-    Ringing {
-        /// Provider call identifier, when reported.
-        call_id: Option<String>,
-    },
-    /// Call was answered (`transport.answered`).
-    Answered {
-        /// Provider call identifier, when reported.
-        call_id: Option<String>,
-    },
-    /// DTMF tone received from the remote caller (`transport.dtmf.received`).
-    DtmfReceived {
-        /// DTMF digit (`"0"`–`"9"`, `"*"`, `"#"`, `"A"`–`"D"`).
-        digit: String,
-        /// Tone duration in milliseconds, when reported.
-        duration_ms: Option<u64>,
-    },
-    /// DTMF tone sent toward the remote peer (`transport.dtmf.send`).
-    DtmfSend {
-        /// DTMF digit.
-        digit: String,
-        /// Tone duration in milliseconds, when reported.
-        duration_ms: Option<u64>,
-    },
-    /// Transport-level failure reported by the provider (`transport.failed`).
-    Failed {
-        /// Provider error code, when reported.
-        code: Option<String>,
-        /// Human-readable failure description.
-        message: String,
-    },
-}
-
-/// Decoded Responses backend stream event received inside a live session
-/// (`response.event` -> [`super::LiveEvent::Backend`]).
-#[derive(Clone, Debug, PartialEq)]
-pub enum BackendEvent {
-    /// Backend response lifecycle event (`response.created`,
-    /// `response.in_progress`, `response.completed`, `response.failed`,
-    /// `response.incomplete`).
-    Lifecycle {
-        /// Responses event type (for example `"response.completed"`).
-        kind: String,
-        /// Resolved response status string, when reported.
-        status: Option<String>,
-        /// Error description on failure, when reported.
-        error: Option<String>,
-    },
-    /// Incremental text output delta from the backend response.
-    TextDelta(String),
-    /// Incremental reasoning text or summary delta from the backend response.
-    ReasoningDelta(String),
-    /// Completed backend tool call (also emitted as [`super::LiveEvent::ToolCall`]).
-    ToolCall {
-        /// Tool call identifier (`call_id`).
-        call: String,
-        /// Tool name.
-        name: String,
-        /// JSON arguments string.
-        arguments: String,
-    },
-    /// Any other recognized Responses stream event (`kind` + payload).
-    Other {
-        /// Responses event type.
-        kind: String,
-        /// Event payload JSON.
-        payload: Value,
-    },
-}
-
-/// Snapshot of a live session's resolved configuration reported by
-/// [`super::LiveEvent::Described`].
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct SessionSnapshot {
-    /// Provider session id, when reported.
-    pub id: Option<String>,
-    /// Resolved session model id, when reported.
-    pub model: Option<String>,
-    /// Resolved session instructions, when reported.
-    pub instructions: Option<String>,
-    /// Provider session status string (for example `"active"` or `"closed"`).
-    pub status: Option<String>,
-    /// Whether input audio is currently muted, when reported.
-    pub muted: Option<bool>,
-    /// Any additional provider fields not mapped to typed fields above.
-    pub extra: BTreeMap<String, Value>,
 }
 
 /// Split `text` into ordered chunks of at most `max_bytes` UTF-8 bytes each,

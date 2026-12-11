@@ -61,7 +61,10 @@ async fn run_boundary_script(
     boundary: ReplyBoundary,
     frames: Vec<Value>,
     answer_delegation: bool,
-) -> Result<(Vec<LiveEvent>, bool)> {
+) -> Result<(
+    Vec<LiveEvent<rig_core::providers::openai::gpt_live::GptLiveEvent>>,
+    bool,
+)> {
     let mut server_frames = vec![json!({
         "type": "session.started",
         "session": {"id": "live_p14", "model": "gpt-live-1"}

@@ -220,7 +220,7 @@ fn a_cut_reply_also_ends_when_the_provider_speaks_after_it_heard_the_person() {
             ],
             "{words_first}"
         );
-        let words = |event: &LiveEvent| match event {
+        let words = |event: &LiveEvent<GptLiveEvent>| match event {
             LiveEvent::Said { reply, text } => Some((*reply, text.clone())),
             _ => None,
         };
@@ -244,14 +244,14 @@ fn a_cut_reply_also_ends_when_the_provider_speaks_after_it_heard_the_person() {
 
 #[test]
 fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
-    use crate::live::DelegationTarget;
-
     let created = |made: &str| json!({"type": "session.delegation.created", "delegation": {"id": made, "target": "client"}});
-    let delegated = |reply, id: &str| LiveEvent::Delegated {
-        delegation: id.into(),
-        target: DelegationTarget::Client,
-        reply: Some(reply),
-        response: None,
+    let delegated = |reply, id: &str| {
+        LiveEvent::Native(GptLiveEvent::Delegated {
+            delegation: id.into(),
+            target: DelegationTarget::Client,
+            reply: Some(reply),
+            response: None,
+        })
     };
     let call = |reply, id: &str| LiveEvent::ToolCall {
         reply,
@@ -355,8 +355,6 @@ fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
 
 #[test]
 fn a_delegation_is_a_tool_call_answered_once_as_commentary() {
-    use crate::live::DelegationTarget;
-
     let mut bench = ready();
     let result = |call: &str| LiveControl::ToolResult {
         call: call.into(),
@@ -374,12 +372,12 @@ fn a_delegation_is_a_tool_call_answered_once_as_commentary() {
     );
     let created = json!({"type": "session.delegation.created", "delegation": {"id": "d1", "target": "client"}});
     bench.read([created]);
-    let delegated = LiveEvent::Delegated {
+    let delegated = LiveEvent::Native(GptLiveEvent::Delegated {
         delegation: "d1".into(),
         target: DelegationTarget::Client,
         reply: Some(1),
         response: None,
-    };
+    });
     let call = LiveEvent::ToolCall {
         reply: 1,
         call: "d1".into(),
@@ -647,19 +645,18 @@ fn a_second_start_a_format_of_no_rate_and_a_frame_of_no_bytes_change_nothing() {
     });
     bench.read([json!({"type": "session.output_audio.delta", "delta": ""})]);
     let told = bench.told();
-    let ends = |event: &LiveEvent| matches!(event, LiveEvent::ReplyEnded { .. });
+    let ends = |event: &LiveEvent<GptLiveEvent>| matches!(event, LiveEvent::ReplyEnded { .. });
     assert!(!told.iter().any(ends), "{told:?}");
     // A zero sample rate cannot construct a valid AudioFormat.
     assert_eq!(AudioFormat::try_pcm16(0), None);
 }
 
 /// P-L1 & P-L27: startup payloads for every delegation mode match between
-/// `GptLive::startup`, WebSocket `session.start.session`, and WebRTC `for_call`.
+/// `GptLive::startup`, WebSocket `session.start.session`, and WebRTC `into_call`.
 #[test]
 fn startup_payload_and_delegation_modes_agree_across_wires() {
     use crate::completion::{Effort, Reasoning, ServiceTier, Verbosity};
     use crate::decision::{ChoiceOption, Question};
-    use crate::live::{Delegation, OutputTokens, ResponsesBackend};
     use crate::message::ToolChoice;
     use crate::providers::openai::GPT_LIVE_1_1;
 
@@ -673,18 +670,18 @@ fn startup_payload_and_delegation_modes_agree_across_wires() {
         }),
     );
 
+    let decisions_delegation = Delegation::Decisions {
+        model: "gpt-6-luna".into(),
+        questions: vec![Question::choice(
+            Some("helper".into()),
+            "Route the request.",
+            vec![ChoiceOption::new("LIGHT"), ChoiceOption::new("HEAVY")],
+        )],
+    };
     let decisions_setup = LiveSetup {
         model: GPT_LIVE_1_1.into(),
         instructions: "Be concise.".into(),
         voice: Some("marin".into()),
-        delegation: Delegation::Decisions {
-            model: "gpt-6-luna".into(),
-            questions: vec![Question::choice(
-                Some("helper".into()),
-                "Route the request.",
-                vec![ChoiceOption::new("LIGHT"), ChoiceOption::new("HEAVY")],
-            )],
-        },
         ..LiveSetup::default()
     };
 
@@ -699,38 +696,53 @@ fn startup_payload_and_delegation_modes_agree_across_wires() {
     backend.reasoning = Some(Reasoning::Effort(Effort::Low));
     backend.reasoning_summary = Some("auto".into());
     backend.verbosity = Some(Verbosity::Low);
+    let responses_delegation = Delegation::responses(backend);
     let responses_setup = LiveSetup {
         model: GPT_LIVE_1_1.into(),
         instructions: "Speak naturally.".into(),
-        delegation: Delegation::responses(backend),
         ..LiveSetup::default()
     };
 
     let client_setup = LiveSetup {
         model: GPT_LIVE_1_1.into(),
         instructions: "Delegate tool calls.".into(),
-        delegation: Delegation::Client,
         ..LiveSetup::default()
     };
 
     let none_setup = LiveSetup {
         model: GPT_LIVE_1_1.into(),
         instructions: "Answer directly.".into(),
-        delegation: Delegation::None,
         ..LiveSetup::default()
     };
 
-    for (label, case, expected_type) in [
-        ("auto_with_tools", setup(true), Some("client")),
-        ("auto_without_tools", setup(false), None),
-        ("none", none_setup, None),
-        ("client", client_setup, Some("client")),
-        ("decisions", decisions_setup.clone(), Some("decisions")),
-        ("responses", responses_setup.clone(), Some("responses")),
+    for (label, case, delegation, expected_type) in [
+        (
+            "auto_with_tools",
+            setup(true),
+            Delegation::Auto,
+            Some("client"),
+        ),
+        ("auto_without_tools", setup(false), Delegation::Auto, None),
+        ("none", none_setup, Delegation::None, None),
+        ("client", client_setup, Delegation::Client, Some("client")),
+        (
+            "decisions",
+            decisions_setup.clone(),
+            decisions_delegation.clone(),
+            Some("decisions"),
+        ),
+        (
+            "responses",
+            responses_setup.clone(),
+            responses_delegation.clone(),
+            Some("responses"),
+        ),
     ] {
-        let ws_startup = GptLive::startup::<LiveSocket>(&case, DEFAULT_FORMAT)
+        let machine = GptLive::new(case.clone()).with_delegation(delegation.clone());
+        let ws_startup = machine
+            .startup()
             .unwrap_or_else(|e| panic!("{label} ws startup: {e}"));
-        let bench = Bench::open(GptLive::new(case.clone()));
+        let bench = Bench::open(GptLive::new(case.clone()).with_delegation(delegation.clone()));
         let sent = bench.sent();
         let ws_session = sent
             .first()
@@ -739,7 +751,7 @@ fn startup_payload_and_delegation_modes_agree_across_wires() {
             .unwrap_or_default();
         assert_eq!(
             ws_startup, ws_session,
-            "{label}: GptLive::startup::<LiveSocket> must equal session.start.session"
+            "{label}: GptLive::startup must equal session.start.session"
         );
         assert_eq!(
             ws_session
@@ -749,18 +761,23 @@ fn startup_payload_and_delegation_modes_agree_across_wires() {
             "{label}: delegation.type mismatch: {ws_session}"
         );
 
-        let call_startup = GptLive::startup::<LiveChannel>(&case, DEFAULT_FORMAT)
+        let call_startup = machine
+            .startup_for::<LiveChannel>()
             .unwrap_or_else(|e| panic!("{label} call startup: {e}"));
-        let (_, call_session) = GptLive::for_call(case, AudioFormat::PCM_8K)
-            .unwrap_or_else(|e| panic!("{label} for_call: {e}"));
+        let (_, call_session) = GptLive::new(case)
+            .with_delegation(delegation)
+            .into_call(AudioFormat::PCM_8K)
+            .unwrap_or_else(|e| panic!("{label} into_call: {e}"));
         assert_eq!(
             call_startup, call_session,
-            "{label}: GptLive::startup::<LiveChannel> must equal for_call session"
+            "{label}: GptLive::startup_for::<LiveChannel> must equal into_call session"
         );
     }
 
     // Independently verify nested Decisions and Responses wire shapes.
-    let decisions_wire = GptLive::startup::<LiveSocket>(&decisions_setup, DEFAULT_FORMAT)
+    let decisions_wire = GptLive::new(decisions_setup)
+        .with_delegation(decisions_delegation)
+        .startup()
         .unwrap_or_else(|e| panic!("decisions wire: {e}"));
     assert_eq!(
         decisions_wire.get("delegation"),
@@ -776,7 +793,9 @@ fn startup_payload_and_delegation_modes_agree_across_wires() {
         }))
     );
 
-    let responses_wire = GptLive::startup::<LiveSocket>(&responses_setup, DEFAULT_FORMAT)
+    let responses_wire = GptLive::new(responses_setup)
+        .with_delegation(responses_delegation)
+        .startup()
         .unwrap_or_else(|e| panic!("responses wire: {e}"));
     assert_eq!(
         responses_wire.pointer("/delegation/model"),
@@ -820,10 +839,11 @@ fn startup_payload_and_delegation_modes_agree_across_wires() {
         model: GPT_LIVE_1_1.into(),
         instructions: "Answer directly.".into(),
         tools: vec![save_tool],
-        delegation: Delegation::None,
         ..LiveSetup::default()
     };
-    let err = GptLive::validate(&conflicting_none)
+    let err = GptLive::new(conflicting_none)
+        .with_delegation(Delegation::None)
+        .validate_setup()
         .err()
         .unwrap_or_else(|| panic!("expected tools conflict SetupError"));
     assert_eq!(err.field, "tools");
@@ -831,16 +851,14 @@ fn startup_payload_and_delegation_modes_agree_across_wires() {
 
 /// P-L9: startup history is written in order to `session.start.session.input`
 /// without triggering a reply; `GptLive::startup` omits conversation history;
-/// backend history items go via `response.item.create` after `session.started`;
-/// mid-session `AppendHistory` is refused with `Unsupported`.
+/// backend history items go via `response.item.create` after `session.started`.
 #[test]
-fn seeded_history_at_start_and_mid_session_append_refusal() {
-    use crate::live::{Delegation, HistoryItem, ResponsesBackend};
+fn seeded_history_at_start_and_backend_items() {
+    use crate::live::HistoryItem;
 
     let seeded = LiveSetup {
         model: crate::providers::openai::GPT_LIVE_1_1.into(),
         instructions: "Be helpful.".into(),
-        delegation: Delegation::responses(ResponsesBackend::new("gpt-6.2-sol")),
         history: vec![
             HistoryItem::Person("My name is Sam Rivera.".into()),
             HistoryItem::Assistant("Thank you, Sam. What is your address?".into()),
@@ -854,16 +872,18 @@ fn seeded_history_at_start_and_mid_session_append_refusal() {
         ..LiveSetup::default()
     };
 
+    let machine = GptLive::new(seeded)
+        .with_delegation(Delegation::responses(ResponsesBackend::new("gpt-6.2-sol")));
+
     // Inspection startup payload holds NO conversation history (L27).
-    let inspection = GptLive::startup::<LiveSocket>(&seeded, DEFAULT_FORMAT)
-        .unwrap_or_else(|e| panic!("startup: {e}"));
+    let inspection = machine.startup().unwrap_or_else(|e| panic!("startup: {e}"));
     assert!(
         inspection.get("input").is_none(),
         "GptLive::startup must not carry conversation history: {inspection}"
     );
 
     // WebSocket session.start carries frontend history in `session.input` in order.
-    let mut bench = Bench::open(GptLive::new(seeded));
+    let mut bench = Bench::open(machine);
     let sent = bench.sent();
     let start = sent.first().unwrap_or_else(|| panic!("session.start"));
     assert_eq!(
@@ -896,21 +916,6 @@ fn seeded_history_at_start_and_mid_session_append_refusal() {
             }
         }))
     );
-
-    // Mid-session history append is refused with Unsupported.
-    let _ = bench.told();
-    let cmd = bench.control(LiveControl::AppendHistory(vec![HistoryItem::Person(
-        "late turn".into(),
-    )]));
-    assert_eq!(
-        bench.told(),
-        [LiveEvent::Refused {
-            command: cmd,
-            error: LiveError::Unsupported(
-                "GPT Live does not support appending history mid-session",
-            ),
-        }]
-    );
 }
 
 /// P-L19 & P-L20 & P-L24: client permissions (`All` and `Only`), opt-in
@@ -918,42 +923,46 @@ fn seeded_history_at_start_and_mid_session_append_refusal() {
 /// named and custom `VoiceId`, and configured-model fallback on `Ready`.
 #[test]
 fn client_permissions_store_default_and_voice_identities() {
-    use crate::live::{ClientPermissions, Permissions, VoiceId};
+    use crate::live::VoiceId;
     use crate::providers::openai::{GPT_LIVE_1, GPT_LIVE_1_1};
 
     assert_eq!(GPT_LIVE_1, "gpt-live-1");
     assert_eq!(GPT_LIVE_1_1, "gpt-live-1.1");
 
     // store: None -> false; Some(true) -> true; Some(false) -> false.
-    let default_store = GptLive::startup::<LiveSocket>(&setup(false), DEFAULT_FORMAT)
+    let default_store = GptLive::new(setup(false))
+        .startup()
         .unwrap_or_else(|e| panic!("startup: {e}"));
     assert_eq!(default_store.get("store"), Some(&json!(false)));
 
-    let mut store_true = setup(false);
-    store_true.store = Some(true);
-    let session_true = GptLive::startup::<LiveSocket>(&store_true, DEFAULT_FORMAT)
+    let session_true = GptLive::new(setup(false))
+        .with_store(true)
+        .startup()
         .unwrap_or_else(|e| panic!("startup: {e}"));
     assert_eq!(session_true.get("store"), Some(&json!(true)));
 
-    let mut store_false = setup(false);
-    store_false.store = Some(false);
-    let session_false = GptLive::startup::<LiveSocket>(&store_false, DEFAULT_FORMAT)
+    let session_false = GptLive::new(setup(false))
+        .with_store(false)
+        .startup()
         .unwrap_or_else(|e| panic!("startup: {e}"));
     assert_eq!(session_false.get("store"), Some(&json!(false)));
 
-    // ClientPermissions on WebRTC for_call (`Only` and `All`), refused on LiveSocket.
-    let mut restricted = setup(false);
-    restricted.client = Some(ClientPermissions {
+    // ClientPermissions on WebRTC into_call (`Only` and `All`), refused on LiveSocket.
+    let restricted_perms = ClientPermissions {
         send: Permissions::Only(vec!["session.input_audio.append".into()]),
         receive: Permissions::Only(vec!["session.output_transcript.delta".into()]),
-    });
+    };
     assert_eq!(
-        GptLive::startup::<LiveSocket>(&restricted, DEFAULT_FORMAT)
+        GptLive::new(setup(false))
+            .with_client_permissions(restricted_perms.clone())
+            .startup()
             .err()
             .map(|e| e.field),
         Some("client")
     );
-    let (_, offer_session) = GptLive::for_call(restricted, AudioFormat::PCM_8K)
+    let (_, offer_session) = GptLive::new(setup(false))
+        .with_client_permissions(restricted_perms)
+        .into_call(AudioFormat::PCM_8K)
         .unwrap_or_else(|e| panic!("valid offer: {e}"));
     assert_eq!(
         offer_session.pointer("/client/data_channel"),
@@ -963,9 +972,9 @@ fn client_permissions_store_default_and_voice_identities() {
         }))
     );
 
-    let mut all_perms = setup(false);
-    all_perms.client = Some(ClientPermissions::default());
-    let (_, all_session) = GptLive::for_call(all_perms, AudioFormat::PCM_8K)
+    let (_, all_session) = GptLive::new(setup(false))
+        .with_client_permissions(ClientPermissions::default())
+        .into_call(AudioFormat::PCM_8K)
         .unwrap_or_else(|e| panic!("valid offer: {e}"));
     assert_eq!(
         all_session.pointer("/client/data_channel"),
@@ -979,7 +988,8 @@ fn client_permissions_store_default_and_voice_identities() {
     let mut custom_voice = setup(false);
     custom_voice.model = GPT_LIVE_1_1.into();
     custom_voice.voice = Some(VoiceId::custom("voice_custom_42"));
-    let custom_session = GptLive::startup::<LiveSocket>(&custom_voice, DEFAULT_FORMAT)
+    let custom_session = GptLive::new(custom_voice.clone())
+        .startup()
         .unwrap_or_else(|e| panic!("custom voice startup: {e}"));
     assert_eq!(
         custom_session.pointer("/audio/output/voice"),
@@ -1009,7 +1019,7 @@ fn pre_connect_validation_refuses_bad_setups_without_dialing() {
     use crate::driver::{Exchange, Opening, Transport};
     use crate::error::ProviderError;
     use crate::http_client::{NoBody, Request};
-    use crate::live::{HistoryItem, LiveLane, LiveSocket, OutputTokens, VoiceId};
+    use crate::live::{HistoryItem, LiveLane, LiveSocket, VoiceId};
     use crate::session::LinkSession;
 
     // OutputTokens below minimum is refused at construction.
@@ -1103,16 +1113,16 @@ fn pre_connect_validation_refuses_bad_setups_without_dialing() {
 fn setup_validation_blocks_fail_open_extra_bypass_and_secret_leaks() {
     use crate::completion::Reasoning;
     use crate::decision::{ChoiceOption, Question};
-    use crate::live::{Delegation, HistoryItem, ResponsesBackend, VoiceId};
+    use crate::live::{HistoryItem, VoiceId};
     use crate::message::ToolChoice;
 
-    // 1. GptLive::for_call refuses invalid setups instead of falling back to `{}`.
+    // 1. GptLive::into_call refuses invalid setups instead of falling back to `{}`.
     let mut budget_backend = ResponsesBackend::new("gpt-5");
     budget_backend.reasoning = Some(Reasoning::Budget { tokens: 1024 });
-    let mut bad_call = setup(false);
-    bad_call.delegation = Delegation::responses(budget_backend);
     assert_eq!(
-        GptLive::for_call(bad_call, AudioFormat::PCM_8K)
+        GptLive::new(setup(false))
+            .with_delegation(Delegation::responses(budget_backend))
+            .into_call(AudioFormat::PCM_8K)
             .err()
             .map(|e| e.field),
         Some("delegation.reasoning")
@@ -1129,9 +1139,10 @@ fn setup_validation_blocks_fail_open_extra_bypass_and_secret_leaks() {
         ("model", json!({"model": "other"})),
     ] {
         let mut s = setup(false);
-        s.store = Some(false);
         s.extra = Some(payload);
-        let err = GptLive::for_call(s, AudioFormat::PCM_8K)
+        let err = GptLive::new(s)
+            .with_store(false)
+            .into_call(AudioFormat::PCM_8K)
             .err()
             .unwrap_or_else(|| panic!("expected extra collision error for {field}"));
         assert_eq!(err.field, "extra");
@@ -1140,16 +1151,17 @@ fn setup_validation_blocks_fail_open_extra_bypass_and_secret_leaks() {
 
     let mut bad_backend_extra = ResponsesBackend::new("gpt-5");
     bad_backend_extra.extra = Some(json!({"max_output_tokens": 1}));
-    let mut s_backend = setup(false);
-    s_backend.delegation = Delegation::responses(bad_backend_extra);
     assert_eq!(
-        GptLive::validate(&s_backend).err().map(|e| e.field),
+        GptLive::new(setup(false))
+            .with_delegation(Delegation::responses(bad_backend_extra))
+            .validate_setup()
+            .err()
+            .map(|e| e.field),
         Some("delegation.extra")
     );
 
     // 3. Duplicate Decisions question IDs are rejected.
-    let mut dup_decisions = setup(false);
-    dup_decisions.delegation = Delegation::Decisions {
+    let dup_delegation = Delegation::Decisions {
         model: "gpt-6-luna".into(),
         questions: vec![
             Question::choice(
@@ -1165,7 +1177,11 @@ fn setup_validation_blocks_fail_open_extra_bypass_and_secret_leaks() {
         ],
     };
     assert_eq!(
-        GptLive::validate(&dup_decisions).err().map(|e| e.field),
+        GptLive::new(setup(false))
+            .with_delegation(dup_delegation)
+            .validate_setup()
+            .err()
+            .map(|e| e.field),
         Some("delegation.questions")
     );
 
@@ -1174,10 +1190,12 @@ fn setup_validation_blocks_fail_open_extra_bypass_and_secret_leaks() {
     missing_choice.tool_choice = Some(ToolChoice::Specific {
         function_names: vec!["ghost".try_into().unwrap_or_else(|e| panic!("{e}"))],
     });
-    let mut s_choice = setup(false);
-    s_choice.delegation = Delegation::responses(missing_choice);
     assert_eq!(
-        GptLive::validate(&s_choice).err().map(|e| e.field),
+        GptLive::new(setup(false))
+            .with_delegation(Delegation::responses(missing_choice))
+            .validate_setup()
+            .err()
+            .map(|e| e.field),
         Some("delegation.tool_choice")
     );
 
@@ -1194,15 +1212,17 @@ fn setup_validation_blocks_fail_open_extra_bypass_and_secret_leaks() {
 
     // 5. Backend history requires object with non-empty `type` and counts toward MAX_HISTORY_ITEMS.
     let mut null_backend_hist = setup(false);
-    null_backend_hist.delegation = Delegation::responses(ResponsesBackend::new("gpt-5"));
     null_backend_hist.history = vec![HistoryItem::Backend(Value::Null)];
     assert_eq!(
-        GptLive::validate(&null_backend_hist).err().map(|e| e.field),
+        GptLive::new(null_backend_hist)
+            .with_delegation(Delegation::responses(ResponsesBackend::new("gpt-5")))
+            .validate_setup()
+            .err()
+            .map(|e| e.field),
         Some("history")
     );
 
     let mut huge_backend_hist = setup(false);
-    huge_backend_hist.delegation = Delegation::responses(ResponsesBackend::new("gpt-5"));
     huge_backend_hist.history = (0..=128)
         .map(|i| {
             HistoryItem::Backend(
@@ -1211,15 +1231,23 @@ fn setup_validation_blocks_fail_open_extra_bypass_and_secret_leaks() {
         })
         .collect();
     assert_eq!(
-        GptLive::validate(&huge_backend_hist).err().map(|e| e.field),
+        GptLive::new(huge_backend_hist)
+            .with_delegation(Delegation::responses(ResponsesBackend::new("gpt-5")))
+            .validate_setup()
+            .err()
+            .map(|e| e.field),
         Some("history")
     );
 
     // 6. Socket startup rejects unsupported PCM_8K format.
     assert_eq!(
-        GptLive::startup::<LiveSocket>(&setup(false), AudioFormat::PCM_8K)
-            .err()
-            .map(|e| e.field),
+        wire::validate_setup_for_wire::<LiveSocket>(
+            &setup(false),
+            &wire::GptConfig::default(),
+            AudioFormat::PCM_8K,
+        )
+        .err()
+        .map(|e| e.field),
         Some("audio.format")
     );
 
@@ -1244,10 +1272,7 @@ fn setup_validation_blocks_fail_open_extra_bypass_and_secret_leaks() {
 /// `DecisionFailed -> Described -> Ended` close ordering.
 #[test]
 fn live_controls_monster_barring_regressions() {
-    use crate::live::{
-        ContextChannel, DecisionItem, DecisionItemPart, DecisionItemRole, LiveOptions, Patch,
-        SessionPatch,
-    };
+    use crate::live::LiveOptions;
     use crate::message::ToolChoice;
 
     // 1. parse_size_limit distinguishes observed count from explicit bound.
@@ -1296,17 +1321,17 @@ fn live_controls_monster_barring_regressions() {
     assert!(
         !told
             .iter()
-            .any(|ev| matches!(ev, LiveEvent::Decided { .. })),
+            .any(|ev| matches!(ev, LiveEvent::Native(GptLiveEvent::Decided { .. }))),
         "decision.created must not emit Decided: {told:?}"
     );
     assert!(told.iter().any(|ev| matches!(
         ev,
-        LiveEvent::DecisionFailed { delegation: Some(d), error: LiveError::Provider { code: Some(c), .. } }
+        LiveEvent::Native(GptLiveEvent::DecisionFailed { delegation: Some(d), error: LiveError::Provider { code: Some(c), .. } })
             if d == "d_bad" && c == "decode_error"
     )));
     assert!(told.iter().any(|ev| matches!(
         ev,
-        LiveEvent::DecisionFailed { delegation: Some(d), .. } if d == "d_top"
+        LiveEvent::Native(GptLiveEvent::DecisionFailed { delegation: Some(d), .. }) if d == "d_top"
     )));
     assert!(
         told.iter()
@@ -1326,10 +1351,10 @@ fn live_controls_monster_barring_regressions() {
     let told = bench.told();
     assert!(told.iter().any(|ev| matches!(
         ev,
-        LiveEvent::DecisionFailed {
+        LiveEvent::Native(GptLiveEvent::DecisionFailed {
             delegation: None,
             ..
-        }
+        })
     )));
     // Neither dec_1 nor cli_1 was settled by the ambiguous error; closing fails both.
     bench.read([json!({
@@ -1340,15 +1365,15 @@ fn live_controls_monster_barring_regressions() {
     let close_events = bench.told();
     let d_idx = close_events
         .iter()
-        .position(|ev| matches!(ev, LiveEvent::DecisionFailed { delegation: Some(d), .. } if d == "dec_1"))
+        .position(|ev| matches!(ev, LiveEvent::Native(GptLiveEvent::DecisionFailed { delegation: Some(d), .. }) if d == "dec_1"))
         .expect("dec_1 failed on close");
     let c_idx = close_events
         .iter()
-        .position(|ev| matches!(ev, LiveEvent::DecisionFailed { delegation: Some(d), .. } if d == "cli_1"))
+        .position(|ev| matches!(ev, LiveEvent::Native(GptLiveEvent::DecisionFailed { delegation: Some(d), .. }) if d == "cli_1"))
         .expect("cli_1 failed on close");
     let desc_idx = close_events
         .iter()
-        .position(|ev| matches!(ev, LiveEvent::Described(s) if s.id.as_deref() == Some("s_end")))
+        .position(|ev| matches!(ev, LiveEvent::Native(GptLiveEvent::Described(s)) if s.id.as_deref() == Some("s_end")))
         .expect("Described emitted on close");
     let end_idx = close_events
         .iter()
@@ -1370,16 +1395,16 @@ fn live_controls_monster_barring_regressions() {
     let told = bench.told();
     assert!(told.iter().any(|ev| matches!(
         ev,
-        LiveEvent::DecisionFailed {
+        LiveEvent::Native(GptLiveEvent::DecisionFailed {
             delegation: Some(id),
             error: LiveError::TooManyPendingCommands { limit },
-        } if id == "d_0" && *limit == MAX_PENDING_DECISIONS
+        }) if id == "d_0" && *limit == MAX_PENDING_DECISIONS
     )));
 
     // 4. TooLong ONLY triggers for Context appends, never Update / Text / AddDecisionItem.
     let mut bench = ready();
     let text_cmd = bench.control(LiveControl::Text("hello".into()));
-    let upd_cmd = bench.control(LiveControl::Update(SessionPatch::default()));
+    let upd_cmd = bench.native(GptLiveControl::Update(SessionPatch::default()));
     bench.read([
         json!({
             "type": "error",
@@ -1422,7 +1447,7 @@ fn live_controls_monster_barring_regressions() {
     ]);
     let _ = bench.told();
     for i in 0..260_u32 {
-        bench.control(LiveControl::RemoveDecisionItem(format!("item_{i}")));
+        bench.native(GptLiveControl::RemoveDecisionItem(format!("item_{i}")));
     }
     let text_cmd = bench.control(LiveControl::Text("not a removal".into()));
     // A decision.item.deleted naming text_cmd must NOT consume text_cmd or emit empty item "".
@@ -1432,9 +1457,10 @@ fn live_controls_monster_barring_regressions() {
     ]);
     let told = bench.told();
     assert!(
-        !told
-            .iter()
-            .any(|ev| matches!(ev, LiveEvent::DecisionItemRemoved { .. })),
+        !told.iter().any(|ev| matches!(
+            ev,
+            LiveEvent::Native(GptLiveEvent::DecisionItemRemoved { .. })
+        )),
         "wrong-kind ack must not emit DecisionItemRemoved: {told:?}"
     );
     assert!(
@@ -1506,19 +1532,19 @@ fn live_controls_monster_barring_regressions() {
 
     // 7. Context blank `about`, DecisionItem empty image URL & assistant image rejected.
     let mut bench = ready();
-    let bad_about = bench.control(LiveControl::Context {
+    let bad_about = bench.native(GptLiveControl::Context {
         channel: ContextChannel::Commentary,
         text: "hi".into(),
         about: Some("   ".into()),
     });
-    let bad_img_url = bench.control(LiveControl::AddDecisionItem(DecisionItem {
+    let bad_img_url = bench.native(GptLiveControl::AddDecisionItem(DecisionItem {
         role: DecisionItemRole::User,
         content: vec![DecisionItemPart::Image {
             url: " ".into(),
             detail: None,
         }],
     }));
-    let bad_asst_img = bench.control(LiveControl::AddDecisionItem(DecisionItem {
+    let bad_asst_img = bench.native(GptLiveControl::AddDecisionItem(DecisionItem {
         role: DecisionItemRole::Assistant,
         content: vec![DecisionItemPart::Image {
             url: "https://example.com/a.png".into(),
@@ -1619,10 +1645,10 @@ fn pending_backend_delegations_eviction_emits_decision_failed() {
     assert!(
         told.iter().any(|ev| matches!(
             ev,
-            LiveEvent::DecisionFailed {
+            LiveEvent::Native(GptLiveEvent::DecisionFailed {
                 delegation: Some(id),
                 error: LiveError::TooManyPendingCommands { limit },
-            } if id == "resp_dlg_0" && *limit == MAX_PENDING_DECISIONS
+            }) if id == "resp_dlg_0" && *limit == MAX_PENDING_DECISIONS
         )),
         "evicting oldest pending backend delegation must emit DecisionFailed: {told:?}"
     );

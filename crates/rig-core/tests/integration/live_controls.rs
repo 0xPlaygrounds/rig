@@ -1,9 +1,8 @@
 //! Offline integration coverage for decision context items, context channels
-//! (including explicit `delegation_id: null` on commentary and `Unsupported`
-//! on Gemini Live), append size refusals (`LiveError::TooLong` without
-//! auto-resend), `LiveEvent::Usage` keeping omitted counters as `None`, and
-//! session controls (`Mute`, tri-state `SessionPatch`, `Describe` +
-//! `SessionSnapshot::extra`).
+//! (including explicit `delegation_id: null` on commentary), append size
+//! refusals (`LiveError::TooLong` without auto-resend), `LiveEvent::Usage`
+//! keeping omitted counters as `None`, and session controls (`Mute`, tri-state
+//! `SessionPatch`, `Describe` + `SessionSnapshot::extra`).
 
 use std::ops::ControlFlow;
 use std::time::Duration;
@@ -11,13 +10,11 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use rig_core::completion::{Effort, Reasoning, Verbosity};
 use rig_core::link::socket::Sockets;
-use rig_core::live::{
-    ContextChannel, DecisionItem, LiveControl, LiveError, LiveEvent, LiveMachine, LiveSetup, Patch,
-    SessionPatch, split_at_lines,
-};
-use rig_core::providers::gemini::live::GeminiLive;
+use rig_core::live::{LiveControl, LiveError, LiveEvent, LiveMachine, LiveSetup, split_at_lines};
 use rig_core::providers::openai::OpenAIConfig;
-use rig_core::providers::openai::gpt_live::GptLive;
+use rig_core::providers::openai::gpt_live::{
+    ContextChannel, DecisionItem, GptLive, GptLiveControl, GptLiveEvent, Patch, SessionPatch,
+};
 use rig_core::session::{Clock as SessionClock, LinkSession};
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
 use rig_tungstenite::TungsteniteClient;
@@ -48,10 +45,9 @@ fn setup() -> LiveSetup {
 }
 
 /// Decision context item add/delete correlation and all three context channels
-/// (including explicit `delegation_id: null` on commentary and `Unsupported`
-/// on Gemini Live).
+/// (including explicit `delegation_id: null` on commentary).
 #[tokio::test]
-async fn decision_items_and_context_channels_round_trip_and_gemini_refuses() -> Result<()> {
+async fn decision_items_and_context_channels_round_trip() -> Result<()> {
     let script = Script::new()
         .expect_open(json!({"upgrade": "websocket", "path": "/v1/live/sessions"}))
         .expect(json!({"type": "session.start"}))
@@ -168,9 +164,9 @@ async fn decision_items_and_context_channels_round_trip_and_gemini_refuses() -> 
         while let Some(ev) = session.event() {
             match (stage, &ev) {
                 (0, LiveEvent::Ready { .. }) => {
-                    let ControlFlow::Continue(id) = session.control(
+                    let ControlFlow::Continue(id) = session.native(
                         session_clock.now(),
-                        LiveControl::AddDecisionItem(DecisionItem::user(
+                        GptLiveControl::AddDecisionItem(DecisionItem::user(
                             "Workspace: Address field",
                         )),
                     )?
@@ -180,11 +176,11 @@ async fn decision_items_and_context_channels_round_trip_and_gemini_refuses() -> 
                     cmd_ids.push(id);
                     stage = 1;
                 }
-                (1, LiveEvent::DecisionItemAdded { item, .. }) => {
+                (1, LiveEvent::Native(GptLiveEvent::DecisionItemAdded { item, .. })) => {
                     ensure!(item.as_deref() == Some("di_1"));
-                    let ControlFlow::Continue(id) = session.control(
+                    let ControlFlow::Continue(id) = session.native(
                         session_clock.now(),
-                        LiveControl::AddDecisionItem(DecisionItem::system("Activity: saved")),
+                        GptLiveControl::AddDecisionItem(DecisionItem::system("Activity: saved")),
                     )?
                     else {
                         anyhow::bail!("session ended early");
@@ -192,12 +188,12 @@ async fn decision_items_and_context_channels_round_trip_and_gemini_refuses() -> 
                     cmd_ids.push(id);
                     stage = 2;
                 }
-                (2, LiveEvent::DecisionItemAdded { item, .. }) => {
+                (2, LiveEvent::Native(GptLiveEvent::DecisionItemAdded { item, .. })) => {
                     // Older receipt omitting item_id stays None.
                     ensure!(item.is_none());
-                    let ControlFlow::Continue(id) = session.control(
+                    let ControlFlow::Continue(id) = session.native(
                         session_clock.now(),
-                        LiveControl::RemoveDecisionItem("di_1".into()),
+                        GptLiveControl::RemoveDecisionItem("di_1".into()),
                     )?
                     else {
                         anyhow::bail!("session ended early");
@@ -205,12 +201,12 @@ async fn decision_items_and_context_channels_round_trip_and_gemini_refuses() -> 
                     cmd_ids.push(id);
                     stage = 3;
                 }
-                (3, LiveEvent::DecisionItemRemoved { item, .. }) => {
+                (3, LiveEvent::Native(GptLiveEvent::DecisionItemRemoved { item, .. })) => {
                     // Tracked removal falls back to the sent item id even when receipt omits it.
                     ensure!(item == "di_1");
-                    let ControlFlow::Continue(id) = session.control(
+                    let ControlFlow::Continue(id) = session.native(
                         session_clock.now(),
-                        LiveControl::Context {
+                        GptLiveControl::Context {
                             channel: ContextChannel::Instructions,
                             text: "Speak only English.".into(),
                             about: None,
@@ -223,9 +219,9 @@ async fn decision_items_and_context_channels_round_trip_and_gemini_refuses() -> 
                     stage = 4;
                 }
                 (4, LiveEvent::Accepted { .. }) => {
-                    let ControlFlow::Continue(id) = session.control(
+                    let ControlFlow::Continue(id) = session.native(
                         session_clock.now(),
-                        LiveControl::Context {
+                        GptLiveControl::Context {
                             channel: ContextChannel::Thinking,
                             text: "The form now shows Phone.".into(),
                             about: None,
@@ -238,9 +234,9 @@ async fn decision_items_and_context_channels_round_trip_and_gemini_refuses() -> 
                     stage = 5;
                 }
                 (5, LiveEvent::Accepted { .. }) => {
-                    let ControlFlow::Continue(id) = session.control(
+                    let ControlFlow::Continue(id) = session.native(
                         session_clock.now(),
-                        LiveControl::Context {
+                        GptLiveControl::Context {
                             channel: ContextChannel::Commentary,
                             text: "Ask for the phone number.".into(),
                             about: None,
@@ -254,9 +250,9 @@ async fn decision_items_and_context_channels_round_trip_and_gemini_refuses() -> 
                 }
                 (6, LiveEvent::Said { text, .. }) => {
                     ensure!(text == "What is your phone number?");
-                    let ControlFlow::Continue(id) = session.control(
+                    let ControlFlow::Continue(id) = session.native(
                         session_clock.now(),
-                        LiveControl::Context {
+                        GptLiveControl::Context {
                             channel: ContextChannel::Commentary,
                             text: "Saved.".into(),
                             about: Some("dlg_bound".into()),
@@ -289,7 +285,7 @@ async fn decision_items_and_context_channels_round_trip_and_gemini_refuses() -> 
     ensure!(
         !events
             .iter()
-            .any(|ev| matches!(ev, LiveEvent::Decided { .. }))
+            .any(|ev| matches!(ev, LiveEvent::Native(GptLiveEvent::Decided { .. })))
     );
 
     // Verify commentary with `about: None` explicitly wrote `"delegation_id": null`
@@ -305,67 +301,6 @@ async fn decision_items_and_context_channels_round_trip_and_gemini_refuses() -> 
     ensure!(
         found_null_key,
         "commentary with about: None must explicitly serialize `delegation_id: null`"
-    );
-
-    // P-L4: Gemini Live refuses Context channels with Unsupported.
-    let gemini_script = Script::new()
-        .expect_open(json!({"upgrade": "websocket"}))
-        .expect(json!({"setup": {"model": "models/gemini-live-2.5-flash"}}))
-        .send([json!({"setupComplete": {}})])
-        .close(1000, "");
-    let gclock = Clock::new();
-    let gfake = Fake::start(Protocol::GeminiLive, gemini_script, &gclock).await?;
-    let gsclock = FakeClock(gclock);
-    let gsetup = LiveSetup {
-        model: "models/gemini-live-2.5-flash".into(),
-        instructions: "Be brief.".into(),
-        ..LiveSetup::default()
-    };
-    let req = http::Request::builder()
-        .method(http::Method::GET)
-        .uri(gfake.ws_url())
-        .body(rig_core::http_client::NoBody)?;
-    let mut gsession = LinkSession::open(
-        GeminiLive::new(gsetup),
-        &Sockets::new(TungsteniteClient::new()),
-        req,
-    );
-    let mut g_refused = false;
-    let mut g_sent = false;
-    loop {
-        let turn = tokio::time::timeout(Duration::from_secs(5), gsession.turn(&gsclock)).await??;
-        while let Some(ev) = gsession.event() {
-            if matches!(ev, LiveEvent::Ready { .. }) && !g_sent {
-                g_sent = true;
-                let _ = gsession.control(
-                    gsclock.now(),
-                    LiveControl::Context {
-                        channel: ContextChannel::Thinking,
-                        text: "note".into(),
-                        about: None,
-                    },
-                )?;
-            }
-            if matches!(
-                ev,
-                LiveEvent::Refused {
-                    error: LiveError::Unsupported(_),
-                    ..
-                }
-            ) {
-                g_refused = true;
-                let _ = gsession.control(gsclock.now(), LiveControl::Close)?;
-            }
-        }
-        if matches!(turn, ControlFlow::Break(())) {
-            break;
-        }
-    }
-    gsession.close(&gsclock).await?;
-    gfake.finish().await?;
-    ensure!(
-        g_refused,
-        "Gemini Live must refuse Context with Unsupported"
     );
 
     Ok(())
@@ -442,9 +377,9 @@ async fn append_too_long_refuses_without_auto_resend_and_accepts_split_parts() -
         while let Some(ev) = session.event() {
             match ev {
                 LiveEvent::Ready { .. } => {
-                    let ControlFlow::Continue(id) = session.control(
+                    let ControlFlow::Continue(id) = session.native(
                         session_clock.now(),
-                        LiveControl::Context {
+                        GptLiveControl::Context {
                             channel: ContextChannel::Thinking,
                             text: long_text.into(),
                             about: None,
@@ -464,9 +399,9 @@ async fn append_too_long_refuses_without_auto_resend_and_accepts_split_parts() -
                     saw_too_long = true;
                     if let Some(first) = parts.get(next_part) {
                         next_part = next_part.saturating_add(1);
-                        let _ = session.control(
+                        let _ = session.native(
                             session_clock.now(),
-                            LiveControl::Context {
+                            GptLiveControl::Context {
                                 channel: ContextChannel::Thinking,
                                 text: first.clone(),
                                 about: None,
@@ -478,9 +413,9 @@ async fn append_too_long_refuses_without_auto_resend_and_accepts_split_parts() -
                     accepted_parts = accepted_parts.saturating_add(1);
                     if let Some(part) = parts.get(next_part) {
                         next_part = next_part.saturating_add(1);
-                        let _ = session.control(
+                        let _ = session.native(
                             session_clock.now(),
-                            LiveControl::Context {
+                            GptLiveControl::Context {
                                 channel: ContextChannel::Thinking,
                                 text: part.clone(),
                                 about: None,
@@ -602,14 +537,14 @@ async fn usage_mute_patch_tristate_and_describe_snapshot() -> Result<()> {
                 LiveEvent::Usage { usage, context } => {
                     usages.push((usage, context));
                     if usages.len() == 3 && stage == 0 {
-                        let _ = session.control(session_clock.now(), LiveControl::Mute(true))?;
+                        let _ = session.native(session_clock.now(), GptLiveControl::Mute(true))?;
                         stage = 1;
                     }
                 }
-                LiveEvent::Muted(flag) => {
+                LiveEvent::Native(GptLiveEvent::Muted(flag)) => {
                     muted_events.push(flag);
                     if stage == 1 && flag {
-                        let _ = session.control(session_clock.now(), LiveControl::Mute(false))?;
+                        let _ = session.native(session_clock.now(), GptLiveControl::Mute(false))?;
                         stage = 2;
                     } else if stage == 2 && !flag {
                         let patch = SessionPatch {
@@ -619,14 +554,15 @@ async fn usage_mute_patch_tristate_and_describe_snapshot() -> Result<()> {
                             verbosity: Patch::Set(Verbosity::Low),
                             ..SessionPatch::default()
                         };
-                        let _ = session.control(session_clock.now(), LiveControl::Update(patch))?;
+                        let _ =
+                            session.native(session_clock.now(), GptLiveControl::Update(patch))?;
                         stage = 3;
                     }
                 }
-                LiveEvent::Described(snap) => {
+                LiveEvent::Native(GptLiveEvent::Described(snap)) => {
                     snapshots.push(snap);
                     if stage == 3 {
-                        let _ = session.control(session_clock.now(), LiveControl::Describe)?;
+                        let _ = session.native(session_clock.now(), GptLiveControl::Describe)?;
                         stage = 4;
                     } else if stage == 4 {
                         let _ = session.control(session_clock.now(), LiveControl::Close)?;

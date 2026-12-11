@@ -22,6 +22,7 @@
 //! ```
 
 use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
@@ -35,15 +36,30 @@ use crate::http_client::{NoBody, Request};
 #[cfg(test)]
 use crate::live::encode;
 use crate::live::{
-    AudioFormat, AudioRoute, CommandId, CommandIds, CutSupport, Delegation, DelegationKind,
-    ErrorClass, HistoryItem, InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent,
-    LiveInput, LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket,
-    LiveToolCall, OptBool, OptObj, OptStr, RawFrame, Replies, ReplyEndReason, ReplyStatus,
-    SetupError, Voice, VoiceId, admit, closed, decode, encode_audio_frame, merged, parse_object,
-    send, send_mic_frame, send_typed, text, validate_extra_object, validate_named_voice,
-    validate_tool_object_schema,
+    AudioFormat, AudioRoute, CommandId, CommandIds, CutSupport, ErrorClass, HistoryItem,
+    InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveExtension, LiveInput,
+    LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool,
+    OptObj, OptStr, RawFrame, Replies, ReplyEndReason, ReplyStatus, SetupError, Voice, VoiceId,
+    admit, closed, decode, encode_audio_frame, merged, parse_object, send, send_mic_frame,
+    send_typed, text, validate_extra_object, validate_named_voice, validate_tool_object_schema,
 };
 use crate::session::{Input, Machine, Turn, Tx};
+
+/// Gemini Live–specific events emitted inside [`LiveEvent::Native`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GeminiLiveEvent {
+    /// The provider issued a session-resumption handle usable in
+    /// [`GeminiLive::with_resume`].
+    Resumable {
+        /// Opaque resumption handle.
+        handle: String,
+    },
+    /// The provider warned that the live connection will soon close (`goAway`).
+    GoAway {
+        /// Remaining time reported before disconnect, when provided.
+        time_left: Option<Duration>,
+    },
+}
 
 /// The path of the live endpoint, under the base URL.
 const PATH: &str = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
@@ -139,6 +155,7 @@ pub struct GeminiLive {
     options: LiveOptions,
     ids: CommandIds,
     resumption: bool,
+    resume: Option<String>,
     last_resumption_handle: Option<String>,
     context_compression: Option<ContextWindowCompression>,
     pre_roll_cap: usize,
@@ -163,6 +180,7 @@ impl GeminiLive {
             options: LiveOptions::default(),
             ids: CommandIds::new("gm"),
             resumption: false,
+            resume: None,
             last_resumption_handle: None,
             context_compression: None,
             pre_roll_cap: 0,
@@ -235,10 +253,18 @@ impl GeminiLive {
     }
 
     /// Request Gemini Live session resumption handles (`setup.sessionResumption`)
-    /// even when starting a fresh session (`LiveSetup::resume` is `None`).
+    /// even when starting a fresh session without a prior handle.
     #[must_use]
     pub fn with_resumption(mut self, enabled: bool) -> Self {
         self.resumption = enabled;
+        self
+    }
+
+    /// Resume a prior Gemini Live session from a handle previously emitted by
+    /// [`GeminiLiveEvent::Resumable`].
+    #[must_use]
+    pub fn with_resume(mut self, handle: impl Into<String>) -> Self {
+        self.resume = Some(handle.into());
         self
     }
 
@@ -281,6 +307,12 @@ impl GeminiLive {
         self.last_resumption_handle.as_deref()
     }
 
+    /// Configured session-resumption handle to send on startup, if any.
+    #[must_use]
+    pub fn configured_resume(&self) -> Option<&str> {
+        self.resume.as_deref()
+    }
+
     /// Build a fresh [`GeminiLive`] for reconnecting after a recovery or
     /// disconnect: retains the accepted/recovered setup (never resending a
     /// refused initial setup and never triggering a third setup), preserves an
@@ -289,10 +321,11 @@ impl GeminiLive {
     /// and preserves options.
     #[must_use]
     pub fn for_reconnect(&self) -> Self {
-        let mut next_setup = self.phase.current_setup().clone();
-        if let Some(handle) = &self.last_resumption_handle {
-            next_setup.resume = Some(handle.clone());
-        }
+        let next_setup = self.phase.current_setup().clone();
+        let next_resume = self
+            .last_resumption_handle
+            .clone()
+            .or_else(|| self.resume.clone());
         let recovery = self.phase.pending_recovery().cloned();
         Self {
             phase: SetupPhase::Initial {
@@ -302,6 +335,7 @@ impl GeminiLive {
             options: self.options.clone(),
             ids: CommandIds::new("gm"),
             resumption: self.resumption,
+            resume: next_resume,
             last_resumption_handle: None,
             context_compression: self.context_compression,
             pre_roll_cap: self.pre_roll_cap,
@@ -321,7 +355,10 @@ impl GeminiLive {
     }
 
     /// The reply in progress, begun now if none is.
-    fn reply(&mut self, out: &mut Tx<LiveSocket, LiveEvent>) -> Result<u64, crate::ProviderError> {
+    fn reply(
+        &mut self,
+        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
+    ) -> Result<u64, crate::ProviderError> {
         if let Some(reply) = self.replies.open() {
             return Ok(reply);
         }
@@ -335,7 +372,7 @@ impl GeminiLive {
     fn end(
         &mut self,
         interrupted: bool,
-        out: &mut Tx<LiveSocket, LiveEvent>,
+        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
     ) -> Result<(), crate::ProviderError> {
         let (status, why) = match interrupted {
             true => (ReplyStatus::Cut, ReplyEndReason::Cut),
@@ -352,6 +389,15 @@ impl GeminiLive {
         validate_gemini_live_setup(self.phase.current_setup())?;
         if let Some(recovery) = self.phase.pending_recovery() {
             validate_gemini_live_setup(recovery)?;
+        }
+        if let Some(ref handle) = self.resume
+            && handle.trim().is_empty()
+        {
+            return Err(SetupError::new(
+                "resume",
+                "empty",
+                "session resumption handle must not be empty",
+            ));
         }
         if let Some(compression) = self.context_compression
             && (compression.target_tokens == 0
@@ -372,10 +418,15 @@ impl GeminiLive {
     fn send_setup(
         &mut self,
         setup: &LiveSetup,
-        out: &mut Tx<LiveSocket, LiveEvent>,
+        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
     ) -> Result<(), ProviderError> {
         validate_gemini_live_setup(setup).map_err(|err| ProviderError::request(err.to_string()))?;
-        let message = setup_message(setup, self.resumption, self.context_compression);
+        let message = setup_message(
+            setup,
+            self.resumption,
+            self.resume.as_deref(),
+            self.context_compression,
+        );
         text(&message, "/setup/model").clone_into(&mut self.model);
         send(out, message)
     }
@@ -414,7 +465,7 @@ impl GeminiLive {
     fn flush_pre_roll(
         &mut self,
         now: Duration,
-        out: &mut Tx<LiveSocket, LiveEvent>,
+        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
     ) -> Result<(), ProviderError> {
         if self.pre_roll_buf.is_empty() {
             return Ok(());
@@ -446,6 +497,7 @@ fn format_gemini_model_name(model: &str) -> String {
 fn setup_message(
     setup: &LiveSetup,
     resumption: bool,
+    resume: Option<&str>,
     context_compression: Option<ContextWindowCompression>,
 ) -> Value {
     let voice = setup.voice.as_ref().and_then(VoiceId::as_named).map(|voice| {
@@ -466,14 +518,14 @@ fn setup_message(
         (!declared.is_empty()).then(|| json!({"tools": [{"functionDeclarations": declared}]}));
     let message = merged(message, tools);
 
-    let resumption_field = match setup.resume.as_deref() {
+    let resumption_field = match resume {
         Some(handle) => Some(json!({"sessionResumption": {"handle": handle}})),
         None if resumption => Some(json!({"sessionResumption": {}})),
         None => None,
     };
     let message = merged(message, resumption_field);
 
-    let history_config = (setup.resume.is_none() && !setup.history.is_empty())
+    let history_config = (resume.is_none() && !setup.history.is_empty())
         .then(|| json!({"historyConfig": {"initialHistoryInClientContent": true}}));
     let message = merged(message, history_config);
 
@@ -786,6 +838,11 @@ struct OutputObject<'a> {
     output: &'a str,
 }
 
+impl LiveExtension for GeminiLive {
+    type NativeControl = Infallible;
+    type NativeEvent = GeminiLiveEvent;
+}
+
 impl LiveMachine for GeminiLive {
     fn next_command_id(&self) -> CommandId {
         self.ids.next()
@@ -797,15 +854,10 @@ impl LiveMachine for GeminiLive {
 
     fn capabilities(&self) -> LiveCapabilities {
         LiveCapabilities {
-            delegation: vec![DelegationKind::Client],
-            context_channels: Vec::new(),
-            decision_items: false,
             history_at_start: true,
-            history_mid_session: false,
             text_input: true,
             cut: CutSupport::LocalOnly,
             language_in_place: false,
-            mute: false,
             input_formats: vec![AudioFormat::PCM_16K],
             output_formats: vec![AudioFormat::PCM_24K],
             limits: LiveLimits::default(),
@@ -874,32 +926,6 @@ fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
             }
         }
     }
-    match &setup.delegation {
-        Delegation::Auto | Delegation::Client => {}
-        Delegation::None => {
-            if !setup.tools.is_empty() {
-                return Err(SetupError::new(
-                    "tools",
-                    setup.tools.len().to_string(),
-                    "Delegation::None cannot be combined with a non-empty tool list",
-                ));
-            }
-        }
-        Delegation::Decisions { .. } => {
-            return Err(SetupError::new(
-                "delegation",
-                "decisions",
-                "Gemini Live does not support Decisions delegation",
-            ));
-        }
-        Delegation::Responses(_) => {
-            return Err(SetupError::new(
-                "delegation",
-                "responses",
-                "Gemini Live does not support Responses backend delegation",
-            ));
-        }
-    }
     for tool in &setup.tools {
         validate_tool_object_schema(tool, "tools", true)?;
     }
@@ -955,29 +981,6 @@ fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
             }
         }
     }
-    if let Some(ref handle) = setup.resume
-        && handle.trim().is_empty()
-    {
-        return Err(SetupError::new(
-            "resume",
-            "empty",
-            "session resumption handle must not be empty",
-        ));
-    }
-    if setup.client.is_some() {
-        return Err(SetupError::new(
-            "client",
-            "permissions",
-            "Gemini Live does not support client data-channel permissions",
-        ));
-    }
-    if setup.store.is_some() {
-        return Err(SetupError::new(
-            "store",
-            "unsupported",
-            "Gemini Live does not support LiveSetup::store",
-        ));
-    }
     if let Some(extra) = validate_extra_object(&setup.extra, "extra")? {
         for reserved in [
             "sessionResumption",
@@ -1013,13 +1016,13 @@ impl Voice for GeminiLive {
 impl Machine for GeminiLive {
     type Link = LiveSocket;
     type Command = LiveInput;
-    type Event = LiveEvent;
+    type Event = LiveEvent<GeminiLiveEvent>;
 
     fn step(
         &mut self,
         now: Duration,
         input: Input<LiveInput, LiveSocket>,
-        out: &mut Tx<LiveSocket, LiveEvent>,
+        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
     ) -> Turn {
         let frame = match input {
             Input::Frame(_, frame) => {
@@ -1059,6 +1062,7 @@ impl Machine for GeminiLive {
                     } = &self.phase
                 {
                     let fallback = fallback.clone();
+                    self.resume = None;
                     self.last_resumption_handle = None;
                     self.phase = SetupPhase::AwaitingRecovered { sent: fallback };
                 }
@@ -1095,8 +1099,9 @@ impl Machine for GeminiLive {
                 } = &self.phase
             {
                 let fallback = fallback.clone();
-                self.send_setup(&fallback, out)?;
+                self.resume = None;
                 self.last_resumption_handle = None;
+                self.send_setup(&fallback, out)?;
                 self.phase = SetupPhase::AwaitingRecovered { sent: fallback };
                 return Ok(ControlFlow::Continue(()));
             }
@@ -1121,9 +1126,9 @@ impl Machine for GeminiLive {
                 class,
             };
             if class == ErrorClass::EndsSession {
-                for delegation in self.replies.drain_unsettled_calls() {
-                    out.emit(LiveEvent::DecisionFailed {
-                        delegation: Some(delegation),
+                for call in self.replies.drain_unsettled_calls() {
+                    out.emit(LiveEvent::ToolCallFailed {
+                        call,
                         error: live_error.clone(),
                     })?;
                 }
@@ -1139,7 +1144,7 @@ impl Machine for GeminiLive {
             recognized = true;
             if !std::mem::replace(&mut self.ready, true) {
                 let active = self.phase.current_setup().clone();
-                let should_seed_history = active.resume.is_none() && !active.history.is_empty();
+                let should_seed_history = self.resume.is_none() && !active.history.is_empty();
                 let history_turns = should_seed_history
                     .then(|| encode_initial_history_turns(&active.history))
                     .filter(|turns| !turns.is_empty());
@@ -1174,19 +1179,21 @@ impl Machine for GeminiLive {
             {
                 let owned = handle.to_owned();
                 self.last_resumption_handle = Some(owned.clone());
-                out.emit(LiveEvent::Resumable { handle: owned })?;
+                out.emit(LiveEvent::Native(GeminiLiveEvent::Resumable {
+                    handle: owned,
+                }))?;
             }
         }
 
         if let Some(go_away) = event.go_away.0 {
             recognized = true;
             let time_left = go_away.time_left.as_option().and_then(parse_proto_duration);
-            out.emit(LiveEvent::GoAway { time_left })?;
+            out.emit(LiveEvent::Native(GeminiLiveEvent::GoAway { time_left }))?;
         }
 
         if let Some(tool_call) = event.tool_call.0 {
             recognized = true;
-            let mut admitted: Vec<LiveToolCall> = Vec::new();
+            let mut admitted: Vec<LiveEvent<GeminiLiveEvent>> = Vec::new();
             let mut batch_reply: Option<u64> = None;
             for call in tool_call.function_calls.as_slice() {
                 let (id, name) = (call.id.as_str(), call.name.as_str());
@@ -1205,18 +1212,8 @@ impl Machine for GeminiLive {
                         r
                     }
                 };
-                if let Some(LiveEvent::ToolCall {
-                    call,
-                    name,
-                    arguments,
-                    ..
-                }) = self.replies.call(reply, (id, name), arguments)?
-                {
-                    admitted.push(LiveToolCall {
-                        call,
-                        name,
-                        arguments,
-                    });
+                if let Some(ev) = self.replies.call(reply, (id, name), arguments)? {
+                    admitted.push(ev);
                 }
             }
             if !admitted.is_empty() {
@@ -1229,22 +1226,8 @@ impl Machine for GeminiLive {
                     interrupted = false,
                     "live provider boundary"
                 );
-                if let Some(reply) = batch_reply {
-                    if admitted.len() == 1 {
-                        if let Some(single) = admitted.into_iter().next() {
-                            out.emit(LiveEvent::ToolCall {
-                                reply,
-                                call: single.call,
-                                name: single.name,
-                                arguments: single.arguments,
-                            })?;
-                        }
-                    } else {
-                        out.emit(LiveEvent::ToolCallBatch {
-                            reply,
-                            calls: admitted,
-                        })?;
-                    }
+                for ev in admitted {
+                    out.emit(ev)?;
                 }
             }
         }
@@ -1325,7 +1308,7 @@ impl GeminiLive {
         &mut self,
         now: Duration,
         input: LiveInput,
-        out: &mut Tx<LiveSocket, LiveEvent>,
+        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
     ) -> Turn {
         // When pre-roll buffering is enabled, accept microphone audio before
         // `setupComplete` and retain the newest `pre_roll_cap` bytes until ready.
@@ -1435,31 +1418,7 @@ impl GeminiLive {
                     })?,
                 }
             }
-            LiveInput::Control(command, LiveControl::AppendHistory(_)) => {
-                out.emit(LiveEvent::Refused {
-                    command,
-                    error: LiveError::Unsupported(
-                        "Gemini Live does not support appending history mid-session",
-                    ),
-                })?;
-            }
-            LiveInput::Control(
-                command,
-                LiveControl::Context { .. }
-                | LiveControl::AddDecisionItem(_)
-                | LiveControl::RemoveDecisionItem(_)
-                | LiveControl::Mute(_)
-                | LiveControl::Update(_)
-                | LiveControl::Describe
-                | LiveControl::BackendItem(_)
-                | LiveControl::RunBackend
-                | LiveControl::SetLanguage(_),
-            ) => {
-                out.emit(LiveEvent::Refused {
-                    command,
-                    error: LiveError::Unsupported("Gemini Live does not support this live control"),
-                })?;
-            }
+            LiveInput::Control(_, LiveControl::Native(never)) => match never {},
             LiveInput::Control(_, LiveControl::Close) => out.close(None),
         }
         Ok(ControlFlow::Continue(()))

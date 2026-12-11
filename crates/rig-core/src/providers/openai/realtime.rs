@@ -49,6 +49,7 @@
 //! # }
 //! ```
 
+use std::convert::Infallible;
 use std::marker::PhantomData;
 use std::ops::ControlFlow;
 use std::time::Duration;
@@ -62,15 +63,25 @@ use crate::http_client::{MultipartForm, NoBody, Request};
 #[cfg(test)]
 use crate::live::encode;
 use crate::live::{
-    Answer, AudioFormat, AudioRoute, CommandId, CommandIds, CutSupport, Delegation, DelegationKind,
-    ErrorClass, LanguageTag, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent,
-    LiveInput, LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband,
-    LiveSocket, LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies,
-    ReplyEndReason, ReplyStatus, SetupError, Voice, VoiceId, admit, closed, decode,
-    encode_audio_frame, merged, parse_object, send, send_mic_frame, send_typed, text,
-    validate_extra_object, validate_named_voice, validate_tool_object_schema,
+    Answer, AudioFormat, AudioRoute, CommandId, CommandIds, CutSupport, ErrorClass, LanguageTag,
+    LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveExtension, LiveInput,
+    LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket,
+    LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies, ReplyEndReason,
+    ReplyStatus, SetupError, Voice, VoiceId, admit, closed, decode, encode_audio_frame, merged,
+    parse_object, send, send_mic_frame, send_typed, text, validate_extra_object,
+    validate_named_voice, validate_tool_object_schema,
 };
 use crate::session::{Input, Machine, Turn, Tx};
+
+/// OpenAI Realtime–specific control commands sent via
+/// [`LinkSession::native`](crate::session::LinkSession::native) or
+/// [`LiveControl::Native`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RealtimeControl {
+    /// Update the input audio transcription language in place via
+    /// `session.update`.
+    SetLanguage(LanguageTag),
+}
 
 /// The Realtime API's audio: PCM at 24 kHz, both ways.
 const FORMAT: AudioFormat = AudioFormat::PCM_24K;
@@ -548,6 +559,11 @@ struct ItemTruncate<'a> {
     audio_end_ms: u64,
 }
 
+impl<W: LiveWire> LiveExtension for Realtime<W> {
+    type NativeControl = RealtimeControl;
+    type NativeEvent = Infallible;
+}
+
 impl<W: LiveWire> LiveMachine for Realtime<W> {
     fn next_command_id(&self) -> CommandId {
         self.ids.next()
@@ -567,15 +583,10 @@ impl<W: LiveWire> LiveMachine for Realtime<W> {
             ),
         };
         LiveCapabilities {
-            delegation: vec![DelegationKind::Client],
-            context_channels: Vec::new(),
-            decision_items: false,
             history_at_start: false,
-            history_mid_session: false,
             text_input: true,
             cut,
             language_in_place: self.transcription_model.is_some(),
-            mute: false,
             input_formats,
             output_formats,
             limits: LiveLimits::default(),
@@ -634,32 +645,6 @@ fn validate_realtime_setup(setup: &LiveSetup) -> Result<(), SetupError> {
             }
         }
     }
-    match &setup.delegation {
-        Delegation::Auto | Delegation::Client => {}
-        Delegation::None => {
-            if !setup.tools.is_empty() {
-                return Err(SetupError::new(
-                    "tools",
-                    setup.tools.len().to_string(),
-                    "Delegation::None cannot be combined with a non-empty tool list",
-                ));
-            }
-        }
-        Delegation::Decisions { .. } => {
-            return Err(SetupError::new(
-                "delegation",
-                "decisions",
-                "OpenAI Realtime does not support Decisions delegation",
-            ));
-        }
-        Delegation::Responses(_) => {
-            return Err(SetupError::new(
-                "delegation",
-                "responses",
-                "OpenAI Realtime does not support Responses backend delegation",
-            ));
-        }
-    }
     for tool in &setup.tools {
         validate_tool_object_schema(tool, "tools", false)?;
     }
@@ -668,27 +653,6 @@ fn validate_realtime_setup(setup: &LiveSetup) -> Result<(), SetupError> {
             "history",
             setup.history.len().to_string(),
             "OpenAI Realtime does not support startup history in LiveSetup",
-        ));
-    }
-    if setup.client.is_some() {
-        return Err(SetupError::new(
-            "client",
-            "permissions",
-            "OpenAI Realtime does not support GPT Live client data-channel permissions",
-        ));
-    }
-    if setup.store.is_some() {
-        return Err(SetupError::new(
-            "store",
-            "unsupported",
-            "OpenAI Realtime does not support LiveSetup::store",
-        ));
-    }
-    if setup.resume.is_some() {
-        return Err(SetupError::new(
-            "resume",
-            "unsupported",
-            "OpenAI Realtime does not support LiveSetup::resume",
         ));
     }
     let _ = validate_extra_object(&setup.extra, "extra")?;
@@ -711,13 +675,13 @@ impl Voice for Realtime {
 
 impl<W: LiveWire> Machine for Realtime<W> {
     type Link = W;
-    type Command = LiveInput;
+    type Command = LiveInput<RealtimeControl>;
     type Event = LiveEvent;
 
     fn step(
         &mut self,
         now: Duration,
-        input: Input<LiveInput, W>,
+        input: Input<LiveInput<RealtimeControl>, W>,
         out: &mut Tx<W, LiveEvent>,
     ) -> Turn {
         let frame = match input {
@@ -900,9 +864,9 @@ impl<W: LiveWire> Machine for Realtime<W> {
                     class,
                 };
                 if class == ErrorClass::EndsSession {
-                    for delegation in self.replies.drain_unsettled_calls() {
-                        out.emit(LiveEvent::DecisionFailed {
-                            delegation: Some(delegation),
+                    for call in self.replies.drain_unsettled_calls() {
+                        out.emit(LiveEvent::ToolCallFailed {
+                            call,
                             error: error.clone(),
                         })?;
                     }
@@ -942,7 +906,12 @@ impl<W: LiveWire> Machine for Realtime<W> {
 }
 
 impl<W: LiveWire> Realtime<W> {
-    fn ask(&mut self, now: Duration, input: LiveInput, out: &mut Tx<W, LiveEvent>) -> Turn {
+    fn ask(
+        &mut self,
+        now: Duration,
+        input: LiveInput<RealtimeControl>,
+        out: &mut Tx<W, LiveEvent>,
+    ) -> Turn {
         if let Err(refused) = admit(W::AUDIO, self.ready, &input) {
             match input {
                 LiveInput::Control(command, _) => {
@@ -1063,15 +1032,7 @@ impl<W: LiveWire> Realtime<W> {
                 }
                 self.answer(out)?;
             }
-            LiveInput::Control(command, LiveControl::AppendHistory(_)) => {
-                out.emit(LiveEvent::Refused {
-                    command,
-                    error: LiveError::Unsupported(
-                        "OpenAI Realtime does not support appending history mid-session",
-                    ),
-                })?;
-            }
-            LiveInput::Control(command, LiveControl::SetLanguage(tag)) => {
+            LiveInput::Control(command, LiveControl::Native(RealtimeControl::SetLanguage(tag))) => {
                 let Some(model) = self.transcription_model.as_deref() else {
                     out.emit(LiveEvent::Refused {
                         command,
@@ -1112,24 +1073,6 @@ impl<W: LiveWire> Realtime<W> {
                         }
                     }),
                 )?;
-            }
-            LiveInput::Control(
-                command,
-                LiveControl::Context { .. }
-                | LiveControl::AddDecisionItem(_)
-                | LiveControl::RemoveDecisionItem(_)
-                | LiveControl::Mute(_)
-                | LiveControl::Update(_)
-                | LiveControl::Describe
-                | LiveControl::BackendItem(_)
-                | LiveControl::RunBackend,
-            ) => {
-                out.emit(LiveEvent::Refused {
-                    command,
-                    error: LiveError::Unsupported(
-                        "OpenAI Realtime does not support this live control",
-                    ),
-                })?;
             }
             LiveInput::Control(_, LiveControl::Close) => out.close(None),
         }

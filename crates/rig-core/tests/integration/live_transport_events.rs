@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use rig_core::link::socket::Sockets;
-use rig_core::live::{LiveControl, LiveEvent, LiveSetup, TransportEvent};
+use rig_core::live::{LiveControl, LiveEvent, LiveSetup};
 use rig_core::providers::openai::OpenAIConfig;
-use rig_core::providers::openai::gpt_live::GptLive;
+use rig_core::providers::openai::gpt_live::{GptLive, GptLiveEvent, TransportEvent};
 use rig_core::session::{Clock as SessionClock, LinkSession};
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
 use rig_tungstenite::TungsteniteClient;
@@ -84,7 +84,7 @@ async fn transport_and_info_events_decode_and_reflected_input_audio_is_not_outpu
         let turn = session.turn(&clock).await?;
         ensure!(matches!(turn, ControlFlow::Continue(())));
         while let Some(ev) = session.event() {
-            if matches!(ev, LiveEvent::Info { .. }) {
+            if matches!(ev, LiveEvent::Native(GptLiveEvent::Info { .. })) {
                 saw_info = true;
             }
             events.push(ev);
@@ -102,38 +102,38 @@ async fn transport_and_info_events_decode_and_reflected_input_audio_is_not_outpu
         events.push(ev);
     }
 
-    ensure!(
-        events.contains(&LiveEvent::Transport(TransportEvent::Ringing {
+    ensure!(events.contains(&LiveEvent::Native(GptLiveEvent::Transport(
+        TransportEvent::Ringing {
             call_id: Some("call_1".to_owned()),
-        }))
-    );
-    ensure!(
-        events.contains(&LiveEvent::Transport(TransportEvent::Answered {
+        }
+    ))));
+    ensure!(events.contains(&LiveEvent::Native(GptLiveEvent::Transport(
+        TransportEvent::Answered {
             call_id: Some("call_1".to_owned()),
-        }))
-    );
-    ensure!(
-        events.contains(&LiveEvent::Transport(TransportEvent::DtmfReceived {
+        }
+    ))));
+    ensure!(events.contains(&LiveEvent::Native(GptLiveEvent::Transport(
+        TransportEvent::DtmfReceived {
             digit: "5".to_owned(),
             duration_ms: Some(120),
-        }))
-    );
-    ensure!(
-        events.contains(&LiveEvent::Transport(TransportEvent::DtmfSend {
+        }
+    ))));
+    ensure!(events.contains(&LiveEvent::Native(GptLiveEvent::Transport(
+        TransportEvent::DtmfSend {
             digit: "#".to_owned(),
             duration_ms: Some(80),
-        }))
-    );
-    ensure!(
-        events.contains(&LiveEvent::Transport(TransportEvent::Failed {
+        }
+    ))));
+    ensure!(events.contains(&LiveEvent::Native(GptLiveEvent::Transport(
+        TransportEvent::Failed {
             code: Some("sip_503".to_owned()),
             message: "remote trunk unavailable".to_owned(),
-        }))
-    );
-    ensure!(events.contains(&LiveEvent::Info {
+        }
+    ))));
+    ensure!(events.contains(&LiveEvent::Native(GptLiveEvent::Info {
         code: Some("session_notice".to_owned()),
         message: "call recording disabled".to_owned(),
-    }));
+    })));
     ensure!(
         !events
             .iter()

@@ -76,7 +76,11 @@ pub fn setup(model: &str) -> Result<LiveSetup> {
 pub(crate) const LINGER: Duration = Duration::from_secs(3);
 
 /// Send a control command to a session that goes on.
-fn control<M: Voice>(session: &mut LinkSession<M>, now: Duration, cmd: LiveControl) -> Result<()> {
+fn control<M: Voice>(
+    session: &mut LinkSession<M>,
+    now: Duration,
+    cmd: LiveControl<M::NativeControl>,
+) -> Result<()> {
     match session.control(now, cmd)? {
         ControlFlow::Continue(_) => Ok(()),
         ControlFlow::Break(()) => bail!("the session is over"),
@@ -172,21 +176,6 @@ where
                     println!("tool call {call}: {name} {arguments}");
                     let output = json!({"celsius": 18, "sky": "clear"}).to_string();
                     control(&mut session, now, LiveControl::ToolResult { call, output })?;
-                    quiet_since = None;
-                }
-                LiveEvent::ToolCallBatch { calls, .. } => {
-                    for item in calls {
-                        println!("tool call {}: {} {}", item.call, item.name, item.arguments);
-                        let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                        control(
-                            &mut session,
-                            now,
-                            LiveControl::ToolResult {
-                                call: item.call,
-                                output,
-                            },
-                        )?;
-                    }
                     quiet_since = None;
                 }
                 LiveEvent::ReplyEnded { reply, status, .. } => {

@@ -27,13 +27,15 @@ use rig::driver::{Deadline, StallPolicy};
 use rig::http_client::DynHttpClient;
 use rig::link::socket::Sockets;
 use rig::live::{
-    Activity, AudioFormat, CaptionAdmission, CommandId, ContextChannel, DecisionItem, Delegation,
-    HistoryItem, InputTrack, LinkObservation, LinkObserver, LiveControl, LiveEvent, LiveMedia,
-    LiveSetup, Pacing, ReplyBoundary, Utterances, VoiceId,
+    Activity, AudioFormat, CaptionAdmission, CommandId, HistoryItem, InputTrack, LinkObservation,
+    LinkObserver, LiveControl, LiveEvent, LiveMedia, LiveSetup, Pacing, ReplyBoundary, Utterances,
+    VoiceId,
 };
 use rig::message::Message;
 use rig::observer::{Observation, Observed, Observer, observing};
-use rig::providers::openai::gpt_live::GptLive;
+use rig::providers::openai::gpt_live::{
+    ContextChannel, DecisionItem, Delegation, GptLive, GptLiveControl, GptLiveEvent,
+};
 use rig::providers::openai::{GPT_LIVE_1_1, OpenAIConfig};
 use rig::rig_reqwest::ReqwestClient;
 use rig::rig_tungstenite::TungsteniteClient;
@@ -122,19 +124,10 @@ async fn main() -> Result<()> {
             and mailing address. Delegate form saves to the backend."
             .into(),
         voice: Some(VoiceId::Named("marin".into())),
-        delegation: Delegation::Decisions {
-            model: "gpt-6-luna".into(),
-            questions: vec![Question::choice(
-                Some("helper".into()),
-                "Choose whether this turn needs LIGHT or HEAVY helper work.",
-                vec![ChoiceOption::new("LIGHT"), ChoiceOption::new("HEAVY")],
-            )],
-        },
         history: vec![
             HistoryItem::Person("Hi, I would like to fill out the intake form.".into()),
             HistoryItem::Assistant("Of course. What is your full name?".into()),
         ],
-        store: Some(false),
         ..LiveSetup::default()
     };
 
@@ -160,6 +153,15 @@ async fn main() -> Result<()> {
     };
 
     let machine = GptLive::new(setup)
+        .with_delegation(Delegation::Decisions {
+            model: "gpt-6-luna".into(),
+            questions: vec![Question::choice(
+                Some("helper".into()),
+                "Choose whether this turn needs LIGHT or HEAVY helper work.",
+                vec![ChoiceOption::new("LIGHT"), ChoiceOption::new("HEAVY")],
+            )],
+        })
+        .with_store(false)
         .with_options(GptLive::default_options())
         .with_input_track(track)?
         .with_reply_boundary(boundary)
@@ -191,18 +193,18 @@ async fn main() -> Result<()> {
     }
 
     // 2. Add decision item + thinking append and wait for both receipts.
-    let ControlFlow::Continue(item_cmd) = session.control(
+    let ControlFlow::Continue(item_cmd) = session.native(
         clock.now(),
-        LiveControl::AddDecisionItem(DecisionItem::user(
+        GptLiveControl::AddDecisionItem(DecisionItem::user(
             "Workspace: the form shows the Name field.",
         )),
     )?
     else {
         bail!("session ended before decision item");
     };
-    let ControlFlow::Continue(think_cmd) = session.control(
+    let ControlFlow::Continue(think_cmd) = session.native(
         clock.now(),
-        LiveControl::Context {
+        GptLiveControl::Context {
             channel: ContextChannel::Thinking,
             text: "Workspace: the form shows the Name field.".into(),
             about: None,
@@ -277,9 +279,9 @@ async fn main() -> Result<()> {
                 "No form field was extracted yet. Ask the caller to repeat their name.".into()
             };
             let about = delegation.or_else(|| active_delegation.take());
-            if let ControlFlow::Continue(cmd) = session.control(
+            if let ControlFlow::Continue(cmd) = session.native(
                 clock.now(),
-                LiveControl::Context {
+                GptLiveControl::Context {
                     channel: ContextChannel::Commentary,
                     text,
                     about,
@@ -318,12 +320,14 @@ async fn main() -> Result<()> {
                     }
                     latest_transcript.push_str(&text);
                 }
-                LiveEvent::Delegated { delegation, .. } => active_delegation = Some(delegation),
-                LiveEvent::Decided {
+                LiveEvent::Native(GptLiveEvent::Delegated { delegation, .. }) => {
+                    active_delegation = Some(delegation);
+                }
+                LiveEvent::Native(GptLiveEvent::Decided {
                     delegation,
                     decision,
                     ..
-                } if !helper_started => {
+                }) if !helper_started => {
                     helper_started = true;
                     let chosen = decision.answers.iter().find_map(|ans| match ans {
                         Answer::Choice {
@@ -355,7 +359,7 @@ async fn main() -> Result<()> {
                         *ack = true;
                         if *muted
                             && let ControlFlow::Continue(next) =
-                                session.control(clock.now(), LiveControl::Mute(false))?
+                                session.native(clock.now(), GptLiveControl::Mute(false))?
                         {
                             stage = ShutdownStage::AwaitUnmuted {
                                 cmd: next,
@@ -383,7 +387,7 @@ async fn main() -> Result<()> {
                     );
                     if matches!(stage, ShutdownStage::AwaitUsageAfterCommentary)
                         && let ControlFlow::Continue(cmd) =
-                            session.control(clock.now(), LiveControl::Mute(true))?
+                            session.native(clock.now(), GptLiveControl::Mute(true))?
                     {
                         stage = ShutdownStage::AwaitMuted {
                             cmd,
@@ -392,12 +396,12 @@ async fn main() -> Result<()> {
                         };
                     }
                 }
-                LiveEvent::Muted(true) => {
+                LiveEvent::Native(GptLiveEvent::Muted(true)) => {
                     if let ShutdownStage::AwaitMuted { ack, muted, .. } = &mut stage {
                         *muted = true;
                         if *ack
                             && let ControlFlow::Continue(next) =
-                                session.control(clock.now(), LiveControl::Mute(false))?
+                                session.native(clock.now(), GptLiveControl::Mute(false))?
                         {
                             stage = ShutdownStage::AwaitUnmuted {
                                 cmd: next,
@@ -407,7 +411,7 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
-                LiveEvent::Muted(false) => {
+                LiveEvent::Native(GptLiveEvent::Muted(false)) => {
                     if let ShutdownStage::AwaitUnmuted { ack, unmuted, .. } = &mut stage {
                         *unmuted = true;
                         if *ack {

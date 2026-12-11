@@ -1,18 +1,17 @@
-//! Integration tests for live language changes (`LiveControl::SetLanguage`):
-//! GPT Live refuses in-place changes with `LiveError::Unsupported` and reports
-//! `language_in_place: false`; OpenAI Realtime sends a transcription-language
-//! `session.update`, receives its `Accepted` receipt, and refuses when
-//! transcription is disabled.
+//! Integration tests for live language changes: GPT Live reports
+//! `language_in_place: false` (and exposes no in-place `SetLanguage` control);
+//! OpenAI Realtime sends a transcription-language `session.update` via
+//! `RealtimeControl::SetLanguage` and receives its `Accepted` receipt.
 
 use std::ops::ControlFlow;
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use rig_core::link::socket::Sockets;
-use rig_core::live::{LanguageTag, LiveControl, LiveError, LiveEvent, LiveMachine, LiveSetup};
+use rig_core::live::{LanguageTag, LiveEvent, LiveMachine, LiveSetup};
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::gpt_live::GptLive;
-use rig_core::providers::openai::realtime::Realtime;
+use rig_core::providers::openai::realtime::{Realtime, RealtimeControl};
 use rig_core::session::{Clock as SessionClock, LinkSession};
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
 use rig_tungstenite::TungsteniteClient;
@@ -34,65 +33,14 @@ impl SessionClock for FakeClock {
     }
 }
 
-#[tokio::test]
-async fn gpt_live_refuses_set_language_and_declares_new_session_required() -> Result<()> {
-    let script = Script::new()
-        .expect_open(json!({"upgrade": "websocket", "path": "/v1/live/sessions"}))
-        .expect(json!({"type": "session.start"}))
-        .send([json!({
-            "type": "session.started",
-            "session": {"id": "live_lang", "model": "gpt-live-1.1"}
-        })])
-        .expect(json!({"type": "session.close"}))
-        .send([json!({"type": "session.closed", "reason": "done"})])
-        .close(1000, "");
-
-    let clock = FakeClock(Clock::new());
-    let fake = Fake::start(Protocol::GptLive, script, &clock.0).await?;
-    let cfg = OpenAIConfig::new("sk-test").with_base_url(format!("{}/v1", fake.http_url()));
-    let sockets = Sockets::new(TungsteniteClient::new());
+#[test]
+fn gpt_live_declares_new_session_required_for_language_change() -> Result<()> {
     let machine = GptLive::new(LiveSetup {
         model: "gpt-live-1.1".into(),
         instructions: "Be helpful.".into(),
         ..LiveSetup::default()
     });
     ensure!(!machine.capabilities().language_in_place);
-    let mut session = LinkSession::open(machine, &sockets, cfg.live_socket()?);
-
-    let mut ready = false;
-    while !ready {
-        let _ = session.turn(&clock).await?;
-        while let Some(ev) = session.event() {
-            if matches!(ev, LiveEvent::Ready { .. }) {
-                ready = true;
-            }
-        }
-    }
-
-    let tag = LanguageTag::new("es")?;
-    let ControlFlow::Continue(cmd) = session.control(clock.now(), LiveControl::SetLanguage(tag))?
-    else {
-        anyhow::bail!("expected session to remain open");
-    };
-    let ev = session
-        .event()
-        .ok_or_else(|| anyhow::anyhow!("expected immediate Refused event"))?;
-    ensure!(
-        matches!(
-            ev,
-            LiveEvent::Refused {
-                command,
-                error: LiveError::Unsupported(_)
-            } if command == cmd
-        ),
-        "expected Refused(Unsupported) for GPT Live SetLanguage, got {ev:?}"
-    );
-
-    let _ = session.control(clock.now(), LiveControl::Close)?;
-    while matches!(session.turn(&clock).await?, ControlFlow::Continue(())) {
-        while session.event().is_some() {}
-    }
-    let _ = fake.finish().await?;
     Ok(())
 }
 
@@ -196,9 +144,9 @@ async fn realtime_updates_transcription_language_in_place_and_receives_receipt()
         }
     }
 
-    let ControlFlow::Continue(cmd) = session.control(
+    let ControlFlow::Continue(cmd) = session.native(
         clock.now(),
-        LiveControl::SetLanguage(LanguageTag::new("es")?),
+        RealtimeControl::SetLanguage(LanguageTag::new("es")?),
     )?
     else {
         anyhow::bail!("expected open session");

@@ -16,11 +16,9 @@ use rig_core::driver::{HttpCredentialSource, Signed};
 use rig_core::error::ProviderError;
 use rig_core::http_client::HeaderMap;
 use rig_core::link::socket::Sockets;
-use rig_core::live::{
-    AudioFormat, HistoryItem, LiveControl, LiveEvent, LiveMedia, LiveSetup, LiveToolCall,
-};
+use rig_core::live::{AudioFormat, HistoryItem, LiveControl, LiveEvent, LiveMedia, LiveSetup};
 use rig_core::providers::gemini::GeminiConfig;
-use rig_core::providers::gemini::live::{ContextWindowCompression, GeminiLive};
+use rig_core::providers::gemini::live::{ContextWindowCompression, GeminiLive, GeminiLiveEvent};
 use rig_core::session::{Clock as SessionClock, LinkSession};
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
 use rig_tungstenite::TungsteniteClient;
@@ -318,8 +316,10 @@ async fn resumption_handle_go_away_and_resume_skips_initial_history() -> Result<
     while matches!(s1.turn(&clock).await?, ControlFlow::Continue(())) {
         while let Some(ev) = s1.event() {
             match ev {
-                LiveEvent::Resumable { handle: h } => handle = Some(h),
-                LiveEvent::GoAway { time_left } => go_away = Some(time_left),
+                LiveEvent::Native(GeminiLiveEvent::Resumable { handle: h }) => handle = Some(h),
+                LiveEvent::Native(GeminiLiveEvent::GoAway { time_left }) => {
+                    go_away = Some(time_left);
+                }
                 _ => {}
             }
         }
@@ -329,9 +329,13 @@ async fn resumption_handle_go_away_and_resume_skips_initial_history() -> Result<
 
     // Resume with handle even when setup.history is populated: must NOT send historyConfig or clientContent!
     let mut resumed_setup = base_setup();
-    resumed_setup.resume = handle;
     resumed_setup.history = vec![HistoryItem::Person("Old turn".into())];
-    let mut s2 = LinkSession::open(GeminiLive::new(resumed_setup), &sockets, cfg.live_socket()?);
+    let handle = handle.ok_or_else(|| anyhow::anyhow!("missing resumption handle"))?;
+    let mut s2 = LinkSession::open(
+        GeminiLive::new(resumed_setup).with_resume(handle),
+        &sockets,
+        cfg.live_socket()?,
+    );
     while matches!(s2.turn(&clock).await?, ControlFlow::Continue(())) {
         while s2.event().is_some() {}
     }
@@ -517,39 +521,29 @@ async fn three_tool_calls_arrive_as_one_ordered_batch_with_boundary_facts() -> R
         events.push(ev);
     }
 
-    // Must NOT arrive as three unrelated LiveEvent::ToolCall events!
-    ensure!(
-        !events
-            .iter()
-            .any(|ev| matches!(ev, LiveEvent::ToolCall { .. })),
-        "3-call batch must arrive as one ToolCallBatch, not individual ToolCall events: {events:?}"
-    );
-    let batches: Vec<&Vec<LiveToolCall>> = events
+    // All three batched calls arrive in wire order as standard ToolCall events,
+    // accompanied by the `live_provider_boundary` call_count=3 telemetry event.
+    let calls: Vec<(&str, &str, &str)> = events
         .iter()
         .filter_map(|ev| match ev {
-            LiveEvent::ToolCallBatch { calls, .. } => Some(calls),
+            LiveEvent::ToolCall {
+                call,
+                name,
+                arguments,
+                ..
+            } => Some((call.as_str(), name.as_str(), arguments.as_str())),
             _ => None,
         })
         .collect();
-    ensure!(batches.len() == 1, "expected exactly 1 ToolCallBatch event");
-    let expected = vec![
-        LiveToolCall {
-            call: "c1".into(),
-            name: "lookup_a".into(),
-            arguments: r#"{"k":1}"#.into(),
-        },
-        LiveToolCall {
-            call: "c2".into(),
-            name: "lookup_b".into(),
-            arguments: r#"{"k":2}"#.into(),
-        },
-        LiveToolCall {
-            call: "c3".into(),
-            name: "lookup_c".into(),
-            arguments: r#"{"k":3}"#.into(),
-        },
-    ];
-    ensure!(batches.first().copied() == Some(&expected));
+    ensure!(
+        calls
+            == vec![
+                ("c1", "lookup_a", r#"{"k":1}"#),
+                ("c2", "lookup_b", r#"{"k":2}"#),
+                ("c3", "lookup_c", r#"{"k":3}"#),
+            ],
+        "expected 3 ordered ToolCall events, got {calls:?}"
+    );
 
     let events_logged = captured.lock().map(|g| g.clone()).unwrap_or_default();
     ensure!(
@@ -735,7 +729,7 @@ async fn compression_pre_roll_and_silent_timeout_proven_at_two_settings_each() -
             "expected pre-roll flush of exact {expected_bytes} bytes for {pre_roll:?}, got {audio_bytes}"
         );
 
-        let _ = LiveControl::Close;
+        let _ = LiveControl::<std::convert::Infallible>::Close;
     }
     Ok(())
 }

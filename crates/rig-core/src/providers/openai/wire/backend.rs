@@ -3,7 +3,7 @@
 use serde_json::Value;
 use serde_json::value::RawValue;
 
-use crate::live::BackendEvent;
+use crate::providers::openai::gpt_live::BackendEvent;
 use crate::providers::openai::responses_api::streaming::{
     ResponsesEvent, classify_responses_payload,
 };

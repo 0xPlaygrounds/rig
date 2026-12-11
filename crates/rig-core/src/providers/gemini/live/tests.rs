@@ -210,24 +210,25 @@ fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio()
         json!({"toolCallCancellation": {"ids": ["c2"]}}),
     ]);
     let told = bench.told();
-    let batch = LiveEvent::ToolCallBatch {
-        reply: 1,
-        calls: vec![
-            LiveToolCall {
-                call: "c1".into(),
-                name: "get_weather".into(),
-                arguments: r#"{"city":"Paris"}"#.into(),
-            },
-            LiveToolCall {
-                call: "c2".into(),
-                name: "get_weather".into(),
-                arguments: r#"{}"#.into(),
-            },
-        ],
-    };
     assert_eq!(
-        told.get(..2),
-        Some(&[LiveEvent::ReplyStarted { reply: 1 }, batch][..])
+        told.get(..3),
+        Some(
+            &[
+                LiveEvent::ReplyStarted { reply: 1 },
+                LiveEvent::ToolCall {
+                    reply: 1,
+                    call: "c1".into(),
+                    name: "get_weather".into(),
+                    arguments: r#"{"city":"Paris"}"#.into(),
+                },
+                LiveEvent::ToolCall {
+                    reply: 1,
+                    call: "c2".into(),
+                    name: "get_weather".into(),
+                    arguments: r#"{}"#.into(),
+                },
+            ][..]
+        )
     );
 
     let before = bench.sent().len();
@@ -336,11 +337,12 @@ fn a_call_takes_no_result_once_its_turn_was_interrupted_or_complete() {
     // A call named again after its turn begins no reply.
     bench.read([calls("c3")]);
     let told = bench.told();
-    let called = |event: &&LiveEvent| matches!(event, LiveEvent::ToolCall { .. });
+    let called = |event: &&LiveEvent<GeminiLiveEvent>| matches!(event, LiveEvent::ToolCall { .. });
     assert_eq!(told.iter().filter(called).count(), 3, "{told:?}");
-    let began = |event: &&LiveEvent| matches!(event, LiveEvent::ReplyStarted { .. });
+    let began =
+        |event: &&LiveEvent<GeminiLiveEvent>| matches!(event, LiveEvent::ReplyStarted { .. });
     assert_eq!(told.iter().filter(began).count(), 2, "{told:?}");
-    let unknown = |event: &LiveEvent| match event {
+    let unknown = |event: &LiveEvent<GeminiLiveEvent>| match event {
         LiveEvent::Refused {
             error: LiveError::UnknownCall(call),
             ..
@@ -398,7 +400,7 @@ fn setup_recovery_close_promotion_validation_and_fatal_call_draining() {
     let _ = bench.turn();
     let after_1007 = bench.session.machine().for_reconnect();
     assert_eq!(after_1007.active_setup().instructions, "fallback");
-    assert!(after_1007.active_setup().resume.is_none());
+    assert!(after_1007.configured_resume().is_none());
     assert!(after_1007.phase.pending_recovery().is_none());
 
     // 3. Reserved `extra` fields, non-object tool args, empty backend parts, and proto duration bounds.
@@ -433,7 +435,7 @@ fn setup_recovery_close_promotion_validation_and_fatal_call_draining() {
     assert_eq!(parse_proto_duration("315576000001s"), None);
     assert_eq!(parse_proto_duration("+5s"), None);
 
-    // 4. Fatal post-ready error drains pending tool calls as DecisionFailed.
+    // 4. Fatal post-ready error drains pending tool calls as ToolCallFailed.
     let mut bench = Bench::open(GeminiLive::new(setup()).with_options(LiveOptions {
         error_policy: crate::live::ErrorPolicy::strict(),
         ..LiveOptions::default()
@@ -453,11 +455,8 @@ fn setup_recovery_close_promotion_validation_and_fatal_call_draining() {
     assert!(
         told.iter().any(|ev| matches!(
             ev,
-            LiveEvent::DecisionFailed {
-                delegation: Some(id),
-                ..
-            } if id == "c_pending"
+            LiveEvent::ToolCallFailed { call, .. } if call == "c_pending"
         )),
-        "fatal error must drain pending tool calls as DecisionFailed: {told:?}"
+        "fatal error must drain pending tool calls as ToolCallFailed: {told:?}"
     );
 }

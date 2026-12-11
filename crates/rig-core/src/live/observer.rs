@@ -207,7 +207,7 @@ impl Drop for LiveTap {
     }
 }
 
-impl<W: LiveWire> SessionTap<W, LiveEvent> for LiveTap {
+impl<W: LiveWire, E> SessionTap<W, LiveEvent<E>> for LiveTap {
     fn on_opened(&mut self) {
         if self.phase == StartupPhase::Dialing {
             self.phase = StartupPhase::Starting;
@@ -283,7 +283,7 @@ impl<W: LiveWire> SessionTap<W, LiveEvent> for LiveTap {
         self.observer.observe(LinkObservation::Received { frame });
     }
 
-    fn on_event(&mut self, event: &LiveEvent) {
+    fn on_event(&mut self, event: &LiveEvent<E>) {
         match event {
             LiveEvent::Ready { .. } => {
                 self.phase = StartupPhase::Ready;
