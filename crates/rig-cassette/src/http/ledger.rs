@@ -263,7 +263,7 @@ impl Frames {
         match framing {
             Framing::Sse => Some(Self::Events(SseFramer::new())),
             Framing::Ndjson => Some(Self::Lines(NdjsonFramer::new())),
-            Framing::Whole => None,
+            Framing::Whole | Framing::Chunks => None,
         }
     }
 }

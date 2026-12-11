@@ -17,21 +17,20 @@
 //! # }
 //! ```
 
-use google_cloud_auth::credentials::CacheableResource;
 use rig_core::catalog::Catalog;
 use rig_core::completion::CompletionRequest;
 use rig_core::driver::{Exchange, Opening, Transport};
-use rig_core::error::{EncodeError, ProviderError};
+use rig_core::error::EncodeError;
 use rig_core::operation::Completion;
 use rig_core::providers::anthropic::streaming::{MessagesDecoder, MessagesDocument, MessagesEvent};
 use rig_core::providers::anthropic::{ANTHROPIC, Addressing, AnthropicConfig, Messages, Prepared};
 use rig_core::providers::registry::ProviderId;
 use rig_core::wire::{Descriptor, Encoded, Mode, Secret, Wire, WireFrame};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use crate::VertexAi;
-use crate::client::VertexAiClientError;
+use crate::client::host_for_location;
 
 /// The `anthropic_version` Vertex AI takes in the request body.
 pub const ANTHROPIC_VERSION_VERTEX: &str = "vertex-2023-10-16";
@@ -59,7 +58,7 @@ impl RawPredict {
         provider.addressing = Addressing::Url;
         provider.base_url = format!(
             "https://{}/v1/projects/{project}/locations/{location}/publishers/anthropic/models",
-            host(location)
+            host_for_location(location)
         );
         let model = model.into();
         let messages = provider.completion(model.as_str());
@@ -100,15 +99,6 @@ fn catalog() -> &'static Catalog {
         }
         catalog
     })
-}
-
-/// The API host serving `location`.
-fn host(location: &str) -> String {
-    match location {
-        "global" => "aiplatform.googleapis.com".to_owned(),
-        "us" | "eu" => format!("aiplatform.{location}.rep.googleapis.com"),
-        region => format!("{region}-aiplatform.googleapis.com"),
-    }
 }
 
 impl Wire for RawPredict {
@@ -152,29 +142,12 @@ impl Wire for RawPredict {
     }
 }
 
-/// Sends through the client's HTTP transport with the client's Google
+/// Sends through the client's HTTP transport with extra headers and Google
 /// credentials. A client built on a supplied prediction service holds no
 /// credentials and fails every request.
 impl Transport<RawPredict> for VertexAi {
-    fn send(&self, mut payload: Encoded, exchange: Exchange) -> Opening<WireFrame> {
-        let client = self.clone();
-        Opening::new(async move {
-            let credentials = client
-                .credentials()
-                .ok_or_else(|| ProviderError::request(VertexAiClientError::NoCredentials))?;
-            let headers = match credentials.headers(http::Extensions::new()).await {
-                Ok(CacheableResource::New { data, .. }) => data,
-                // Only a request that names a cached entity tag gets this.
-                Ok(CacheableResource::NotModified) => http::HeaderMap::new(),
-                Err(error) => {
-                    return Err(ProviderError::request(VertexAiClientError::Credentials(
-                        Arc::new(error),
-                    )));
-                }
-            };
-            payload.request.headers_mut().extend(headers);
-            <_ as Transport<RawPredict>>::send(client.http(), payload, exchange).await
-        })
+    fn send(&self, payload: Encoded, exchange: Exchange) -> Opening<WireFrame> {
+        self.send_signed_http::<RawPredict>(payload, exchange)
     }
 }
 

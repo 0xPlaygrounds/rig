@@ -35,6 +35,7 @@ mod out_of_tree_decoder;
 mod provider_config_base_url_env;
 mod pull_protocol;
 mod response_limit;
+mod speech_and_auth;
 mod stall_resend;
 #[cfg(feature = "tungstenite")]
 mod streaming_conformance_websocket;

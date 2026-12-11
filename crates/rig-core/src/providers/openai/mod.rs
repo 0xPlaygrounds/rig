@@ -104,7 +104,7 @@ pub(crate) fn structured_output_schema(
     (name, value)
 }
 
-pub use audio_generation::{TTS_1, TTS_1_HD};
+pub use audio_generation::{GPT_4O_MINI_TTS, TTS_1, TTS_1_HD};
 
 pub use transcription::*;
 

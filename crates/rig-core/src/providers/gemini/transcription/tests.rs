@@ -5,6 +5,7 @@ fn transcription_request() -> transcription::TranscriptionRequest {
     transcription::TranscriptionRequest {
         data: b"audio bytes".to_vec(),
         filename: "audio.mp3".to_string(),
+        content_type: None,
         language: None,
         prompt: None,
         temperature: None,

@@ -15,8 +15,293 @@
 use crate::completion::Usage;
 use crate::json_utils;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::io;
 use std::{fs, path::Path};
+
+/// Typed ISO-639-1 language hint for Whisper-compatible transcription models.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WhisperLanguage {
+    /// Afrikaans (`"af"`).
+    Af,
+    /// Arabic (`"ar"`).
+    Ar,
+    /// Azerbaijani (`"az"`).
+    Az,
+    /// Belarusian (`"be"`).
+    Be,
+    /// Bulgarian (`"bg"`).
+    Bg,
+    /// Bengali (`"bn"`).
+    Bn,
+    /// Bosnian (`"bs"`).
+    Bs,
+    /// Catalan (`"ca"`).
+    Ca,
+    /// Czech (`"cs"`).
+    Cs,
+    /// Welsh (`"cy"`).
+    Cy,
+    /// Danish (`"da"`).
+    Da,
+    /// German (`"de"`).
+    De,
+    /// Greek (`"el"`).
+    El,
+    /// English (`"en"`).
+    En,
+    /// Spanish (`"es"`).
+    Es,
+    /// Estonian (`"et"`).
+    Et,
+    /// Basque (`"eu"`).
+    Eu,
+    /// Persian (`"fa"`).
+    Fa,
+    /// Finnish (`"fi"`).
+    Fi,
+    /// French (`"fr"`).
+    Fr,
+    /// Galician (`"gl"`).
+    Gl,
+    /// Gujarati (`"gu"`).
+    Gu,
+    /// Hebrew (`"he"`).
+    He,
+    /// Hindi (`"hi"`).
+    Hi,
+    /// Croatian (`"hr"`).
+    Hr,
+    /// Hungarian (`"hu"`).
+    Hu,
+    /// Armenian (`"hy"`).
+    Hy,
+    /// Indonesian (`"id"`).
+    Id,
+    /// Icelandic (`"is"`).
+    Is,
+    /// Italian (`"it"`).
+    It,
+    /// Japanese (`"ja"`).
+    Ja,
+    /// Georgian (`"ka"`).
+    Ka,
+    /// Kazakh (`"kk"`).
+    Kk,
+    /// Khmer (`"km"`).
+    Km,
+    /// Kannada (`"kn"`).
+    Kn,
+    /// Korean (`"ko"`).
+    Ko,
+    /// Lao (`"lo"`).
+    Lo,
+    /// Lithuanian (`"lt"`).
+    Lt,
+    /// Latvian (`"lv"`).
+    Lv,
+    /// Macedonian (`"mk"`).
+    Mk,
+    /// Malayalam (`"ml"`).
+    Ml,
+    /// Mongolian (`"mn"`).
+    Mn,
+    /// Marathi (`"mr"`).
+    Mr,
+    /// Malay (`"ms"`).
+    Ms,
+    /// Maltese (`"mt"`).
+    Mt,
+    /// Burmese (`"my"`).
+    My,
+    /// Nepali (`"ne"`).
+    Ne,
+    /// Dutch (`"nl"`).
+    Nl,
+    /// Norwegian (`"no"`).
+    No,
+    /// Punjabi (`"pa"`).
+    Pa,
+    /// Polish (`"pl"`).
+    Pl,
+    /// Pashto (`"ps"`).
+    Ps,
+    /// Portuguese (`"pt"`).
+    Pt,
+    /// Romanian (`"ro"`).
+    Ro,
+    /// Russian (`"ru"`).
+    Ru,
+    /// Sinhala (`"si"`).
+    Si,
+    /// Slovak (`"sk"`).
+    Sk,
+    /// Slovenian (`"sl"`).
+    Sl,
+    /// Somali (`"so"`).
+    So,
+    /// Albanian (`"sq"`).
+    Sq,
+    /// Serbian (`"sr"`).
+    Sr,
+    /// Swedish (`"sv"`).
+    Sv,
+    /// Swahili (`"sw"`).
+    Sw,
+    /// Tamil (`"ta"`).
+    Ta,
+    /// Telugu (`"te"`).
+    Te,
+    /// Tajik (`"tg"`).
+    Tg,
+    /// Thai (`"th"`).
+    Th,
+    /// Turkmen (`"tk"`).
+    Tk,
+    /// Tagalog (`"tl"`).
+    Tl,
+    /// Turkish (`"tr"`).
+    Tr,
+    /// Ukrainian (`"uk"`).
+    Uk,
+    /// Urdu (`"ur"`).
+    Ur,
+    /// Uzbek (`"uz"`).
+    Uz,
+    /// Vietnamese (`"vi"`).
+    Vi,
+    /// Yiddish (`"yi"`).
+    Yi,
+    /// Yoruba (`"yo"`).
+    Yo,
+    /// Chinese (`"zh"`).
+    Zh,
+    /// Any other ISO-639 language code accepted by the provider.
+    #[serde(untagged)]
+    Other(String),
+}
+
+impl WhisperLanguage {
+    /// ISO-639-1 wire code sent in the transcription `language` field.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Af => "af",
+            Self::Ar => "ar",
+            Self::Az => "az",
+            Self::Be => "be",
+            Self::Bg => "bg",
+            Self::Bn => "bn",
+            Self::Bs => "bs",
+            Self::Ca => "ca",
+            Self::Cs => "cs",
+            Self::Cy => "cy",
+            Self::Da => "da",
+            Self::De => "de",
+            Self::El => "el",
+            Self::En => "en",
+            Self::Es => "es",
+            Self::Et => "et",
+            Self::Eu => "eu",
+            Self::Fa => "fa",
+            Self::Fi => "fi",
+            Self::Fr => "fr",
+            Self::Gl => "gl",
+            Self::Gu => "gu",
+            Self::He => "he",
+            Self::Hi => "hi",
+            Self::Hr => "hr",
+            Self::Hu => "hu",
+            Self::Hy => "hy",
+            Self::Id => "id",
+            Self::Is => "is",
+            Self::It => "it",
+            Self::Ja => "ja",
+            Self::Ka => "ka",
+            Self::Kk => "kk",
+            Self::Km => "km",
+            Self::Kn => "kn",
+            Self::Ko => "ko",
+            Self::Lo => "lo",
+            Self::Lt => "lt",
+            Self::Lv => "lv",
+            Self::Mk => "mk",
+            Self::Ml => "ml",
+            Self::Mn => "mn",
+            Self::Mr => "mr",
+            Self::Ms => "ms",
+            Self::Mt => "mt",
+            Self::My => "my",
+            Self::Ne => "ne",
+            Self::Nl => "nl",
+            Self::No => "no",
+            Self::Pa => "pa",
+            Self::Pl => "pl",
+            Self::Ps => "ps",
+            Self::Pt => "pt",
+            Self::Ro => "ro",
+            Self::Ru => "ru",
+            Self::Si => "si",
+            Self::Sk => "sk",
+            Self::Sl => "sl",
+            Self::So => "so",
+            Self::Sq => "sq",
+            Self::Sr => "sr",
+            Self::Sv => "sv",
+            Self::Sw => "sw",
+            Self::Ta => "ta",
+            Self::Te => "te",
+            Self::Tg => "tg",
+            Self::Th => "th",
+            Self::Tk => "tk",
+            Self::Tl => "tl",
+            Self::Tr => "tr",
+            Self::Uk => "uk",
+            Self::Ur => "ur",
+            Self::Uz => "uz",
+            Self::Vi => "vi",
+            Self::Yi => "yi",
+            Self::Yo => "yo",
+            Self::Zh => "zh",
+            Self::Other(code) => code.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for WhisperLanguage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<WhisperLanguage> for String {
+    fn from(language: WhisperLanguage) -> Self {
+        match language {
+            WhisperLanguage::Other(code) => code,
+            known => known.as_str().to_owned(),
+        }
+    }
+}
+
+/// Infer an audio container MIME type from a filename's extension, if known.
+#[must_use]
+pub fn infer_audio_mime(filename: &str) -> Option<&'static str> {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("wav") => Some("audio/wav"),
+        Some("webm") => Some("audio/webm"),
+        Some("mp3") => Some("audio/mpeg"),
+        Some("ogg" | "oga" | "opus") => Some("audio/ogg"),
+        Some("flac") => Some("audio/flac"),
+        Some("m4a" | "mp4") => Some("audio/mp4"),
+        Some("aac") => Some("audio/aac"),
+        _ => None,
+    }
+}
 
 /// Transcript and normalized provider metadata, with provider-specific data
 /// available through [`Self::raw`].
@@ -133,6 +418,9 @@ pub struct TranscriptionRequest {
     pub data: Vec<u8>,
     /// The file name to be used in the request
     pub filename: String,
+    /// Optional MIME type of the audio container (for example `"audio/wav"` or
+    /// `"audio/webm"`), preserved on multipart file uploads.
+    pub content_type: Option<String>,
     /// The language used in the response from the transcription model provider
     pub language: Option<String>,
     /// The prompt to be sent to the transcription model provider
@@ -159,6 +447,7 @@ impl TranscriptionRequestBuilder {
             request: TranscriptionRequest {
                 data,
                 filename: DEFAULT_FILENAME.to_owned(),
+                content_type: None,
                 language: None,
                 prompt: None,
                 temperature: None,
@@ -185,9 +474,16 @@ impl TranscriptionRequestBuilder {
         self
     }
 
-    /// Sets the output language.
-    pub fn language(mut self, language: String) -> Self {
-        self.request.language = Some(language);
+    /// Sets the audio container MIME type (for example `"audio/wav"` or
+    /// `"audio/webm"`).
+    pub fn content_type(mut self, content_type: impl Into<String>) -> Self {
+        self.request.content_type = Some(content_type.into());
+        self
+    }
+
+    /// Sets the language hint (accepts a [`WhisperLanguage`] or ISO-639 code).
+    pub fn language(mut self, language: impl Into<String>) -> Self {
+        self.request.language = Some(language.into());
         self
     }
 

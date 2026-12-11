@@ -7,3 +7,4 @@
 
 pub const TTS_1: &str = "tts-1";
 pub const TTS_1_HD: &str = "tts-1-hd";
+pub const GPT_4O_MINI_TTS: &str = "gpt-4o-mini-tts";

@@ -176,10 +176,80 @@ modality_operation!(
     ImageGeneration(ImageGenerationRequest => ImageGenerationResponse, ImageGeneration)
 );
 
-modality_operation!(
-    /// Generating speech.
-    AudioGeneration(AudioGenerationRequest => AudioGenerationResponse, AudioGeneration)
-);
+/// Generating speech.
+///
+/// Unary calls return the complete [`AudioGenerationResponse`]. Streaming calls
+/// on raw-audio wires yield [`bytes::Bytes`] chunks incrementally as they
+/// arrive while folding the full audio into the final response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioGeneration;
+
+impl Operation for AudioGeneration {
+    type Request = AudioGenerationRequest;
+    type Event = bytes::Bytes;
+    type End = AudioGenerationResponse;
+    type Response = AudioGenerationResponse;
+    type Fold = Traced<Self, AudioFold>;
+    type Emit = Free;
+
+    fn fold(_request: &Self::Request, call: &mut Call<'_>) -> Self::Fold {
+        let telemetry = call
+            .wire
+            .telemetry
+            .map_or(GenAiOperation::AudioGeneration, |telemetry| {
+                telemetry(call.mode)
+            });
+        debug_assert!(!telemetry.is_completion());
+        let span = if let Some(existing) = call.reused_span() {
+            existing
+        } else {
+            SpanBuilder::new(
+                call.wire.name,
+                call.wire.model.unwrap_or_default(),
+                telemetry,
+            )
+            .build()
+        };
+        call.instrument(span.clone());
+        Traced {
+            inner: AudioFold { audio: Vec::new() },
+            span,
+            record: |span, response| {
+                span.record_response(
+                    response.response_id.as_deref(),
+                    response.model.as_deref(),
+                    &response.usage,
+                )
+            },
+        }
+    }
+}
+
+/// Folds streamed [`bytes::Bytes`] audio chunks into an
+/// [`AudioGenerationResponse`] while preserving whole-document replies from
+/// JSON-envelope speech providers.
+pub struct AudioFold {
+    audio: Vec<u8>,
+}
+
+impl Fold<AudioGeneration> for AudioFold {
+    fn absorb(&mut self, chunk: &bytes::Bytes) -> Result<(), ProviderError> {
+        self.audio.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        mut response: AudioGenerationResponse,
+        reply: Reply,
+    ) -> Result<AudioGenerationResponse, ProviderError> {
+        if response.audio.is_empty() && !self.audio.is_empty() {
+            response.audio = self.audio;
+        }
+        stamp_fn!(AudioGenerationResponse)(&mut response, &reply);
+        Ok(response)
+    }
+}
 
 /// Pairs a reply's vectors positionally with the request's documents.
 /// Finishing rejects unequal vector and document counts, and widths that

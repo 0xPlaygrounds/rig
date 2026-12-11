@@ -1,6 +1,11 @@
 //! The Vertex AI `GenerateContent` completion wire and model identifiers.
-//! A streamed call re-emits the unary reply: this integration has no
-//! streaming RPC.
+//!
+//! Clients built with credentials (`VertexAi::from_env`, `with_credentials`)
+//! send unary requests to `:generateContent` and streamed requests to
+//! `:streamGenerateContent?alt=sse` over the client's HTTP transport with
+//! extra headers and ADC authentication. Clients built around a host-supplied
+//! SDK `PredictionService` (`with_prediction_service`) continue calling the
+//! supplied SDK service directly.
 //!
 //! ```no_run
 //! use rig_core::Model;
@@ -18,15 +23,17 @@ use crate::types::completion_response::PROVIDER_NAME;
 pub use crate::types::completion_response::rest_chunk;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE};
+use futures::StreamExt;
 use google_cloud_aiplatform_v1 as vertexai;
 use rig_core::completion::CompletionRequest;
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
 use rig_core::error::{EncodeError, ProviderError};
+use rig_core::json_utils::remove_preserving_order;
 use rig_core::operation::Completion;
 use rig_core::providers::gemini::completion as rest;
 use rig_core::providers::gemini::streaming::document::GenerateContentResponse;
 use rig_core::providers::gemini::streaming::{GenerateContentChunk, GenerateContentDecoder};
-use rig_core::wire::{Descriptor, Mode, Wire};
+use rig_core::wire::{Body, Descriptor, Encoded, Framing, Mode, Wire, WireFrame};
 
 pub use rig_core::providers::gemini::completion::GEMINI_2_5_FLASH;
 
@@ -185,18 +192,104 @@ impl rest::GenerateContentWire for GenerateContent {
     }
 }
 
-/// Both modes send the unary RPC; a streamed call re-emits its reply.
+/// Internal HTTP wire marker used to forward Vertex AI REST `GenerateContent`
+/// and SSE `streamGenerateContent` requests through `rig-core`'s HTTP transport
+/// (inheriting SSE framing, `MaxResponseBytes`, status classification, and
+/// `Observed` telemetry).
+#[derive(Clone)]
+struct GenerateContentRest;
+
+impl Wire for GenerateContentRest {
+    type Op = Completion;
+    type Payload = Encoded;
+    type Frame = WireFrame;
+    type Event = GenerateContentChunk;
+    type Decoder = GenerateContentDecoder;
+    type Reassembler = GenerateContentResponse;
+
+    fn describe(&self) -> Descriptor<'_> {
+        Descriptor::new(PROVIDER_NAME)
+    }
+
+    fn encode(&self, _request: CompletionRequest, _mode: Mode) -> Result<Encoded, EncodeError> {
+        Err(EncodeError::request(
+            "GenerateContentRest is an internal transport marker",
+        ))
+    }
+
+    fn decoder(&self) -> Self::Decoder {
+        GenerateContentDecoder::default()
+    }
+}
+
+fn parse_rest_chunk(frame: WireFrame) -> Result<GenerateContentChunk, ProviderError> {
+    let map: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(frame.as_bytes())
+        .map_err(|err| {
+            ProviderError::Response(format!(
+                "invalid Vertex AI GenerateContent JSON chunk: {err}"
+            ))
+        })?;
+    Ok(GenerateContentChunk(map))
+}
+
+/// Sends `GenerateContent` over Vertex AI REST (`:generateContent` unary and
+/// `:streamGenerateContent?alt=sse` streaming) with extra headers and ADC
+/// credentials when the client owns its credentials, or via the host-supplied
+/// SDK `PredictionService` when constructed with `with_prediction_service`.
 impl Transport<GenerateContent> for VertexAi {
     fn send(
         &self,
         mut request: vertexai::model::GenerateContentRequest,
-        _exchange: Exchange,
+        exchange: Exchange,
     ) -> Opening<GenerateContentChunk> {
+        let model_id = request.model.clone();
+        if self.credentials().is_some()
+            && (matches!(exchange.mode, Mode::Streaming) || self.prefers_rest())
+        {
+            let method = match exchange.mode {
+                Mode::Unary => "generateContent",
+                Mode::Streaming => "streamGenerateContent?alt=sse",
+            };
+            let uri = format!(
+                "{}/v1/projects/{}/locations/{}/publishers/google/models/{model_id}:{method}",
+                self.rest_origin(),
+                self.project(),
+                self.location(),
+            );
+            let mut body_value = match serde_json::to_value(&request) {
+                Ok(value) => value,
+                Err(err) => return Opening::failed(ProviderError::request(err)),
+            };
+            if let Some(obj) = body_value.as_object_mut() {
+                remove_preserving_order(obj, "model");
+            }
+            let bytes = match serde_json::to_vec(&body_value) {
+                Ok(bytes) => bytes,
+                Err(err) => return Opening::failed(ProviderError::request(err)),
+            };
+            let http_req = match http::Request::post(uri)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Body::Bytes(bytes))
+            {
+                Ok(req) => req,
+                Err(err) => return Opening::failed(ProviderError::request(err)),
+            };
+            let framing = match exchange.mode {
+                Mode::Unary => Framing::Whole,
+                Mode::Streaming => Framing::Sse,
+            };
+            let encoded = Encoded::new(http_req, framing);
+            let opening = self.send_signed_http::<GenerateContentRest>(encoded, exchange);
+            return Opening::new(async move {
+                let opened = opening.await?;
+                Ok(opened.map_frames(|frames| frames.map(|item| item.and_then(parse_rest_chunk))))
+            });
+        }
+
         request.model = format!(
-            "projects/{}/locations/{}/publishers/google/models/{}",
+            "projects/{}/locations/{}/publishers/google/models/{model_id}",
             self.project(),
             self.location(),
-            request.model
         );
         let client = self.clone();
         Opening::new(async move {
@@ -211,9 +304,6 @@ impl Transport<GenerateContent> for VertexAi {
                 .await
             {
                 Ok(response) => {
-                    // The reply's REST JSON is the response's `raw`, in both
-                    // modes, and the one frame. One that does not transcode
-                    // fails the call.
                     let chunk = rest_chunk(&response)?;
                     let document = serde_json::Value::Object(chunk.0.clone());
                     Ok(Opened::new(futures::stream::iter([Ok(chunk)])).with_document(document))

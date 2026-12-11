@@ -19,6 +19,7 @@ pub mod copilot;
 pub mod deepseek;
 pub mod doubleword;
 pub mod gemini;
+pub mod google_tts;
 pub mod groq;
 pub mod huggingface;
 pub mod hyperbolic;

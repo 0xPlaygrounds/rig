@@ -40,11 +40,13 @@ use crate::wire::{
 };
 use std::marker::PhantomData;
 
+mod auth;
 mod dyn_model;
 pub(crate) mod http_transport;
 mod local;
 mod policy;
 
+pub use auth::{HttpCredentialSource, Signed, StaticBearer};
 pub use dyn_model::DynModel;
 pub use local::{Local, Step};
 pub use policy::{
@@ -483,24 +485,31 @@ impl<F: WasmCompatSend + 'static> Opened<F> {
     ///     let _ = link.map_frames(|frames| frames);
     /// }
     /// ```
-    pub fn map_frames<S>(
-        mut self,
+    pub fn map_frames<G, S>(
+        self,
         frames: impl FnOnce(WasmBoxedStream<'static, Result<F, ProviderError>>) -> S,
-    ) -> Self
+    ) -> Opened<G>
     where
-        S: futures::Stream<Item = Result<F, ProviderError>> + WasmCompatSend + 'static,
+        G: WasmCompatSend + 'static,
+        S: futures::Stream<Item = Result<G, ProviderError>> + WasmCompatSend + 'static,
     {
         let boxed = match self.frames {
             Frames::Stream(frames) => frames,
             Frames::Link(_) => {
                 let refused = LinkError::unsupported("map_frames on a link with lane calls");
-                self.frames = Frames::Once(Some(Err(refused.into())));
-                return self;
+                return Opened {
+                    frames: Frames::Once(Some(Err(refused.into()))),
+                    meta: self.meta,
+                    mode: PhantomData,
+                };
             }
             Frames::Once(frame) => Box::pin(futures::stream::iter(frame)),
         };
-        self.frames = Frames::Stream(Box::pin(frames(boxed)));
-        self
+        Opened {
+            frames: Frames::Stream(Box::pin(frames(boxed))),
+            meta: self.meta,
+            mode: PhantomData,
+        }
     }
 }
 

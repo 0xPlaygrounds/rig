@@ -506,3 +506,20 @@ fn sse_and_ndjson_fast_path_handle_split_utf8_and_crlf_boundaries() {
         ]
     );
 }
+
+#[test]
+fn framing_chunks_yields_raw_binary_chunks_and_enforces_limit() {
+    let Some(mut lines) = Framing::Chunks.framer_with_limit(4) else {
+        panic!("Chunks framing must construct a streaming framer");
+    };
+    let first: Vec<_> = lines.push(b"\xff\x00\x01").collect();
+    assert_eq!(first, vec![Ok(WireFrame::Bytes(b"\xff\x00\x01".to_vec()))]);
+
+    let empty: Vec<_> = lines.push(b"").collect();
+    assert!(empty.is_empty());
+
+    let too_big: Vec<_> = lines.push(b"\x02\x03\x04\x05\x06").collect();
+    assert_eq!(too_big, vec![Err(TooLarge { limit: 4, asked: 5 })]);
+
+    assert!(lines.finish().is_none());
+}
