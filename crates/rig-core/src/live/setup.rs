@@ -85,11 +85,19 @@ impl SetupError {
 }
 
 fn scrub_setup_value(raw: &str) -> String {
-    const MAX_CHARS: usize = 64;
-    let scrubbed = crate::redact::text(raw);
+    const MAX_CHARS: usize = 32;
+    let lower = raw.to_ascii_lowercase();
+    let looks_like_secret = [
+        "sk-", "pk-", "rk-", "bearer ", "aiza", "ghp_", "gho_", "xoxb-", "xoxp-", "eyj",
+    ]
+    .iter()
+    .any(|prefix| lower.contains(prefix));
+    if looks_like_secret {
+        return "<redacted>".to_owned();
+    }
     let mut out = String::new();
     let mut count = 0usize;
-    for ch in scrubbed.chars() {
+    for ch in raw.chars() {
         if count == MAX_CHARS {
             out.push_str("...");
             break;
