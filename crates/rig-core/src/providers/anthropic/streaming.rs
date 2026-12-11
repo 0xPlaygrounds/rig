@@ -158,7 +158,7 @@ impl Counts {
             0.0
         } else {
             let rate = cache_write_rate.filter(|rate| rate.is_finite() && *rate >= 0.0)?;
-            (short as f64 / 1_000_000.0) * rate
+            short as f64 * rate
         };
         let long_cost = if long == 0 {
             0.0
@@ -166,9 +166,23 @@ impl Counts {
             if !input_rate.is_finite() || input_rate < 0.0 {
                 return None;
             }
-            (long as f64 / 1_000_000.0) * (input_rate * 2.0)
+            long as f64 * input_rate * 2.0
         };
-        let total = short_cost + long_cost;
+        let total = if (short_cost + long_cost).is_finite() {
+            (short_cost + long_cost) / 1_000_000.0
+        } else {
+            let s = if short == 0 {
+                0.0
+            } else {
+                (short as f64 / 1_000_000.0) * cache_write_rate?
+            };
+            let l = if long == 0 {
+                0.0
+            } else {
+                (long as f64 / 1_000_000.0) * (input_rate * 2.0)
+            };
+            s + l
+        };
         (total.is_finite() && total >= 0.0).then_some(total)
     }
 }

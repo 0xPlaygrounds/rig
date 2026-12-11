@@ -419,7 +419,15 @@ fn price_tokens_usd(tokens: u64, per_million: f64) -> Option<f64> {
     if tokens == 0 {
         return Some(0.0);
     }
-    let usd = (tokens as f64 / 1_000_000.0) * per_million;
+    // Multiply before dividing so normal token counts stay bit-identical to
+    // the recorded effect corpus, falling back to divide-first only if the
+    // intermediate product would overflow f64.
+    let product = tokens as f64 * per_million;
+    let usd = if product.is_finite() {
+        product / 1_000_000.0
+    } else {
+        (tokens as f64 / 1_000_000.0) * per_million
+    };
     valid_rate(usd).then_some(usd)
 }
 
