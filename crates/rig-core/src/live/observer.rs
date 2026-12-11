@@ -86,6 +86,11 @@ pub enum LinkObservation<'a> {
 /// Sink installed on a [`LinkSession`](crate::session::LinkSession) to observe
 /// wire frames, startup outcomes, and machine-local decisions without ever
 /// receiving handshake headers or credentials.
+///
+/// Non-audio frames (including prompt text, transcripts, and provider session
+/// handles such as Gemini resumption handles) are delivered verbatim to the
+/// sink, so install observers only on trusted diagnostic sinks and avoid
+/// logging raw frames wholesale to untrusted destinations.
 pub trait LinkObserver: WasmCompatSend + WasmCompatSync + 'static {
     /// Record one observation.
     fn observe(&self, observation: LinkObservation<'_>);
@@ -207,7 +212,7 @@ impl Drop for LiveTap {
     }
 }
 
-impl<W: LiveWire> SessionTap<W, LiveEvent> for LiveTap {
+impl<W: LiveWire, E> SessionTap<W, LiveEvent<E>> for LiveTap {
     fn on_opened(&mut self) {
         if self.phase == StartupPhase::Dialing {
             self.phase = StartupPhase::Starting;
@@ -283,7 +288,7 @@ impl<W: LiveWire> SessionTap<W, LiveEvent> for LiveTap {
         self.observer.observe(LinkObservation::Received { frame });
     }
 
-    fn on_event(&mut self, event: &LiveEvent) {
+    fn on_event(&mut self, event: &LiveEvent<E>) {
         match event {
             LiveEvent::Ready { .. } => {
                 self.phase = StartupPhase::Ready;

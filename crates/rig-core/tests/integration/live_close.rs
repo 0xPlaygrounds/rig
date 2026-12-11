@@ -12,7 +12,7 @@ use rig_core::error::{LinkError, ProviderError};
 use rig_core::link::socket::Sockets;
 use rig_core::live::{LiveControl, LiveEvent, LiveSetup};
 use rig_core::providers::openai::OpenAIConfig;
-use rig_core::providers::openai::gpt_live::GptLive;
+use rig_core::providers::openai::gpt_live::{GptLive, GptLiveEvent};
 use rig_core::session::{Clock as SessionClock, LinkSession};
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
 use rig_tungstenite::TungsteniteClient;
@@ -126,7 +126,7 @@ async fn default_close_wait_emits_final_described_before_ended() -> Result<()> {
         .position(|ev| {
             matches!(
                 ev,
-                LiveEvent::Described(snap)
+                LiveEvent::Native(GptLiveEvent::Described(snap))
                     if snap.id.as_deref() == Some("live_close_1")
                         && snap.status.as_deref() == Some("closed")
                         && snap.extra.get("final_turns") == Some(&json!(2))

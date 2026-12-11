@@ -92,7 +92,7 @@ async fn wait_ready(session: &mut LinkSession<GptLive>, clock: &FakeClock) -> Re
 async fn finish_close(
     session: &mut LinkSession<GptLive>,
     clock: &FakeClock,
-    events: &mut Vec<LiveEvent>,
+    events: &mut Vec<LiveEvent<rig_core::providers::openai::gpt_live::GptLiveEvent>>,
 ) -> Result<()> {
     let _ = session.control(clock.now(), LiveControl::Close)?;
     loop {

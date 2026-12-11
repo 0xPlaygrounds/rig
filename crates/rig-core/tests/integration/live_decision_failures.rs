@@ -9,11 +9,11 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use rig_core::decision::{Answer, ChoiceValue};
 use rig_core::link::socket::Sockets;
-use rig_core::live::{
-    DecisionSource, DelegationTarget, ErrorClass, LiveControl, LiveError, LiveEvent, LiveSetup,
-};
+use rig_core::live::{ErrorClass, LiveControl, LiveError, LiveEvent, LiveSetup};
 use rig_core::providers::openai::OpenAIConfig;
-use rig_core::providers::openai::gpt_live::GptLive;
+use rig_core::providers::openai::gpt_live::{
+    DecisionSource, DelegationTarget, GptLive, GptLiveEvent,
+};
 use rig_core::session::{Clock as SessionClock, LinkSession};
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
 use rig_tungstenite::TungsteniteClient;
@@ -100,7 +100,7 @@ async fn decision_failed_fails_only_named_delegation_and_keeps_session_open() ->
         let turn =
             tokio::time::timeout(Duration::from_secs(5), session.turn(&session_clock)).await??;
         while let Some(ev) = session.event() {
-            if matches!(ev, LiveEvent::Decided { .. }) && !closed {
+            if matches!(ev, LiveEvent::Native(GptLiveEvent::Decided { .. })) && !closed {
                 closed = true;
                 let _ = session.control(session_clock.now(), LiveControl::Close)?;
             }
@@ -117,11 +117,11 @@ async fn decision_failed_fails_only_named_delegation_and_keeps_session_open() ->
     let delegated_ids: Vec<&str> = events
         .iter()
         .filter_map(|ev| match ev {
-            LiveEvent::Delegated {
+            LiveEvent::Native(GptLiveEvent::Delegated {
                 delegation,
                 target: DelegationTarget::Decisions,
                 ..
-            } => Some(delegation.as_str()),
+            }) => Some(delegation.as_str()),
             _ => None,
         })
         .collect();
@@ -131,31 +131,33 @@ async fn decision_failed_fails_only_named_delegation_and_keeps_session_open() ->
     let failed_ids: Vec<Option<&str>> = events
         .iter()
         .filter_map(|ev| match ev {
-            LiveEvent::DecisionFailed { delegation, .. } => Some(delegation.as_deref()),
+            LiveEvent::Native(GptLiveEvent::DecisionFailed { delegation, .. }) => {
+                Some(delegation.as_deref())
+            }
             _ => None,
         })
         .collect();
     ensure!(failed_ids == [Some("d1")], "got {failed_ids:?}");
     ensure!(events.iter().any(|ev| matches!(
         ev,
-        LiveEvent::DecisionFailed {
+        LiveEvent::Native(GptLiveEvent::DecisionFailed {
             delegation: Some(id),
             error: LiveError::Provider {
                 code: Some(code),
                 class: ErrorClass::Survivable,
                 ..
             },
-        } if id == "d1" && code == "decision_failed"
+        }) if id == "d1" && code == "decision_failed"
     )));
 
     // d2 arrived via Decided with its choice, confidence, and distribution.
     let decided = events.iter().find_map(|ev| match ev {
-        LiveEvent::Decided {
+        LiveEvent::Native(GptLiveEvent::Decided {
             delegation,
             trigger,
             source,
             decision,
-        } => Some((delegation, trigger, source, decision)),
+        }) => Some((delegation, trigger, source, decision)),
         _ => None,
     });
     let Some((delegation, trigger, source, decision)) = decided else {
@@ -229,13 +231,13 @@ async fn pending_decisions_all_fail_before_ended_on_session_or_socket_close() ->
     let d1_idx = events
         .iter()
         .position(
-            |ev| matches!(ev, LiveEvent::DecisionFailed { delegation: Some(d), .. } if d == "d1"),
+            |ev| matches!(ev, LiveEvent::Native(GptLiveEvent::DecisionFailed { delegation: Some(d), .. }) if d == "d1"),
         )
         .ok_or_else(|| anyhow::anyhow!("missing DecisionFailed for d1"))?;
     let d2_idx = events
         .iter()
         .position(
-            |ev| matches!(ev, LiveEvent::DecisionFailed { delegation: Some(d), .. } if d == "d2"),
+            |ev| matches!(ev, LiveEvent::Native(GptLiveEvent::DecisionFailed { delegation: Some(d), .. }) if d == "d2"),
         )
         .ok_or_else(|| anyhow::anyhow!("missing DecisionFailed for d2"))?;
     let ended_idx = events
@@ -282,13 +284,13 @@ async fn pending_decisions_all_fail_before_ended_on_session_or_socket_close() ->
     let d1_drop = drop_events
         .iter()
         .position(
-            |ev| matches!(ev, LiveEvent::DecisionFailed { delegation: Some(d), .. } if d == "d1"),
+            |ev| matches!(ev, LiveEvent::Native(GptLiveEvent::DecisionFailed { delegation: Some(d), .. }) if d == "d1"),
         )
         .ok_or_else(|| anyhow::anyhow!("missing DecisionFailed for d1 on socket close"))?;
     let d2_drop = drop_events
         .iter()
         .position(
-            |ev| matches!(ev, LiveEvent::DecisionFailed { delegation: Some(d), .. } if d == "d2"),
+            |ev| matches!(ev, LiveEvent::Native(GptLiveEvent::DecisionFailed { delegation: Some(d), .. }) if d == "d2"),
         )
         .ok_or_else(|| anyhow::anyhow!("missing DecisionFailed for d2 on socket close"))?;
     let closed_err = drop_events
@@ -343,7 +345,7 @@ async fn provider_started_decision_preserves_trigger_and_input_source() -> Resul
         let turn =
             tokio::time::timeout(Duration::from_secs(5), session.turn(&session_clock)).await??;
         while let Some(ev) = session.event() {
-            if matches!(ev, LiveEvent::Decided { .. }) && !closed {
+            if matches!(ev, LiveEvent::Native(GptLiveEvent::Decided { .. })) && !closed {
                 closed = true;
                 let _ = session.control(session_clock.now(), LiveControl::Close)?;
             }
@@ -359,12 +361,12 @@ async fn provider_started_decision_preserves_trigger_and_input_source() -> Resul
     let matched = events.iter().any(|ev| {
         matches!(
             ev,
-            LiveEvent::Decided {
+            LiveEvent::Native(GptLiveEvent::Decided {
                 delegation: None,
                 trigger: Some(trigger),
                 source: Some(DecisionSource::InputTranscript { event }),
                 decision,
-            } if trigger == "trig_42"
+            }) if trigger == "trig_42"
                 && event == "evt_in_9"
                 && matches!(
                     decision.answers.first(),

@@ -345,13 +345,13 @@ impl Replies {
     /// End `reply` with `status` and `why`, or as cut (`ReplyEndReason::Cut`)
     /// if it was cut, and with `retire` its calls. The event of its end, unless
     /// it had ended.
-    pub(crate) fn end(
+    pub(crate) fn end<E>(
         &mut self,
         reply: u64,
         status: ReplyStatus,
         why: ReplyEndReason,
         retire: bool,
-    ) -> Option<LiveEvent> {
+    ) -> Option<LiveEvent<E>> {
         let ended = self.reply(reply)?;
         let (cut, status, why) = match ended.stage {
             Stage::Open => (None, status, why),
@@ -392,12 +392,12 @@ impl Replies {
     /// Note the call `id` of `reply`. Its announcement, if it is to be
     /// announced: an open reply made it, and no kept reply made a call of
     /// that id before.
-    pub(crate) fn call(
+    pub(crate) fn call<E>(
         &mut self,
         reply: u64,
         (id, name): (&str, &str),
         arguments: String,
-    ) -> Result<Option<LiveEvent>, ProviderError> {
+    ) -> Result<Option<LiveEvent<E>>, ProviderError> {
         let known = self.made(id);
         let open = |reply: &&mut Reply| !known && matches!(reply.stage, Stage::Open);
         let Some(made) = self.reply(reply).filter(open) else {
@@ -418,6 +418,17 @@ impl Replies {
             name,
             arguments,
         }))
+    }
+
+    /// Maximum tool calls permitted within a single reply.
+    pub(crate) const fn max_calls_per_reply() -> usize {
+        CALLS
+    }
+
+    /// Remaining tool-call capacity on `reply` if it is currently open.
+    pub(crate) fn remaining_call_capacity(&self, reply: u64) -> Option<usize> {
+        let kept = self.kept.iter().find(|r| r.number == reply)?;
+        matches!(kept.stage, Stage::Open).then(|| CALLS.saturating_sub(kept.calls.len()))
     }
 
     /// Whether a kept reply made a call of the id `id`.
@@ -494,6 +505,22 @@ impl Replies {
             }
         }
         unsettled
+    }
+
+    /// Emit [`LiveEvent::ToolCallFailed`] for every still-unsettled call and
+    /// mark them done so subsequent drains never double-emit.
+    pub(crate) fn fail_unsettled<W: super::LiveWire, E>(
+        &mut self,
+        error: &LiveError,
+        out: &mut crate::session::Tx<W, LiveEvent<E>>,
+    ) -> Result<(), ProviderError> {
+        for call in self.drain_unsettled_calls() {
+            out.emit(LiveEvent::ToolCallFailed {
+                call,
+                error: error.clone(),
+            })?;
+        }
+        Ok(())
     }
 
     /// How many chunks of audio were held back.

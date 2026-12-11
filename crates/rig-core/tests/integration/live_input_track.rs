@@ -96,7 +96,7 @@ fn setup() -> LiveSetup {
 async fn pump_until_ready(
     session: &mut LinkSession<GptLive>,
     clock: &FakeClock,
-) -> Result<Vec<LiveEvent>> {
+) -> Result<Vec<LiveEvent<rig_core::providers::openai::gpt_live::GptLiveEvent>>> {
     let mut events = Vec::new();
     for _ in 0..32 {
         let _ = tokio::time::timeout(Duration::from_secs(5), session.turn(clock)).await??;

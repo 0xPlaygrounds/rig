@@ -230,7 +230,7 @@ where
         // What the last turn told is read before the session is left.
         while let Some(event) = session.event() {
             let now = clock.now();
-            let mut ask = |cmd: LiveControl| {
+            let mut ask = |cmd: LiveControl<M::NativeControl>| {
                 let asked = session.control(now, cmd);
                 assert!(asked.is_ok(), "a request was refused");
             };
@@ -282,17 +282,6 @@ where
                     ask(LiveControl::ToolResult { call, output });
                     answered = true;
                 }
-                LiveEvent::ToolCallBatch { calls, .. } => {
-                    for item in calls {
-                        told.tool_calls.push((item.name, item.arguments));
-                        let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                        ask(LiveControl::ToolResult {
-                            call: item.call,
-                            output,
-                        });
-                    }
-                    answered = true;
-                }
                 LiveEvent::ReplyEnded { reply, status, .. } => {
                     let said = status == ReplyStatus::Completed && told.reply(reply).2 > 0;
                     told.reply(reply).1 = Some(status);
@@ -309,7 +298,7 @@ where
                 }
                 LiveEvent::Error(error)
                 | LiveEvent::Refused { error, .. }
-                | LiveEvent::DecisionFailed { error, .. } => told.errors.push(error.to_string()),
+                | LiveEvent::ToolCallFailed { error, .. } => told.errors.push(error.to_string()),
                 LiveEvent::ReplyStarted { reply } => told.began(reply),
                 LiveEvent::Ended(reason) => told.ended = Some(reason),
                 LiveEvent::PersonStopped
@@ -317,18 +306,8 @@ where
                 | LiveEvent::InputBacklog { .. }
                 | LiveEvent::NotTruncated { .. }
                 | LiveEvent::Accepted { .. }
-                | LiveEvent::Delegated { .. }
-                | LiveEvent::Decided { .. }
-                | LiveEvent::DecisionItemAdded { .. }
-                | LiveEvent::DecisionItemRemoved { .. }
                 | LiveEvent::Usage { .. }
-                | LiveEvent::Muted(_)
-                | LiveEvent::Described(_)
-                | LiveEvent::Backend { .. }
-                | LiveEvent::Transport(_)
-                | LiveEvent::Info { .. }
-                | LiveEvent::Resumable { .. }
-                | LiveEvent::GoAway { .. }
+                | LiveEvent::Native(_)
                 | LiveEvent::Raw(_) => {}
             }
         }
@@ -681,14 +660,20 @@ where
                 && let Poll::Ready(turned) = control.poll_turn(cx, &clock)
             {
                 over[0] = said(turned, "the channel's session failed");
-                events.extend(std::iter::from_fn(|| control.event()).map(|event| (false, event)));
+                events.extend(
+                    std::iter::from_fn(|| control.event())
+                        .map(|event| (false, event.into_common())),
+                );
                 return Poll::Ready((events, Vec::new()));
             }
             if let Some(Poll::Ready(turned)) = side.as_mut().map(|side| side.poll_turn(cx, &clock))
             {
                 let ended = said(turned, "the attached session failed");
                 let attached = side.as_mut().expect("polled");
-                events.extend(std::iter::from_fn(|| attached.event()).map(|event| (true, event)));
+                events.extend(
+                    std::iter::from_fn(|| attached.event())
+                        .map(|event| (true, event.into_common())),
+                );
                 if ended {
                     side = None;
                 }
@@ -746,10 +731,10 @@ where
             assert!(asked.is_ok(), "the close was refused");
         }
         let placed_now: Vec<_> = std::iter::from_fn(|| control.event())
-            .map(|event| (false, event))
+            .map(|event| (false, event.into_common()))
             .collect();
         for (attached, event) in events.into_iter().chain(placed_now) {
-            let mut ask = |cmd: LiveControl| {
+            let mut ask = |cmd: LiveControl<M::NativeControl>| {
                 let asked = control.control(now, cmd);
                 assert!(asked.is_ok(), "a request was refused");
             };
@@ -768,14 +753,13 @@ where
                     ..
                 } => {
                     let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                    let result = LiveControl::ToolResult { call, output };
                     // One owner answers: the attached session when there is one.
                     match (&mut side, attached) {
                         (Some(side), true) => {
-                            let asked = side.control(now, result);
+                            let asked = side.control(now, LiveControl::ToolResult { call, output });
                             assert!(asked.is_ok(), "the attached session refused the result");
                         }
-                        (None, false) => ask(result),
+                        (None, false) => ask(LiveControl::ToolResult { call, output }),
                         _ => continue,
                     }
                     told.tool_calls.push((name, arguments));
@@ -783,7 +767,7 @@ where
                 }
                 LiveEvent::Error(error)
                 | LiveEvent::Refused { error, .. }
-                | LiveEvent::DecisionFailed { error, .. } => told.errors.push(error.to_string()),
+                | LiveEvent::ToolCallFailed { error, .. } => told.errors.push(error.to_string()),
                 // The attached session is told what the call's is: it is counted once.
                 _ if attached => {}
                 LiveEvent::Audio(chunk) => {
@@ -841,19 +825,8 @@ where
                 | LiveEvent::InputBacklog { .. }
                 | LiveEvent::NotTruncated { .. }
                 | LiveEvent::Accepted { .. }
-                | LiveEvent::Delegated { .. }
-                | LiveEvent::Decided { .. }
-                | LiveEvent::DecisionItemAdded { .. }
-                | LiveEvent::DecisionItemRemoved { .. }
                 | LiveEvent::Usage { .. }
-                | LiveEvent::Muted(_)
-                | LiveEvent::Described(_)
-                | LiveEvent::Backend { .. }
-                | LiveEvent::Transport(_)
-                | LiveEvent::Info { .. }
-                | LiveEvent::ToolCallBatch { .. }
-                | LiveEvent::Resumable { .. }
-                | LiveEvent::GoAway { .. }
+                | LiveEvent::Native(_)
                 | LiveEvent::Raw(_) => {}
             }
         }

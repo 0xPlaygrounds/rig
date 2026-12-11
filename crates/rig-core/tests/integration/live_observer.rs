@@ -413,6 +413,10 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
     // 3. Structural audio filtering + custom machine take()/emit(Ready) + note() +
     // scrubbed fatal provider code on both Error and Refused paths.
     struct CustomMachine;
+    impl rig_core::live::LiveExtension for CustomMachine {
+        type NativeControl = std::convert::Infallible;
+        type NativeEvent = std::convert::Infallible;
+    }
     impl Machine for CustomMachine {
         type Link = LiveSocket;
         type Command = LiveInput;
@@ -537,6 +541,10 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
 
     // 4. Fatal startup error via Refused with canary in code/message emits scrubbed Failed.
     struct FatalRefusedMachine;
+    impl rig_core::live::LiveExtension for FatalRefusedMachine {
+        type NativeControl = std::convert::Infallible;
+        type NativeEvent = std::convert::Infallible;
+    }
     impl Machine for FatalRefusedMachine {
         type Link = LiveSocket;
         type Command = LiveInput;

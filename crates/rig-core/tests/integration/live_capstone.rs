@@ -21,12 +21,15 @@ use rig_core::driver::Deadline;
 use rig_core::http_client::DynHttpClient;
 use rig_core::link::socket::Sockets;
 use rig_core::live::{
-    Activity, AudioFormat, CaptionAdmission, ContextChannel, DecisionItem, Delegation,
-    DelegationTarget, HistoryItem, InputTrack, LinkObservation, LinkObserver, LiveControl,
-    LiveEvent, LiveMedia, LiveSetup, Pacing, ReplyBoundary, Utterances, VoiceId,
+    Activity, AudioFormat, CaptionAdmission, HistoryItem, InputTrack, LinkObservation,
+    LinkObserver, LiveControl, LiveEvent, LiveMedia, LiveSetup, Pacing, ReplyBoundary, Utterances,
+    VoiceId,
 };
 use rig_core::message::Message;
-use rig_core::providers::openai::gpt_live::GptLive;
+use rig_core::providers::openai::gpt_live::{
+    ContextChannel, DecisionItem, Delegation, DelegationTarget, GptLive, GptLiveControl,
+    GptLiveEvent,
+};
 use rig_core::providers::openai::{GPT_LIVE_1_1, OpenAIConfig};
 use rig_core::session::{Clock as SessionClock, LinkSession};
 use rig_http::observer::{Observation, Observed, Observer, observing};
@@ -308,19 +311,10 @@ async fn run_capstone() -> Result<()> {
         model: GPT_LIVE_1_1.into(),
         instructions: "Collect the caller's full name and address.".into(),
         voice: Some(VoiceId::Named("marin".into())),
-        delegation: Delegation::Decisions {
-            model: "gpt-6-luna".into(),
-            questions: vec![Question::choice(
-                Some("helper".into()),
-                "Choose LIGHT or HEAVY helper work.",
-                vec![ChoiceOption::new("LIGHT"), ChoiceOption::new("HEAVY")],
-            )],
-        },
         history: vec![
             HistoryItem::Person("Hello, I need to complete the form.".into()),
             HistoryItem::Assistant("Sure, what is your full name?".into()),
         ],
-        store: Some(false),
         ..LiveSetup::default()
     };
     let track = InputTrack {
@@ -335,6 +329,15 @@ async fn run_capstone() -> Result<()> {
         capacity_bytes: AudioFormat::PCM_16K.bytes_for(Duration::from_secs(10)),
     };
     let machine = GptLive::new(setup)
+        .with_delegation(Delegation::Decisions {
+            model: "gpt-6-luna".into(),
+            questions: vec![Question::choice(
+                Some("helper".into()),
+                "Choose LIGHT or HEAVY helper work.",
+                vec![ChoiceOption::new("LIGHT"), ChoiceOption::new("HEAVY")],
+            )],
+        })
+        .with_store(false)
         .with_options(GptLive::default_options())
         .with_input_track(track)?
         .with_reply_boundary(ReplyBoundary {
@@ -378,18 +381,18 @@ async fn run_capstone() -> Result<()> {
     }
 
     // 2. Add decision item + thinking append; wait for BOTH receipts before clip playback.
-    let ControlFlow::Continue(item_cmd) = session.control(
+    let ControlFlow::Continue(item_cmd) = session.native(
         clock.now(),
-        LiveControl::AddDecisionItem(DecisionItem::user(
+        GptLiveControl::AddDecisionItem(DecisionItem::user(
             "Workspace: the form shows the Name field.",
         )),
     )?
     else {
         bail!("closed before item");
     };
-    let ControlFlow::Continue(think_cmd) = session.control(
+    let ControlFlow::Continue(think_cmd) = session.native(
         clock.now(),
-        LiveControl::Context {
+        GptLiveControl::Context {
             channel: ContextChannel::Thinking,
             text: "Workspace: the form shows the Name field.".into(),
             about: None,
@@ -451,20 +454,20 @@ async fn run_capstone() -> Result<()> {
                     person_said.push_str(&text);
                     provider_events.push("person_said");
                 }
-                LiveEvent::Delegated {
+                LiveEvent::Native(GptLiveEvent::Delegated {
                     delegation,
                     target: DelegationTarget::Decisions,
                     ..
-                } => {
+                }) => {
                     saw_delegated = true;
                     active_delegation = Some(delegation);
                     provider_events.push("delegated");
                 }
-                LiveEvent::Decided {
+                LiveEvent::Native(GptLiveEvent::Decided {
                     delegation,
                     decision,
                     ..
-                } => {
+                }) => {
                     if let Some(d) = delegation {
                         active_delegation = Some(d);
                     }
@@ -502,20 +505,20 @@ async fn run_capstone() -> Result<()> {
                     person_said.push_str(&text);
                     provider_events.push("person_said");
                 }
-                LiveEvent::Delegated {
+                LiveEvent::Native(GptLiveEvent::Delegated {
                     delegation,
                     target: DelegationTarget::Decisions,
                     ..
-                } => {
+                }) => {
                     saw_delegated = true;
                     active_delegation = Some(delegation);
                     provider_events.push("delegated");
                 }
-                LiveEvent::Decided {
+                LiveEvent::Native(GptLiveEvent::Decided {
                     delegation,
                     decision,
                     ..
-                } => {
+                }) => {
                     if let Some(d) = delegation {
                         active_delegation = Some(d);
                     }
@@ -608,9 +611,9 @@ async fn run_capstone() -> Result<()> {
     ensure!(form.get("name").map(String::as_str) == Some("Sam Rivera"));
 
     // 5. Send Commentary about the delegation, read Accepted + reply asking for address + Usage.
-    let ControlFlow::Continue(commentary_cmd) = session.control(
+    let ControlFlow::Continue(commentary_cmd) = session.native(
         clock.now(),
-        LiveControl::Context {
+        GptLiveControl::Context {
             channel: ContextChannel::Commentary,
             text: "The name Sam Rivera was saved. Ask for the address.".into(),
             about: active_delegation,
@@ -649,7 +652,8 @@ async fn run_capstone() -> Result<()> {
     );
 
     // 6. Mute(true), Mute(false), and clean Close.
-    let ControlFlow::Continue(mute_cmd) = session.control(clock.now(), LiveControl::Mute(true))?
+    let ControlFlow::Continue(mute_cmd) =
+        session.native(clock.now(), GptLiveControl::Mute(true))?
     else {
         bail!("closed before Mute(true)");
     };
@@ -666,13 +670,13 @@ async fn run_capstone() -> Result<()> {
                 LiveEvent::Refused { command, error } => {
                     bail!("mute command {command:?} refused: {error}");
                 }
-                LiveEvent::Muted(m) => muted_states.push(m),
+                LiveEvent::Native(GptLiveEvent::Muted(m)) => muted_states.push(m),
                 _ => {}
             }
         }
     }
     let ControlFlow::Continue(unmute_cmd) =
-        session.control(clock.now(), LiveControl::Mute(false))?
+        session.native(clock.now(), GptLiveControl::Mute(false))?
     else {
         bail!("closed before Mute(false)");
     };
@@ -688,7 +692,7 @@ async fn run_capstone() -> Result<()> {
                 LiveEvent::Refused { command, error } => {
                     bail!("unmute command {command:?} refused: {error}");
                 }
-                LiveEvent::Muted(m) => muted_states.push(m),
+                LiveEvent::Native(GptLiveEvent::Muted(m)) => muted_states.push(m),
                 _ => {}
             }
         }

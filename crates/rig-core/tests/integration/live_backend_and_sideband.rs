@@ -1,8 +1,8 @@
 //! Integration tests for GPT Live Responses backend delegation (`response.event`
-//! -> `LiveEvent::Backend` + `LiveEvent::ToolCall`, `ToolResult` via
-//! `response.item.create` without `delegation_id`, `BackendItem`, `RunBackend`,
-//! and holding the delegation open across tool rounds) AND `GptLive::sideband`
-//! + `OpenAIConfig::live_sideband`.
+//! -> `LiveEvent::Native(GptLiveEvent::Backend)` + `LiveEvent::ToolCall`,
+//! `ToolResult` via `response.item.create` without `delegation_id`,
+//! `BackendItem`, `RunBackend`, and holding the delegation open across tool
+//! rounds) AND `GptLive::sideband` + `OpenAIConfig::live_sideband`.
 
 use std::ops::ControlFlow;
 use std::time::Duration;
@@ -12,12 +12,15 @@ use bytes::Bytes;
 use rig_core::completion::ToolDefinition;
 use rig_core::link::socket::Sockets;
 use rig_core::live::{
-    AudioFormat, BackendEvent, ContextChannel, Delegation, DelegationTarget, LiveControl,
-    LiveError, LiveEvent, LiveMedia, LiveSetup, ReplyBoundary, ReplyEndReason, ResponsesBackend,
+    AudioFormat, LiveControl, LiveError, LiveEvent, LiveMedia, LiveSetup, ReplyBoundary,
+    ReplyEndReason,
 };
 use rig_core::message::ToolName;
 use rig_core::providers::openai::OpenAIConfig;
-use rig_core::providers::openai::gpt_live::GptLive;
+use rig_core::providers::openai::gpt_live::{
+    BackendEvent, ContextChannel, Delegation, DelegationTarget, GptLive, GptLiveControl,
+    GptLiveEvent, ResponsesBackend,
+};
 use rig_core::session::{Clock as SessionClock, LinkSession};
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
 use rig_tungstenite::TungsteniteClient;
@@ -175,17 +178,19 @@ async fn responses_backend_tool_round_routes_via_response_item_create_without_de
     let setup = LiveSetup {
         model: "gpt-live-1.1".into(),
         instructions: "Collect form answers.".into(),
-        delegation: Delegation::Responses(Box::new(ResponsesBackend {
+        ..LiveSetup::default()
+    };
+    let machine = GptLive::new(setup)
+        .with_delegation(Delegation::Responses(Box::new(ResponsesBackend {
             model: "gpt-6.2-sol".into(),
             tools: vec![tool],
             ..ResponsesBackend::default()
-        })),
-        ..LiveSetup::default()
-    };
-    let machine = GptLive::try_new(setup)?.with_reply_boundary(ReplyBoundary {
-        hold_for_backend: true,
-        ..ReplyBoundary::default()
-    });
+        })))
+        .with_reply_boundary(ReplyBoundary {
+            hold_for_backend: true,
+            ..ReplyBoundary::default()
+        });
+    rig_core::live::LiveMachine::validate_setup(&machine)?;
     let mut session = LinkSession::open(machine, &sockets, cfg.live_socket()?);
 
     // Drive until we receive the backend tool call and the 1.2 s silence frame.
@@ -200,10 +205,10 @@ async fn responses_backend_tool_round_routes_via_response_item_create_without_de
             }
             if matches!(
                 ev,
-                LiveEvent::Backend {
+                LiveEvent::Native(GptLiveEvent::Backend {
                     event: BackendEvent::Lifecycle { ref kind, .. },
                     ..
-                } if kind == "response.completed"
+                }) if kind == "response.completed"
             ) {
                 saw_first_completed = true;
             }
@@ -233,7 +238,7 @@ async fn responses_backend_tool_round_routes_via_response_item_create_without_de
     else {
         anyhow::bail!("session closed early");
     };
-    let ControlFlow::Continue(run_cmd) = session.control(clock.now(), LiveControl::RunBackend)?
+    let ControlFlow::Continue(run_cmd) = session.native(clock.now(), GptLiveControl::RunBackend)?
     else {
         anyhow::bail!("session closed early");
     };
@@ -248,11 +253,11 @@ async fn responses_backend_tool_round_routes_via_response_item_create_without_de
             match &ev {
                 LiveEvent::Accepted { command, .. } if *command == tool_cmd => saw_tool_ack = true,
                 LiveEvent::Accepted { command, .. } if *command == run_cmd => saw_run_ack = true,
-                LiveEvent::Backend {
+                LiveEvent::Native(GptLiveEvent::Backend {
                     delegation,
                     event: BackendEvent::TextDelta(delta),
                     ..
-                } if delegation.as_deref() == Some("del_resp_1")
+                }) if delegation.as_deref() == Some("del_resp_1")
                     && delta == "Saved Sam Rivera." =>
                 {
                     saw_text_delta = true;
@@ -272,11 +277,11 @@ async fn responses_backend_tool_round_routes_via_response_item_create_without_de
     ensure!(saw_text_delta, "expected BackendEvent::TextDelta");
     ensure!(events.iter().any(|ev| matches!(
         ev,
-        LiveEvent::Delegated {
+        LiveEvent::Native(GptLiveEvent::Delegated {
             delegation,
             target: DelegationTarget::Responses,
             ..
-        } if delegation == "del_resp_1"
+        }) if delegation == "del_resp_1"
     )));
 
     let _ = session.control(clock.now(), LiveControl::Close)?;
@@ -379,12 +384,12 @@ async fn gpt_live_sideband_sends_no_startup_refuses_audio_steers_controls_and_dr
     ));
 
     // Describe (no-op update), Thinking append, Commentary append all accepted.
-    let ControlFlow::Continue(c1) = sideband.control(clock.now(), LiveControl::Describe)? else {
+    let ControlFlow::Continue(c1) = sideband.native(clock.now(), GptLiveControl::Describe)? else {
         anyhow::bail!("closed");
     };
-    let ControlFlow::Continue(c2) = sideband.control(
+    let ControlFlow::Continue(c2) = sideband.native(
         clock.now(),
-        LiveControl::Context {
+        GptLiveControl::Context {
             channel: ContextChannel::Thinking,
             text: "Caller name verified.".into(),
             about: None,
@@ -393,9 +398,9 @@ async fn gpt_live_sideband_sends_no_startup_refuses_audio_steers_controls_and_dr
     else {
         anyhow::bail!("closed");
     };
-    let ControlFlow::Continue(c3) = sideband.control(
+    let ControlFlow::Continue(c3) = sideband.native(
         clock.now(),
-        LiveControl::Context {
+        GptLiveControl::Context {
             channel: ContextChannel::Commentary,
             text: "Move to the next question.".into(),
             about: None,
@@ -412,7 +417,9 @@ async fn gpt_live_sideband_sends_no_startup_refuses_audio_steers_controls_and_dr
         while let Some(ev) = sideband.event() {
             match ev {
                 LiveEvent::Accepted { command, .. } => accepted.push(command),
-                LiveEvent::Described(snap) if snap.id.as_deref() == Some("live_42") => {
+                LiveEvent::Native(GptLiveEvent::Described(snap))
+                    if snap.id.as_deref() == Some("live_42") =>
+                {
                     saw_described = true;
                 }
                 _ => {}
@@ -594,16 +601,17 @@ async fn responses_backend_handles_failure_missing_delegation_id_concurrency_ded
     let dial = cfg.live_socket()?;
     let setup = LiveSetup {
         model: "gpt-live-1.1".into(),
-        delegation: Delegation::Responses(Box::new(ResponsesBackend {
-            model: "gpt-5.4-mini".into(),
-            ..ResponsesBackend::default()
-        })),
         ..LiveSetup::default()
     };
-    let machine = GptLive::new(setup).with_reply_boundary(ReplyBoundary {
-        hold_for_backend: true,
-        ..ReplyBoundary::default()
-    });
+    let machine = GptLive::new(setup)
+        .with_delegation(Delegation::Responses(Box::new(ResponsesBackend {
+            model: "gpt-5.4-mini".into(),
+            ..ResponsesBackend::default()
+        })))
+        .with_reply_boundary(ReplyBoundary {
+            hold_for_backend: true,
+            ..ReplyBoundary::default()
+        });
     let sockets = Sockets::new(TungsteniteClient::new());
     let mut session = LinkSession::open(machine, &sockets, dial);
 

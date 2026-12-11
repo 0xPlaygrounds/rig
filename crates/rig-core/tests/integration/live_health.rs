@@ -16,7 +16,7 @@ use futures::{Sink, Stream};
 use rig_core::driver::{Exchange, Opening, Transport};
 use rig_core::error::ProviderError;
 use rig_core::link::socket::opened as socket_opened;
-use rig_core::live::{LiveControl, LiveEvent, LiveSetup, LiveSocket};
+use rig_core::live::{LiveEvent, LiveSetup, LiveSocket};
 use rig_core::providers::openai::gpt_live::GptLive;
 use rig_core::session::{Clock as SessionClock, LinkHealth, LinkSession};
 use rig_core::ws_client::{Frame, WebSocket};
@@ -371,7 +371,10 @@ async fn heartbeat_none_sends_no_pings_and_emits_no_health_events() -> Result<()
     let _ = session.turn(&clock).await?;
 
     clock.0.advance(Duration::from_secs(30));
-    let _ = session.control(clock.now(), LiveControl::Describe)?;
+    let _ = session.native(
+        clock.now(),
+        rig_core::providers::openai::gpt_live::GptLiveControl::Describe,
+    )?;
     {
         let mut pending = std::pin::pin!(session.turn(&clock));
         let _ = futures::poll!(pending.as_mut());

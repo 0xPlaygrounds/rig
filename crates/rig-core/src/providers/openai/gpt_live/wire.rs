@@ -6,19 +6,30 @@ use std::collections::{BTreeMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json, value::RawValue};
 
+use super::types::{
+    ClientPermissions, ContextChannel, DecisionItem, DecisionItemPart, DecisionItemRole,
+    DecisionSource, Delegation, Patch, Permissions, ResponsesBackend, SessionPatch,
+    SessionSnapshot, TransportEvent,
+};
 use crate::completion::{Reasoning, ServiceTier};
 use crate::decision::{DecisionResponse, validate_question};
 use crate::json_utils::remove_preserving_order;
 use crate::live::{
-    AudioFormat, AudioRoute, ClientPermissions, ContextChannel, ContextFill, DecisionItem,
-    DecisionItemPart, DecisionItemRole, DecisionSource, Delegation, HistoryItem, LiveError,
-    LiveSetup, LiveUsage, LiveWire, OptObj, OptStr, OptU64, Patch, Permissions, ResponsesBackend,
-    SessionPatch, SessionSnapshot, SetupError, TransportEvent, VoiceId, merged,
-    validate_extra_object, validate_named_voice, validate_tool_object_schema,
+    AudioFormat, AudioRoute, ContextFill, HistoryItem, LiveError, LiveSetup, LiveUsage, LiveWire,
+    OptObj, OptStr, OptU64, SetupError, VoiceId, merged, validate_extra_object,
+    validate_named_voice, validate_tool_object_schema,
 };
 use crate::message::ToolChoice;
 use crate::providers::openai::decisions::{decode_response, encode_question};
 use crate::providers::openai::responses_api::{ResponsesToolDefinition, tool_choice};
+
+/// Internal GPT Live–specific session configuration attached to [`super::GptLive`].
+#[derive(Clone, Debug, Default)]
+pub(super) struct GptConfig {
+    pub(super) delegation: Delegation,
+    pub(super) client: Option<ClientPermissions>,
+    pub(super) store: Option<bool>,
+}
 
 /// Maximum startup history items allowed in one GPT Live setup.
 pub(super) const MAX_HISTORY_ITEMS: usize = 128;
@@ -83,8 +94,8 @@ fn validate_custom_voice(id: &str) -> Result<(), SetupError> {
     Ok(())
 }
 
-/// Validate `setup` against OpenAI GPT Live's pre-connect rules.
-pub(super) fn validate_setup(setup: &LiveSetup) -> Result<(), SetupError> {
+/// Validate `setup` and GPT Live config against OpenAI GPT Live's pre-connect rules.
+pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<(), SetupError> {
     if setup.model.trim().is_empty() {
         return Err(SetupError::new(
             "model",
@@ -98,7 +109,8 @@ pub(super) fn validate_setup(setup: &LiveSetup) -> Result<(), SetupError> {
             VoiceId::Custom { id } => validate_custom_voice(id)?,
         }
     }
-    if !setup.tools.is_empty() && !matches!(setup.delegation, Delegation::Auto | Delegation::Client)
+    if !setup.tools.is_empty()
+        && !matches!(config.delegation, Delegation::Auto | Delegation::Client)
     {
         return Err(SetupError::new(
             "tools",
@@ -117,13 +129,6 @@ pub(super) fn validate_setup(setup: &LiveSetup) -> Result<(), SetupError> {
             format!("at most {MAX_HISTORY_ITEMS} startup history items are supported"),
         ));
     }
-    if setup.resume.is_some() {
-        return Err(SetupError::new(
-            "resume",
-            "unsupported",
-            "GPT Live does not support LiveSetup::resume",
-        ));
-    }
     for item in &setup.history {
         match item {
             HistoryItem::Person(_) | HistoryItem::Assistant(_) => {}
@@ -132,7 +137,7 @@ pub(super) fn validate_setup(setup: &LiveSetup) -> Result<(), SetupError> {
                 name,
                 arguments,
             } => {
-                if !matches!(setup.delegation, Delegation::Responses(_)) {
+                if !matches!(config.delegation, Delegation::Responses(_)) {
                     return Err(SetupError::new(
                         "history",
                         "tool_history",
@@ -155,7 +160,7 @@ pub(super) fn validate_setup(setup: &LiveSetup) -> Result<(), SetupError> {
                 }
             }
             HistoryItem::ToolResult { id, name, .. } => {
-                if !matches!(setup.delegation, Delegation::Responses(_)) {
+                if !matches!(config.delegation, Delegation::Responses(_)) {
                     return Err(SetupError::new(
                         "history",
                         "tool_history",
@@ -171,7 +176,7 @@ pub(super) fn validate_setup(setup: &LiveSetup) -> Result<(), SetupError> {
                 }
             }
             HistoryItem::Backend(value) => {
-                if !matches!(setup.delegation, Delegation::Responses(_)) {
+                if !matches!(config.delegation, Delegation::Responses(_)) {
                     return Err(SetupError::new(
                         "history",
                         "backend",
@@ -194,7 +199,7 @@ pub(super) fn validate_setup(setup: &LiveSetup) -> Result<(), SetupError> {
         }
     }
 
-    match &setup.delegation {
+    match &config.delegation {
         Delegation::Auto | Delegation::None | Delegation::Client => {}
         Delegation::Decisions { model, questions } => {
             if model.trim().is_empty() {
@@ -234,7 +239,7 @@ pub(super) fn validate_setup(setup: &LiveSetup) -> Result<(), SetupError> {
         Delegation::Responses(backend) => validate_responses_backend(backend)?,
     }
 
-    if let Some(ClientPermissions { send, receive }) = &setup.client {
+    if let Some(ClientPermissions { send, receive }) = &config.client {
         validate_permissions("client.send", send)?;
         validate_permissions("client.receive", receive)?;
     }
@@ -246,16 +251,16 @@ pub(super) fn validate_setup(setup: &LiveSetup) -> Result<(), SetupError> {
                     "extra",
                     protected,
                     format!(
-                        "`{protected}` must be set through the typed LiveSetup field, not `extra`"
+                        "`{protected}` must be set through the typed GptLive / LiveSetup field, not `extra`"
                     ),
                 ));
             }
         }
-        if !matches!(setup.delegation, Delegation::Auto) && extra.contains_key("delegation") {
+        if !matches!(config.delegation, Delegation::Auto) && extra.contains_key("delegation") {
             return Err(SetupError::new(
                 "extra",
                 "delegation",
-                "`delegation` in `extra` cannot override an explicit LiveSetup::delegation",
+                "`delegation` in `extra` cannot override an explicit GptLive::with_delegation",
             ));
         }
         if setup.voice.is_some()
@@ -279,9 +284,10 @@ pub(super) fn validate_setup(setup: &LiveSetup) -> Result<(), SetupError> {
 /// `input_format`).
 pub(super) fn validate_setup_for_wire<W: LiveWire>(
     setup: &LiveSetup,
+    config: &GptConfig,
     input_format: AudioFormat,
 ) -> Result<(), SetupError> {
-    validate_setup(setup)?;
+    validate_setup(setup, config)?;
     if W::AUDIO == AudioRoute::Events
         && !super::GptLive::SUPPORTED_INPUT_FORMATS.contains(&input_format)
     {
@@ -291,7 +297,7 @@ pub(super) fn validate_setup_for_wire<W: LiveWire>(
             "GPT Live socket supports PCM 24 kHz, PCM 16 kHz, G.711 mu-law, and G.711 A-law",
         ));
     }
-    if setup.client.is_some() && W::AUDIO != AudioRoute::Track {
+    if config.client.is_some() && W::AUDIO != AudioRoute::Track {
         return Err(SetupError::new(
             "client",
             "data_channel",
@@ -454,8 +460,8 @@ fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupEr
     Ok(merged(Value::Object(obj), backend.extra.clone()))
 }
 
-fn encode_delegation(setup: &LiveSetup) -> Result<Option<Value>, SetupError> {
-    match &setup.delegation {
+fn encode_delegation(setup: &LiveSetup, config: &GptConfig) -> Result<Option<Value>, SetupError> {
+    match &config.delegation {
         Delegation::Auto => Ok((!setup.tools.is_empty()).then(|| json!({"type": "client"}))),
         Delegation::None => Ok(None),
         Delegation::Client => Ok(Some(json!({"type": "client"}))),
@@ -480,10 +486,11 @@ fn encode_delegation(setup: &LiveSetup) -> Result<Option<Value>, SetupError> {
 /// Build the pure startup `session` payload for `setup` on wire `W` without
 /// conversation history.
 ///
-/// Used identically by [`super::GptLive::startup`], [`super::GptLive::for_call`],
+/// Used identically by [`super::GptLive::startup`], [`super::GptLive::into_call`],
 /// and [`start_with_history`].
 pub(super) fn startup_session<W: LiveWire>(
     setup: &LiveSetup,
+    config: &GptConfig,
     input_format: AudioFormat,
 ) -> Result<Value, SetupError> {
     // A track's codec is its offer's: the format is named only where audio is in the events.
@@ -499,10 +506,11 @@ pub(super) fn startup_session<W: LiveWire>(
     let session = json!({
         "model": setup.model,
         "instructions": setup.instructions,
-        "store": setup.store.unwrap_or(false),
+        "store": config.store.unwrap_or(false),
     });
-    let delegation = encode_delegation(setup)?.map(|delegation| json!({"delegation": delegation}));
-    let client = setup.client.as_ref().map(|perms| {
+    let delegation =
+        encode_delegation(setup, config)?.map(|delegation| json!({"delegation": delegation}));
+    let client = config.client.as_ref().map(|perms| {
         json!({
             "client": {
                 "data_channel": {
@@ -524,9 +532,10 @@ pub(super) fn startup_session<W: LiveWire>(
 /// `response.item.create` once the session starts.
 pub(super) fn start_with_history<W: LiveWire>(
     setup: &LiveSetup,
+    config: &GptConfig,
     input_format: AudioFormat,
 ) -> Result<(Value, Vec<Value>), SetupError> {
-    let mut session = startup_session::<W>(setup, input_format)?;
+    let mut session = startup_session::<W>(setup, config, input_format)?;
     let mut frontend = Vec::new();
     let mut backend = Vec::new();
     for item in &setup.history {

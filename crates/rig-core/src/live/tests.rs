@@ -63,13 +63,18 @@ where
     }
 
     /// Send a control command at the clock's time, then turn so queued frames go.
-    pub(crate) fn control(&mut self, control: LiveControl) -> CommandId {
+    pub(crate) fn control(&mut self, control: LiveControl<M::NativeControl>) -> CommandId {
         let asked = self.session.control(self.clock.now(), control);
         let Ok(ControlFlow::Continue(id)) = asked else {
             panic!("expected control command to continue: {asked:?}");
         };
         let _handed_over = self.turn();
         id
+    }
+
+    /// Send a provider-specific native control command at the clock's time, then turn.
+    pub(crate) fn native(&mut self, control: M::NativeControl) -> CommandId {
+        self.control(LiveControl::Native(control))
     }
 
     /// Turn until nothing is queued for the link.
@@ -82,7 +87,7 @@ where
     }
 
     /// The events emitted since the last call.
-    pub(crate) fn told(&mut self) -> Vec<LiveEvent> {
+    pub(crate) fn told(&mut self) -> Vec<LiveEvent<M::NativeEvent>> {
         std::iter::from_fn(|| self.session.event()).collect()
     }
 
@@ -103,11 +108,11 @@ where
             call: call.clone(),
             output,
         });
-        let unknown = LiveEvent::Refused {
-            command: id,
-            error: LiveError::UnknownCall(call),
-        };
-        assert_eq!(self.told().contains(&unknown), self.sent().len() == sent);
+        let expected_err = LiveError::UnknownCall(call);
+        let saw_unknown = self.told().into_iter().any(|ev| {
+            matches!(ev, LiveEvent::Refused { command, error } if command == id && error == expected_err)
+        });
+        assert_eq!(saw_unknown, self.sent().len() == sent);
         self.sent().len() > sent
     }
 
@@ -186,7 +191,7 @@ impl crate::http_client::HttpClientExt for Replying {
 }
 
 /// The audio chunks among `events`: reply, position in milliseconds, bytes.
-pub(crate) fn audio(events: &[LiveEvent]) -> Vec<(u64, u128, usize)> {
+pub(crate) fn audio<E>(events: &[LiveEvent<E>]) -> Vec<(u64, u128, usize)> {
     let chunks = events.iter().filter_map(|event| match event {
         LiveEvent::Audio(chunk) => Some((chunk.reply, chunk.at.as_millis(), chunk.data.len())),
         _ => None,
@@ -196,12 +201,13 @@ pub(crate) fn audio(events: &[LiveEvent]) -> Vec<(u64, u128, usize)> {
 
 /// How `reply` ended as it is ended now with no status of its own, if this ended it.
 fn end(replies: &mut Replies, reply: u64) -> Option<ReplyStatus> {
-    match replies.end(
+    let event: LiveEvent = replies.end(
         reply,
         ReplyStatus::Completed,
         ReplyEndReason::Provider,
         false,
-    )? {
+    )?;
+    match event {
         LiveEvent::ReplyEnded { status, .. } => Some(status),
         other => panic!("{other:?}"),
     }
@@ -209,7 +215,7 @@ fn end(replies: &mut Replies, reply: u64) -> Option<ReplyStatus> {
 
 /// Whether the call `id` of `reply` is announced, as that reply's, or `None` for too many.
 fn call(replies: &mut Replies, reply: u64, id: &str, name: &str) -> Option<bool> {
-    let announced = replies.call(reply, (id, name), "{}".into()).ok()?;
+    let announced: Option<LiveEvent> = replies.call(reply, (id, name), "{}".into()).ok()?;
     let call = LiveEvent::ToolCall {
         reply,
         call: id.into(),
@@ -558,32 +564,16 @@ fn declared_capabilities_match_live_machines() {
     // 1. GPT Live
     let gpt = GptLive::new(base_setup(crate::providers::openai::GPT_LIVE_1_1));
     let gpt_caps = gpt.capabilities();
-    assert_eq!(
-        gpt_caps.delegation,
-        vec![
-            DelegationKind::Client,
-            DelegationKind::Decisions,
-            DelegationKind::Responses,
-        ]
-    );
-    assert_eq!(
-        gpt_caps.context_channels,
-        vec![
-            ContextChannel::Instructions,
-            ContextChannel::Thinking,
-            ContextChannel::Commentary,
-        ]
-    );
-    assert!(gpt_caps.decision_items);
     assert!(gpt_caps.history_at_start);
-    assert!(!gpt_caps.history_mid_session);
     assert_eq!(gpt_caps.cut, CutSupport::LocalOnly);
     assert!(!gpt_caps.language_in_place);
-    assert!(gpt_caps.mute);
     assert_eq!(gpt_caps.output_formats, vec![AudioFormat::PCM_24K]);
     assert_eq!(gpt_caps.limits.max_instruction_tokens, Some(16_384));
     assert_eq!(gpt_caps.limits.max_append_tokens, Some(500));
-    assert_eq!(gpt_caps.limits.min_output_tokens, Some(OutputTokens::MIN));
+    assert_eq!(
+        gpt_caps.limits.min_output_tokens,
+        Some(crate::providers::openai::gpt_live::OutputTokens::MIN)
+    );
 
     // WebRTC GptLive reports its decoded track format.
     let (gpt_call, _) = GptLive::for_call(
@@ -596,34 +586,10 @@ fn declared_capabilities_match_live_machines() {
         vec![AudioFormat::PCM_8K]
     );
 
-    // Cross-check `history_mid_session: false` -> AppendHistory refused with Unsupported
-    // both before and after Ready.
-    let mut gpt_bench = Bench::open(gpt);
-    let early_cmd = gpt_bench.control(LiveControl::AppendHistory(vec![HistoryItem::Person(
-        "early".into(),
-    )]));
-    assert!(matches!(
-        gpt_bench.told().as_slice(),
-        [LiveEvent::Refused { command, error: LiveError::Unsupported(_) }] if *command == early_cmd
-    ));
-    gpt_bench.read([
-        serde_json::json!({"type": "session.started", "session": {"id": "live_1", "model": "gpt-live-1.1"}}),
-    ]);
-    let _ = gpt_bench.told();
-    let cmd = gpt_bench.control(LiveControl::AppendHistory(vec![HistoryItem::Person(
-        "hi".into(),
-    )]));
-    assert!(matches!(
-        gpt_bench.told().as_slice(),
-        [LiveEvent::Refused { command, error: LiveError::Unsupported(_) }] if *command == cmd
-    ));
-
     // 2. OpenAI Realtime (socket, WebRTC call, and sideband)
     let rt = Realtime::new(base_setup("gpt-realtime-mini"));
     let rt_caps = rt.capabilities();
-    assert_eq!(rt_caps.delegation, vec![DelegationKind::Client]);
     assert!(!rt_caps.history_at_start);
-    assert!(!rt_caps.history_mid_session);
     assert_eq!(rt_caps.cut, CutSupport::Provider);
     assert_eq!(rt_caps.input_formats, vec![AudioFormat::PCM_24K]);
     assert_eq!(rt_caps.output_formats, vec![AudioFormat::PCM_24K]);
@@ -640,29 +606,12 @@ fn declared_capabilities_match_live_machines() {
     assert!(rt_sb.capabilities().input_formats.is_empty());
     assert!(rt_sb.capabilities().output_formats.is_empty());
 
-    // Cross-check: Realtime refuses Decisions, startup history, and store at validate.
+    // Cross-check: Realtime refuses startup history at validate.
     let mut rt_bad_history = base_setup("gpt-realtime-mini");
     rt_bad_history.history = vec![HistoryItem::Person("seeded".into())];
     assert_eq!(
         Realtime::validate(&rt_bad_history).err().map(|e| e.field),
         Some("history")
-    );
-
-    let mut rt_bad_decisions = base_setup("gpt-realtime-mini");
-    rt_bad_decisions.delegation = Delegation::Decisions {
-        model: "gpt-6-luna".into(),
-        questions: Vec::new(),
-    };
-    assert_eq!(
-        Realtime::validate(&rt_bad_decisions).err().map(|e| e.field),
-        Some("delegation")
-    );
-
-    let mut rt_bad_store = base_setup("gpt-realtime-mini");
-    rt_bad_store.store = Some(false);
-    assert_eq!(
-        Realtime::validate(&rt_bad_store).err().map(|e| e.field),
-        Some("store")
     );
 
     // Realtime::for_call refuses empty model instead of sending an invalid offer.
@@ -675,36 +624,13 @@ fn declared_capabilities_match_live_machines() {
         Some("model")
     );
 
-    let mut rt_bench = Bench::open(rt);
-    rt_bench.read([
-        serde_json::json!({"type": "session.created", "session": {"id": "sess_1", "model": "gpt-realtime-mini"}}),
-        serde_json::json!({"type": "session.updated", "session": {"id": "sess_1", "model": "gpt-realtime-mini"}}),
-    ]);
-    let _ = rt_bench.told();
-    let cmd = rt_bench.control(LiveControl::AppendHistory(vec![HistoryItem::Person(
-        "hi".into(),
-    )]));
-    assert!(matches!(
-        rt_bench.told().as_slice(),
-        [LiveEvent::Refused { command, error: LiveError::Unsupported(_) }] if *command == cmd
-    ));
-
     // 3. Gemini Live
     let gm = GeminiLive::new(base_setup("gemini-live-2.5-flash"));
     let gm_caps = gm.capabilities();
-    assert_eq!(gm_caps.delegation, vec![DelegationKind::Client]);
     assert!(gm_caps.history_at_start);
-    assert!(!gm_caps.history_mid_session);
     assert_eq!(gm_caps.cut, CutSupport::LocalOnly);
     assert_eq!(gm_caps.input_formats, vec![AudioFormat::PCM_16K]);
     assert_eq!(gm_caps.output_formats, vec![AudioFormat::PCM_24K]);
-
-    let mut gm_bad = base_setup("gemini-live-2.5-flash");
-    gm_bad.delegation = Delegation::responses(ResponsesBackend::new("gpt-5"));
-    assert_eq!(
-        GeminiLive::validate(&gm_bad).err().map(|e| e.field),
-        Some("delegation")
-    );
 
     let gm_empty_prefix = base_setup("models/");
     assert_eq!(
@@ -713,24 +639,6 @@ fn declared_capabilities_match_live_machines() {
             .map(|e| e.field),
         Some("model")
     );
-
-    let mut gm_bad_store = base_setup("gemini-live-2.5-flash");
-    gm_bad_store.store = Some(false);
-    assert_eq!(
-        GeminiLive::validate(&gm_bad_store).err().map(|e| e.field),
-        Some("store")
-    );
-
-    let mut gm_bench = Bench::open(gm);
-    gm_bench.read([serde_json::json!({"setupComplete": {}})]);
-    let _ = gm_bench.told();
-    let cmd = gm_bench.control(LiveControl::AppendHistory(vec![HistoryItem::Person(
-        "hi".into(),
-    )]));
-    assert!(matches!(
-        gm_bench.told().as_slice(),
-        [LiveEvent::Refused { command, error: LiveError::Unsupported(_) }] if *command == cmd
-    ));
 }
 
 /// Unit proof: `split_at_lines` preserves exact text when rejoined,
@@ -766,22 +674,27 @@ fn split_at_lines_preserves_text_and_respects_boundaries() {
     assert_eq!(e_parts.concat(), emoji);
 }
 
-/// Table-driven admission check: all six live session controls are refused as
-/// `NotReady` before readiness on every `AudioRoute` and admitted once ready.
+/// Table-driven admission check: universal controls and native extension
+/// controls are refused as `NotReady` before readiness on every `AudioRoute`
+/// and admitted once ready.
 #[test]
 fn admit_handles_new_controls_across_all_routes_and_readiness() {
+    use crate::providers::openai::gpt_live::{
+        ContextChannel, DecisionItem, GptLiveControl, SessionPatch,
+    };
+
     let cid = CommandIds::new("t").next();
     let controls = [
-        LiveControl::Context {
+        LiveControl::Native(GptLiveControl::Context {
             channel: ContextChannel::Thinking,
             text: "fact".into(),
             about: None,
-        },
-        LiveControl::AddDecisionItem(DecisionItem::user("item")),
-        LiveControl::RemoveDecisionItem("id_1".into()),
-        LiveControl::Mute(true),
-        LiveControl::Update(SessionPatch::default()),
-        LiveControl::Describe,
+        }),
+        LiveControl::Native(GptLiveControl::AddDecisionItem(DecisionItem::user("item"))),
+        LiveControl::Native(GptLiveControl::RemoveDecisionItem("id_1".into())),
+        LiveControl::Native(GptLiveControl::Mute(true)),
+        LiveControl::Native(GptLiveControl::Update(SessionPatch::default())),
+        LiveControl::Native(GptLiveControl::Describe),
     ];
     for route in [AudioRoute::Events, AudioRoute::Track, AudioRoute::Elsewhere] {
         for control in &controls {

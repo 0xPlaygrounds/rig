@@ -45,7 +45,7 @@ fn pcm16_20ms() -> Bytes {
     Bytes::from(buf)
 }
 
-fn drain_tx(tx: &mut Tx<LiveSocket, LiveEvent>) {
+fn drain_tx<E>(tx: &mut Tx<LiveSocket, LiveEvent<E>>) {
     while tx.take().is_some() {}
     let _ = tx.clear(LiveLane::Audio);
 }
@@ -80,7 +80,7 @@ fn gpt_live_outbound_mic_20ms(bencher: Bencher) {
         model: "gpt-live-1".into(),
         ..LiveSetup::default()
     });
-    let mut tx = Tx::<LiveSocket, LiveEvent>::default();
+    let mut tx = Tx::default();
     let started = r#"{"type":"session.started","session":{"id":"s1","model":"gpt-live-1"}}"#;
     let _ = machine.step(
         Duration::ZERO,
@@ -109,7 +109,7 @@ fn gpt_live_inbound_audio_20ms(bencher: Bencher) {
         model: "gpt-live-1".into(),
         ..LiveSetup::default()
     });
-    let mut tx = Tx::<LiveSocket, LiveEvent>::default();
+    let mut tx = Tx::default();
     let started = r#"{"type":"session.started","session":{"id":"s1","model":"gpt-live-1"}}"#;
     let _ = machine.step(
         Duration::ZERO,
@@ -136,7 +136,7 @@ fn realtime_outbound_mic_20ms(bencher: Bencher) {
         model: "gpt-realtime".into(),
         ..LiveSetup::default()
     });
-    let mut tx = Tx::<LiveSocket, LiveEvent>::default();
+    let mut tx = Tx::default();
     let _ = machine.step(
         Duration::ZERO,
         Input::Frame(
@@ -173,7 +173,7 @@ fn realtime_inbound_audio_20ms(bencher: Bencher) {
         model: "gpt-realtime".into(),
         ..LiveSetup::default()
     });
-    let mut tx = Tx::<LiveSocket, LiveEvent>::default();
+    let mut tx = Tx::default();
     let _ = machine.step(
         Duration::ZERO,
         Input::Frame(
@@ -216,7 +216,7 @@ fn gemini_live_outbound_mic_20ms(bencher: Bencher) {
         model: "gemini-2.5-flash-native-audio-latest".into(),
         ..LiveSetup::default()
     });
-    let mut tx = Tx::<LiveSocket, LiveEvent>::default();
+    let mut tx = Tx::default();
     let _ = machine.step(
         Duration::ZERO,
         Input::Frame(LiveLane::Control, r#"{"setupComplete":{}}"#.to_owned()),
@@ -244,7 +244,7 @@ fn gemini_live_inbound_audio_20ms(bencher: Bencher) {
         model: "gemini-2.5-flash-native-audio-latest".into(),
         ..LiveSetup::default()
     });
-    let mut tx = Tx::<LiveSocket, LiveEvent>::default();
+    let mut tx = Tx::default();
     let _ = machine.step(
         Duration::ZERO,
         Input::Frame(LiveLane::Control, r#"{"setupComplete":{}}"#.to_owned()),

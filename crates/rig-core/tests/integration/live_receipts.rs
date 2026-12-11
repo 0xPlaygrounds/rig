@@ -322,7 +322,10 @@ async fn pending_receipts_are_bounded_and_custom_prefix_isolates_wire_ids() -> R
     // Pure machine check: filling MAX_PENDING_RECEIPTS with a finite deadline
     // refuses the next command with a typed error.
     let mut machine = GptLive::new(setup()).with_receipt_deadline(Some(Duration::from_secs(5)));
-    let mut tx = rig_core::session::Tx::<rig_core::live::LiveSocket, LiveEvent>::default();
+    let mut tx = rig_core::session::Tx::<
+        rig_core::live::LiveSocket,
+        LiveEvent<rig_core::providers::openai::gpt_live::GptLiveEvent>,
+    >::default();
     let _ = rig_core::session::Machine::step(
         &mut machine,
         Duration::ZERO,
@@ -391,7 +394,10 @@ async fn pending_receipts_are_bounded_and_custom_prefix_isolates_wire_ids() -> R
     // With receipt_deadline: None, sending past MAX_PENDING_RECEIPTS evicts the
     // oldest untimed entry instead of wedging the session permanently.
     let mut untimed = GptLive::new(setup());
-    let mut untimed_tx = rig_core::session::Tx::<rig_core::live::LiveSocket, LiveEvent>::default();
+    let mut untimed_tx = rig_core::session::Tx::<
+        rig_core::live::LiveSocket,
+        LiveEvent<rig_core::providers::openai::gpt_live::GptLiveEvent>,
+    >::default();
     let _ = rig_core::session::Machine::step(
         &mut untimed,
         Duration::ZERO,
