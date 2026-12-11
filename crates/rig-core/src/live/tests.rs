@@ -540,3 +540,105 @@ fn parse_object_and_encode_audio_frame_handle_edge_cases() {
         &samples
     );
 }
+
+/// P-L28: declared capabilities across `GptLive`, `Realtime`, and `GeminiLive`
+/// match each machine's actual admission and validation rules.
+#[test]
+fn declared_capabilities_match_live_machines() {
+    use crate::providers::gemini::live::GeminiLive;
+    use crate::providers::openai::gpt_live::GptLive;
+    use crate::providers::openai::realtime::Realtime;
+
+    let base_setup = |model: &str| LiveSetup {
+        model: model.into(),
+        instructions: "Be brief.".into(),
+        ..LiveSetup::default()
+    };
+
+    // 1. GPT Live
+    let gpt = GptLive::new(base_setup(crate::providers::openai::GPT_LIVE_1_1));
+    let gpt_caps = gpt.capabilities();
+    assert_eq!(
+        gpt_caps.delegation,
+        vec![
+            DelegationKind::Client,
+            DelegationKind::Decisions,
+            DelegationKind::Responses,
+        ]
+    );
+    assert!(gpt_caps.history_at_start);
+    assert!(!gpt_caps.history_mid_session);
+    assert_eq!(gpt_caps.cut, CutSupport::LocalOnly);
+    assert!(!gpt_caps.language_in_place);
+    assert!(!gpt_caps.mute);
+    assert_eq!(gpt_caps.limits.max_instruction_tokens, Some(16_384));
+    assert_eq!(gpt_caps.limits.min_output_tokens, Some(OutputTokens::MIN));
+
+    // Cross-check `history_mid_session: false` -> AppendHistory refused with Unsupported.
+    let mut gpt_bench = Bench::open(gpt);
+    gpt_bench.read([
+        serde_json::json!({"type": "session.started", "session": {"id": "live_1", "model": "gpt-live-1.1"}}),
+    ]);
+    let _ = gpt_bench.told();
+    let cmd = gpt_bench.control(LiveControl::AppendHistory(vec![HistoryItem::Person(
+        "hi".into(),
+    )]));
+    assert!(matches!(
+        gpt_bench.told().as_slice(),
+        [LiveEvent::Refused { command, error: LiveError::Unsupported(_) }] if *command == cmd
+    ));
+
+    // 2. OpenAI Realtime
+    let rt = Realtime::new(base_setup("gpt-realtime-mini"));
+    let rt_caps = rt.capabilities();
+    assert_eq!(rt_caps.delegation, vec![DelegationKind::Client]);
+    assert!(!rt_caps.history_at_start);
+    assert!(!rt_caps.history_mid_session);
+    assert_eq!(rt_caps.cut, CutSupport::Provider);
+    assert_eq!(rt_caps.input_formats, vec![AudioFormat::PCM_24K]);
+    assert_eq!(rt_caps.output_formats, vec![AudioFormat::PCM_24K]);
+
+    // Cross-check: Realtime refuses Decisions delegation and startup history at validate.
+    let mut rt_bad = base_setup("gpt-realtime-mini");
+    rt_bad.history = vec![HistoryItem::Person("seeded".into())];
+    assert!(Realtime::validate(&rt_bad).is_err());
+
+    let mut rt_bench = Bench::open(rt);
+    rt_bench.read([
+        serde_json::json!({"type": "session.created", "session": {"id": "sess_1", "model": "gpt-realtime-mini"}}),
+        serde_json::json!({"type": "session.updated", "session": {"id": "sess_1", "model": "gpt-realtime-mini"}}),
+    ]);
+    let _ = rt_bench.told();
+    let cmd = rt_bench.control(LiveControl::AppendHistory(vec![HistoryItem::Person(
+        "hi".into(),
+    )]));
+    assert!(matches!(
+        rt_bench.told().as_slice(),
+        [LiveEvent::Refused { command, error: LiveError::Unsupported(_) }] if *command == cmd
+    ));
+
+    // 3. Gemini Live
+    let gm = GeminiLive::new(base_setup("gemini-live-2.5-flash"));
+    let gm_caps = gm.capabilities();
+    assert_eq!(gm_caps.delegation, vec![DelegationKind::Client]);
+    assert!(!gm_caps.history_at_start);
+    assert!(!gm_caps.history_mid_session);
+    assert_eq!(gm_caps.cut, CutSupport::LocalOnly);
+    assert_eq!(gm_caps.input_formats, vec![AudioFormat::PCM_16K]);
+    assert_eq!(gm_caps.output_formats, vec![AudioFormat::PCM_24K]);
+
+    let mut gm_bad = base_setup("gemini-live-2.5-flash");
+    gm_bad.delegation = Delegation::responses(ResponsesBackend::new("gpt-6.2-sol"));
+    assert!(GeminiLive::validate(&gm_bad).is_err());
+
+    let mut gm_bench = Bench::open(gm);
+    gm_bench.read([serde_json::json!({"setupComplete": {}})]);
+    let _ = gm_bench.told();
+    let cmd = gm_bench.control(LiveControl::AppendHistory(vec![HistoryItem::Person(
+        "hi".into(),
+    )]));
+    assert!(matches!(
+        gm_bench.told().as_slice(),
+        [LiveEvent::Refused { command, error: LiveError::Unsupported(_) }] if *command == cmd
+    ));
+}

@@ -23,6 +23,12 @@
 /// the typed provider-options key.
 pub const PROVIDER_NAME: &str = "openai";
 
+/// OpenAI GPT Live 1 voice model (`gpt-live-1`).
+pub const GPT_LIVE_1: &str = "gpt-live-1";
+
+/// OpenAI GPT Live 1.1 voice model (`gpt-live-1.1`).
+pub const GPT_LIVE_1_1: &str = "gpt-live-1.1";
+
 pub mod completion;
 pub mod decisions;
 pub mod embedding;

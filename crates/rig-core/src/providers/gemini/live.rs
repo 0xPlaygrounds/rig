@@ -34,10 +34,12 @@ use crate::http_client::{NoBody, Request};
 #[cfg(test)]
 use crate::live::encode;
 use crate::live::{
-    AudioFormat, AudioRoute, CommandId, CommandIds, InlineList, LiveControl, LiveEvent, LiveInput,
-    LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool, OptObj, OptStr,
-    RawFrame, Replies, ReplyEndReason, ReplyStatus, Voice, admit, closed, decode,
-    encode_audio_frame, merged, parse_object, send, send_mic_frame, send_typed, text,
+    AudioFormat, AudioRoute, CommandId, CommandIds, CutSupport, Delegation, DelegationKind,
+    InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveInput, LiveLane,
+    LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool, OptObj,
+    OptStr, RawFrame, Replies, ReplyEndReason, ReplyStatus, SetupError, Voice, VoiceId, admit,
+    closed, decode, encode_audio_frame, merged, parse_object, send, send_mic_frame, send_typed,
+    text, validate_named_voice, validate_tool_object_schema,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -134,7 +136,7 @@ impl GeminiLive {
 
 /// The `setup` message of `setup`.
 fn setup_message(setup: LiveSetup) -> Value {
-    let voice = setup.voice.map(|voice| {
+    let voice = setup.voice.as_ref().and_then(VoiceId::as_named).map(|voice| {
         json!({"speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}})
     });
     let message = json!({
@@ -287,9 +289,94 @@ impl LiveMachine for GeminiLive {
     fn command_id_prefix(&self) -> &'static str {
         self.ids.prefix()
     }
+
+    fn capabilities(&self) -> LiveCapabilities {
+        LiveCapabilities {
+            delegation: vec![DelegationKind::Client],
+            context_channels: Vec::new(),
+            decision_items: false,
+            history_at_start: false,
+            history_mid_session: false,
+            text_input: true,
+            cut: CutSupport::LocalOnly,
+            language_in_place: false,
+            mute: false,
+            input_formats: vec![AudioFormat::PCM_16K],
+            output_formats: vec![AudioFormat::PCM_24K],
+            limits: LiveLimits::default(),
+        }
+    }
+
+    fn validate_setup(&self) -> Result<(), SetupError> {
+        if let Some(setup) = &self.setup {
+            validate_gemini_live_setup(setup)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
+    if setup.model.trim().is_empty() {
+        return Err(SetupError::new(
+            "model",
+            &setup.model,
+            "model must not be empty",
+        ));
+    }
+    if let Some(voice) = &setup.voice {
+        match voice {
+            VoiceId::Named(name) => validate_named_voice(name)?,
+            VoiceId::Custom { id } => {
+                return Err(SetupError::new(
+                    "voice",
+                    id,
+                    "Gemini Live does not support custom voice ids",
+                ));
+            }
+        }
+    }
+    for tool in &setup.tools {
+        validate_tool_object_schema(tool, "tools", true)?;
+    }
+    match &setup.delegation {
+        Delegation::Auto | Delegation::None | Delegation::Client => {}
+        Delegation::Decisions { .. } => {
+            return Err(SetupError::new(
+                "delegation",
+                "decisions",
+                "Gemini Live does not support Decisions delegation",
+            ));
+        }
+        Delegation::Responses(_) => {
+            return Err(SetupError::new(
+                "delegation",
+                "responses",
+                "Gemini Live does not support Responses backend delegation",
+            ));
+        }
+    }
+    if !setup.history.is_empty() {
+        return Err(SetupError::new(
+            "history",
+            setup.history.len().to_string(),
+            "Gemini Live does not support startup history in LiveSetup yet",
+        ));
+    }
+    if setup.client.is_some() {
+        return Err(SetupError::new(
+            "client",
+            "permissions",
+            "Gemini Live does not support client data-channel permissions",
+        ));
+    }
+    Ok(())
 }
 
 impl Voice for GeminiLive {
+    fn validate(setup: &LiveSetup) -> Result<(), SetupError> {
+        validate_gemini_live_setup(setup)
+    }
+
     fn input_format(&self) -> AudioFormat {
         AudioFormat::PCM_16K
     }
@@ -519,6 +606,14 @@ impl GeminiLive {
                         error: unknown,
                     })?,
                 }
+            }
+            LiveInput::Control(command, LiveControl::AppendHistory(_)) => {
+                out.emit(LiveEvent::Refused {
+                    command,
+                    error: LiveError::Unsupported(
+                        "Gemini Live does not support appending history mid-session",
+                    ),
+                })?;
             }
             LiveInput::Control(_, LiveControl::Close) => out.close(None),
         }

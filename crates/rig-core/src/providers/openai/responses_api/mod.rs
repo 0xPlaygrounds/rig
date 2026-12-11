@@ -364,7 +364,7 @@ impl Layout {
 }
 
 /// The JSON of a tool choice.
-fn tool_choice(choice: message::ToolChoice) -> Result<Value, EncodeError> {
+pub(crate) fn tool_choice(choice: message::ToolChoice) -> Result<Value, EncodeError> {
     Ok(match choice {
         message::ToolChoice::Auto => json!("auto"),
         message::ToolChoice::None => json!("none"),

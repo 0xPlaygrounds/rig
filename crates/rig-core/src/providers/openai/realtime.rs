@@ -62,11 +62,12 @@ use crate::http_client::{MultipartForm, NoBody, Request};
 #[cfg(test)]
 use crate::live::encode;
 use crate::live::{
-    Answer, AudioFormat, AudioRoute, CommandId, CommandIds, ErrorClass, LiveChannel, LiveControl,
-    LiveError, LiveEvent, LiveInput, LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup,
-    LiveSideband, LiveSocket, LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Replies,
-    ReplyEndReason, ReplyStatus, Voice, admit, closed, decode, encode_audio_frame, merged,
-    parse_object, send, send_mic_frame, send_typed, text,
+    Answer, AudioFormat, AudioRoute, CommandId, CommandIds, CutSupport, Delegation, DelegationKind,
+    ErrorClass, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveInput,
+    LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket,
+    LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Replies, ReplyEndReason, ReplyStatus,
+    SetupError, Voice, VoiceId, admit, closed, decode, encode_audio_frame, merged, parse_object,
+    send, send_mic_frame, send_typed, text, validate_named_voice, validate_tool_object_schema,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -225,7 +226,11 @@ impl<W: LiveWire> Realtime<W> {
     }
 
     fn session(&self, setup: LiveSetup) -> Value {
-        let voice = setup.voice.map(|voice| json!({"output": {"voice": voice}}));
+        let voice = setup
+            .voice
+            .as_ref()
+            .and_then(VoiceId::as_named)
+            .map(|voice| json!({"output": {"voice": voice}}));
         let tools = setup.tools.iter().map(|tool| {
             json!({"type": "function", "name": &*tool.name, "description": tool.description, "parameters": tool.parameters})
         });
@@ -490,9 +495,87 @@ impl<W: LiveWire> LiveMachine for Realtime<W> {
     fn command_id_prefix(&self) -> &'static str {
         self.ids.prefix()
     }
+
+    fn capabilities(&self) -> LiveCapabilities {
+        LiveCapabilities {
+            delegation: vec![DelegationKind::Client],
+            context_channels: Vec::new(),
+            decision_items: false,
+            history_at_start: false,
+            history_mid_session: false,
+            text_input: true,
+            cut: CutSupport::Provider,
+            language_in_place: false,
+            mute: false,
+            input_formats: vec![FORMAT],
+            output_formats: vec![FORMAT],
+            limits: LiveLimits::default(),
+        }
+    }
+
+    fn validate_setup(&self) -> Result<(), SetupError> {
+        if let Some(setup) = &self.setup {
+            validate_realtime_setup(setup)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_realtime_setup(setup: &LiveSetup) -> Result<(), SetupError> {
+    if let Some(voice) = &setup.voice {
+        match voice {
+            VoiceId::Named(name) => validate_named_voice(name)?,
+            VoiceId::Custom { id } => {
+                return Err(SetupError::new(
+                    "voice",
+                    id,
+                    "OpenAI Realtime does not support custom voice ids",
+                ));
+            }
+        }
+    }
+    for tool in &setup.tools {
+        validate_tool_object_schema(tool, "tools", false)?;
+    }
+    match &setup.delegation {
+        Delegation::Auto | Delegation::None | Delegation::Client => {}
+        Delegation::Decisions { .. } => {
+            return Err(SetupError::new(
+                "delegation",
+                "decisions",
+                "OpenAI Realtime does not support Decisions delegation",
+            ));
+        }
+        Delegation::Responses(_) => {
+            return Err(SetupError::new(
+                "delegation",
+                "responses",
+                "OpenAI Realtime does not support Responses backend delegation",
+            ));
+        }
+    }
+    if !setup.history.is_empty() {
+        return Err(SetupError::new(
+            "history",
+            setup.history.len().to_string(),
+            "OpenAI Realtime does not support startup history in LiveSetup",
+        ));
+    }
+    if setup.client.is_some() {
+        return Err(SetupError::new(
+            "client",
+            "permissions",
+            "OpenAI Realtime does not support GPT Live client data-channel permissions",
+        ));
+    }
+    Ok(())
 }
 
 impl Voice for Realtime {
+    fn validate(setup: &LiveSetup) -> Result<(), SetupError> {
+        validate_realtime_setup(setup)
+    }
+
     fn input_format(&self) -> AudioFormat {
         FORMAT
     }
@@ -823,6 +906,14 @@ impl<W: LiveWire> Realtime<W> {
                     })?;
                 }
                 self.answer(out)?;
+            }
+            LiveInput::Control(command, LiveControl::AppendHistory(_)) => {
+                out.emit(LiveEvent::Refused {
+                    command,
+                    error: LiveError::Unsupported(
+                        "OpenAI Realtime does not support appending history mid-session",
+                    ),
+                })?;
             }
             LiveInput::Control(_, LiveControl::Close) => out.close(None),
         }

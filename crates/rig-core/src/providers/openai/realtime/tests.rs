@@ -14,6 +14,7 @@ fn setup() -> LiveSetup {
         voice: Some("marin".into()),
         tools: vec![weather],
         extra: Some(json!({"audio": {"output": {"speed": 1.1}}})),
+        ..LiveSetup::default()
     }
 }
 

@@ -48,10 +48,11 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::completion::ToolDefinition;
+use crate::driver::Transport;
 use crate::error::ProviderError;
 use crate::http_client::{self, HttpClientExt, MultipartForm, NoBody, Request, RequestBody};
 use crate::link::{Close, Lane, Ordered, Protocol};
-use crate::session::{LinkSession, Machine, Turn, Tx};
+use crate::session::{DialOf, LinkSession, Machine, Turn, Tx};
 
 /// The lanes of a live session. Frames of one lane keep their order. A
 /// frame of [`Control`](Self::Control) that is ready goes before queued
@@ -242,10 +243,20 @@ pub struct LiveSetup {
     /// The instructions.
     pub instructions: String,
     /// The voice, or the provider's default.
-    pub voice: Option<String>,
+    pub voice: Option<VoiceId>,
     /// The tools the model may call. A provider that takes no tool list is
     /// told only that there are tools, and its call names none.
     pub tools: Vec<ToolDefinition>,
+    /// Where the model sends work it does not answer directly (`L1`).
+    pub delegation: Delegation,
+    /// Retained conversation the session starts with, asking for no reply (`L9`).
+    pub history: Vec<HistoryItem>,
+    /// Client data-channel event permissions for a browser-direct WebRTC
+    /// session (`L19`).
+    pub client: Option<ClientPermissions>,
+    /// Whether the provider may store/record the session (`L20`). GPT Live
+    /// writes `false` when `None`, so recording is always opt-in.
+    pub store: Option<bool>,
     /// A JSON object of provider fields merged over the setup the machine
     /// builds, such as a setting this type has no field for.
     pub extra: Option<Value>,
@@ -302,6 +313,10 @@ pub enum LiveControl {
         /// The result.
         output: String,
     },
+    /// Append retained conversation history mid-session (`L9`). Refused with
+    /// [`LiveError::Unsupported`] on providers whose
+    /// [`LiveCapabilities::history_mid_session`] is `false` (such as GPT Live).
+    AppendHistory(Vec<HistoryItem>),
     /// End the session in order.
     Close,
 }
@@ -511,11 +526,29 @@ pub trait LiveMachine: Machine<Command = LiveInput, Event = LiveEvent, Link: Liv
     /// Wire `client_event_id` prefix used by this machine to prevent collisions
     /// across connections attached to one session.
     fn command_id_prefix(&self) -> &'static str;
+
+    /// Capabilities declared by this machine (`L28`).
+    fn capabilities(&self) -> LiveCapabilities;
+
+    /// Validate this machine's initial setup before opening a transport
+    /// connection (`L26`).
+    ///
+    /// # Errors
+    /// Returns [`SetupError`] naming the offending field when the setup cannot
+    /// be sent to the provider.
+    fn validate_setup(&self) -> Result<(), SetupError> {
+        Ok(())
+    }
 }
 
 /// A provider's live machine on a wire with audio in its events: any of
 /// them runs an app written against [`LiveInput`] and [`LiveEvent`].
 pub trait Voice: LiveMachine {
+    /// Validate `setup` for this provider before dialing (`L26`).
+    ///
+    /// # Errors
+    /// Returns [`SetupError`] naming the offending field and value.
+    fn validate(setup: &LiveSetup) -> Result<(), SetupError>;
     /// The format of the microphone audio this session takes.
     fn input_format(&self) -> AudioFormat;
     /// The format of the reply audio this session emits.
@@ -523,6 +556,23 @@ pub trait Voice: LiveMachine {
 }
 
 impl<M: LiveMachine> LinkSession<M> {
+    /// Validate `machine`'s setup before opening a transport connection (`L26`).
+    ///
+    /// Unlike [`LinkSession::open`], this refuses an invalid setup before
+    /// touching `edge`, so no socket or HTTP request is dialed.
+    ///
+    /// # Errors
+    /// Returns [`SetupError`] when [`LiveMachine::validate_setup`] rejects the
+    /// setup.
+    pub fn open_validated<T: Transport<M::Link>>(
+        machine: M,
+        edge: &T,
+        dial: DialOf<M>,
+    ) -> Result<Self, SetupError> {
+        machine.validate_setup()?;
+        Ok(Self::open(machine, edge, dial))
+    }
+
     /// Step the live machine with a control command, assigning a fresh
     /// [`CommandId`] and returning it when the session remains open.
     pub fn control(
@@ -566,6 +616,7 @@ mod control;
 mod json;
 mod observer;
 mod replies;
+mod setup;
 mod track;
 mod transcript;
 mod utterance;
@@ -577,6 +628,10 @@ pub use control::{
 };
 pub use observer::{LinkObservation, LinkObserver, ObserverOptions, StartupOutcome, StartupPhase};
 pub use replies::{ReplyBoundary, ReplyEndReason};
+pub use setup::{
+    ClientPermissions, ContextChannel, CutSupport, Delegation, DelegationKind, HistoryItem,
+    LiveCapabilities, LiveLimits, OutputTokens, Permissions, ResponsesBackend, SetupError, VoiceId,
+};
 pub use track::{DEFAULT_INPUT_TRACK_CAPACITY_BYTES, InputTrack, MIC_STALE, Pacing, TrackAt};
 pub use transcript::{FilteredFragment, TranscriptFilter, filter_fragment};
 pub use utterance::{
@@ -589,6 +644,7 @@ use observer::LiveTap;
 pub(crate) use replies::Replies;
 #[cfg(test)]
 use replies::{CALLS, KEPT};
+pub(crate) use setup::{validate_named_voice, validate_tool_object_schema};
 pub(crate) use track::InputTrackState;
 pub(crate) use utterance::UtteranceTracker;
 
@@ -644,7 +700,7 @@ pub(crate) fn text<'a>(event: &'a Value, pointer: &str) -> &'a str {
 /// and a frame of the wire's own track are taken.
 pub(crate) fn admit(route: AudioRoute, ready: bool, input: &LiveInput) -> Result<(), LiveError> {
     use AudioRoute::{Elsewhere, Events, Track};
-    use LiveControl::{Close, Cut, Text, ToolResult};
+    use LiveControl::{AppendHistory, Close, Cut, Text, ToolResult};
     use LiveInput::{Control, Media};
     use LiveMedia::{Audio, EndOfSpeech};
     let why = match (ready, route, input) {
@@ -653,12 +709,13 @@ pub(crate) fn admit(route: AudioRoute, ready: bool, input: &LiveInput) -> Result
         (
             false,
             _,
-            Media(Audio(_) | EndOfSpeech) | Control(_, Text(_) | Cut { .. } | ToolResult { .. }),
+            Media(Audio(_) | EndOfSpeech)
+            | Control(_, Text(_) | Cut { .. } | ToolResult { .. } | AppendHistory(_)),
         )
         | (false, Events | Elsewhere, Media(LiveMedia::Track(_))) => {
             return Err(LiveError::NotReady);
         }
-        (true, _, Control(_, Text(_) | ToolResult { .. }))
+        (true, _, Control(_, Text(_) | ToolResult { .. } | AppendHistory(_)))
         | (true, Events, Media(Audio(_)))
         | (true, Events | Track, Media(EndOfSpeech) | Control(_, Cut { .. })) => return Ok(()),
         (true, Events | Elsewhere, Media(LiveMedia::Track(_))) => "this wire has no media track",

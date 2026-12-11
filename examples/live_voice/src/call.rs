@@ -274,6 +274,10 @@ impl LiveMachine for Unattached {
     fn command_id_prefix(&self) -> &'static str {
         match *self {}
     }
+
+    fn capabilities(&self) -> rig::live::LiveCapabilities {
+        match *self {}
+    }
 }
 
 impl Machine for Unattached {
