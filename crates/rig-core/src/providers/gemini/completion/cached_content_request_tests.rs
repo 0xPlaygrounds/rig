@@ -28,6 +28,8 @@ fn request_with(preamble: Option<&str>, tools: bool) -> Map<String, Value> {
             description: "probe".to_owned(),
             parameters: serde_json::json!({"type": "object", "properties": {}}),
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         });
     }
     body_of(

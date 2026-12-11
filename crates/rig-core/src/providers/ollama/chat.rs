@@ -415,10 +415,13 @@ impl ReplayTarget for Chat {
             }),
             cache: Mapping::of(fields.cache, |cache| match cache {
                 CacheRetention::None => Mapping::Omit("Ollama keeps no prompt cache to stop"),
-                CacheRetention::Short | CacheRetention::Long => Mapping::unsupported(
-                    "Ollama has no prompt cache retention; `keep_alive` keeps the model loaded",
-                ),
+                CacheRetention::Short | CacheRetention::Long | CacheRetention::For(_) => {
+                    Mapping::unsupported(
+                        "Ollama has no prompt cache retention; `keep_alive` keeps the model loaded",
+                    )
+                }
             }),
+            cache_mode: Mapping::no_cache_mode(fields.cache_mode),
             service_tier: Mapping::of(fields.service_tier, |_| Mapping::unsupported(NO_FIELD)),
             verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(NO_FIELD)),
             parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |_| {

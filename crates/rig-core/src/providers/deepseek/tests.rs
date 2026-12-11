@@ -11,6 +11,8 @@ fn tool(name: &str, parameters: Value) -> ToolDefinition {
         description: "d".to_owned(),
         parameters,
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 

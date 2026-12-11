@@ -297,6 +297,8 @@ fn shapes() -> anyhow::Result<Vec<(&'static str, CompletionRequest)>> {
         description: "Look something up.".into(),
         parameters: json!({"type": "object", "properties": {"q": {"type": "string"}}}),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     };
     let image = Image {
         data: DocumentSourceKind::base64("iVBORw0KGgo="),

@@ -279,7 +279,7 @@ fn the_response_format_waits_for_a_tool_result() {
             content: vec![result("call_1", vec![ToolResultContent::text("fire")])],
         },
     ]);
-    later.output_schema = Some(schema);
+    later.output_schema = Some(schema.into());
     let later = body(later);
     assert_eq!(
         later["response_format"]["json_schema"]["name"],

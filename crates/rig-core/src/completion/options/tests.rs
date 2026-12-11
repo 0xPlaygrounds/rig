@@ -141,6 +141,7 @@ fn answers(fields: OptionFields<'_>) -> OptionMap {
     let OptionFields {
         reasoning,
         cache,
+        cache_mode,
         service_tier,
         verbosity,
         parallel_tool_calls,
@@ -154,6 +155,7 @@ fn answers(fields: OptionFields<'_>) -> OptionMap {
             Mapping::Send(json!({"thinking": {"type": "enabled"}}))
         }),
         cache: Mapping::of(cache, |_| Mapping::Place),
+        cache_mode: Mapping::no_cache_mode(cache_mode),
         service_tier: Mapping::of(service_tier, |_| Mapping::Omit("the default")),
         verbosity: Mapping::of(verbosity, |_| Mapping::Omit("the default")),
         parallel_tool_calls: Mapping::of(parallel_tool_calls, |_| Mapping::Omit("the default")),
@@ -363,6 +365,7 @@ fn unconditional(_fields: OptionFields<'_>) -> OptionMap {
     OptionMap {
         reasoning: Mapping::Nothing,
         cache: Mapping::Nothing,
+        cache_mode: Mapping::Nothing,
         service_tier: Mapping::Nothing,
         verbosity: Mapping::Nothing,
         parallel_tool_calls: Mapping::Nothing,

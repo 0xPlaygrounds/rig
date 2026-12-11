@@ -135,6 +135,7 @@ pub(crate) fn converse(
     let OptionFields {
         reasoning,
         cache,
+        cache_mode,
         service_tier,
         verbosity,
         parallel_tool_calls,
@@ -169,6 +170,7 @@ pub(crate) fn converse(
             CacheRetention::Short | CacheRetention::Long => Mapping::Place,
             _ => Mapping::unsupported(NO_FORM),
         }),
+        cache_mode: Mapping::no_cache_mode(cache_mode),
         service_tier: Mapping::of(service_tier, |tier| match tier {
             ServiceTier::Auto => Mapping::Omit("Bedrock picks the tier unless one is named"),
             ServiceTier::Default => Mapping::Send(json!({"serviceTier": {"type": "default"}})),

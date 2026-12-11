@@ -1451,11 +1451,14 @@ fn the_first_turn_policy_pins_the_output_tool() {
 #[test]
 fn a_provider_error_retry_still_pins_and_intercepts_the_output_tool() {
     let spec = RunSpec {
-        output_schema: Some(rig_core::schemars::json_schema!({
-            "type": "object",
-            "properties": {"x": {"type": "integer"}},
-            "required": ["x"],
-        })),
+        output_schema: Some(
+            rig_core::schemars::json_schema!({
+                "type": "object",
+                "properties": {"x": {"type": "integer"}},
+                "required": ["x"],
+            })
+            .into(),
+        ),
         max_turns: Some(2),
         ..RunSpec::new()
     };
@@ -1464,6 +1467,8 @@ fn a_provider_error_retry_still_pins_and_intercepts_the_output_tool() {
         description: "adds".to_string(),
         parameters: json!({"type": "object"}),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     })];
     let mut run = AgentRun::from_spec(&spec, "go", None);
     let (_, history, _) = expect_call_model(&mut run);
@@ -2622,4 +2627,137 @@ fn output_reprompt_feedback_answers_the_output_call_when_a_peer_shares_its_id() 
         rig_core::tool::feedback::TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER
     );
     assert!(output.contains("not a JSON object"), "{output}");
+}
+
+/// Clean-room #3592: `retry_model_turn` allows retrying a turn that finalizes
+/// through the synthetic output tool (both `Repeat` and `Feedback`, closing
+/// sibling tool calls cleanly), while continuing to refuse executable tool
+/// turns.
+#[test]
+fn retry_model_turn_allows_output_tool_turns_and_refuses_executable_turns() {
+    let policy = TurnPolicy::new(tool_names(&["add"]), None, Some("final_result".to_string()))
+        .unwrap_or_else(|e| panic!("policy: {e}"));
+    let output_call = AssistantContent::ToolCall(ToolCall::new(
+        rig_core::message::CallId::from_wire("out_1"),
+        ToolFunction::new(
+            rig_core::message::ToolName::new("final_result").unwrap_or_else(|e| panic!("{e}")),
+            json!({"x": 1}),
+        ),
+    ));
+
+    // 1. Repeat on an output-tool turn discards the turn without committing it.
+    let mut repeat_run = AgentRun::new("go")
+        .max_turns(2)
+        .with_output_tool_name("final_result");
+    expect_call_model(&mut repeat_run);
+    expect_continue(
+        repeat_run
+            .model_response(ModelTurn::new(
+                AssistantMessage::default(),
+                vec![output_call.clone()],
+                Usage::default(),
+                policy.clone(),
+                hand_raw(),
+            ))
+            .unwrap_or_else(|e| panic!("model_response: {e}")),
+    );
+    repeat_run
+        .retry_model_turn(RetryRequest::Repeat)
+        .unwrap_or_else(|e| panic!("repeat on output tool turn: {e}"));
+    assert_eq!(repeat_run.messages().len(), 1);
+    expect_call_model(&mut repeat_run);
+
+    // 2. Feedback on an output-tool turn with a sibling call commits the
+    //    assistant turn and a single user message pairing both tool calls.
+    let mut feedback_run = AgentRun::new("go")
+        .max_turns(2)
+        .with_output_tool_name("final_result");
+    expect_call_model(&mut feedback_run);
+    expect_continue(
+        feedback_run
+            .model_response(ModelTurn::new(
+                AssistantMessage::default(),
+                vec![tool_call("sib_1", "add"), output_call],
+                Usage::default(),
+                policy.clone(),
+                hand_raw(),
+            ))
+            .unwrap_or_else(|e| panic!("model_response: {e}")),
+    );
+    feedback_run
+        .retry_model_turn(RetryRequest::Feedback("include units".to_owned()))
+        .unwrap_or_else(|e| panic!("feedback on output tool turn: {e}"));
+    assert_eq!(
+        last_result_texts(&feedback_run.full_history()),
+        [
+            rig_core::tool::feedback::TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER,
+            "include units",
+        ]
+    );
+    expect_call_model(&mut feedback_run);
+
+    // 3. Executable tool turn without an output tool call still fails closed.
+    let mut exec_run = AgentRun::new("go")
+        .max_turns(2)
+        .with_output_tool_name("final_result");
+    expect_call_model(&mut exec_run);
+    expect_continue(
+        exec_run
+            .model_response(ModelTurn::new(
+                AssistantMessage::default(),
+                vec![tool_call("exec_1", "add")],
+                Usage::default(),
+                policy,
+                hand_raw(),
+            ))
+            .unwrap_or_else(|e| panic!("model_response: {e}")),
+    );
+    assert!(
+        exec_run.retry_model_turn(RetryRequest::Repeat).is_err(),
+        "executable tool turn must still be rejected by retry_model_turn"
+    );
+}
+
+/// `RunSpec::max_output_retries` omits default value in JSON (preserving
+/// run_spec hashes) and configures `AgentRun::from_spec` when overridden.
+#[test]
+fn run_spec_max_output_retries_defaults_and_overrides() {
+    let default_spec = RunSpec::new();
+    let default_json = serde_json::to_value(&default_spec).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        default_json.get("max_output_retries").is_none(),
+        "default max_output_retries must be omitted from JSON: {default_json}"
+    );
+
+    let mut custom_spec = RunSpec::new();
+    custom_spec.max_output_retries = 0;
+    custom_spec.output_schema = Some(
+        rig_core::schemars::json_schema!({
+            "type": "object",
+            "properties": {"n": {"type": "integer"}},
+            "required": ["n"],
+        })
+        .into(),
+    );
+    custom_spec.max_turns = Some(3);
+    let mut run = AgentRun::from_spec(&custom_spec, "go", None);
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(ModelTurn::new(
+            AssistantMessage::default(),
+            vec![AssistantContent::text("not json")],
+            Usage::default(),
+            TurnPolicy::new(Default::default(), None, None).unwrap_or_else(|e| panic!("{e}")),
+            hand_raw(),
+        ))
+        .unwrap_or_else(|e| panic!("{e}")),
+    );
+    let err = run
+        .next_step()
+        .err()
+        .unwrap_or_else(|| panic!("expected mismatch error"));
+    assert!(
+        matches!(err, PromptError::OutputSchemaMismatch { .. }),
+        "expected OutputSchemaMismatch with 0 output retries, got {err:?}"
+    );
 }

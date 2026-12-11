@@ -138,6 +138,8 @@ pub fn tool_definition(name: &str) -> ToolDefinition {
         description: format!("Matrix tool {name}"),
         parameters,
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 

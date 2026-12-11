@@ -2054,6 +2054,8 @@ async fn duplicate_call_ids_keep_their_own_results_when_settling_out_of_order() 
             description: MockAddTool.description(),
             parameters: MockAddTool.parameters(),
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         })],
     );
     let policy = TurnPolicy::new(["add".to_string()].into(), None, None).expect("policy");
@@ -2121,6 +2123,8 @@ async fn a_resumed_call_to_an_unregistered_tool_lists_the_registered_ones() {
             description: MockAddTool.description(),
             parameters: MockAddTool.parameters(),
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         })
     };
     run.advertise_tools(turn, vec![definition("add"), definition("subtract")]);
@@ -3300,7 +3304,7 @@ async fn a_completion_dispatch_patch_cannot_change_the_tool_policy() {
         ),
         (
             None,
-            |request| request.output_schema = Some(schemars::schema_for!(String)),
+            |request| request.output_schema = Some(schemars::schema_for!(String).into()),
             false,
         ),
         (
@@ -5815,6 +5819,8 @@ async fn resume_of_a_part_answered_batch_runs_only_the_unanswered_call() {
             description: MockAddTool.description(),
             parameters: MockAddTool.parameters(),
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         })],
     );
     let policy = TurnPolicy::new(["add".to_string()].into(), None, None).expect("policy");

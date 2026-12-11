@@ -87,6 +87,8 @@ fn image_tool_result_contents(images: usize) -> serde_json::Value {
             description: "a screenshot".to_owned(),
             parameters: serde_json::json!({"type": "object"}),
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         }
         .into(),
     ];

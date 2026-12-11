@@ -47,6 +47,8 @@ fn tool(name: &str) -> ToolDefinition {
         description: format!("the {name} tool"),
         parameters: serde_json::json!({"type": "object"}),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 
@@ -247,10 +249,10 @@ fn output_schema_sets_and_none_clears() {
     let schema = schemars::json_schema!({"type": "object", "title": "Answer"});
     let request = CompletionRequest::new("p").output_schema(schema.clone());
     let mut expected = bare(vec![Message::user("p")]);
-    expected.output_schema = Some(schema);
+    expected.output_schema = Some(schema.into());
     assert_same(&request, &expected);
     assert_same(
-        &request.output_schema(None),
+        &request.output_schema(None::<OutputSchema>),
         &bare(vec![Message::user("p")]),
     );
 }

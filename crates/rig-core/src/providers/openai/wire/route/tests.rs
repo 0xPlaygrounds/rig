@@ -38,6 +38,8 @@ fn request() -> CompletionRequest {
             "properties": {"q": {"type": "string"}}
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }])
 }
 

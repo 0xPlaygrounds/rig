@@ -95,6 +95,8 @@ async fn unary_completion_converts_the_request_and_maps_the_response() {
                 "required": ["city"],
             }),
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         }
         .into(),
     ];

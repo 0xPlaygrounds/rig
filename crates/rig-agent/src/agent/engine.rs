@@ -230,6 +230,8 @@ pub(crate) fn drive_agent(
             }
         }
 
+        let mut turn_retries_used: u32 = 0;
+
         'outer: loop {
             flush_entries!();
             // A failed step is not projected: a failed turn may have committed
@@ -441,6 +443,9 @@ pub(crate) fn drive_agent(
                                                     break 'stream_turn;
                                                 }
                                                 if let Some(item) = item_slot.take() {
+                                                    if is_forwarded_answer_text(&item) {
+                                                        run.record_answer_forwarded();
+                                                    }
                                                     yield Ok(DriveItem::Surfaced(
                                                         Surfaced::Provider(item),
                                                     ));
@@ -678,6 +683,20 @@ pub(crate) fn drive_agent(
                         }
                     };
                     if let Some(err) = turn_error {
+                        if let Some(policy) = &runner.config.turn_retry
+                            && run.can_retry_turn()
+                            && run.is_awaiting_unrecorded_model()
+                            && turn_retries_used < policy.retries
+                            && let Some(class) = retryable_turn_error_class(&err)
+                            && policy.allows(class)
+                        {
+                            let wait = turn_retry_delay(policy, &err, turn_retries_used);
+                            turn_retries_used = turn_retries_used.saturating_add(1);
+                            if !wait.is_zero() {
+                                rig_core::wasm_compat::sleep(wait).await;
+                            }
+                            continue 'outer;
+                        }
                         fail!(err, break 'outer);
                     }
                     // An abandoned turn commits its call and the answers.
@@ -850,6 +869,7 @@ where
         let mut collected: Vec<Option<(ToolAnswer, Option<ToolCall>)>> =
             (0..call_count).map(|_| None).collect();
         let mut first_error: Option<(usize, ErrorReport)> = None;
+        let tool_body_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         {
             // Bounded by `tool_concurrency` (`0`/`1` poll strictly in call
@@ -877,6 +897,7 @@ where
                 let tool_snapshot = &tool_snapshot;
                 let terminating = terminating.clone();
                 let live = live.clone();
+                let tool_body_ran = tool_body_ran.clone();
                 async move {
                     // `None` marks a dropped (never-started) sibling.
                     if terminating.load(std::sync::atomic::Ordering::SeqCst) {
@@ -888,8 +909,14 @@ where
                             if let Some(live) = &live {
                                 report(live, LiveTool::Started(tool_call.clone())).await;
                             }
-                            let outcome =
-                                run_single_tool(runner, hook_ctx, tool_snapshot, tool_call).await;
+                            let outcome = run_single_tool(
+                                runner,
+                                hook_ctx,
+                                tool_snapshot,
+                                tool_call,
+                                Some(&tool_body_ran),
+                            )
+                            .await;
                             if let (Some(live), Ok(outcome)) = (&live, &outcome) {
                                 for item in output_items(tool_call.answer(&outcome.result)) {
                                     report(live, item).await;
@@ -969,6 +996,9 @@ where
             }
             ran.push((answer.index, executed));
             answers.push(answer);
+        }
+        if tool_body_ran.load(std::sync::atomic::Ordering::SeqCst) {
+            run.record_tool_executed();
         }
         run.answer_all(answers)?;
 
@@ -1328,7 +1358,7 @@ pub(crate) async fn dispatch_effect(
         .handlers
         .serve(scope.id(), key.clone(), kind, beside)
         .await;
-    match scope.close(runner, ctx, &outcome, None).await {
+    match scope.close(runner, ctx, &outcome, None, None).await {
         OutcomeAction::Proceed => outcome,
         OutcomeAction::Replace(replaced) => replaced,
     }
@@ -1480,6 +1510,7 @@ pub(crate) async fn run_single_tool(
     ctx: &HookContext,
     tool_snapshot: &ToolCatalog,
     tool_call: &ToolCall,
+    tool_body_ran: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<ToolCallOutcome, ErrorReport> {
     let record_content = runner.config.record_telemetry_content;
     let (tool_name, call_id) = (tool_call.function.name.as_str(), &tool_call.id);
@@ -1516,6 +1547,7 @@ pub(crate) async fn run_single_tool(
     };
     let mut published: Option<crate::tool::ToolContext> = None;
     let mut executed = false;
+    let tool_entry = tool_snapshot.get(tool_name);
     let outcome: Result<Answered, ErrorReport> = match denied {
         Some(report) if report.kind == ErrorKind::Denied => Ok(Answered::ToolResult {
             result: ToolResult::failed(report.refused().into()),
@@ -1524,8 +1556,11 @@ pub(crate) async fn run_single_tool(
             result: ToolResult::skipped(report.message),
         }),
         // The call runs on the registration the catalog pinned for this turn.
-        None => match tool_snapshot.get(tool_name) {
+        None => match tool_entry {
             Some(tool) => {
+                if let Some(flag) = tool_body_ran {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 let slot = rig_core::tool::PublishedContext::new();
                 let beside = crate::handlers::Beside {
                     handler: Some(tool.handler().clone()),
@@ -1560,8 +1595,9 @@ pub(crate) async fn run_single_tool(
         },
     };
     let context = published.unwrap_or_else(|| runner.tool_context.for_dispatch());
+    let definition = tool_entry.map(|tool| tool.definition_ref());
     let outcome = match scope
-        .close(runner, ctx, &outcome, Some((call_id, &context)))
+        .close(runner, ctx, &outcome, Some((call_id, &context)), definition)
         .await
     {
         OutcomeAction::Proceed => outcome,
@@ -1617,4 +1653,44 @@ pub(crate) async fn run_single_tool(
         tool_span.record("gen_ai.tool.call.result", result.output().render());
     }
     Ok(ToolCallOutcome { result, executed })
+}
+
+/// Whether `item` forwards visible answer text to the caller.
+fn is_forwarded_answer_text(item: &Item<StreamEvent>) -> bool {
+    match item {
+        Item::Event(StreamEvent::Text { text, .. }) => !text.is_empty(),
+        Item::Event(StreamEvent::End {
+            content: AssistantContent::Text(text),
+            ..
+        }) => !text.text.is_empty(),
+        _ => false,
+    }
+}
+
+/// Failure class for a failed model turn eligible for whole-turn retry.
+/// Cancellation and hook denials are never retried.
+fn retryable_turn_error_class(err: &PromptError) -> Option<rig_core::error::FailureClass> {
+    match err {
+        PromptError::Provider(provider) => Some(provider.failure_class()),
+        PromptError::Report(report)
+            if !matches!(report.kind, ErrorKind::Cancelled | ErrorKind::Denied) =>
+        {
+            Some(report.failure_class())
+        }
+        _ => None,
+    }
+}
+
+/// Backoff delay before retrying a failed model turn.
+fn turn_retry_delay(
+    policy: &rig_core::driver::RetryPolicy,
+    err: &PromptError,
+    retry_index: u32,
+) -> std::time::Duration {
+    let now = rig_core::driver::RetryPolicy::wall_system_time();
+    match err {
+        PromptError::Provider(provider) => policy.delay_for(provider, retry_index, now),
+        PromptError::Report(report) => policy.delay_for_report(report, retry_index, now),
+        _ => policy.backoff.delay(retry_index),
+    }
 }

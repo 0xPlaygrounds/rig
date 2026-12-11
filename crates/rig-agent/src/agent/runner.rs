@@ -219,6 +219,20 @@ impl<O> AgentRunner<O> {
         self
     }
 
+    /// Retry failed model turns according to `retry` while no tool body has run
+    /// and no answer text has been forwarded to the caller.
+    pub fn turn_retry(mut self, retry: impl Into<rig_core::driver::RetryPolicy>) -> Self {
+        self.config.turn_retry = Some(retry.into());
+        self
+    }
+
+    /// Set how many times a final answer that fails the output schema may be
+    /// reprompted before failing the run.
+    pub fn max_output_retries(mut self, retries: usize) -> Self {
+        self.config.spec_mut().max_output_retries = retries;
+        self
+    }
+
     /// Set the chat history preceding the prompt. The run then neither
     /// loads nor saves a memory store's conversation.
     pub fn history<I, T>(mut self, history: I) -> Self

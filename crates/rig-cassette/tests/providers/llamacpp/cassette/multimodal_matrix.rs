@@ -67,6 +67,8 @@ async fn an_image_and_a_tool_reach_the_model_together() {
                         "required": ["subject"],
                     }),
                     annotations: Default::default(),
+                    strict: None,
+                    provenance: None,
                 })
                 .tool_choice(rig::message::ToolChoice::Required)
                 .max_tokens(256)

@@ -166,6 +166,8 @@ async fn tool_result_roundtrip() {
                     "required": ["x", "y"]
                 }),
                 annotations: Default::default(),
+                strict: None,
+                provenance: None,
             };
 
             let initial = model
@@ -385,6 +387,8 @@ fn recorded_interactions_agree_in_both_modes_and_replay_verbatim() {
                     description: String::new(),
                     parameters: serde_json::json!({"type": "object", "properties": {}}),
                     annotations: Default::default(),
+                    strict: None,
+                    provenance: None,
                 })
                 .collect::<Vec<_>>();
             let history = vec![

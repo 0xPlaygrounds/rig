@@ -231,10 +231,11 @@ pub(super) fn generate_content_options(
             CacheRetention::None => {
                 Mapping::unsupported("implicit caching cannot be turned off per request")
             }
-            CacheRetention::Long => Mapping::unsupported(
+            CacheRetention::Long | CacheRetention::For(_) => Mapping::unsupported(
                 "explicit caching is a `cachedContents` resource, not a request field",
             ),
         }),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: Mapping::of(fields.service_tier, |tier| match (tier, route) {
             (ServiceTier::Auto, _) => Mapping::Omit("the standard tier is the default"),
             (_, Route::Grpc) => Mapping::unsupported("the gRPC request has no service tier"),
@@ -306,10 +307,11 @@ pub(super) fn interactions(facts: &ModelFacts, model: &str, fields: OptionFields
         }),
         cache: Mapping::of(fields.cache, |cache| match cache {
             CacheRetention::Short => Mapping::Omit("Gemini caches prompts implicitly"),
-            CacheRetention::None | CacheRetention::Long => {
+            CacheRetention::None | CacheRetention::Long | CacheRetention::For(_) => {
                 Mapping::unsupported("the Interactions API has no cache control")
             }
         }),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: Mapping::of(fields.service_tier, |tier| match tier {
             ServiceTier::Auto => Mapping::Omit("the standard tier is the default"),
             ServiceTier::Default => Mapping::Send(json!({"service_tier": "standard"})),

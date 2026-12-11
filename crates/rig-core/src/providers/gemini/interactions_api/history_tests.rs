@@ -52,6 +52,8 @@ fn tool(name: &str) -> ToolDefinition {
         description: format!("The {name} tool."),
         parameters: json!({"type": "object", "properties": {}}),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 

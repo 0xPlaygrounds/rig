@@ -5,7 +5,7 @@
 
 use serde_json::Value;
 
-use super::{CacheRetention, Reasoning, ServiceTier, Verbosity};
+use super::{CacheMode, CacheRetention, Reasoning, ServiceTier, Verbosity};
 use crate::completion::CompletionRequest;
 
 /// Every option but the policy, borrowed, as a wire's
@@ -19,6 +19,9 @@ pub struct OptionFields<'a> {
     pub reasoning: Option<&'a Reasoning>,
     /// How long the prompt prefix stays cached.
     pub cache: Option<&'a CacheRetention>,
+    /// Whether the provider caches prefixes implicitly or only at explicit
+    /// breakpoints.
+    pub cache_mode: Option<CacheMode>,
     /// The processing tier.
     pub service_tier: Option<&'a ServiceTier>,
     /// How long the answer should be.
@@ -42,6 +45,7 @@ impl OptionFields<'_> {
         match option {
             OptionName::Reasoning => self.reasoning.is_some(),
             OptionName::Cache => self.cache.is_some(),
+            OptionName::CacheMode => self.cache_mode.is_some(),
             OptionName::ServiceTier => self.service_tier.is_some(),
             OptionName::Verbosity => self.verbosity.is_some(),
             OptionName::ParallelToolCalls => self.parallel_tool_calls.is_some(),
@@ -60,6 +64,7 @@ impl OptionFields<'_> {
 pub(crate) enum OptionName {
     Reasoning,
     Cache,
+    CacheMode,
     ServiceTier,
     Verbosity,
     ParallelToolCalls,
@@ -76,6 +81,7 @@ impl OptionName {
         match self {
             Self::Reasoning => "reasoning",
             Self::Cache => "cache",
+            Self::CacheMode => "cache_mode",
             Self::ServiceTier => "service_tier",
             Self::Verbosity => "verbosity",
             Self::ParallelToolCalls => "parallel_tool_calls",
@@ -93,6 +99,7 @@ impl OptionName {
         match self {
             Self::Reasoning => options.reasoning = None,
             Self::Cache => options.cache = None,
+            Self::CacheMode => options.cache_mode = None,
             Self::ServiceTier => options.service_tier = None,
             Self::Verbosity => options.verbosity = None,
             Self::ParallelToolCalls => options.parallel_tool_calls = None,
@@ -158,6 +165,14 @@ impl Mapping {
         })
     }
 
+    /// The answer for [`cache_mode`](super::GenerationOptions::cache_mode) of
+    /// a wire whose provider has no explicit cache mode control.
+    pub fn no_cache_mode(cache_mode: Option<CacheMode>) -> Mapping {
+        Mapping::of(cache_mode, |_| {
+            Mapping::unsupported("this provider has no cache mode setting")
+        })
+    }
+
     /// The answer for `reasoning` on a model that does not reason: `Off`
     /// is honoured by sending nothing, and anything else is refused.
     pub fn does_not_reason(reasoning: &Reasoning) -> Mapping {
@@ -190,6 +205,8 @@ pub struct OptionMap {
     pub reasoning: Mapping,
     /// [`GenerationOptions::cache`](super::GenerationOptions::cache).
     pub cache: Mapping,
+    /// [`GenerationOptions::cache_mode`](super::GenerationOptions::cache_mode).
+    pub cache_mode: Mapping,
     /// [`GenerationOptions::service_tier`](super::GenerationOptions::service_tier).
     pub service_tier: Mapping,
     /// [`GenerationOptions::verbosity`](super::GenerationOptions::verbosity).
@@ -208,10 +225,11 @@ pub struct OptionMap {
 
 impl OptionMap {
     /// Every option's name and answer, in field order.
-    pub(super) fn into_slots(self) -> [(OptionName, Mapping); 9] {
+    pub(super) fn into_slots(self) -> [(OptionName, Mapping); 10] {
         let OptionMap {
             reasoning,
             cache,
+            cache_mode,
             service_tier,
             verbosity,
             parallel_tool_calls,
@@ -223,6 +241,7 @@ impl OptionMap {
         [
             (OptionName::Reasoning, reasoning),
             (OptionName::Cache, cache),
+            (OptionName::CacheMode, cache_mode),
             (OptionName::ServiceTier, service_tier),
             (OptionName::Verbosity, verbosity),
             (OptionName::ParallelToolCalls, parallel_tool_calls),

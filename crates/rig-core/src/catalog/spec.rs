@@ -1601,7 +1601,11 @@ impl CacheSupport {
     /// Why the model cannot honour `cache`, or `None` when it can or the
     /// catalog does not know.
     pub fn refusal(&self, cache: &CacheRetention) -> Option<String> {
-        (!self.retention.is_empty() && !self.retention.contains(cache)).then(|| {
+        let supported = match cache {
+            CacheRetention::For(_) => self.retention.contains(&CacheRetention::Long),
+            _ => self.retention.contains(cache),
+        };
+        (!self.retention.is_empty() && !supported).then(|| {
             format!(
                 "the model does not honour `{}` cache retention",
                 retention_word(cache)
@@ -1616,5 +1620,6 @@ pub(super) fn retention_word(cache: &CacheRetention) -> &'static str {
         CacheRetention::None => "none",
         CacheRetention::Short => "short",
         CacheRetention::Long => "long",
+        CacheRetention::For(_) => "for",
     }
 }

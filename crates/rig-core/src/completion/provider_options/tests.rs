@@ -119,6 +119,7 @@ impl ReplayTarget for Wire {
         let OptionFields {
             reasoning,
             cache,
+            cache_mode,
             service_tier,
             verbosity,
             parallel_tool_calls,
@@ -130,6 +131,7 @@ impl ReplayTarget for Wire {
         OptionMap {
             reasoning: Mapping::of(reasoning, |_| no()),
             cache: Mapping::of(cache, |_| no()),
+            cache_mode: Mapping::of(cache_mode, |_| no()),
             service_tier: Mapping::of(service_tier, |_| no()),
             verbosity: Mapping::of(verbosity, |_| no()),
             parallel_tool_calls: Mapping::of(parallel_tool_calls, |_| no()),

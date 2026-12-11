@@ -16,6 +16,8 @@ fn tool(name: &str) -> ToolDefinition {
             "required": ["value"]
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 

@@ -229,7 +229,11 @@ fn anthropic(wire: &Messages, request: &CompletionRequest, fields: OptionFields<
             CacheRetention::Long => {
                 Mapping::Send(json!({"cache_control": {"type": "ephemeral", "ttl": "1h"}}))
             }
+            CacheRetention::For(_) => Mapping::unsupported(
+                "Anthropic takes only the five-minute and one-hour cache retentions",
+            ),
         }),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: Mapping::of(fields.service_tier, |tier| match tier {
             ServiceTier::Auto => Mapping::Send(json!({"service_tier": "auto"})),
             ServiceTier::Default => Mapping::Send(json!({"service_tier": "standard_only"})),
@@ -280,8 +284,11 @@ fn minimax(model: &str, fields: OptionFields<'_>) -> OptionMap {
                 Mapping::Omit("passive caching cannot be turned off; no marker is sent")
             }
             CacheRetention::Short => Mapping::Place,
-            CacheRetention::Long => Mapping::unsupported("MiniMax caches for five minutes only"),
+            CacheRetention::Long | CacheRetention::For(_) => {
+                Mapping::unsupported("MiniMax caches for five minutes only")
+            }
         }),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: Mapping::of(fields.service_tier, |tier| match tier {
             ServiceTier::Default => Mapping::Send(json!({"service_tier": "standard"})),
             ServiceTier::Priority => Mapping::Send(json!({"service_tier": "priority"})),
@@ -315,6 +322,7 @@ fn xiaomimimo(request: &CompletionRequest, has_tools: bool, fields: OptionFields
             _ => Mapping::unsupported("MiMo takes only thinking enabled or disabled"),
         }),
         cache: Mapping::of(fields.cache, implicit_cache),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: Mapping::of(fields.service_tier, |_| {
             Mapping::unsupported("unverified for xiaomimimo")
         }),
@@ -358,8 +366,11 @@ fn ollama(fields: OptionFields<'_>) -> OptionMap {
         }),
         cache: Mapping::of(fields.cache, |cache| match cache {
             CacheRetention::Short => Mapping::Omit("Ollama reuses the loaded prompt"),
-            CacheRetention::None | CacheRetention::Long => Mapping::unsupported(UNSUPPORTED),
+            CacheRetention::None | CacheRetention::Long | CacheRetention::For(_) => {
+                Mapping::unsupported(UNSUPPORTED)
+            }
         }),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: Mapping::of(fields.service_tier, |_| Mapping::unsupported(UNSUPPORTED)),
         verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(UNSUPPORTED)),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |_| {
@@ -379,7 +390,9 @@ fn implicit_cache(cache: &CacheRetention) -> Mapping {
             Mapping::Omit("caching is implicit and cannot be turned off; no marker is sent")
         }
         CacheRetention::Short => Mapping::Omit("caching is implicit"),
-        CacheRetention::Long => Mapping::unsupported("the provider has no retention control"),
+        CacheRetention::Long | CacheRetention::For(_) => {
+            Mapping::unsupported("the provider has no retention control")
+        }
     }
 }
 
@@ -390,6 +403,7 @@ fn implicit_cache_gateway(fields: OptionFields<'_>) -> OptionMap {
     OptionMap {
         reasoning: Mapping::of(fields.reasoning, |_| Mapping::unsupported(UNVERIFIED)),
         cache: Mapping::of(fields.cache, implicit_cache),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: Mapping::of(fields.service_tier, |_| Mapping::unsupported(UNVERIFIED)),
         verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(UNVERIFIED)),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |parallel| match parallel {

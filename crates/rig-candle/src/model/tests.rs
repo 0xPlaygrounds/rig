@@ -1222,6 +1222,8 @@ fn rejects_unsupported_request_features() -> Result<(), Box<dyn std::error::Erro
             description: "tool".to_string(),
             parameters: serde_json::json!({}),
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         }
         .into(),
     );
@@ -1551,6 +1553,8 @@ fn another_models_tool_history_renders_for_a_plain_protocol()
         description: "add".to_owned(),
         parameters: serde_json::json!({"type": "object"}),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     };
     for protocol in [ConversationProtocol::Llama3, ConversationProtocol::SmolLm2] {
         let wire = local(protocol);

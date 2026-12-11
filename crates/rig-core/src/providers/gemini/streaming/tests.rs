@@ -445,6 +445,8 @@ fn replayed(model: &str, response: &crate::completion::CompletionResponse) -> se
             description: "a tool".to_owned(),
             parameters: json!({"type": "object"}),
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         })
         .map(Into::into)
         .collect();

@@ -11,7 +11,8 @@ use crate::completion::options::{
     BodyRefusal, FinalBody, Mapping, OptionFields, OptionMap, OptionPolicy,
 };
 use crate::completion::{
-    CacheRetention, CompletionRequest, Effort, Reasoning, ReplayTarget, ServiceTier, Verbosity,
+    CacheMode, CacheRetention, CompletionRequest, Effort, Reasoning, ReplayTarget, ServiceTier,
+    Verbosity,
 };
 use crate::error::EncodeError;
 use crate::providers::internal::refuse_all;
@@ -215,6 +216,22 @@ fn openai_caches_by_options(spec: Option<&ModelSpec>, parsed: OpenAiName<'_>) ->
     }
 }
 
+/// Format a positive whole-second duration as an OpenAI `prompt_cache_options.ttl`
+/// string (`"30m"`, `"12h"`, `"90s"`).
+fn format_openai_ttl(duration: std::time::Duration) -> Result<String, &'static str> {
+    if duration.is_zero() || duration.subsec_nanos() != 0 {
+        return Err("prompt cache retention duration must be a positive whole number of seconds");
+    }
+    let secs = duration.as_secs();
+    if secs.is_multiple_of(3600) {
+        Ok(format!("{}h", secs / 3600))
+    } else if secs.is_multiple_of(60) {
+        Ok(format!("{}m", secs / 60))
+    } else {
+        Ok(format!("{secs}s"))
+    }
+}
+
 /// OpenAI's prompt cache retention for `model`, from its catalog entry or
 /// parsed GPT generation.
 fn openai_cache(
@@ -222,6 +239,7 @@ fn openai_cache(
     parsed: OpenAiName<'_>,
     cache: &CacheRetention,
     long: Mapping,
+    allow_custom_ttl: bool,
 ) -> Mapping {
     let options = openai_caches_by_options(spec, parsed);
     let honours = |retention: CacheRetention| match spec.map(|spec| &spec.caching.retention) {
@@ -232,7 +250,7 @@ fn openai_cache(
             CacheRetention::Long => parsed
                 .version
                 .is_some_and(|version| version == (4, 1) || version.0 == 5),
-            CacheRetention::None => false,
+            CacheRetention::None | CacheRetention::For(_) => false,
         },
     };
     match cache {
@@ -252,7 +270,36 @@ fn openai_cache(
             Mapping::Send(json!({"prompt_cache_retention": "24h"}))
         }
         CacheRetention::Long => Mapping::unsupported("this model has no extended cache retention"),
+        CacheRetention::For(duration) if options && allow_custom_ttl => {
+            match format_openai_ttl(*duration) {
+                Ok(ttl) => Mapping::Send(json!({"prompt_cache_options": {"ttl": ttl}})),
+                Err(reason) => Mapping::unsupported(reason),
+            }
+        }
+        CacheRetention::For(_) if options => Mapping::unsupported(
+            "custom prompt cache retention durations are supported on Responses only",
+        ),
+        CacheRetention::For(_) => {
+            Mapping::unsupported("custom prompt cache retention durations require GPT-5.6 or later")
+        }
     }
+}
+
+/// OpenAI's prompt cache mode (`prompt_cache_options.mode`) for GPT-5.6+.
+fn openai_cache_mode(
+    spec: Option<&ModelSpec>,
+    parsed: OpenAiName<'_>,
+    cache: Option<&CacheRetention>,
+    mode: CacheMode,
+    allow_options: bool,
+) -> Mapping {
+    if !allow_options || !openai_caches_by_options(spec, parsed) {
+        return Mapping::unsupported("prompt cache mode requires GPT-5.6 or later on Responses");
+    }
+    if matches!(cache, Some(CacheRetention::None)) && mode == CacheMode::Implicit {
+        return Mapping::unsupported("CacheMode::Implicit conflicts with CacheRetention::None");
+    }
+    Mapping::Send(json!({"prompt_cache_options": {"mode": mode.as_str()}}))
 }
 
 /// The OpenAI-shaped endpoint a request or option mapping targets.
@@ -561,7 +608,9 @@ fn effort_only(reasoning: &Reasoning, budget: &str) -> Mapping {
 fn passive_cache(cache: &CacheRetention, omit: &'static str, unsupported: &str) -> Mapping {
     match cache {
         CacheRetention::Short => Mapping::Omit(omit),
-        CacheRetention::None | CacheRetention::Long => Mapping::unsupported(unsupported),
+        CacheRetention::None | CacheRetention::Long | CacheRetention::For(_) => {
+            Mapping::unsupported(unsupported)
+        }
     }
 }
 
@@ -689,13 +738,26 @@ fn openai(
             if dated {
                 return refuse_dated();
             }
+            let allow_custom_ttl = matches!(route, OpenAiRoute::Responses);
             let long = match route {
                 OpenAiRoute::Responses => send("prompt_cache_options", json!({"ttl": "12h"})),
                 OpenAiRoute::Chat | OpenAiRoute::Azure { .. } => {
                     Mapping::unsupported("Chat Completions has no longer retention from GPT-5.6 on")
                 }
             };
-            openai_cache(spec, parsed, cache, long)
+            openai_cache(spec, parsed, cache, long, allow_custom_ttl)
+        }),
+        cache_mode: Mapping::of(fields.cache_mode, |mode| {
+            if dated {
+                return refuse_dated();
+            }
+            openai_cache_mode(
+                spec,
+                parsed,
+                fields.cache,
+                mode,
+                matches!(route, OpenAiRoute::Responses),
+            )
         }),
         service_tier: match route {
             OpenAiRoute::Azure { .. } => refuse(fields.service_tier, "unverified for azure.openai"),
@@ -744,6 +806,9 @@ fn openrouter_cache(model: &str, cache: &CacheRetention) -> Mapping {
         }
         (CacheRetention::Long, false) => {
             send("cache_control", json!({"type": "ephemeral", "ttl": "1h"}))
+        }
+        (CacheRetention::For(_), _) => {
+            Mapping::unsupported("OpenRouter does not take custom cache retention durations")
         }
     }
 }
@@ -796,6 +861,7 @@ fn openrouter(
             }
             (_, cache) => openrouter_cache(model, cache),
         }),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: Mapping::of(fields.service_tier, openrouter_tier),
         verbosity: Mapping::of(fields.verbosity, |verbosity| endpoint.verbosity(verbosity)),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, send_parallel),
@@ -829,6 +895,7 @@ fn deepseek(fields: OptionFields<'_>) -> OptionMap {
                 "the disk cache is always on, with a fixed retention",
             )
         }),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: refuse(fields.service_tier, UNDOCUMENTED),
         verbosity: refuse(fields.verbosity, UNDOCUMENTED),
         parallel_tool_calls: refuse(fields.parallel_tool_calls, UNDOCUMENTED),
@@ -852,6 +919,7 @@ fn mistral(facts: &ModelFacts, model: &str, fields: OptionFields<'_>) -> OptionM
             )
         }),
         cache: Mapping::of(fields.cache, automatic_cache),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: Mapping::of(fields.service_tier, |tier| match tier {
             ServiceTier::Auto => send("service_tier", "auto"),
             ServiceTier::Default => send("service_tier", "standard_only"),
@@ -905,6 +973,7 @@ fn groq(
             groq_reasoning(facts, model, reasoning, endpoint)
         }),
         cache: Mapping::of(fields.cache, automatic_cache),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: Mapping::of(fields.service_tier, |tier| match tier {
             ServiceTier::Auto => send("service_tier", "auto"),
             ServiceTier::Default => send("service_tier", "on_demand"),
@@ -973,6 +1042,7 @@ fn xai(facts: &ModelFacts, model: &str, fields: OptionFields<'_>, endpoint: Endp
             xai_reasoning(spec, model, reasoning, endpoint)
         }),
         cache: Mapping::of(fields.cache, automatic_cache),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: Mapping::of(fields.service_tier, xai_tier),
         verbosity: refuse(
             fields.verbosity,
@@ -1022,6 +1092,7 @@ fn together(fields: OptionFields<'_>) -> OptionMap {
             }
         }),
         cache: Mapping::of(fields.cache, automatic_cache),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: refuse(fields.service_tier, "Together has no service tiers"),
         verbosity: refuse(fields.verbosity, "Together has no verbosity setting"),
         parallel_tool_calls: refuse(fields.parallel_tool_calls, "unverified for together"),
@@ -1050,7 +1121,11 @@ fn venice(facts: &ModelFacts, model: &str, fields: OptionFields<'_>) -> OptionMa
             }
             CacheRetention::Short => send("prompt_cache_retention", "default"),
             CacheRetention::Long => send("prompt_cache_retention", "24h"),
+            CacheRetention::For(_) => {
+                Mapping::unsupported("Venice does not take custom cache retention durations")
+            }
         }),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: refuse(fields.service_tier, "Venice has no service tiers"),
         verbosity: refuse(fields.verbosity, "Venice has no verbosity setting"),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, send_parallel),
@@ -1075,6 +1150,9 @@ fn moonshot_cache(cache: &CacheRetention) -> Mapping {
             "prompt_cache_options",
             json!({"mode": "implicit", "ttl": "1h"}),
         ),
+        CacheRetention::For(_) => {
+            Mapping::unsupported("Moonshot does not take custom cache retention durations")
+        }
     }
 }
 
@@ -1101,6 +1179,7 @@ fn moonshot(model: &str, fields: OptionFields<'_>, endpoint: Endpoint) -> Option
             }
         }),
         cache: Mapping::of(fields.cache, moonshot_cache),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: refuse(fields.service_tier, unsupported),
         verbosity: refuse(fields.verbosity, unsupported),
         parallel_tool_calls: refuse(fields.parallel_tool_calls, unsupported),
@@ -1135,6 +1214,7 @@ fn zai(model: &str, fields: OptionFields<'_>) -> OptionMap {
             }
         }),
         cache: Mapping::of(fields.cache, automatic_cache),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: refuse(fields.service_tier, UNSUPPORTED),
         verbosity: refuse(fields.verbosity, UNSUPPORTED),
         parallel_tool_calls: refuse(fields.parallel_tool_calls, UNSUPPORTED),
@@ -1162,8 +1242,11 @@ fn llamacpp(fields: OptionFields<'_>) -> OptionMap {
         cache: Mapping::of(fields.cache, |cache| match cache {
             CacheRetention::None => send("cache_prompt", false),
             CacheRetention::Short => Mapping::Omit("llama-server reuses the prompt cache"),
-            CacheRetention::Long => Mapping::unsupported("llama.cpp has no cache retention"),
+            CacheRetention::Long | CacheRetention::For(_) => {
+                Mapping::unsupported("llama.cpp has no cache retention")
+            }
         }),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: refuse(fields.service_tier, "llama.cpp has no service tiers"),
         verbosity: refuse(fields.verbosity, "llama.cpp has no verbosity setting"),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, send_parallel),
@@ -1183,6 +1266,7 @@ fn ollama(fields: OptionFields<'_>) -> OptionMap {
         cache: Mapping::of(fields.cache, |cache| {
             passive_cache(cache, "Ollama reuses the loaded prompt", UNSUPPORTED)
         }),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: refuse(fields.service_tier, UNSUPPORTED),
         verbosity: refuse(fields.verbosity, UNSUPPORTED),
         parallel_tool_calls: refuse(fields.parallel_tool_calls, UNSUPPORTED),
@@ -1212,6 +1296,7 @@ fn cohere(facts: &ModelFacts, model: &str, fields: OptionFields<'_>) -> OptionMa
             }
         }),
         cache: refuse(fields.cache, "the Compatibility API has no cache control"),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: refuse(fields.service_tier, UNSUPPORTED),
         verbosity: refuse(fields.verbosity, UNSUPPORTED),
         parallel_tool_calls: refuse(fields.parallel_tool_calls, UNSUPPORTED),
@@ -1239,6 +1324,7 @@ fn perplexity(model: &str, fields: OptionFields<'_>) -> OptionMap {
             }
         }),
         cache: refuse(fields.cache, UNSUPPORTED),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: refuse(fields.service_tier, UNSUPPORTED),
         verbosity: refuse(fields.verbosity, UNSUPPORTED),
         parallel_tool_calls: refuse(fields.parallel_tool_calls, UNSUPPORTED),
@@ -1286,6 +1372,7 @@ fn minimax(model: &str, fields: OptionFields<'_>, endpoint: Endpoint) -> OptionM
                 "MiniMax does not support it",
             )
         }),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: match endpoint {
             Endpoint::ChatCompletions => refuse(fields.service_tier, unsupported),
             Endpoint::Responses => Mapping::of(fields.service_tier, |tier| match (tier, family) {
@@ -1340,6 +1427,7 @@ fn xiaomimimo(fields: OptionFields<'_>) -> OptionMap {
         cache: Mapping::of(fields.cache, |cache| {
             passive_cache(cache, "MiMo caches prompts implicitly", UNSUPPORTED)
         }),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: refuse(fields.service_tier, UNSUPPORTED),
         verbosity: refuse(fields.verbosity, UNSUPPORTED),
         parallel_tool_calls: refuse(
@@ -1413,6 +1501,7 @@ fn doubleword_responses(facts: &ModelFacts, model: &str, fields: OptionFields<'_
             )
         }),
         cache: refuse(fields.cache, UNSUPPORTED),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: Mapping::of(fields.service_tier, |tier| match tier {
             ServiceTier::Flex => send("service_tier", "flex"),
             ServiceTier::Priority => send("service_tier", "priority"),
@@ -1448,10 +1537,11 @@ fn codex(fields: OptionFields<'_>) -> OptionMap {
         }),
         cache: Mapping::of(fields.cache, |cache| match cache {
             CacheRetention::Long => Mapping::Omit("the backend keeps prompts for 24 hours"),
-            CacheRetention::None | CacheRetention::Short => {
+            CacheRetention::None | CacheRetention::Short | CacheRetention::For(_) => {
                 Mapping::unsupported("the ChatGPT backend keeps prompts for 24 hours")
             }
         }),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: Mapping::of(fields.service_tier, |tier| match tier {
             ServiceTier::Flex => send("service_tier", "flex"),
             ServiceTier::Priority => send("service_tier", "priority"),
@@ -1485,8 +1575,11 @@ fn copilot_responses(fields: OptionFields<'_>) -> OptionMap {
         }),
         cache: Mapping::of(fields.cache, |cache| match cache {
             CacheRetention::Long => Mapping::Omit("Copilot echoes a 24 hour retention"),
-            CacheRetention::None | CacheRetention::Short => Mapping::unsupported(UNVERIFIED),
+            CacheRetention::None | CacheRetention::Short | CacheRetention::For(_) => {
+                Mapping::unsupported(UNVERIFIED)
+            }
         }),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: refuse(fields.service_tier, UNVERIFIED),
         verbosity: refuse(fields.verbosity, UNVERIFIED),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, send_parallel),

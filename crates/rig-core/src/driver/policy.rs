@@ -462,8 +462,55 @@ impl RetryPolicy {
         self
     }
 
-    fn allows(&self, class: FailureClass) -> bool {
+    /// Whether `class` is eligible for retry under this policy.
+    #[must_use]
+    pub fn allows(&self, class: FailureClass) -> bool {
         self.on.contains(&class)
+    }
+
+    /// Delay before retry attempt `retry_index` (`0` for the first retry) for
+    /// a [`ProviderError`], honoring a provider `Retry-After` hint when present
+    /// (capped at `LONGEST_TIMER`) and falling back to [`Self::backoff`].
+    #[must_use]
+    pub fn delay_for(
+        &self,
+        error: &ProviderError,
+        retry_index: u32,
+        system_time: std::time::SystemTime,
+    ) -> Duration {
+        self.delay_for_report(&error.report(), retry_index, system_time)
+    }
+
+    /// Delay before retry attempt `retry_index` (`0` for the first retry) for
+    /// an [`ErrorReport`](crate::error::ErrorReport), honoring a provider
+    /// `Retry-After` hint when present (capped at `LONGEST_TIMER`) and falling
+    /// back to [`Self::backoff`].
+    #[must_use]
+    pub fn delay_for_report(
+        &self,
+        report: &crate::error::ErrorReport,
+        retry_index: u32,
+        system_time: std::time::SystemTime,
+    ) -> Duration {
+        report
+            .retry_after(system_time)
+            .map(|hint| hint.min(LONGEST_TIMER))
+            .unwrap_or_else(|| self.backoff.delay(retry_index))
+    }
+
+    /// Wall-clock `SystemTime` usable on both native and WASM targets.
+    #[must_use]
+    pub fn wall_system_time() -> std::time::SystemTime {
+        let since_epoch = web_time::SystemTime::now()
+            .duration_since(web_time::SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        std::time::UNIX_EPOCH + since_epoch
+    }
+}
+
+impl From<Retry> for RetryPolicy {
+    fn from(retry: Retry) -> Self {
+        retry.policy
     }
 }
 
@@ -1293,11 +1340,7 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         {
             let retry_idx = self.retries_used;
             self.retries_used = self.retries_used.saturating_add(1);
-            let wait = error
-                .report()
-                .retry_after(self.clock.0.system_time())
-                .map(|hint| hint.min(LONGEST_TIMER))
-                .unwrap_or_else(|| retry.backoff.delay(retry_idx));
+            let wait = retry.delay_for(&error, retry_idx, self.clock.0.system_time());
             if let Some(deadline_at) = self.total_deadline_at
                 && now.saturating_add(wait) >= deadline_at
             {

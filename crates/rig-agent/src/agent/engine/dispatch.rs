@@ -65,6 +65,7 @@ impl DispatchScope {
         ctx: &HookContext,
         outcome: &Result<Answered, ErrorReport>,
         call: Option<(&CallId, &ToolContext)>,
+        definition: Option<&crate::completion::ToolDefinition>,
     ) -> OutcomeAction {
         let ((call_id, context), turn) = (call.unzip(), ctx.turn());
         let (id, kind) = (self.id, &self.kind);
@@ -75,6 +76,7 @@ impl DispatchScope {
             turn,
             call_id,
             context,
+            definition,
         };
         runner.config.hooks.on_outcome(ctx, event).await
     }
@@ -205,7 +207,7 @@ impl<M> CompletionScope<M> {
             Some(Err(report)) => Err(report.clone()),
             None => Err(error.map_or_else(no_answer, report_of)),
         };
-        self.scope.close(runner, ctx, &outcome, None).await
+        self.scope.close(runner, ctx, &outcome, None, None).await
     }
 }
 

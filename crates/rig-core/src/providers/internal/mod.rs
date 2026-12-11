@@ -50,6 +50,7 @@ pub(crate) fn refuse_all(
     OptionMap {
         reasoning: refuse(fields.reasoning.is_some()),
         cache: refuse(fields.cache.is_some()),
+        cache_mode: refuse(fields.cache_mode.is_some()),
         service_tier: refuse(fields.service_tier.is_some()),
         verbosity: refuse(fields.verbosity.is_some()),
         parallel_tool_calls: refuse(fields.parallel_tool_calls.is_some()),

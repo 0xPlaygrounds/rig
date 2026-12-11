@@ -29,6 +29,7 @@
 //!         let OptionFields {
 //!             reasoning,
 //!             cache,
+//!             cache_mode,
 //!             service_tier,
 //!             verbosity,
 //!             parallel_tool_calls,
@@ -44,6 +45,7 @@
 //!         OptionMap {
 //!             reasoning: none(reasoning.is_some()),
 //!             cache: none(cache.is_some()),
+//!             cache_mode: none(cache_mode.is_some()),
 //!             service_tier: none(service_tier.is_some()),
 //!             verbosity: none(verbosity.is_some()),
 //!             parallel_tool_calls: none(parallel_tool_calls.is_some()),
@@ -984,7 +986,10 @@ pub(crate) fn cache_points(
     let mut deferred: Vec<(usize, usize, Option<usize>)> = Vec::new();
     for (slot, point) in points.iter().enumerate() {
         match *point {
-            CachePoint::Tools | CachePoint::System | CachePoint::Messages(0) => {
+            CachePoint::Tools
+            | CachePoint::System
+            | CachePoint::SystemPrefix(_)
+            | CachePoint::Messages(0) => {
                 if let Some(out) = resolved.get_mut(slot) {
                     *out = Some(*point);
                 }

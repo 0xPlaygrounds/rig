@@ -153,11 +153,16 @@ fn input(
         }
         let mut parts = Vec::new();
         match &**message {
-            Message::System { content } => items.push(json!({
-                "type": "message",
-                "role": target.provider.dialect.quirks.responses.system_role,
-                "content": [{"type": "input_text", "text": content}],
-            })),
+            Message::System { content } => {
+                items.push(json!({
+                    "type": "message",
+                    "role": target.provider.dialect.quirks.responses.system_role,
+                    "content": [{"type": "input_text", "text": content}],
+                }));
+                if layout.after.is_empty() {
+                    layout.system_after.push(items.len());
+                }
+            }
             Message::User { content } => {
                 for part in content {
                     parts.push(items.len());
@@ -340,6 +345,9 @@ struct Layout {
     /// The item count after the first `n` messages, at `n`. At 0, the
     /// count before the first message.
     after: Vec<usize>,
+    /// The item count after each leading system message (index `k` is after
+    /// the `(k + 1)`-th leading system message).
+    system_after: Vec<usize>,
     /// For each message, the item count before each of its content items.
     parts: Vec<Vec<usize>>,
 }
@@ -351,6 +359,9 @@ impl Layout {
         match point {
             CachePoint::Tools => None,
             CachePoint::System => self.after.first().copied(),
+            CachePoint::SystemPrefix(count) => count
+                .checked_sub(1)
+                .and_then(|idx| self.system_after.get(idx).copied()),
             CachePoint::Messages(turns) => self.after.get(turns).copied(),
             CachePoint::Within { message, items: 0 } => self.after.get(message).copied(),
             CachePoint::Within { message, items } => self
@@ -474,26 +485,37 @@ impl wire::Responses {
         let mut tools: Vec<ResponsesToolDefinition> = request
             .tools
             .iter()
-            .map(|tool| ResponsesToolDefinition::from(completion::ToolDefinition::clone(tool)))
+            .map(|tool| {
+                let effective = tool.strict.unwrap_or(self.tool_strictness);
+                ResponsesToolDefinition::from(completion::ToolDefinition::clone(tool))
+                    .with_strictness(effective)
+            })
             .collect();
         let extra = layers.raw_tools()?;
         if !extra.is_empty() {
-            tools.extend(
+            let parsed_extra =
                 crate::json_utils::from_value::<Vec<ResponsesToolDefinition>>(&Value::Array(extra))
                     .map_err(|err| {
                         EncodeError::request(format!(
                             "Invalid OpenAI Responses tools payload in additional_params: {err}"
                         ))
-                    })?,
-            );
+                    })?;
+            tools.extend(parsed_extra.into_iter().map(|tool| {
+                if self.tool_strictness == completion::Strictness::On {
+                    tool.with_strict()
+                } else {
+                    tool
+                }
+            }));
         }
-        tools.extend(self.tools.iter().cloned());
-        if self.strict_tools {
-            tools = tools
-                .into_iter()
-                .map(ResponsesToolDefinition::with_strict)
-                .collect();
-        }
+        let wire_tools = self.tools.iter().cloned().map(|tool| {
+            if self.tool_strictness == completion::Strictness::On {
+                tool.with_strict()
+            } else {
+                tool
+            }
+        });
+        tools.extend(wire_tools);
         let mut custom = Custom {
             tools: tools
                 .iter()
@@ -535,7 +557,20 @@ impl wire::Responses {
                 },
             )
         };
+        let marks_points =
+            self.marks_cache_points(&model) && layers.cache() != Some(CacheRetention::None);
+        let keeps_system_for_cache = marks_points
+            && request
+                .cache_points
+                .iter()
+                .any(|point| matches!(point, completion::CachePoint::SystemPrefix(_)));
         let lift: Vec<bool> = match self.system_instructions {
+            // Keep leading system messages in `input` when a cache point marks
+            // a system/preamble prefix, since top-level string `instructions`
+            // cannot hold a `prompt_cache_breakpoint`.
+            SystemInstructionsPlacement::Instructions if keeps_system_for_cache => {
+                vec![false; items.len()]
+            }
             // The leading run of system messages, unless it is the whole
             // request, which then keeps them in `input` so it is not empty.
             SystemInstructionsPlacement::Instructions => {
@@ -573,7 +608,7 @@ impl wire::Responses {
              (system messages were lifted into the top-level `instructions` field)"
             }));
         }
-        if self.marks_cache_points(&model) && layers.cache() != Some(CacheRetention::None) {
+        if marks_points {
             // An item count of the request's own encoding, as one of `sent`.
             let at =
                 |count: usize| offset + lift.iter().take(count).filter(|lifted| !**lifted).count();
@@ -600,7 +635,7 @@ impl wire::Responses {
         };
         let text = request
             .output_schema
-            .clone()
+            .as_ref()
             .filter(|_| !codex)
             .map(|schema| {
                 let (name, schema) = super::structured_output_schema(schema);
@@ -721,15 +756,13 @@ pub struct ResponsesToolDefinition {
     /// strict schema subset.
     #[serde(default)]
     pub parameters: serde_json::Value,
-    /// Whether to use strict mode. Disabled by default; opt in with [`Self::with_strict`]
-    /// or [`wire::Responses::with_strict_tools`].
+    /// Strict mode setting for a function tool: `Some(true)` sends
+    /// `strict: true`, `Some(false)` sends `strict: false`, and `None` omits
+    /// `strict` so the provider applies its default schema policy.
     ///
-    /// Always serialized on a function tool: the Responses API treats an omitted `strict`
-    /// as "attempt strict mode", so `false` must reach the wire for non-strict tools to
-    /// actually be non-strict. Never serialized on a hosted tool, which answers the field
-    /// with a 400 (`Unknown parameter: 'tools[0].strict'`).
-    #[serde(default, deserialize_with = "json_utils::null_or_default")]
-    pub strict: bool,
+    /// Never serialized on a hosted tool, which rejects the field with a 400.
+    #[serde(default)]
+    pub strict: Option<bool>,
     /// Tool description.
     #[serde(default, deserialize_with = "json_utils::null_or_default")]
     pub description: String,
@@ -753,8 +786,10 @@ impl Serialize for ResponsesToolDefinition {
         if !self.parameters.is_null() {
             map.serialize_entry("parameters", &self.parameters)?;
         }
-        if self.kind == "function" {
-            map.serialize_entry("strict", &self.strict)?;
+        if self.kind == "function"
+            && let Some(strict) = self.strict
+        {
+            map.serialize_entry("strict", &strict)?;
         }
         if !self.description.is_empty() {
             map.serialize_entry("description", &self.description)?;
@@ -767,7 +802,7 @@ impl Serialize for ResponsesToolDefinition {
 }
 
 impl ResponsesToolDefinition {
-    /// Creates a function tool definition with strict mode disabled.
+    /// Creates a function tool definition with strict mode disabled (`strict: false`).
     pub fn function(
         name: impl Into<String>,
         description: impl Into<String>,
@@ -777,7 +812,7 @@ impl ResponsesToolDefinition {
             kind: "function".to_string(),
             name: name.into(),
             parameters,
-            strict: false,
+            strict: Some(false),
             description: description.into(),
             config: Map::new(),
         }
@@ -795,16 +830,32 @@ impl ResponsesToolDefinition {
         Self::function(name, description, parameters).with_strict()
     }
 
+    /// Apply a three-state [`Strictness`](completion::Strictness) setting to
+    /// this function tool. Hosted tools are returned unchanged.
+    pub fn with_strictness(mut self, strictness: completion::Strictness) -> Self {
+        if self.kind == "function" {
+            match strictness {
+                completion::Strictness::ProviderDefault => {
+                    self.strict = None;
+                }
+                completion::Strictness::Off => {
+                    self.strict = Some(false);
+                }
+                completion::Strictness::On => {
+                    super::sanitize_schema(&mut self.parameters);
+                    self.strict = Some(true);
+                }
+            }
+        }
+        self
+    }
+
     /// Enables strict mode for this function tool.
     ///
     /// Function schemas are sanitized to OpenAI's strict subset. Hosted tools are
     /// returned unchanged because strict mode only applies to function tools.
-    pub fn with_strict(mut self) -> Self {
-        if self.kind == "function" {
-            super::sanitize_schema(&mut self.parameters);
-            self.strict = true;
-        }
-        self
+    pub fn with_strict(self) -> Self {
+        self.with_strictness(completion::Strictness::On)
     }
 
     /// Creates a hosted tool definition for an arbitrary hosted tool type.
@@ -813,7 +864,7 @@ impl ResponsesToolDefinition {
             kind: kind.into(),
             name: String::new(),
             parameters: Value::Null,
-            strict: false,
+            strict: None,
             description: String::new(),
             config: Map::new(),
         }
@@ -843,15 +894,21 @@ impl ResponsesToolDefinition {
 
 impl From<completion::ToolDefinition> for ResponsesToolDefinition {
     fn from(value: completion::ToolDefinition) -> Self {
-        // The annotations are the host's: never sent.
+        // Annotations and provenance are host-only: never sent.
         let completion::ToolDefinition {
             name,
             parameters,
             description,
             annotations: _,
+            strict,
+            provenance: _,
         } = value;
 
-        Self::function(name, description, parameters)
+        let def = Self::function(name, description, parameters);
+        match strict {
+            Some(strictness) => def.with_strictness(strictness),
+            None => def,
+        }
     }
 }
 

@@ -83,6 +83,8 @@ fn weather_tool_definition() -> completion::ToolDefinition {
             "required": ["location"]
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 
@@ -262,7 +264,7 @@ fn responses_strict_function_tools_sanitize_schema() {
         weather_tool_definition().parameters,
     );
 
-    assert!(tool.strict);
+    assert_eq!(tool.strict, Some(true));
     assert_eq!(tool.parameters["additionalProperties"], json!(false));
     assert_eq!(tool.parameters["required"], json!(["location", "unit"]));
 }
@@ -360,6 +362,8 @@ fn responses_wire_strict_tools_opt_in_sanitizes_all_function_tools() {
                     "properties": {"q": {"type": "string"}}
                 }),
                 annotations: Default::default(),
+                strict: None,
+                provenance: None,
             });
 
     let mut request = weather_tool_request();
@@ -761,6 +765,8 @@ fn lookup_tool() -> completion::ToolDefinition {
         description: "Look something up".to_owned(),
         parameters: json!({"type": "object"}),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 
@@ -1125,5 +1131,178 @@ fn accepts_reads_the_tools_rule_past_a_vendor_prefix() {
     assert!(
         !wire.accepts("openai/o1-mini").tools,
         "openai/o1-mini reports tools: true"
+    );
+}
+
+/// T1: three explicit strictness states on Responses function tools
+/// (`ProviderDefault` omits `strict`, `Off` sends `false`, `On` sends `true`
+/// and sanitizes), per-tool overrides, and hosted tools never receive `strict`.
+#[test]
+fn strictness_three_states_and_hosted_tools() {
+    use crate::completion::{ProviderToolDefinition, Strictness};
+
+    let raw_params = json!({
+        "type": "object",
+        "properties": {
+            "location": { "type": "string" },
+            "unit": { "type": "string" }
+        },
+        "required": ["location"]
+    });
+    let base_tool = |name: &str| {
+        completion::ToolDefinition::new(
+            message::ToolName::new(name).unwrap_or_else(|e| panic!("name: {e}")),
+            "Weather lookup",
+            raw_params.clone(),
+        )
+    };
+
+    // Wire configured with `ProviderDefault` omits `strict` and leaves schema untouched.
+    let mut req = completion::CompletionRequest::new("hi");
+    req.tools = vec![
+        base_tool("default_tool").into(),
+        base_tool("off_tool").with_strict(Strictness::Off).into(),
+        base_tool("on_tool").with_strict(Strictness::On).into(),
+    ];
+    req.additional_params = Some(json!({
+        "tools": [serde_json::to_value(ProviderToolDefinition::new("web_search"))
+            .unwrap_or_else(|e| panic!("hosted tool: {e}"))]
+    }));
+
+    let wire = openai_wire("gpt-5.4").with_tool_strictness(Strictness::ProviderDefault);
+    let body = serde_json::to_value(
+        wire.responses_request(&req, Delivery::Http(Mode::Unary))
+            .unwrap_or_else(|e| panic!("encode: {e}")),
+    )
+    .unwrap_or_else(|e| panic!("serialize: {e}"));
+    let tools = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("tools array missing: {body}"));
+    assert_eq!(tools.len(), 4);
+
+    let default_t = tools.first().unwrap_or_else(|| panic!("default_tool"));
+    assert_eq!(default_t.get("name"), Some(&json!("default_tool")));
+    assert!(
+        default_t.get("strict").is_none(),
+        "ProviderDefault must omit `strict`: {default_t}"
+    );
+    assert_eq!(
+        default_t.pointer("/parameters/required"),
+        Some(&json!(["location"]))
+    );
+
+    let off_t = tools.get(1).unwrap_or_else(|| panic!("off_tool"));
+    assert_eq!(off_t.get("name"), Some(&json!("off_tool")));
+    assert_eq!(off_t.get("strict"), Some(&json!(false)));
+    assert_eq!(
+        off_t.pointer("/parameters/required"),
+        Some(&json!(["location"]))
+    );
+
+    let on_t = tools.get(2).unwrap_or_else(|| panic!("on_tool"));
+    assert_eq!(on_t.get("name"), Some(&json!("on_tool")));
+    assert_eq!(on_t.get("strict"), Some(&json!(true)));
+    assert_eq!(
+        on_t.pointer("/parameters/additionalProperties"),
+        Some(&json!(false))
+    );
+    assert_eq!(
+        on_t.pointer("/parameters/required"),
+        Some(&json!(["location", "unit"]))
+    );
+
+    let hosted = tools.get(3).unwrap_or_else(|| panic!("hosted"));
+    assert_eq!(hosted.get("type"), Some(&json!("web_search")));
+    assert!(
+        hosted.get("strict").is_none(),
+        "hosted tools must never receive `strict`: {hosted}"
+    );
+
+    // Wire-level `with_tool_strictness(Strictness::Off)` sends `strict: false`
+    // unless overridden per tool.
+    let wire_off = openai_wire("gpt-5.4").with_tool_strictness(Strictness::Off);
+    let mut req2 = completion::CompletionRequest::new("hi");
+    req2.tools = vec![
+        base_tool("inherits_off").into(),
+        base_tool("overrides_default")
+            .with_strict(Strictness::ProviderDefault)
+            .into(),
+    ];
+    let body2 = serde_json::to_value(
+        wire_off
+            .responses_request(&req2, Delivery::Http(Mode::Unary))
+            .unwrap_or_else(|e| panic!("encode: {e}")),
+    )
+    .unwrap_or_else(|e| panic!("serialize: {e}"));
+    let tools2 = body2
+        .get("tools")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("tools2 missing"));
+    assert_eq!(
+        tools2.first().and_then(|t| t.get("strict")),
+        Some(&json!(false))
+    );
+    assert_eq!(tools2.get(1).and_then(|t| t.get("strict")), None);
+}
+
+/// T4: `CachePoint::SystemPrefix(1)` keeps two leading system messages in
+/// `input` and marks only the first (stable) system message, leaving the
+/// second (changing) system message unmarked.
+#[test]
+fn system_prefix_cache_point_marks_first_leading_system_message() {
+    let mut request = completion::CompletionRequest::from(vec![
+        message::Message::system("Stable instructions."),
+        message::Message::system("Per-turn dynamic context."),
+        message::Message::user("Hello"),
+    ]);
+    request.cache_points = vec![completion::CachePoint::SystemPrefix(1)];
+    let body = prepared("gpt-5.6-luna", request);
+    assert!(
+        body.get("instructions").is_none(),
+        "leading system messages stay in input when a system cache point is requested: {body}"
+    );
+    assert_eq!(breakpoints(&body), [0]);
+}
+
+/// T5: `OutputSchema` carries explicit wire `name`, honors `sanitize: false`
+/// (sending the schema verbatim without adding `additionalProperties: false`
+/// or rewriting `required`), and composes with function tools on the same
+/// Responses request.
+#[test]
+fn output_schema_explicit_name_and_verbatim_sanitize_false_beside_tools() {
+    let raw_schema: schemars::Schema = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {
+            "answer": { "type": "string" },
+            "confidence": { "type": "number" }
+        },
+        "required": ["answer"]
+    }))
+    .unwrap_or_else(|e| panic!("schema: {e}"));
+
+    let output =
+        completion::OutputSchema::named("helper_answer", raw_schema.clone()).with_sanitize(false);
+    let mut request = completion::CompletionRequest::new("extract").output_schema(output);
+    request.tools = vec![weather_tool_definition().into()];
+
+    let body = prepared("gpt-5.4", request);
+    assert_eq!(
+        body.pointer("/text/format/type"),
+        Some(&json!("json_schema"))
+    );
+    assert_eq!(
+        body.pointer("/text/format/name"),
+        Some(&json!("helper_answer"))
+    );
+    assert_eq!(
+        body.pointer("/text/format/schema"),
+        Some(raw_schema.as_value()),
+        "sanitize: false must preserve schema verbatim: {body}"
+    );
+    assert_eq!(
+        body.get("tools").and_then(Value::as_array).map(Vec::len),
+        Some(1),
+        "tools must stay intact alongside text.format"
     );
 }
