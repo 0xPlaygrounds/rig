@@ -30,9 +30,9 @@ use serde_json::{Map, Value, json};
 use super::OpenAIConfig;
 use super::gpt_live::validate_live_segment;
 use crate::error::EncodeError;
-use crate::http_client::{NoBody, Request};
+use crate::http_client::{NoBody, NoRedirects, Request};
 use crate::json_utils::remove_preserving_order;
-pub use crate::live::{VoiceId, send_bytes_once, send_empty_once};
+pub use crate::live::{LiveHttpError, RedactedBytes, VoiceId, send_bytes_once, send_empty_once};
 use crate::wire::Secret;
 
 /// SIP authentication credentials.
@@ -94,14 +94,14 @@ impl fmt::Debug for MediaTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Sip {
-                destination,
+                destination: _,
                 credentials,
                 headers,
                 extra,
             } => {
                 let header_names: Vec<&str> = headers.keys().map(String::as_str).collect();
                 f.debug_struct("MediaTransport::Sip")
-                    .field("destination", destination)
+                    .field("destination", &"<redacted>")
                     .field("has_credentials", &credentials.is_some())
                     .field("header_names", &header_names)
                     .field("has_extra", &extra.is_some())
@@ -118,7 +118,9 @@ impl fmt::Debug for MediaTransport {
 }
 
 /// Request payload for [`OpenAIConfig::live_media_session`].
-#[derive(Clone, Debug)]
+///
+/// `Debug` omits the session payload so instructions and prompts are not logged.
+#[derive(Clone)]
 pub struct MediaSession {
     /// Prepared GPT Live session object (for example from
     /// [`super::gpt_live::GptLive::startup`]).
@@ -127,11 +129,21 @@ pub struct MediaSession {
     pub transport: MediaTransport,
 }
 
+impl fmt::Debug for MediaSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MediaSession")
+            .field("has_session", &self.session.is_object())
+            .field("transport", &self.transport)
+            .finish()
+    }
+}
+
 /// Restricted overrides accepted by [`OpenAIConfig::live_fork`].
 ///
 /// When [`store`](Self::store) is `None`, the request writes `"store": false`
-/// so session storage remains strictly opt-in.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// so session storage remains strictly opt-in. `Debug` omits `instructions` and
+/// `extra` so prompt text is never printed.
+#[derive(Clone, Default, PartialEq)]
 pub struct ForkOverrides {
     /// Optional replacement instructions for the forked session.
     pub instructions: Option<String>,
@@ -142,6 +154,17 @@ pub struct ForkOverrides {
     /// Optional extra JSON object merged into the fork payload (must not
     /// collide with reserved `store` when `self.store` is explicitly set).
     pub extra: Option<Value>,
+}
+
+impl fmt::Debug for ForkOverrides {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ForkOverrides")
+            .field("has_instructions", &self.instructions.is_some())
+            .field("voice", &self.voice)
+            .field("store", &self.store)
+            .field("has_extra", &self.extra.is_some())
+            .finish()
+    }
 }
 
 /// Scrubbed HTTP error classification for Live HTTP control-plane operations.
@@ -209,6 +232,15 @@ impl LiveApiError {
         Self::Http {
             status,
             class: LiveApiErrorClass::from_status(status),
+        }
+    }
+}
+
+impl From<LiveHttpError> for LiveApiError {
+    fn from(err: LiveHttpError) -> Self {
+        match err {
+            LiveHttpError::Http { status } => Self::from_status(status),
+            LiveHttpError::Transport { retryable } => Self::Transport { retryable },
         }
     }
 }
@@ -391,14 +423,16 @@ fn json_request(
     method: http::Method,
     path: &str,
     body: &Value,
-) -> Result<Request<Bytes>, EncodeError> {
+) -> Result<Request<RedactedBytes>, EncodeError> {
     let url = format!("{}/{}", config.base_url.trim_end_matches('/'), path);
     let builder = Request::builder()
         .method(method)
         .uri(url)
         .header(http::header::CONTENT_TYPE, "application/json");
-    let bytes = Bytes::from(serde_json::to_vec(body)?);
-    Ok(config.headers_in_session(builder, None).body(bytes)?)
+    let bytes = RedactedBytes::new(Bytes::from(serde_json::to_vec(body)?));
+    let mut req = config.headers_in_session(builder, None).body(bytes)?;
+    req.extensions_mut().insert(NoRedirects);
+    Ok(req)
 }
 
 fn empty_request(
@@ -408,13 +442,18 @@ fn empty_request(
 ) -> Result<Request<NoBody>, EncodeError> {
     let url = format!("{}/{}", config.base_url.trim_end_matches('/'), path);
     let builder = Request::builder().method(method).uri(url);
-    Ok(config.headers_in_session(builder, None).body(NoBody)?)
+    let mut req = config.headers_in_session(builder, None).body(NoBody)?;
+    req.extensions_mut().insert(NoRedirects);
+    Ok(req)
 }
 
 impl OpenAIConfig {
     /// Build a single-attempt `POST /live/sessions` request creating a media
     /// session (SIP or WebRTC).
-    pub fn live_media_session(&self, config: &MediaSession) -> Result<Request<Bytes>, EncodeError> {
+    pub fn live_media_session(
+        &self,
+        config: &MediaSession,
+    ) -> Result<Request<RedactedBytes>, EncodeError> {
         if !config.session.is_object() {
             return Err(EncodeError::request(
                 "live media session payload must be a JSON object",
@@ -489,7 +528,7 @@ impl OpenAIConfig {
         &self,
         call: &str,
         session: &Value,
-    ) -> Result<Request<Bytes>, EncodeError> {
+    ) -> Result<Request<RedactedBytes>, EncodeError> {
         validate_live_segment("call", call)?;
         if !session.is_object() {
             return Err(EncodeError::request(
@@ -507,7 +546,11 @@ impl OpenAIConfig {
 
     /// Build a single-attempt `POST /live/calls/{call}/reject` request
     /// rejecting an incoming SIP call with SIP response `status` (`400..=699`).
-    pub fn live_sip_reject(&self, call: &str, status: u16) -> Result<Request<Bytes>, EncodeError> {
+    pub fn live_sip_reject(
+        &self,
+        call: &str,
+        status: u16,
+    ) -> Result<Request<RedactedBytes>, EncodeError> {
         validate_live_segment("call", call)?;
         if !(400..=699).contains(&status) {
             return Err(EncodeError::request(
@@ -525,7 +568,11 @@ impl OpenAIConfig {
 
     /// Build a single-attempt `POST /live/sessions/{session}/refer` request
     /// transferring an active call to `target`.
-    pub fn live_refer(&self, session: &str, target: &str) -> Result<Request<Bytes>, EncodeError> {
+    pub fn live_refer(
+        &self,
+        session: &str,
+        target: &str,
+    ) -> Result<Request<RedactedBytes>, EncodeError> {
         validate_live_segment("session", session)?;
         if target.trim().is_empty() {
             return Err(EncodeError::request("SIP refer target must not be empty"));
@@ -557,7 +604,7 @@ impl OpenAIConfig {
         &self,
         session: &str,
         overrides: &ForkOverrides,
-    ) -> Result<Request<Bytes>, EncodeError> {
+    ) -> Result<Request<RedactedBytes>, EncodeError> {
         validate_live_segment("session", session)?;
         let mut body = Map::new();
         let store = overrides.store.unwrap_or(false);

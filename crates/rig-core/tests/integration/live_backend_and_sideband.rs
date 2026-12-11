@@ -439,3 +439,299 @@ async fn gpt_live_sideband_sends_no_startup_refuses_audio_steers_controls_and_dr
 
     Ok(())
 }
+
+#[tokio::test]
+async fn responses_backend_handles_failure_missing_delegation_id_concurrency_dedup_and_missing_call_id()
+-> Result<()> {
+    let clock = FakeClock(Clock::new());
+    let sound_b64 = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        vec![0x20u8; 960],
+    );
+    let silence_b64 = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        vec![0x00u8; 48_000],
+    );
+
+    let script = Script::new()
+        .expect_open(json!({"path": "/v1/live/sessions"}))
+        .expect(json!({"type": "session.start"}))
+        .send([
+            json!({
+                "type": "session.started",
+                "session": {"id": "live_edge", "model": "gpt-live-1.1"}
+            }),
+            // Case 1: Two concurrent delegations A and B.
+            json!({
+                "type": "session.output_audio.delta",
+                "delta": sound_b64
+            }),
+            json!({
+                "type": "session.delegation.created",
+                "delegation": {"id": "del_a", "target": "responses", "response_id": "resp_a1"}
+            }),
+            json!({
+                "type": "session.delegation.created",
+                "delegation": {"id": "del_b", "target": "responses", "response_id": "resp_b1"}
+            }),
+            // Malformed function_call without `call_id` (only `id`) must stay Other, not ToolCall.
+            json!({
+                "type": "response.event",
+                "delegation_id": "del_a",
+                "event": {
+                    "type": "response.output_item.done",
+                    "response_id": "resp_a1",
+                    "item": {
+                        "type": "function_call",
+                        "id": "item_only_no_call_id",
+                        "name": "bad_call",
+                        "arguments": "{}"
+                    }
+                }
+            }),
+            // Delegation A emits a real tool call `fc_a`.
+            json!({
+                "type": "response.event",
+                "delegation_id": "del_a",
+                "event": {
+                    "type": "response.output_item.done",
+                    "response_id": "resp_a1",
+                    "item": {
+                        "type": "function_call",
+                        "call_id": "fc_a",
+                        "name": "lookup",
+                        "arguments": "{}"
+                    }
+                }
+            }),
+            // Delegation B completes while A still has `fc_a` waiting! B must retire cleanly.
+            json!({
+                "type": "response.event",
+                "delegation_id": "del_b",
+                "event": {
+                    "type": "response.completed",
+                    "response": {"id": "resp_b1", "status": "completed"}
+                }
+            }),
+            // Trailing silence holds the reply because A is still pending.
+            json!({
+                "type": "session.output_audio.delta",
+                "delta": silence_b64
+            }),
+        ])
+        // Caller answers `fc_a` -> fake sends duplicate replay of `fc_a` AND then resumed completion WITHOUT delegation_id!
+        .expect(json!({
+            "type": "response.item.create",
+            "item": {"type": "function_call_output", "call_id": "fc_a"}
+        }))
+        .send([
+            json!({
+                "type": "response.item.created",
+                "client_event_id": "c-1"
+            }),
+            // Duplicate replay of already-settled `fc_a` must NOT recreate a phantom pending call.
+            json!({
+                "type": "response.event",
+                "delegation_id": "del_a",
+                "event": {
+                    "type": "response.output_item.done",
+                    "response_id": "resp_a1",
+                    "item": {
+                        "type": "function_call",
+                        "call_id": "fc_a",
+                        "name": "lookup",
+                        "arguments": "{}"
+                    }
+                }
+            }),
+            // Resumed turn completes WITHOUT `delegation_id` (sole remaining delegation is `del_a`)!
+            json!({
+                "type": "response.event",
+                "event": {
+                    "type": "response.completed",
+                    "response": {"id": "resp_a2", "status": "completed"}
+                }
+            }),
+            // Case 2: Delegation C starts, announces `fc_c`, silence holds reply, then `response.failed`!
+            json!({
+                "type": "session.output_audio.delta",
+                "delta": sound_b64
+            }),
+            json!({
+                "type": "session.delegation.created",
+                "delegation": {"id": "del_c", "target": "responses", "response_id": "resp_c1"}
+            }),
+            json!({
+                "type": "response.event",
+                "delegation_id": "del_c",
+                "event": {
+                    "type": "response.output_item.done",
+                    "response_id": "resp_c1",
+                    "item": {
+                        "type": "function_call",
+                        "call_id": "fc_c",
+                        "name": "save",
+                        "arguments": "{}"
+                    }
+                }
+            }),
+            json!({
+                "type": "session.output_audio.delta",
+                "delta": silence_b64
+            }),
+            json!({
+                "type": "response.event",
+                "delegation_id": "del_c",
+                "event": {
+                    "type": "response.failed",
+                    "response": {"id": "resp_c1", "status": "failed", "error": {"message": "backend down"}}
+                }
+            }),
+        ]);
+
+    let fake = Fake::start(Protocol::GptLive, script, &clock.0).await?;
+    let cfg = OpenAIConfig::new("sk-edge-test").with_base_url(format!("{}/v1", fake.http_url()));
+    let dial = cfg.live_socket()?;
+    let setup = LiveSetup {
+        model: "gpt-live-1.1".into(),
+        delegation: Delegation::Responses(Box::new(ResponsesBackend {
+            model: "gpt-5.4-mini".into(),
+            ..ResponsesBackend::default()
+        })),
+        ..LiveSetup::default()
+    };
+    let machine = GptLive::new(setup).with_reply_boundary(ReplyBoundary {
+        hold_for_backend: true,
+        ..ReplyBoundary::default()
+    });
+    let sockets = Sockets::new(TungsteniteClient::new());
+    let mut session = LinkSession::open(machine, &sockets, dial);
+
+    let mut events = Vec::new();
+    let mut saw_fc_a = false;
+    while !saw_fc_a {
+        ensure!(
+            matches!(session.turn(&clock).await?, ControlFlow::Continue(())),
+            "session ended before fc_a: {events:?}"
+        );
+        while let Some(ev) = session.event() {
+            if matches!(&ev, LiveEvent::ToolCall { call, .. } if call == "fc_a") {
+                saw_fc_a = true;
+            }
+            events.push(ev);
+        }
+    }
+    // Drain B's completion + silence; reply 1 must still be held open for A.
+    for _ in 0..2 {
+        ensure!(
+            matches!(session.turn(&clock).await?, ControlFlow::Continue(())),
+            "session ended while draining B+silence: {events:?}"
+        );
+        while let Some(ev) = session.event() {
+            events.push(ev);
+        }
+    }
+    ensure!(
+        !events.iter().any(
+            |ev| matches!(ev, LiveEvent::ToolCall { call, .. } if call == "item_only_no_call_id")
+        ),
+        "missing call_id must NOT fall back to item.id"
+    );
+    ensure!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev, LiveEvent::ReplyEnded { .. })),
+        "reply 1 must stay held while delegation A awaits fc_a"
+    );
+
+    // Answer fc_a -> duplicate replay + resumed completion with NO delegation_id must release reply 1!
+    let _ = session.control(
+        clock.now(),
+        LiveControl::ToolResult {
+            call: "fc_a".into(),
+            output: "ok".into(),
+        },
+    )?;
+    let mut reply1_ended = false;
+    while !reply1_ended {
+        ensure!(
+            matches!(session.turn(&clock).await?, ControlFlow::Continue(())),
+            "session ended before reply 1 ended: {events:?}"
+        );
+        while let Some(ev) = session.event() {
+            if matches!(
+                ev,
+                LiveEvent::ReplyEnded {
+                    reply: 1,
+                    why: ReplyEndReason::Backend,
+                    ..
+                }
+            ) {
+                reply1_ended = true;
+            }
+            events.push(ev);
+        }
+    }
+    let fc_a_calls = events
+        .iter()
+        .filter(|ev| matches!(ev, LiveEvent::ToolCall { call, .. } if call == "fc_a"))
+        .count();
+    ensure!(
+        fc_a_calls == 1,
+        "duplicate replay of fc_a must not re-emit ToolCall"
+    );
+
+    // Case 2: Delegation C fails while fc_c is waiting -> reply 2 must end immediately!
+    let mut reply2_ended = false;
+    while !reply2_ended {
+        ensure!(
+            matches!(session.turn(&clock).await?, ControlFlow::Continue(())),
+            "session ended before reply 2 ended: {events:?}"
+        );
+        while let Some(ev) = session.event() {
+            if matches!(
+                ev,
+                LiveEvent::ReplyEnded {
+                    reply: 2,
+                    why: ReplyEndReason::Backend,
+                    ..
+                }
+            ) {
+                reply2_ended = true;
+            }
+            events.push(ev);
+        }
+    }
+
+    // Late ToolResult for failed delegation C's `fc_c` must be refused, never routed!
+    let ControlFlow::Continue(late_cmd) = session.control(
+        clock.now(),
+        LiveControl::ToolResult {
+            call: "fc_c".into(),
+            output: "too late".into(),
+        },
+    )?
+    else {
+        anyhow::bail!("session closed");
+    };
+    let mut refused_late = false;
+    while let Some(ev) = session.event() {
+        if matches!(
+            ev,
+            LiveEvent::Refused {
+                command,
+                error: LiveError::UnknownCall { .. }
+            } if command == late_cmd
+        ) {
+            refused_late = true;
+        }
+    }
+    ensure!(
+        refused_late,
+        "stale ToolResult after response.failed must be refused with UnknownCall"
+    );
+
+    drop(session);
+    let _ = fake.finish().await?;
+    Ok(())
+}

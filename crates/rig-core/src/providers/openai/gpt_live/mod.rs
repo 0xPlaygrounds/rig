@@ -151,6 +151,17 @@ impl OpenAIConfig {
     }
 }
 
+/// Tracked ownership of one active Responses-backend delegation so concurrent
+/// delegations, tool rounds, failures, and resumed turns settle independently.
+#[derive(Clone, Debug, Default)]
+struct BackendDelegation {
+    id: String,
+    response_ids: Vec<String>,
+    tool_round_responses: Vec<String>,
+    waiting_calls: Vec<String>,
+    settled_calls: Vec<String>,
+}
+
 /// The GPT Live machine.
 pub struct GptLive<W = LiveSocket> {
     setup: Option<LiveSetup>,
@@ -165,8 +176,9 @@ pub struct GptLive<W = LiveSocket> {
     ids: CommandIds,
     receipts: Receipts<PendingKind>,
     pending_decisions: VecDeque<String>,
-    pending_backend_delegations: VecDeque<String>,
-    pending_backend_calls: VecDeque<String>,
+    pending_backend_delegations: VecDeque<BackendDelegation>,
+    standalone_backend_calls: VecDeque<String>,
+    settled_standalone_calls: VecDeque<String>,
     ready: bool,
     replies: Replies,
     /// Bytes of silence since the reply in progress last sounded, or since
@@ -296,7 +308,8 @@ impl<W: LiveWire> GptLive<W> {
             receipts: Receipts::default(),
             pending_decisions: VecDeque::new(),
             pending_backend_delegations: VecDeque::new(),
-            pending_backend_calls: VecDeque::new(),
+            standalone_backend_calls: VecDeque::new(),
+            settled_standalone_calls: VecDeque::new(),
             ready: false,
             replies: Replies::new(output_format),
             quiet: 0,
@@ -423,7 +436,7 @@ impl<W: LiveWire> GptLive<W> {
 
 mod wire;
 
-use crate::providers::openai::wire::backend::decode_backend_response_event;
+use crate::providers::openai::wire::backend::{BackendTerminal, decode_backend_response_event};
 use wire::{
     CommentaryAppend, ContextAppend, DecisionItemDelete, DecodedDecision, FunctionCallOutputCreate,
     FunctionCallOutputItem, GptLiveFrame, GptLiveSession, MAX_APPEND_TOKENS, MAX_HISTORY_ITEMS,
@@ -774,11 +787,26 @@ impl<W: LiveWire> Machine for GptLive<W> {
                         })?;
                     }
                     DelegationTarget::Responses => {
-                        if !self.pending_backend_delegations.iter().any(|id| id == call) {
-                            if self.pending_backend_delegations.len() >= MAX_PENDING_DECISIONS {
-                                self.pending_backend_delegations.pop_front();
+                        if !self
+                            .pending_backend_delegations
+                            .iter()
+                            .any(|d| d.id == call)
+                        {
+                            if self.pending_backend_delegations.len() >= MAX_PENDING_DECISIONS
+                                && let Some(evicted) = self.pending_backend_delegations.pop_front()
+                            {
+                                for cid in evicted.waiting_calls {
+                                    let _ = self.replies.take(&cid);
+                                }
                             }
-                            self.pending_backend_delegations.push_back(call.to_owned());
+                            let mut entry = BackendDelegation {
+                                id: call.to_owned(),
+                                ..BackendDelegation::default()
+                            };
+                            if let Some(ref rid) = response {
+                                entry.response_ids.push(rid.clone());
+                            }
+                            self.pending_backend_delegations.push_back(entry);
                         }
                         out.emit(LiveEvent::Delegated {
                             delegation: call.to_owned(),
@@ -830,29 +858,58 @@ impl<W: LiveWire> Machine for GptLive<W> {
                         out.emit(LiveEvent::Accepted { command, receipt })?;
                     }
                     let delegation_id = decoded.delegation.clone();
-                    let is_terminal = decoded.is_terminal;
+                    let response_id = decoded.response.clone();
+                    let terminal = decoded.terminal;
+                    let target_idx = self.resolve_backend_delegation_idx(
+                        delegation_id.as_deref(),
+                        response_id.as_deref(),
+                    );
+                    if let Some(idx) = target_idx
+                        && let Some(ref rid) = response_id
+                        && let Some(entry) = self.pending_backend_delegations.get_mut(idx)
+                        && !entry.response_ids.iter().any(|r| r == rid)
+                    {
+                        entry.response_ids.push(rid.clone());
+                    }
                     out.emit(LiveEvent::Backend {
                         delegation: decoded.delegation,
                         response: decoded.response,
                         event: decoded.event,
                     })?;
-                    if let Some((call, name, arguments)) = backend_call {
-                        if !self.pending_backend_calls.iter().any(|id| id == &call) {
-                            if self.pending_backend_calls.len() >= MAX_PENDING_DECISIONS {
-                                self.pending_backend_calls.pop_front();
-                            }
-                            self.pending_backend_calls.push_back(call.clone());
-                        }
+                    if let Some((call, name, arguments)) = backend_call
+                        && !self.is_known_backend_call(&call)
+                    {
                         let reply = self.speaking(true, out)?;
                         if let Some(called) = self.replies.call(reply, (&call, &name), arguments)? {
+                            self.record_backend_call(target_idx, response_id.as_deref(), call);
                             out.emit(called)?;
                         }
                     }
-                    if is_terminal && self.pending_backend_calls.is_empty() {
-                        if let Some(ref id) = delegation_id {
-                            self.remove_pending_backend_delegation(id);
+                    match terminal {
+                        BackendTerminal::None => {}
+                        BackendTerminal::Failed => {
+                            if let Some(idx) = target_idx
+                                && let Some(removed) = self.pending_backend_delegations.remove(idx)
+                            {
+                                for cid in removed.waiting_calls {
+                                    let _ = self.replies.take(&cid);
+                                }
+                            }
+                            self.maybe_release_held_reply(out)?;
                         }
-                        self.maybe_release_held_reply(out)?;
+                        BackendTerminal::Completed => {
+                            if let Some(idx) = target_idx
+                                && let Some(entry) = self.pending_backend_delegations.get(idx)
+                            {
+                                let is_tool_round = response_id.as_deref().is_some_and(|rid| {
+                                    entry.tool_round_responses.iter().any(|r| r == rid)
+                                });
+                                if entry.waiting_calls.is_empty() && !is_tool_round {
+                                    let _ = self.pending_backend_delegations.remove(idx);
+                                }
+                            }
+                            self.maybe_release_held_reply(out)?;
+                        }
                     }
                 }
             }
@@ -1094,19 +1151,78 @@ impl<W: LiveWire> GptLive<W> {
         }
     }
 
-    fn remove_pending_backend_delegation(&mut self, id: &str) {
-        if let Some(pos) = self
-            .pending_backend_delegations
-            .iter()
-            .position(|d| d == id)
-        {
-            self.pending_backend_delegations.remove(pos);
+    fn resolve_backend_delegation_idx(
+        &self,
+        delegation: Option<&str>,
+        response: Option<&str>,
+    ) -> Option<usize> {
+        if let Some(id) = delegation {
+            return self
+                .pending_backend_delegations
+                .iter()
+                .position(|d| d.id == id);
         }
+        if let Some(rid) = response
+            && let Some(pos) = self
+                .pending_backend_delegations
+                .iter()
+                .position(|d| d.response_ids.iter().any(|r| r == rid))
+        {
+            return Some(pos);
+        }
+        (self.pending_backend_delegations.len() == 1).then_some(0)
+    }
+
+    fn is_known_backend_call(&self, call: &str) -> bool {
+        self.pending_backend_delegations.iter().any(|d| {
+            d.waiting_calls.iter().any(|c| c == call) || d.settled_calls.iter().any(|c| c == call)
+        }) || self.standalone_backend_calls.iter().any(|c| c == call)
+            || self.settled_standalone_calls.iter().any(|c| c == call)
+    }
+
+    fn record_backend_call(
+        &mut self,
+        target_idx: Option<usize>,
+        response_id: Option<&str>,
+        call: String,
+    ) {
+        if let Some(idx) = target_idx
+            && let Some(entry) = self.pending_backend_delegations.get_mut(idx)
+        {
+            if !entry.waiting_calls.iter().any(|c| c == &call) {
+                entry.waiting_calls.push(call);
+            }
+            if let Some(rid) = response_id
+                && !entry.tool_round_responses.iter().any(|r| r == rid)
+            {
+                entry.tool_round_responses.push(rid.to_owned());
+            }
+            return;
+        }
+        if self.standalone_backend_calls.len() >= MAX_PENDING_DECISIONS {
+            let _ = self.standalone_backend_calls.pop_front();
+        }
+        self.standalone_backend_calls.push_back(call);
     }
 
     fn take_pending_backend_call(&mut self, call: &str) -> bool {
-        if let Some(pos) = self.pending_backend_calls.iter().position(|c| c == call) {
-            self.pending_backend_calls.remove(pos);
+        for entry in &mut self.pending_backend_delegations {
+            if let Some(pos) = entry.waiting_calls.iter().position(|c| c == call) {
+                let removed = entry.waiting_calls.remove(pos);
+                if entry.settled_calls.len() >= MAX_PENDING_DECISIONS {
+                    let _ = entry.settled_calls.remove(0);
+                }
+                entry.settled_calls.push(removed);
+                return true;
+            }
+        }
+        if let Some(pos) = self.standalone_backend_calls.iter().position(|c| c == call) {
+            if let Some(removed) = self.standalone_backend_calls.remove(pos) {
+                if self.settled_standalone_calls.len() >= MAX_PENDING_DECISIONS {
+                    let _ = self.settled_standalone_calls.pop_front();
+                }
+                self.settled_standalone_calls.push_back(removed);
+            }
             true
         } else {
             false
@@ -1126,16 +1242,17 @@ impl<W: LiveWire> GptLive<W> {
                 error: error.clone(),
             })?;
         }
-        while let Some(id) = self.pending_backend_delegations.pop_front() {
-            if !emitted.iter().any(|seen| seen == &id) {
-                emitted.push(id.clone());
+        while let Some(entry) = self.pending_backend_delegations.pop_front() {
+            if !emitted.iter().any(|seen| seen == &entry.id) {
+                emitted.push(entry.id.clone());
                 out.emit(LiveEvent::DecisionFailed {
-                    delegation: Some(id),
+                    delegation: Some(entry.id),
                     error: error.clone(),
                 })?;
             }
         }
-        self.pending_backend_calls.clear();
+        self.standalone_backend_calls.clear();
+        self.settled_standalone_calls.clear();
         for id in self.replies.drain_unsettled_calls() {
             if emitted.iter().any(|seen| seen == &id) {
                 continue;
@@ -1240,7 +1357,7 @@ impl<W: LiveWire> GptLive<W> {
     ) -> Result<(), ProviderError> {
         if self.held_for_backend
             && self.pending_backend_delegations.is_empty()
-            && self.pending_backend_calls.is_empty()
+            && self.standalone_backend_calls.is_empty()
             && let Some(reply) = self.replies.open()
             && !self.replies.has_waiting_calls(reply)
         {
@@ -1315,7 +1432,7 @@ impl<W: LiveWire> GptLive<W> {
             if self.boundary.hold_for_backend
                 && (self.replies.has_waiting_calls(reply)
                     || !self.pending_backend_delegations.is_empty()
-                    || !self.pending_backend_calls.is_empty())
+                    || !self.standalone_backend_calls.is_empty())
             {
                 self.held_for_backend = true;
             } else {
@@ -1557,6 +1674,7 @@ impl<W: LiveWire> GptLive<W> {
                             },
                         },
                     )?;
+                    self.maybe_release_held_reply(out)?;
                 } else {
                     match self.replies.take(&call) {
                         Ok(_) => {

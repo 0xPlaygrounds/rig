@@ -9,12 +9,23 @@ use crate::providers::openai::responses_api::streaming::{
 };
 use crate::wire::WireEvent;
 
+/// Terminal classification of a nested Responses backend event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BackendTerminal {
+    /// Non-terminal event.
+    None,
+    /// Backend response completed (`response.completed`).
+    Completed,
+    /// Backend response failed, ended incomplete, or errored.
+    Failed,
+}
+
 /// Decoded nested Responses event from a `response.event` frame.
 pub(crate) struct DecodedBackendEvent {
     pub(crate) delegation: Option<String>,
     pub(crate) response: Option<String>,
     pub(crate) event: BackendEvent,
-    pub(crate) is_terminal: bool,
+    pub(crate) terminal: BackendTerminal,
 }
 
 /// Decode a nested Responses event from `response.event` using rig's Responses
@@ -35,10 +46,11 @@ pub(crate) fn decode_backend_response_event(
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned)
                 .or(top_response);
-            let is_terminal = matches!(
-                kind.as_str(),
-                "response.completed" | "response.failed" | "response.incomplete"
-            );
+            let terminal = match kind.as_str() {
+                "response.completed" => BackendTerminal::Completed,
+                "response.failed" | "response.incomplete" => BackendTerminal::Failed,
+                _ => BackendTerminal::None,
+            };
             let event = match kind.as_str() {
                 "response.created"
                 | "response.queued"
@@ -83,26 +95,35 @@ pub(crate) fn decode_backend_response_event(
                     if frame.pointer("/item/type").and_then(Value::as_str)
                         == Some("function_call") =>
                 {
-                    let call = frame
+                    // Require a non-empty `call_id`; never substitute the
+                    // output item `id`, which is not a valid `call_id` for
+                    // `function_call_output`.
+                    match frame
                         .pointer("/item/call_id")
                         .and_then(Value::as_str)
-                        .or_else(|| frame.pointer("/item/id").and_then(Value::as_str))
-                        .unwrap_or_default()
-                        .to_owned();
-                    let name = frame
-                        .pointer("/item/name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    let arguments = frame
-                        .pointer("/item/arguments")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    BackendEvent::ToolCall {
-                        call,
-                        name,
-                        arguments,
+                        .filter(|id| !id.is_empty())
+                    {
+                        Some(call_id) => {
+                            let name = frame
+                                .pointer("/item/name")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            let arguments = frame
+                                .pointer("/item/arguments")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            BackendEvent::ToolCall {
+                                call: call_id.to_owned(),
+                                name,
+                                arguments,
+                            }
+                        }
+                        None => BackendEvent::Other {
+                            kind,
+                            payload: frame,
+                        },
                     }
                 }
                 _ => BackendEvent::Other {
@@ -114,7 +135,7 @@ pub(crate) fn decode_backend_response_event(
                 delegation,
                 response,
                 event,
-                is_terminal,
+                terminal,
             })
         }
         WireEvent::Known(ResponsesEvent::Failure(message)) => Some(DecodedBackendEvent {
@@ -125,7 +146,7 @@ pub(crate) fn decode_backend_response_event(
                 status: Some("failed".to_owned()),
                 error: Some(message),
             },
-            is_terminal: true,
+            terminal: BackendTerminal::Failed,
         }),
         WireEvent::Known(ResponsesEvent::Whole(payload)) => Some(DecodedBackendEvent {
             delegation,
@@ -134,7 +155,7 @@ pub(crate) fn decode_backend_response_event(
                 kind: "response".to_owned(),
                 payload,
             },
-            is_terminal: false,
+            terminal: BackendTerminal::None,
         }),
         WireEvent::Known(ResponsesEvent::Sentinel) => None,
         WireEvent::Unknown { event_type, value } => {
@@ -145,7 +166,7 @@ pub(crate) fn decode_backend_response_event(
                     kind: event_type,
                     payload: value.value().clone(),
                 },
-                is_terminal: false,
+                terminal: BackendTerminal::None,
             })
         }
         WireEvent::Corrupt(_) => None,

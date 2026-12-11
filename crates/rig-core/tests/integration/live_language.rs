@@ -131,6 +131,24 @@ async fn realtime_updates_transcription_language_in_place_and_receives_receipt()
             }
         }))
         .send([
+            // Unrelated session.updated (different language / no language) must NOT consume the pending receipt!
+            json!({
+                "type": "session.updated",
+                "event_id": "evt_unrelated_update",
+                "session": {
+                    "id": "rt_lang",
+                    "model": "gpt-realtime-mini",
+                    "audio": {
+                        "input": {
+                            "turn_detection": {"type": "server_vad"},
+                            "transcription": {
+                                "model": "gpt-4o-mini-transcribe",
+                                "language": "fr"
+                            }
+                        }
+                    }
+                }
+            }),
             json!({
                 "type": "session.updated",
                 "event_id": "evt_lang_ack",
@@ -216,5 +234,11 @@ async fn realtime_updates_transcription_language_in_place_and_receives_receipt()
     ensure!(LanguageTag::new("").is_err());
     ensure!(LanguageTag::new("en US").is_err());
     ensure!(LanguageTag::new("es--MX").is_err());
+    ensure!(LanguageTag::new("123").is_err());
+    ensure!(LanguageTag::new("en-a").is_err());
+    ensure!(LanguageTag::new("en-abcdefghi").is_err());
+    ensure!(LanguageTag::new("en-US").is_ok());
+    ensure!(LanguageTag::new("zh-Hans-CN").is_ok());
+    ensure!(LanguageTag::new("es-419").is_ok());
     Ok(())
 }

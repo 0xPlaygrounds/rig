@@ -22,9 +22,9 @@ fn all_seven_builders_produce_documented_methods_paths_auth_and_bodies() {
     let mut headers = BTreeMap::new();
     headers.insert("X-Call-Tag".to_owned(), "intake".to_owned());
     let media_session = MediaSession {
-        session: json!({"model": "gpt-live-1.1", "store": false}),
+        session: json!({"model": "gpt-live-1.1", "instructions": "secret-prompt-text", "store": false}),
         transport: MediaTransport::Sip {
-            destination: "+14155550123".to_owned(),
+            destination: "sip:alice:inline-pass@sip.example.com".to_owned(),
             credentials: Some(SipCredentials::new("sip-user-secret", "sip-pass-secret")),
             headers,
             extra: None,
@@ -33,11 +33,25 @@ fn all_seven_builders_produce_documented_methods_paths_auth_and_bodies() {
     let debug_str = format!("{media_session:?}");
     assert!(!debug_str.contains("sip-user-secret"));
     assert!(!debug_str.contains("sip-pass-secret"));
+    assert!(!debug_str.contains("inline-pass"));
+    assert!(!debug_str.contains("secret-prompt-text"));
     assert!(!debug_str.contains("intake"));
 
     let req = cfg
         .live_media_session(&media_session)
         .unwrap_or_else(|e| panic!("{e}"));
+    // Formatting the built http::Request must not print SIP credentials, prompts, or API keys.
+    let req_debug = format!("{req:?}");
+    assert!(!req_debug.contains("sip-user-secret"));
+    assert!(!req_debug.contains("sip-pass-secret"));
+    assert!(!req_debug.contains("inline-pass"));
+    assert!(!req_debug.contains("secret-prompt-text"));
+    assert!(!req_debug.contains("sk-live-api-test"));
+    assert!(
+        req.extensions()
+            .get::<crate::http_client::NoRedirects>()
+            .is_some()
+    );
     assert_eq!(req.method(), http::Method::POST);
     assert_eq!(req.uri(), "https://api.openai.example/v1/live/sessions");
     assert_eq!(
@@ -46,11 +60,12 @@ fn all_seven_builders_produce_documented_methods_paths_auth_and_bodies() {
             .and_then(|v| v.to_str().ok()),
         Some("Bearer sk-live-api-test")
     );
-    let body: Value = serde_json::from_slice(req.body()).unwrap_or_else(|e| panic!("{e}"));
+    let body: Value =
+        serde_json::from_slice(req.body().as_bytes()).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(body.pointer("/transport/type"), Some(&json!("sip")));
     assert_eq!(
         body.pointer("/transport/destination"),
-        Some(&json!("+14155550123"))
+        Some(&json!("sip:alice:inline-pass@sip.example.com"))
     );
     assert_eq!(
         body.pointer("/transport/credentials/username"),
@@ -66,7 +81,8 @@ fn all_seven_builders_produce_documented_methods_paths_auth_and_bodies() {
         accept.uri(),
         "https://api.openai.example/v1/live/calls/call_42/accept"
     );
-    let body: Value = serde_json::from_slice(accept.body()).unwrap_or_else(|e| panic!("{e}"));
+    let body: Value =
+        serde_json::from_slice(accept.body().as_bytes()).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(body.pointer("/session/model"), Some(&json!("gpt-live-1.1")));
 
     // 3. live_sip_reject
@@ -78,7 +94,8 @@ fn all_seven_builders_produce_documented_methods_paths_auth_and_bodies() {
         reject.uri(),
         "https://api.openai.example/v1/live/calls/call_42/reject"
     );
-    let body: Value = serde_json::from_slice(reject.body()).unwrap_or_else(|e| panic!("{e}"));
+    let body: Value =
+        serde_json::from_slice(reject.body().as_bytes()).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(body.get("status_code"), Some(&json!(486)));
 
     // 4. live_refer
@@ -90,7 +107,8 @@ fn all_seven_builders_produce_documented_methods_paths_auth_and_bodies() {
         refer.uri(),
         "https://api.openai.example/v1/live/sessions/live_9/refer"
     );
-    let body: Value = serde_json::from_slice(refer.body()).unwrap_or_else(|e| panic!("{e}"));
+    let body: Value =
+        serde_json::from_slice(refer.body().as_bytes()).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
         body.get("target_uri"),
         Some(&json!("sip:nurse@clinic.example"))
@@ -98,6 +116,12 @@ fn all_seven_builders_produce_documented_methods_paths_auth_and_bodies() {
 
     // 5. live_hangup
     let hangup = cfg.live_hangup("live_9").unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        hangup
+            .extensions()
+            .get::<crate::http_client::NoRedirects>()
+            .is_some()
+    );
     assert_eq!(hangup.method(), http::Method::POST);
     assert_eq!(
         hangup.uri(),
@@ -113,22 +137,22 @@ fn all_seven_builders_produce_documented_methods_paths_auth_and_bodies() {
         fork_default.uri(),
         "https://api.openai.example/v1/live/sessions/live_9/fork"
     );
-    let body: Value = serde_json::from_slice(fork_default.body()).unwrap_or_else(|e| panic!("{e}"));
+    let body: Value =
+        serde_json::from_slice(fork_default.body().as_bytes()).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(body.get("store"), Some(&json!(false)));
 
+    let overrides = ForkOverrides {
+        instructions: Some("Speak Spanish.".to_owned()),
+        voice: Some(VoiceId::Named("marin".to_owned())),
+        store: Some(true),
+        extra: None,
+    };
+    assert!(!format!("{overrides:?}").contains("Speak Spanish."));
     let fork_overrides = cfg
-        .live_fork(
-            "live_9",
-            &ForkOverrides {
-                instructions: Some("Speak Spanish.".to_owned()),
-                voice: Some(VoiceId::Named("marin".to_owned())),
-                store: Some(true),
-                extra: None,
-            },
-        )
+        .live_fork("live_9", &overrides)
         .unwrap_or_else(|e| panic!("{e}"));
     let body: Value =
-        serde_json::from_slice(fork_overrides.body()).unwrap_or_else(|e| panic!("{e}"));
+        serde_json::from_slice(fork_overrides.body().as_bytes()).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(body.get("store"), Some(&json!(true)));
     assert_eq!(body.get("instructions"), Some(&json!("Speak Spanish.")));
     assert_eq!(body.get("voice"), Some(&json!("marin")));

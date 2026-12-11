@@ -4,17 +4,22 @@
 //! and scrubbed error `Display`/`Debug`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Result, ensure};
 use http::StatusCode;
+use rig_core::http_client::{self, HttpClientExt, Request, RequestBody};
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::live_api::{
-    ForkOverrides, LiveApiError, LiveApiErrorClass, MediaSession, MediaTransport, SipCredentials,
-    decode_ack_reply, decode_fork_reply, decode_media_session, decode_recording_reply,
-    send_bytes_once, send_empty_once,
+    ForkOverrides, LiveApiError, LiveApiErrorClass, LiveHttpError, MediaSession, MediaTransport,
+    SipCredentials, decode_ack_reply, decode_fork_reply, decode_media_session,
+    decode_recording_reply, send_bytes_once, send_empty_once,
 };
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 #[tokio::test]
 async fn all_seven_live_http_operations_round_trip_once_against_http_fake() -> Result<()> {
@@ -154,5 +159,107 @@ async fn all_seven_live_http_operations_round_trip_once_against_http_fake() -> R
         "expected exactly 8 single-attempt HTTP requests (no retries), got {}",
         recorded.len()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_http_requests_never_follow_redirects_and_scrub_transport_status_bodies() -> Result<()>
+{
+    // 1. Real 307 redirect: destination server must receive ZERO requests.
+    let target = TcpListener::bind("127.0.0.1:0").await?;
+    let target_addr = target.local_addr()?;
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&target_hits);
+    let target_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = target.accept().await {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await;
+        }
+    });
+
+    let origin = TcpListener::bind("127.0.0.1:0").await?;
+    let origin_addr = origin.local_addr()?;
+    let origin_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = origin.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_addr}/stolen\r\nContent-Length: 0\r\n\r\n"
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let cfg =
+        OpenAIConfig::new("sk-live-http-test").with_base_url(format!("http://{origin_addr}/v1"));
+    let req = cfg.live_media_session(&MediaSession {
+        session: json!({"model": "gpt-live-1.1", "store": false}),
+        transport: MediaTransport::Sip {
+            destination: "+14155550123".to_owned(),
+            credentials: Some(SipCredentials::new("sip-user", "sip-secret-pw")),
+            headers: BTreeMap::new(),
+            extra: None,
+        },
+    })?;
+    let http = rig_reqwest::shared();
+    let (status, _) = send_bytes_once(&http, req).await?;
+    ensure!(
+        status == StatusCode::TEMPORARY_REDIRECT,
+        "expected raw 307 status without following redirect, got {status}"
+    );
+    ensure!(
+        decode_media_session(status, b"").is_err(),
+        "307 must fail media session decoding"
+    );
+    ensure!(
+        target_hits.load(Ordering::SeqCst) == 0,
+        "redirect target must receive ZERO requests"
+    );
+    origin_task.abort();
+    target_task.abort();
+
+    // 2. Transport-level InvalidStatusCodeWithDetails must drop body completely.
+    struct FailingStatusHttp;
+    impl HttpClientExt for FailingStatusHttp {
+        fn send(
+            &self,
+            _req: Request<RequestBody>,
+        ) -> impl std::future::Future<
+            Output = http_client::Result<http::Response<http_client::BoxedStream>>,
+        > + Send
+        + 'static {
+            std::future::ready(Err(http_client::Error::non_success_with_details(
+                StatusCode::BAD_GATEWAY,
+                http::HeaderMap::new(),
+                "SECRET_TRANSPORT_BODY_999".to_owned(),
+            )))
+        }
+    }
+
+    let req = cfg.live_hangup("live_1")?;
+    let err = send_empty_once(&FailingStatusHttp, req)
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("expected scrubbed error"))?;
+    ensure!(
+        err == LiveHttpError::Http {
+            status: StatusCode::BAD_GATEWAY
+        }
+    );
+    let api_err = LiveApiError::from(err);
+    ensure!(
+        api_err
+            == LiveApiError::Http {
+                status: StatusCode::BAD_GATEWAY,
+                class: LiveApiErrorClass::Server,
+            }
+    );
+    ensure!(!format!("{err}").contains("SECRET_TRANSPORT_BODY_999"));
+    ensure!(!format!("{err:?}").contains("SECRET_TRANSPORT_BODY_999"));
+    ensure!(!format!("{api_err}").contains("SECRET_TRANSPORT_BODY_999"));
+    ensure!(!format!("{api_err:?}").contains("SECRET_TRANSPORT_BODY_999"));
+
     Ok(())
 }

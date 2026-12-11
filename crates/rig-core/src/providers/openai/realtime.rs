@@ -63,12 +63,12 @@ use crate::http_client::{MultipartForm, NoBody, Request};
 use crate::live::encode;
 use crate::live::{
     Answer, AudioFormat, AudioRoute, CommandId, CommandIds, CutSupport, Delegation, DelegationKind,
-    ErrorClass, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveInput,
-    LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket,
-    LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Replies, ReplyEndReason,
-    ReplyStatus, SetupError, Voice, VoiceId, admit, closed, decode, encode_audio_frame, merged,
-    parse_object, send, send_mic_frame, send_typed, text, validate_extra_object,
-    validate_named_voice, validate_tool_object_schema,
+    ErrorClass, LanguageTag, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent,
+    LiveInput, LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband,
+    LiveSocket, LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies,
+    ReplyEndReason, ReplyStatus, SetupError, Voice, VoiceId, admit, closed, decode,
+    encode_audio_frame, merged, parse_object, send, send_mic_frame, send_typed, text,
+    validate_extra_object, validate_named_voice, validate_tool_object_schema,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -139,8 +139,9 @@ pub struct Realtime<W = LiveSocket> {
     /// Input transcription model when input transcription is enabled (`None`
     /// disables in-place `SetLanguage`).
     transcription_model: Option<String>,
-    /// Pending in-place `SetLanguage` command IDs waiting on `session.updated`.
-    pending_language_updates: std::collections::VecDeque<CommandId>,
+    /// Pending in-place `SetLanguage` commands waiting on a matching
+    /// `session.updated` (bounded and deadline-tracked via [`Receipts`]).
+    pending_language_updates: Receipts<LanguageTag>,
     /// The provider cancels a reply the person speaks over, by the setup as sent.
     interrupts: bool,
     replies: Replies,
@@ -207,8 +208,12 @@ impl<W: LiveWire> Realtime<W> {
             ids: CommandIds::new(prefix),
             manual: false,
             ready: false,
-            transcription_model: Some("gpt-4o-mini-transcribe".to_owned()),
-            pending_language_updates: std::collections::VecDeque::new(),
+            transcription_model: if W::AUDIO == AudioRoute::Elsewhere {
+                None
+            } else {
+                Some("gpt-4o-mini-transcribe".to_owned())
+            },
+            pending_language_updates: Receipts::default(),
             interrupts: false,
             replies: Replies::new(format),
             interrupting: false,
@@ -340,7 +345,15 @@ impl<W: LiveWire> Realtime<W> {
             self.sync_session_flags(session);
         }
         if std::mem::replace(&mut self.ready, true) {
-            if let Some(command) = self.pending_language_updates.pop_front() {
+            if let Some(returned_lang) = parsed
+                .as_ref()
+                .and_then(|s| s.pointer("/audio/input/transcription/language"))
+                .and_then(Value::as_str)
+                .filter(|lang| !lang.is_empty())
+                && let Some((command, _)) = self
+                    .pending_language_updates
+                    .take_first_matching(|tag| tag.as_str().eq_ignore_ascii_case(returned_lang))
+            {
                 out.emit(LiveEvent::Accepted {
                     command,
                     receipt: Receipt {
@@ -692,7 +705,16 @@ impl<W: LiveWire> Machine for Realtime<W> {
                 }
                 return Ok(ControlFlow::Continue(()));
             }
-            Input::Lane(..) | Input::Datagram(_) | Input::Tick => {
+            Input::Tick => {
+                for command in self.pending_language_updates.drain_expired(now) {
+                    out.emit(LiveEvent::Refused {
+                        command,
+                        error: LiveError::ReceiptTimedOut { command },
+                    })?;
+                }
+                return Ok(ControlFlow::Continue(()));
+            }
+            Input::Lane(..) | Input::Datagram(_) => {
                 return Ok(ControlFlow::Continue(()));
             }
         };
@@ -838,12 +860,7 @@ impl<W: LiveWire> Machine for Realtime<W> {
                     .as_deref()
                     .or(parsed.event_id.as_deref())
                     .and_then(|wire| self.ids.parse_wire_id(wire))
-                    .and_then(|cmd| {
-                        self.pending_language_updates
-                            .iter()
-                            .position(|pending| *pending == cmd)
-                            .and_then(|pos| self.pending_language_updates.remove(pos))
-                    });
+                    .filter(|cmd| self.pending_language_updates.take_meta(*cmd).is_some());
                 let class = self.options.error_policy.classify(
                     parsed.code.as_deref(),
                     parsed.param.as_deref(),
@@ -863,7 +880,7 @@ impl<W: LiveWire> Machine for Realtime<W> {
                             error: error.clone(),
                         })?;
                     }
-                    while let Some(pending_cmd) = self.pending_language_updates.pop_front() {
+                    for pending_cmd in self.pending_language_updates.drain_all() {
                         out.emit(LiveEvent::Refused {
                             command: pending_cmd,
                             error: error.clone(),
@@ -891,6 +908,10 @@ impl<W: LiveWire> Machine for Realtime<W> {
             }
         }
         Ok(ControlFlow::Continue(()))
+    }
+
+    fn deadline(&self) -> Option<Duration> {
+        self.pending_language_updates.next_deadline()
     }
 }
 
@@ -1034,16 +1055,18 @@ impl<W: LiveWire> Realtime<W> {
                     })?;
                     return Ok(ControlFlow::Continue(()));
                 };
-                if self.pending_language_updates.len() >= crate::live::MAX_PENDING_RECEIPTS {
+                if let Err(limit_err) = self.pending_language_updates.register_with(
+                    command,
+                    now,
+                    self.options.receipt_deadline,
+                    tag.clone(),
+                ) {
                     out.emit(LiveEvent::Refused {
                         command,
-                        error: LiveError::TooManyPendingCommands {
-                            limit: crate::live::MAX_PENDING_RECEIPTS,
-                        },
+                        error: limit_err,
                     })?;
                     return Ok(ControlFlow::Continue(()));
                 }
-                self.pending_language_updates.push_back(command);
                 let wire_id = self.ids.wire_id(command);
                 send(
                     out,

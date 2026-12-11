@@ -587,12 +587,17 @@ impl Clock for web_time::Instant {
 /// Maximum number of unread [`LinkHealth`] snapshots buffered on a session.
 const MAX_HEALTH_EVENTS: usize = 256;
 
+/// Maximum consecutive WebSocket Pongs drained in a single `Act::Read` poll
+/// before yielding so commands, timers, and close handling cannot starve.
+const MAX_PONGS_PER_POLL: usize = 64;
+
 struct HeartbeatState {
     interval: Duration,
     next_at: Option<Duration>,
     timer: Option<(Duration, WasmBoxedFuture<'static, ()>)>,
     ping_seq: u64,
     pending_ping: Option<u64>,
+    ping_unflushed: bool,
     ping_in_flight: Option<(u64, Duration)>,
     ping_rtt: Option<Duration>,
     window_write_wait: Option<Duration>,
@@ -608,6 +613,7 @@ impl HeartbeatState {
             timer: None,
             ping_seq: 0,
             pending_ping: None,
+            ping_unflushed: false,
             ping_in_flight: None,
             ping_rtt: None,
             window_write_wait: None,
@@ -688,7 +694,7 @@ impl HealthTracker {
         self.last_now = now;
         if let Some(hb) = self.heartbeat.as_deref_mut()
             && let Some((seq, sent_at)) = hb.ping_in_flight
-            && (payload.is_empty() || payload == seq.to_be_bytes())
+            && payload == seq.to_be_bytes()
         {
             hb.ping_rtt = Some(now.saturating_sub(sent_at));
             hb.ping_in_flight = None;
@@ -718,12 +724,22 @@ impl HealthTracker {
                 Poll::Ready(Ok(true)) => {
                     hb.ping_in_flight = Some((seq, now));
                     hb.pending_ping = None;
-                    let _ = link.link().poll_flush(cx);
+                    hb.ping_unflushed = true;
                 }
                 Poll::Ready(Ok(false)) => {
                     hb.pending_ping = None;
                 }
                 Poll::Ready(Err(err)) => return Err(err),
+                Poll::Pending => {}
+            }
+        }
+        if hb.ping_unflushed {
+            match link.link().poll_flush(cx) {
+                Poll::Ready(Ok(())) => hb.ping_unflushed = false,
+                Poll::Ready(Err(err)) => {
+                    hb.ping_unflushed = false;
+                    return Err(err);
+                }
                 Poll::Pending => {}
             }
         }
@@ -812,14 +828,23 @@ impl HealthTracker {
             hb.queue_ping();
             Self::try_send_ping(hb, link, cx, now)?;
 
-            let mut next = due.saturating_add(hb.interval);
-            while next <= now {
-                let advanced = next.saturating_add(hb.interval);
-                if advanced == next {
-                    break;
-                }
-                next = advanced;
-            }
+            // Advance past any missed intervals in O(1) without looping.
+            let interval_ns = hb.interval.as_nanos();
+            let elapsed_ns = now.saturating_sub(due).as_nanos();
+            let steps = elapsed_ns
+                .checked_div(interval_ns)
+                .unwrap_or(0)
+                .saturating_add(1);
+            let advance_ns = steps.saturating_mul(interval_ns);
+            let secs = advance_ns
+                .checked_div(1_000_000_000)
+                .and_then(|s| u64::try_from(s).ok())
+                .unwrap_or(u64::MAX);
+            let nanos = advance_ns
+                .checked_rem(1_000_000_000)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0);
+            let next = due.saturating_add(Duration::new(secs, nanos));
             hb.next_at = Some(next);
             hb.timer = None;
             return Ok(true);
@@ -1114,16 +1139,22 @@ impl<M: Machine> LinkSession<M> {
             resume = match act {
                 Act::Return(turn) => {
                     flush_tap_parts(tx, tap.as_deref_mut());
-                    if matches!(turn, Poll::Pending)
-                        && let Phase::Live(Stage::Running, Wire::Full(link)) = phase
+                    if matches!(
+                        turn,
+                        Poll::Pending | Poll::Ready(Ok(ControlFlow::Continue(())))
+                    ) && let Phase::Live(Stage::Running, Wire::Full(link)) = phase
                         && let Some(h) = health.as_deref_mut()
                     {
                         match h.poll_heartbeat(link, cx, clock, tx, tap.as_deref_mut()) {
-                            Ok(true) => {
+                            Ok(true) if matches!(turn, Poll::Pending) => {
                                 return Done::Turn(Poll::Ready(Ok(ControlFlow::Continue(()))));
                             }
-                            Ok(false) => {}
+                            Ok(_) => {}
                             Err(err) => {
+                                // Transition the session cleanly to terminal `Gone` so a
+                                // ping/flush failure never leaves a broken link running.
+                                *phase = Phase::Gone(close::Gone::Dropped);
+                                *timer = None;
                                 if let Some(cell) = tap.as_deref_mut() {
                                     cell.0.on_session_ended(Some(&err));
                                 }
@@ -1206,11 +1237,17 @@ impl<M: Machine> LinkSession<M> {
                     Resume::Read(then, read)
                 }
                 Act::Read(Reader::Full(link), then) => {
+                    let mut pongs = 0usize;
                     let read = loop {
                         let poll = link.link().poll_recv(cx);
                         if let Poll::Ready(Ok(Recv::Pong(payload))) = &poll {
                             if let Some(h) = health.as_deref_mut() {
                                 h.on_pong(now.get(), payload);
+                            }
+                            pongs = pongs.saturating_add(1);
+                            if pongs >= MAX_PONGS_PER_POLL {
+                                cx.waker().wake_by_ref();
+                                break Poll::Pending;
                             }
                             continue;
                         }

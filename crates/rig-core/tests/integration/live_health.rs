@@ -221,8 +221,25 @@ async fn heartbeat_measures_ping_rtt_outstanding_ping_output_gap_and_emits_conte
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("missing ping1"))?;
 
-        // Fake answers Ping #1 after 40 ms; poll the session so it reads the Pong at t=40 ms.
-        clock.0.advance(Duration::from_millis(40));
+        // Unsolicited empty Pong and mismatched Pong must NOT settle Ping #1.
+        clock.0.advance(Duration::from_millis(10));
+        down_tx
+            .send(Ok(Frame::Pong(Bytes::new())))
+            .map_err(|_| anyhow::anyhow!("send empty pong failed"))?;
+        down_tx
+            .send(Ok(Frame::Pong(Bytes::from_static(b"wrong---"))))
+            .map_err(|_| anyhow::anyhow!("send wrong pong failed"))?;
+        {
+            let mut pending = std::pin::pin!(session.turn(&clock));
+            let _ = futures::poll!(pending.as_mut());
+        }
+        ensure!(
+            session.stats().ping_rtt.is_none(),
+            "empty/mismatched Pong must not settle Ping #1"
+        );
+
+        // Fake answers Ping #1 after 40 ms total (30 ms more); poll the session so it reads the Pong at t=40 ms.
+        clock.0.advance(Duration::from_millis(30));
         down_tx
             .send(Ok(Frame::Pong(ping1)))
             .map_err(|_| anyhow::anyhow!("send pong failed"))?;
@@ -244,11 +261,16 @@ async fn heartbeat_measures_ping_rtt_outstanding_ping_output_gap_and_emits_conte
             .map_err(|_| anyhow::anyhow!("send transcript failed"))?;
         let _ = session.turn(&clock).await?;
 
-        // Advance to first heartbeat (`interval`): must emit LinkHealth #1 with 40 ms RTT
-        // and output_gap >= 700 ms, AND send Ping #2.
+        // Keep ONE pending turn alive on an idle link, advance the clock with ZERO
+        // inbound frames, and verify the heartbeat timer itself wakes the turn!
         let remaining = interval.saturating_sub(clock.now());
-        clock.0.advance(remaining);
+        let clock_adv = clock.0.clone();
+        let wake_task = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            clock_adv.advance(remaining);
+        });
         let turn = session.turn(&clock).await?;
+        wake_task.await?;
         ensure!(matches!(turn, ControlFlow::Continue(())));
         let h1: LinkHealth = session
             .health()
