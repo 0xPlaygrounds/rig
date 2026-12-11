@@ -33,7 +33,7 @@
 //! let format = AudioFormat::PCM_24K;
 //! let played = format.duration(4_800);
 //! assert_eq!(played.as_millis(), 100);
-//! let cut = LiveControl::Cut { reply: 1, played };
+//! let cut: LiveControl = LiveControl::Cut { reply: 1, played };
 //! # drop(cut);
 //! ```
 
