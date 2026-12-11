@@ -10,7 +10,6 @@
 //! ```
 
 use std::borrow::Cow;
-use std::ops::Range;
 
 use ratatui_core::style::Style;
 use ratatui_core::text::{Line, Span};
@@ -68,8 +67,8 @@ fn wrap_hanging(
     columns: bool,
 ) -> Vec<(Line<'static>, Option<RowWrap>)> {
     let width = width.max(1);
-    if let Some(total) = printable_ascii_len(line) {
-        return wrap_ascii(line, total, width, columns);
+    if printable_ascii_len(line).is_some_and(|total| total <= width) {
+        return vec![(merge_ascii_spans(line), None)];
     }
     wrap_unicode(line, width, columns)
 }
@@ -87,235 +86,24 @@ fn printable_ascii_len(line: &Line<'_>) -> Option<usize> {
     Some(total)
 }
 
-/// Fast path for printable-ASCII lines: avoids `grapheme_indices` and per-character
-/// `(&str, Style)` cell vectors while producing the exact same rows, styles, and
-/// `RowWrap` metadata as [`wrap_unicode`].
-fn wrap_ascii(
-    line: &Line<'_>,
-    total: usize,
-    width: usize,
-    columns: bool,
-) -> Vec<(Line<'static>, Option<RowWrap>)> {
-    if total <= width {
-        return vec![(merge_ascii_all(line), None)];
-    }
-    let text: Cow<'_, str> = match line.spans.as_slice() {
-        [only] => Cow::Borrowed(only.content.as_ref()),
-        spans => {
-            let mut buf = String::with_capacity(total);
-            for span in spans {
-                buf.push_str(span.content.as_ref());
-            }
-            Cow::Owned(buf)
-        }
-    };
-    let bytes = text.as_bytes();
-    let indent = hanging_indent_ascii(bytes, columns).min(width / 2);
-    let mut rows = Vec::with_capacity((total / width.saturating_sub(indent).max(1)) + 2);
-    let mut span_cursor = AsciiSpanCursor::new(line);
-    let mut row_indent: usize = 0;
-    let mut row_start: usize = 0;
-    let mut row_end: usize = 0;
-    let mut joint: Option<RowWrap> = None;
-
-    let mut pos = 0;
-    while pos < bytes.len() {
-        let word_start = pos;
-        while pos < bytes.len() && bytes.get(pos) != Some(&b' ') {
-            pos += 1;
-        }
-        let blank = pos == word_start;
-        while pos < bytes.len() && bytes.get(pos) == Some(&b' ') {
-            pos += 1;
-        }
-        let word_end = pos;
-        let word_width = word_end - word_start;
-        let row_width = row_indent + (row_end - row_start);
-        if row_width + word_width > width && row_width > indent {
-            let mut trim_end = row_end;
-            while trim_end > row_start && bytes.get(trim_end - 1) == Some(&b' ') {
-                trim_end -= 1;
-            }
-            let emitted = span_cursor.emit_row(line, row_indent, row_start..trim_end);
-            rows.push((emitted, joint.take()));
-            let gap_end = if blank { word_end } else { row_end };
-            let gap = text.get(trim_end..gap_end).unwrap_or_default().to_owned();
-            joint = Some(RowWrap { gap, indent });
-            row_indent = indent;
-            row_start = if blank { word_end } else { word_start };
-            row_end = row_start;
-            if blank {
-                continue;
-            }
-        }
-        let mut cur = word_start;
-        while cur < word_end {
-            let row_width = row_indent + (row_end - row_start);
-            let start = if joint.is_some() { indent } else { 0 };
-            if row_width + 1 > width && row_width > start {
-                let emitted = span_cursor.emit_row(line, row_indent, row_start..row_end);
-                rows.push((emitted, joint.take()));
-                joint = Some(RowWrap {
-                    gap: String::new(),
-                    indent,
-                });
-                row_indent = indent;
-                row_start = cur;
-                row_end = cur;
-            } else {
-                let room = width.saturating_sub(row_width).max(1);
-                let take = room.min(word_end - cur);
-                row_end += take;
-                cur += take;
-            }
-        }
-    }
-    if row_indent > 0 || row_end > row_start || rows.is_empty() {
-        let emitted = span_cursor.emit_row(line, row_indent, row_start..row_end);
-        rows.push((emitted, joint));
-    }
-    rows
-}
-
-fn hanging_indent_ascii(bytes: &[u8], columns: bool) -> usize {
-    let spaces = bytes.iter().take_while(|&&b| b == b' ').count();
-    let rest = bytes.get(spaces..).unwrap_or_default();
-    let marker = match rest {
-        [b'-' | b'*' | b'>', b' ', ..] => 2,
-        _ => {
-            let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-            if digits > 0 && matches!(rest.get(digits..digits + 2), Some([b'.' | b')', b' '])) {
-                digits + 2
-            } else if columns {
-                let word = rest.iter().take_while(|&&b| b != b' ').count();
-                let after = rest.get(word..).unwrap_or_default();
-                let gap = after.iter().take_while(|&&b| b == b' ').count();
-                if word > 0 && gap >= 2 && after.len() > gap {
-                    word + gap
-                } else {
-                    0
-                }
-            } else {
-                0
-            }
-        }
-    };
-    spaces + marker
-}
-
 /// Merges a non-wrapping printable-ASCII line's spans by effective style,
 /// matching `join(&cells).style(line.style)`.
-fn merge_ascii_all(line: &Line<'_>) -> Line<'static> {
-    match line.spans.as_slice() {
-        [] => Line::default().style(line.style),
-        [only] => {
-            if only.content.is_empty() {
-                Line::default().style(line.style)
-            } else {
-                Line::from(vec![Span::styled(
-                    only.content.as_ref().to_owned(),
-                    line.style.patch(only.style),
-                )])
-                .style(line.style)
-            }
+fn merge_ascii_spans(line: &Line<'_>) -> Line<'static> {
+    let mut out: Vec<Span<'static>> = Vec::with_capacity(line.spans.len());
+    for span in &line.spans {
+        if span.content.is_empty() {
+            continue;
         }
-        spans => {
-            let mut out: Vec<Span<'static>> = Vec::with_capacity(spans.len());
-            for span in spans {
-                if span.content.is_empty() {
-                    continue;
-                }
-                let style = line.style.patch(span.style);
-                if let Some(last) = out.last_mut()
-                    && last.style == style
-                {
-                    last.content.to_mut().push_str(span.content.as_ref());
-                } else {
-                    out.push(Span::styled(span.content.as_ref().to_owned(), style));
-                }
-            }
-            Line::from(out).style(line.style)
+        let style = line.style.patch(span.style);
+        if let Some(last) = out.last_mut()
+            && last.style == style
+        {
+            last.content.to_mut().push_str(span.content.as_ref());
+        } else {
+            out.push(Span::styled(span.content.as_ref().to_owned(), style));
         }
     }
-}
-
-/// Monotonic cursor over `line.spans` byte offsets for emitting wrapped ASCII rows.
-struct AsciiSpanCursor {
-    index: usize,
-    offset: usize,
-}
-
-impl AsciiSpanCursor {
-    fn new(_line: &Line<'_>) -> Self {
-        Self {
-            index: 0,
-            offset: 0,
-        }
-    }
-
-    fn emit_row(&mut self, line: &Line<'_>, indent: usize, range: Range<usize>) -> Line<'static> {
-        if let [only] = line.spans.as_slice() {
-            let style = line.style.patch(only.style);
-            let slice = only.content.get(range).unwrap_or_default();
-            if indent == 0 {
-                return if slice.is_empty() {
-                    Line::default().style(line.style)
-                } else {
-                    Line::from(vec![Span::styled(slice.to_owned(), style)]).style(line.style)
-                };
-            }
-            if slice.is_empty() {
-                return Line::from(vec![Span::styled(spaces(indent), Style::default())])
-                    .style(line.style);
-            }
-            if style == Style::default() {
-                let mut text = String::with_capacity(indent + slice.len());
-                text.push_str(spaces(indent).as_ref());
-                text.push_str(slice);
-                return Line::from(vec![Span::styled(text, Style::default())]).style(line.style);
-            }
-            return Line::from(vec![
-                Span::styled(spaces(indent), Style::default()),
-                Span::styled(slice.to_owned(), style),
-            ])
-            .style(line.style);
-        }
-
-        let mut spans: Vec<Span<'static>> = Vec::new();
-        if indent > 0 {
-            spans.push(Span::styled(spaces(indent), Style::default()));
-        }
-        let mut cur = range.start;
-        while cur < range.end {
-            while let Some(span) = line.spans.get(self.index)
-                && self.offset + span.content.len() <= cur
-            {
-                self.offset += span.content.len();
-                self.index += 1;
-            }
-            let Some(span) = line.spans.get(self.index) else {
-                break;
-            };
-            let span_end = self.offset + span.content.len();
-            let piece_end = span_end.min(range.end);
-            let local_start = cur - self.offset;
-            let local_end = piece_end - self.offset;
-            if let Some(piece) = span.content.get(local_start..local_end)
-                && !piece.is_empty()
-            {
-                let style = line.style.patch(span.style);
-                if let Some(last) = spans.last_mut()
-                    && last.style == style
-                {
-                    last.content.to_mut().push_str(piece);
-                } else {
-                    spans.push(Span::styled(piece.to_owned(), style));
-                }
-            }
-            cur = piece_end;
-        }
-        Line::from(spans).style(line.style)
-    }
+    Line::from(out).style(line.style)
 }
 
 fn wrap_unicode(

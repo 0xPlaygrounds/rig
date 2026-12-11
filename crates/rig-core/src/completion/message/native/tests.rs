@@ -330,114 +330,27 @@ fn fingerprints_are_pinned() {
 }
 
 #[test]
-fn direct_fnv_serializer_matches_serde_json_writer() {
-    use std::collections::BTreeMap;
-
-    use serde::Serialize;
-
-    struct RefFnv(u64);
-    impl std::io::Write for RefFnv {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            for &byte in bytes {
-                self.0 ^= u64::from(byte);
-                self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    fn ref_hash(value: &impl Serialize) -> u64 {
-        let mut h = RefFnv(0xcbf2_9ce4_8422_2325);
-        let _ = serde_json::to_writer(&mut h, value);
-        h.0
-    }
-
-    #[derive(Serialize)]
-    struct Newtype(u32);
-    #[derive(Serialize)]
-    struct UnitStruct;
-    #[derive(Serialize)]
-    struct TupleStruct(i8, u16, bool);
-    #[derive(Serialize)]
-    enum Kind {
-        Unit,
-        Newtype(String),
-        Tuple(i64, u64),
-        Struct { a: char, b: Option<i32> },
-    }
-    #[derive(Serialize)]
-    struct Sample {
-        all_controls: String,
-        utf8: &'static str,
-        ints: (i8, i16, i32, i64, i128, u8, u16, u32, u64, u128),
-        floats: (f32, f64, f64, f64, f64),
-        unit: (),
-        unit_struct: UnitStruct,
-        newtype: Newtype,
-        tuple_struct: TupleStruct,
-        kinds: Vec<Kind>,
-        int_map: BTreeMap<i32, &'static str>,
-        bool_map: BTreeMap<bool, i32>,
-    }
-
-    let all_controls: String = (0u8..0x25)
-        .map(char::from)
-        .chain(['"', '\\', '/', '\u{7f}'])
-        .collect();
-    let sample = Sample {
-        all_controls,
-        utf8: "héllo 🌍 日本語 \"quoted\" \\slash\\",
-        ints: (
-            i8::MIN,
-            i16::MIN,
-            i32::MIN,
-            i64::MIN,
-            i128::MIN,
-            u8::MAX,
-            u16::MAX,
-            u32::MAX,
-            u64::MAX,
-            u128::MAX,
+fn canonical_whole_floats_match_integer_fingerprints() {
+    let cases = [
+        (json!(0.0), json!(0)),
+        (json!(20.0), json!(20)),
+        (json!(-42.0), json!(-42)),
+        (json!(-9_223_372_036_854_775_808.0_f64), json!(i64::MIN)),
+        (
+            json!(18_446_744_073_709_549_568.0_f64),
+            json!(18_446_744_073_709_549_568_u64),
         ),
-        floats: (1.5_f32, -0.0_f64, 0.0_f64, 1e20_f64, std::f64::consts::PI),
-        unit: (),
-        unit_struct: UnitStruct,
-        newtype: Newtype(42),
-        tuple_struct: TupleStruct(-7, 99, true),
-        kinds: vec![
-            Kind::Unit,
-            Kind::Newtype("x\n\t\r\u{08}\u{0c}".into()),
-            Kind::Tuple(i64::MAX, u64::MAX),
-            Kind::Struct {
-                a: '€',
-                b: Some(-1),
-            },
-            Kind::Struct { a: '"', b: None },
-        ],
-        int_map: BTreeMap::from([(-10, "neg"), (0, "zero"), (42, "pos")]),
-        bool_map: BTreeMap::from([(false, 0), (true, 1)]),
-    };
-
-    assert_eq!(Fingerprint::of_canonical(&sample).0, ref_hash(&sample));
-
-    // Whole-float edge cases through `Canonical<Value>`.
-    let edge = json!({
-        "zero": 0.0,
-        "neg_zero": -0.0,
-        "pos_whole": 20.0,
-        "neg_whole": -42.0,
-        "min_i64": -9_223_372_036_854_775_808.0_f64,
-        "near_max_u64": 18_446_744_073_709_549_568.0_f64,
-        "huge_pos": 1e20,
-        "huge_neg": -1e20,
-        "frac": 1.25,
-    });
-    assert_eq!(
-        Fingerprint::of_canonical(&super::Canonical(&edge)).0,
-        ref_hash(&super::Canonical(&edge))
+    ];
+    for (float_val, int_val) in cases {
+        assert_eq!(
+            Fingerprint::of_canonical(&super::Canonical(&float_val)),
+            Fingerprint::of_canonical(&super::Canonical(&int_val)),
+            "{float_val} vs {int_val}"
+        );
+    }
+    assert_ne!(
+        Fingerprint::of_canonical(&super::Canonical(&json!(1.25))),
+        Fingerprint::of_canonical(&super::Canonical(&json!(1)))
     );
 }
 

@@ -62,7 +62,7 @@ fn a_score_is_the_same_bits_on_every_run() {
 
 #[test]
 fn batched_dots_and_fused_cosine_match_scalar_bits() {
-    use super::{dot, dot4, dot8, magnitude};
+    use super::{dot, dot_n, magnitude};
 
     for len in [0usize, 1, 7, 255, 256, 257, 384, 513] {
         let make = |seed: usize| -> Vec<f64> {
@@ -76,26 +76,30 @@ fn batched_dots_and_fused_cosine_match_scalar_bits() {
         let prompt = make(1);
         let vs: Vec<Vec<f64>> = (2..10).map(make).collect();
         let expected: Vec<f64> = vs.iter().map(|v| dot(v, &prompt)).collect();
-        let got4 = dot4(
+        let got4 = dot_n(
             &prompt,
-            vs.first().map_or(&[][..], Vec::as_slice),
-            vs.get(1).map_or(&[][..], Vec::as_slice),
-            vs.get(2).map_or(&[][..], Vec::as_slice),
-            vs.get(3).map_or(&[][..], Vec::as_slice),
+            [
+                vs.first().map_or(&[][..], Vec::as_slice),
+                vs.get(1).map_or(&[][..], Vec::as_slice),
+                vs.get(2).map_or(&[][..], Vec::as_slice),
+                vs.get(3).map_or(&[][..], Vec::as_slice),
+            ],
         );
         for (got, want) in got4.iter().zip(expected.iter()) {
             assert_eq!(got.to_bits(), want.to_bits(), "dot4 mismatch at len={len}");
         }
-        let got8 = dot8(
+        let got8 = dot_n(
             &prompt,
-            vs.first().map_or(&[][..], Vec::as_slice),
-            vs.get(1).map_or(&[][..], Vec::as_slice),
-            vs.get(2).map_or(&[][..], Vec::as_slice),
-            vs.get(3).map_or(&[][..], Vec::as_slice),
-            vs.get(4).map_or(&[][..], Vec::as_slice),
-            vs.get(5).map_or(&[][..], Vec::as_slice),
-            vs.get(6).map_or(&[][..], Vec::as_slice),
-            vs.get(7).map_or(&[][..], Vec::as_slice),
+            [
+                vs.first().map_or(&[][..], Vec::as_slice),
+                vs.get(1).map_or(&[][..], Vec::as_slice),
+                vs.get(2).map_or(&[][..], Vec::as_slice),
+                vs.get(3).map_or(&[][..], Vec::as_slice),
+                vs.get(4).map_or(&[][..], Vec::as_slice),
+                vs.get(5).map_or(&[][..], Vec::as_slice),
+                vs.get(6).map_or(&[][..], Vec::as_slice),
+                vs.get(7).map_or(&[][..], Vec::as_slice),
+            ],
         );
         for (got, want) in got8.iter().zip(expected.iter()) {
             assert_eq!(got.to_bits(), want.to_bits(), "dot8 mismatch at len={len}");

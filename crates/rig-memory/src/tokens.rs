@@ -20,83 +20,11 @@ fn bytes_to_tokens(bytes: usize) -> usize {
     bytes.div_ceil(4)
 }
 
-/// Extra bytes added when `serde_json` escapes a UTF-8 byte inside a string.
-const JSON_ESCAPE_EXTRA: [u8; 256] = {
-    let mut table = [0u8; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        #[allow(clippy::indexing_slicing)]
-        {
-            table[i] = match i as u8 {
-                b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => 1,
-                0x00..=0x1F => 5,
-                _ => 0,
-            };
-        }
-        i += 1;
-    }
-    table
-};
-
-/// Exact UTF-8 byte length of a JSON-escaped string (excluding surrounding
-/// quotes), matching `serde_json::to_writer`.
-#[allow(clippy::indexing_slicing)]
-fn json_escaped_byte_len(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    let (mut a0, mut a1, mut a2, mut a3) = (0usize, 0usize, 0usize, 0usize);
-    let mut chunks = bytes.chunks_exact(4);
-    for chunk in &mut chunks {
-        if let [b0, b1, b2, b3] = *chunk {
-            a0 += usize::from(JSON_ESCAPE_EXTRA[usize::from(b0)]);
-            a1 += usize::from(JSON_ESCAPE_EXTRA[usize::from(b1)]);
-            a2 += usize::from(JSON_ESCAPE_EXTRA[usize::from(b2)]);
-            a3 += usize::from(JSON_ESCAPE_EXTRA[usize::from(b3)]);
-        }
-    }
-    let mut extra = a0 + a1 + a2 + a3;
-    for &b in chunks.remainder() {
-        extra += usize::from(JSON_ESCAPE_EXTRA[usize::from(b)]);
-    }
-    bytes.len().saturating_add(extra)
-}
-
-/// Exact serialized JSON byte length of a JSON object map.
-fn map_json_len(map: &serde_json::Map<String, serde_json::Value>) -> usize {
-    let mut len = 2usize.saturating_add(map.len().saturating_sub(1));
-    for (key, val) in map {
-        len = len
-            .saturating_add(3)
-            .saturating_add(json_escaped_byte_len(key))
-            .saturating_add(value_json_len(val));
-    }
-    len
-}
-
-/// Exact serialized JSON byte length of `value` without running the generic
-/// serializer over objects and arrays.
-fn value_json_len(value: &serde_json::Value) -> usize {
-    match value {
-        serde_json::Value::Null => 4,
-        serde_json::Value::Bool(true) => 4,
-        serde_json::Value::Bool(false) => 5,
-        serde_json::Value::Number(number) => json_len(number),
-        serde_json::Value::String(text) => 2usize.saturating_add(json_escaped_byte_len(text)),
-        serde_json::Value::Array(items) => {
-            let mut len = 2usize.saturating_add(items.len().saturating_sub(1));
-            for item in items {
-                len = len.saturating_add(value_json_len(item));
-            }
-            len
-        }
-        serde_json::Value::Object(map) => map_json_len(map),
-    }
-}
-
 /// About how many tokens the definition of a tool costs as a request sends
 /// it: its name, description and parameters' JSON, plus the message overhead.
 pub fn tool_estimate(tool: &ToolDefinition) -> usize {
     let bytes = tool.name.len().saturating_add(tool.description.len());
-    bytes_to_tokens(bytes.saturating_add(value_json_len(&tool.parameters)))
+    bytes_to_tokens(bytes.saturating_add(json_len(&tool.parameters)))
         .saturating_add(MESSAGE_OVERHEAD)
 }
 
@@ -110,7 +38,7 @@ fn user_tokens(content: &UserContent) -> usize {
             .iter()
             .map(|c| match c {
                 ToolResultContent::Text(t) => bytes_to_tokens(t.text.len()),
-                ToolResultContent::Json { value } => bytes_to_tokens(value_json_len(value)),
+                ToolResultContent::Json { value } => bytes_to_tokens(json_len(value)),
                 ToolResultContent::Image(_) => ATTACHMENT_TOKENS,
             })
             .fold(0, usize::saturating_add),
@@ -129,12 +57,12 @@ fn assistant_tokens(content: &AssistantContent) -> usize {
         AssistantContent::Reasoning(reasoning) => bytes_to_tokens(reasoning.text.len()),
         AssistantContent::ToolCall(call) => {
             let name_bytes = call.function.name.len();
-            let args_bytes = map_json_len(&call.function.arguments);
+            let args_bytes = json_len(&call.function.arguments);
             bytes_to_tokens(name_bytes + args_bytes)
         }
         AssistantContent::Image(_) => ATTACHMENT_TOKENS,
         // A provider-only item is sent back to the model that made it.
-        AssistantContent::Opaque(opaque) => bytes_to_tokens(value_json_len(&opaque.item)),
+        AssistantContent::Opaque(opaque) => bytes_to_tokens(json_len(&opaque.item)),
         other => bytes_to_tokens(json_len(other)),
     }
 }
