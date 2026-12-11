@@ -446,10 +446,9 @@ impl<W: LiveWire> GptLive<W> {
         let wire_id = top_client_event_id
             .or(parsed.client_event_id.as_deref())
             .or(parsed.event_id.as_deref());
-        let command = wire_id.and_then(|id| self.ids.parse_wire_id(id));
-        if let Some(cmd) = command {
-            self.receipts.take(cmd);
-        }
+        let command = wire_id
+            .and_then(|id| self.ids.parse_wire_id(id))
+            .filter(|&cmd| self.receipts.take(cmd));
         let class = self.options.error_policy.classify(
             parsed.code.as_deref(),
             parsed.param.as_deref(),
@@ -465,10 +464,32 @@ impl<W: LiveWire> GptLive<W> {
         };
         match class {
             ErrorClass::EndsSession => {
-                for delegation in self.replies.drain_waiting_calls() {
+                for delegation in self.replies.drain_unsettled_calls() {
                     out.emit(LiveEvent::DecisionFailed {
                         delegation: Some(delegation),
                         error: error.clone(),
+                    })?;
+                }
+                for pending_cmd in self.receipts.drain_all() {
+                    let pending_error = match &error {
+                        LiveError::Provider {
+                            code,
+                            message,
+                            param,
+                            class,
+                            ..
+                        } => LiveError::Provider {
+                            code: code.clone(),
+                            message: message.clone(),
+                            param: param.clone(),
+                            command: Some(pending_cmd),
+                            class: *class,
+                        },
+                        other => other.clone(),
+                    };
+                    out.emit(LiveEvent::Refused {
+                        command: pending_cmd,
+                        error: pending_error,
                     })?;
                 }
                 match command {
@@ -484,10 +505,9 @@ impl<W: LiveWire> GptLive<W> {
             ErrorClass::Survivable => {
                 if is_decision_failed {
                     let matched = match &error {
-                        LiveError::Provider { param, message, .. } => param
-                            .as_deref()
-                            .and_then(|p| self.replies.fail_waiting_call_named_in(p))
-                            .or_else(|| self.replies.fail_waiting_call_named_in(message)),
+                        LiveError::Provider { param, message, .. } => self
+                            .replies
+                            .fail_waiting_call_named(param.as_deref(), message),
                         _ => None,
                     };
                     out.emit(LiveEvent::DecisionFailed {
@@ -574,9 +594,9 @@ impl<W: LiveWire> GptLive<W> {
                 }
             }
             LiveInput::Control(command, LiveControl::ToolResult { call, output }) => {
-                if let Err(limit_err) =
-                    self.receipts
-                        .register(command, now, self.options.receipt_deadline)
+                if let Err(limit_err) = self
+                    .receipts
+                    .check_register(command, self.options.receipt_deadline)
                 {
                     out.emit(LiveEvent::Refused {
                         command,
@@ -586,6 +606,16 @@ impl<W: LiveWire> GptLive<W> {
                 }
                 match self.replies.take(&call) {
                     Ok(_) => {
+                        if let Err(limit_err) =
+                            self.receipts
+                                .register(command, now, self.options.receipt_deadline)
+                        {
+                            out.emit(LiveEvent::Refused {
+                                command,
+                                error: limit_err,
+                            })?;
+                            return Ok(ControlFlow::Continue(()));
+                        }
                         let wire_id = self.ids.wire_id(command);
                         send_typed(
                             out,
@@ -598,7 +628,6 @@ impl<W: LiveWire> GptLive<W> {
                         )?;
                     }
                     Err(unknown) => {
-                        self.receipts.take(command);
                         out.emit(LiveEvent::Refused {
                             command,
                             error: unknown,

@@ -174,16 +174,21 @@ async fn default_gpt_live_policy_survives_four_classes_and_ends_on_unknown() -> 
             .any(|ev| matches!(ev, LiveEvent::Said { text, .. } if text == "still alive"))
     );
 
-    // 2. Unknown error `something_new` ends the session and fails every pending delegation FIRST.
+    // 2. Unknown error `something_new` ends the session, fails BOTH pending
+    // delegations and any pending command receipt FIRST, and initiates client
+    // close (the fake does NOT close on its own).
     let fatal_script = Script::new()
         .expect_open(json!({"upgrade": "websocket", "path": "/v1/live/sessions"}))
         .expect(json!({"type": "session.start"}))
         .send([
             json!({"type": "session.started", "session": {"id": "live_fatal", "model": "gpt-live-1"}}),
-            json!({"type": "session.delegation.created", "delegation": {"id": "dlg_open", "target": "client"}}),
-            json!({"type": "error", "error": {"code": "something_new", "message": "fatal boom", "param": "session"}}),
+            json!({"type": "session.delegation.created", "delegation": {"id": "dlg_open_1", "target": "client"}}),
+            json!({"type": "session.delegation.created", "delegation": {"id": "dlg_open_2", "target": "client"}}),
         ])
-        .close(1000, "");
+        .expect(json!({"type": "response.item.create", "client_event_id": "c-1"}))
+        .send([
+            json!({"type": "error", "error": {"code": "something_new", "message": "fatal boom", "param": "session"}}),
+        ]);
 
     let clock = Clock::new();
     let fake = Fake::start(Protocol::GptLive, fatal_script, &clock).await?;
@@ -195,10 +200,21 @@ async fn default_gpt_live_policy_survives_four_classes_and_ends_on_unknown() -> 
         config.live_socket()?,
     );
     let mut fatal_events = Vec::new();
+    let mut pending_cmd = None;
     loop {
         let turn =
             tokio::time::timeout(Duration::from_secs(5), session.turn(&session_clock)).await??;
         while let Some(ev) = session.event() {
+            if matches!(ev, LiveEvent::ToolCall { ref call, .. } if call == "dlg_open_2")
+                && pending_cmd.is_none()
+            {
+                let ControlFlow::Continue(id) =
+                    session.control(session_clock.now(), LiveControl::Text("pending".into()))?
+                else {
+                    anyhow::bail!("session ended early");
+                };
+                pending_cmd = Some(id);
+            }
             fatal_events.push(ev);
         }
         if matches!(turn, ControlFlow::Break(())) {
@@ -208,7 +224,8 @@ async fn default_gpt_live_policy_survives_four_classes_and_ends_on_unknown() -> 
     session.close(&session_clock).await?;
     fake.finish().await?;
 
-    let failed_pos = fatal_events.iter().position(|ev| {
+    let expected_pending = pending_cmd.ok_or_else(|| anyhow::anyhow!("missing pending_cmd"))?;
+    let failed_pos_1 = fatal_events.iter().position(|ev| {
         matches!(
             ev,
             LiveEvent::DecisionFailed {
@@ -218,7 +235,33 @@ async fn default_gpt_live_policy_survives_four_classes_and_ends_on_unknown() -> 
                     class: ErrorClass::EndsSession,
                     ..
                 },
-            } if d == "dlg_open" && c == "something_new"
+            } if d == "dlg_open_1" && c == "something_new"
+        )
+    });
+    let failed_pos_2 = fatal_events.iter().position(|ev| {
+        matches!(
+            ev,
+            LiveEvent::DecisionFailed {
+                delegation: Some(d),
+                error: LiveError::Provider {
+                    code: Some(c),
+                    class: ErrorClass::EndsSession,
+                    ..
+                },
+            } if d == "dlg_open_2" && c == "something_new"
+        )
+    });
+    let refused_pending_pos = fatal_events.iter().position(|ev| {
+        matches!(
+            ev,
+            LiveEvent::Refused {
+                command,
+                error: LiveError::Provider {
+                    code: Some(c),
+                    class: ErrorClass::EndsSession,
+                    ..
+                },
+            } if *command == expected_pending && c == "something_new"
         )
     });
     let err_pos = fatal_events.iter().position(|ev| {
@@ -233,8 +276,11 @@ async fn default_gpt_live_policy_survives_four_classes_and_ends_on_unknown() -> 
         )
     });
     ensure!(
-        matches!((failed_pos, err_pos), (Some(f), Some(e)) if f < e),
-        "pending delegation must fail before fatal error event: {fatal_events:?}"
+        matches!(
+            (failed_pos_1, failed_pos_2, refused_pending_pos, err_pos),
+            (Some(f1), Some(f2), Some(r), Some(e)) if f1 < f2 && f2 < r && r < e
+        ),
+        "all pending delegations and receipts must fail before fatal error event: {fatal_events:?}"
     );
     Ok(())
 }
@@ -336,5 +382,184 @@ async fn custom_and_strict_error_policies_override_defaults() -> Result<()> {
             ..
         }) if c == "input_audio_rate_limit_exceeded"
     )));
+    Ok(())
+}
+
+#[test]
+fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_calls() -> Result<()> {
+    use rig_core::live::{LiveInput, LiveLane, LiveMachine, LiveOptions, LiveSocket};
+    use rig_core::providers::openai::realtime::Realtime;
+    use rig_core::session::{Input, Machine, Tx};
+
+    // 1. Prefix collision: dlg_1 queued before dlg_10; error naming dlg_10 must
+    // retire ONLY dlg_10, leaving dlg_1 open for its tool result.
+    let mut gpt = GptLive::new(setup());
+    let mut tx = Tx::<LiveSocket, LiveEvent>::default();
+    let _ = gpt.step(
+        Duration::ZERO,
+        Input::Frame(
+            LiveLane::Control,
+            r#"{"type":"session.started","session":{"id":"s","model":"gpt-live-1"}}"#.into(),
+        ),
+        &mut tx,
+    )?;
+    let _ = gpt.step(
+        Duration::ZERO,
+        Input::Frame(
+            LiveLane::Control,
+            r#"{"type":"session.delegation.created","delegation":{"id":"dlg_1","target":"client"}}"#
+                .into(),
+        ),
+        &mut tx,
+    )?;
+    let _ = gpt.step(
+        Duration::ZERO,
+        Input::Frame(
+            LiveLane::Control,
+            r#"{"type":"session.delegation.created","delegation":{"id":"dlg_10","target":"client"}}"#
+                .into(),
+        ),
+        &mut tx,
+    )?;
+    while tx.take().is_some() {}
+    let _ = gpt.step(
+        Duration::ZERO,
+        Input::Frame(
+            LiveLane::Control,
+            r#"{"type":"error","error":{"code":"decision_failed","message":"delegation dlg_10 failed","param":"dlg_10"}}"#
+                .into(),
+        ),
+        &mut tx,
+    )?;
+    let mut failed_ids = Vec::new();
+    while let Some(ev) = tx.take() {
+        if let LiveEvent::DecisionFailed {
+            delegation: Some(id),
+            ..
+        } = ev
+        {
+            failed_ids.push(id);
+        }
+    }
+    ensure!(
+        failed_ids == vec!["dlg_10"],
+        "expected only dlg_10 to fail, got {failed_ids:?}"
+    );
+    // dlg_1 must still accept its ToolResult without UnknownCall refusal.
+    let cid = gpt.next_command_id();
+    let _ = gpt.step(
+        Duration::ZERO,
+        Input::Command(LiveInput::Control(
+            cid,
+            LiveControl::ToolResult {
+                call: "dlg_1".into(),
+                output: "ok".into(),
+            },
+        )),
+        &mut tx,
+    )?;
+    ensure!(
+        tx.take().is_none(),
+        "dlg_1 must remain answerable after dlg_10 failed"
+    );
+
+    // 2. Realtime with strict policy and two unsettled calls (one Waiting, one
+    // Given awaiting reply end) emits DecisionFailed for BOTH before Error.
+    let mut rt = Realtime::<LiveSocket>::new(setup()).with_options(LiveOptions {
+        error_policy: ErrorPolicy::strict(),
+        ..LiveOptions::default()
+    });
+    let mut rtx = Tx::<LiveSocket, LiveEvent>::default();
+    let _ = rt.step(
+        Duration::ZERO,
+        Input::Frame(
+            LiveLane::Control,
+            r#"{"type":"session.created","session":{"id":"rt","model":"gpt-realtime"}}"#.into(),
+        ),
+        &mut rtx,
+    )?;
+    let _ = rt.step(
+        Duration::ZERO,
+        Input::Frame(
+            LiveLane::Control,
+            r#"{"type":"session.updated","session":{"id":"rt","model":"gpt-realtime"}}"#.into(),
+        ),
+        &mut rtx,
+    )?;
+    let _ = rt.step(
+        Duration::ZERO,
+        Input::Frame(
+            LiveLane::Control,
+            r#"{"type":"response.created","response":{"id":"r1"}}"#.into(),
+        ),
+        &mut rtx,
+    )?;
+    let _ = rt.step(
+        Duration::ZERO,
+        Input::Frame(
+            LiveLane::Control,
+            r#"{"type":"response.function_call_arguments.done","response_id":"r1","call_id":"c_given","name":"f","arguments":"{}"}"#.into(),
+        ),
+        &mut rtx,
+    )?;
+    let _ = rt.step(
+        Duration::ZERO,
+        Input::Frame(
+            LiveLane::Control,
+            r#"{"type":"response.function_call_arguments.done","response_id":"r1","call_id":"c_wait","name":"f","arguments":"{}"}"#.into(),
+        ),
+        &mut rtx,
+    )?;
+    // Supply c_given while response r1 is still open -> stays Owed::Given.
+    let rc = rt.next_command_id();
+    let _ = rt.step(
+        Duration::ZERO,
+        Input::Command(LiveInput::Control(
+            rc,
+            LiveControl::ToolResult {
+                call: "c_given".into(),
+                output: "ans".into(),
+            },
+        )),
+        &mut rtx,
+    )?;
+    while rtx.take().is_some() {}
+    let _ = rt.step(
+        Duration::ZERO,
+        Input::Frame(
+            LiveLane::Control,
+            r#"{"type":"error","error":{"code":"fatal_rt","message":"boom"}}"#.into(),
+        ),
+        &mut rtx,
+    )?;
+    let mut rt_events = Vec::new();
+    while let Some(ev) = rtx.take() {
+        rt_events.push(ev);
+    }
+    let pos_given = rt_events.iter().position(|ev| {
+        matches!(
+            ev,
+            LiveEvent::DecisionFailed {
+                delegation: Some(d),
+                ..
+            } if d == "c_given"
+        )
+    });
+    let pos_wait = rt_events.iter().position(|ev| {
+        matches!(
+            ev,
+            LiveEvent::DecisionFailed {
+                delegation: Some(d),
+                ..
+            } if d == "c_wait"
+        )
+    });
+    let pos_err = rt_events
+        .iter()
+        .position(|ev| matches!(ev, LiveEvent::Error(LiveError::Provider { .. })));
+    ensure!(
+        matches!((pos_given, pos_wait, pos_err), (Some(g), Some(w), Some(e)) if g < e && w < e),
+        "Realtime must fail both Given and Waiting calls before fatal Error: {rt_events:?}"
+    );
     Ok(())
 }

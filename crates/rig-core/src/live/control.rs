@@ -19,7 +19,8 @@ pub struct CommandId(NonZeroU64);
 
 impl CommandId {
     /// Wrap a non-zero command sequence number.
-    pub(crate) const fn new(raw: NonZeroU64) -> Self {
+    #[must_use]
+    pub const fn new(raw: NonZeroU64) -> Self {
         Self(raw)
     }
 
@@ -57,9 +58,13 @@ impl CommandIds {
     }
 
     pub(crate) fn next(&self) -> CommandId {
-        let raw = self.next.fetch_add(1, Ordering::Relaxed);
-        // Starts at 1; wrapping past u64::MAX falls back to 1 instead of 0.
-        let non_zero = NonZeroU64::new(raw).unwrap_or(NonZeroU64::MIN);
+        let raw = self
+            .next
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                cur.checked_add(1)
+            })
+            .unwrap_or(u64::MAX);
+        let non_zero = NonZeroU64::new(raw).unwrap_or(NonZeroU64::MAX);
         CommandId::new(non_zero)
     }
 
@@ -72,9 +77,15 @@ impl CommandIds {
     }
 }
 
-/// Parse a `"{prefix}-{n}"` wire identifier back into a [`CommandId`].
+/// Parse a canonical `"{prefix}-{n}"` wire identifier back into a [`CommandId`].
+/// Rejects leading zeros, signs, and non-digit characters.
 pub(crate) fn parse_prefixed_wire_id(prefix: &str, wire: &str) -> Option<CommandId> {
     let rest = wire.strip_prefix(prefix)?.strip_prefix('-')?;
+    let bytes = rest.as_bytes();
+    let first = *bytes.first()?;
+    if !first.is_ascii_digit() || first == b'0' || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
     let raw = rest.parse::<u64>().ok()?;
     NonZeroU64::new(raw).map(CommandId::new)
 }
@@ -118,16 +129,42 @@ impl Receipts {
         }
     }
 
-    /// Record a command waiting for a provider receipt. Fails with
-    /// [`LiveError::TooManyPendingCommands`] once the table is full.
+    /// Check whether `command` can be registered without mutating state.
+    pub(crate) fn check_register(
+        &self,
+        command: CommandId,
+        deadline: Option<Duration>,
+    ) -> Result<(), LiveError> {
+        if self.pending.iter().any(|entry| entry.command == command) {
+            return Err(LiveError::Unsupported("duplicate pending command id"));
+        }
+        if self.pending.len() >= self.limit
+            && (deadline.is_some() || !self.pending.iter().any(|entry| entry.due.is_none()))
+        {
+            return Err(LiveError::TooManyPendingCommands { limit: self.limit });
+        }
+        Ok(())
+    }
+
+    /// Record a command waiting for a provider receipt.
+    ///
+    /// Rejects duplicate in-flight command ids. When a finite `deadline` is
+    /// set and the table is full, fails with [`LiveError::TooManyPendingCommands`].
+    /// When `deadline` is `None` and the table is full, evicts the oldest
+    /// untimed entry so long sessions whose peer omits an acknowledgment cannot
+    /// wedge permanently while memory stays bounded.
     pub(crate) fn register(
         &mut self,
         command: CommandId,
         now: Duration,
         deadline: Option<Duration>,
     ) -> Result<(), LiveError> {
-        if self.pending.len() >= self.limit {
-            return Err(LiveError::TooManyPendingCommands { limit: self.limit });
+        self.check_register(command, deadline)?;
+        if self.pending.len() >= self.limit
+            && deadline.is_none()
+            && let Some(pos) = self.pending.iter().position(|entry| entry.due.is_none())
+        {
+            self.pending.remove(pos);
         }
         let due = deadline.map(|timeout| now.saturating_add(timeout));
         self.pending.push_back(PendingReceipt { command, due });
@@ -145,6 +182,12 @@ impl Receipts {
         };
         self.pending.remove(pos);
         true
+    }
+
+    /// Drain all remaining pending command ids in FIFO order (used on fatal
+    /// session termination so callers waiting on receipts get a terminal event).
+    pub(crate) fn drain_all(&mut self) -> Vec<CommandId> {
+        self.pending.drain(..).map(|entry| entry.command).collect()
     }
 
     /// Earliest receipt timeout among pending commands, if any.
@@ -338,6 +381,12 @@ pub struct RawFrame {
 }
 
 /// Per-session options shared across live voice machines.
+///
+/// Providers apply the options supported by their wire protocol: `raw_events`
+/// applies to all JSON live wires; `error_policy` applies to OpenAI GPT Live
+/// and Realtime; `receipt_deadline` applies to wires that correlate commands
+/// with `client_event_id` receipts (currently OpenAI GPT Live). A deadline of
+/// `Some(Duration::ZERO)` becomes due immediately on the next eligible tick.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LiveOptions {
     /// Emit unrecognized provider JSON frames as [`super::LiveEvent::Raw`].

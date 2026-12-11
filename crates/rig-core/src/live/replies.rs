@@ -401,44 +401,90 @@ impl Replies {
         })
     }
 
-    /// Retire every call still waiting for a result and return their ids in
-    /// order so a fatal session error can fail pending delegations first.
-    pub(crate) fn drain_waiting_calls(&mut self) -> Vec<String> {
-        let mut waiting = Vec::new();
+    /// Retire every call that has not yet been sent (`Waiting` or `Given`) and
+    /// return their ids in order so a fatal session error can fail every
+    /// unsettled delegation before closing.
+    pub(crate) fn drain_unsettled_calls(&mut self) -> Vec<String> {
+        let mut unsettled = Vec::new();
         for reply in &mut self.kept {
             for call in &mut reply.calls {
-                if matches!(call.answer, Owed::Waiting) {
+                if matches!(call.answer, Owed::Waiting | Owed::Given(_)) {
                     call.answer = Owed::Done;
-                    waiting.push(call.id.clone());
+                    unsettled.push(call.id.clone());
                 }
             }
         }
-        waiting
+        unsettled
     }
 
-    /// Retire the first waiting call whose id appears in `text`, returning its
-    /// id (used when a `decision_failed` error names a delegation in its
-    /// message or parameter).
-    pub(crate) fn fail_waiting_call_named_in(&mut self, text: &str) -> Option<String> {
-        if text.is_empty() {
-            return None;
-        }
-        for reply in &mut self.kept {
-            for call in &mut reply.calls {
-                if matches!(call.answer, Owed::Waiting)
-                    && !call.id.is_empty()
-                    && text.contains(&call.id)
-                {
-                    call.answer = Owed::Done;
-                    return Some(call.id.clone());
+    /// Retire the waiting call named by a `decision_failed` error: first by
+    /// exact equality against `param`, else by an unambiguous token-bounded
+    /// match inside `message`. Returns `None` if no call matches or if
+    /// multiple distinct calls match in free text.
+    pub(crate) fn fail_waiting_call_named(
+        &mut self,
+        param: Option<&str>,
+        message: &str,
+    ) -> Option<String> {
+        if let Some(param) = param.filter(|p| !p.is_empty()) {
+            for reply in &mut self.kept {
+                for call in &mut reply.calls {
+                    if matches!(call.answer, Owed::Waiting) && call.id == param {
+                        call.answer = Owed::Done;
+                        return Some(call.id.clone());
+                    }
                 }
             }
         }
-        None
+        if message.is_empty() {
+            return None;
+        }
+        let mut matched: Option<(usize, usize)> = None;
+        for (r_idx, reply) in self.kept.iter().enumerate() {
+            for (c_idx, call) in reply.calls.iter().enumerate() {
+                if matches!(call.answer, Owed::Waiting)
+                    && !call.id.is_empty()
+                    && contains_token(message, &call.id)
+                {
+                    if matched.is_some() {
+                        return None;
+                    }
+                    matched = Some((r_idx, c_idx));
+                }
+            }
+        }
+        let (r_idx, c_idx) = matched?;
+        let call = self.kept.get_mut(r_idx)?.calls.get_mut(c_idx)?;
+        call.answer = Owed::Done;
+        Some(call.id.clone())
     }
 
     /// How many chunks of audio were held back.
     pub(crate) fn held(&self) -> u64 {
         self.held
     }
+}
+
+fn is_id_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+fn contains_token(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0;
+    while let Some(rel) = haystack.get(start..).and_then(|s| s.find(needle)) {
+        let pos = start.saturating_add(rel);
+        let before_ok = pos == 0
+            || bytes
+                .get(pos.saturating_sub(1))
+                .is_none_or(|&b| !is_id_byte(b));
+        let end = pos.saturating_add(nlen);
+        let after_ok = end >= bytes.len() || bytes.get(end).is_none_or(|&b| !is_id_byte(b));
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos.saturating_add(1);
+    }
+    false
 }

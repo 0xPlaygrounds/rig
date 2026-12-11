@@ -6,11 +6,9 @@
 
 use std::sync::Arc;
 
-use serde::Deserialize;
 use serde_json::Value;
 
 use super::control::{CommandId, parse_prefixed_wire_id};
-use super::json::OptStr;
 use super::{LiveEvent, LiveLane, LiveWire};
 use crate::error::ProviderError;
 use crate::session::SessionTap;
@@ -99,14 +97,6 @@ pub struct ObserverOptions {
     pub observe_audio: bool,
 }
 
-#[derive(Deserialize)]
-struct FrameHead<'a> {
-    #[serde(rename = "type", default, borrow)]
-    kind: OptStr<'a>,
-    #[serde(default, borrow)]
-    client_event_id: OptStr<'a>,
-}
-
 fn lane_name(lane: LiveLane) -> &'static str {
     match lane {
         LiveLane::Control => "control",
@@ -114,7 +104,13 @@ fn lane_name(lane: LiveLane) -> &'static str {
     }
 }
 
-fn is_audio_frame_kind(kind: &str) -> bool {
+struct FrameClass {
+    is_audio: bool,
+    is_startup: bool,
+    command: Option<CommandId>,
+}
+
+fn is_openai_audio_kind(kind: &str) -> bool {
     matches!(
         kind,
         "session.input_audio.append"
@@ -125,19 +121,56 @@ fn is_audio_frame_kind(kind: &str) -> bool {
     )
 }
 
-fn is_gemini_audio_frame(frame: &str) -> bool {
-    frame.contains("\"realtimeInput\"")
-        || frame.contains("\"inlineData\"")
-        || frame.contains("\"inline_data\"")
+fn is_gemini_audio_object(map: &serde_json::Map<String, Value>) -> bool {
+    let realtime_audio = map
+        .get("realtimeInput")
+        .and_then(Value::as_object)
+        .is_some_and(|ri| {
+            ri.contains_key("audio")
+                || ri.contains_key("mediaChunks")
+                || ri.contains_key("media_chunks")
+        });
+    if realtime_audio {
+        return true;
+    }
+    map.get("serverContent")
+        .and_then(|sc| sc.get("modelTurn"))
+        .and_then(|mt| mt.get("parts"))
+        .and_then(Value::as_array)
+        .is_some_and(|parts| {
+            parts.iter().any(|part| {
+                part.as_object().is_some_and(|obj| {
+                    obj.contains_key("inlineData") || obj.contains_key("inline_data")
+                })
+            })
+        })
 }
 
-fn is_audio_frame(kind: &str, frame: &str) -> bool {
-    is_audio_frame_kind(kind) || (kind.is_empty() && is_gemini_audio_frame(frame))
-}
-
-fn is_startup_frame(kind: &str, frame: &str) -> bool {
-    matches!(kind, "session.start" | "session.update")
-        || (kind.is_empty() && frame.trim_start().starts_with("{\"setup\""))
+/// Structurally classify a JSON wire frame. Unparseable or non-object frames
+/// fail closed (`is_audio = true`) so truncated audio frames never leak when
+/// `observe_audio` is `false`.
+fn classify_frame(prefix: &str, frame: &str) -> FrameClass {
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(frame) else {
+        return FrameClass {
+            is_audio: true,
+            is_startup: false,
+            command: None,
+        };
+    };
+    let kind = map.get("type").and_then(Value::as_str);
+    let is_audio = kind.is_some_and(is_openai_audio_kind) || is_gemini_audio_object(&map);
+    let is_startup = !is_audio
+        && (matches!(kind, Some("session.start" | "session.update"))
+            || (kind.is_none() && map.contains_key("setup")));
+    let command = map
+        .get("client_event_id")
+        .and_then(Value::as_str)
+        .and_then(|wire| parse_prefixed_wire_id(prefix, wire));
+    FrameClass {
+        is_audio,
+        is_startup,
+        command,
+    }
 }
 
 fn scrubbed_error_detail(error: &ProviderError) -> String {
@@ -220,23 +253,18 @@ impl<W: LiveWire> SessionTap<W, LiveEvent> for LiveTap {
 
     fn prepare_send(&mut self, lane: LiveLane, frame: &String) {
         self.pending_send = None;
-        let head = serde_json::from_str::<FrameHead<'_>>(frame).ok();
-        let kind = head.as_ref().map_or("", |h| h.kind.as_str());
-        if !self.saw_startup_frame && lane == LiveLane::Control && is_startup_frame(kind, frame) {
+        let class = classify_frame(self.prefix, frame);
+        if !self.options.observe_audio && class.is_audio {
+            return;
+        }
+        if !self.saw_startup_frame && lane == LiveLane::Control && class.is_startup {
             self.pending_send = Some(PendingSend::Startup(frame.clone()));
             return;
         }
-        if !self.options.observe_audio && (lane == LiveLane::Audio || is_audio_frame(kind, frame)) {
-            return;
-        }
-        let command = head
-            .as_ref()
-            .and_then(|h| h.client_event_id.as_option())
-            .and_then(|wire| parse_prefixed_wire_id(self.prefix, wire));
         self.pending_send = Some(PendingSend::Frame {
             lane: lane_name(lane),
             frame: frame.clone(),
-            command,
+            command: class.command,
         });
     }
 
@@ -268,33 +296,38 @@ impl<W: LiveWire> SessionTap<W, LiveEvent> for LiveTap {
     }
 
     fn on_received(&mut self, frame: &String) {
-        let head = serde_json::from_str::<FrameHead<'_>>(frame).ok();
-        let kind = head.as_ref().map_or("", |h| h.kind.as_str());
-        if !self.options.observe_audio && is_audio_frame(kind, frame) {
+        let class = classify_frame(self.prefix, frame);
+        if !self.options.observe_audio && class.is_audio {
             return;
         }
         self.observer.observe(LinkObservation::Received { frame });
     }
 
     fn on_event(&mut self, event: &LiveEvent) {
-        if matches!(event, LiveEvent::Ready { .. }) {
-            self.phase = StartupPhase::Ready;
-            self.settle(StartupOutcome::Ready);
-        } else if !self.startup_settled
-            && let LiveEvent::Error(super::LiveError::Provider {
-                class: super::ErrorClass::EndsSession,
-                code,
-                ..
-            }) = event
-        {
-            let detail = match code.as_deref() {
-                Some(code) => format!("provider error ({code})"),
-                None => "provider error".to_owned(),
-            };
-            self.settle(StartupOutcome::Failed {
-                phase: self.phase,
-                detail,
-            });
+        match event {
+            LiveEvent::Ready { .. } => {
+                self.phase = StartupPhase::Ready;
+                self.settle(StartupOutcome::Ready);
+            }
+            LiveEvent::Error(err) | LiveEvent::Refused { error: err, .. }
+                if !self.startup_settled =>
+            {
+                let detail = match err {
+                    super::LiveError::Provider {
+                        class: super::ErrorClass::EndsSession,
+                        ..
+                    } => Some("provider error"),
+                    super::LiveError::Closed { .. } => Some("provider closed"),
+                    _ => None,
+                };
+                if let Some(detail) = detail {
+                    self.settle(StartupOutcome::Failed {
+                        phase: self.phase,
+                        detail: detail.to_owned(),
+                    });
+                }
+            }
+            _ => {}
         }
     }
 

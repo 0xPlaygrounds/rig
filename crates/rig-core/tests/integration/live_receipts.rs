@@ -305,8 +305,9 @@ async fn pending_receipts_are_bounded_and_custom_prefix_isolates_wire_ids() -> R
     session.close(&session_clock).await?;
     fake.finish().await?;
 
-    // Pure machine check: filling MAX_PENDING_RECEIPTS refuses the next command with a typed error.
-    let mut machine = GptLive::new(setup());
+    // Pure machine check: filling MAX_PENDING_RECEIPTS with a finite deadline
+    // refuses the next command with a typed error.
+    let mut machine = GptLive::new(setup()).with_receipt_deadline(Some(Duration::from_secs(5)));
     let mut tx = rig_core::session::Tx::<rig_core::live::LiveSocket, LiveEvent>::default();
     let _ = rig_core::session::Machine::step(
         &mut machine,
@@ -318,8 +319,12 @@ async fn pending_receipts_are_bounded_and_custom_prefix_isolates_wire_ids() -> R
         &mut tx,
     )?;
     while tx.take().is_some() {}
+    let mut first_id = None;
     for _ in 0..MAX_PENDING_RECEIPTS {
         let id = rig_core::live::LiveMachine::next_command_id(&machine);
+        if first_id.is_none() {
+            first_id = Some(id);
+        }
         let _ = rig_core::session::Machine::step(
             &mut machine,
             Duration::ZERO,
@@ -349,5 +354,201 @@ async fn pending_receipts_are_bounded_and_custom_prefix_isolates_wire_ids() -> R
                 },
             })
     );
+
+    // Duplicate registration of an already-pending CommandId is rejected.
+    let dup_id = first_id.ok_or_else(|| anyhow::anyhow!("missing first_id"))?;
+    let _ = rig_core::session::Machine::step(
+        &mut machine,
+        Duration::ZERO,
+        rig_core::session::Input::Command(rig_core::live::LiveInput::Control(
+            dup_id,
+            LiveControl::Text("dup".into()),
+        )),
+        &mut tx,
+    )?;
+    ensure!(matches!(
+        tx.take(),
+        Some(LiveEvent::Refused {
+            command,
+            error: LiveError::Unsupported(_),
+        }) if command == dup_id
+    ));
+
+    // With receipt_deadline: None, sending past MAX_PENDING_RECEIPTS evicts the
+    // oldest untimed entry instead of wedging the session permanently.
+    let mut untimed = GptLive::new(setup());
+    let mut untimed_tx = rig_core::session::Tx::<rig_core::live::LiveSocket, LiveEvent>::default();
+    let _ = rig_core::session::Machine::step(
+        &mut untimed,
+        Duration::ZERO,
+        rig_core::session::Input::Frame(
+            rig_core::live::LiveLane::Control,
+            r#"{"type":"session.started","session":{"id":"s","model":"gpt-live-1"}}"#.into(),
+        ),
+        &mut untimed_tx,
+    )?;
+    while untimed_tx.take().is_some() {}
+    for _ in 0..(MAX_PENDING_RECEIPTS + 5) {
+        let id = rig_core::live::LiveMachine::next_command_id(&untimed);
+        let _ = rig_core::session::Machine::step(
+            &mut untimed,
+            Duration::ZERO,
+            rig_core::session::Input::Command(rig_core::live::LiveInput::Control(
+                id,
+                LiveControl::Text("untimed".into()),
+            )),
+            &mut untimed_tx,
+        )?;
+        ensure!(
+            untimed_tx.take().is_none(),
+            "untimed session must not refuse commands after MAX_PENDING_RECEIPTS"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn staggered_receipt_deadlines_rearm_and_noncanonical_ids_never_correlate() -> Result<()> {
+    let script = Script::new()
+        .expect_open(json!({"upgrade": "websocket", "path": "/v1/live/sessions"}))
+        .expect(json!({"type": "session.start"}))
+        .send([json!({
+            "type": "session.started",
+            "session": {"id": "live_stagger", "model": "gpt-live-1"}
+        })])
+        .expect(json!({"type": "response.item.create", "client_event_id": "c-1"}))
+        // Non-canonical and foreign-prefix acks must NOT settle c-1.
+        .send([
+            json!({"type": "response.item.created", "event_id": "e0", "client_event_id": "c-01"}),
+            json!({"type": "response.item.created", "event_id": "e1", "client_event_id": "c-+1"}),
+            json!({"type": "response.item.created", "event_id": "e2", "client_event_id": "sb-1"}),
+            // Error naming an unissued id must NOT emit Refused, only Error.
+            json!({"type": "error", "client_event_id": "c-999", "error": {"code": "content_filter", "message": "unmatched"}}),
+        ])
+        .expect(json!({"type": "response.item.create", "client_event_id": "c-2"}))
+        .expect(json!({"type": "response.item.create", "client_event_id": "c-3"}))
+        .expect(json!({"type": "session.close"}))
+        .send([json!({"type": "session.closed", "reason": "done"})])
+        .close(1000, "");
+
+    let clock = Clock::new();
+    let fake = Fake::start(Protocol::GptLive, script, &clock).await?;
+    let session_clock = FakeClock(clock.clone());
+    let config = OpenAIConfig::new("sk-test").with_base_url(format!("{}/v1", fake.http_url()));
+    let mut session = LinkSession::open(
+        GptLive::new(setup()).with_receipt_deadline(Some(Duration::from_millis(500))),
+        &Sockets::new(TungsteniteClient::new()),
+        config.live_socket()?,
+    );
+
+    let mut ready = false;
+    while !ready {
+        let _ =
+            tokio::time::timeout(Duration::from_secs(5), session.turn(&session_clock)).await??;
+        while let Some(ev) = session.event() {
+            if matches!(ev, LiveEvent::Ready { .. }) {
+                ready = true;
+            }
+        }
+    }
+
+    // Issue 3 commands at t = 0ms, t = 100ms, t = 200ms (due at 500ms, 600ms, 700ms).
+    let ControlFlow::Continue(id1) =
+        session.control(session_clock.now(), LiveControl::Text("one".into()))?
+    else {
+        anyhow::bail!("session ended early");
+    };
+    let mut saw_unmatched_error = false;
+    while !saw_unmatched_error {
+        let _ =
+            tokio::time::timeout(Duration::from_secs(5), session.turn(&session_clock)).await??;
+        while let Some(ev) = session.event() {
+            ensure!(
+                !matches!(ev, LiveEvent::Accepted { .. } | LiveEvent::Refused { .. }),
+                "non-canonical/foreign/unissued ids must never correlate: {ev:?}"
+            );
+            if matches!(
+                ev,
+                LiveEvent::Error(LiveError::Provider {
+                    code: Some(ref c),
+                    command: None,
+                    ..
+                }) if c == "content_filter"
+            ) {
+                saw_unmatched_error = true;
+            }
+        }
+    }
+
+    clock.advance(Duration::from_millis(100));
+    let ControlFlow::Continue(id2) =
+        session.control(session_clock.now(), LiveControl::Text("two".into()))?
+    else {
+        anyhow::bail!("session ended early");
+    };
+    clock.advance(Duration::from_millis(100));
+    let ControlFlow::Continue(id3) =
+        session.control(session_clock.now(), LiveControl::Text("three".into()))?
+    else {
+        anyhow::bail!("session ended early");
+    };
+
+    // Advance to 500ms -> only id1 expires.
+    clock.advance(Duration::from_millis(300));
+    let mut expired = Vec::new();
+    while expired.is_empty() {
+        let _ =
+            tokio::time::timeout(Duration::from_secs(5), session.turn(&session_clock)).await??;
+        while let Some(ev) = session.event() {
+            if let LiveEvent::Error(LiveError::ReceiptTimedOut { command }) = ev {
+                expired.push(command);
+            }
+        }
+    }
+    ensure!(expired == vec![id1], "at 500ms expected [id1]: {expired:?}");
+
+    // Advance to 600ms -> id2 expires (proving timer re-armed).
+    clock.advance(Duration::from_millis(100));
+    while expired.len() < 2 {
+        let _ =
+            tokio::time::timeout(Duration::from_secs(5), session.turn(&session_clock)).await??;
+        while let Some(ev) = session.event() {
+            if let LiveEvent::Error(LiveError::ReceiptTimedOut { command }) = ev {
+                expired.push(command);
+            }
+        }
+    }
+    ensure!(
+        expired == vec![id1, id2],
+        "at 600ms expected [id1, id2]: {expired:?}"
+    );
+
+    // Advance to 700ms -> id3 expires.
+    clock.advance(Duration::from_millis(100));
+    while expired.len() < 3 {
+        let _ =
+            tokio::time::timeout(Duration::from_secs(5), session.turn(&session_clock)).await??;
+        while let Some(ev) = session.event() {
+            if let LiveEvent::Error(LiveError::ReceiptTimedOut { command }) = ev {
+                expired.push(command);
+            }
+        }
+    }
+    ensure!(
+        expired == vec![id1, id2, id3],
+        "at 700ms expected [id1, id2, id3]: {expired:?}"
+    );
+
+    let _ = session.control(session_clock.now(), LiveControl::Close)?;
+    loop {
+        let turn =
+            tokio::time::timeout(Duration::from_secs(5), session.turn(&session_clock)).await??;
+        if matches!(turn, ControlFlow::Break(())) {
+            break;
+        }
+    }
+    session.close(&session_clock).await?;
+    fake.finish().await?;
     Ok(())
 }

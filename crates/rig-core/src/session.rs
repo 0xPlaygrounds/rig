@@ -224,8 +224,12 @@ pub(crate) trait SessionTap<P: Protocol, E>: WasmCompatSend {
 /// occupies a single pointer word on [`LinkSession`].
 struct TapCell<P: Protocol, E>(Box<dyn SessionTap<P, E>>);
 
-/// Heap-allocated decision notes buffer so unobserved `Tx` pays only 1 pointer.
-struct TapNotes(Vec<(&'static str, serde_json::Value)>);
+/// Heap-allocated observation buffer so unobserved `Tx` pays only 1 pointer.
+#[derive(Default)]
+struct TapState {
+    unvisited_events: usize,
+    notes: Vec<(&'static str, serde_json::Value)>,
+}
 
 /// What a step writes: its events for the owner, in order, and what it
 /// sends, per lane.
@@ -235,7 +239,7 @@ pub struct Tx<P: Protocol, E> {
     datagrams: VecDeque<P::Up>,
     close: Closing,
     /// Present only when an observer is installed on the owning session.
-    notes: Option<Box<TapNotes>>,
+    tap_state: Option<Box<TapState>>,
 }
 
 impl<P: Protocol, E> Default for Tx<P, E> {
@@ -245,7 +249,7 @@ impl<P: Protocol, E> Default for Tx<P, E> {
             lanes: Lanes::default(),
             datagrams: VecDeque::new(),
             close: Closing::No,
-            notes: None,
+            tap_state: None,
         }
     }
 }
@@ -254,27 +258,27 @@ impl<P: Protocol, E> Tx<P, E> {
     /// Tell the owner.
     pub fn emit(&mut self, event: E) -> Result<(), ProviderError> {
         self.events.push_back(event);
+        if let Some(state) = self.tap_state.as_deref_mut() {
+            state.unvisited_events = state.unvisited_events.saturating_add(1);
+        }
         Ok(())
     }
 
     /// Record a pure machine-local decision note for an installed observer.
     /// Does nothing when no observer is installed.
-    #[allow(dead_code)]
-    pub(crate) fn note(&mut self, kind: &'static str, detail: serde_json::Value) {
-        if let Some(notes) = self.notes.as_deref_mut() {
-            notes.0.push((kind, detail));
+    pub fn note(&mut self, kind: &'static str, detail: serde_json::Value) {
+        if let Some(state) = self.tap_state.as_deref_mut() {
+            state.notes.push((kind, detail));
         }
-    }
-
-    /// Whether an observer is installed on the owning session.
-    #[allow(dead_code)]
-    pub(crate) fn is_observed(&self) -> bool {
-        self.notes.is_some()
     }
 
     /// The oldest event not taken yet.
     pub fn take(&mut self) -> Option<E> {
-        self.events.pop_front()
+        let taken = self.events.pop_front();
+        if let Some(state) = self.tap_state.as_deref_mut() {
+            state.unvisited_events = state.unvisited_events.min(self.events.len());
+        }
+        taken
     }
 
     /// Send `frame` on `lane`, after everything already queued on that lane.
@@ -594,9 +598,19 @@ impl<M: Machine> LinkSession<M> {
         }
     }
 
-    /// Install an internal edge observation tap.
-    pub(crate) fn with_tap(mut self, tap: Box<dyn SessionTap<M::Link, M::Event>>) -> Self {
-        self.tx.notes = Some(Box::new(TapNotes(Vec::new())));
+    /// Install an internal edge observation tap, synchronized with the
+    /// session's current link phase.
+    pub(crate) fn with_tap(mut self, mut tap: Box<dyn SessionTap<M::Link, M::Event>>) -> Self {
+        match &self.phase {
+            Phase::Live(Stage::Running, Wire::Opening(opening)) => {
+                if opening.accepted {
+                    tap.on_opened();
+                }
+            }
+            Phase::Live(Stage::Running, Wire::Plain(..) | Wire::Full(..)) => tap.on_opened(),
+            Phase::Live(Stage::Over, _) | Phase::Gone(_) => tap.on_session_ended(None),
+        }
+        self.tx.tap_state = Some(Box::new(TapState::default()));
         self.tap = Some(Box::new(TapCell(tap)));
         self
     }
@@ -756,7 +770,6 @@ impl<M: Machine> LinkSession<M> {
             ticks,
             tap,
         } = self;
-        let mut events_before = tx.events.len();
         loop {
             let now = At::of(clock.now());
             let core = Core {
@@ -769,7 +782,7 @@ impl<M: Machine> LinkSession<M> {
             let act = core.advance(now, resume);
             resume = match act {
                 Act::Return(turn) => {
-                    flush_tap_parts(tx, tap.as_deref_mut(), events_before);
+                    flush_tap_parts(tx, tap.as_deref_mut());
                     if let Some(cell) = tap.as_deref_mut() {
                         match &turn {
                             Poll::Ready(Ok(ControlFlow::Break(()))) => {
@@ -782,7 +795,7 @@ impl<M: Machine> LinkSession<M> {
                     return Done::Turn(turn);
                 }
                 Act::Closed(closed) => {
-                    flush_tap_parts(tx, tap.as_deref_mut(), events_before);
+                    flush_tap_parts(tx, tap.as_deref_mut());
                     if let Some(cell) = tap.as_deref_mut() {
                         match &closed {
                             Poll::Ready(Ok(_)) => cell.0.on_session_ended(None),
@@ -865,10 +878,7 @@ impl<M: Machine> LinkSession<M> {
                     Resume::Woken(then)
                 }
             };
-            if tap.is_some() {
-                flush_tap_parts(tx, tap.as_deref_mut(), events_before);
-                events_before = tx.events.len();
-            }
+            flush_tap_parts(tx, tap.as_deref_mut());
         }
     }
 
@@ -921,9 +931,8 @@ impl<M: Machine> LinkSession<M> {
     /// abandoned with the link. A step that fails drops the link. On a
     /// session that ended the machine is not stepped, and the result is `Break`.
     pub fn command(&mut self, now: Duration, command: M::Command) -> Turn {
-        let events_before = self.tx.events.len();
         let turn = self.core().command(At::of(now), command);
-        flush_tap_parts(&mut self.tx, self.tap.as_deref_mut(), events_before);
+        flush_tap_parts(&mut self.tx, self.tap.as_deref_mut());
         if let Some(cell) = self.tap.as_deref_mut() {
             match &turn {
                 Ok(ControlFlow::Break(())) => cell.0.on_session_ended(None),
@@ -1054,21 +1063,20 @@ impl<M: Machine> LinkSession<M> {
     }
 }
 
-fn flush_tap_parts<P: Protocol, E>(
-    tx: &mut Tx<P, E>,
-    tap: Option<&mut TapCell<P, E>>,
-    events_before: usize,
-) {
-    let Some(cell) = tap else {
+fn flush_tap_parts<P: Protocol, E>(tx: &mut Tx<P, E>, tap: Option<&mut TapCell<P, E>>) {
+    let (Some(cell), Some(state)) = (tap, tx.tap_state.as_deref_mut()) else {
         return;
     };
-    for event in tx.events.iter().skip(events_before) {
-        cell.0.on_event(event);
-    }
-    if let Some(notes) = tx.notes.as_deref_mut() {
-        for (kind, detail) in notes.0.drain(..) {
-            cell.0.on_note(kind, &detail);
+    let unvisited = state.unvisited_events;
+    if unvisited > 0 {
+        state.unvisited_events = 0;
+        let start = tx.events.len().saturating_sub(unvisited);
+        for event in tx.events.iter().skip(start) {
+            cell.0.on_event(event);
         }
+    }
+    for (kind, detail) in state.notes.drain(..) {
+        cell.0.on_note(kind, &detail);
     }
 }
 

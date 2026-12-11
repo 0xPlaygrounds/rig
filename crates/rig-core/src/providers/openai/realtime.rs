@@ -382,17 +382,6 @@ pub(super) fn parse_provider_error(error: Option<&RawValue>) -> ParsedProviderEr
     }
 }
 
-fn refused_raw(error: Option<&RawValue>, class: ErrorClass) -> LiveEvent {
-    let parsed = parse_provider_error(error);
-    LiveEvent::Error(LiveError::Provider {
-        code: parsed.code,
-        message: parsed.message,
-        param: parsed.param,
-        command: None,
-        class,
-    })
-}
-
 #[derive(Deserialize)]
 struct RealtimeFrame<'a> {
     #[serde(rename = "type", default, borrow)]
@@ -670,7 +659,22 @@ impl<W: LiveWire> Machine for Realtime<W> {
                     parsed.param.as_deref(),
                     &parsed.message,
                 );
-                out.emit(refused_raw(event.error, class))?;
+                let error = LiveError::Provider {
+                    code: parsed.code,
+                    message: parsed.message,
+                    param: parsed.param,
+                    command: None,
+                    class,
+                };
+                if class == ErrorClass::EndsSession {
+                    for delegation in self.replies.drain_unsettled_calls() {
+                        out.emit(LiveEvent::DecisionFailed {
+                            delegation: Some(delegation),
+                            error: error.clone(),
+                        })?;
+                    }
+                }
+                out.emit(LiveEvent::Error(error))?;
                 if class == ErrorClass::EndsSession {
                     out.close(None);
                 }
