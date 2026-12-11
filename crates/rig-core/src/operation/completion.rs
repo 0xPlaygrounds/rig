@@ -638,6 +638,7 @@ impl ReplyFold {
         self.facts
             .for_model(&origin.provider, &origin.model)?
             .pricing
+            .clone()
     }
 
     /// The next position in the choice.

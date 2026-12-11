@@ -1463,7 +1463,7 @@ fn subscription_and_local_providers_have_no_catalog_cost() {
         assert!(
             crate::catalog::Catalog::builtin()
                 .get_vendor(vendor, model)
-                .and_then(|resolved| resolved.spec.pricing)
+                .and_then(|resolved| resolved.spec.pricing.as_ref())
                 .is_some(),
             "the catalog prices {vendor}"
         );

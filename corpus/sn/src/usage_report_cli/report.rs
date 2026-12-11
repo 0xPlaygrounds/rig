@@ -394,7 +394,7 @@ fn requested(usage: &Usage, model: &str, catalog: &Catalog) -> Row {
             let priced = catalog
                 .resolve(model)
                 .ok()
-                .and_then(|found| found.spec.pricing?.cost(usage));
+                .and_then(|found| found.spec.pricing.as_ref()?.cost(usage));
             (priced.map_or(0.0, |cost| cost.total), true)
         }
     };

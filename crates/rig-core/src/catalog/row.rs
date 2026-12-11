@@ -9,7 +9,8 @@ use super::details::{
     CostDetails, CostTier, Interleaved, Mode, ModelDetails, ProviderOverride, Rates, Tier,
 };
 use super::spec::{
-    CacheSupport, ChatTools, Compat, Modalities, ModelSpec, Pricing, ReasoningSupport, Sampling,
+    AudioPricing, CacheSupport, ChatTools, Compat, Modalities, ModelSpec, Pricing,
+    ReasoningSupport, Sampling, TierPricing, TierRate,
 };
 use crate::completion::{CacheRetention, Effort};
 use crate::json_utils::struct_fields;
@@ -122,7 +123,11 @@ struct Cost {
     #[serde(skip_serializing_if = "Option::is_none")]
     input_audio: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    cache_read_audio: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     output_audio: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_per_minute: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tiers: Option<Vec<CostTier>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -204,8 +209,12 @@ pub(super) enum Pinned {
     CostReasoning,
     #[serde(rename = "cost.input_audio")]
     CostInputAudio,
+    #[serde(rename = "cost.cache_read_audio")]
+    CostCacheReadAudio,
     #[serde(rename = "cost.output_audio")]
     CostOutputAudio,
+    #[serde(rename = "cost.session_per_minute")]
+    CostSessionPerMinute,
     #[serde(rename = "cost.tiers")]
     CostTiers,
     #[serde(rename = "cost.context_over_200k")]
@@ -303,14 +312,73 @@ impl Row {
                 output: spec.max_output_tokens.map(u64::from),
             },
             cost: Cost {
-                input: spec.pricing.map(|pricing| pricing.input),
-                output: spec.pricing.map(|pricing| pricing.output),
-                cache_read: spec.pricing.and_then(|pricing| pricing.cache_read),
-                cache_write: spec.pricing.and_then(|pricing| pricing.cache_write),
+                input: spec
+                    .pricing
+                    .as_ref()
+                    .filter(|pricing| pricing.has_token_rates())
+                    .map(|pricing| pricing.input),
+                output: spec
+                    .pricing
+                    .as_ref()
+                    .filter(|pricing| pricing.has_token_rates())
+                    .map(|pricing| pricing.output),
+                cache_read: spec.pricing.as_ref().and_then(|pricing| pricing.cache_read),
+                cache_write: spec
+                    .pricing
+                    .as_ref()
+                    .and_then(|pricing| pricing.cache_write),
                 reasoning: cost.reasoning,
-                input_audio: cost.input_audio,
-                output_audio: cost.output_audio,
-                tiers: (!cost.tiers.is_empty()).then(|| cost.tiers.clone()),
+                input_audio: cost.input_audio.or_else(|| {
+                    spec.pricing
+                        .as_ref()
+                        .and_then(|pricing| pricing.audio)
+                        .and_then(|audio| audio.input)
+                }),
+                cache_read_audio: cost.cache_read_audio.or_else(|| {
+                    spec.pricing
+                        .as_ref()
+                        .and_then(|pricing| pricing.audio)
+                        .and_then(|audio| audio.cache_read)
+                }),
+                output_audio: cost.output_audio.or_else(|| {
+                    spec.pricing
+                        .as_ref()
+                        .and_then(|pricing| pricing.audio)
+                        .and_then(|audio| audio.output)
+                }),
+                session_per_minute: cost.session_per_minute.or_else(|| {
+                    spec.pricing
+                        .as_ref()
+                        .and_then(|pricing| pricing.session_per_minute)
+                }),
+                tiers: if !cost.tiers.is_empty() {
+                    Some(cost.tiers.clone())
+                } else if cost.context_over_200k.is_some() {
+                    None
+                } else {
+                    spec.pricing
+                        .as_ref()
+                        .and_then(|pricing| pricing.long_context.as_ref())
+                        .map(|schedule| {
+                            let mut tiers = vec![CostTier {
+                                rates: schedule.rates,
+                                tier: Tier {
+                                    kind: "context".to_owned(),
+                                    size: schedule.threshold,
+                                },
+                            }];
+                            for bracket in &schedule.additional {
+                                tiers.push(CostTier {
+                                    rates: bracket.rates,
+                                    tier: Tier {
+                                        kind: "context".to_owned(),
+                                        size: bracket.threshold,
+                                    },
+                                });
+                            }
+                            tiers
+                        })
+                },
                 context_over_200k: cost.context_over_200k,
             },
             knowledge: details.knowledge.clone(),
@@ -325,9 +393,29 @@ impl Row {
                 (false, _) => "active".to_owned(),
             }),
             provider: details.provider.clone(),
-            experimental: (!details.modes.is_empty()).then(|| Experimental {
-                modes: details.modes.clone(),
-            }),
+            experimental: if !details.modes.is_empty() {
+                Some(Experimental {
+                    modes: details.modes.clone(),
+                })
+            } else {
+                let modes: BTreeMap<String, Mode> = spec
+                    .pricing
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|pricing| &pricing.tiers)
+                    .filter_map(|tier| match tier.rate {
+                        TierRate::Rates(rates) => Some((
+                            tier.tier.clone(),
+                            Mode {
+                                cost: Some(rates),
+                                provider: None,
+                            },
+                        )),
+                        TierRate::Factor(_) => None,
+                    })
+                    .collect();
+                (!modes.is_empty()).then_some(Experimental { modes })
+            },
             rig: Facts {
                 format: spec.provider.format(),
                 reasoning_default: reasoning.default_effort(),
@@ -384,7 +472,12 @@ impl Row {
                 cache_write: over.cost.cache_write.or(self.cost.cache_write),
                 reasoning: over.cost.reasoning.or(self.cost.reasoning),
                 input_audio: over.cost.input_audio.or(self.cost.input_audio),
+                cache_read_audio: over.cost.cache_read_audio.or(self.cost.cache_read_audio),
                 output_audio: over.cost.output_audio.or(self.cost.output_audio),
+                session_per_minute: over
+                    .cost
+                    .session_per_minute
+                    .or(self.cost.session_per_minute),
                 tiers: over.cost.tiers.or(self.cost.tiers),
                 context_over_200k: both(
                     self.cost.context_over_200k,
@@ -445,7 +538,9 @@ impl Row {
                 Pinned::CostCacheWrite => self.cost.cache_write = None,
                 Pinned::CostReasoning => self.cost.reasoning = None,
                 Pinned::CostInputAudio => self.cost.input_audio = None,
+                Pinned::CostCacheReadAudio => self.cost.cache_read_audio = None,
                 Pinned::CostOutputAudio => self.cost.output_audio = None,
+                Pinned::CostSessionPerMinute => self.cost.session_per_minute = None,
                 Pinned::CostTiers => self.cost.tiers = None,
                 Pinned::CostContextOver200k => self.cost.context_over_200k = None,
                 Pinned::Knowledge => self.knowledge = None,
@@ -543,7 +638,9 @@ impl Row {
             cost: CostDetails {
                 reasoning: cost.reasoning,
                 input_audio: cost.input_audio,
+                cache_read_audio: cost.cache_read_audio,
                 output_audio: cost.output_audio,
+                session_per_minute: cost.session_per_minute,
                 tiers: cost.tiers.clone().unwrap_or_default(),
                 context_over_200k: cost.context_over_200k,
             },
@@ -602,12 +699,45 @@ impl Row {
     }
 
     fn pricing(&self) -> Option<Pricing> {
-        Some(Pricing {
-            input: self.cost.input?,
-            output: self.cost.output?,
-            cache_read: self.cost.cache_read,
-            cache_write: self.cost.cache_write,
-        })
+        let audio = AudioPricing {
+            input: self.cost.input_audio,
+            cache_read: self.cost.cache_read_audio,
+            output: self.cost.output_audio,
+        };
+        let audio = (!audio.is_empty()).then_some(audio);
+        let session_per_minute = self.cost.session_per_minute;
+        let mut pricing = match (self.cost.input, self.cost.output) {
+            (Some(input), Some(output)) => Pricing::new(input, output),
+            _ if audio.is_some() || session_per_minute.is_some() => Pricing::without_token_rates(),
+            _ => return None,
+        };
+        pricing.cache_read = self.cost.cache_read;
+        pricing.cache_write = self.cost.cache_write;
+        pricing.audio = audio;
+        pricing.session_per_minute = session_per_minute;
+        pricing.long_context = CostDetails {
+            tiers: self.cost.tiers.clone().unwrap_or_default(),
+            context_over_200k: self.cost.context_over_200k,
+            ..CostDetails::default()
+        }
+        .long_context();
+        if let Some(experimental) = &self.experimental {
+            let mut tiers = Vec::new();
+            for (mode_name, mode) in &experimental.modes {
+                let Some(rates) = mode.cost else {
+                    continue;
+                };
+                let tier_name = mode_served_tier(mode_name, mode);
+                if !tiers
+                    .iter()
+                    .any(|existing: &TierPricing| existing.tier.eq_ignore_ascii_case(tier_name))
+                {
+                    tiers.push(TierPricing::rates(tier_name, rates));
+                }
+            }
+            pricing.tiers = tiers;
+        }
+        Some(pricing)
     }
 }
 
@@ -764,6 +894,23 @@ impl Experimental {
     }
 }
 
+/// The served tier name a service mode corresponds to on the wire, falling
+/// back to the mode key when no explicit wire tier field is set.
+fn mode_served_tier<'a>(mode_name: &'a str, mode: &'a Mode) -> &'a str {
+    let body = mode
+        .provider
+        .as_ref()
+        .and_then(|provider| provider.body.as_ref());
+    body.and_then(|body| {
+        body.get("service_tier")
+            .or_else(|| body.pointer("/additionalModelRequestFields/service_tier"))
+            .or_else(|| body.get("speed"))
+            .and_then(serde_json::Value::as_str)
+    })
+    .filter(|tier| !tier.is_empty())
+    .unwrap_or(mode_name)
+}
+
 /// `over` laid over `base`, price by price.
 fn rates(base: Rates, over: Rates) -> Rates {
     Rates {
@@ -773,6 +920,7 @@ fn rates(base: Rates, over: Rates) -> Rates {
         cache_write: over.cache_write.or(base.cache_write),
         reasoning: over.reasoning.or(base.reasoning),
         input_audio: over.input_audio.or(base.input_audio),
+        cache_read_audio: over.cache_read_audio.or(base.cache_read_audio),
         output_audio: over.output_audio.or(base.output_audio),
     }
 }

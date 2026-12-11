@@ -1583,7 +1583,7 @@ fn cache_lifetime_pricing_does_not_apply_to_gateways() {
     let split = json!({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 100});
     let pricing = crate::catalog::Catalog::builtin()
         .get_vendor("anthropic", CLAUDE_OPUS_5_5)
-        .and_then(|resolved| resolved.spec.pricing);
+        .and_then(|resolved| resolved.spec.pricing.as_ref());
     let usage = crate::completion::Usage::new()
         .input_tokens(104)
         .output_tokens(8)
@@ -1592,6 +1592,49 @@ fn cache_lifetime_pricing_does_not_apply_to_gateways() {
     assert_eq!(
         priced(Quirks::gateway(), written(100, split)),
         pricing.and_then(|pricing| pricing.cost(&usage))
+    );
+}
+
+/// Long-context replies bill both uncached input and 5m / 1h cache writes at
+/// the long-context tier's rates (1h writes at 2x the long-context input rate).
+#[test]
+fn anthropic_prices_long_context_cache_lifetimes_at_tier_rates() {
+    let model = "claude-haiku-5-5";
+    let usage = json!({
+        "input_tokens": 50_000,
+        "output_tokens": 10_000,
+        "cache_read_input_tokens": 40_000,
+        "cache_creation_input_tokens": 60_000,
+        "cache_creation": {
+            "ephemeral_5m_input_tokens": 20_000,
+            "ephemeral_1h_input_tokens": 40_000
+        }
+    });
+    // Total input = 50k + 40k + 60k = 150k > 100k threshold:
+    // long-context rates: input=0.5, output=2.5, cache_read=0.05, cache_write=0.625, 1h=1.0
+    let frames = vec![
+        json!({"type": "message_start", "message": {
+            "id": "msg_lc", "type": "message", "role": "assistant",
+            "content": [], "model": model, "stop_reason": null,
+            "usage": usage}}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 10_000}}),
+    ];
+    let Some(cost) = cost_of(Quirks::anthropic(), model, &frames) else {
+        panic!("claude-haiku-5-5 is priced");
+    };
+    assert!(cost.is_complete(), "{cost:?}");
+    let expected_input = 50_000.0 * 0.5 / 1_000_000.0;
+    let expected_output = 10_000.0 * 2.5 / 1_000_000.0;
+    let expected_read = 40_000.0 * 0.05 / 1_000_000.0;
+    let expected_write = (20_000.0 * 0.625 + 40_000.0 * 1.0) / 1_000_000.0;
+    assert!((cost.input.unwrap_or(-1.0) - expected_input).abs() < 1e-12);
+    assert!((cost.output.unwrap_or(-1.0) - expected_output).abs() < 1e-12);
+    assert!((cost.cache_read.unwrap_or(-1.0) - expected_read).abs() < 1e-12);
+    assert!((cost.cache_write.unwrap_or(-1.0) - expected_write).abs() < 1e-12);
+    assert!(
+        (cost.total - (expected_input + expected_output + expected_read + expected_write)).abs()
+            < 1e-12
     );
 }
 

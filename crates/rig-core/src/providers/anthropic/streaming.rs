@@ -590,8 +590,11 @@ impl MessagesDecoder {
             counted.cost = out
                 .catalog_pricing(self.response_model.as_deref())
                 .and_then(|pricing| {
-                    let write = usage.write_cost(&pricing);
-                    pricing.cost_with_cache_write(&counted, write)
+                    let tiered = counted
+                        .input_tokens
+                        .map_or_else(|| pricing.clone(), |input| pricing.for_input_tokens(input));
+                    let write = usage.write_cost(&tiered);
+                    tiered.cost_with_cache_write(&counted, write)
                 });
         }
         Ok(out.end(Finish {

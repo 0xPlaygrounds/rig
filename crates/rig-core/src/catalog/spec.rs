@@ -12,7 +12,7 @@ use crate::completion::{
 };
 use crate::providers::registry::{Format, ProviderId};
 
-use super::details::ModelDetails;
+use super::details::{ModelDetails, Rates};
 
 /// One model's facts: limits, input modalities, the reasoning and caching it
 /// takes, and its prices. [`Catalog`](super::Catalog) builds one per row of
@@ -163,9 +163,241 @@ pub struct CacheSupport {
     pub retention: Vec<CacheRetention>,
 }
 
-/// Prices in USD per million tokens.
+/// Audio token prices in USD per million tokens.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioPricing {
+    /// Uncached audio input tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<f64>,
+    /// Cached audio input tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<f64>,
+    /// Audio output tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<f64>,
+}
+
+impl AudioPricing {
+    /// Empty audio prices (every component unknown).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// These audio prices with `price` for uncached audio input tokens.
+    pub fn with_input(mut self, price: f64) -> Self {
+        self.input = Some(price);
+        self
+    }
+
+    /// These audio prices with `price` for cached audio input tokens.
+    pub fn with_cache_read(mut self, price: f64) -> Self {
+        self.cache_read = Some(price);
+        self
+    }
+
+    /// These audio prices with `price` for audio output tokens.
+    pub fn with_output(mut self, price: f64) -> Self {
+        self.output = Some(price);
+        self
+    }
+
+    /// Whether none of the audio token prices are listed.
+    pub fn is_empty(&self) -> bool {
+        self.input.is_none() && self.cache_read.is_none() && self.output.is_none()
+    }
+
+    fn scale(self, factor: f64) -> Self {
+        Self {
+            input: self.input.map(|rate| rate * factor),
+            cache_read: self.cache_read.map(|rate| rate * factor),
+            output: self.output.map(|rate| rate * factor),
+        }
+    }
+}
+
+/// Audio token counts priced by [`Pricing::audio_cost`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioUsage {
+    /// Uncached audio input tokens.
+    pub input_tokens: u64,
+    /// Cached audio input tokens.
+    pub cached_input_tokens: u64,
+    /// Audio output tokens.
+    pub output_tokens: u64,
+}
+
+impl AudioUsage {
+    /// Zero audio tokens.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set uncached audio input tokens.
+    pub fn input_tokens(mut self, tokens: u64) -> Self {
+        self.input_tokens = tokens;
+        self
+    }
+
+    /// Set cached audio input tokens.
+    pub fn cached_input_tokens(mut self, tokens: u64) -> Self {
+        self.cached_input_tokens = tokens;
+        self
+    }
+
+    /// Set audio output tokens.
+    pub fn output_tokens(mut self, tokens: u64) -> Self {
+        self.output_tokens = tokens;
+        self
+    }
+}
+
+/// One additional long-context threshold bracket in [`LongContext`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContextBracket {
+    /// Input token count strictly above which [`Self::rates`] apply.
+    pub threshold: u64,
+    /// Per-million-token replacement rates above [`Self::threshold`].
+    pub rates: Rates,
+}
+
+/// Long-context prices that apply once a request's input tokens exceed
+/// [`Self::threshold`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LongContext {
+    /// Input token count strictly above which [`Self::rates`] apply.
+    pub threshold: u64,
+    /// Per-million-token replacement rates above [`Self::threshold`].
+    pub rates: Rates,
+    /// Higher context brackets, when a model defines more than one threshold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional: Vec<ContextBracket>,
+}
+
+impl LongContext {
+    /// A single-threshold long-context schedule (`input_tokens > threshold`).
+    pub fn new(threshold: u64, rates: Rates) -> Self {
+        Self {
+            threshold,
+            rates,
+            additional: Vec::new(),
+        }
+    }
+
+    /// Add another threshold bracket to this schedule.
+    pub fn with_bracket(mut self, threshold: u64, rates: Rates) -> Self {
+        self.additional.push(ContextBracket { threshold, rates });
+        self
+    }
+
+    /// The replacement rates that apply to a request of `input_tokens`, or
+    /// `None` when `input_tokens` stays at or below every threshold.
+    pub fn rates_for(&self, input_tokens: u64) -> Option<Rates> {
+        let mut best: Option<(u64, Rates)> =
+            (input_tokens > self.threshold).then_some((self.threshold, self.rates));
+        for bracket in &self.additional {
+            if input_tokens > bracket.threshold
+                && best.is_none_or(|(size, _)| bracket.threshold >= size)
+            {
+                best = Some((bracket.threshold, bracket.rates));
+            }
+        }
+        best.map(|(_, rates)| rates)
+    }
+}
+
+/// How a [`TierPricing`] entry prices a provider service tier.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TierRate {
+    /// Multiply every applicable token rate by this finite non-negative factor.
+    Factor(f64),
+    /// Replace token rates with explicit per-million-token prices.
+    Rates(Rates),
+}
+
+/// Pricing for one provider service tier (such as `"priority"` or `"flex"`).
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TierPricing {
+    /// The provider's served tier name (such as `"priority"`, `"flex"`, or `"fast"`).
+    pub tier: String,
+    /// How this tier adjusts the base rates.
+    pub rate: TierRate,
+    /// Optional long-context schedule specific to this tier when [`Self::rate`]
+    /// is [`TierRate::Rates`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_context: Option<LongContext>,
+}
+
+impl TierPricing {
+    /// A tier whose token rates are `factor` times the base (or long-context) rates.
+    pub fn factor(tier: impl Into<String>, factor: f64) -> Self {
+        Self {
+            tier: tier.into(),
+            rate: TierRate::Factor(factor),
+            long_context: None,
+        }
+    }
+
+    /// A tier with explicit per-million-token replacement rates.
+    pub fn rates(tier: impl Into<String>, rates: Rates) -> Self {
+        Self {
+            tier: tier.into(),
+            rate: TierRate::Rates(rates),
+            long_context: None,
+        }
+    }
+
+    /// Attach a tier-specific long-context schedule.
+    pub fn with_long_context(mut self, long_context: LongContext) -> Self {
+        self.long_context = Some(long_context);
+        self
+    }
+}
+
+/// Which operation's billing rules apply when pricing token usage.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BilledOperation {
+    /// Standard completion: bills input, cache, and output (when
+    /// [`Pricing::bills_output`] is `true`).
+    #[default]
+    Completion,
+    /// Decisions (`POST .../decisions`): bills input and cache tokens only;
+    /// output tokens are never billed even when reported in [`Usage`].
+    Decisions,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+fn valid_rate(rate: f64) -> bool {
+    rate.is_finite() && rate >= 0.0
+}
+
+fn is_standard_tier(tier: &str) -> bool {
+    tier.eq_ignore_ascii_case("default")
+        || tier.eq_ignore_ascii_case("standard")
+        || tier.eq_ignore_ascii_case("auto")
+}
+
+/// Prices in USD per million tokens, plus optional audio token prices,
+/// service-tier schedules, long-context brackets, and per-minute session
+/// pricing.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pricing {
     /// Uncached input.
     pub input: f64,
@@ -175,6 +407,28 @@ pub struct Pricing {
     pub cache_read: Option<f64>,
     /// Input written to the cache, or `None` when unknown.
     pub cache_write: Option<f64>,
+    /// Audio token prices, when the model bills audio separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<AudioPricing>,
+    /// Per-service-tier price schedules (such as `"priority"` or `"flex"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tiers: Vec<TierPricing>,
+    /// Long-context prices that apply once a request's input exceeds a
+    /// token threshold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_context: Option<LongContext>,
+    /// Active session price in USD per minute, for live voice models billed
+    /// by active duration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_per_minute: Option<f64>,
+    /// Whether output tokens are billed (`true` by default; `false` for
+    /// Decisions-only pricing).
+    #[serde(default = "default_true")]
+    pub bills_output: bool,
+    /// Whether [`Self::input`] and [`Self::output`] hold listed token rates
+    /// (`false` for duration-only or audio-only pricing entries).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    token_rates_listed: bool,
 }
 
 impl Pricing {
@@ -185,7 +439,53 @@ impl Pricing {
             output,
             cache_read: None,
             cache_write: None,
+            audio: None,
+            tiers: Vec::new(),
+            long_context: None,
+            session_per_minute: None,
+            bills_output: true,
+            token_rates_listed: true,
         }
+    }
+
+    /// Pricing for a live voice model billed only by active session minutes
+    /// (with no listed text token rates, so [`Self::cost`] returns `None`).
+    pub fn session(per_minute: f64) -> Self {
+        Self {
+            input: 0.0,
+            output: 0.0,
+            cache_read: None,
+            cache_write: None,
+            audio: None,
+            tiers: Vec::new(),
+            long_context: None,
+            session_per_minute: Some(per_minute),
+            bills_output: true,
+            token_rates_listed: false,
+        }
+    }
+
+    /// Pricing with no text token rates listed, for audio-only or
+    /// duration-only catalog rows.
+    pub(super) fn without_token_rates() -> Self {
+        Self {
+            input: 0.0,
+            output: 0.0,
+            cache_read: None,
+            cache_write: None,
+            audio: None,
+            tiers: Vec::new(),
+            long_context: None,
+            session_per_minute: None,
+            bills_output: true,
+            token_rates_listed: false,
+        }
+    }
+
+    /// Whether [`Self::input`] and [`Self::output`] hold listed text token
+    /// rates. `false` for session-only or audio-only pricing entries.
+    pub fn has_token_rates(&self) -> bool {
+        self.token_rates_listed
     }
 
     /// These prices with `price` for input read from the cache.
@@ -200,25 +500,199 @@ impl Pricing {
         self
     }
 
-    /// What `usage` costs at these prices, or `None` unless it reports both
-    /// its input and output tokens. Uncached input is the input tokens less
-    /// those read from and written to the cache. A cache part with tokens
-    /// but no listed price is `None`, and the cost is then not
-    /// [complete](Cost::is_complete): its `total` leaves that part out. Every
-    /// cache write here is charged at one price; a decoder whose provider
-    /// splits writes by lifetime prices them itself.
-    /// These are standard-tier API list-price estimates, not subscription
-    /// charges or verified invoices, including for custom endpoints. Service
-    /// tiers, long-context tiers and hosted-tool fees are not included.
+    /// These prices with separate audio token prices.
+    pub fn with_audio(mut self, audio: AudioPricing) -> Self {
+        self.audio = (!audio.is_empty()).then_some(audio);
+        self
+    }
+
+    /// These prices with an additional service-tier schedule.
+    pub fn with_tier(mut self, tier: TierPricing) -> Self {
+        self.tiers.push(tier);
+        self
+    }
+
+    /// These prices with `tiers` as its service-tier schedules.
+    pub fn with_tiers(mut self, tiers: impl IntoIterator<Item = TierPricing>) -> Self {
+        self.tiers = tiers.into_iter().collect();
+        self
+    }
+
+    /// These prices with a long-context schedule.
+    pub fn with_long_context(mut self, long_context: LongContext) -> Self {
+        self.long_context = Some(long_context);
+        self
+    }
+
+    /// These prices with a per-active-minute session rate in USD.
+    pub fn with_session_per_minute(mut self, per_minute: f64) -> Self {
+        self.session_per_minute = Some(per_minute);
+        self
+    }
+
+    /// Set whether output tokens are billed (default `true`).
+    pub fn with_bills_output(mut self, bills_output: bool) -> Self {
+        self.bills_output = bills_output;
+        self
+    }
+
+    /// Apply replacement `rates` on top of these prices and clear
+    /// [`Self::long_context`] so the result is flat for that bracket.
+    ///
+    /// Cache rates come directly from `rates` (without inheriting a lower
+    /// tier's cache prices), and audio rates are replaced when listed in
+    /// `rates`.
+    pub fn at(&self, rates: Rates) -> Self {
+        let mut next = self.clone();
+        if let Some(input) = rates.input {
+            next.input = input;
+        }
+        if let Some(output) = rates.output {
+            next.output = output;
+        }
+        if rates.input.is_some() && rates.output.is_some() {
+            next.token_rates_listed = true;
+        }
+        next.cache_read = rates.cache_read;
+        next.cache_write = rates.cache_write;
+        let audio = AudioPricing {
+            input: rates.input_audio,
+            cache_read: rates.cache_read_audio,
+            output: rates.output_audio,
+        };
+        if !audio.is_empty() {
+            next.audio = Some(audio);
+        }
+        next.long_context = None;
+        next
+    }
+
+    /// The flat prices that apply to a request of `input_tokens`, applying
+    /// [`Self::long_context`] when `input_tokens` exceeds its threshold.
+    pub fn for_input_tokens(&self, input_tokens: u64) -> Self {
+        match self
+            .long_context
+            .as_ref()
+            .and_then(|schedule| schedule.rates_for(input_tokens))
+        {
+            Some(rates) => self.at(rates),
+            None => {
+                let mut flat = self.clone();
+                flat.long_context = None;
+                flat
+            }
+        }
+    }
+
+    /// What `usage` costs at these prices for a standard-tier completion
+    /// (applying [`Self::long_context`] when `usage.input_tokens` exceeds its
+    /// threshold), or `None` when token rates are unlisted or required token
+    /// counts are absent.
+    ///
+    /// Uncached input is the input tokens less those read from and written to
+    /// the cache. A cache part with tokens but no listed price is `None`, and
+    /// the cost is then not [complete](Cost::is_complete): its `total` leaves
+    /// that part out. Every cache write here is charged at one price; a
+    /// decoder whose provider splits writes by lifetime prices them itself.
+    /// These are API list-price estimates, not subscription charges or
+    /// verified invoices, including for custom endpoints.
     pub fn cost(&self, usage: &Usage) -> Option<Cost> {
+        self.cost_for(usage, BilledOperation::Completion, None)
+    }
+
+    /// What `usage` costs for `operation` at `served_tier`, applying
+    /// [`Self::long_context`] and [`Self::tiers`].
+    ///
+    /// - [`BilledOperation::Decisions`] (or [`Self::bills_output`] == `false`)
+    ///   bills input and cache tokens only; output tokens cost `0.0` and
+    ///   `usage.output_tokens` is not required.
+    /// - `served_tier` `None` or `"default"` / `"standard"` / `"auto"` uses
+    ///   the base (or long-context) schedule unless a matching tier entry is
+    ///   explicitly listed. Any other tier name not listed in [`Self::tiers`]
+    ///   returns `None` so an unpriced tier is never billed at the wrong rate.
+    /// - Returns `None` when text token rates are not listed (for example on a
+    ///   session-only live model).
+    pub fn cost_for(
+        &self,
+        usage: &Usage,
+        operation: BilledOperation,
+        served_tier: Option<&str>,
+    ) -> Option<Cost> {
+        if !self.token_rates_listed {
+            return None;
+        }
+        let input = usage.input_tokens?;
+        let bills_output = self.bills_output && matches!(operation, BilledOperation::Completion);
+        let output = if bills_output {
+            usage.output_tokens?
+        } else {
+            0
+        };
+        let resolved = self.resolve_token_rates(input, served_tier, bills_output)?;
         let written = usage.cache_creation_input_tokens.unwrap_or(0);
         let write_cost = match written {
             0 => Some(0.0),
-            tokens => self
+            tokens => resolved
                 .cache_write
+                .filter(|rate| valid_rate(*rate))
                 .map(|rate| tokens as f64 * rate / 1_000_000.0),
         };
-        self.cost_with_cache_write(usage, write_cost)
+        resolved.price_tokens(input, output, usage, write_cost)
+    }
+
+    /// What audio token `usage` costs at [`Self::audio`] rates, or `None` when
+    /// audio prices are unlisted or any non-zero audio token component has no
+    /// listed rate.
+    pub fn audio_cost(&self, usage: &AudioUsage) -> Option<Cost> {
+        self.audio_cost_for(usage, None)
+    }
+
+    /// What audio token `usage` costs at `served_tier`, or `None` when audio
+    /// prices are unlisted, the tier is unknown, or any non-zero audio token
+    /// component has no listed rate.
+    pub fn audio_cost_for(&self, usage: &AudioUsage, served_tier: Option<&str>) -> Option<Cost> {
+        let base_audio = self.audio?;
+        let audio = match served_tier {
+            None => base_audio,
+            Some(tier) => match self
+                .tiers
+                .iter()
+                .find(|entry| entry.tier.eq_ignore_ascii_case(tier))
+            {
+                Some(entry) => match entry.rate {
+                    TierRate::Factor(factor) if valid_rate(factor) => base_audio.scale(factor),
+                    TierRate::Factor(_) => return None,
+                    TierRate::Rates(rates) => AudioPricing {
+                        input: rates.input_audio,
+                        cache_read: rates.cache_read_audio,
+                        output: rates.output_audio,
+                    },
+                },
+                None if is_standard_tier(tier) => base_audio,
+                None => return None,
+            },
+        };
+        if audio.is_empty() {
+            return None;
+        }
+        let part = |tokens: u64, rate: Option<f64>| -> Option<f64> {
+            if tokens == 0 {
+                return Some(0.0);
+            }
+            let rate = rate.filter(|rate| valid_rate(*rate))?;
+            Some(tokens as f64 * rate / 1_000_000.0)
+        };
+        let input_usd = part(usage.input_tokens, audio.input)?;
+        let cache_read_usd = part(usage.cached_input_tokens, audio.cache_read)?;
+        let output_usd = part(usage.output_tokens, audio.output)?;
+        Some(Cost::from_parts(input_usd, output_usd, cache_read_usd, 0.0))
+    }
+
+    /// What `active` session duration costs at [`Self::session_per_minute`],
+    /// billed linearly per second, or `None` when no session price is listed.
+    pub fn session_cost(&self, active: std::time::Duration) -> Option<f64> {
+        let per_minute = self.session_per_minute.filter(|rate| valid_rate(*rate))?;
+        Some(active.as_secs_f64() / 60.0 * per_minute)
     }
 
     /// Price the counters with a separately calculated cache-write cost in
@@ -228,8 +702,120 @@ impl Pricing {
         usage: &Usage,
         write_cost: Option<f64>,
     ) -> Option<Cost> {
+        if !self.token_rates_listed {
+            return None;
+        }
         let input = usage.input_tokens?;
-        let output = usage.output_tokens?;
+        let output = if self.bills_output {
+            usage.output_tokens?
+        } else {
+            0
+        };
+        let resolved = self.resolve_token_rates(input, None, self.bills_output)?;
+        resolved.price_tokens(input, output, usage, write_cost)
+    }
+
+    fn resolve_token_rates(
+        &self,
+        input_tokens: u64,
+        served_tier: Option<&str>,
+        bills_output: bool,
+    ) -> Option<ResolvedRates> {
+        let base_lc = self
+            .long_context
+            .as_ref()
+            .and_then(|schedule| schedule.rates_for(input_tokens));
+        let standard = || -> Option<ResolvedRates> {
+            match base_lc {
+                Some(rates) => ResolvedRates::from_override(rates, bills_output),
+                None => ResolvedRates::from_base(self, bills_output),
+            }
+        };
+        let Some(tier) = served_tier else {
+            return standard();
+        };
+        let Some(entry) = self
+            .tiers
+            .iter()
+            .find(|entry| entry.tier.eq_ignore_ascii_case(tier))
+        else {
+            return is_standard_tier(tier).then(standard).flatten();
+        };
+        match entry.rate {
+            TierRate::Factor(factor) => {
+                if !valid_rate(factor) {
+                    return None;
+                }
+                let base = standard()?;
+                Some(base.scale(factor))
+            }
+            TierRate::Rates(rates) => {
+                if base_lc.is_some() {
+                    let tier_lc = entry
+                        .long_context
+                        .as_ref()
+                        .and_then(|schedule| schedule.rates_for(input_tokens))?;
+                    ResolvedRates::from_override(tier_lc, bills_output)
+                } else {
+                    ResolvedRates::from_override(rates, bills_output)
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ResolvedRates {
+    input: f64,
+    output: f64,
+    cache_read: Option<f64>,
+    cache_write: Option<f64>,
+}
+
+impl ResolvedRates {
+    fn from_base(pricing: &Pricing, bills_output: bool) -> Option<Self> {
+        if !valid_rate(pricing.input) || (bills_output && !valid_rate(pricing.output)) {
+            return None;
+        }
+        Some(Self {
+            input: pricing.input,
+            output: if bills_output { pricing.output } else { 0.0 },
+            cache_read: pricing.cache_read,
+            cache_write: pricing.cache_write,
+        })
+    }
+
+    fn from_override(rates: Rates, bills_output: bool) -> Option<Self> {
+        let input = rates.input.filter(|rate| valid_rate(*rate))?;
+        let output = if bills_output {
+            rates.output.filter(|rate| valid_rate(*rate))?
+        } else {
+            0.0
+        };
+        Some(Self {
+            input,
+            output,
+            cache_read: rates.cache_read,
+            cache_write: rates.cache_write,
+        })
+    }
+
+    fn scale(self, factor: f64) -> Self {
+        Self {
+            input: self.input * factor,
+            output: self.output * factor,
+            cache_read: self.cache_read.map(|rate| rate * factor),
+            cache_write: self.cache_write.map(|rate| rate * factor),
+        }
+    }
+
+    fn price_tokens(
+        self,
+        input: u64,
+        output: u64,
+        usage: &Usage,
+        write_cost: Option<f64>,
+    ) -> Option<Cost> {
         let read = usage.cached_input_tokens.unwrap_or(0);
         let written = usage.cache_creation_input_tokens.unwrap_or(0);
         let uncached = input.saturating_sub(read).saturating_sub(written);
@@ -238,7 +824,8 @@ impl Pricing {
         // No tokens cost nothing, whether or not the rate is listed.
         let cache = |tokens: u64, rate: Option<f64>| match (tokens, rate) {
             (0, _) => Some(0.0),
-            (tokens, rate) => rate.map(|rate| price(tokens, rate)),
+            (tokens, Some(rate)) if valid_rate(rate) => Some(price(tokens, rate)),
+            _ => None,
         };
         Some(Cost::priced(
             price(uncached, self.input),
