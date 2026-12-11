@@ -21,6 +21,7 @@ use rig_harness::rig_ecs::spawn::spawn_root;
 use rig_harness::rig_ecs::stage::{
     Admitted, AgentPass, ForAgent, Outcome, PrepareSystems, Settled,
 };
+use rig_harness::rig_ecs::turn::SideCall;
 use rig_tools::process::{Launcher, Process, Spawn};
 use serde_json::{Value, json};
 
@@ -1486,7 +1487,7 @@ fn await_external_issue_gates_run_start_and_restores_before_turn_one() {
         ))
         .id();
     app.finish();
-    let _main = spawn_root(app.world_mut(), AgentId("main".to_owned())).id();
+    let main = spawn_root(app.world_mut(), AgentId("main".to_owned())).id();
 
     app.update();
     assert!(
@@ -1504,13 +1505,49 @@ fn await_external_issue_gates_run_start_and_restores_before_turn_one() {
             .resource::<rig_harness::run::RunStart>()
             .is_over()
     );
-    let mut sections = app.world_mut().query::<&PromptSection>();
-    let has_devlog = sections
-        .iter(app.world())
-        .any(|s| s.tag == PROMPT_TAG && s.text.contains("Paused with WIP."));
+    app.world_mut().spawn(PromptSection::new(
+        PromptSection::ORDER_PROJECT,
+        "project_instructions",
+        "Follow the project's conventions.",
+    ));
+    app.world_mut().spawn(PromptSection::new(
+        PromptSection::ORDER_PROJECT + 10,
+        "skills",
+        "Testing instructions.",
+    ));
+    let prompt = |world: &mut World| {
+        let call = world.spawn((SideCall(main), Admitted)).id();
+        world.run_schedule(AgentPass);
+        world
+            .get::<ModelRequest>(call)
+            .and_then(|request| request.prompt.as_ref())
+            .map(|prompt| prompt.text())
+            .unwrap_or_default()
+    };
+    let first = prompt(app.world_mut());
+    assert!(first.contains("Paused with WIP."), "{first}");
+    let mut sections = app.world_mut().query::<&mut PromptSection>();
+    if let Some(mut devlog) = sections
+        .iter_mut(app.world_mut())
+        .find(|s| s.tag == PROMPT_TAG)
+    {
+        devlog.text = "New handoff with a different WIP commit.".to_owned();
+    }
+    let resumed = prompt(app.world_mut());
     assert!(
-        has_devlog,
-        "<devlog> prompt section must be ready before Turn 1"
+        resumed.contains("New handoff with a different WIP commit."),
+        "{resumed}"
+    );
+    let prefix = first.split_once("<devlog>").map(|(prefix, _)| prefix);
+    assert!(
+        prefix.is_some_and(|prefix| {
+            prefix.contains("<project_instructions>") && prefix.contains("<skills>")
+        }),
+        "{first}"
+    );
+    assert_eq!(
+        prefix,
+        resumed.split_once("<devlog>").map(|(prefix, _)| prefix)
     );
     assert_eq!(
         read_file(&clone2.join("README.md")),
