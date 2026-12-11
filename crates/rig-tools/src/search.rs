@@ -373,25 +373,8 @@ pub fn find(workspace: &dyn Workspace, args: &SearchArgs) -> Result<Found, ToolE
         let path = walked(file);
         if let Some(whole) = &whole
             && !lone_cr(&text)
+            && !whole.is_match(&text)
         {
-            if args.files {
-                if !whole.is_match(&text) {
-                    continue;
-                }
-                found.files.push(FileRead::new(
-                    workspace.canonical(path).to_string_lossy(),
-                    content_hash(text.as_bytes()),
-                ));
-                found.names.push(path.to_path_buf());
-                if found.names.len() == MAX_FILES {
-                    found.stopped = true;
-                    return Ok(found);
-                }
-                continue;
-            }
-            if scan_file_whole(workspace, path, &text, &pattern, whole, &mut found) {
-                return Ok(found);
-            }
             continue;
         }
         let mut lines = text
@@ -442,119 +425,6 @@ pub fn find(workspace: &dyn Workspace, args: &SearchArgs) -> Result<Found, ToolE
         }
     }
     Ok(found)
-}
-
-/// Scans `text` with the multi-line `whole` regex in one pass, extracting each
-/// matching line directly via `memchr` without calling `pattern.find` on
-/// non-matching lines. Falls back to line-by-line scanning from the current
-/// line if a match is empty or spans a newline. Returns `true` when
-/// [`MAX_MATCHES`] is reached.
-fn scan_file_whole(
-    workspace: &dyn Workspace,
-    path: &Path,
-    text: &str,
-    pattern: &Regex,
-    whole: &Regex,
-    found: &mut Found,
-) -> bool {
-    let bytes = text.as_bytes();
-    let mut recorded_file = false;
-    let mut command_shown = false;
-    let mut next_line_start = 0usize;
-    let mut counted_up_to = 0usize;
-    let mut line_number = 0usize;
-
-    let record_hit = |found: &mut Found,
-                      recorded_file: &mut bool,
-                      command_shown: &mut bool,
-                      number: usize,
-                      line: &str,
-                      span: std::ops::Range<usize>|
-     -> bool {
-        if !*recorded_file {
-            found.files.push(FileRead::new(
-                workspace.canonical(path).to_string_lossy(),
-                content_hash(bytes),
-            ));
-            *recorded_file = true;
-        }
-        let cut = excerpt(line, Some(span), MAX_LINE);
-        let shown = cut.hidden().and_then(|_| {
-            if *command_shown {
-                return None;
-            }
-            *command_shown = true;
-            found.files.last().and_then(|read| shell_path(&read.path))
-        });
-        let source = shown.as_deref().map(|path| Source {
-            path,
-            line: number + 1,
-        });
-        found.hits.push(Hit {
-            path: path.to_path_buf(),
-            line: number + 1,
-            text: format!("{}{}", cut.kept(), cut.mark("the match", source)),
-        });
-        if found.hits.len() == MAX_MATCHES {
-            found.stopped = true;
-            return true;
-        }
-        false
-    };
-
-    for m in whole.find_iter(text) {
-        if m.start() < next_line_start {
-            continue;
-        }
-        let line_start = bytes
-            .get(..m.start())
-            .and_then(|head| memchr::memrchr(b'\n', head))
-            .map_or(0, |nl| nl + 1);
-        line_number += bytes
-            .get(counted_up_to..line_start)
-            .map_or(0, |gap| memchr::memchr_iter(b'\n', gap).count());
-        counted_up_to = line_start;
-        if m.is_empty() || memchr::memchr(b'\n', m.as_str().as_bytes()).is_some() {
-            // An empty or cross-line match could affect subsequent lines; finish
-            // from `line_start` with the exact line-by-line scanner.
-            let tail = text.get(line_start..).unwrap_or_default();
-            for (offset, line) in tail.lines().enumerate() {
-                if let Some(hit) = pattern.find(line)
-                    && record_hit(
-                        found,
-                        &mut recorded_file,
-                        &mut command_shown,
-                        line_number + offset,
-                        line,
-                        hit.range(),
-                    )
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-        let line_end = bytes
-            .get(m.start()..)
-            .and_then(|tail| memchr::memchr(b'\n', tail))
-            .map_or(bytes.len(), |off| m.start() + off);
-        let raw_line = text.get(line_start..line_end).unwrap_or_default();
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if let Some(hit) = pattern.find(line)
-            && record_hit(
-                found,
-                &mut recorded_file,
-                &mut command_shown,
-                line_number,
-                line,
-                hit.range(),
-            )
-        {
-            return true;
-        }
-        next_line_start = line_end.saturating_add(1);
-    }
-    false
 }
 
 /// `pattern` over a whole text, matching it wherever it matches one of its

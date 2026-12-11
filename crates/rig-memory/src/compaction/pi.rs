@@ -82,106 +82,36 @@ fn chars(text: &str) -> u64 {
     if text.is_ascii() {
         return text.len() as u64;
     }
-    let mut count = 0u64;
-    for &byte in text.as_bytes() {
-        if byte < 0x80 || (0xC0..0xF0).contains(&byte) {
-            count += 1;
-        } else if byte >= 0xF0 {
-            count += 2;
-        }
-    }
-    count
+    utf16_len(text.as_bytes())
 }
 
-/// Per-byte UTF-16 code unit contribution of a UTF-8 byte inside a
-/// `serde_json`-escaped string (excluding surrounding quotes).
-const UTF16_JSON_LEN: [u8; 256] = {
-    let mut table = [0u8; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        #[allow(clippy::indexing_slicing)]
-        {
-            table[i] = match i as u8 {
-                b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => 2,
-                0x00..=0x1F => 6,
-                0x20..=0x7F => 1,
-                0x80..=0xBF => 0,
-                0xC0..=0xEF => 1,
-                0xF0..=0xFF => 2,
-            };
+/// UTF-16 code units encoded by valid UTF-8 `bytes`.
+fn utf16_len(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0u64, |acc, &b| {
+        acc + match b {
+            0xF0..=0xFF => 2,
+            0x80..=0xBF => 0,
+            _ => 1,
         }
-        i += 1;
-    }
-    table
-};
-
-/// Exact UTF-16 code unit count of a JSON-escaped string (excluding surrounding
-/// quotes), matching `serde_json::to_string`.
-#[allow(clippy::indexing_slicing)]
-fn json_escaped_utf16_len(text: &str) -> u64 {
-    let bytes = text.as_bytes();
-    let (mut a0, mut a1, mut a2, mut a3) = (0u64, 0u64, 0u64, 0u64);
-    let mut chunks = bytes.chunks_exact(4);
-    for chunk in &mut chunks {
-        if let [b0, b1, b2, b3] = *chunk {
-            a0 += u64::from(UTF16_JSON_LEN[usize::from(b0)]);
-            a1 += u64::from(UTF16_JSON_LEN[usize::from(b1)]);
-            a2 += u64::from(UTF16_JSON_LEN[usize::from(b2)]);
-            a3 += u64::from(UTF16_JSON_LEN[usize::from(b3)]);
-        }
-    }
-    let mut total = a0 + a1 + a2 + a3;
-    for &b in chunks.remainder() {
-        total += u64::from(UTF16_JSON_LEN[usize::from(b)]);
-    }
-    total
-}
-
-/// Exact UTF-16 code unit count of a JSON object map serialized by `serde_json`.
-fn map_utf16_len(map: &serde_json::Map<String, serde_json::Value>) -> u64 {
-    let mut len = 2u64.saturating_add(map.len().saturating_sub(1) as u64);
-    for (key, val) in map {
-        // `"key":val` adds 2 quotes + 1 colon around the escaped key.
-        len = len
-            .saturating_add(3)
-            .saturating_add(json_escaped_utf16_len(key))
-            .saturating_add(json_utf16_len(val));
-    }
-    len
+    })
 }
 
 /// Exact UTF-16 code unit count of `serde_json::to_string(value)` without
 /// allocating a `String`.
-fn json_utf16_len(value: &serde_json::Value) -> u64 {
-    match value {
-        serde_json::Value::Null => 4,
-        serde_json::Value::Bool(true) => 4,
-        serde_json::Value::Bool(false) => 5,
-        serde_json::Value::Number(number) => {
-            struct Counter(u64);
-            impl std::io::Write for Counter {
-                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                    self.0 = self.0.saturating_add(buf.len() as u64);
-                    Ok(buf.len())
-                }
-                fn flush(&mut self) -> std::io::Result<()> {
-                    Ok(())
-                }
-            }
-            let mut counter = Counter(0);
-            let _ = serde_json::to_writer(&mut counter, number);
-            counter.0
+fn json_utf16_len(value: &impl serde::Serialize) -> u64 {
+    struct Counter(u64);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(utf16_len(buf));
+            Ok(buf.len())
         }
-        serde_json::Value::String(text) => 2u64.saturating_add(json_escaped_utf16_len(text)),
-        serde_json::Value::Array(items) => {
-            let mut len = 2u64.saturating_add(items.len().saturating_sub(1) as u64);
-            for item in items {
-                len = len.saturating_add(json_utf16_len(item));
-            }
-            len
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
-        serde_json::Value::Object(map) => map_utf16_len(map),
     }
+    let mut counter = Counter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
 }
 
 /// Characters of tool-result content, an image as [`ESTIMATED_IMAGE_CHARS`].
@@ -228,7 +158,7 @@ fn for_each_message_chars(message: &Message, mut visit: impl FnMut(u64)) {
                     AssistantContent::Text(text) => chars(&text.text),
                     AssistantContent::Reasoning(reasoning) => chars(&reasoning.text),
                     AssistantContent::ToolCall(call) => chars(call.function.name.as_str())
-                        .saturating_add(map_utf16_len(&call.function.arguments)),
+                        .saturating_add(json_utf16_len(&call.function.arguments)),
                     _ => 0,
                 })
                 .fold(0, u64::saturating_add);

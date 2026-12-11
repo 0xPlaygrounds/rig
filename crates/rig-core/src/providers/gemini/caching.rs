@@ -563,91 +563,34 @@ pub(crate) struct Parsed {
 /// sets a prefix field in both of its spellings, which only the provider
 /// can choose between.
 pub(crate) fn parse(bytes: &[u8]) -> Option<Parsed> {
-    use serde::de::{Deserializer, MapAccess, Visitor};
-
-    struct BodyVisitor;
-
-    impl<'de> Visitor<'de> for BodyVisitor {
-        type Value = Option<Parsed>;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a generateContent JSON object")
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut rest_idx: HashMap<String, usize> = HashMap::new();
-            let mut rest: Vec<(String, Box<RawValue>)> = Vec::new();
-            let mut prefix: [Option<Box<RawValue>>; 3] = [None, None, None];
-            let mut prefix_key: [Option<String>; 3] = [None, None, None];
-            let mut contents: Vec<Box<RawValue>> = Vec::new();
-            let mut has_cached_content = false;
-            let mut invalid = false;
-
-            while let Some(key) = map.next_key::<String>()? {
-                if key == "contents" {
-                    let parsed_contents: Vec<Box<RawValue>> = map.next_value()?;
-                    contents = parsed_contents;
-                } else if let Some(slot) = PREFIX_KEYS
-                    .iter()
-                    .position(|spellings| spellings.contains(&key.as_str()))
-                {
-                    let value: Box<RawValue> = map.next_value()?;
-                    if value.get() != "null" {
-                        if let Some(prev_key) = prefix_key.get(slot).and_then(Option::as_deref) {
-                            if prev_key != key.as_str() {
-                                invalid = true;
-                            }
-                        } else if let Some(slot_key) = prefix_key.get_mut(slot) {
-                            *slot_key = Some(key);
-                        }
-                        if let Some(field) = prefix.get_mut(slot) {
-                            *field = Some(value);
-                        }
-                    } else if prefix_key
-                        .get(slot)
-                        .and_then(Option::as_deref)
-                        .is_some_and(|prev| prev == key.as_str())
-                    {
-                        if let Some(field) = prefix.get_mut(slot) {
-                            *field = None;
-                        }
-                        if let Some(slot_key) = prefix_key.get_mut(slot) {
-                            *slot_key = None;
-                        }
-                    }
-                } else {
-                    let value: Box<RawValue> = map.next_value()?;
-                    if let Some(&at) = rest_idx.get(key.as_str()) {
-                        if let Some((_, existing)) = rest.get_mut(at) {
-                            *existing = value;
-                        }
-                    } else {
-                        let at = rest.len();
-                        rest_idx.insert(key.clone(), at);
-                        rest.push((key, value));
-                    }
-                }
+    // A repeated key keeps its first place and its last value, as `IndexMap::insert` does.
+    let members: IndexMap<String, Box<RawValue>> = serde_json::from_slice(bytes).ok()?;
+    let mut parsed = Parsed {
+        rest: Vec::new(),
+        prefix: [None, None, None],
+        contents: Vec::new(),
+        has_cached_content: false,
+    };
+    for (key, value) in members {
+        if key == "contents" {
+            parsed.contents = serde_json::from_str(value.get()).ok()?;
+        } else if let Some(slot) = PREFIX_KEYS
+            .iter()
+            .position(|spellings| spellings.contains(&key.as_str()))
+        {
+            if value.get() != "null"
+                && let Some(field) = parsed.prefix.get_mut(slot)
+                && field.replace(value).is_some()
+            {
+                return None;
             }
-            if invalid {
-                return Ok(None);
+        } else {
+            if CACHED_CONTENT.contains(&key.as_str()) && value.get() != "null" {
+                parsed.has_cached_content = true;
             }
-            for (key, value) in &rest {
-                if CACHED_CONTENT.contains(&key.as_str()) && value.get() != "null" {
-                    has_cached_content = true;
-                }
-            }
-            Ok(Some(Parsed {
-                rest,
-                prefix,
-                contents,
-                has_cached_content,
-            }))
+            parsed.rest.push((key, value));
         }
     }
-
-    let mut de = serde_json::Deserializer::from_slice(bytes);
-    let parsed = de.deserialize_map(BodyVisitor).ok()??;
-    de.end().ok()?;
     Some(parsed)
 }
 
@@ -731,58 +674,38 @@ fn hash_canonical_and_count_scrubbed(hasher: &mut Sha256, value: &serde_json::Va
             hasher.update(b"{");
             let mut scrubbed_len = 2usize; // `{` + `}`
             let mut scrubbed_entries = 0usize;
-            if map.len() <= 8 {
-                let mut stack: [(&str, &serde_json::Value); 8] =
-                    [("", &serde_json::Value::Null); 8];
-                let mut count = 0usize;
-                for (k, v) in map {
-                    if let Some(slot) = stack.get_mut(count) {
-                        *slot = (k.as_str(), v);
-                        count += 1;
-                    }
+            let mut write_entry = |idx: usize, key: &str, val: &serde_json::Value| {
+                if idx > 0 {
+                    hasher.update(b",");
                 }
-                if let Some(entries) = stack.get_mut(..count) {
-                    if count > 1 {
-                        entries.sort_unstable_by_key(|(a, _)| *a);
+                let mut kc = HashCounter { hasher, len: 0 };
+                let _ = serde_json::to_writer(&mut kc, key);
+                let key_len = kc.len;
+                hasher.update(b":");
+                let val_scrubbed_len = hash_canonical_and_count_scrubbed(hasher, val);
+                if key != "thoughtSignature" {
+                    if scrubbed_entries > 0 {
+                        scrubbed_len += 1;
                     }
-                    for (idx, (key, val)) in entries.iter().enumerate() {
-                        if idx > 0 {
-                            hasher.update(b",");
-                        }
-                        let mut kc = HashCounter { hasher, len: 0 };
-                        let _ = serde_json::to_writer(&mut kc, key);
-                        let key_len = kc.len;
-                        hasher.update(b":");
-                        let val_scrubbed_len = hash_canonical_and_count_scrubbed(hasher, val);
-                        if *key != "thoughtSignature" {
-                            if scrubbed_entries > 0 {
-                                scrubbed_len += 1;
-                            }
-                            scrubbed_len += key_len + 1 + val_scrubbed_len;
-                            scrubbed_entries += 1;
-                        }
-                    }
+                    scrubbed_len += key_len + 1 + val_scrubbed_len;
+                    scrubbed_entries += 1;
+                }
+            };
+            let sorted = map.len() <= 1
+                || map
+                    .keys()
+                    .zip(map.keys().skip(1))
+                    .all(|(left, right)| left <= right);
+            if sorted {
+                for (idx, (key, val)) in map.iter().enumerate() {
+                    write_entry(idx, key, val);
                 }
             } else {
                 let mut entries: Vec<(&str, &serde_json::Value)> =
                     map.iter().map(|(k, v)| (k.as_str(), v)).collect();
                 entries.sort_unstable_by_key(|(a, _)| *a);
-                for (idx, (key, val)) in entries.iter().enumerate() {
-                    if idx > 0 {
-                        hasher.update(b",");
-                    }
-                    let mut kc = HashCounter { hasher, len: 0 };
-                    let _ = serde_json::to_writer(&mut kc, key);
-                    let key_len = kc.len;
-                    hasher.update(b":");
-                    let val_scrubbed_len = hash_canonical_and_count_scrubbed(hasher, val);
-                    if *key != "thoughtSignature" {
-                        if scrubbed_entries > 0 {
-                            scrubbed_len += 1; // `,`
-                        }
-                        scrubbed_len += key_len + 1 + val_scrubbed_len;
-                        scrubbed_entries += 1;
-                    }
+                for (idx, (key, val)) in entries.into_iter().enumerate() {
+                    write_entry(idx, key, val);
                 }
             }
             hasher.update(b"}");
@@ -842,89 +765,28 @@ fn digest(hasher: &mut Sha256, fragment: &str) -> u64 {
 
 /// Whether a content is the user's text: a new user turn, not a tool result.
 pub(crate) fn is_user_text(raw: &RawValue) -> bool {
-    use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
-
-    struct PartFlags {
-        has_text: bool,
-        has_function_response: bool,
+    fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        serde::de::IgnoredAny::deserialize(d).map(|_| true)
     }
-
-    struct PartVisitor;
-    impl<'de> Visitor<'de> for PartVisitor {
-        type Value = PartFlags;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a Gemini part object")
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut flags = PartFlags {
-                has_text: false,
-                has_function_response: false,
-            };
-            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                let _ = map.next_value::<IgnoredAny>()?;
-                if key == "text" {
-                    flags.has_text = true;
-                } else if key == "functionResponse" {
-                    flags.has_function_response = true;
-                }
-            }
-            Ok(flags)
-        }
+    #[derive(Deserialize)]
+    struct Part {
+        #[serde(default, deserialize_with = "present")]
+        text: bool,
+        #[serde(default, rename = "functionResponse", deserialize_with = "present")]
+        function_response: bool,
     }
-
-    impl<'de> Deserialize<'de> for PartFlags {
-        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            deserializer.deserialize_map(PartVisitor)
-        }
-    }
-
-    struct PartsFlags {
-        has_text: bool,
-        has_function_response: bool,
-    }
-
-    struct PartsVisitor;
-    impl<'de> Visitor<'de> for PartsVisitor {
-        type Value = PartsFlags;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a list of Gemini parts")
-        }
-
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            let mut flags = PartsFlags {
-                has_text: false,
-                has_function_response: false,
-            };
-            while let Some(part) = seq.next_element::<PartFlags>()? {
-                flags.has_text |= part.has_text;
-                flags.has_function_response |= part.has_function_response;
-            }
-            Ok(flags)
-        }
-    }
-
-    impl<'de> Deserialize<'de> for PartsFlags {
-        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            deserializer.deserialize_seq(PartsVisitor)
-        }
-    }
-
     #[derive(Deserialize)]
     struct Content<'a> {
         #[serde(borrow)]
         role: Option<Cow<'a, str>>,
         #[serde(default)]
-        parts: Option<PartsFlags>,
+        parts: Option<Vec<Part>>,
     }
-
     serde_json::from_str::<Content<'_>>(raw.get()).is_ok_and(|content| {
         content.role.as_deref() == Some("user")
-            && content
-                .parts
-                .is_some_and(|parts| parts.has_text && !parts.has_function_response)
+            && content.parts.is_some_and(|parts| {
+                parts.iter().any(|p| p.text) && !parts.iter().any(|p| p.function_response)
+            })
     })
 }
 

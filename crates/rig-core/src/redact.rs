@@ -112,41 +112,9 @@ pub struct SecretMatch {
     pub range: Range<usize>,
 }
 
-/// Byte classification table: bit 0 (`1`) marks ASCII token bytes
-/// (`[A-Za-z0-9_-]`); bit 1 (`2`) marks additional bytes kept inside a held
-/// trailing word in [`settled`] (`.`, `+`, `/`).
-#[rustfmt::skip]
-const BYTE_CLASS: [u8; 256] = [
-    // 0x00..0x0f
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    // 0x10..0x1f
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    // 0x20..0x2f: '+' (0x2b), '-' (0x2d), '.' (0x2e), '/' (0x2f)
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 2, 2,
-    // 0x30..0x3f: '0'..='9' (0x30..=0x39)
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0,
-    // 0x40..0x4f: 'A'..='O' (0x41..=0x4f)
-    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    // 0x50..0x5f: 'P'..='Z' (0x50..=0x5a), '_' (0x5f)
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1,
-    // 0x60..0x6f: 'a'..='o' (0x61..=0x6f)
-    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    // 0x70..0x7f: 'p'..='z' (0x70..=0x7a)
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0,
-    // 0x80..0xff
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
-
 #[inline]
 fn is_word_keep_byte(byte: u8) -> bool {
-    BYTE_CLASS.get(usize::from(byte)).copied().unwrap_or(0) != 0
+    is_token_byte(byte) || matches!(byte, b'.' | b'+' | b'/')
 }
 
 /// Every secret in `input`, in order and not overlapping.
@@ -1183,7 +1151,7 @@ fn may_be_secret(token: &[u8]) -> bool {
 /// Whether `byte` may be part of a key: [`is_token_char`] for bytes.
 #[inline]
 fn is_token_byte(byte: u8) -> bool {
-    (BYTE_CLASS.get(usize::from(byte)).copied().unwrap_or(0) & 1) != 0
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
 }
 
 /// The length of the private key block `rest` starts with, through its end

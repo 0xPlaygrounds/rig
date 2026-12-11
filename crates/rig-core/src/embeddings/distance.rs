@@ -115,156 +115,28 @@ pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {
     pair_sum(a, b, |x, y| x * y)
 }
 
-/// Four dot products against `prompt` in one pass, bit-identical to calling
-/// [`dot`] four times. All five slices must have the same length.
-pub(crate) fn dot4(prompt: &[f64], v0: &[f64], v1: &[f64], v2: &[f64], v3: &[f64]) -> [f64; 4] {
-    let (mut t0, mut t1, mut t2, mut t3) = (-0.0, -0.0, -0.0, -0.0);
-    let mut pc = prompt.chunks_exact(CHUNK);
-    let mut c0 = v0.chunks_exact(CHUNK);
-    let mut c1 = v1.chunks_exact(CHUNK);
-    let mut c2 = v2.chunks_exact(CHUNK);
-    let mut c3 = v3.chunks_exact(CHUNK);
-    for ((((p, a0), a1), a2), a3) in (&mut pc)
-        .zip(&mut c0)
-        .zip(&mut c1)
-        .zip(&mut c2)
-        .zip(&mut c3)
-    {
-        let (mut s0, mut s1, mut s2, mut s3) = (-0.0, -0.0, -0.0, -0.0);
-        for ((((&px, &x0), &x1), &x2), &x3) in p.iter().zip(a0).zip(a1).zip(a2).zip(a3) {
-            s0 += x0 * px;
-            s1 += x1 * px;
-            s2 += x2 * px;
-            s3 += x3 * px;
+/// `N` dot products against `prompt` in one pass, bit-identical to calling
+/// [`dot`] `N` times. All slices must have the same length.
+pub(crate) fn dot_n<const N: usize>(prompt: &[f64], vs: [&[f64]; N]) -> [f64; N] {
+    let mut totals = [-0.0_f64; N];
+    let mut offset = 0;
+    for p_chunk in prompt.chunks(CHUNK) {
+        let end = offset + p_chunk.len();
+        let v_chunks = vs.map(|v| v.get(offset..end).unwrap_or_default());
+        let mut sums = [-0.0_f64; N];
+        for (i, &px) in p_chunk.iter().enumerate() {
+            for (sum, vc) in sums.iter_mut().zip(v_chunks) {
+                if let Some(&x) = vc.get(i) {
+                    *sum += x * px;
+                }
+            }
         }
-        t0 += s0;
-        t1 += s1;
-        t2 += s2;
-        t3 += s3;
-    }
-    let pr = pc.remainder();
-    if !pr.is_empty() {
-        let (mut s0, mut s1, mut s2, mut s3) = (-0.0, -0.0, -0.0, -0.0);
-        for ((((&px, &x0), &x1), &x2), &x3) in pr
-            .iter()
-            .zip(c0.remainder())
-            .zip(c1.remainder())
-            .zip(c2.remainder())
-            .zip(c3.remainder())
-        {
-            s0 += x0 * px;
-            s1 += x1 * px;
-            s2 += x2 * px;
-            s3 += x3 * px;
+        for (total, sum) in totals.iter_mut().zip(sums) {
+            *total += sum;
         }
-        t0 += s0;
-        t1 += s1;
-        t2 += s2;
-        t3 += s3;
+        offset = end;
     }
-    [t0, t1, t2, t3]
-}
-
-/// Eight dot products against `prompt` in one pass, bit-identical to calling
-/// [`dot`] eight times. All nine slices must have the same length.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn dot8(
-    prompt: &[f64],
-    v0: &[f64],
-    v1: &[f64],
-    v2: &[f64],
-    v3: &[f64],
-    v4: &[f64],
-    v5: &[f64],
-    v6: &[f64],
-    v7: &[f64],
-) -> [f64; 8] {
-    let (mut t0, mut t1, mut t2, mut t3) = (-0.0, -0.0, -0.0, -0.0);
-    let (mut t4, mut t5, mut t6, mut t7) = (-0.0, -0.0, -0.0, -0.0);
-    let mut pc = prompt.chunks_exact(CHUNK);
-    let mut c0 = v0.chunks_exact(CHUNK);
-    let mut c1 = v1.chunks_exact(CHUNK);
-    let mut c2 = v2.chunks_exact(CHUNK);
-    let mut c3 = v3.chunks_exact(CHUNK);
-    let mut c4 = v4.chunks_exact(CHUNK);
-    let mut c5 = v5.chunks_exact(CHUNK);
-    let mut c6 = v6.chunks_exact(CHUNK);
-    let mut c7 = v7.chunks_exact(CHUNK);
-    for ((((((((p, a0), a1), a2), a3), a4), a5), a6), a7) in (&mut pc)
-        .zip(&mut c0)
-        .zip(&mut c1)
-        .zip(&mut c2)
-        .zip(&mut c3)
-        .zip(&mut c4)
-        .zip(&mut c5)
-        .zip(&mut c6)
-        .zip(&mut c7)
-    {
-        let (mut s0, mut s1, mut s2, mut s3) = (-0.0, -0.0, -0.0, -0.0);
-        let (mut s4, mut s5, mut s6, mut s7) = (-0.0, -0.0, -0.0, -0.0);
-        for ((((((((&px, &x0), &x1), &x2), &x3), &x4), &x5), &x6), &x7) in p
-            .iter()
-            .zip(a0)
-            .zip(a1)
-            .zip(a2)
-            .zip(a3)
-            .zip(a4)
-            .zip(a5)
-            .zip(a6)
-            .zip(a7)
-        {
-            s0 += x0 * px;
-            s1 += x1 * px;
-            s2 += x2 * px;
-            s3 += x3 * px;
-            s4 += x4 * px;
-            s5 += x5 * px;
-            s6 += x6 * px;
-            s7 += x7 * px;
-        }
-        t0 += s0;
-        t1 += s1;
-        t2 += s2;
-        t3 += s3;
-        t4 += s4;
-        t5 += s5;
-        t6 += s6;
-        t7 += s7;
-    }
-    let pr = pc.remainder();
-    if !pr.is_empty() {
-        let (mut s0, mut s1, mut s2, mut s3) = (-0.0, -0.0, -0.0, -0.0);
-        let (mut s4, mut s5, mut s6, mut s7) = (-0.0, -0.0, -0.0, -0.0);
-        for ((((((((&px, &x0), &x1), &x2), &x3), &x4), &x5), &x6), &x7) in pr
-            .iter()
-            .zip(c0.remainder())
-            .zip(c1.remainder())
-            .zip(c2.remainder())
-            .zip(c3.remainder())
-            .zip(c4.remainder())
-            .zip(c5.remainder())
-            .zip(c6.remainder())
-            .zip(c7.remainder())
-        {
-            s0 += x0 * px;
-            s1 += x1 * px;
-            s2 += x2 * px;
-            s3 += x3 * px;
-            s4 += x4 * px;
-            s5 += x5 * px;
-            s6 += x6 * px;
-            s7 += x7 * px;
-        }
-        t0 += s0;
-        t1 += s1;
-        t2 += s2;
-        t3 += s3;
-        t4 += s4;
-        t5 += s5;
-        t6 += s6;
-        t7 += s7;
-    }
-    [t0, t1, t2, t3, t4, t5, t6, t7]
+    totals
 }
 
 /// The length of `vec`, summed as [`VectorDistance`] sums it.
