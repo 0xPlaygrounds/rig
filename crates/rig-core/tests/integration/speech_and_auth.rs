@@ -426,3 +426,57 @@ async fn signed_transport_replaces_auth_keeps_observer_blind_and_speech_fails_cl
 
     Ok(())
 }
+
+#[tokio::test]
+async fn separate_openai_configs_route_voice_and_helper_requests_to_distinct_bases() -> Result<()> {
+    use rig_core::decision::{DecisionInput, DecisionRequest, Question};
+    use rig_core::providers::openai::live_api::{decode_ack_reply, send_empty_once};
+    use rig_live_fakes::{Clock, Fake, Protocol, Script};
+
+    let voice_script = Script::new()
+        .expect_open(json!({"method": "POST", "path": "/v1/live/sessions/live_v/hangup"}))
+        .respond(204, json!({}));
+    let helper_script = Script::new()
+        .expect_open(
+            json!({"method": "POST", "path": "/v1/decisions", "body": {"model": "gpt-6-luna"}}),
+        )
+        .respond(
+            200,
+            json!({
+                "id": "dec_helper_1",
+                "model": "gpt-6-luna",
+                "answers": [{"type": "predicate", "name": "ok", "probability": 0.95}]
+            }),
+        );
+
+    let clock = Clock::new();
+    let voice_fake = Fake::start(Protocol::Http, voice_script, &clock).await?;
+    let helper_fake = Fake::start(Protocol::Http, helper_script, &clock).await?;
+
+    let voice_cfg =
+        OpenAIConfig::new("sk-voice").with_base_url(format!("{}/v1", voice_fake.http_url()));
+    let helper_cfg =
+        OpenAIConfig::new("sk-helper").with_base_url(format!("{}/v1", helper_fake.http_url()));
+    let http = rig_reqwest::shared();
+
+    let (status, _) = send_empty_once(&http, voice_cfg.live_hangup("live_v")?).await?;
+    decode_ack_reply(status)?;
+
+    let dec_model = helper_cfg
+        .connect(DynHttpClient::new(http))
+        .decisions("gpt-6-luna");
+    let reply = dec_model
+        .call(DecisionRequest {
+            input: DecisionInput::Text("ready".into()),
+            questions: vec![Question::predicate(Some("ok".into()), "Is it ready?")],
+            safety_identifier: None,
+            extra: None,
+        })
+        .await?;
+    ensure!(reply.answers.len() == 1);
+
+    let voice_frames = voice_fake.finish().await?;
+    let helper_frames = helper_fake.finish().await?;
+    ensure!(voice_frames.len() == 1 && helper_frames.len() == 1);
+    Ok(())
+}
