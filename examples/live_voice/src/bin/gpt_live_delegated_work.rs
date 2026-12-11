@@ -1,8 +1,9 @@
 //! Full delegated voice-helper example using OpenAI GPT Live (`gpt-live-1.1`),
 //! native Decisions delegation (`gpt-6-luna`), wall-time paced 16 kHz input,
 //! duplex reply boundaries, `Utterances`, `DecisionItem` + `Thinking` receipts,
-//! an observed helper Responses turn with `OutputSchema` + `StallPolicy` +
-//! in-memory form tool, `Commentary`, `Usage`, `Mute`, and clean `Close`.
+//! an observed streaming Responses helper turn with `OutputSchema` +
+//! `Deadline` + `StallPolicy` + in-memory form tool, `Commentary`, `Usage`,
+//! `Mute`, and clean `Close`.
 //!
 //! Requires `OPENAI_API_KEY`.
 //!
@@ -13,20 +14,22 @@
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use bytes::Bytes;
+use futures::future::{Either, select};
 use rig::completion::{CompletionRequest, OutputSchema, ToolDefinition};
 use rig::decision::{Answer, ChoiceOption, ChoiceValue, Question};
-use rig::driver::StallPolicy;
+use rig::driver::{Deadline, StallPolicy};
 use rig::http_client::DynHttpClient;
 use rig::link::socket::Sockets;
 use rig::live::{
-    Activity, AudioFormat, CaptionAdmission, ContextChannel, DecisionItem, Delegation, HistoryItem,
-    InputTrack, LinkObservation, LinkObserver, LiveControl, LiveEvent, LiveMedia, LiveOptions,
-    LiveSetup, Pacing, ReplyBoundary, Utterances, VoiceId,
+    Activity, AudioFormat, CaptionAdmission, CommandId, ContextChannel, DecisionItem, Delegation,
+    HistoryItem, InputTrack, LinkObservation, LinkObserver, LiveControl, LiveEvent, LiveMedia,
+    LiveOptions, LiveSetup, Pacing, ReplyBoundary, Utterances, VoiceId,
 };
 use rig::message::Message;
 use rig::observer::{Observation, Observed, Observer, observing};
@@ -36,6 +39,7 @@ use rig::rig_reqwest::ReqwestClient;
 use rig::rig_tungstenite::TungsteniteClient;
 use rig::session::{Clock, LinkSession};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
 #[derive(Default)]
 struct CountingLiveObserver {
@@ -77,10 +81,34 @@ fn read_wav_pcm16_16k(path: &std::path::Path) -> Result<Vec<u8>> {
     Ok(samples.into_iter().flat_map(i16::to_le_bytes).collect())
 }
 
+enum ShutdownStage {
+    Running,
+    AwaitUsageAfterCommentary,
+    AwaitMuted {
+        cmd: CommandId,
+        ack: bool,
+        muted: bool,
+    },
+    AwaitUnmuted {
+        cmd: CommandId,
+        ack: bool,
+        unmuted: bool,
+    },
+    Closing,
+}
+
+struct HelperResult {
+    delegation: Option<String>,
+    saved: Option<(String, String)>,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let clip = std::env::args().nth(1).map_or_else(
-        || PathBuf::from("crates/rig-cassette/fixtures/clips/name_sam_rivera.wav"),
+        || {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../crates/rig-cassette/fixtures/clips/name_sam_rivera.wav")
+        },
         PathBuf::from,
     );
     let config = OpenAIConfig::from_env()?;
@@ -142,16 +170,22 @@ async fn main() -> Result<()> {
     let mut session = LinkSession::open(machine, &sockets, config.live_socket()?)
         .with_observer(Arc::clone(&live_observer) as Arc<dyn LinkObserver>);
     let clock = Instant::now();
+    let deadline = Duration::from_secs(90);
 
     // 1. Wait until Ready.
     let mut ready = false;
     while !ready {
+        if clock.now() >= deadline {
+            bail!("timed out waiting for Ready");
+        }
         if session.turn(&clock).await?.is_break() {
             bail!("session ended before Ready");
         }
         while let Some(ev) = session.event() {
-            if matches!(ev, LiveEvent::Ready { .. }) {
-                ready = true;
+            match ev {
+                LiveEvent::Ready { .. } => ready = true,
+                LiveEvent::Error(err) => bail!("live error before Ready: {err}"),
+                _ => {}
             }
         }
     }
@@ -179,50 +213,118 @@ async fn main() -> Result<()> {
     };
     let (mut item_ack, mut think_ack) = (false, false);
     while !(item_ack && think_ack) {
+        if clock.now() >= deadline {
+            bail!("timed out waiting for setup receipts");
+        }
         if session.turn(&clock).await?.is_break() {
             bail!("session ended awaiting setup receipts");
         }
         while let Some(ev) = session.event() {
-            if let LiveEvent::Accepted { command, .. } = ev {
-                if command == item_cmd {
-                    item_ack = true;
+            match ev {
+                LiveEvent::Accepted { command, .. } => {
+                    if command == item_cmd {
+                        item_ack = true;
+                    }
+                    if command == think_cmd {
+                        think_ack = true;
+                    }
                 }
-                if command == think_cmd {
-                    think_ack = true;
+                LiveEvent::Refused { command, error } => {
+                    bail!("setup command {command:?} refused: {error}");
                 }
+                LiveEvent::Error(err) => bail!("live error awaiting receipts: {err}"),
+                _ => {}
             }
         }
     }
 
-    // 3. Stream clip (resampled to 16 kHz PCM16) with speech activity marks.
+    // 3. Stream clip paced at 100 ms intervals while driving session turns,
+    //    then emit Activity::Ended once the clip finishes.
     let pcm = read_wav_pcm16_16k(&clip)?;
+    let chunk_size = AudioFormat::PCM_16K
+        .bytes_for(Duration::from_millis(100))
+        .max(2);
+    let mut audio_chunks = pcm
+        .chunks(chunk_size)
+        .map(Bytes::copy_from_slice)
+        .collect::<std::collections::VecDeque<_>>();
     let _ = session.media(clock.now(), LiveMedia::Activity(Activity::Started))?;
-    let chunk_size = AudioFormat::PCM_16K.bytes_for(Duration::from_millis(100));
-    for chunk in pcm.chunks(chunk_size.max(2)) {
-        let _ = session.media(clock.now(), LiveMedia::Audio(Bytes::copy_from_slice(chunk)))?;
-    }
-    let _ = session.media(clock.now(), LiveMedia::Activity(Activity::Ended))?;
+    let mut next_frame = Some(clock.now());
 
-    // 4. Drive loop: on Delegated + Decided, run observed helper turn and send Commentary.
+    // 4. Concurrent helper worker channel so `session.turn` never blocks during HTTP calls.
     let http_observer = Arc::new(CountingHttpObserver::default());
-    let observed_http = Observed::new(ReqwestClient::default());
-    let helper_client = config.connect(DynHttpClient::new(observed_http));
-    let helper = helper_client
-        .completion(helper_model)
-        .layer(StallPolicy::new(Duration::from_secs(30)));
+    let (helper_tx, mut helper_rx) = mpsc::channel::<Result<HelperResult>>(4);
+
     let mut form: BTreeMap<String, String> = BTreeMap::new();
     let mut active_delegation: Option<String> = None;
+    let mut latest_transcript = String::new();
+    let mut commentary_cmd: Option<CommandId> = None;
+    let mut stage = ShutdownStage::Running;
+    let mut helper_started = false;
 
-    while matches!(session.turn(&clock).await?, ControlFlow::Continue(())) {
+    loop {
+        if clock.now() >= deadline {
+            bail!("example exceeded 90 s deadline");
+        }
+
+        // Handle any completed helper turn before polling the next session tick.
+        while let Ok(res) = helper_rx.try_recv() {
+            let HelperResult { delegation, saved } = res?;
+            let text = if let Some((field, val)) = saved {
+                form.insert(field.clone(), val);
+                format!("The {field} field was saved. Ask for the mailing address.")
+            } else {
+                "No form field was extracted yet. Ask the caller to repeat their name.".into()
+            };
+            let about = delegation.or_else(|| active_delegation.take());
+            if let ControlFlow::Continue(cmd) = session.control(
+                clock.now(),
+                LiveControl::Context {
+                    channel: ContextChannel::Commentary,
+                    text,
+                    about,
+                },
+            )? {
+                commentary_cmd = Some(cmd);
+            }
+        }
+
+        let wake_at = next_frame.unwrap_or(deadline).min(deadline);
+        let turned = {
+            let turn = pin!(session.turn(&clock));
+            let tick = pin!(clock.wait_until(wake_at));
+            match select(tick, turn).await {
+                Either::Left(((), _)) => None,
+                Either::Right((flow, _)) => Some(flow?),
+            }
+        };
+
+        if turned.is_none() && next_frame.is_some() {
+            if let Some(chunk) = audio_chunks.pop_front() {
+                let _ = session.media(clock.now(), LiveMedia::Audio(chunk))?;
+                next_frame = Some(clock.now() + Duration::from_millis(100));
+            } else {
+                let _ = session.media(clock.now(), LiveMedia::Activity(Activity::Ended))?;
+                next_frame = None;
+            }
+        }
+
+        let over = turned.is_some_and(|f| f.is_break());
         while let Some(ev) = session.event() {
             match ev {
-                LiveEvent::PersonSaid { text, .. } => println!("caller: {text}"),
+                LiveEvent::PersonSaid { text, .. } => {
+                    if !latest_transcript.is_empty() {
+                        latest_transcript.push(' ');
+                    }
+                    latest_transcript.push_str(&text);
+                }
                 LiveEvent::Delegated { delegation, .. } => active_delegation = Some(delegation),
                 LiveEvent::Decided {
                     delegation,
                     decision,
                     ..
-                } => {
+                } if !helper_started => {
+                    helper_started = true;
                     let chosen = decision.answers.iter().find_map(|ans| match ans {
                         Answer::Choice {
                             choice: ChoiceValue::String(label),
@@ -232,70 +334,163 @@ async fn main() -> Result<()> {
                     });
                     println!("decided helper tier: {chosen:?}");
 
-                    let save_tool = ToolDefinition::new(
-                        "save_answer".try_into()?,
-                        "Save one form field value.",
-                        json!({
-                            "type": "object",
-                            "properties": {
-                                "field": {"type": "string"},
-                                "value": {"type": "string"}
-                            },
-                            "required": ["field", "value"],
-                            "additionalProperties": false
-                        }),
-                    );
-                    let schema: schemars::Schema = serde_json::from_value(json!({
-                        "type": "object",
-                        "properties": {"status": {"type": "string"}},
-                        "required": ["status"],
-                        "additionalProperties": false
-                    }))?;
-                    let mut req = CompletionRequest::new(Message::user(
-                        "Save the caller's full name Sam Rivera into the `name` field.",
-                    ));
-                    req.tools = vec![save_tool.into()];
-                    req.output_schema = Some(OutputSchema::named("helper_result", schema));
-                    let reply = observing(
-                        Arc::clone(&http_observer) as Arc<dyn Observer>,
-                        helper.call(req),
-                    )
-                    .await?;
-                    if let Some(call) = reply.tool_calls().next()
-                        && let Some(field) =
-                            call.function.arguments.get("field").and_then(Value::as_str)
-                        && let Some(val) =
-                            call.function.arguments.get("value").and_then(Value::as_str)
-                    {
-                        form.insert(field.to_owned(), val.to_owned());
-                    }
-                    let about = delegation.or_else(|| active_delegation.take());
-                    let _ = session.control(
-                        clock.now(),
-                        LiveControl::Context {
-                            channel: ContextChannel::Commentary,
-                            text: "The name Sam Rivera was saved. Ask for the address.".into(),
-                            about,
-                        },
-                    )?;
+                    let cfg = config.clone();
+                    let model_name = helper_model.clone();
+                    let obs = Arc::clone(&http_observer) as Arc<dyn Observer>;
+                    let tx = helper_tx.clone();
+                    let transcript = latest_transcript.clone();
+                    tokio::spawn(async move {
+                        let outcome =
+                            run_helper(cfg, model_name, obs, delegation, transcript).await;
+                        let _ = tx.send(outcome).await;
+                    });
                 }
-                LiveEvent::Said { text, .. } => println!("assistant: {text}"),
+                LiveEvent::Accepted { command, .. } => {
+                    if commentary_cmd == Some(command) {
+                        commentary_cmd = None;
+                        stage = ShutdownStage::AwaitUsageAfterCommentary;
+                    } else if let ShutdownStage::AwaitMuted { cmd, ack, muted } = &mut stage
+                        && *cmd == command
+                    {
+                        *ack = true;
+                        if *muted
+                            && let ControlFlow::Continue(next) =
+                                session.control(clock.now(), LiveControl::Mute(false))?
+                        {
+                            stage = ShutdownStage::AwaitUnmuted {
+                                cmd: next,
+                                ack: false,
+                                unmuted: false,
+                            };
+                        }
+                    } else if let ShutdownStage::AwaitUnmuted { cmd, ack, unmuted } = &mut stage
+                        && *cmd == command
+                    {
+                        *ack = true;
+                        if *unmuted {
+                            let _ = session.control(clock.now(), LiveControl::Close)?;
+                            stage = ShutdownStage::Closing;
+                        }
+                    }
+                }
+                LiveEvent::Refused { command, error } => {
+                    bail!("command {command:?} refused: {error}");
+                }
                 LiveEvent::Usage { usage, .. } => {
-                    println!("usage: {usage:?}");
-                    let _ = session.control(clock.now(), LiveControl::Mute(true))?;
-                    let _ = session.control(clock.now(), LiveControl::Mute(false))?;
-                    let _ = session.control(clock.now(), LiveControl::Close)?;
+                    println!(
+                        "usage: input={:?} output={:?}",
+                        usage.input_tokens, usage.output_tokens
+                    );
+                    if matches!(stage, ShutdownStage::AwaitUsageAfterCommentary)
+                        && let ControlFlow::Continue(cmd) =
+                            session.control(clock.now(), LiveControl::Mute(true))?
+                    {
+                        stage = ShutdownStage::AwaitMuted {
+                            cmd,
+                            ack: false,
+                            muted: false,
+                        };
+                    }
+                }
+                LiveEvent::Muted(true) => {
+                    if let ShutdownStage::AwaitMuted { ack, muted, .. } = &mut stage {
+                        *muted = true;
+                        if *ack
+                            && let ControlFlow::Continue(next) =
+                                session.control(clock.now(), LiveControl::Mute(false))?
+                        {
+                            stage = ShutdownStage::AwaitUnmuted {
+                                cmd: next,
+                                ack: false,
+                                unmuted: false,
+                            };
+                        }
+                    }
+                }
+                LiveEvent::Muted(false) => {
+                    if let ShutdownStage::AwaitUnmuted { ack, unmuted, .. } = &mut stage {
+                        *unmuted = true;
+                        if *ack {
+                            let _ = session.control(clock.now(), LiveControl::Close)?;
+                            stage = ShutdownStage::Closing;
+                        }
+                    }
                 }
                 LiveEvent::Ended(reason) => println!("ended: {reason}"),
+                LiveEvent::Error(err) => bail!("live error: {err}"),
                 _ => {}
             }
+        }
+        if over {
+            break;
         }
     }
 
     println!(
-        "saved form={form:?}, observed_live_frames={:?}, observed_http_attempts={:?}",
+        "saved_fields={:?}, observed_live_frames={:?}, observed_http_attempts={:?}",
+        form.keys().collect::<Vec<_>>(),
         live_observer.frames.lock().ok().as_deref(),
         http_observer.attempts.lock().ok().as_deref()
     );
     Ok(())
+}
+
+async fn run_helper(
+    config: OpenAIConfig,
+    helper_model: String,
+    observer: Arc<dyn Observer>,
+    delegation: Option<String>,
+    transcript: String,
+) -> Result<HelperResult> {
+    let observed_http = Observed::new(ReqwestClient::default());
+    let helper = config
+        .connect(DynHttpClient::new(observed_http))
+        .completion(helper_model)
+        .layer(Deadline::total(Duration::from_secs(30)))
+        .layer(StallPolicy::new(Duration::from_secs(15)));
+    let save_tool = ToolDefinition::new(
+        "save_answer".try_into()?,
+        "Save one form field value.",
+        json!({
+            "type": "object",
+            "properties": {
+                "field": {"type": "string"},
+                "value": {"type": "string"}
+            },
+            "required": ["field", "value"],
+            "additionalProperties": false
+        }),
+    );
+    let schema: schemars::Schema = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {"status": {"type": "string"}},
+        "required": ["status"],
+        "additionalProperties": false
+    }))?;
+    let prompt = if transcript.is_empty() {
+        "Extract and save any caller name mentioned into the `name` field.".to_owned()
+    } else {
+        format!("Caller said: {transcript}\nSave the caller's full name into the `name` field.")
+    };
+    let mut req = CompletionRequest::new(Message::user(prompt));
+    req.tools = vec![save_tool.into()];
+    req.output_schema = Some(OutputSchema::named("helper_result", schema));
+    let reply = observing(observer, async move { helper.stream(req)?.finish().await }).await?;
+    let saved = reply
+        .tool_calls()
+        .find(|call| call.function.name == "save_answer")
+        .and_then(|call| {
+            let field = call
+                .function
+                .arguments
+                .get("field")
+                .and_then(Value::as_str)?;
+            let val = call
+                .function
+                .arguments
+                .get("value")
+                .and_then(Value::as_str)?;
+            Some((field.to_owned(), val.to_owned()))
+        });
+    Ok(HelperResult { delegation, saved })
 }

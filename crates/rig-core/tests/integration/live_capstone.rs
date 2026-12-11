@@ -2,22 +2,22 @@
 //! 16 kHz wall-time paced `InputTrack`, duplex `ReplyBoundary`, `Utterances`,
 //! `Delegation::Decisions` on `gpt-6-luna`, seeded two-turn `history`,
 //! `store: false`, `LinkObserver`, `DecisionItem`, `ContextChannel::Thinking`,
-//! committed `name_sam_rivera.wav` clip with `PersonActivity` marks, an
-//! `Observed` Responses helper turn with `OutputSchema` + `StallPolicy` +
-//! `save_answer` in-memory form tool, `ContextChannel::Commentary`, `Usage`,
+//! committed `name_sam_rivera.wav` clip with `Activity` marks, an `Observed`
+//! Responses helper turn with `OutputSchema` + `Deadline` + `save_answer`
+//! in-memory form tool, `ContextChannel::Commentary`, `Usage`,
 //! `Mute(true)` / `Mute(false)`, and clean `Close`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use bytes::Bytes;
 use rig_core::completion::{CompletionRequest, OutputSchema, ToolDefinition};
 use rig_core::decision::{Answer, ChoiceOption, ChoiceValue, Question};
-use rig_core::driver::StallPolicy;
+use rig_core::driver::Deadline;
 use rig_core::http_client::DynHttpClient;
 use rig_core::link::socket::Sockets;
 use rig_core::live::{
@@ -51,36 +51,81 @@ impl SessionClock for FakeClock {
 }
 
 #[derive(Default)]
+struct LiveAudit {
+    saw_startup: bool,
+    sent_types: BTreeSet<String>,
+    received_count: usize,
+    raw_frames: Vec<String>,
+}
+
+#[derive(Default)]
 struct LiveAuditObserver {
-    events: Mutex<Vec<String>>,
+    audit: Mutex<LiveAudit>,
 }
 
 impl LinkObserver for LiveAuditObserver {
     fn observe(&self, event: LinkObservation<'_>) {
-        let line = format!("{event:?}");
-        if let Ok(mut guard) = self.events.lock() {
-            guard.push(line);
+        if let Ok(mut guard) = self.audit.lock() {
+            match event {
+                LinkObservation::Startup { frame } => {
+                    guard.saw_startup = true;
+                    guard.raw_frames.push(frame.to_owned());
+                }
+                LinkObservation::Sent { frame, .. } => {
+                    if let Ok(v) = serde_json::from_str::<Value>(frame)
+                        && let Some(kind) = v.get("type").and_then(Value::as_str)
+                    {
+                        guard.sent_types.insert(kind.to_owned());
+                    }
+                    guard.raw_frames.push(frame.to_owned());
+                }
+                LinkObservation::Received { frame } => {
+                    guard.received_count = guard.received_count.saturating_add(1);
+                    guard.raw_frames.push(frame.to_owned());
+                }
+                other => {
+                    guard.raw_frames.push(format!("{other:?}"));
+                }
+            }
         }
     }
 }
 
 #[derive(Default)]
+struct HttpAudit {
+    request_bodies: Vec<String>,
+    statuses: Vec<u16>,
+    other_logs: Vec<String>,
+}
+
+#[derive(Default)]
 struct HttpAuditObserver {
-    events: Mutex<Vec<String>>,
+    audit: Mutex<HttpAudit>,
 }
 
 impl Observer for HttpAuditObserver {
     fn observe(&self, event: Observation<'_>) {
-        let line = format!("{event:?}");
-        if let Ok(mut guard) = self.events.lock() {
-            guard.push(line);
+        if let Ok(mut guard) = self.audit.lock() {
+            match event {
+                Observation::Request { body, .. } => {
+                    guard
+                        .request_bodies
+                        .push(String::from_utf8_lossy(body).into_owned());
+                }
+                Observation::Status { status, .. } => {
+                    guard.statuses.push(status);
+                }
+                other => {
+                    guard.other_logs.push(format!("{other:?}"));
+                }
+            }
         }
     }
 }
 
 fn load_name_sam_rivera_pcm16_16k() -> Result<Vec<u8>> {
     // Committed 8 kHz WAV clip in rig-cassette/fixtures/clips/name_sam_rivera.wav,
-    // upsampled 2x by linear sample duplication to 16 kHz PCM16 for GPT Live input.
+    // upsampled 2x by zero-order sample duplication to 16 kHz PCM16 for GPT Live input.
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let clip_path = manifest_dir.join("../rig-cassette/fixtures/clips/name_sam_rivera.wav");
     let raw = std::fs::read(&clip_path)?;
@@ -103,18 +148,25 @@ fn load_name_sam_rivera_pcm16_16k() -> Result<Vec<u8>> {
 
 #[tokio::test]
 async fn delegated_form_filling_call_end_to_end_capstone() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(15), run_capstone())
+        .await
+        .map_err(|_| anyhow::anyhow!("capstone timed out after 15s"))?
+}
+
+async fn run_capstone() -> Result<()> {
     let clock = FakeClock(Clock::new());
     let pcm16k = load_name_sam_rivera_pcm16_16k()?;
     ensure!(pcm16k.len() == AudioFormat::PCM_16K.bytes_for(Duration::from_millis(200)));
 
-    // 1. Helper Responses HTTP fake (observed + StallPolicy + OutputSchema + save_answer tool).
+    // 1. Helper Responses HTTP fake (observed + Deadline + OutputSchema + save_answer tool).
     let helper_script = Script::new()
         .expect_open(json!({
             "method": "POST",
             "path": "/v1/responses",
             "body": {
                 "model": "gpt-6.2-sol",
-                "text": {"format": {"type": "json_schema", "name": "helper_result"}}
+                "text": {"format": {"type": "json_schema", "name": "helper_result"}},
+                "tools": [{"type": "function", "name": "save_answer"}]
             }
         }))
         .respond(
@@ -146,7 +198,27 @@ async fn delegated_form_filling_call_end_to_end_capstone() -> Result<()> {
             "session": {
                 "model": "gpt-live-1.1",
                 "audio": {"output": {"voice": "marin"}},
-                "store": false
+                "store": false,
+                "delegation": {
+                    "type": "decisions",
+                    "model": "gpt-6-luna",
+                    "questions": [{
+                        "type": "choice",
+                        "name": "helper"
+                    }]
+                },
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Hello, I need to complete the form."}]
+                    },
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Sure, what is your full name?"}]
+                    }
+                ]
             }
         }))
         .send([json!({
@@ -194,7 +266,7 @@ async fn delegated_form_filling_call_end_to_end_capstone() -> Result<()> {
                 }
             }),
         ])
-        // Step 5: commentary about the delegation -> accepted -> assistant asks for address!
+        // Step 5: commentary about the delegation -> accepted -> assistant asks for address + usage.
         .expect(json!({
             "type": "session.commentary.append",
             "client_event_id": "c-3",
@@ -284,7 +356,7 @@ async fn delegated_form_filling_call_end_to_end_capstone() -> Result<()> {
     let mut session = LinkSession::open(machine, &sockets, voice_cfg.live_socket()?)
         .with_observer(live_observer_dyn);
 
-    let mut milestones: Vec<&'static str> = Vec::new();
+    let mut provider_events: Vec<&'static str> = Vec::new();
     let mut form: BTreeMap<String, String> = BTreeMap::new();
     let mut save_calls = 0usize;
     let mut assistant_text = String::new();
@@ -297,8 +369,10 @@ async fn delegated_form_filling_call_end_to_end_capstone() -> Result<()> {
             ControlFlow::Continue(())
         ));
         while let Some(ev) = session.event() {
-            if matches!(ev, LiveEvent::Ready { .. }) {
-                ready = true;
+            match ev {
+                LiveEvent::Ready { .. } => ready = true,
+                LiveEvent::Error(err) => bail!("unexpected live error before Ready: {err}"),
+                _ => {}
             }
         }
     }
@@ -311,7 +385,7 @@ async fn delegated_form_filling_call_end_to_end_capstone() -> Result<()> {
         )),
     )?
     else {
-        anyhow::bail!("closed before item");
+        bail!("closed before item");
     };
     let ControlFlow::Continue(think_cmd) = session.control(
         clock.now(),
@@ -322,7 +396,7 @@ async fn delegated_form_filling_call_end_to_end_capstone() -> Result<()> {
         },
     )?
     else {
-        anyhow::bail!("closed before thinking");
+        bail!("closed before thinking");
     };
     let (mut item_ack, mut think_ack) = (false, false);
     while !(item_ack && think_ack) {
@@ -331,44 +405,51 @@ async fn delegated_form_filling_call_end_to_end_capstone() -> Result<()> {
             ControlFlow::Continue(())
         ));
         while let Some(ev) = session.event() {
-            if let LiveEvent::Accepted { command, .. } = ev {
-                if command == item_cmd {
-                    item_ack = true;
+            match ev {
+                LiveEvent::Accepted { command, .. } => {
+                    if command == item_cmd {
+                        item_ack = true;
+                    }
+                    if command == think_cmd {
+                        think_ack = true;
+                    }
                 }
-                if command == think_cmd {
-                    think_ack = true;
+                LiveEvent::Refused { command, error } => {
+                    bail!("setup command {command:?} refused: {error}");
                 }
+                LiveEvent::Error(err) => bail!("unexpected error awaiting receipts: {err}"),
+                _ => {}
             }
         }
     }
-    milestones.push("setup_receipts");
 
-    // 3. Play name_sam_rivera.wav (200 ms @ 16 kHz) with PersonActivity marks and wall-time ticks.
-    let _ = session.media(clock.now(), LiveMedia::Activity(Activity::Started))?;
-    let _ = session.media(clock.now(), LiveMedia::Audio(Bytes::from(pcm16k)))?;
-    let _ = session.media(clock.now(), LiveMedia::Activity(Activity::Ended))?;
-    // Advance two 100 ms pacing ticks so both audio frames flush to the fake!
-    for _ in 0..2 {
-        clock.0.advance(Duration::from_millis(100));
-        let _ = session.turn(&clock).await?;
-    }
-
-    // 4. Receive transcript + Delegated + Decided, close utterance on quiet tick, run observed helper turn!
+    // 3. Play name_sam_rivera.wav (200 ms @ 16 kHz) with wall-time ticks, then mark Activity::Ended.
     let mut saw_delegated = false;
     let mut decided_tier: Option<String> = None;
     let mut active_delegation: Option<String> = None;
     let mut person_said = String::new();
 
-    while !(saw_delegated && decided_tier.is_some()) {
-        ensure!(matches!(
-            session.turn(&clock).await?,
-            ControlFlow::Continue(())
-        ));
+    let _ = session.media(clock.now(), LiveMedia::Activity(Activity::Started))?;
+    let _ = session.media(clock.now(), LiveMedia::Audio(Bytes::from(pcm16k)))?;
+    // Advance pacing ticks until both audio frames reach the fake (open + start + item + think + 2 audio = 6).
+    for _ in 0..4 {
+        clock.0.advance(Duration::from_millis(100));
+        let reached = tokio::select! {
+            biased;
+            res = live_fake.settled(6) => {
+                res?;
+                true
+            }
+            res = session.turn(&clock) => {
+                ensure!(matches!(res?, ControlFlow::Continue(())));
+                false
+            }
+        };
         while let Some(ev) = session.event() {
             match ev {
                 LiveEvent::PersonSaid { text, .. } => {
                     person_said.push_str(&text);
-                    milestones.push("person_said");
+                    provider_events.push("person_said");
                 }
                 LiveEvent::Delegated {
                     delegation,
@@ -377,7 +458,7 @@ async fn delegated_form_filling_call_end_to_end_capstone() -> Result<()> {
                 } => {
                     saw_delegated = true;
                     active_delegation = Some(delegation);
-                    milestones.push("delegated");
+                    provider_events.push("delegated");
                 }
                 LiveEvent::Decided {
                     delegation,
@@ -395,20 +476,78 @@ async fn delegated_form_filling_call_end_to_end_capstone() -> Result<()> {
                         } if name.as_deref() == Some("helper") => Some(label.clone()),
                         _ => None,
                     });
-                    milestones.push("decided");
+                    provider_events.push("decided");
+                }
+                LiveEvent::Error(err) => {
+                    bail!("unexpected live error during audio playback: {err}")
                 }
                 _ => {}
             }
         }
+        if reached {
+            break;
+        }
     }
-    // Advance quiet window (400 ms) so Utterances emits `PersonSaid` containing "Sam".
-    if person_said.is_empty() {
+    let _ = session.media(clock.now(), LiveMedia::Activity(Activity::Ended))?;
+
+    // 4. Receive transcript + Delegated + Decided, close utterance on quiet ticks, run observed helper turn.
+    while !(saw_delegated && decided_tier.is_some()) {
+        ensure!(matches!(
+            session.turn(&clock).await?,
+            ControlFlow::Continue(())
+        ));
+        while let Some(ev) = session.event() {
+            match ev {
+                LiveEvent::PersonSaid { text, .. } => {
+                    person_said.push_str(&text);
+                    provider_events.push("person_said");
+                }
+                LiveEvent::Delegated {
+                    delegation,
+                    target: DelegationTarget::Decisions,
+                    ..
+                } => {
+                    saw_delegated = true;
+                    active_delegation = Some(delegation);
+                    provider_events.push("delegated");
+                }
+                LiveEvent::Decided {
+                    delegation,
+                    decision,
+                    ..
+                } => {
+                    if let Some(d) = delegation {
+                        active_delegation = Some(d);
+                    }
+                    decided_tier = decision.answers.iter().find_map(|ans| match ans {
+                        Answer::Choice {
+                            name,
+                            choice: ChoiceValue::String(label),
+                            ..
+                        } if name.as_deref() == Some("helper") => Some(label.clone()),
+                        _ => None,
+                    });
+                    provider_events.push("decided");
+                }
+                LiveEvent::Error(err) => bail!("unexpected live error before decision: {err}"),
+                _ => {}
+            }
+        }
+    }
+    // Advance past the 400 ms quiet window until Utterances emits `PersonSaid`.
+    for _ in 0..4 {
+        if !person_said.is_empty() {
+            break;
+        }
         clock.0.advance(Duration::from_millis(450));
-        let _ = session.turn(&clock).await?;
+        ensure!(matches!(
+            session.turn(&clock).await?,
+            ControlFlow::Continue(())
+        ));
         while let Some(ev) = session.event() {
             if let LiveEvent::PersonSaid { text, .. } = ev {
                 person_said.push_str(&text);
-                milestones.push("person_said");
+                provider_events.push("person_said");
             }
         }
     }
@@ -417,17 +556,17 @@ async fn delegated_form_filling_call_end_to_end_capstone() -> Result<()> {
         "expected PersonSaid containing Sam, got `{person_said}`"
     );
     ensure!(
-        matches!(decided_tier.as_deref(), Some("LIGHT" | "HEAVY")),
-        "expected LIGHT or HEAVY decision, got {decided_tier:?}"
+        decided_tier.as_deref() == Some("LIGHT"),
+        "expected scripted LIGHT decision, got {decided_tier:?}"
     );
 
-    // Run observed helper Responses turn with OutputSchema + StallPolicy + save_answer tool!
+    // Run observed helper Responses turn with OutputSchema + Deadline + save_answer tool.
     let http_observer = Arc::new(HttpAuditObserver::default());
     let observed_http = Observed::new(rig_reqwest::shared());
     let helper_model = helper_cfg
         .connect(DynHttpClient::new(observed_http))
         .completion("gpt-6.2-sol")
-        .layer(StallPolicy::new(Duration::from_secs(30)));
+        .layer(Deadline::total(Duration::from_secs(30)));
     let save_tool = ToolDefinition::new(
         "save_answer".try_into()?,
         "Save one field to the in-memory form.",
@@ -447,9 +586,9 @@ async fn delegated_form_filling_call_end_to_end_capstone() -> Result<()> {
         "required": ["status"],
         "additionalProperties": false
     }))?;
-    let mut helper_req = CompletionRequest::new(Message::user(
-        "Caller said: My name is Sam Rivera. Save the name field.",
-    ));
+    let mut helper_req = CompletionRequest::new(Message::user(format!(
+        "Caller said: {person_said} Save the name field."
+    )));
     helper_req.tools = vec![save_tool.into()];
     helper_req.output_schema = Some(OutputSchema::named("helper_result", schema));
     let http_observer_dyn: Arc<dyn Observer> = Arc::clone(&http_observer) as Arc<dyn Observer>;
@@ -467,7 +606,6 @@ async fn delegated_form_filling_call_end_to_end_capstone() -> Result<()> {
     }
     ensure!(save_calls == 1, "expected exactly 1 save_answer call");
     ensure!(form.get("name").map(String::as_str) == Some("Sam Rivera"));
-    milestones.push("form_saved");
 
     // 5. Send Commentary about the delegation, read Accepted + reply asking for address + Usage.
     let ControlFlow::Continue(commentary_cmd) = session.control(
@@ -479,7 +617,7 @@ async fn delegated_form_filling_call_end_to_end_capstone() -> Result<()> {
         },
     )?
     else {
-        anyhow::bail!("closed before commentary");
+        bail!("closed before commentary");
     };
     let (mut commentary_ack, mut saw_usage) = (false, false);
     while !(commentary_ack && saw_usage) {
@@ -491,13 +629,16 @@ async fn delegated_form_filling_call_end_to_end_capstone() -> Result<()> {
             match ev {
                 LiveEvent::Accepted { command, .. } if command == commentary_cmd => {
                     commentary_ack = true;
-                    milestones.push("commentary_accepted");
+                }
+                LiveEvent::Refused { command, error } => {
+                    bail!("commentary command {command:?} refused: {error}");
                 }
                 LiveEvent::Said { text, .. } => assistant_text.push_str(&text),
                 LiveEvent::Usage { usage, .. } => {
                     ensure!(usage.input_tokens == Some(120) && usage.output_tokens == Some(45));
                     saw_usage = true;
                 }
+                LiveEvent::Error(err) => bail!("unexpected live error after commentary: {err}"),
                 _ => {}
             }
         }
@@ -508,28 +649,47 @@ async fn delegated_form_filling_call_end_to_end_capstone() -> Result<()> {
     );
 
     // 6. Mute(true), Mute(false), and clean Close.
-    let _ = session.control(clock.now(), LiveControl::Mute(true))?;
+    let ControlFlow::Continue(mute_cmd) = session.control(clock.now(), LiveControl::Mute(true))?
+    else {
+        bail!("closed before Mute(true)");
+    };
     let mut muted_states = Vec::new();
-    while muted_states.is_empty() {
+    let mut mute_ack = false;
+    while !(mute_ack && !muted_states.is_empty()) {
         ensure!(matches!(
             session.turn(&clock).await?,
             ControlFlow::Continue(())
         ));
         while let Some(ev) = session.event() {
-            if let LiveEvent::Muted(m) = ev {
-                muted_states.push(m);
+            match ev {
+                LiveEvent::Accepted { command, .. } if command == mute_cmd => mute_ack = true,
+                LiveEvent::Refused { command, error } => {
+                    bail!("mute command {command:?} refused: {error}");
+                }
+                LiveEvent::Muted(m) => muted_states.push(m),
+                _ => {}
             }
         }
     }
-    let _ = session.control(clock.now(), LiveControl::Mute(false))?;
-    while muted_states.len() < 2 {
+    let ControlFlow::Continue(unmute_cmd) =
+        session.control(clock.now(), LiveControl::Mute(false))?
+    else {
+        bail!("closed before Mute(false)");
+    };
+    let mut unmute_ack = false;
+    while !(unmute_ack && muted_states.len() >= 2) {
         ensure!(matches!(
             session.turn(&clock).await?,
             ControlFlow::Continue(())
         ));
         while let Some(ev) = session.event() {
-            if let LiveEvent::Muted(m) = ev {
-                muted_states.push(m);
+            match ev {
+                LiveEvent::Accepted { command, .. } if command == unmute_cmd => unmute_ack = true,
+                LiveEvent::Refused { command, error } => {
+                    bail!("unmute command {command:?} refused: {error}");
+                }
+                LiveEvent::Muted(m) => muted_states.push(m),
+                _ => {}
             }
         }
     }
@@ -551,38 +711,95 @@ async fn delegated_form_filling_call_end_to_end_capstone() -> Result<()> {
     }
     ensure!(ended_reason.as_deref() == Some("complete"));
 
-    // Verify observer coverage & zero credential leakage across BOTH observers!
-    let live_log = live_observer
-        .events
-        .lock()
-        .map(|g| g.join("\n"))
-        .unwrap_or_default();
-    let http_log = http_observer
-        .events
-        .lock()
-        .map(|g| g.join("\n"))
-        .unwrap_or_default();
-    ensure!(
-        !live_log.is_empty(),
-        "live observer must see session frames"
-    );
-    ensure!(
-        !http_log.is_empty(),
-        "http observer must see helper attempt"
-    );
-    ensure!(
-        !live_log.contains(secret_key) && !http_log.contains(secret_key),
-        "observers must NEVER leak credentials"
-    );
+    // Verify structured observer observations & zero credential leakage across BOTH observers.
+    {
+        let live = live_observer
+            .audit
+            .lock()
+            .map_err(|_| anyhow::anyhow!("live observer lock poisoned"))?;
+        ensure!(live.saw_startup, "live observer must observe Startup frame");
+        for expected in [
+            "decision.item.create",
+            "session.thinking.append",
+            "session.commentary.append",
+            "session.input_audio.mute",
+            "session.input_audio.unmute",
+            "session.close",
+        ] {
+            ensure!(
+                live.sent_types.contains(expected),
+                "live observer missing Sent frame `{expected}`: {:?}",
+                live.sent_types
+            );
+        }
+        ensure!(
+            live.received_count >= 6,
+            "live observer must record received server frames, got {}",
+            live.received_count
+        );
+        ensure!(
+            live.raw_frames.iter().all(|f| !f.contains(secret_key)),
+            "live observer must never leak credentials"
+        );
+    }
+    {
+        let http = http_observer
+            .audit
+            .lock()
+            .map_err(|_| anyhow::anyhow!("http observer lock poisoned"))?;
+        ensure!(
+            http.statuses == vec![200],
+            "http observer must observe HTTP 200 status, got {:?}",
+            http.statuses
+        );
+        ensure!(
+            http.request_bodies.len() == 1
+                && http.request_bodies.first().is_some_and(|b| {
+                    b.contains("gpt-6.2-sol")
+                        && b.contains("save_answer")
+                        && b.contains("My name is Sam Rivera.")
+                }),
+            "http observer must capture the Responses request body containing model, tool, and transcript"
+        );
+        ensure!(
+            http.request_bodies.iter().all(|b| !b.contains(secret_key))
+                && http.other_logs.iter().all(|l| !l.contains(secret_key)),
+            "http observer must never leak credentials"
+        );
+    }
 
-    // Verify milestone ordering (setup receipts before delegation/decision/save/commentary).
-    let pos = |label: &str| milestones.iter().position(|m| *m == label);
-    ensure!(pos("setup_receipts") < pos("delegated"));
-    ensure!(pos("delegated") < pos("decided"));
-    ensure!(pos("decided") < pos("form_saved"));
-    ensure!(pos("form_saved") < pos("commentary_accepted"));
+    // Verify provider event ordering (delegated strictly before decided).
+    let delegated_pos = provider_events
+        .iter()
+        .position(|e| *e == "delegated")
+        .ok_or_else(|| anyhow::anyhow!("missing delegated event"))?;
+    let decided_pos = provider_events
+        .iter()
+        .position(|e| *e == "decided")
+        .ok_or_else(|| anyhow::anyhow!("missing decided event"))?;
+    ensure!(
+        delegated_pos < decided_pos,
+        "delegated must precede decided: {provider_events:?}"
+    );
 
     let _ = helper_fake.finish().await?;
-    let _ = live_fake.finish().await?;
+    let live_log = live_fake.finish().await?;
+    let audio_frames = live_log
+        .iter()
+        .filter(|f| {
+            f.value.get("type").and_then(Value::as_str) == Some("session.input_audio.append")
+        })
+        .collect::<Vec<_>>();
+    ensure!(
+        audio_frames.len() == 2
+            && audio_frames.iter().all(|f| {
+                f.value
+                    .get("audio")
+                    .and_then(Value::as_str)
+                    .is_some_and(|b64| !b64.is_empty())
+            }),
+        "expected 2 non-empty paced input_audio.append frames, got {}",
+        audio_frames.len()
+    );
     Ok(())
 }
