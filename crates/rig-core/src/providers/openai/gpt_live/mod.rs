@@ -40,8 +40,7 @@ use std::marker::PhantomData;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json, value::RawValue};
+use serde_json::{Value, json};
 
 use super::OpenAIConfig;
 use super::realtime::refused_raw;
@@ -51,8 +50,8 @@ use crate::http_client::{NoBody, Request};
 use crate::live::encode;
 use crate::live::{
     Answer, AudioFormat, AudioRoute, LiveChannel, LiveEvent, LiveLane, LiveRequest, LiveSetup,
-    LiveSocket, LiveWire, Offer, OptObj, OptStr, Replies, ReplyStatus, Voice, admit, closed,
-    decode, encode_audio_frame, merged, parse_object, send, send_mic_frame, send_typed, text,
+    LiveSocket, LiveWire, Offer, Replies, ReplyStatus, Voice, admit, closed, decode,
+    encode_audio_frame, parse_object, send, send_mic_frame, send_typed, text,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -157,81 +156,9 @@ impl<W: LiveWire> GptLive<W> {
     }
 }
 
-/// The session `setup` starts on the wire `W`.
-fn start<W: LiveWire>(setup: LiveSetup) -> Value {
-    // A track's codec is its offer's: the format is named only where audio is in the events.
-    let format = json!({"format": {"type": "audio/pcm", "rate": FORMAT.rate}});
-    let audio = (W::AUDIO == AudioRoute::Events).then_some(format);
-    let voice = setup.voice.map(|voice| json!({"output": {"voice": voice}}));
-    let audio = merged(merged(json!({}), audio), voice);
-    let session = json!({"model": setup.model, "instructions": setup.instructions});
-    let audio = Some(json!({"audio": audio})).filter(|audio| audio != &json!({"audio": {}}));
-    // The provider is given no tool list: with tools it delegates to the client.
-    let delegation = (!setup.tools.is_empty()).then(|| json!({"delegation": {"type": "client"}}));
-    merged(merged(merged(session, audio), delegation), setup.extra)
-}
+mod wire;
 
-#[derive(Deserialize)]
-struct GptLiveFrame<'a> {
-    #[serde(rename = "type", default, borrow)]
-    kind: OptStr<'a>,
-    #[serde(default, borrow)]
-    delta: OptStr<'a>,
-    #[serde(default, borrow)]
-    reason: OptStr<'a>,
-    #[serde(default, borrow)]
-    session: OptObj<GptLiveSession<'a>>,
-    #[serde(default, borrow)]
-    delegation: OptObj<GptLiveDelegation<'a>>,
-    #[serde(default, borrow)]
-    error: Option<&'a RawValue>,
-}
-
-#[derive(Deserialize)]
-struct GptLiveSession<'a> {
-    #[serde(default, borrow)]
-    id: OptStr<'a>,
-    #[serde(default, borrow)]
-    model: OptStr<'a>,
-}
-
-#[derive(Deserialize)]
-struct GptLiveDelegation<'a> {
-    #[serde(default, borrow)]
-    id: OptStr<'a>,
-    #[serde(default, borrow)]
-    target: OptStr<'a>,
-}
-
-#[derive(Serialize)]
-struct TextItemCreate<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    item: TextItem<'a>,
-}
-
-#[derive(Serialize)]
-struct TextItem<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    role: &'static str,
-    content: [TextPart<'a>; 1],
-}
-
-#[derive(Serialize)]
-struct TextPart<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    text: &'a str,
-}
-
-#[derive(Serialize)]
-struct CommentaryAppend<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    delegation_id: &'a str,
-    content: &'a str,
-}
+use wire::{CommentaryAppend, GptLiveFrame, TextItem, TextItemCreate, TextPart, start};
 
 impl Voice for GptLive {
     const INPUT: AudioFormat = FORMAT;

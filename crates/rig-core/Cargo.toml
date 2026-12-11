@@ -100,6 +100,10 @@ opentelemetry_sdk = { workspace = true, features = ["rt-tokio"] }
 opentelemetry-otlp = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+rig-core = { path = ".", features = ["tungstenite"] }
+rig-live-fakes = { path = "../../test-support/rig-live-fakes" }
+
 
 [features]
 # `rustls` adds no dependency by itself: it selects the TLS stack of the

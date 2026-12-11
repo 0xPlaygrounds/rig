@@ -29,7 +29,7 @@ impl Clock {
     }
 
     /// Resolves once the clock reaches `at`.
-    pub(crate) async fn reach(&self, at: Duration) {
+    pub async fn reach(&self, at: Duration) {
         let mut now = self.0.subscribe();
         // The sender lives in `self`, so the wait cannot fail.
         let _ = now.wait_for(|now| *now >= at).await;
