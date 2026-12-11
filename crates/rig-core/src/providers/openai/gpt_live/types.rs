@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::completion::{Reasoning, ServiceTier, ToolDefinition, Verbosity};
 use crate::decision::{DecisionResponse, Question};
-use crate::live::{CommandId, DelegationId, LiveError, SetupError};
+use crate::live::{CommandId, LiveError, SetupError};
 use crate::message::{ImageDetail, ToolChoice};
 
 /// Minimum and validated backend output-token cap (`>= 16`).
@@ -158,7 +158,7 @@ pub enum DelegationTarget {
 impl DelegationTarget {
     /// Parse a wire delegation target string.
     #[must_use]
-    pub fn from_wire(raw: &str) -> Self {
+    pub(crate) fn from_wire(raw: &str) -> Self {
         match raw {
             "client" => Self::Client,
             "decisions" => Self::Decisions,
@@ -184,9 +184,6 @@ pub enum DecisionSource {
     },
 }
 
-/// Identifier of a decision context item managed by GPT Live.
-pub type DecisionItemId = String;
-
 /// Role of a [`DecisionItem`] added to decision context.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DecisionItemRole {
@@ -201,7 +198,7 @@ pub enum DecisionItemRole {
 impl DecisionItemRole {
     /// Wire role name expected by OpenAI GPT Live (`"system"`, `"user"`, `"assistant"`).
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::System => "system",
             Self::User => "user",
@@ -412,13 +409,13 @@ pub enum GptLiveControl {
         text: String,
         /// Optional delegation id this append responds to (`None` sends
         /// explicit `null` for commentary on GPT Live).
-        about: Option<DelegationId>,
+        about: Option<String>,
     },
     /// Add a typed context item for future native decisions without starting a
     /// decision or asking the voice to speak.
     AddDecisionItem(DecisionItem),
     /// Remove a previously added decision context item by id.
-    RemoveDecisionItem(DecisionItemId),
+    RemoveDecisionItem(String),
     /// Mute (`true`) or unmute (`false`) provider processing of incoming audio.
     Mute(bool),
     /// Patch resolved session or backend settings in place.
@@ -441,7 +438,7 @@ pub enum GptLiveEvent {
     /// backend.
     Delegated {
         /// Provider delegation identifier.
-        delegation: DelegationId,
+        delegation: String,
         /// Delegation target mode.
         target: DelegationTarget,
         /// Reply in progress when the delegation was created, if any.
@@ -453,7 +450,7 @@ pub enum GptLiveEvent {
     Decided {
         /// Delegation that started this decision, or `None` when triggered
         /// automatically by the provider.
-        delegation: Option<DelegationId>,
+        delegation: Option<String>,
         /// Trigger identifier when provider-initiated.
         trigger: Option<String>,
         /// Transcript source when provider-initiated.
@@ -464,7 +461,7 @@ pub enum GptLiveEvent {
     /// A pending delegation or native decision failed.
     DecisionFailed {
         /// The delegation id, when known.
-        delegation: Option<DelegationId>,
+        delegation: Option<String>,
         /// Why it failed.
         error: LiveError,
     },
@@ -473,14 +470,14 @@ pub enum GptLiveEvent {
         /// Correlated command id.
         command: CommandId,
         /// Provider-assigned item id, when included in the receipt.
-        item: Option<DecisionItemId>,
+        item: Option<String>,
     },
     /// A decision context item was removed by [`GptLiveControl::RemoveDecisionItem`].
     DecisionItemRemoved {
         /// Correlated command id.
         command: CommandId,
         /// Removed item id.
-        item: DecisionItemId,
+        item: String,
     },
     /// Input audio mute state changed after [`GptLiveControl::Mute`].
     Muted(bool),
@@ -491,7 +488,7 @@ pub enum GptLiveEvent {
     /// (`response.event`).
     Backend {
         /// Associated delegation id, when reported.
-        delegation: Option<DelegationId>,
+        delegation: Option<String>,
         /// Associated backend response id, when reported.
         response: Option<String>,
         /// Decoded Responses stream event.

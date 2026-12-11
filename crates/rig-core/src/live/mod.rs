@@ -469,9 +469,6 @@ pub struct LiveSetup {
     pub extra: Option<Value>,
 }
 
-/// Identifier of a provider delegation or tool call within a live session.
-pub type DelegationId = String;
-
 /// High-frequency media input handed to a live session without a [`CommandId`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum LiveMedia {
