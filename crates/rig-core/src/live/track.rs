@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use super::LiveError;
 use super::audio::AudioFormat;
+use super::{LiveError, SetupError};
 
 /// Default age after which queued microphone frames are dropped under
 /// [`Pacing::AsReceived`].
@@ -198,14 +198,18 @@ impl InputTrack {
                 || self.format.bytes_for(tick) == 0
                 || self.format.bytes_for(max_per_tick) == 0
             {
-                return Err(LiveError::Unsupported(
+                return Err(LiveError::Invalid(SetupError::new(
+                    "input_track.pacing",
+                    format!("tick={tick:?}, max_per_tick={max_per_tick:?}"),
                     "wall-time pacing tick and max_per_tick must cover at least one sample",
-                ));
+                )));
             }
             if fill_silence && tick > max_per_tick {
-                return Err(LiveError::Unsupported(
+                return Err(LiveError::Invalid(SetupError::new(
+                    "input_track.pacing",
+                    format!("tick={tick:?}, max_per_tick={max_per_tick:?}"),
                     "wall-time silence fill tick cannot exceed max_per_tick",
-                ));
+                )));
             }
         }
         Ok(())

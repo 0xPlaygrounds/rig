@@ -454,7 +454,6 @@ fn what_the_provider_says_is_a_typed_error_and_a_frame_that_is_not_json_fails_th
         code: Some("response_cancel_not_active".into()),
         message: "no active response".into(),
         param: None,
-        command: None,
         class: ErrorClass::Survivable,
     };
     assert_eq!(bench.told(), [LiveEvent::Error(refusal)]);

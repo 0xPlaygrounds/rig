@@ -311,10 +311,10 @@ async fn retried_attempt_records_response_on_call_span_and_rejects_untrusted_ser
         .with_base_url("https://example.test/v1")
         .connect(DynHttpClient::new(http))
         .chat("gpt-4o-mini")
-        .layer(rig_core::driver::Retry::policy(
+        .layer(
             rig_core::driver::RetryPolicy::new(2)
                 .with_backoff(rig_core::driver::Backoff::fixed(std::time::Duration::ZERO)),
-        ));
+        );
 
     let collector = SpanCollector::default();
     let subscriber = tracing_subscriber::registry().with(collector.clone());

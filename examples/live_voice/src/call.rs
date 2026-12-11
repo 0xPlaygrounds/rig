@@ -297,6 +297,14 @@ impl LiveMachine for Unattached {
     fn capabilities(&self) -> rig::live::LiveCapabilities {
         match *self {}
     }
+
+    fn is_audio_wire_frame(_: &serde_json::Map<String, serde_json::Value>) -> bool {
+        false
+    }
+
+    fn is_startup_wire_frame(_: &serde_json::Map<String, serde_json::Value>) -> bool {
+        false
+    }
 }
 
 impl Machine for Unattached {

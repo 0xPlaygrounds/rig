@@ -805,9 +805,11 @@ pub(super) const fn context_channel_event(channel: ContextChannel) -> &'static s
 /// Encode a [`DecisionItem`] as a `decision.item.create` wire payload.
 pub(super) fn encode_decision_item(wire_id: &str, item: &DecisionItem) -> Result<Value, LiveError> {
     if item.content.is_empty() {
-        return Err(LiveError::Unsupported(
+        return Err(LiveError::Invalid(SetupError::new(
+            "decision_item.content",
+            "[]",
             "decision item must contain at least one content part",
-        ));
+        )));
     }
     let text_part_type = match item.role {
         DecisionItemRole::System | DecisionItemRole::User => "input_text",
@@ -821,14 +823,18 @@ pub(super) fn encode_decision_item(wire_id: &str, item: &DecisionItem) -> Result
             }
             DecisionItemPart::Image { url, detail } => {
                 if item.role == DecisionItemRole::Assistant {
-                    return Err(LiveError::Unsupported(
+                    return Err(LiveError::Invalid(SetupError::new(
+                        "decision_item.content",
+                        "assistant+image",
                         "assistant decision items support text parts only",
-                    ));
+                    )));
                 }
                 if url.trim().is_empty() {
-                    return Err(LiveError::Unsupported(
+                    return Err(LiveError::Invalid(SetupError::new(
+                        "decision_item.image_url",
+                        "<empty>",
                         "decision item image url must not be empty",
-                    ));
+                    )));
                 }
                 let mut obj = Map::new();
                 obj.insert("type".to_owned(), Value::String("input_image".to_owned()));
@@ -865,27 +871,44 @@ const TYPED_PATCH_DELEGATION_KEYS: &[&str] = &[
     "text",
 ];
 
+fn json_value_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
 /// Encode a [`SessionPatch`] into the `session` object of a `session.update`
 /// frame, preserving the tri-state distinction between `Patch::Keep` (omitted),
 /// `Patch::Clear` (`null`), and `Patch::Set` (encoded value).
 pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveError> {
     if let Some(extra) = &patch.extra {
         let Some(extra_obj) = extra.as_object() else {
-            return Err(LiveError::Unsupported(
+            return Err(LiveError::Invalid(SetupError::new(
+                "session_update.extra",
+                json_value_kind(extra),
                 "session update extra must be a JSON object",
-            ));
+            )));
         };
         if let Some(extra_delegation) = extra_obj.get("delegation") {
             let Some(del_obj) = extra_delegation.as_object() else {
-                return Err(LiveError::Unsupported(
+                return Err(LiveError::Invalid(SetupError::new(
+                    "session_update.extra.delegation",
+                    json_value_kind(extra_delegation),
                     "session update extra.delegation must be a JSON object",
-                ));
+                )));
             };
             for protected in TYPED_PATCH_DELEGATION_KEYS {
                 if del_obj.contains_key(*protected) {
-                    return Err(LiveError::Unsupported(
+                    return Err(LiveError::Invalid(SetupError::new(
+                        "session_update.extra.delegation",
+                        *protected,
                         "session update extra cannot override typed delegation patch fields",
-                    ));
+                    )));
                 }
             }
         }
@@ -909,11 +932,15 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
         Patch::Set(tools) => {
             let mut encoded = Vec::with_capacity(tools.len());
             for tool in tools {
-                validate_tool_object_schema(tool, "tools", false).map_err(|_| {
-                    LiveError::Unsupported("session update tool parameters must be an object")
-                })?;
+                validate_tool_object_schema(tool, "tools", false)?;
                 let value = serde_json::to_value(ResponsesToolDefinition::from(tool.clone()))
-                    .map_err(|_| LiveError::Unsupported("failed to encode tool definition"))?;
+                    .map_err(|err| {
+                        LiveError::Invalid(SetupError::new(
+                            "session_update.tools",
+                            tool.name.as_str(),
+                            format!("failed to encode tool definition: {err}"),
+                        ))
+                    })?;
                 encoded.push(value);
             }
             delegation.insert("tools".to_owned(), Value::Array(encoded));
@@ -928,24 +955,33 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
             if let ToolChoice::Specific { function_names } = choice {
                 match &patch.tools {
                     Patch::Clear => {
-                        return Err(LiveError::Unsupported(
+                        return Err(LiveError::Invalid(SetupError::new(
+                            "session_update.tool_choice",
+                            "specific",
                             "specific tool_choice cannot be set when tools are cleared",
-                        ));
+                        )));
                     }
                     Patch::Set(tools) => {
                         for name in function_names {
                             if !tools.iter().any(|t| t.name == *name) {
-                                return Err(LiveError::Unsupported(
+                                return Err(LiveError::Invalid(SetupError::new(
+                                    "session_update.tool_choice",
+                                    name.as_str(),
                                     "specific tool_choice names a tool absent from session update tools",
-                                ));
+                                )));
                             }
                         }
                     }
                     Patch::Keep => {}
                 }
             }
-            let encoded = tool_choice(choice.clone())
-                .map_err(|_| LiveError::Unsupported("unsupported tool_choice in session update"))?;
+            let encoded = tool_choice(choice.clone()).map_err(|err| {
+                LiveError::Invalid(SetupError::new(
+                    "session_update.tool_choice",
+                    format!("{choice:?}"),
+                    err.to_string(),
+                ))
+            })?;
             delegation.insert("tool_choice".to_owned(), encoded);
         }
     }
@@ -1003,9 +1039,11 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
                 }
                 Patch::Set(summary) => {
                     if !matches!(summary.as_str(), "auto" | "concise" | "detailed") {
-                        return Err(LiveError::Unsupported(
+                        return Err(LiveError::Invalid(SetupError::new(
+                            "session_update.reasoning_summary",
+                            summary,
                             "reasoning summary must be `auto`, `concise`, or `detailed`",
-                        ));
+                        )));
                     }
                     obj.insert("summary".to_owned(), Value::String(summary.clone()));
                 }

@@ -29,7 +29,7 @@ use rig::link::socket::Sockets;
 use rig::live::{
     Activity, AudioFormat, CaptionAdmission, CommandId, ContextChannel, DecisionItem, Delegation,
     HistoryItem, InputTrack, LinkObservation, LinkObserver, LiveControl, LiveEvent, LiveMedia,
-    LiveOptions, LiveSetup, Pacing, ReplyBoundary, Utterances, VoiceId,
+    LiveSetup, Pacing, ReplyBoundary, Utterances, VoiceId,
 };
 use rig::message::Message;
 use rig::observer::{Observation, Observed, Observer, observing};
@@ -160,7 +160,7 @@ async fn main() -> Result<()> {
     };
 
     let machine = GptLive::new(setup)
-        .with_options(LiveOptions::gpt_live())
+        .with_options(GptLive::default_options())
         .with_input_track(track)?
         .with_reply_boundary(boundary)
         .with_utterances(utterances);

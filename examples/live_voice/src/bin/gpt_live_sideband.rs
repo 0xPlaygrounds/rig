@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use rig::link::socket::Sockets;
-use rig::live::{ContextChannel, LiveControl, LiveEvent, LiveOptions};
+use rig::live::{ContextChannel, LiveControl, LiveEvent};
 use rig::providers::openai::OpenAIConfig;
 use rig::providers::openai::gpt_live::GptLive;
 use rig::rig_tungstenite::TungsteniteClient;
@@ -27,8 +27,11 @@ async fn main() -> Result<()> {
     let config = OpenAIConfig::from_env()?;
     let dial = config.live_sideband(&session_id)?;
     let sockets = Sockets::new(TungsteniteClient::new());
-    let mut sideband =
-        LinkSession::open(GptLive::sideband(LiveOptions::gpt_live()), &sockets, dial);
+    let mut sideband = LinkSession::open(
+        GptLive::sideband(GptLive::default_options()),
+        &sockets,
+        dial,
+    );
     let clock = Instant::now();
     let deadline = Duration::from_secs(30);
 

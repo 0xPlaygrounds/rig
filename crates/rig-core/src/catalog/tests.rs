@@ -2337,3 +2337,98 @@ fn mode_only_rows_audio_tiers_anthropic_speed_and_alias_collisions() {
         "conflicting aliases must not silently pick an arbitrary price"
     );
 }
+
+#[test]
+fn audio_cost_for_applies_long_context_and_matches_for_input_tokens() {
+    let lc_rates = Rates {
+        input: Some(2.0),
+        output: Some(8.0),
+        input_audio: Some(30.0),
+        output_audio: Some(60.0),
+        ..Rates::default()
+    };
+    let pricing = Pricing::new(1.0, 4.0)
+        .with_audio(AudioPricing::new().with_input(10.0).with_output(20.0))
+        .with_long_context(LongContext::new(100_000, lc_rates))
+        .with_tier(TierPricing::factor("priority", 2.0));
+
+    let under = AudioUsage::new().input_tokens(50_000).output_tokens(10_000);
+    let over = AudioUsage::new()
+        .input_tokens(150_000)
+        .output_tokens(10_000);
+
+    // Below threshold: uses base audio rates (10 / 20).
+    let under_std = pricing.audio_cost(&under);
+    assert_eq!(
+        under_std,
+        pricing.for_input_tokens(50_000).audio_cost(&under)
+    );
+    assert!(
+        under_std
+            .is_some_and(|c| (c.total - (50_000.0 * 10.0 + 10_000.0 * 20.0) / 1e6).abs() < 1e-12)
+    );
+
+    // Above threshold: uses long-context audio rates (30 / 60), matching for_input_tokens.
+    let over_std = pricing.audio_cost(&over);
+    assert_eq!(
+        over_std,
+        pricing.for_input_tokens(150_000).audio_cost(&over)
+    );
+    assert!(
+        over_std
+            .is_some_and(|c| (c.total - (150_000.0 * 30.0 + 10_000.0 * 60.0) / 1e6).abs() < 1e-12)
+    );
+
+    // Above threshold + factor tier: scales long-context audio rates by 2x.
+    let over_prio = pricing.audio_cost_for(&over, Some("priority"));
+    assert_eq!(
+        over_prio,
+        pricing
+            .for_input_tokens(150_000)
+            .audio_cost_for(&over, Some("priority"))
+    );
+    assert!(over_prio.is_some_and(|c| {
+        (c.total - 2.0 * (150_000.0 * 30.0 + 10_000.0 * 60.0) / 1e6).abs() < 1e-12
+    }));
+
+    // Unused invalid audio rate (output = NaN with 0 output tokens) still prices input.
+    let sparse_bad_output =
+        Pricing::audio_only(AudioPricing::new().with_input(10.0).with_output(f64::NAN));
+    let input_only = AudioUsage::new().input_tokens(1_000_000);
+    assert!(
+        sparse_bad_output
+            .audio_cost(&input_only)
+            .is_some_and(|c| (c.total - 10.0).abs() < 1e-12)
+    );
+
+    // Flattening an explicit "default" tier without its own long_context schedule
+    // preserves its unavailability instead of falling back to the base bracket.
+    let shadowed = Pricing::new(1.0, 4.0)
+        .with_audio(AudioPricing::new().with_input(10.0))
+        .with_long_context(LongContext::new(100_000, lc_rates))
+        .with_tier(TierPricing::rates(
+            "default",
+            Rates {
+                input: Some(1.5),
+                output: Some(5.0),
+                input_audio: Some(12.0),
+                ..Rates::default()
+            },
+        ));
+    assert_eq!(shadowed.audio_cost_for(&over, Some("default")), None);
+    assert_eq!(
+        shadowed
+            .for_input_tokens(150_000)
+            .audio_cost_for(&over, Some("default")),
+        None
+    );
+
+    // Mixed text + audio prompt exceeding threshold uses for_input_tokens(total_prompt).
+    let mixed_audio = AudioUsage::new().input_tokens(20_000);
+    let mixed_flat = pricing.for_input_tokens(110_000);
+    assert!(
+        mixed_flat
+            .audio_cost(&mixed_audio)
+            .is_some_and(|c| (c.total - (20_000.0 * 30.0) / 1e6).abs() < 1e-12)
+    );
+}

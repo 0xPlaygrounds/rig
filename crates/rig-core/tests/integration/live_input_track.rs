@@ -295,7 +295,7 @@ async fn g711_20_22ms_pacing_sends_codec_silence_and_unsupported_formats_fail_be
         Duration::from_millis(20),
         true,
     ));
-    ensure!(matches!(err_zero_tick, Err(LiveError::Unsupported(_))));
+    ensure!(matches!(err_zero_tick, Err(LiveError::Invalid(_))));
 
     let err_silence_gt_max = GptLive::new(setup()).with_input_track(InputTrack::wall_time(
         AudioFormat::PCM_16K,
@@ -303,7 +303,7 @@ async fn g711_20_22ms_pacing_sends_codec_silence_and_unsupported_formats_fail_be
         Duration::from_millis(20),
         true,
     ));
-    ensure!(matches!(err_silence_gt_max, Err(LiveError::Unsupported(_))));
+    ensure!(matches!(err_silence_gt_max, Err(LiveError::Invalid(_))));
 
     // Supported G.711 μ-law at 20 ms tick / 22 ms max_per_tick with codec silence (0xFF).
     let tick = Duration::from_millis(20);

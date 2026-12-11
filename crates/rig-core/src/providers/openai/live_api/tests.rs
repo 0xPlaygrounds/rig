@@ -198,9 +198,9 @@ fn decoders_scrub_error_bodies_and_parse_valid_replies() {
         err,
         LiveApiError::Http {
             status: StatusCode::INTERNAL_SERVER_ERROR,
-            class: LiveApiErrorClass::Server,
         }
     );
+    assert_eq!(err.class(), Some(LiveApiErrorClass::Server));
     assert!(!format!("{err}").contains("123-45-6789"));
     assert!(!format!("{err:?}").contains("123-45-6789"));
 

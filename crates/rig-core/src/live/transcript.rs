@@ -25,23 +25,23 @@ pub enum TranscriptFilter {
 
 /// Output of filtering one transcript fragment.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FilteredFragment {
+pub(crate) struct FilteredFragment {
     /// Filtered fragment text (empty when the fragment held only sound tags).
-    pub text: String,
+    pub(crate) text: String,
     /// Inner text of each removed sound tag (for optional observer reporting).
-    pub removed_sounds: Vec<String>,
+    pub(crate) removed_sounds: Vec<String>,
     /// Count of complete `[...]` bracket spans left untouched (e.g. digits or
     /// over `max_len`).
-    pub other_tags: usize,
+    pub(crate) other_tags: usize,
     /// Whether the remaining text contains at least one spoken letter or digit
     /// (pure punctuation or sound tags cannot interrupt a reply).
-    pub has_spoken_words: bool,
+    pub(crate) has_spoken_words: bool,
 }
 
 /// Apply `filter` to a single transcript `fragment` without buffering across
 /// fragments.
 #[must_use]
-pub fn filter_fragment(filter: TranscriptFilter, fragment: &str) -> FilteredFragment {
+pub(crate) fn filter_fragment(filter: TranscriptFilter, fragment: &str) -> FilteredFragment {
     let TranscriptFilter::SoundTags { max_len, .. } = filter else {
         return FilteredFragment {
             text: fragment.to_owned(),

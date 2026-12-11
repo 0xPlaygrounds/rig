@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::completion::{Reasoning, ServiceTier, ToolDefinition, Verbosity};
 use crate::message::{ImageDetail, ToolChoice};
 
-use super::{LiveError, OutputTokens};
+use super::{LiveError, OutputTokens, SetupError};
 
 /// Default timeout waiting for the provider's close acknowledgment after
 /// sending a session close request.
@@ -148,7 +148,11 @@ impl<M> Receipts<M> {
         deadline: Option<Duration>,
     ) -> Result<(), LiveError> {
         if self.pending.iter().any(|entry| entry.command == command) {
-            return Err(LiveError::Unsupported("duplicate pending command id"));
+            return Err(LiveError::Invalid(SetupError::new(
+                "client_event_id",
+                command.to_string(),
+                "duplicate pending command id",
+            )));
         }
         if self.pending.len() >= self.limit
             && (deadline.is_some() || !self.pending.iter().any(|entry| entry.due.is_none()))
@@ -385,27 +389,6 @@ impl ErrorPolicy {
         Self {
             survivable: Vec::new(),
             default_class: ErrorClass::Survivable,
-        }
-    }
-
-    /// Default policy for OpenAI GPT Live: survives audio rate-limit excess,
-    /// single native decision failures, append size refusals, and moderation
-    /// (`content_filter`) refusals; all other errors end the session.
-    #[must_use]
-    pub fn gpt_live() -> Self {
-        Self {
-            survivable: vec![
-                ErrorMatch::code("input_audio_rate_limit_exceeded"),
-                ErrorMatch::code("decision_failed"),
-                ErrorMatch::code("content_filter"),
-                ErrorMatch::code("context_length_exceeded"),
-                ErrorMatch::code("string_above_max_length"),
-                ErrorMatch::code_and_message("invalid_value", "token"),
-                ErrorMatch::code_and_message("invalid_value", "too long"),
-                ErrorMatch::code_and_message("invalid_value", "length"),
-                ErrorMatch::code_and_message("invalid_value", "limit"),
-            ],
-            default_class: ErrorClass::EndsSession,
         }
     }
 
@@ -646,14 +629,18 @@ impl LanguageTag {
     /// private-use tag).
     ///
     /// # Errors
-    /// Returns [`LiveError::Unsupported`] when `tag` is empty, longer than 35
+    /// Returns [`LiveError::Invalid`] when `tag` is empty, longer than 35
     /// characters, or fails RFC 5646 subtag syntax validation.
     pub fn new(tag: impl Into<String>) -> Result<Self, LiveError> {
         let raw = tag.into();
         if is_valid_bcp47(&raw) {
             Ok(Self(raw))
         } else {
-            Err(LiveError::Unsupported("invalid BCP-47 language tag"))
+            Err(LiveError::Invalid(SetupError::new(
+                "language",
+                format!("<invalid {} bytes>", raw.len()),
+                "invalid BCP-47 language tag",
+            )))
         }
     }
 
@@ -988,20 +975,6 @@ impl Default for LiveOptions {
             raw_events: false,
             receipt_deadline: None,
             error_policy: ErrorPolicy::survive_all(),
-            close_wait: DEFAULT_CLOSE_WAIT,
-        }
-    }
-}
-
-impl LiveOptions {
-    /// Default options for OpenAI GPT Live (`raw_events: false`,
-    /// `receipt_deadline: None`, [`ErrorPolicy::gpt_live`], `close_wait: 10 s`).
-    #[must_use]
-    pub fn gpt_live() -> Self {
-        Self {
-            raw_events: false,
-            receipt_deadline: None,
-            error_policy: ErrorPolicy::gpt_live(),
             close_wait: DEFAULT_CLOSE_WAIT,
         }
     }

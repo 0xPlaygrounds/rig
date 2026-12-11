@@ -13,8 +13,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use rig_core::link::socket::Sockets;
 use rig_core::live::{
-    CommandId, LinkObservation, LinkObserver, LiveControl, LiveEvent, LiveMedia, LiveSetup,
-    ObserverOptions, StartupOutcome, StartupPhase,
+    CommandId, LinkObservation, LinkObserver, LiveControl, LiveEvent, LiveLane, LiveMedia,
+    LiveSetup, ObserverOptions, StartupOutcome, StartupPhase,
 };
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::gpt_live::GptLive;
@@ -43,7 +43,7 @@ impl SessionClock for FakeClock {
 enum Recorded {
     Startup(String),
     Sent {
-        lane: String,
+        lane: LiveLane,
         frame: String,
         command: Option<CommandId>,
     },
@@ -78,7 +78,7 @@ impl LinkObserver for MemoryObserver {
                 frame,
                 command,
             } => Recorded::Sent {
-                lane: lane.to_owned(),
+                lane,
                 frame: frame.to_owned(),
                 command,
             },
@@ -193,11 +193,15 @@ async fn observer_sees_frames_privately_and_respects_raw_and_audio_flags() -> Re
         );
         let sent_count = records
             .iter()
-            .filter(|r| matches!(
-                r,
-                Recorded::Sent { lane, frame, command }
-                    if lane == "control" && frame.contains("response.item.create") && *command == sent_cmd
-            ))
+            .filter(|r| {
+                matches!(
+                    r,
+                    Recorded::Sent { lane, frame, command }
+                        if *lane == LiveLane::Control
+                            && frame.contains("response.item.create")
+                            && *command == sent_cmd
+                )
+            })
             .count();
         ensure!(
             sent_count == 1,
@@ -450,6 +454,12 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
         fn capabilities(&self) -> rig_core::live::LiveCapabilities {
             rig_core::live::LiveCapabilities::default()
         }
+        fn is_audio_wire_frame(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+            rig_core::providers::gemini::live::GeminiLive::is_audio_wire_frame(obj)
+        }
+        fn is_startup_wire_frame(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+            rig_core::providers::gemini::live::GeminiLive::is_startup_wire_frame(obj)
+        }
     }
 
     let escaped_gemini_audio = r#"{"serverContent":{"modelTurn":{"parts":[{"\u0069nlineData":{"mimeType":"audio/pcm","data":"AAAA"}}]}}}"#;
@@ -545,7 +555,6 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
                         code: Some("CANARY_PROVIDER_CODE".into()),
                         message: "CANARY_PROVIDER_MSG".into(),
                         param: None,
-                        command: Some(CommandId::new(NonZeroU64::MIN)),
                         class: ErrorClass::EndsSession,
                     },
                 })?;
@@ -563,6 +572,12 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
         }
         fn capabilities(&self) -> rig_core::live::LiveCapabilities {
             rig_core::live::LiveCapabilities::default()
+        }
+        fn is_audio_wire_frame(_: &serde_json::Map<String, serde_json::Value>) -> bool {
+            false
+        }
+        fn is_startup_wire_frame(_: &serde_json::Map<String, serde_json::Value>) -> bool {
+            false
         }
     }
 

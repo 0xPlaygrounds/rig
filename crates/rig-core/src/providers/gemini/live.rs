@@ -72,23 +72,6 @@ impl GeminiConfig {
     }
 }
 
-/// One-shot replacement setup used when Gemini Live refuses the initial setup
-/// message before `setupComplete`. Once applied, the recovered setup replaces
-/// the initial setup for reconnects and no further replacement is attempted.
-#[derive(Clone, Debug)]
-pub struct SetupRecovery {
-    /// Replacement setup sent once after initial setup refusal.
-    pub fallback: LiveSetup,
-}
-
-impl SetupRecovery {
-    /// Construct a one-shot setup recovery policy with `fallback`.
-    #[must_use]
-    pub fn new(fallback: LiveSetup) -> Self {
-        Self { fallback }
-    }
-}
-
 /// Gemini Live context-window compression configuration
 /// (`setup.contextWindowCompression`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -236,17 +219,17 @@ impl GeminiLive {
         self
     }
 
-    /// Configure a one-shot [`SetupRecovery`] fallback sent if the server
-    /// refuses the initial setup before `setupComplete`. Must be called before
-    /// the socket opens (no-op once the initial setup has been sent).
+    /// Configure a one-shot fallback [`LiveSetup`] sent if the server refuses
+    /// the initial setup before `setupComplete`. Must be called before the
+    /// socket opens (no-op once the initial setup has been sent).
     #[must_use]
-    pub fn with_setup_recovery(mut self, recovery: SetupRecovery) -> Self {
+    pub fn with_setup_recovery(mut self, fallback: LiveSetup) -> Self {
         if let SetupPhase::Initial {
             recovery: ref mut slot,
             ..
         } = self.phase
         {
-            *slot = Some(recovery.fallback);
+            *slot = Some(fallback);
         }
         self
     }
@@ -402,9 +385,11 @@ impl GeminiLive {
             return Ok(());
         }
         if !samples.len().is_multiple_of(2) {
-            return Err(LiveError::Unsupported(
+            return Err(LiveError::Invalid(SetupError::new(
+                "audio",
+                format!("{} bytes", samples.len()),
                 "PCM16 pre-roll audio chunk must have an even byte length",
-            ));
+            )));
         }
         // Copy only the retained tail into owned storage bounded by `pre_roll_cap`
         // so oversized caller buffers are never pinned.
@@ -830,6 +815,35 @@ impl LiveMachine for GeminiLive {
     fn validate_setup(&self) -> Result<(), SetupError> {
         self.validate_all()
     }
+
+    fn is_audio_wire_frame(obj: &serde_json::Map<String, Value>) -> bool {
+        let realtime_audio = obj
+            .get("realtimeInput")
+            .and_then(Value::as_object)
+            .is_some_and(|ri| {
+                ri.contains_key("audio")
+                    || ri.contains_key("mediaChunks")
+                    || ri.contains_key("media_chunks")
+            });
+        if realtime_audio {
+            return true;
+        }
+        obj.get("serverContent")
+            .and_then(|sc| sc.get("modelTurn"))
+            .and_then(|mt| mt.get("parts"))
+            .and_then(Value::as_array)
+            .is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    part.as_object().is_some_and(|item| {
+                        item.contains_key("inlineData") || item.contains_key("inline_data")
+                    })
+                })
+            })
+    }
+
+    fn is_startup_wire_frame(obj: &serde_json::Map<String, Value>) -> bool {
+        obj.contains_key("setup")
+    }
 }
 
 fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
@@ -1104,7 +1118,6 @@ impl Machine for GeminiLive {
                 code,
                 message,
                 param: None,
-                command: None,
                 class,
             };
             if class == ErrorClass::EndsSession {

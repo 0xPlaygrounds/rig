@@ -13,8 +13,7 @@ use rig_core::completion::ToolDefinition;
 use rig_core::link::socket::Sockets;
 use rig_core::live::{
     AudioFormat, BackendEvent, ContextChannel, Delegation, DelegationTarget, LiveControl,
-    LiveError, LiveEvent, LiveMedia, LiveOptions, LiveSetup, ReplyBoundary, ReplyEndReason,
-    ResponsesBackend,
+    LiveError, LiveEvent, LiveMedia, LiveSetup, ReplyBoundary, ReplyEndReason, ResponsesBackend,
 };
 use rig_core::message::ToolName;
 use rig_core::providers::openai::OpenAIConfig;
@@ -355,7 +354,8 @@ async fn gpt_live_sideband_sends_no_startup_refuses_audio_steers_controls_and_dr
     );
     ensure!(cfg.live_sideband("bad/id").is_err());
 
-    let mut sideband = LinkSession::open(GptLive::sideband(LiveOptions::gpt_live()), &sockets, req);
+    let mut sideband =
+        LinkSession::open(GptLive::sideband(GptLive::default_options()), &sockets, req);
 
     // Sideband becomes Ready on Opened without sending session.start.
     let mut ready = false;

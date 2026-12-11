@@ -161,11 +161,10 @@ async fn default_gpt_live_policy_survives_four_classes_and_ends_on_unknown() -> 
             error: LiveError::Provider {
                 code: Some(c),
                 param: Some(p),
-                command: Some(err_cmd),
                 class: ErrorClass::Survivable,
                 ..
             },
-        } if *command == expected_cmd && *err_cmd == expected_cmd && c == "content_filter" && p == "item.content"
+        } if *command == expected_cmd && c == "content_filter" && p == "item.content"
     )));
     // Session continued past all four survivable errors.
     ensure!(
@@ -304,7 +303,7 @@ async fn custom_and_strict_error_policies_override_defaults() -> Result<()> {
     let fake = Fake::start(Protocol::GptLive, allow_script, &clock).await?;
     let session_clock = FakeClock(clock);
     let config = OpenAIConfig::new("sk-test").with_base_url(format!("{}/v1", fake.http_url()));
-    let policy = ErrorPolicy::gpt_live().allow(ErrorMatch::code("something_new"));
+    let policy = GptLive::default_error_policy().allow(ErrorMatch::code("something_new"));
     let mut session = LinkSession::open(
         GptLive::new(setup()).with_error_policy(policy),
         &Sockets::new(TungsteniteClient::new()),

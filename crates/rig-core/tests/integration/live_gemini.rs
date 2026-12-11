@@ -20,7 +20,7 @@ use rig_core::live::{
     AudioFormat, HistoryItem, LiveControl, LiveEvent, LiveMedia, LiveSetup, LiveToolCall,
 };
 use rig_core::providers::gemini::GeminiConfig;
-use rig_core::providers::gemini::live::{ContextWindowCompression, GeminiLive, SetupRecovery};
+use rig_core::providers::gemini::live::{ContextWindowCompression, GeminiLive};
 use rig_core::session::{Clock as SessionClock, LinkSession};
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
 use rig_tungstenite::TungsteniteClient;
@@ -218,7 +218,7 @@ async fn setup_recovery_sends_one_replacement_retains_it_on_reconnect_and_never_
 
     // Session 1
     let mut s1 = LinkSession::open(
-        GeminiLive::new(initial.clone()).with_setup_recovery(SetupRecovery::new(fallback.clone())),
+        GeminiLive::new(initial.clone()).with_setup_recovery(fallback.clone()),
         &sockets,
         cfg.live_socket()?,
     );
@@ -247,7 +247,7 @@ async fn setup_recovery_sends_one_replacement_retains_it_on_reconnect_and_never_
 
     // Session 3: second refusal ends session without sending a third setup
     let mut s3 = LinkSession::open(
-        GeminiLive::new(initial).with_setup_recovery(SetupRecovery::new(fallback)),
+        GeminiLive::new(initial).with_setup_recovery(fallback),
         &sockets,
         cfg.live_socket()?,
     );

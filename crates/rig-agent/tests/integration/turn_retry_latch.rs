@@ -27,7 +27,7 @@ use rig_agent::{
     tool::{Tool, ToolContext, ToolExecutionError},
 };
 use rig_core::{
-    driver::{Backoff, Retry, RetryPolicy},
+    driver::{Backoff, RetryPolicy},
     http_client::{self, BoxedStream, Bytes, DynHttpClient, HttpClientExt, RequestBody},
     providers::openai::OpenAIConfig,
     streaming::{Item, StreamEvent},
@@ -177,8 +177,8 @@ fn server_error() -> HttpAction {
     )
 }
 
-fn zero_backoff_retry(retries: u32) -> Retry {
-    Retry::policy(RetryPolicy::new(retries).with_backoff(Backoff::fixed(Duration::ZERO)))
+fn zero_backoff_retry(retries: u32) -> RetryPolicy {
+    RetryPolicy::new(retries).with_backoff(Backoff::fixed(Duration::ZERO))
 }
 
 fn model_over(http: &ScriptedHttp) -> rig_core::DynModel<rig_core::operation::Completion> {
