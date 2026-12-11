@@ -1,8 +1,10 @@
-//! Proof `P-L17`: configurable `close_wait` (10 s default vs 2 s override),
-//! final `SessionSnapshot` emitted as `LiveEvent::Described` before `Ended`,
-//! and `LinkError::CloseTimedOut(close_wait)` when the provider never answers.
+//! Configurable `close_wait` (10 s default vs 2 s override), final
+//! `SessionSnapshot` emitted as `LiveEvent::Described` before `Ended`, and
+//! `LinkError::CloseTimedOut(close_wait)` when the provider never answers.
 
 use std::ops::ControlFlow;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
@@ -15,18 +17,24 @@ use rig_core::session::{Clock as SessionClock, LinkSession};
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
 use rig_tungstenite::TungsteniteClient;
 use serde_json::json;
+use tokio::sync::Notify;
 
 #[derive(Clone)]
-struct FakeClock(Clock);
+struct FakeClock {
+    clock: Clock,
+    deadline_armed: Arc<Notify>,
+}
 
 impl SessionClock for FakeClock {
     fn now(&self) -> Duration {
-        self.0.now()
+        self.clock.now()
     }
 
     fn wait_until(&self, at: Duration) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let clock = self.0.clone();
+        let clock = self.clock.clone();
+        let armed = Arc::clone(&self.deadline_armed);
         async move {
+            armed.notify_one();
             clock.reach(at).await;
         }
     }
@@ -66,8 +74,13 @@ async fn default_close_wait_emits_final_described_before_ended() -> Result<()> {
         .close(1000, "");
 
     let clock = Clock::new();
+    let deadline_armed = Arc::new(Notify::new());
+    let done = Arc::new(AtomicBool::new(false));
     let fake = Fake::start(Protocol::GptLive, script, &clock).await?;
-    let session_clock = FakeClock(clock.clone());
+    let session_clock = FakeClock {
+        clock: clock.clone(),
+        deadline_armed: Arc::clone(&deadline_armed),
+    };
     let config = OpenAIConfig::new("sk-test").with_base_url(format!("{}/v1", fake.http_url()));
     let mut session = LinkSession::open(
         GptLive::new(setup()),
@@ -77,10 +90,16 @@ async fn default_close_wait_emits_final_described_before_ended() -> Result<()> {
 
     let mut events = Vec::new();
     let mut close_sent = false;
+    let done_driver = Arc::clone(&done);
     let driver = tokio::spawn(async move {
-        // Advance manual clock past the 3 s server delay once close is sent.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        clock.advance(Duration::from_secs(3));
+        deadline_armed.notified().await;
+        for _ in 0..16 {
+            if done_driver.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            clock.advance(Duration::from_millis(500));
+        }
     });
 
     loop {
@@ -97,6 +116,7 @@ async fn default_close_wait_emits_final_described_before_ended() -> Result<()> {
             break;
         }
     }
+    done.store(true, Ordering::Release);
     driver.await?;
     session.close(&session_clock).await?;
     fake.finish().await?;
@@ -137,8 +157,12 @@ async fn custom_close_wait_times_out_at_configured_duration() -> Result<()> {
             .wait(server_delay);
 
         let clock = Clock::new();
+        let deadline_armed = Arc::new(Notify::new());
         let fake = Fake::start(Protocol::GptLive, script, &clock).await?;
-        let session_clock = FakeClock(clock.clone());
+        let session_clock = FakeClock {
+            clock: clock.clone(),
+            deadline_armed: Arc::clone(&deadline_armed),
+        };
         let config = OpenAIConfig::new("sk-test").with_base_url(format!("{}/v1", fake.http_url()));
         let mut session = LinkSession::open(
             GptLive::new(setup()).with_close_wait(Duration::from_secs(2)),
@@ -148,7 +172,7 @@ async fn custom_close_wait_times_out_at_configured_duration() -> Result<()> {
 
         let mut close_sent = false;
         let driver = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            deadline_armed.notified().await;
             clock.advance(Duration::from_secs(2));
         });
 

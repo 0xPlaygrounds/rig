@@ -111,26 +111,28 @@ pub struct Receipt {
 }
 
 #[derive(Debug)]
-struct PendingReceipt {
+struct PendingReceipt<M> {
     command: CommandId,
     due: Option<Duration>,
+    meta: M,
 }
 
 /// Bounded table of in-flight receipted commands, matched by [`CommandId`]
-/// rather than arrival order.
+/// rather than arrival order, carrying optional per-command metadata `M` that
+/// is evicted and drained together with the receipt entry.
 #[derive(Debug)]
-pub(crate) struct Receipts {
+pub(crate) struct Receipts<M = ()> {
     limit: usize,
-    pending: VecDeque<PendingReceipt>,
+    pending: VecDeque<PendingReceipt<M>>,
 }
 
-impl Default for Receipts {
+impl<M> Default for Receipts<M> {
     fn default() -> Self {
         Self::with_limit(MAX_PENDING_RECEIPTS)
     }
 }
 
-impl Receipts {
+impl<M> Receipts<M> {
     pub(crate) fn with_limit(limit: usize) -> Self {
         Self {
             limit: limit.max(1),
@@ -155,18 +157,19 @@ impl Receipts {
         Ok(())
     }
 
-    /// Record a command waiting for a provider receipt.
+    /// Record a command and its metadata waiting for a provider receipt.
     ///
     /// Rejects duplicate in-flight command ids. When a finite `deadline` is
     /// set and the table is full, fails with [`LiveError::TooManyPendingCommands`].
     /// When `deadline` is `None` and the table is full, evicts the oldest
-    /// untimed entry so long sessions whose peer omits an acknowledgment cannot
-    /// wedge permanently while memory stays bounded.
-    pub(crate) fn register(
+    /// untimed entry (and its metadata) so long sessions whose peer omits an
+    /// acknowledgment cannot wedge permanently while memory stays bounded.
+    pub(crate) fn register_with(
         &mut self,
         command: CommandId,
         now: Duration,
         deadline: Option<Duration>,
+        meta: M,
     ) -> Result<(), LiveError> {
         self.check_register(command, deadline)?;
         if self.pending.len() >= self.limit
@@ -176,21 +179,40 @@ impl Receipts {
             self.pending.remove(pos);
         }
         let due = deadline.map(|timeout| now.saturating_add(timeout));
-        self.pending.push_back(PendingReceipt { command, due });
+        self.pending
+            .push_back(PendingReceipt { command, due, meta });
         Ok(())
     }
 
-    /// Remove and confirm a pending command by id, regardless of order.
-    pub(crate) fn take(&mut self, command: CommandId) -> bool {
-        let Some(pos) = self
+    /// Remove and return the metadata of a pending command by id, regardless
+    /// of order.
+    pub(crate) fn take_meta(&mut self, command: CommandId) -> Option<M> {
+        let pos = self
             .pending
             .iter()
-            .position(|entry| entry.command == command)
-        else {
-            return false;
-        };
-        self.pending.remove(pos);
-        true
+            .position(|entry| entry.command == command)?;
+        self.pending.remove(pos).map(|entry| entry.meta)
+    }
+
+    /// Remove and return the metadata of a pending command only when `matches`
+    /// accepts its metadata.
+    pub(crate) fn take_if(
+        &mut self,
+        command: CommandId,
+        matches: impl FnOnce(&M) -> bool,
+    ) -> Option<M> {
+        let pos = self
+            .pending
+            .iter()
+            .position(|entry| entry.command == command)?;
+        if !self
+            .pending
+            .get(pos)
+            .is_some_and(|entry| matches(&entry.meta))
+        {
+            return None;
+        }
+        self.pending.remove(pos).map(|entry| entry.meta)
     }
 
     /// Drain all remaining pending command ids in FIFO order (used on fatal
@@ -223,6 +245,23 @@ impl Receipts {
             }
         }
         expired
+    }
+}
+
+impl Receipts<()> {
+    #[allow(dead_code)]
+    pub(crate) fn register(
+        &mut self,
+        command: CommandId,
+        now: Duration,
+        deadline: Option<Duration>,
+    ) -> Result<(), LiveError> {
+        self.register_with(command, now, deadline, ())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn take(&mut self, command: CommandId) -> bool {
+        self.take_meta(command).is_some()
     }
 }
 

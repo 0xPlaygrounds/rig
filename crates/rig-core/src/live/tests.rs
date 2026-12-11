@@ -733,7 +733,7 @@ fn declared_capabilities_match_live_machines() {
     ));
 }
 
-/// P-L6 unit proof: `split_at_lines` preserves exact text when rejoined,
+/// Unit proof: `split_at_lines` preserves exact text when rejoined,
 /// cuts on line boundaries when lines fit, splits over-budget lines on UTF-8
 /// character boundaries, and handles empty / zero-budget inputs cleanly.
 #[test]
@@ -764,4 +764,30 @@ fn split_at_lines_preserves_text_and_respects_boundaries() {
     let e_parts = split_at_lines(emoji, 2);
     assert_eq!(e_parts, vec!["😀", "😃"]);
     assert_eq!(e_parts.concat(), emoji);
+}
+
+/// Table-driven admission check: all six live session controls are refused as
+/// `NotReady` before readiness on every `AudioRoute` and admitted once ready.
+#[test]
+fn admit_handles_new_controls_across_all_routes_and_readiness() {
+    let cid = CommandIds::new("t").next();
+    let controls = [
+        LiveControl::Context {
+            channel: ContextChannel::Thinking,
+            text: "fact".into(),
+            about: None,
+        },
+        LiveControl::AddDecisionItem(DecisionItem::user("item")),
+        LiveControl::RemoveDecisionItem("id_1".into()),
+        LiveControl::Mute(true),
+        LiveControl::Update(SessionPatch::default()),
+        LiveControl::Describe,
+    ];
+    for route in [AudioRoute::Events, AudioRoute::Track, AudioRoute::Elsewhere] {
+        for control in &controls {
+            let input = LiveInput::Control(cid, control.clone());
+            assert_eq!(admit(route, false, &input), Err(LiveError::NotReady));
+            assert_eq!(admit(route, true, &input), Ok(()));
+        }
+    }
 }

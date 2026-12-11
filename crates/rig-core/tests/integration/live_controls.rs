@@ -1,9 +1,9 @@
-//! Proofs `P-L3`, `P-L4`, `P-L6`, `P-L8`, and `P-L10` (offline fake scripts):
-//! decision context items, context channels (including explicit `delegation_id: null`
-//! on commentary and `Unsupported` on Gemini Live), append size refusals
-//! (`LiveError::TooLong` without auto-resend), `LiveEvent::Usage` keeping omitted
-//! counters as `None`, and session controls (`Mute`, tri-state `SessionPatch`,
-//! `Describe` + `SessionSnapshot::extra`).
+//! Offline integration coverage for decision context items, context channels
+//! (including explicit `delegation_id: null` on commentary and `Unsupported`
+//! on Gemini Live), append size refusals (`LiveError::TooLong` without
+//! auto-resend), `LiveEvent::Usage` keeping omitted counters as `None`, and
+//! session controls (`Mute`, tri-state `SessionPatch`, `Describe` +
+//! `SessionSnapshot::extra`).
 
 use std::ops::ControlFlow;
 use std::time::Duration;
@@ -47,9 +47,9 @@ fn setup() -> LiveSetup {
     }
 }
 
-/// P-L3 + P-L4: decision context item add/delete correlation and all three
-/// context channels (including explicit `delegation_id: null` on commentary
-/// and `Unsupported` on Gemini Live).
+/// Decision context item add/delete correlation and all three context channels
+/// (including explicit `delegation_id: null` on commentary and `Unsupported`
+/// on Gemini Live).
 #[tokio::test]
 async fn decision_items_and_context_channels_round_trip_and_gemini_refuses() -> Result<()> {
     let script = Script::new()
@@ -371,7 +371,7 @@ async fn decision_items_and_context_channels_round_trip_and_gemini_refuses() -> 
     Ok(())
 }
 
-/// P-L6: size refusal emits `LiveError::TooLong { command, limit }`, keeps the
+/// Size refusal emits `LiveError::TooLong { command, limit }`, keeps the
 /// session open, never auto-resends, and accepts `split_at_lines` chunks after.
 #[tokio::test]
 async fn append_too_long_refuses_without_auto_resend_and_accepts_split_parts() -> Result<()> {
@@ -516,9 +516,9 @@ async fn append_too_long_refuses_without_auto_resend_and_accepts_split_parts() -
     Ok(())
 }
 
-/// P-L8 + P-L10: cumulative usage + context fill keeping absent counters as
-/// `None`, plus `Mute`, tri-state `SessionPatch` (`Keep` omitted, `Clear` ->
-/// `null`, `Set` -> value), and `Describe` decoding `SessionSnapshot::extra`.
+/// Cumulative usage + context fill keeping absent counters as `None`, plus
+/// `Mute`, tri-state `SessionPatch` (`Keep` omitted, `Clear` -> `null`, `Set`
+/// -> value), and `Describe` decoding `SessionSnapshot::extra`.
 #[tokio::test]
 async fn usage_mute_patch_tristate_and_describe_snapshot() -> Result<()> {
     let script = Script::new()

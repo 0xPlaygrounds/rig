@@ -589,7 +589,7 @@ pub enum LiveError {
         limit: usize,
     },
     /// A context append exceeded the provider's size or token limit.
-    #[error("command {command} exceeded provider size limit (limit {limit:?})")]
+    #[error("command {command} exceeded provider size limit")]
     TooLong {
         /// Correlated command id of the refused append.
         command: CommandId,

@@ -68,6 +68,19 @@ const DEFAULT_FORMAT: AudioFormat = AudioFormat::PCM_24K;
 /// Maximum number of in-flight native Decisions delegations tracked at once.
 const MAX_PENDING_DECISIONS: usize = 256;
 
+/// Kind of in-flight receipted command, stored inside the bounded [`Receipts`]
+/// table so eviction, timeout, refusal, and ack-kind matching stay unified.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PendingKind {
+    Text,
+    Context,
+    AddDecisionItem,
+    RemoveDecisionItem(String),
+    Mute(bool),
+    Update,
+    Describe,
+}
+
 impl OpenAIConfig {
     /// The handshake request of a GPT Live WebSocket. The model is named in
     /// the session's setup.
@@ -115,9 +128,8 @@ pub struct GptLive<W = LiveSocket> {
     input_filter: TranscriptFilter,
     output_filter: TranscriptFilter,
     ids: CommandIds,
-    receipts: Receipts,
+    receipts: Receipts<PendingKind>,
     pending_decisions: VecDeque<String>,
-    pending_decision_removals: Vec<(CommandId, String)>,
     ready: bool,
     replies: Replies,
     /// Bytes of silence since the reply in progress last sounded, or since
@@ -232,7 +244,6 @@ impl<W: LiveWire> GptLive<W> {
             ids: CommandIds::new(prefix),
             receipts: Receipts::default(),
             pending_decisions: VecDeque::new(),
-            pending_decision_removals: Vec::new(),
             ready: false,
             replies: Replies::new(output_format),
             quiet: 0,
@@ -483,7 +494,6 @@ impl<W: LiveWire> Machine for GptLive<W> {
                     },
                 };
                 self.fail_all_pending_delegations(&close_err, out)?;
-                self.pending_decision_removals.clear();
                 return closed(close, out);
             }
             Input::Failed(error) => {
@@ -493,12 +503,10 @@ impl<W: LiveWire> Machine for GptLive<W> {
                     reason: "link failed".to_owned(),
                 };
                 self.fail_all_pending_delegations(&fail_err, out)?;
-                self.pending_decision_removals.clear();
                 return Err(error);
             }
             Input::Tick => {
                 for command in self.receipts.drain_expired(now) {
-                    self.take_pending_removal(command);
                     out.emit(LiveEvent::Error(LiveError::ReceiptTimedOut { command }))?;
                 }
                 if self.ready
@@ -525,7 +533,6 @@ impl<W: LiveWire> Machine for GptLive<W> {
                         reason: "close timed out".to_owned(),
                     };
                     self.fail_all_pending_delegations(&timeout_err, out)?;
-                    self.pending_decision_removals.clear();
                     return Err(LinkError::CloseTimedOut(self.options.close_wait).into());
                 }
                 return Ok(ControlFlow::Continue(()));
@@ -679,8 +686,15 @@ impl<W: LiveWire> Machine for GptLive<W> {
                         if self.pending_decisions.iter().any(|id| id == call) {
                             return Ok(ControlFlow::Continue(()));
                         }
-                        if self.pending_decisions.len() >= MAX_PENDING_DECISIONS {
-                            self.pending_decisions.pop_front();
+                        if self.pending_decisions.len() >= MAX_PENDING_DECISIONS
+                            && let Some(evicted) = self.pending_decisions.pop_front()
+                        {
+                            out.emit(LiveEvent::DecisionFailed {
+                                delegation: Some(evicted),
+                                error: LiveError::TooManyPendingCommands {
+                                    limit: MAX_PENDING_DECISIONS,
+                                },
+                            })?;
                         }
                         self.pending_decisions.push_back(call.to_owned());
                         out.emit(LiveEvent::Delegated {
@@ -700,8 +714,8 @@ impl<W: LiveWire> Machine for GptLive<W> {
                     }
                 }
             }
-            "decision.event" | "decision.completed" => {
-                match decode_decision_frame(event.kind.as_str(), &frame)? {
+            "decision.event" | "decision.completed" | "decision.failed" => {
+                match decode_decision_frame(event.kind.as_str(), &frame) {
                     DecodedDecision::Completed {
                         delegation,
                         trigger,
@@ -758,19 +772,25 @@ impl<W: LiveWire> Machine for GptLive<W> {
                 }
             }
             "session.muted" => {
-                if let Some((command, receipt)) = self.take_receipt(&event) {
+                if let Some((command, receipt, _)) =
+                    self.take_receipt_if(&event, |k| matches!(k, PendingKind::Mute(true)))
+                {
                     out.emit(LiveEvent::Accepted { command, receipt })?;
                 }
                 out.emit(LiveEvent::Muted(true))?;
             }
             "session.unmuted" => {
-                if let Some((command, receipt)) = self.take_receipt(&event) {
+                if let Some((command, receipt, _)) =
+                    self.take_receipt_if(&event, |k| matches!(k, PendingKind::Mute(false)))
+                {
                     out.emit(LiveEvent::Accepted { command, receipt })?;
                 }
                 out.emit(LiveEvent::Muted(false))?;
             }
             "session.updated" => {
-                if let Some((command, receipt)) = self.take_receipt(&event) {
+                if let Some((command, receipt, _)) = self.take_receipt_if(&event, |k| {
+                    matches!(k, PendingKind::Update | PendingKind::Describe)
+                }) {
                     out.emit(LiveEvent::Accepted { command, receipt })?;
                 }
                 if let Some(snapshot) = event.session.and_then(decode_session_snapshot) {
@@ -784,9 +804,16 @@ impl<W: LiveWire> Machine for GptLive<W> {
                     .or_else(|| event.item.0.as_ref().and_then(|i| i.id.as_option()))
                     .filter(|id| !id.is_empty())
                     .map(str::to_owned);
-                if let Some((command, receipt)) = self.take_receipt(&event) {
+                if let Some((command, receipt, _)) =
+                    self.take_receipt_if(&event, |k| matches!(k, PendingKind::AddDecisionItem))
+                {
                     out.emit(LiveEvent::Accepted { command, receipt })?;
                     out.emit(LiveEvent::DecisionItemAdded { command, item })?;
+                } else if self.options.raw_events {
+                    out.emit(LiveEvent::Raw(RawFrame {
+                        kind: event.kind.into_owned(),
+                        body: frame,
+                    }))?;
                 }
             }
             "decision.item.deleted" | "session.decision_item.deleted" => {
@@ -796,18 +823,26 @@ impl<W: LiveWire> Machine for GptLive<W> {
                     .or_else(|| event.item.0.as_ref().and_then(|i| i.id.as_option()))
                     .filter(|id| !id.is_empty())
                     .map(str::to_owned);
-                if let Some((command, receipt)) = self.take_receipt(&event) {
-                    let tracked = self.take_pending_removal(command);
+                if let Some((command, receipt, PendingKind::RemoveDecisionItem(tracked))) = self
+                    .take_receipt_if(&event, |k| matches!(k, PendingKind::RemoveDecisionItem(_)))
+                {
                     out.emit(LiveEvent::Accepted { command, receipt })?;
-                    let item = wire_item.or(tracked).unwrap_or_default();
+                    let item = wire_item.unwrap_or(tracked);
                     out.emit(LiveEvent::DecisionItemRemoved { command, item })?;
+                } else if self.options.raw_events {
+                    out.emit(LiveEvent::Raw(RawFrame {
+                        kind: event.kind.into_owned(),
+                        body: frame,
+                    }))?;
                 }
             }
             "session.commentary.appended"
             | "session.thinking.appended"
             | "session.instructions.appended"
             | "response.item.created" => {
-                if let Some((command, receipt)) = self.take_receipt(&event) {
+                if let Some((command, receipt, _)) = self.take_receipt_if(&event, |k| {
+                    matches!(k, PendingKind::Context | PendingKind::Text)
+                }) {
                     out.emit(LiveEvent::Accepted { command, receipt })?;
                 }
             }
@@ -825,7 +860,6 @@ impl<W: LiveWire> Machine for GptLive<W> {
                 // The provider sends no close frame: this side's close ends the link.
                 out.emit(LiveEvent::Ended(reason))?;
                 self.closing = None;
-                self.pending_decision_removals.clear();
                 out.close(None);
             }
             "error" => self.handle_error(event.client_event_id.as_option(), event.error, out)?,
@@ -862,14 +896,16 @@ impl<W: LiveWire> Machine for GptLive<W> {
 }
 
 impl<W: LiveWire> GptLive<W> {
-    fn take_receipt(&mut self, event: &GptLiveFrame<'_>) -> Option<(CommandId, Receipt)> {
+    fn take_receipt_if(
+        &mut self,
+        event: &GptLiveFrame<'_>,
+        matches: impl FnOnce(&PendingKind) -> bool,
+    ) -> Option<(CommandId, Receipt, PendingKind)> {
         let command = event
             .client_event_id
             .as_option()
             .and_then(|wire| self.ids.parse_wire_id(wire))?;
-        if !self.receipts.take(command) {
-            return None;
-        }
+        let kind = self.receipts.take_if(command, matches)?;
         let receipt = Receipt {
             event_id: event
                 .event_id
@@ -879,15 +915,7 @@ impl<W: LiveWire> GptLive<W> {
             start_ms: event.start_ms.0,
             end_ms: event.end_ms.0,
         };
-        Some((command, receipt))
-    }
-
-    fn take_pending_removal(&mut self, command: CommandId) -> Option<String> {
-        let pos = self
-            .pending_decision_removals
-            .iter()
-            .position(|(cmd, _)| *cmd == command)?;
-        Some(self.pending_decision_removals.swap_remove(pos).1)
+        Some((command, receipt, kind))
     }
 
     fn remove_pending_decision(&mut self, id: &str) {
@@ -921,31 +949,40 @@ impl<W: LiveWire> GptLive<W> {
         Ok(())
     }
 
+    /// Resolve a `decision_failed` refusal against the union of distinct
+    /// waiting delegation IDs across both native Decisions and client calls
+    /// before mutating either store, settling any unique match in both.
     fn fail_named_delegation(&mut self, param: Option<&str>, message: &str) -> Option<String> {
-        if let Some(param) = param.filter(|p| !p.is_empty()) {
-            if let Some(pos) = self.pending_decisions.iter().position(|id| id == param) {
-                return self.pending_decisions.remove(pos);
+        let mut candidates: Vec<String> = self.pending_decisions.iter().cloned().collect();
+        for id in self.replies.waiting_call_ids() {
+            if !candidates.iter().any(|seen| seen == &id) {
+                candidates.push(id);
             }
-            if let Some(id) = self.replies.fail_waiting_call_named(Some(param), "") {
-                return Some(id);
-            }
+        }
+        if let Some(param) = param.filter(|p| !p.is_empty())
+            && candidates.iter().any(|id| id == param)
+        {
+            self.remove_pending_decision(param);
+            self.replies.cancel(param);
+            return Some(param.to_owned());
         }
         if message.is_empty() {
             return None;
         }
-        let mut matched_idx = None;
-        for (idx, id) in self.pending_decisions.iter().enumerate() {
-            if !id.is_empty() && contains_token(message, id) {
-                if matched_idx.is_some() {
+        let mut matched: Option<String> = None;
+        for id in candidates {
+            if !id.is_empty() && contains_token(message, &id) {
+                if matched.is_some() {
                     return None;
                 }
-                matched_idx = Some(idx);
+                matched = Some(id);
             }
         }
-        if let Some(idx) = matched_idx {
-            return self.pending_decisions.remove(idx);
+        if let Some(ref id) = matched {
+            self.remove_pending_decision(id);
+            self.replies.cancel(id);
         }
-        self.replies.fail_waiting_call_named(None, message)
+        matched
     }
 
     fn flush_utterance_on_close(
@@ -1093,17 +1130,22 @@ impl<W: LiveWire> GptLive<W> {
         let wire_id = top_client_event_id
             .or(parsed.client_event_id.as_deref())
             .or(parsed.event_id.as_deref());
-        let command = wire_id
+        let taken = wire_id
             .and_then(|id| self.ids.parse_wire_id(id))
-            .filter(|&cmd| self.receipts.take(cmd));
+            .and_then(|cmd| self.receipts.take_meta(cmd).map(|kind| (cmd, kind)));
+        let (command, command_kind) = match taken {
+            Some((cmd, kind)) => (Some(cmd), Some(kind)),
+            None => (None, None),
+        };
         let class = self.options.error_policy.classify(
             parsed.code.as_deref(),
             parsed.param.as_deref(),
             &parsed.message,
         );
         let is_decision_failed = parsed.code.as_deref() == Some("decision_failed");
-        let is_too_long = is_size_refusal(parsed.code.as_deref(), &parsed.message);
-        let parsed_limit = is_too_long
+        let is_context_too_long = matches!(command_kind, Some(PendingKind::Context))
+            && is_size_refusal(parsed.code.as_deref(), &parsed.message);
+        let parsed_limit = is_context_too_long
             .then(|| parse_size_limit(&parsed.message))
             .flatten();
         let error = LiveError::Provider {
@@ -1113,14 +1155,10 @@ impl<W: LiveWire> GptLive<W> {
             command,
             class,
         };
-        if let Some(cmd) = command {
-            self.take_pending_removal(cmd);
-        }
         match class {
             ErrorClass::EndsSession => {
                 self.flush_utterance_on_close(out)?;
                 self.fail_all_pending_delegations(&error, out)?;
-                self.pending_decision_removals.clear();
                 for pending_cmd in self.receipts.drain_all() {
                     let pending_error = match &error {
                         LiveError::Provider {
@@ -1167,7 +1205,7 @@ impl<W: LiveWire> GptLive<W> {
                     })?;
                     self.maybe_release_held_reply(out)?;
                 }
-                if is_too_long && let Some(cmd) = command {
+                if is_context_too_long && let Some(cmd) = command {
                     out.emit(LiveEvent::Refused {
                         command: cmd,
                         error: LiveError::TooLong {
@@ -1234,10 +1272,12 @@ impl<W: LiveWire> GptLive<W> {
             // decides when the person stopped.
             LiveInput::Media(LiveMedia::Track(_) | LiveMedia::EndOfSpeech) => {}
             LiveInput::Control(command, LiveControl::Text(said)) => {
-                if let Err(limit_err) =
-                    self.receipts
-                        .register(command, now, self.options.receipt_deadline)
-                {
+                if let Err(limit_err) = self.receipts.register_with(
+                    command,
+                    now,
+                    self.options.receipt_deadline,
+                    PendingKind::Text,
+                ) {
                     out.emit(LiveEvent::Refused {
                         command,
                         error: limit_err,
@@ -1285,10 +1325,12 @@ impl<W: LiveWire> GptLive<W> {
                 }
                 match self.replies.take(&call) {
                     Ok(_) => {
-                        if let Err(limit_err) =
-                            self.receipts
-                                .register(command, now, self.options.receipt_deadline)
-                        {
+                        if let Err(limit_err) = self.receipts.register_with(
+                            command,
+                            now,
+                            self.options.receipt_deadline,
+                            PendingKind::Context,
+                        ) {
                             out.emit(LiveEvent::Refused {
                                 command,
                                 error: limit_err,
@@ -1323,10 +1365,19 @@ impl<W: LiveWire> GptLive<W> {
                     about,
                 },
             ) => {
-                if let Err(limit_err) =
-                    self.receipts
-                        .register(command, now, self.options.receipt_deadline)
-                {
+                if about.as_deref().is_some_and(|id| id.trim().is_empty()) {
+                    out.emit(LiveEvent::Refused {
+                        command,
+                        error: LiveError::Unsupported("delegation id must not be empty"),
+                    })?;
+                    return Ok(ControlFlow::Continue(()));
+                }
+                if let Err(limit_err) = self.receipts.register_with(
+                    command,
+                    now,
+                    self.options.receipt_deadline,
+                    PendingKind::Context,
+                ) {
                     out.emit(LiveEvent::Refused {
                         command,
                         error: limit_err,
@@ -1386,10 +1437,12 @@ impl<W: LiveWire> GptLive<W> {
                         return Ok(ControlFlow::Continue(()));
                     }
                 };
-                if let Err(limit_err) =
-                    self.receipts
-                        .register(command, now, self.options.receipt_deadline)
-                {
+                if let Err(limit_err) = self.receipts.register_with(
+                    command,
+                    now,
+                    self.options.receipt_deadline,
+                    PendingKind::AddDecisionItem,
+                ) {
                     out.emit(LiveEvent::Refused {
                         command,
                         error: limit_err,
@@ -1406,10 +1459,12 @@ impl<W: LiveWire> GptLive<W> {
                     })?;
                     return Ok(ControlFlow::Continue(()));
                 }
-                if let Err(limit_err) =
-                    self.receipts
-                        .register(command, now, self.options.receipt_deadline)
-                {
+                if let Err(limit_err) = self.receipts.register_with(
+                    command,
+                    now,
+                    self.options.receipt_deadline,
+                    PendingKind::RemoveDecisionItem(item_id.clone()),
+                ) {
                     out.emit(LiveEvent::Refused {
                         command,
                         error: limit_err,
@@ -1425,13 +1480,14 @@ impl<W: LiveWire> GptLive<W> {
                         item_id: &item_id,
                     },
                 )?;
-                self.pending_decision_removals.push((command, item_id));
             }
             LiveInput::Control(command, LiveControl::Mute(muted)) => {
-                if let Err(limit_err) =
-                    self.receipts
-                        .register(command, now, self.options.receipt_deadline)
-                {
+                if let Err(limit_err) = self.receipts.register_with(
+                    command,
+                    now,
+                    self.options.receipt_deadline,
+                    PendingKind::Mute(muted),
+                ) {
                     out.emit(LiveEvent::Refused {
                         command,
                         error: limit_err,
@@ -1472,10 +1528,12 @@ impl<W: LiveWire> GptLive<W> {
                         return Ok(ControlFlow::Continue(()));
                     }
                 };
-                if let Err(limit_err) =
-                    self.receipts
-                        .register(command, now, self.options.receipt_deadline)
-                {
+                if let Err(limit_err) = self.receipts.register_with(
+                    command,
+                    now,
+                    self.options.receipt_deadline,
+                    PendingKind::Update,
+                ) {
                     out.emit(LiveEvent::Refused {
                         command,
                         error: limit_err,
@@ -1493,10 +1551,12 @@ impl<W: LiveWire> GptLive<W> {
                 )?;
             }
             LiveInput::Control(command, LiveControl::Describe) => {
-                if let Err(limit_err) =
-                    self.receipts
-                        .register(command, now, self.options.receipt_deadline)
-                {
+                if let Err(limit_err) = self.receipts.register_with(
+                    command,
+                    now,
+                    self.options.receipt_deadline,
+                    PendingKind::Describe,
+                ) {
                     out.emit(LiveEvent::Refused {
                         command,
                         error: limit_err,
@@ -1522,9 +1582,11 @@ impl<W: LiveWire> GptLive<W> {
                 })?;
             }
             LiveInput::Control(_, LiveControl::Close) if self.ready => {
+                if self.closing.is_some() {
+                    return Ok(ControlFlow::Continue(()));
+                }
                 out.send(LiveLane::Control, r#"{"type":"session.close"}"#.to_owned())?;
-                self.closing
-                    .get_or_insert(now.saturating_add(self.options.close_wait));
+                self.closing = Some(now.saturating_add(self.options.close_wait));
             }
             // Before the session started there is none to close: the link is closed.
             LiveInput::Control(_, LiveControl::Close) => out.close(None),

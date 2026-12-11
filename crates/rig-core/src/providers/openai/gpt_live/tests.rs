@@ -1237,3 +1237,366 @@ fn setup_validation_blocks_fail_open_extra_bypass_and_secret_leaks() {
         "SetupError must scrub secrets: {rendered}"
     );
 }
+
+/// Regression tests covering bounded receipt eviction, malformed decision
+/// survival, cross-store failure attribution, `parse_size_limit`, append-only
+/// `TooLong` classification, `SessionPatch` collision/clear/tool_choice guards,
+/// context/item input validation, ratio bounds, idempotent close, and
+/// `DecisionFailed -> Described -> Ended` close ordering.
+#[test]
+fn live_controls_monster_barring_regressions() {
+    use crate::live::{
+        ContextChannel, DecisionItem, DecisionItemPart, DecisionItemRole, LiveOptions, Patch,
+        SessionPatch,
+    };
+    use crate::message::ToolChoice;
+
+    // 1. parse_size_limit distinguishes observed count from explicit bound.
+    assert_eq!(
+        wire::parse_size_limit("got 620 tokens, limit is 500"),
+        Some(500)
+    );
+    assert_eq!(
+        wire::parse_size_limit("Content has 620 tokens; maximum is 500 tokens"),
+        Some(500)
+    );
+    assert_eq!(
+        wire::parse_size_limit("Input exceeds maximum of 500 tokens"),
+        Some(500)
+    );
+    assert_eq!(wire::parse_size_limit("got 620 tokens"), None);
+    assert_eq!(
+        wire::parse_size_limit("limit is 500 or maximum is 400"),
+        None
+    );
+
+    // 2. Malformed decision payload emits DecisionFailed without ending session;
+    //    non-terminal `decision.created` with `answers: []` is ignored;
+    //    top-level `decision.failed` emits DecisionFailed.
+    let mut bench = ready();
+    bench.read([
+        json!({"type": "session.delegation.created", "delegation": {"id": "d_bad", "target": "decisions"}}),
+        json!({
+            "type": "decision.event",
+            "delegation_id": "d_bad",
+            "event": {"type": "decision.created", "answers": []}
+        }),
+        json!({
+            "type": "decision.event",
+            "delegation_id": "d_bad",
+            "event": {"type": "decision.completed", "answers": {}}
+        }),
+        json!({
+            "type": "decision.failed",
+            "delegation_id": "d_top",
+            "error": {"code": "decision_failed", "message": "failed"}
+        }),
+        json!({"type": "session.output_transcript.delta", "delta": "still open"}),
+    ]);
+    let told = bench.told();
+    assert!(
+        !told
+            .iter()
+            .any(|ev| matches!(ev, LiveEvent::Decided { .. })),
+        "decision.created must not emit Decided: {told:?}"
+    );
+    assert!(told.iter().any(|ev| matches!(
+        ev,
+        LiveEvent::DecisionFailed { delegation: Some(d), error: LiveError::Provider { code: Some(c), .. } }
+            if d == "d_bad" && c == "decode_error"
+    )));
+    assert!(told.iter().any(|ev| matches!(
+        ev,
+        LiveEvent::DecisionFailed { delegation: Some(d), .. } if d == "d_top"
+    )));
+    assert!(
+        told.iter()
+            .any(|ev| matches!(ev, LiveEvent::Said { text, .. } if text == "still open")),
+        "session must stay alive after malformed decision: {told:?}"
+    );
+
+    // 3. Cross-store attribution: message naming 1 pending decision and 1 waiting
+    //    client call is ambiguous (None); same ID in both settles both; 257th
+    //    decision emits DecisionFailed for the evicted 1st.
+    let mut bench = ready();
+    bench.read([
+        json!({"type": "session.delegation.created", "delegation": {"id": "dec_1", "target": "decisions"}}),
+        json!({"type": "session.delegation.created", "delegation": {"id": "cli_1", "target": "client"}}),
+        json!({"type": "error", "error": {"code": "decision_failed", "message": "dec_1 and cli_1 collided"}}),
+    ]);
+    let told = bench.told();
+    assert!(told.iter().any(|ev| matches!(
+        ev,
+        LiveEvent::DecisionFailed {
+            delegation: None,
+            ..
+        }
+    )));
+    // Neither dec_1 nor cli_1 was settled by the ambiguous error; closing fails both.
+    bench.read([json!({
+        "type": "session.closed",
+        "reason": "done",
+        "session": {"id": "s_end", "status": "closed"}
+    })]);
+    let close_events = bench.told();
+    let d_idx = close_events
+        .iter()
+        .position(|ev| matches!(ev, LiveEvent::DecisionFailed { delegation: Some(d), .. } if d == "dec_1"))
+        .expect("dec_1 failed on close");
+    let c_idx = close_events
+        .iter()
+        .position(|ev| matches!(ev, LiveEvent::DecisionFailed { delegation: Some(d), .. } if d == "cli_1"))
+        .expect("cli_1 failed on close");
+    let desc_idx = close_events
+        .iter()
+        .position(|ev| matches!(ev, LiveEvent::Described(s) if s.id.as_deref() == Some("s_end")))
+        .expect("Described emitted on close");
+    let end_idx = close_events
+        .iter()
+        .position(|ev| matches!(ev, LiveEvent::Ended(r) if r == "done"))
+        .expect("Ended emitted on close");
+    assert!(d_idx < desc_idx && c_idx < desc_idx && desc_idx < end_idx);
+
+    // 257th pending decision emits DecisionFailed for the evicted oldest delegation.
+    let mut bench = ready();
+    let flood: Vec<Value> = (0..=MAX_PENDING_DECISIONS)
+        .map(|i| {
+            json!({
+                "type": "session.delegation.created",
+                "delegation": {"id": format!("d_{i}"), "target": "decisions"}
+            })
+        })
+        .collect();
+    bench.read(flood);
+    let told = bench.told();
+    assert!(told.iter().any(|ev| matches!(
+        ev,
+        LiveEvent::DecisionFailed {
+            delegation: Some(id),
+            error: LiveError::TooManyPendingCommands { limit },
+        } if id == "d_0" && *limit == MAX_PENDING_DECISIONS
+    )));
+
+    // 4. TooLong ONLY triggers for Context appends, never Update / Text / AddDecisionItem.
+    let mut bench = ready();
+    let text_cmd = bench.control(LiveControl::Text("hello".into()));
+    let upd_cmd = bench.control(LiveControl::Update(SessionPatch::default()));
+    bench.read([
+        json!({
+            "type": "error",
+            "client_event_id": format!("c-{}", text_cmd.get()),
+            "error": {"code": "invalid_value", "message": "exceeds maximum of 500 tokens"}
+        }),
+        json!({
+            "type": "error",
+            "client_event_id": format!("c-{}", upd_cmd.get()),
+            "error": {"code": "invalid_value", "message": "max_output_tokens below limit of 16"}
+        }),
+    ]);
+    let told = bench.told();
+    assert!(
+        !told.iter().any(|ev| matches!(
+            ev,
+            LiveEvent::Refused {
+                error: LiveError::TooLong { .. },
+                ..
+            }
+        )),
+        "non-append commands must not become TooLong: {told:?}"
+    );
+    assert!(told.iter().any(|ev| matches!(
+        ev,
+        LiveEvent::Refused { command, error: LiveError::Provider { .. } } if *command == text_cmd
+    )));
+    assert!(told.iter().any(|ev| matches!(
+        ev,
+        LiveEvent::Refused { command, error: LiveError::Provider { .. } } if *command == upd_cmd
+    )));
+
+    // 5. Bounded removal eviction (> 256 removes) and wrong-kind ack isolation + raw fallback.
+    let mut bench = Bench::open(GptLive::new(setup(false)).with_options(LiveOptions {
+        raw_events: true,
+        ..LiveOptions::gpt_live()
+    }));
+    bench.read([
+        json!({"type": "session.started", "session": {"id": "s_raw", "model": "gpt-live-1"}}),
+    ]);
+    let _ = bench.told();
+    for i in 0..260_u32 {
+        bench.control(LiveControl::RemoveDecisionItem(format!("item_{i}")));
+    }
+    let text_cmd = bench.control(LiveControl::Text("not a removal".into()));
+    // A decision.item.deleted naming text_cmd must NOT consume text_cmd or emit empty item "".
+    bench.read([
+        json!({"type": "decision.item.deleted", "client_event_id": format!("c-{}", text_cmd.get())}),
+        json!({"type": "decision.item.created", "item_id": "server_side_item"}),
+    ]);
+    let told = bench.told();
+    assert!(
+        !told
+            .iter()
+            .any(|ev| matches!(ev, LiveEvent::DecisionItemRemoved { .. })),
+        "wrong-kind ack must not emit DecisionItemRemoved: {told:?}"
+    );
+    assert!(
+        told.iter()
+            .filter(|ev| matches!(ev, LiveEvent::Raw(_)))
+            .count()
+            == 2,
+        "unmatched item events should surface as Raw when raw_events is enabled: {told:?}"
+    );
+
+    // 6. SessionPatch guards: reasoning Clear+Keep, verbosity Clear, extra collision, Specific tool_choice.
+    let clear_effort_only = SessionPatch {
+        reasoning: Patch::Clear,
+        reasoning_summary: Patch::Keep,
+        verbosity: Patch::Clear,
+        ..SessionPatch::default()
+    };
+    let encoded = wire::encode_session_patch(&clear_effort_only).expect("valid patch");
+    assert_eq!(
+        encoded.pointer("/delegation/reasoning"),
+        Some(&json!({"effort": null}))
+    );
+    assert_eq!(
+        encoded.pointer("/delegation/text"),
+        Some(&json!({"verbosity": null}))
+    );
+
+    let extra_null_del = SessionPatch {
+        extra: Some(json!({"delegation": null})),
+        ..SessionPatch::default()
+    };
+    assert!(matches!(
+        wire::encode_session_patch(&extra_null_del),
+        Err(LiveError::Unsupported(_))
+    ));
+
+    let extra_override_keep = SessionPatch {
+        extra: Some(json!({"delegation": {"tools": []}})),
+        ..SessionPatch::default()
+    };
+    assert!(matches!(
+        wire::encode_session_patch(&extra_override_keep),
+        Err(LiveError::Unsupported(_))
+    ));
+
+    let specific_with_empty_tools = SessionPatch {
+        tools: Patch::Set(Vec::new()),
+        tool_choice: Patch::Set(ToolChoice::Specific {
+            function_names: vec!["missing".try_into().unwrap_or_else(|e| panic!("{e}"))],
+        }),
+        ..SessionPatch::default()
+    };
+    assert!(matches!(
+        wire::encode_session_patch(&specific_with_empty_tools),
+        Err(LiveError::Unsupported(_))
+    ));
+
+    let specific_with_clear_tools = SessionPatch {
+        tools: Patch::Clear,
+        tool_choice: Patch::Set(ToolChoice::Specific {
+            function_names: vec!["missing".try_into().unwrap_or_else(|e| panic!("{e}"))],
+        }),
+        ..SessionPatch::default()
+    };
+    assert!(matches!(
+        wire::encode_session_patch(&specific_with_clear_tools),
+        Err(LiveError::Unsupported(_))
+    ));
+
+    // 7. Context blank `about`, DecisionItem empty image URL & assistant image rejected.
+    let mut bench = ready();
+    let bad_about = bench.control(LiveControl::Context {
+        channel: ContextChannel::Commentary,
+        text: "hi".into(),
+        about: Some("   ".into()),
+    });
+    let bad_img_url = bench.control(LiveControl::AddDecisionItem(DecisionItem {
+        role: DecisionItemRole::User,
+        content: vec![DecisionItemPart::Image {
+            url: " ".into(),
+            detail: None,
+        }],
+    }));
+    let bad_asst_img = bench.control(LiveControl::AddDecisionItem(DecisionItem {
+        role: DecisionItemRole::Assistant,
+        content: vec![DecisionItemPart::Image {
+            url: "https://example.com/a.png".into(),
+            detail: None,
+        }],
+    }));
+    let told = bench.told();
+    for expected in [bad_about, bad_img_url, bad_asst_img] {
+        assert!(told.iter().any(|ev| matches!(
+            ev,
+            LiveEvent::Refused { command, error: LiveError::Unsupported(_) } if *command == expected
+        )));
+    }
+
+    // 8. Usage ratio enforces 0.0..=1.0 without dropping counters, and usage: null + ratio works.
+    let mut bench = ready();
+    bench.read([
+        json!({
+            "type": "session.usage.updated",
+            "usage": {"input_tokens": 10},
+            "context_window": {"usage_ratio": -0.1}
+        }),
+        json!({
+            "type": "session.usage.updated",
+            "usage": {"input_tokens": 20},
+            "context_window": {"usage_ratio": 1.1}
+        }),
+        json!({
+            "type": "session.usage.updated",
+            "usage": null,
+            "context_window": {"usage_ratio": 0.5}
+        }),
+    ]);
+    let told = bench.told();
+    assert_eq!(told.len(), 3);
+    assert!(matches!(
+        told.first(),
+        Some(LiveEvent::Usage { usage, context: None }) if usage.input_tokens == Some(10)
+    ));
+    assert!(matches!(
+        told.get(1),
+        Some(LiveEvent::Usage { usage, context: None }) if usage.input_tokens == Some(20)
+    ));
+    assert!(matches!(
+        told.get(2),
+        Some(LiveEvent::Usage { usage, context: Some(ctx) })
+            if usage.input_tokens.is_none() && (ctx.ratio - 0.5).abs() < 1e-9
+    ));
+
+    // 9a. Double Close sends exactly one session.close frame.
+    let mut bench = ready();
+    let before = bench.sent().len();
+    bench.control(LiveControl::Close);
+    bench.control(LiveControl::Close);
+    let sent = bench.sent();
+    let closes = sent
+        .get(before..)
+        .unwrap_or_default()
+        .iter()
+        .filter(|v| v.get("type").and_then(Value::as_str) == Some("session.close"))
+        .count();
+    assert_eq!(
+        closes, 1,
+        "duplicate Close must send only one session.close"
+    );
+
+    // 9b. close_wait == ZERO times out on the very next turn/tick.
+    let mut bench = Bench::open(GptLive::new(setup(false)).with_close_wait(Duration::ZERO));
+    bench.read([
+        json!({"type": "session.started", "session": {"id": "s_c", "model": "gpt-live-1"}}),
+    ]);
+    let _ = bench.told();
+    let asked = bench.session.control(Duration::ZERO, LiveControl::Close);
+    assert!(matches!(asked, Ok(ControlFlow::Continue(_))));
+    let ended = format!("{:?}", bench.turn());
+    assert!(
+        ended.contains("CloseTimedOut(0ns)"),
+        "zero close_wait should time out on next tick: {ended}"
+    );
+}

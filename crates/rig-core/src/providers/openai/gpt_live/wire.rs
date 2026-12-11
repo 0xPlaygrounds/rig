@@ -8,7 +8,6 @@ use serde_json::{Map, Value, json, value::RawValue};
 
 use crate::completion::{Reasoning, ServiceTier};
 use crate::decision::{DecisionResponse, validate_question};
-use crate::error::ProviderError;
 use crate::json_utils::remove_preserving_order;
 use crate::live::{
     AudioFormat, AudioRoute, ClientPermissions, ContextChannel, ContextFill, DecisionItem,
@@ -642,6 +641,16 @@ pub(super) fn encode_decision_item(wire_id: &str, item: &DecisionItem) -> Result
                 parts.push(json!({"type": text_part_type, "text": text}));
             }
             DecisionItemPart::Image { url, detail } => {
+                if item.role == DecisionItemRole::Assistant {
+                    return Err(LiveError::Unsupported(
+                        "assistant decision items support text parts only",
+                    ));
+                }
+                if url.trim().is_empty() {
+                    return Err(LiveError::Unsupported(
+                        "decision item image url must not be empty",
+                    ));
+                }
                 let mut obj = Map::new();
                 obj.insert("type".to_owned(), Value::String("input_image".to_owned()));
                 obj.insert("image_url".to_owned(), Value::String(url.clone()));
@@ -666,16 +675,41 @@ pub(super) fn encode_decision_item(wire_id: &str, item: &DecisionItem) -> Result
     }))
 }
 
+const TYPED_PATCH_DELEGATION_KEYS: &[&str] = &[
+    "instructions",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "max_output_tokens",
+    "service_tier",
+    "reasoning",
+    "text",
+];
+
 /// Encode a [`SessionPatch`] into the `session` object of a `session.update`
 /// frame, preserving the tri-state distinction between `Patch::Keep` (omitted),
 /// `Patch::Clear` (`null`), and `Patch::Set` (encoded value).
 pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveError> {
-    if let Some(extra) = &patch.extra
-        && !extra.is_object()
-    {
-        return Err(LiveError::Unsupported(
-            "session update extra must be a JSON object",
-        ));
+    if let Some(extra) = &patch.extra {
+        let Some(extra_obj) = extra.as_object() else {
+            return Err(LiveError::Unsupported(
+                "session update extra must be a JSON object",
+            ));
+        };
+        if let Some(extra_delegation) = extra_obj.get("delegation") {
+            let Some(del_obj) = extra_delegation.as_object() else {
+                return Err(LiveError::Unsupported(
+                    "session update extra.delegation must be a JSON object",
+                ));
+            };
+            for protected in TYPED_PATCH_DELEGATION_KEYS {
+                if del_obj.contains_key(*protected) {
+                    return Err(LiveError::Unsupported(
+                        "session update extra cannot override typed delegation patch fields",
+                    ));
+                }
+            }
+        }
     }
 
     let mut delegation = Map::new();
@@ -712,6 +746,25 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
             delegation.insert("tool_choice".to_owned(), Value::Null);
         }
         Patch::Set(choice) => {
+            if let ToolChoice::Specific { function_names } = choice {
+                match &patch.tools {
+                    Patch::Clear => {
+                        return Err(LiveError::Unsupported(
+                            "specific tool_choice cannot be set when tools are cleared",
+                        ));
+                    }
+                    Patch::Set(tools) => {
+                        for name in function_names {
+                            if !tools.iter().any(|t| t.name == *name) {
+                                return Err(LiveError::Unsupported(
+                                    "specific tool_choice names a tool absent from session update tools",
+                                ));
+                            }
+                        }
+                    }
+                    Patch::Keep => {}
+                }
+            }
             let encoded = tool_choice(choice.clone())
                 .map_err(|_| LiveError::Unsupported("unsupported tool_choice in session update"))?;
             delegation.insert("tool_choice".to_owned(), encoded);
@@ -749,7 +802,7 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
     }
     match (&patch.reasoning, &patch.reasoning_summary) {
         (Patch::Keep, Patch::Keep) => {}
-        (Patch::Clear, Patch::Keep | Patch::Clear) => {
+        (Patch::Clear, Patch::Clear) => {
             delegation.insert("reasoning".to_owned(), Value::Null);
         }
         (reasoning_patch, summary_patch) => {
@@ -784,7 +837,7 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
     match patch.verbosity {
         Patch::Keep => {}
         Patch::Clear => {
-            delegation.insert("text".to_owned(), Value::Null);
+            delegation.insert("text".to_owned(), json!({"verbosity": null}));
         }
         Patch::Set(verbosity) => {
             delegation.insert("text".to_owned(), json!({"verbosity": verbosity.as_str()}));
@@ -834,16 +887,16 @@ pub(super) fn decode_session_snapshot(raw: &RawValue) -> Option<SessionSnapshot>
 }
 
 /// Decode `session.usage.updated` fields into [`LiveUsage`] and optional
-/// [`ContextFill`], keeping absent counters as `None`.
+/// [`ContextFill`], keeping absent counters as `None` and enforcing `0.0..=1.0`
+/// on context ratios without dropping valid counters on malformed siblings.
 pub(super) fn decode_usage_event(
     raw_usage: Option<&RawValue>,
     raw_context: Option<&RawValue>,
 ) -> Option<(LiveUsage, Option<ContextFill>)> {
-    let usage = match raw_usage {
-        Some(raw) => {
-            let Value::Object(obj) = serde_json::from_str::<Value>(raw.get()).ok()? else {
-                return None;
-            };
+    let mut has_usage_obj = false;
+    let usage = match raw_usage.and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok()) {
+        Some(Value::Object(obj)) => {
+            has_usage_obj = true;
             let input_details = obj
                 .get("input_token_details")
                 .or_else(|| obj.get("input_tokens_details"))
@@ -878,7 +931,7 @@ pub(super) fn decode_usage_event(
                     .or_else(|| obj.get("output_audio_tokens").and_then(Value::as_u64)),
             }
         }
-        None => LiveUsage::default(),
+        _ => LiveUsage::default(),
     };
 
     let context = raw_context.and_then(|raw| {
@@ -889,11 +942,11 @@ pub(super) fn decode_usage_event(
             .get("usage_ratio")
             .or_else(|| obj.get("ratio"))
             .and_then(Value::as_f64)
-            .filter(|r| r.is_finite())?;
+            .filter(|r| r.is_finite() && (0.0..=1.0).contains(r))?;
         Some(ContextFill { ratio })
     });
 
-    if raw_usage.is_none() && context.is_none() {
+    if !has_usage_obj && context.is_none() {
         return None;
     }
     Some((usage, context))
@@ -963,16 +1016,66 @@ fn classify_decision_source(kind: &str, event: String) -> Option<DecisionSource>
     }
 }
 
-/// Decode a `decision.event` or `decision.completed` frame into a
-/// [`DecodedDecision`], reusing OpenAI's HTTP [`decode_response`] parser.
-pub(super) fn decode_decision_frame(
-    kind: &str,
-    frame: &str,
-) -> Result<DecodedDecision, ProviderError> {
-    let Value::Object(mut outer) = serde_json::from_str::<Value>(frame)
-        .map_err(|err| ProviderError::Response(format!("invalid decision frame JSON: {err}")))?
-    else {
-        return Ok(DecodedDecision::Ignore);
+fn decode_decision_failure(
+    delegation: Option<String>,
+    obj: &Map<String, Value>,
+) -> DecodedDecision {
+    let err_obj = obj.get("error").and_then(Value::as_object);
+    let code = err_obj
+        .and_then(|e| non_empty_str(e, "code"))
+        .or_else(|| non_empty_str(obj, "code"))
+        .or_else(|| Some("decision_failed".to_owned()));
+    let message = err_obj
+        .and_then(|e| non_empty_str(e, "message"))
+        .or_else(|| non_empty_str(obj, "message"))
+        .unwrap_or_else(|| "decision failed".to_owned());
+    let param = err_obj
+        .and_then(|e| non_empty_str(e, "param"))
+        .or_else(|| non_empty_str(obj, "param"));
+    DecodedDecision::Failed {
+        delegation,
+        code,
+        message,
+        param,
+    }
+}
+
+fn decode_terminal_decision(
+    delegation: Option<String>,
+    trigger: Option<String>,
+    source: Option<DecisionSource>,
+    value: Value,
+) -> DecodedDecision {
+    match decode_response(value) {
+        Ok(decision) => DecodedDecision::Completed {
+            delegation,
+            trigger,
+            source,
+            decision,
+        },
+        Err(err) => DecodedDecision::Failed {
+            delegation,
+            code: Some("decode_error".to_owned()),
+            message: err.to_string(),
+            param: None,
+        },
+    }
+}
+
+/// Decode a `decision.event`, `decision.completed`, or `decision.failed` frame
+/// into a [`DecodedDecision`], reusing OpenAI's HTTP [`decode_response`] parser.
+///
+/// Total: a malformed terminal decision payload yields [`DecodedDecision::Failed`]
+/// instead of returning an error that would terminate the live session, and
+/// explicit non-terminal sub-events (such as `decision.created`) are ignored.
+pub(super) fn decode_decision_frame(kind: &str, frame: &str) -> DecodedDecision {
+    let Ok(Value::Object(mut outer)) = serde_json::from_str::<Value>(frame) else {
+        return DecodedDecision::Failed {
+            delegation: None,
+            code: Some("decode_error".to_owned()),
+            message: "invalid decision frame JSON".to_owned(),
+            param: None,
+        };
     };
 
     let inner_obj = outer.get("event").and_then(Value::as_object).cloned();
@@ -986,6 +1089,10 @@ pub(super) fn decode_decision_frame(
         .or_else(|| inner_ref.and_then(|m| non_empty_str(m, "trigger")));
     let source = decode_decision_source(&outer, inner_ref);
 
+    if kind == "decision.failed" {
+        return decode_decision_failure(delegation, &outer);
+    }
+
     if let Some(mut inner) = inner_obj {
         let inner_kind = inner
             .get("type")
@@ -993,24 +1100,12 @@ pub(super) fn decode_decision_frame(
             .unwrap_or_default()
             .to_owned();
         if inner_kind == "decision.failed" || inner_kind == "error" {
-            let err_obj = inner.get("error").and_then(Value::as_object);
-            let code = err_obj
-                .and_then(|e| non_empty_str(e, "code"))
-                .or_else(|| non_empty_str(&inner, "code"))
-                .or_else(|| Some("decision_failed".to_owned()));
-            let message = err_obj
-                .and_then(|e| non_empty_str(e, "message"))
-                .or_else(|| non_empty_str(&inner, "message"))
-                .unwrap_or_else(|| "decision failed".to_owned());
-            let param = err_obj
-                .and_then(|e| non_empty_str(e, "param"))
-                .or_else(|| non_empty_str(&inner, "param"));
-            return Ok(DecodedDecision::Failed {
-                delegation,
-                code,
-                message,
-                param,
-            });
+            return decode_decision_failure(delegation, &inner);
+        }
+        // Explicitly typed non-terminal sub-events (e.g. `decision.created`,
+        // `decision.in_progress`) are ignored even if they carry placeholder fields.
+        if !inner_kind.is_empty() && inner_kind != "decision.completed" {
+            return DecodedDecision::Ignore;
         }
         let payload = if let Some(nested) = remove_preserving_order(&mut inner, "decision")
             .or_else(|| remove_preserving_order(&mut inner, "response"))
@@ -1024,13 +1119,8 @@ pub(super) fn decode_decision_frame(
             None
         };
         return match payload {
-            Some(value) => Ok(DecodedDecision::Completed {
-                delegation,
-                trigger,
-                source,
-                decision: decode_response(value)?,
-            }),
-            None => Ok(DecodedDecision::Ignore),
+            Some(value) => decode_terminal_decision(delegation, trigger, source, value),
+            None => DecodedDecision::Ignore,
         };
     }
 
@@ -1047,13 +1137,8 @@ pub(super) fn decode_decision_frame(
     };
 
     match payload {
-        Some(value) => Ok(DecodedDecision::Completed {
-            delegation,
-            trigger,
-            source,
-            decision: decode_response(value)?,
-        }),
-        None => Ok(DecodedDecision::Ignore),
+        Some(value) => decode_terminal_decision(delegation, trigger, source, value),
+        None => DecodedDecision::Ignore,
     }
 }
 
@@ -1081,22 +1166,51 @@ pub(super) fn is_size_refusal(code: Option<&str>, message: &str) -> bool {
         Some("context_length_exceeded" | "string_above_max_length") => true,
         Some("invalid_value") => {
             let lower = message.to_ascii_lowercase();
-            lower.contains("token")
-                || lower.contains("too long")
-                || lower.contains("length")
-                || lower.contains("limit")
+            lower.contains("too long")
+                || lower.contains("exceed")
+                || lower.contains("maximum")
+                || lower.contains("max length")
+                || lower.contains("max_length")
+                || lower.contains("token limit")
+                || lower.contains("length limit")
+                || lower.contains("character limit")
+                || lower.contains("byte limit")
+                || lower.contains("above max")
+                || (lower.contains("limit") && lower.contains("token"))
         }
         _ => false,
     }
 }
 
-/// Extract a numeric token/size limit from a provider size-refusal message, if
-/// the message states one (for example `"exceeds maximum of 500 tokens"`).
+fn clean_alpha(word: &str) -> String {
+    word.trim_matches(|c: char| !c.is_ascii_alphabetic())
+        .to_ascii_lowercase()
+}
+
+/// Extract a numeric token/size limit from a provider size-refusal message,
+/// matching only explicit bound phrases (for example `"exceeds maximum of 500
+/// tokens"`, `"limit is 500"`, `"max 500 tokens"`, `"at most 500"`, `"<= 500"`).
+///
+/// Returns `None` when no explicit bound phrase is present or when multiple
+/// distinct bound numbers disagree, so observed input sizes (such as `"got 620
+/// tokens, limit is 500"`) are never mistaken for the limit.
 pub(super) fn parse_size_limit(message: &str) -> Option<u32> {
     let tokens: Vec<&str> = message.split_whitespace().collect();
+    let mut candidate: Option<u32> = None;
+
     for (idx, word) in tokens.iter().enumerate() {
         let cleaned = word.trim_matches(|c: char| !c.is_ascii_digit());
         if cleaned.is_empty() {
+            continue;
+        }
+        // Require the token itself to represent a number (optional leading `<=`/`<`
+        // and optional trailing punctuation like `,`/`.`/`)`), not an identifier
+        // like `c-1` or `item_2`.
+        let stripped = word
+            .trim_start_matches("<=")
+            .trim_start_matches('<')
+            .trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | ')' | '(' | '"' | '\''));
+        if stripped != cleaned {
             continue;
         }
         let Ok(value) = cleaned.parse::<u32>() else {
@@ -1105,22 +1219,37 @@ pub(super) fn parse_size_limit(message: &str) -> Option<u32> {
         if value == 0 {
             continue;
         }
-        let next_is_unit = tokens.get(idx.saturating_add(1)).is_some_and(|w| {
-            let l = w.to_ascii_lowercase();
-            l.starts_with("token") || l.starts_with("char") || l.starts_with("byte")
-        });
-        let prev_is_bound = idx
-            .checked_sub(1)
-            .and_then(|i| tokens.get(i))
-            .is_some_and(|w| {
-                let l = w
-                    .trim_matches(|c: char| !c.is_ascii_alphabetic())
-                    .to_ascii_lowercase();
-                matches!(l.as_str(), "of" | "max" | "maximum" | "limit" | "exceeds")
-            });
-        if next_is_unit || prev_is_bound {
-            return Some(value);
+
+        let has_inline_cmp = word.starts_with("<=") || word.starts_with('<');
+        let prev1 = idx.checked_sub(1).and_then(|i| tokens.get(i));
+        let prev2 = idx.checked_sub(2).and_then(|i| tokens.get(i));
+        let p1 = prev1.map(|w| clean_alpha(w));
+        let p2 = prev2.map(|w| clean_alpha(w));
+
+        let direct_bound = has_inline_cmp
+            || prev1.is_some_and(|w| matches!(*w, "<=" | "<"))
+            || matches!(
+                p1.as_deref(),
+                Some("max" | "maximum" | "limit" | "exceeds" | "exceeded")
+            );
+        let two_word_bound = matches!(
+            (p2.as_deref(), p1.as_deref()),
+            (Some("max" | "maximum" | "limit"), Some("of" | "is" | "was"))
+                | (Some("at"), Some("most"))
+                | (Some("up"), Some("to"))
+                | (Some("less"), Some("than"))
+                | (Some("no"), Some("more"))
+        );
+        if !(direct_bound || two_word_bound) {
+            continue;
+        }
+
+        match candidate {
+            None => candidate = Some(value),
+            Some(existing) if existing == value => {}
+            Some(_) => return None,
         }
     }
-    None
+
+    candidate
 }

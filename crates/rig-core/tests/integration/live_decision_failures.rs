@@ -1,7 +1,7 @@
-//! Proof `P-L2` (fake scripts 1–3): native Decisions delegation lifecycle,
-//! single-delegation `decision_failed` isolation, fatal close / socket close
-//! draining all pending delegations before ending, and provider-triggered
-//! decisions carrying `trigger` and `source`.
+//! Native Decisions delegation lifecycle, single-delegation `decision_failed`
+//! isolation, fatal close / socket close draining all pending delegations
+//! before ending, and provider-triggered decisions carrying `trigger` and
+//! `source`.
 
 use std::ops::ControlFlow;
 use std::time::Duration;
@@ -127,23 +127,26 @@ async fn decision_failed_fails_only_named_delegation_and_keeps_session_open() ->
         .collect();
     ensure!(delegated_ids == ["d1", "d2"], "got {delegated_ids:?}");
 
-    // Only d1 got DecisionFailed (survivable), never d2.
+    // Only d1 got DecisionFailed across the entire session (never d2, never on close).
     let failed_ids: Vec<Option<&str>> = events
         .iter()
         .filter_map(|ev| match ev {
-            LiveEvent::DecisionFailed {
-                delegation,
-                error:
-                    LiveError::Provider {
-                        code: Some(code),
-                        class: ErrorClass::Survivable,
-                        ..
-                    },
-            } if code == "decision_failed" => Some(delegation.as_deref()),
+            LiveEvent::DecisionFailed { delegation, .. } => Some(delegation.as_deref()),
             _ => None,
         })
         .collect();
     ensure!(failed_ids == [Some("d1")], "got {failed_ids:?}");
+    ensure!(events.iter().any(|ev| matches!(
+        ev,
+        LiveEvent::DecisionFailed {
+            delegation: Some(id),
+            error: LiveError::Provider {
+                code: Some(code),
+                class: ErrorClass::Survivable,
+                ..
+            },
+        } if id == "d1" && code == "decision_failed"
+    )));
 
     // d2 arrived via Decided with its choice, confidence, and distribution.
     let decided = events.iter().find_map(|ev| match ev {
