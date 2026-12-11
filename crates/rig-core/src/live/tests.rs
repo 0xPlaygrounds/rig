@@ -2,6 +2,7 @@ use super::*;
 use crate::kit::{Manual, Memory};
 use crate::link::Recv;
 use crate::session::{Clock, LinkSession};
+use std::borrow::Cow;
 use std::task::Poll;
 
 /// A voice machine on a folded memory link that opened: one socket.

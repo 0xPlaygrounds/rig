@@ -14326,6 +14326,7 @@ dependencies = [
  "rig-core",
  "rig-derive",
  "rig-http",
+ "rig-live-fakes",
  "rig-reqwest",
  "rig-tungstenite",
  "schemars 1.2.1",
