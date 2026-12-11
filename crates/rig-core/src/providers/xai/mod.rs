@@ -16,9 +16,11 @@
 pub mod audio_generation;
 pub mod extension;
 pub mod image_generation;
+pub mod live;
 
 pub use audio_generation::TTS_1;
 pub use image_generation::{GROK_IMAGINE_IMAGE, GROK_IMAGINE_IMAGE_PRO};
+pub use live::{GROK_VOICE_3, GROK_VOICE_LATEST};
 
 pub const GROK_3: &str = "grok-3";
 pub const GROK_3_MINI: &str = "grok-3-mini";

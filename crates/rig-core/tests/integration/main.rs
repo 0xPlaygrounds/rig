@@ -40,6 +40,8 @@ mod live_reply_boundary;
 mod live_transport_events;
 #[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
 mod live_utterances;
+#[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
+mod live_xai;
 mod macro_hygiene;
 mod model_listing_warnings;
 mod observer_scope;
