@@ -4,7 +4,8 @@
 use anyhow::Result;
 use rig::error::ProviderError;
 use rig::typesafeai::{
-    Choice, ChoiceAnswer, Evaluate, Jev, Noul, NoulAnswer, Query, Score, ScoreAnswer,
+    Answer, Choice, ChoiceAnswer, Evaluate, Jev, Predicate, PredicateAnswer, Query, Question,
+    Score, ScoreAnswer,
 };
 use serde::{Deserialize, Serialize};
 
@@ -24,14 +25,14 @@ enum Urgency {
     Critical,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct Assessment<R = ChoiceAnswer<Route>, U = ScoreAnswer<Urgency>, D = NoulAnswer> {
+#[derive(Debug)]
+struct Assessment<R = ChoiceAnswer<Route>, U = ScoreAnswer<Urgency>, D = PredicateAnswer> {
     route: R,
     urgency: U,
     duplicate_charge: D,
 }
 
-type AssessmentQuery = Assessment<Choice<Route>, Score<Urgency>, Noul>;
+type AssessmentQuery = Assessment<Choice<Route>, Score<Urgency>, Predicate>;
 
 impl AssessmentQuery {
     fn new() -> Result<Self, ProviderError> {
@@ -65,7 +66,7 @@ impl AssessmentQuery {
                     ),
                 ],
             )?,
-            duplicate_charge: Noul::new(
+            duplicate_charge: Predicate::new(
                 "The evidence establishes that the customer has two settled charges for the same purchase.",
             )?,
         })
@@ -73,15 +74,29 @@ impl AssessmentQuery {
 }
 
 impl<R: Query, U: Query, D: Query> Query for Assessment<R, U, D> {
-    type Response = Assessment<R::Response, U::Response, D::Response>;
     type Output = Assessment<R::Output, U::Output, D::Output>;
 
-    fn decode(&self, response: Self::Response) -> Result<Self::Output, ProviderError> {
-        Ok(Assessment {
-            route: self.route.decode(response.route)?,
-            urgency: self.urgency.decode(response.urgency)?,
-            duplicate_charge: self.duplicate_charge.decode(response.duplicate_charge)?,
-        })
+    fn collect(&self, _name: Option<&str>, out: &mut Vec<Question>) -> Result<(), ProviderError> {
+        self.route.collect(Some("route"), out)?;
+        self.urgency.collect(Some("urgency"), out)?;
+        self.duplicate_charge.collect(Some("duplicate_charge"), out)
+    }
+
+    fn decode<'a>(
+        &self,
+        answers: &'a [Answer],
+    ) -> Result<(Self::Output, &'a [Answer]), ProviderError> {
+        let (route, answers) = self.route.decode(answers)?;
+        let (urgency, answers) = self.urgency.decode(answers)?;
+        let (duplicate_charge, answers) = self.duplicate_charge.decode(answers)?;
+        Ok((
+            Assessment {
+                route,
+                urgency,
+                duplicate_charge,
+            },
+            answers,
+        ))
     }
 }
 
@@ -111,10 +126,19 @@ async fn main() -> Result<()> {
     } = result.answers;
     println!("Route: {:?}", route.choice);
     println!("Route distribution: {:?}", route.probabilities);
-    println!("Route confidence: {:.3}", route.confidence);
+    println!(
+        "Route confidence: {:.3}",
+        route.confidence.unwrap_or_default()
+    );
     println!("Urgency (expected rubric index): {:.3}", urgency.score);
     println!("Urgency distribution: {:?}", urgency.probabilities);
-    println!("Urgency confidence: {:.3}", urgency.confidence);
-    println!("P(duplicate settled charge): {:.3}", duplicate_charge.noul);
+    println!(
+        "Urgency confidence: {:.3}",
+        urgency.confidence.unwrap_or_default()
+    );
+    println!(
+        "P(duplicate settled charge): {:.3}",
+        duplicate_charge.probability
+    );
     Ok(())
 }

@@ -162,98 +162,122 @@ pub(crate) fn response_to_rest_map(
     })
 }
 
+fn insert_str(map: &mut Map<String, Value>, key: &str, value: &str) {
+    if !value.is_empty() {
+        map.insert(key.to_owned(), Value::String(value.to_owned()));
+    }
+}
+
+fn insert_i32(map: &mut Map<String, Value>, key: &str, count: i32) {
+    if count != 0 {
+        map.insert(key.to_owned(), Value::Number(count.into()));
+    }
+}
+
 fn direct_response_to_map(response: &proto::GenerateContentResponse) -> Option<Map<String, Value>> {
-    if response.prompt_feedback.is_some() {
+    // Exhaustive destructuring: adding a proto field must fail to compile here
+    // rather than silently dropping it on the fast path.
+    let proto::GenerateContentResponse {
+        candidates,
+        prompt_feedback,
+        usage_metadata,
+        model_version,
+        response_id,
+    } = response;
+    if prompt_feedback.is_some() {
         return None;
     }
     let mut map = Map::with_capacity(4);
-    if !response.candidates.is_empty() {
-        let mut candidates = Vec::with_capacity(response.candidates.len());
-        for candidate in &response.candidates {
-            candidates.push(Value::Object(direct_candidate_to_map(candidate)?));
-        }
-        map.insert("candidates".to_owned(), Value::Array(candidates));
+    if !candidates.is_empty() {
+        let items: Option<Vec<Value>> = candidates
+            .iter()
+            .map(|c| direct_candidate_to_map(c).map(Value::Object))
+            .collect();
+        map.insert("candidates".to_owned(), Value::Array(items?));
     }
-    if let Some(usage) = &response.usage_metadata {
+    if let Some(usage) = usage_metadata {
         map.insert(
             "usageMetadata".to_owned(),
             Value::Object(direct_usage_to_map(usage)),
         );
     }
-    if !response.model_version.is_empty() {
-        map.insert(
-            "modelVersion".to_owned(),
-            Value::String(response.model_version.clone()),
-        );
-    }
-    if !response.response_id.is_empty() {
-        map.insert(
-            "responseId".to_owned(),
-            Value::String(response.response_id.clone()),
-        );
-    }
+    insert_str(&mut map, "modelVersion", model_version);
+    insert_str(&mut map, "responseId", response_id);
     Some(map)
 }
 
 fn direct_candidate_to_map(candidate: &proto::Candidate) -> Option<Map<String, Value>> {
-    if !candidate.safety_ratings.is_empty()
-        || candidate.citation_metadata.is_some()
-        || candidate.grounding_metadata.is_some()
-        || candidate.logprobs_result.is_some()
-        || candidate.avg_logprobs != 0.0
+    let proto::Candidate {
+        content,
+        finish_reason,
+        index,
+        finish_message,
+        safety_ratings,
+        citation_metadata,
+        token_count,
+        grounding_metadata,
+        avg_logprobs,
+        logprobs_result,
+    } = candidate;
+    if !safety_ratings.is_empty()
+        || citation_metadata.is_some()
+        || grounding_metadata.is_some()
+        || logprobs_result.is_some()
+        || *avg_logprobs != 0.0
     {
         return None;
     }
     let mut map = Map::with_capacity(4);
-    if let Some(content) = &candidate.content {
+    if let Some(content) = content {
         map.insert(
             "content".to_owned(),
             Value::Object(direct_content_to_map(content)?),
         );
     }
-    if candidate.finish_reason != 0 {
-        let value = match proto::candidate::FinishReason::try_from(candidate.finish_reason) {
+    if *finish_reason != 0 {
+        let value = match proto::candidate::FinishReason::try_from(*finish_reason) {
             Ok(reason) => Value::String(reason.as_str_name().to_owned()),
-            Err(_) => Value::Number(candidate.finish_reason.into()),
+            Err(_) => Value::Number((*finish_reason).into()),
         };
         map.insert("finishReason".to_owned(), value);
     }
-    if let Some(index) = candidate.index {
-        map.insert("index".to_owned(), Value::Number(index.into()));
+    if let Some(index) = index {
+        map.insert("index".to_owned(), Value::Number((*index).into()));
     }
-    if let Some(message) = &candidate.finish_message {
+    if let Some(message) = finish_message {
         map.insert("finishMessage".to_owned(), Value::String(message.clone()));
     }
-    if candidate.token_count != 0 {
-        map.insert(
-            "tokenCount".to_owned(),
-            Value::Number(candidate.token_count.into()),
-        );
-    }
+    insert_i32(&mut map, "tokenCount", *token_count);
     Some(map)
 }
 
 fn direct_content_to_map(content: &proto::Content) -> Option<Map<String, Value>> {
+    let proto::Content { parts, role } = content;
     let mut map = Map::with_capacity(2);
-    if !content.parts.is_empty() {
-        let mut parts = Vec::with_capacity(content.parts.len());
-        for part in &content.parts {
-            parts.push(Value::Object(direct_part_to_map(part)?));
-        }
-        map.insert("parts".to_owned(), Value::Array(parts));
+    if !parts.is_empty() {
+        let items: Option<Vec<Value>> = parts
+            .iter()
+            .map(|p| direct_part_to_map(p).map(Value::Object))
+            .collect();
+        map.insert("parts".to_owned(), Value::Array(items?));
     }
-    if !content.role.is_empty() {
-        map.insert("role".to_owned(), Value::String(content.role.clone()));
-    }
+    insert_str(&mut map, "role", role);
     Some(map)
 }
 
 fn direct_part_to_map(part: &proto::Part) -> Option<Map<String, Value>> {
-    if part.metadata.is_some() || part.part_metadata.is_some() {
+    let proto::Part {
+        data,
+        metadata,
+        thought,
+        thought_signature,
+        part_metadata,
+    } = part;
+    if metadata.is_some() || part_metadata.is_some() {
         return None;
     }
     let mut map = Map::with_capacity(3);
-    if let Some(data) = &part.data {
+    if let Some(data) = data {
         match data {
             proto::part::Data::Text(text) => {
                 map.insert("text".to_owned(), Value::String(text.clone()));
@@ -264,13 +288,11 @@ fn direct_part_to_map(part: &proto::Part) -> Option<Map<String, Value>> {
                     Value::Object(direct_function_call_to_map(call)?),
                 );
             }
-            proto::part::Data::InlineData(blob) => {
+            proto::part::Data::InlineData(proto::Blob { mime_type, data }) => {
                 let mut obj = Map::with_capacity(2);
-                if !blob.mime_type.is_empty() {
-                    obj.insert("mimeType".to_owned(), Value::String(blob.mime_type.clone()));
-                }
-                if !blob.data.is_empty() {
-                    obj.insert("data".to_owned(), Value::String(encode_base64(&blob.data)));
+                insert_str(&mut obj, "mimeType", mime_type);
+                if !data.is_empty() {
+                    obj.insert("data".to_owned(), Value::String(encode_base64(data)));
                 }
                 map.insert("inlineData".to_owned(), Value::Object(obj));
             }
@@ -280,45 +302,44 @@ fn direct_part_to_map(part: &proto::Part) -> Option<Map<String, Value>> {
             | proto::part::Data::CodeExecutionResult(_) => return None,
         }
     }
-    if part.thought {
+    if *thought {
         map.insert("thought".to_owned(), Value::Bool(true));
     }
-    if !part.thought_signature.is_empty() {
+    if !thought_signature.is_empty() {
         map.insert(
             "thoughtSignature".to_owned(),
-            Value::String(encode_base64(&part.thought_signature)),
+            Value::String(encode_base64(thought_signature)),
         );
     }
     Some(map)
 }
 
 fn direct_function_call_to_map(call: &proto::FunctionCall) -> Option<Map<String, Value>> {
+    let proto::FunctionCall { name, args, id } = call;
     let mut map = Map::with_capacity(3);
-    if !call.name.is_empty() {
-        map.insert("name".to_owned(), Value::String(call.name.clone()));
-    }
-    if let Some(args) = &call.args {
+    insert_str(&mut map, "name", name);
+    if let Some(args) = args {
         map.insert(
             "args".to_owned(),
             Value::Object(direct_struct_to_map(args)?),
         );
     }
-    if !call.id.is_empty() {
-        map.insert("id".to_owned(), Value::String(call.id.clone()));
-    }
+    insert_str(&mut map, "id", id);
     Some(map)
 }
 
 fn direct_struct_to_map(s: &Struct) -> Option<Map<String, Value>> {
-    let mut map = Map::with_capacity(s.fields.len());
-    for (key, value) in &s.fields {
+    let Struct { fields } = s;
+    let mut map = Map::with_capacity(fields.len());
+    for (key, value) in fields {
         map.insert(key.clone(), direct_proto_value_to_json(value)?);
     }
     Some(map)
 }
 
 fn direct_proto_value_to_json(value: &ProtoValue) -> Option<Value> {
-    match &value.kind {
+    let ProtoValue { kind } = value;
+    match kind {
         None | Some(Kind::NullValue(_)) => Some(Value::Null),
         Some(Kind::NumberValue(float)) => {
             if !float.is_finite() {
@@ -333,22 +354,16 @@ fn direct_proto_value_to_json(value: &ProtoValue) -> Option<Value> {
         Some(Kind::StringValue(text)) => Some(Value::String(text.clone())),
         Some(Kind::BoolValue(flag)) => Some(Value::Bool(*flag)),
         Some(Kind::StructValue(s)) => Some(Value::Object(direct_struct_to_map(s)?)),
-        Some(Kind::ListValue(list)) => {
-            let mut items = Vec::with_capacity(list.values.len());
-            for item in &list.values {
-                items.push(direct_proto_value_to_json(item)?);
-            }
-            Some(Value::Array(items))
-        }
+        Some(Kind::ListValue(list)) => list
+            .values
+            .iter()
+            .map(direct_proto_value_to_json)
+            .collect::<Option<Vec<_>>>()
+            .map(Value::Array),
     }
 }
 
 fn direct_usage_to_map(usage: &proto::UsageMetadata) -> Map<String, Value> {
-    fn push_i32(map: &mut Map<String, Value>, key: &str, count: i32) {
-        if count != 0 {
-            map.insert(key.to_owned(), Value::Number(count.into()));
-        }
-    }
     fn push_details(
         map: &mut Map<String, Value>,
         key: &str,
@@ -362,59 +377,63 @@ fn direct_usage_to_map(usage: &proto::UsageMetadata) -> Map<String, Value> {
         }
     }
 
+    let proto::UsageMetadata {
+        prompt_token_count,
+        candidates_token_count,
+        total_token_count,
+        cached_content_token_count,
+        prompt_tokens_details,
+        cache_tokens_details,
+        candidates_tokens_details,
+        tool_use_prompt_token_count,
+        tool_use_prompt_tokens_details,
+        thoughts_token_count,
+    } = usage;
+
     let mut map = Map::with_capacity(8);
-    push_i32(&mut map, "promptTokenCount", usage.prompt_token_count);
-    push_i32(
-        &mut map,
-        "candidatesTokenCount",
-        usage.candidates_token_count,
-    );
-    push_i32(&mut map, "totalTokenCount", usage.total_token_count);
-    push_i32(
+    insert_i32(&mut map, "promptTokenCount", *prompt_token_count);
+    insert_i32(&mut map, "candidatesTokenCount", *candidates_token_count);
+    insert_i32(&mut map, "totalTokenCount", *total_token_count);
+    insert_i32(
         &mut map,
         "cachedContentTokenCount",
-        usage.cached_content_token_count,
+        *cached_content_token_count,
     );
-    push_details(
-        &mut map,
-        "promptTokensDetails",
-        &usage.prompt_tokens_details,
-    );
-    push_details(&mut map, "cacheTokensDetails", &usage.cache_tokens_details);
+    push_details(&mut map, "promptTokensDetails", prompt_tokens_details);
+    push_details(&mut map, "cacheTokensDetails", cache_tokens_details);
     push_details(
         &mut map,
         "candidatesTokensDetails",
-        &usage.candidates_tokens_details,
+        candidates_tokens_details,
     );
-    push_i32(
+    insert_i32(
         &mut map,
         "toolUsePromptTokenCount",
-        usage.tool_use_prompt_token_count,
+        *tool_use_prompt_token_count,
     );
     push_details(
         &mut map,
         "toolUsePromptTokensDetails",
-        &usage.tool_use_prompt_tokens_details,
+        tool_use_prompt_tokens_details,
     );
-    push_i32(&mut map, "thoughtsTokenCount", usage.thoughts_token_count);
+    insert_i32(&mut map, "thoughtsTokenCount", *thoughts_token_count);
     map
 }
 
 fn direct_modality_count(entry: &proto::ModalityTokenCount) -> Value {
+    let proto::ModalityTokenCount {
+        modality,
+        token_count,
+    } = entry;
     let mut map = Map::with_capacity(2);
-    if entry.modality != 0 {
-        let value = match proto::Modality::try_from(entry.modality) {
-            Ok(modality) => Value::String(modality.as_str_name().to_owned()),
-            Err(_) => Value::Number(entry.modality.into()),
+    if *modality != 0 {
+        let value = match proto::Modality::try_from(*modality) {
+            Ok(m) => Value::String(m.as_str_name().to_owned()),
+            Err(_) => Value::Number((*modality).into()),
         };
         map.insert("modality".to_owned(), value);
     }
-    if entry.token_count != 0 {
-        map.insert(
-            "tokenCount".to_owned(),
-            Value::Number(entry.token_count.into()),
-        );
-    }
+    insert_i32(&mut map, "tokenCount", *token_count);
     Value::Object(map)
 }
 

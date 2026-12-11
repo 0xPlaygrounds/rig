@@ -944,3 +944,90 @@ fn real_replies_get_the_class_a_caller_acts_on() {
     let hinted = ProviderResponseError::without_status("reset").with_transient(Some(true));
     assert_eq!(hinted.failure_class(), FailureClass::Transport);
 }
+
+#[test]
+fn http_content_declines_classify_as_refusal_and_are_never_retried() {
+    let refusals = [
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"Your request was rejected as a result of our safety system.","type":"invalid_request_error","code":"content_policy_violation"}}"#,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"Blocked","code":"cyber_policy"}}"#,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy.","code":"invalid_prompt"}}"#,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"filtered","code":"content_filter"}}"#,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"data failed inspection","code":"data_inspection_failed"}}"#,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":400,"message":"blocked","metadata":{"error_type":"content_policy_violation"}}}"#,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":400,"message":"blocked","error_type":"refusal"}}"#,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"Content Exists Risk","type":"invalid_request_error"}}"#,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","message":"Output blocked by content filtering policy"}}"#,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"1301","message":"blocked"},"contentFilter":[{"level":1}]}"#,
+        ),
+    ];
+    for (status, body) in refusals {
+        let err = crate::error::ProviderError::from_http_response(status, body);
+        assert_eq!(err.failure_class(), FailureClass::Refusal, "{body}");
+        assert!(!err.is_retryable(), "{body}");
+        let report = err.report();
+        assert!(report.refusal, "{body}");
+        assert_eq!(report.failure_class(), FailureClass::Refusal, "{body}");
+    }
+
+    // Z.AI code 1301 WITHOUT `contentFilter` must stay Final (not Refusal).
+    let zai_non_filter = crate::error::ProviderError::from_http_response(
+        StatusCode::BAD_REQUEST,
+        r#"{"error":{"code":"1301","message":"other error"}}"#,
+    );
+    assert_eq!(zai_non_filter.failure_class(), FailureClass::Final);
+    assert!(!zai_non_filter.report().refusal);
+
+    // Ordinary `invalid_prompt` without refusal wording stays Final.
+    let plain_invalid = crate::error::ProviderError::from_http_response(
+        StatusCode::BAD_REQUEST,
+        r#"{"error":{"code":"invalid_prompt","message":"malformed message array"}}"#,
+    );
+    assert_eq!(plain_invalid.failure_class(), FailureClass::Final);
+    assert!(!plain_invalid.report().refusal);
+
+    // Explicit `code` carrying a refusal code is classified as Refusal.
+    let explicit_refusal =
+        ProviderResponseError::without_status("blocked").with_code(Some("content_filter".into()));
+    assert!(explicit_refusal.is_refusal());
+    assert_eq!(explicit_refusal.failure_class(), FailureClass::Refusal);
+
+    // Structured non-refusal code (`context_length_exceeded`) is NOT overridden by message wording.
+    let structured_overflow = crate::error::ProviderError::from_http_response(
+        StatusCode::BAD_REQUEST,
+        r#"{"error":{"code":"context_length_exceeded","message":"output blocked by content filtering policy"}}"#,
+    );
+    assert_eq!(
+        structured_overflow.failure_class(),
+        FailureClass::ContextOverflow
+    );
+    assert!(!structured_overflow.report().refusal);
+}

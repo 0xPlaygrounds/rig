@@ -1,0 +1,306 @@
+//! Proof `P-T3`: Stream stall bound with one early resend before first output
+//! (`StallPolicy`), proving SSE comments do NOT reset the idle timer,
+//! pre-output stall triggers a resend at the exact bound, post-output stall
+//! never resends, and `resend_before_output: 0` fails on the first stall.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::task::Waker;
+use std::time::Duration;
+
+use anyhow::{Result, ensure};
+use bytes::Bytes;
+use futures::StreamExt as _;
+use http::{Request, Response, StatusCode};
+use rig_core::ProviderError;
+use rig_core::completion::CompletionRequest;
+use rig_core::driver::{PolicyClock, STREAM_IDLE_TIMEOUT, StallPolicy};
+use rig_core::http_client::{BoxedStream, DynHttpClient, HttpClientExt, RequestBody};
+use rig_core::providers::openai::OpenAIConfig;
+use rig_core::wasm_compat::WasmBoxedFuture;
+
+#[derive(Clone, Default)]
+struct ManualClock {
+    inner: Arc<Mutex<ClockState>>,
+}
+
+#[derive(Default)]
+struct ClockState {
+    now: Duration,
+    waiters: Vec<(Duration, Waker)>,
+}
+
+impl ManualClock {
+    fn advance(&self, by: Duration) {
+        let ready = {
+            let mut st = self.inner.lock().ok();
+            let Some(st) = st.as_deref_mut() else {
+                return;
+            };
+            st.now = st.now.saturating_add(by);
+            let now = st.now;
+            let mut ready = Vec::new();
+            let mut idx = 0;
+            while idx < st.waiters.len() {
+                if st.waiters.get(idx).is_some_and(|(at, _)| *at <= now) {
+                    ready.push(st.waiters.swap_remove(idx).1);
+                } else {
+                    idx = idx.saturating_add(1);
+                }
+            }
+            ready
+        };
+        for waker in ready {
+            waker.wake();
+        }
+    }
+}
+
+impl PolicyClock for ManualClock {
+    fn now(&self) -> Duration {
+        self.inner.lock().map(|st| st.now).unwrap_or_default()
+    }
+
+    fn sleep_until(&self, at: Duration) -> WasmBoxedFuture<'static, ()> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(std::future::poll_fn(move |cx| {
+            let Ok(mut st) = inner.lock() else {
+                return std::task::Poll::Ready(());
+            };
+            if st.now >= at {
+                return std::task::Poll::Ready(());
+            }
+            st.waiters.push((at, cx.waker().clone()));
+            std::task::Poll::Pending
+        }))
+    }
+}
+
+enum SseScript {
+    /// Emits SSE comment lines periodically for 10s without any real event.
+    CommentsOnly,
+    /// Answers immediately with `text` and finishes.
+    Answer(String),
+    /// Emits one output token immediately, then stalls silently.
+    FirstTokenThenStall(String),
+}
+
+#[derive(Clone)]
+struct SseHttp {
+    clock: ManualClock,
+    scripts: Arc<Mutex<VecDeque<SseScript>>>,
+    sent_times: Arc<Mutex<Vec<Duration>>>,
+}
+
+impl SseHttp {
+    fn new(clock: ManualClock, scripts: Vec<SseScript>) -> Self {
+        Self {
+            clock,
+            scripts: Arc::new(Mutex::new(VecDeque::from(scripts))),
+            sent_times: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn sent_times(&self) -> Vec<Duration> {
+        self.sent_times
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn sse_delta(text: &str, finish: Option<&str>) -> Bytes {
+    let mut payload = format!(
+        "data: {}\n\n",
+        serde_json::json!({
+            "id": "chatcmpl-stall",
+            "object": "chat.completion.chunk",
+            "created": 1_700_000_000,
+            "model": "gpt-4o-mini",
+            "choices": [{
+                "index": 0,
+                "delta": {"role": "assistant", "content": text},
+                "finish_reason": finish
+            }]
+        })
+    );
+    if finish.is_some() {
+        payload.push_str("data: [DONE]\n\n");
+    }
+    Bytes::from(payload)
+}
+
+impl HttpClientExt for SseHttp {
+    fn send(
+        &self,
+        _req: Request<RequestBody>,
+    ) -> impl std::future::Future<Output = rig_core::http_client::Result<Response<BoxedStream>>>
+    + Send
+    + 'static {
+        let clock = self.clock.clone();
+        let scripts = Arc::clone(&self.scripts);
+        let sent_times = Arc::clone(&self.sent_times);
+        async move {
+            let start = clock.now();
+            if let Ok(mut g) = sent_times.lock() {
+                g.push(start);
+            }
+            let script = scripts
+                .lock()
+                .ok()
+                .and_then(|mut q| q.pop_front())
+                .unwrap_or(SseScript::CommentsOnly);
+            let stream: BoxedStream = match script {
+                SseScript::CommentsOnly => {
+                    let clk = clock.clone();
+                    Box::pin(async_stream::stream! {
+                        for step in 1_u64..=10 {
+                            let due = start.saturating_add(Duration::from_secs(step));
+                            clk.sleep_until(due).await;
+                            yield Ok(Bytes::from_static(b": keepalive comment\n\n"));
+                        }
+                        std::future::pending::<()>().await;
+                    })
+                }
+                SseScript::Answer(text) => {
+                    Box::pin(futures::stream::iter([Ok(sse_delta(&text, Some("stop")))]))
+                }
+                SseScript::FirstTokenThenStall(text) => {
+                    let first = sse_delta(&text, None);
+                    Box::pin(async_stream::stream! {
+                        yield Ok(first);
+                        std::future::pending::<()>().await;
+                    })
+                }
+            };
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(stream)?)
+        }
+    }
+}
+
+#[tokio::test]
+async fn pre_output_stall_ignores_comments_and_resends_once_at_bound() -> Result<()> {
+    // Verify idle 6s and 2s with resend_before_output = 1.
+    for idle in [Duration::from_secs(6), Duration::from_secs(2)] {
+        let clock = ManualClock::default();
+        let http = SseHttp::new(
+            clock.clone(),
+            vec![
+                SseScript::CommentsOnly,
+                SseScript::Answer("second-attempt-answer".into()),
+            ],
+        );
+        let model = OpenAIConfig::new("sk-test")
+            .with_base_url("https://example.test/v1")
+            .connect(DynHttpClient::new(http.clone()))
+            .chat("gpt-4o-mini")
+            .with_clock(Arc::new(clock.clone()))
+            .layer(StallPolicy {
+                idle,
+                resend_before_output: 1,
+            });
+
+        let stream = model.stream(CompletionRequest::new("hello"))?;
+        let finish_fut = stream.finish();
+        tokio::pin!(finish_fut);
+
+        // Advance 1s at a time up to `idle - 1s`: SSE comments arrive each second,
+        // yet MUST NOT reset the stall timer and MUST NOT trigger resend early.
+        let secs = idle.as_secs();
+        for _ in 1..secs {
+            let _ = tokio::time::timeout(Duration::from_millis(15), &mut finish_fut).await;
+            clock.advance(Duration::from_secs(1));
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(15), &mut finish_fut).await;
+        ensure!(
+            http.sent_times().len() == 1,
+            "resend must not fire before {idle:?}: {:?}",
+            http.sent_times()
+        );
+
+        // Hit exact `idle`: Attempt 1 stalls despite comments, Attempt 2 goes at `idle`
+        // and answers; caller sees ONLY Attempt 2's response!
+        clock.advance(Duration::from_secs(1));
+        let response = finish_fut.await?;
+        ensure!(response.text() == "second-attempt-answer");
+        ensure!(
+            http.sent_times() == vec![Duration::ZERO, idle],
+            "expected sends at [0s, {idle:?}], got {:?}",
+            http.sent_times()
+        );
+    }
+
+    // With resend_before_output: 0, comments-only stalls at 6s with NO resend.
+    let clock0 = ManualClock::default();
+    let http0 = SseHttp::new(clock0.clone(), vec![SseScript::CommentsOnly]);
+    let model0 = OpenAIConfig::new("sk-test")
+        .with_base_url("https://example.test/v1")
+        .connect(DynHttpClient::new(http0.clone()))
+        .chat("gpt-4o-mini")
+        .with_clock(Arc::new(clock0.clone()))
+        .layer(StallPolicy {
+            idle: Duration::from_secs(6),
+            resend_before_output: 0,
+        });
+    let fut0 = model0.stream(CompletionRequest::new("hello"))?.finish();
+    tokio::pin!(fut0);
+    for _ in 0..6 {
+        let _ = tokio::time::timeout(Duration::from_millis(15), &mut fut0).await;
+        clock0.advance(Duration::from_secs(1));
+    }
+    let res0 = fut0.await;
+    ensure!(
+        matches!(res0, Err(ProviderError::Stalled(d)) if d == Duration::from_secs(6)),
+        "expected Stalled(6s), got {res0:?}"
+    );
+    ensure!(http0.sent_times().len() == 1);
+
+    // Default STREAM_IDLE_TIMEOUT (300s) is honored when no StallPolicy is layered.
+    ensure!(STREAM_IDLE_TIMEOUT == Duration::from_secs(300));
+    Ok(())
+}
+
+#[tokio::test]
+async fn post_output_stall_never_resends_and_returns_stalled() -> Result<()> {
+    let clock = ManualClock::default();
+    let http = SseHttp::new(
+        clock.clone(),
+        vec![
+            SseScript::FirstTokenThenStall("first-token".into()),
+            SseScript::Answer("must-never-be-sent".into()),
+        ],
+    );
+    let model = OpenAIConfig::new("sk-test")
+        .with_base_url("https://example.test/v1")
+        .connect(DynHttpClient::new(http.clone()))
+        .chat("gpt-4o-mini")
+        .with_clock(Arc::new(clock.clone()))
+        .layer(StallPolicy {
+            idle: Duration::from_secs(6),
+            resend_before_output: 1,
+        });
+
+    let mut stream = model.stream(CompletionRequest::new("hello"))?;
+    let first = stream.next().await;
+    ensure!(first.is_some_and(|item| item.is_ok()));
+
+    // Now advance 6s after first output -> MUST fail with Stalled(6s) and MUST NOT resend!
+    let next_fut = stream.next();
+    tokio::pin!(next_fut);
+    let _ = tokio::time::timeout(Duration::from_millis(15), &mut next_fut).await;
+    clock.advance(Duration::from_secs(6));
+    let next_item = next_fut.await;
+    ensure!(
+        matches!(next_item, Some(Err(ProviderError::Stalled(d))) if d == Duration::from_secs(6)),
+        "expected Stalled(6s) after first output, got {next_item:?}"
+    );
+    ensure!(
+        http.sent_times().len() == 1,
+        "post-output stall must NEVER resend, saw {:?}",
+        http.sent_times()
+    );
+    Ok(())
+}

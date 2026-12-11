@@ -15,6 +15,7 @@
 //! ```
 
 use std::borrow::Cow;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +46,10 @@ pub struct GenerationOptions {
     /// How long the provider keeps the prompt prefix cached.
     #[serde(default)]
     pub cache: Option<CacheRetention>,
+    /// Whether the provider manages prompt cache breakpoints implicitly or
+    /// only at explicit breakpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_mode: Option<CacheMode>,
     /// The processing tier the request asks for.
     #[serde(default)]
     pub service_tier: Option<ServiceTier>,
@@ -108,6 +113,12 @@ impl GenerationOptions {
         self
     }
 
+    /// Set the prompt-cache mode.
+    pub fn cache_mode(mut self, mode: CacheMode) -> Self {
+        self.cache_mode = Some(mode);
+        self
+    }
+
     /// Set the service tier.
     pub fn service_tier(mut self, tier: ServiceTier) -> Self {
         self.service_tier = Some(tier);
@@ -163,6 +174,7 @@ impl GenerationOptions {
         let Self {
             reasoning,
             cache,
+            cache_mode,
             service_tier,
             verbosity,
             parallel_tool_calls,
@@ -175,6 +187,7 @@ impl GenerationOptions {
         OptionFields {
             reasoning: reasoning.as_ref(),
             cache: cache.as_ref(),
+            cache_mode: *cache_mode,
             service_tier: service_tier.as_ref(),
             verbosity: verbosity.as_ref(),
             parallel_tool_calls: *parallel_tool_calls,
@@ -194,6 +207,7 @@ impl GenerationOptions {
         let GenerationOptions {
             reasoning,
             cache,
+            cache_mode,
             service_tier,
             verbosity,
             parallel_tool_calls,
@@ -206,6 +220,7 @@ impl GenerationOptions {
         GenerationOptions {
             reasoning: reasoning.or(self.reasoning),
             cache: cache.or(self.cache),
+            cache_mode: cache_mode.or(self.cache_mode),
             service_tier: service_tier.or(self.service_tier),
             verbosity: verbosity.or(self.verbosity),
             parallel_tool_calls: parallel_tool_calls.or(self.parallel_tool_calls),
@@ -296,6 +311,32 @@ pub enum CacheRetention {
     Short,
     /// The provider's long retention, typically an hour or more.
     Long,
+    /// Explicit retention duration (for providers that accept a custom TTL,
+    /// such as OpenAI's `prompt_cache_options.ttl`).
+    For(Duration),
+}
+
+/// Whether the provider manages prompt cache breakpoints automatically or
+/// only at explicit breakpoints.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheMode {
+    /// Automatic prefix caching (with optional TTL).
+    Implicit,
+    /// Cache only at explicit `prompt_cache_breakpoint` markers.
+    Explicit,
+}
+
+impl CacheMode {
+    /// Lower-case wire name for this cache mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Implicit => "implicit",
+            Self::Explicit => "explicit",
+        }
+    }
 }
 
 /// The processing tier a request asks for.
@@ -311,6 +352,19 @@ pub enum ServiceTier {
     Flex,
     /// Faster, dearer processing.
     Priority,
+}
+
+impl ServiceTier {
+    /// Lower-case wire name for this service tier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Default => "default",
+            Self::Flex => "flex",
+            Self::Priority => "priority",
+        }
+    }
 }
 
 /// How long the answer should be.

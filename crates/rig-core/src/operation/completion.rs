@@ -60,13 +60,17 @@ impl Operation for Completion {
             .or(call.wire.model)
             .or_else(|| replay.map(|target| target.model()))
             .unwrap_or_default();
-        let span = SpanBuilder::new(call.wire.name, model, telemetry)
-            .streaming(matches!(call.mode, Mode::Streaming))
-            .system_instructions(
-                request.system_instructions(),
-                request.record_telemetry_content,
-            )
-            .build();
+        let span = if let Some(existing) = call.reused_span() {
+            existing
+        } else {
+            SpanBuilder::new(call.wire.name, model, telemetry)
+                .streaming(matches!(call.mode, Mode::Streaming))
+                .system_instructions(
+                    request.system_instructions(),
+                    request.record_telemetry_content,
+                )
+                .build()
+        };
         call.instrument(span.clone());
         let api = replay.map_or_else(
             || Api::from(call.wire.name.to_owned()),
@@ -181,6 +185,53 @@ impl Operation for Completion {
         request.chat_history = adapted;
         request.validate_message_content()?;
         Ok(request)
+    }
+
+    fn clone_request(request: &Self::Request) -> Option<Self::Request> {
+        Some(request.clone())
+    }
+
+    fn with_model_override(request: &Self::Request, model: &str) -> Option<Self::Request> {
+        let mut next = request.clone();
+        next.model = Some(model.to_owned());
+        Some(next)
+    }
+
+    fn request_model(request: &Self::Request) -> Option<&str> {
+        request.model.as_deref().filter(|m| !m.is_empty())
+    }
+
+    fn request_telemetry(request: &Self::Request) -> crate::telemetry::RequestTelemetry {
+        crate::telemetry::RequestTelemetry {
+            operation: "chat",
+            requested_tier: request.options.service_tier.map(|tier| tier.as_str()),
+            question_count: None,
+        }
+    }
+
+    fn response_telemetry(state: &State<Self>) -> crate::telemetry::ResponseTelemetry {
+        let doc = state.document.as_ref().or(state.raw.as_ref());
+        let served_tier = doc
+            .and_then(|value| {
+                value
+                    .get("service_tier")
+                    .or_else(|| value.pointer("/response/service_tier"))
+                    .or_else(|| value.pointer("/usage/service_tier"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .and_then(crate::telemetry::sanitize_served_tier);
+        let usage = state
+            .end
+            .as_ref()
+            .map(|end| &end.usage)
+            .or(state.usage.as_ref());
+        crate::telemetry::ResponseTelemetry {
+            served_tier,
+            input_tokens: usage.and_then(|u| u.input_tokens),
+            output_tokens: usage.and_then(|u| u.output_tokens),
+            cache_read_tokens: usage.and_then(|u| u.cached_input_tokens),
+            cache_write_tokens: usage.and_then(|u| u.cache_creation_input_tokens),
+        }
     }
 }
 
@@ -530,6 +581,13 @@ impl ReplyFold {
         self
     }
 
+    /// This fold, pricing and validating against `facts`.
+    #[cfg(test)]
+    pub(crate) fn with_facts(mut self, facts: crate::catalog::ModelFacts) -> Self {
+        self.facts = facts;
+        self
+    }
+
     /// The writer of a reply from `origin`. The seed of the ids it issues
     /// is drawn here, before the reply's first step.
     pub(crate) fn new(origin: Origin) -> Self {
@@ -587,6 +645,7 @@ impl ReplyFold {
         self.facts
             .for_model(&origin.provider, &origin.model)?
             .pricing
+            .clone()
     }
 
     /// The next position in the choice.
@@ -797,7 +856,7 @@ impl ReplyFold {
                 // last fragment arrives.
                 let mut text = Text::new(text);
                 let provider = &self.origin.provider;
-                let dropped = citation::attach(&mut text, Vec::new(), citations);
+                let dropped = citation::attach_in_place(&mut text, true, citations);
                 notes.extend(dropped.into_iter().map(|reason| {
                     Note::Citation("dropped a citation", provider.clone(), index, Some(reason))
                 }));
@@ -925,12 +984,7 @@ impl ReplyFold {
         let content = ended_content(&mut self.choice, items, position);
         match content {
             Some(AssistantContent::Text(text)) => {
-                let kept = if replace {
-                    Vec::new()
-                } else {
-                    text.citations().to_vec()
-                };
-                let reasons = citation::attach(text, kept, citations);
+                let reasons = citation::attach_in_place(text, replace, citations);
                 let reasons = reasons.into_iter().map(Some);
                 notes.extend(reasons.map(|reason| dropped("dropped a citation", reason)));
             }

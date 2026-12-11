@@ -24,11 +24,12 @@ const MODEL: &str = "gpt-realtime-mini";
 const CELL: &str = "realtime_webrtc/two_voice_turns_a_cut_and_a_tool_call";
 
 /// The call's track is G.711: 8 kHz once decoded.
-const HEARD: AudioFormat = AudioFormat::pcm16(8_000);
+const HEARD: AudioFormat = AudioFormat::PCM_8K;
 
 const EXCHANGE: Exchange = |config, http, offer| {
     Box::pin(async move {
-        let (_, session) = Realtime::for_call(setup_for_a_call(MODEL), HEARD);
+        let (_, session) = Realtime::for_call(setup_for_a_call(MODEL), HEARD)
+            .map_err(|err| rig::error::ProviderError::request(err.to_string()))?;
         config.realtime_offer(&session, offer)?.post(&http).await
     })
 };
@@ -37,7 +38,7 @@ async fn session(config: OpenAIConfig, links: Links, backend: impl WebSocketClie
     let offer = config.realtime_calls().expect("the offer's request");
     let call = crate::peer::dial(&backend, offer).await;
     let call = call.unwrap_or_else(|_| panic!("the call was not dialled"));
-    let (machine, _) = Realtime::for_call(setup_for_a_call(MODEL), HEARD);
+    let (machine, _) = Realtime::for_call(setup_for_a_call(MODEL), HEARD).expect("valid setup");
     let alone = |_: Option<&str>| None::<rig::session::LinkSession<Realtime>>;
     let held = |machine: &Realtime<rig::live::LiveChannel>| machine.held();
     two_turns_a_cut_and_a_tool_on_a_call(machine, call, &links, alone, false, held).await

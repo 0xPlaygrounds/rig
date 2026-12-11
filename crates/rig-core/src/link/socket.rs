@@ -85,6 +85,7 @@ impl Sink<Outgoing<String>> for Up {
     fn start_send(mut self: Pin<&mut Self>, out: Outgoing<String>) -> Result<(), Self::Error> {
         let frame = match out {
             Outgoing::Frame(text) => Frame::Text(text),
+            Outgoing::Ping(payload) => Frame::Ping(payload),
             Outgoing::Close(status) => match self.closes.local(Some(status))? {
                 Some(close) => close,
                 None => return Ok(()),
@@ -137,7 +138,8 @@ pub fn opened<L: Lane>(socket: WebSocket) -> Opened<String, String, L> {
                 Ok(text) => Ok(Recv::Frame(L::MAIN, text)),
                 Err(error) => Err(ProviderError::Response(error.to_string())),
             }),
-            Ok(Frame::Ping(_) | Frame::Pong(_)) => None,
+            Ok(Frame::Ping(_)) => None,
+            Ok(Frame::Pong(bytes)) => Some(Ok(Recv::Pong(bytes))),
             Ok(Frame::Close(status)) => {
                 read.peer.store(true, Relaxed);
                 let status = status.map(|close| Close::new(close.code.into(), close.reason));

@@ -305,6 +305,8 @@ fn encoded_steps(wire: &Interactions, history: Vec<Message>) -> Vec<Value> {
         description: "Add two numbers.".to_owned(),
         parameters: json!({"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"}}}),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     };
     let request = <crate::operation::Completion as crate::wire::Operation>::prepare(
         CompletionRequest::from(history).tools(vec![add]),

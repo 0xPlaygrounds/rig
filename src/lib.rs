@@ -54,6 +54,12 @@ pub use rig_tungstenite;
 #[cfg_attr(docsrs, doc(cfg(feature = "webrtc")))]
 pub use rig_webrtc;
 
+/// Local Silero ONNX voice activity detection (`rig-vad`), on native targets,
+/// implementing [`rig_core::live::SpeechDetector`].
+#[cfg(all(feature = "vad", not(target_family = "wasm")))]
+#[cfg_attr(docsrs, doc(cfg(feature = "vad")))]
+pub use rig_vad;
+
 /// Transport-agnostic HTTP contracts, plus the bundled reqwest transport type.
 pub mod http_client {
     pub use rig_core::http_client::*;

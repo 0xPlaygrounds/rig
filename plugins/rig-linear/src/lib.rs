@@ -590,7 +590,11 @@ impl Plugin for LinearPlugin {
                 AgentPass,
                 (
                     sync_section.in_set(PrepareSystems::Input),
-                    hide_outcome_from_subagents.in_set(PrepareSystems::Edit),
+                    // Only removes `report_outcome` from subagent `ModelRequest.request.tools`,
+                    // commuting with other `PrepareSystems::Edit` systems.
+                    hide_outcome_from_subagents
+                        .in_set(PrepareSystems::Edit)
+                        .ambiguous_with(PrepareSystems::Edit),
                 ),
             )
             .add_systems(

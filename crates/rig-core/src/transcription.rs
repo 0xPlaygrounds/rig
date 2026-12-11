@@ -15,8 +15,87 @@
 use crate::completion::Usage;
 use crate::json_utils;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::io;
 use std::{fs, path::Path};
+
+macro_rules! whisper_languages {
+    ($($variant:ident => $code:literal),* $(,)?) => {
+        /// Typed ISO-639-1 language hint for Whisper-compatible transcription models.
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        pub enum WhisperLanguage {
+            $(
+                #[doc = concat!("ISO-639-1 `\"", $code, "\"`.")]
+                $variant,
+            )*
+            /// Any other ISO-639 language code accepted by the provider.
+            #[serde(untagged)]
+            Other(String),
+        }
+
+        impl WhisperLanguage {
+            /// ISO-639-1 wire code sent in the transcription `language` field.
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                match self {
+                    $(Self::$variant => $code,)*
+                    Self::Other(code) => code.as_str(),
+                }
+            }
+        }
+    };
+}
+
+whisper_languages!(
+    Af => "af", Ar => "ar", Az => "az", Be => "be", Bg => "bg", Bn => "bn",
+    Bs => "bs", Ca => "ca", Cs => "cs", Cy => "cy", Da => "da", De => "de",
+    El => "el", En => "en", Es => "es", Et => "et", Eu => "eu", Fa => "fa",
+    Fi => "fi", Fr => "fr", Gl => "gl", Gu => "gu", He => "he", Hi => "hi",
+    Hr => "hr", Hu => "hu", Hy => "hy", Id => "id", Is => "is", It => "it",
+    Ja => "ja", Ka => "ka", Kk => "kk", Km => "km", Kn => "kn", Ko => "ko",
+    Lo => "lo", Lt => "lt", Lv => "lv", Mk => "mk", Ml => "ml", Mn => "mn",
+    Mr => "mr", Ms => "ms", Mt => "mt", My => "my", Ne => "ne", Nl => "nl",
+    No => "no", Pa => "pa", Pl => "pl", Ps => "ps", Pt => "pt", Ro => "ro",
+    Ru => "ru", Si => "si", Sk => "sk", Sl => "sl", So => "so", Sq => "sq",
+    Sr => "sr", Sv => "sv", Sw => "sw", Ta => "ta", Te => "te", Tg => "tg",
+    Th => "th", Tk => "tk", Tl => "tl", Tr => "tr", Uk => "uk", Ur => "ur",
+    Uz => "uz", Vi => "vi", Yi => "yi", Yo => "yo", Zh => "zh",
+);
+
+impl fmt::Display for WhisperLanguage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<WhisperLanguage> for String {
+    fn from(language: WhisperLanguage) -> Self {
+        match language {
+            WhisperLanguage::Other(code) => code,
+            known => known.as_str().to_owned(),
+        }
+    }
+}
+
+/// Infer an audio container MIME type from a filename's extension, if known.
+#[must_use]
+pub fn infer_audio_mime(filename: &str) -> Option<&'static str> {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("wav") => Some("audio/wav"),
+        Some("webm") => Some("audio/webm"),
+        Some("mp3") => Some("audio/mpeg"),
+        Some("ogg" | "oga" | "opus") => Some("audio/ogg"),
+        Some("flac") => Some("audio/flac"),
+        Some("m4a" | "mp4") => Some("audio/mp4"),
+        Some("aac") => Some("audio/aac"),
+        _ => None,
+    }
+}
 
 /// Transcript and normalized provider metadata, with provider-specific data
 /// available through [`Self::raw`].
@@ -133,6 +212,9 @@ pub struct TranscriptionRequest {
     pub data: Vec<u8>,
     /// The file name to be used in the request
     pub filename: String,
+    /// Optional MIME type of the audio container (for example `"audio/wav"` or
+    /// `"audio/webm"`), preserved on multipart file uploads.
+    pub content_type: Option<String>,
     /// The language used in the response from the transcription model provider
     pub language: Option<String>,
     /// The prompt to be sent to the transcription model provider
@@ -159,6 +241,7 @@ impl TranscriptionRequestBuilder {
             request: TranscriptionRequest {
                 data,
                 filename: DEFAULT_FILENAME.to_owned(),
+                content_type: None,
                 language: None,
                 prompt: None,
                 temperature: None,
@@ -185,9 +268,16 @@ impl TranscriptionRequestBuilder {
         self
     }
 
-    /// Sets the output language.
-    pub fn language(mut self, language: String) -> Self {
-        self.request.language = Some(language);
+    /// Sets the audio container MIME type (for example `"audio/wav"` or
+    /// `"audio/webm"`).
+    pub fn content_type(mut self, content_type: impl Into<String>) -> Self {
+        self.request.content_type = Some(content_type.into());
+        self
+    }
+
+    /// Sets the language hint (accepts a [`WhisperLanguage`] or ISO-639 code).
+    pub fn language(mut self, language: impl Into<String>) -> Self {
+        self.request.language = Some(language.into());
         self
     }
 

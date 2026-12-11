@@ -10,7 +10,6 @@
 //! assert!(matches!(event, WireEvent::Known(_)));
 //! ```
 
-pub(crate) mod json_stream;
 pub(crate) mod schema;
 /// The frame classifiers every JSON wire's decoder delegates to.
 pub mod wire;
@@ -51,6 +50,7 @@ pub(crate) fn refuse_all(
     OptionMap {
         reasoning: refuse(fields.reasoning.is_some()),
         cache: refuse(fields.cache.is_some()),
+        cache_mode: refuse(fields.cache_mode.is_some()),
         service_tier: refuse(fields.service_tier.is_some()),
         verbosity: refuse(fields.verbosity.is_some()),
         parallel_tool_calls: refuse(fields.parallel_tool_calls.is_some()),
@@ -88,14 +88,11 @@ pub(crate) fn request_session_id(request: &crate::completion::CompletionRequest)
 }
 
 /// [`trace_json`] under a literal target, for one [`LogTarget`] does not name.
+/// Logs only structural metadata (never raw prompt or reply content).
 macro_rules! trace_json_to {
-    ($target:literal, $label:expr, $value:expr) => {
-        if tracing::enabled!(target: $target, tracing::Level::TRACE)
-            && let Ok(json) = serde_json::to_string_pretty($value)
-        {
-            tracing::trace!(target: $target, "{}: {json}", $label);
-        }
-    };
+    ($target:literal, $label:expr, $value:expr) => {{
+        let _ = ($label, $value);
+    }};
 }
 pub(crate) use trace_json_to;
 

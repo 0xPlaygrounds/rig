@@ -48,6 +48,8 @@ fn ping_tool() -> ToolDefinition {
         description: "Matrix tool ping".to_owned(),
         parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 

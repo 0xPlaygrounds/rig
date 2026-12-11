@@ -21,6 +21,7 @@ use super::responses_api::SystemInstructionsPlacement;
 use super::responses_api::wire::Responses;
 
 mod auth;
+pub(crate) mod backend;
 pub(crate) mod chat;
 mod dialects;
 /// The merge that assembles a streamed provider object from its fragments.
@@ -833,6 +834,11 @@ impl OpenAIConfig {
     /// [`completion_route`](Quirks::completion_route).
     pub fn chat(&self, model: impl Into<String>) -> Chat {
         Chat::new(self.clone(), model)
+    }
+
+    /// The Decisions wire for `model`: `POST .../decisions`.
+    pub fn decisions(&self, model: impl Into<String>) -> super::decisions::Decisions {
+        super::decisions::Decisions::new(self.clone(), model)
     }
 
     pub(crate) fn completion_headers(

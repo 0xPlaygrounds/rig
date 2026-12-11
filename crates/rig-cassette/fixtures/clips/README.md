@@ -10,15 +10,23 @@ length and sum, and this format. It cannot check that a clip was made by the rec
 ## The recipe
 
 ```sh
-clip() {  # clip NAME "TEXT"
-  espeak-ng -v en-us -s 165 -w "$1.raw.wav" "$2"
+clip() {  # clip NAME [VOICE] "TEXT"
+  voice="${2:-en-us}"
+  text="${3:-$2}"
+  espeak-ng -v "$voice" -s 165 -w "$1.raw.wav" "$text"
   ffmpeg -loglevel error -y -i "$1.raw.wav" \
     -af "silenceremove=start_periods=1:start_threshold=-50dB,areverse,silenceremove=start_periods=1:start_threshold=-50dB,areverse" \
     -ar 8000 -ac 1 -c:a pcm_s16le -bitexact -map_metadata -1 "$1.wav"
   rm "$1.raw.wav"
 }
-clip sea_story "Please tell me a long story about the sea"
-clip paris_weather "What is the weather in Paris right now"
+clip sea_story en-us "Please tell me a long story about the sea"
+clip paris_weather en-us "What is the weather in Paris right now"
+clip name_sam_rivera en-us "My name is Sam Rivera."
+clip save_and_move_on en-us "Please save that and go to the next question."
+clip long_story en-us "Tell me a long story about a lighthouse."
+clip uh_huh en-us "Uh huh, uh huh."
+clip spanish_hello es "Hola, quiero hablar en espanol."
+clip whats_my_name en-us "What is my name?"
 ```
 
 Made with eSpeak NG 1.52.0 and FFmpeg 9.0.2. Another version gives other bytes: update `bytes` and `sum` in

@@ -20,6 +20,8 @@ fn prepared_request_round_trips_through_serde() {
             description: "adds".to_string(),
             parameters: serde_json::json!({"type": "object"}),
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         })],
         None,
         None,

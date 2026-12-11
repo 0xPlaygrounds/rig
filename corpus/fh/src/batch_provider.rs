@@ -243,7 +243,7 @@ fn twin(spec: &ModelSpec, id: ProviderId) -> ModelSpec {
     let mut twin = spec.clone();
     twin.provider = id;
     twin.display_name = format!("{} (batch)", spec.display_name);
-    twin.pricing = spec.pricing.map(|mut price| {
+    twin.pricing = spec.pricing.clone().map(|mut price| {
         price.input *= DISCOUNT;
         price.output *= DISCOUNT;
         price.cache_read = price.cache_read.map(|rate| rate * DISCOUNT);

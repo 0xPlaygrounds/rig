@@ -49,6 +49,9 @@ pub struct Encoded {
     /// replays Responses bodies without it). A *wrong* content type is
     /// still rejected.
     pub relaxed_content_type: bool,
+    /// Whether non-success HTTP replies drop raw provider prose from the
+    /// surfaced error message after classifying the status and class.
+    pub scrub_error_body: bool,
 }
 
 impl Encoded {
@@ -59,6 +62,7 @@ impl Encoded {
             framing,
             request_id_header: None,
             relaxed_content_type: false,
+            scrub_error_body: false,
         }
     }
 
@@ -71,6 +75,13 @@ impl Encoded {
     /// Accept a streamed reply that names no content type.
     pub fn with_relaxed_content_type(mut self) -> Self {
         self.relaxed_content_type = true;
+        self
+    }
+
+    /// Drop raw provider prose from non-success HTTP error messages after
+    /// classifying status and failure class.
+    pub fn with_scrubbed_error_body(mut self) -> Self {
+        self.scrub_error_body = true;
         self
     }
 }
@@ -167,6 +178,42 @@ pub trait Operation: Sized + 'static {
         let _ = wire;
         Ok(request)
     }
+
+    /// Clone `request` for a retry, hedge, stall resend, or fallback attempt.
+    /// Operations whose requests are `Clone` return `Some(request.clone())`.
+    fn clone_request(request: &Self::Request) -> Option<Self::Request> {
+        let _ = request;
+        None
+    }
+
+    /// Return a copy of `request` targeting `model` (used by [`Fallback`](crate::driver::Fallback)
+    /// to send the identical request to a fallback model with only the model
+    /// field changed). Returns `None` when the operation's request carries no
+    /// model override field.
+    fn with_model_override(request: &Self::Request, model: &str) -> Option<Self::Request> {
+        let _ = (request, model);
+        None
+    }
+
+    /// Content-free structural telemetry metadata for `request`.
+    fn request_telemetry(request: &Self::Request) -> crate::telemetry::RequestTelemetry {
+        let _ = request;
+        crate::telemetry::RequestTelemetry::default()
+    }
+
+    /// Resolved model identifier carried by `request`, when the request itself
+    /// can override the wire's default model.
+    fn request_model(request: &Self::Request) -> Option<&str> {
+        let _ = request;
+        None
+    }
+
+    /// Content-free structural telemetry metadata extracted from `state` once
+    /// an attempt settles.
+    fn response_telemetry(state: &State<Self>) -> crate::telemetry::ResponseTelemetry {
+        let _ = state;
+        crate::telemetry::ResponseTelemetry::default()
+    }
 }
 
 /// What a model keeps from preparing one request for the next
@@ -207,6 +254,7 @@ pub struct Call<'a> {
     /// How the reply arrives.
     pub mode: Mode,
     pub(crate) span: tracing::Span,
+    reuse_span: Option<tracing::Span>,
 }
 
 impl<'a> Call<'a> {
@@ -216,7 +264,27 @@ impl<'a> Call<'a> {
             wire,
             mode,
             span: tracing::Span::none(),
+            reuse_span: None,
         }
+    }
+
+    /// A fold build reusing an existing call span (no duplicate GenAI tracing
+    /// span emitted), used for retries, hedges, fallbacks, and placeholder
+    /// state so whichever attempt commits still records response fields on the
+    /// one caller-visible span.
+    pub(crate) fn with_span(wire: &'a Descriptor<'a>, mode: Mode, span: tracing::Span) -> Self {
+        Self {
+            wire,
+            mode,
+            span: span.clone(),
+            reuse_span: Some(span),
+        }
+    }
+
+    /// Existing call span to reuse instead of creating a new GenAI span, when
+    /// building a secondary attempt or placeholder fold.
+    pub(crate) fn reused_span(&self) -> Option<tracing::Span> {
+        self.reuse_span.clone()
     }
 
     /// Run the call under `span`: a unary call sends under it and a stream
@@ -292,9 +360,10 @@ pub(crate) mod reply {
         pub(crate) raw: Option<serde_json::Value>,
         /// The response a relayed reply's origin already folded.
         pub(crate) response: Option<Op::Response>,
-        /// What the transport reported: the reply's request id, its whole
-        /// document and its request path.
+        /// What the transport reported: the reply's request id, HTTP status,
+        /// its whole document and its request path.
         pub(crate) request_id: Option<String>,
+        pub(crate) status: Option<u16>,
         pub(crate) document: Option<serde_json::Value>,
         pub(crate) route: String,
         /// What the steps reported for the log, until an item is next asked for.
@@ -371,6 +440,7 @@ pub(crate) mod reply {
                 raw: None,
                 response: None,
                 request_id: None,
+                status: None,
                 document: None,
                 route: String::new(),
                 notes: Vec::new(),
@@ -806,6 +876,14 @@ pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
     fn reassembler(&self) -> Self::Reassembler {
         Self::Reassembler::default()
     }
+
+    /// Return a copy of this wire addressing `model`, used by
+    /// [`Fallback`](crate::driver::Fallback) when an operation's request has
+    /// no model override field. Returns `None` by default.
+    fn with_model(&self, model: &str) -> Option<Self> {
+        let _ = model;
+        None
+    }
 }
 
 /// One reply of `wire` to `request`, decoded from frames already in hand as
@@ -891,6 +969,22 @@ impl<Op: Operation, Event> DocumentDecoder<Op, Event> {
         end: fn(Event) -> Result<Op::End, ProviderError>,
     ) -> Self {
         Self { classify, end }
+    }
+
+    /// The decoder that deserializes a whole JSON document into `Event` (routing
+    /// syntax or schema errors through [`WireEvent::Corrupt`]) and ends it with
+    /// `end`.
+    pub fn json(end: fn(Event) -> Result<Op::End, ProviderError>) -> Self
+    where
+        Event: serde::de::DeserializeOwned,
+    {
+        Self {
+            classify: |body| match serde_json::from_str::<Event>(body) {
+                Ok(parsed) => WireEvent::Known(parsed),
+                Err(err) => WireEvent::Corrupt(err),
+            },
+            end,
+        }
     }
 }
 

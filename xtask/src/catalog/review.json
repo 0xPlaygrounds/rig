@@ -3161,6 +3161,18 @@
           ]
         }
       },
+      "gpt-4o-mini-tts": {
+        "source": "https://developers.openai.com/api/docs/models/gpt-4o-mini-tts",
+        "name": "GPT-4o mini TTS",
+        "modalities": {
+          "input": [
+            "text"
+          ],
+          "output": [
+            "audio"
+          ]
+        }
+      },
       "gpt-5": {
         "source": "https://developers.openai.com/api/docs/pricing",
         "rig": {
@@ -3541,6 +3553,51 @@
       "gpt-daybreak-blue-latest": {
         "source": "unverified: models.dev set temperature on every GPT-5.5 and later row on 2026-11-17 with no other change, against OpenAI's guidance to omit sampling parameters while these models reason; main's value is kept, so rig's rule by the model's name still decides",
         "temperature": false
+      },
+      "gpt-live-1": {
+        "source": "https://developers.openai.com/api/docs/pricing#live-session-duration crates/rig-cassette/fixtures/cassettes/openai/gpt_live_websocket/two_voice_turns_a_cut_and_a_tool_call.yaml",
+        "name": "GPT-Live-1",
+        "reasoning": false,
+        "tool_call": true,
+        "modalities": {
+          "input": [
+            "text",
+            "audio"
+          ],
+          "output": [
+            "text",
+            "audio"
+          ]
+        },
+        "cost": {
+          "session_per_minute": 0.05
+        },
+        "status": "deprecated"
+      },
+      "gpt-live-1.1": {
+        "source": "https://developers.openai.com/api/docs/pricing#live-session-duration",
+        "name": "GPT-Live-1.1",
+        "reasoning": false,
+        "tool_call": true,
+        "modalities": {
+          "input": [
+            "text",
+            "audio"
+          ],
+          "output": [
+            "text",
+            "audio"
+          ]
+        },
+        "cost": {
+          "session_per_minute": 0.05
+        }
+      },
+      "gpt-realtime-2.1": {
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "cost": {
+          "cache_read_audio": 0.4
+        }
       },
       "o1": {
         "source": "https://developers.openai.com/api/docs/pricing",

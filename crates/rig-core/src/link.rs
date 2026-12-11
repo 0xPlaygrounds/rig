@@ -192,6 +192,9 @@ impl Close {
 pub enum Outgoing<U> {
     /// One frame, of whichever lane.
     Frame(U),
+    /// A transport-level ping frame (for example a WebSocket ping). Sinks that
+    /// carry no pings ignore it.
+    Ping(bytes::Bytes),
     /// The close status to send, last, before the sink is closed. Sent only
     /// when the close was given one. A sink that cannot carry it
     /// returns [`LinkError::Unsupported`] before it writes that status or
@@ -207,6 +210,8 @@ pub enum Recv<D, L: Lane = Sole> {
     Datagram(D),
     /// Something happened to a lane, apart from its frames.
     Lane(L, LaneEvent),
+    /// A transport-level pong frame answering a previous [`Outgoing::Ping`].
+    Pong(bytes::Bytes),
     /// The peer closed the link in order, with its status when the
     /// transport has one. Nothing follows.
     Closed(Option<Close>),
@@ -284,6 +289,17 @@ pub trait Link<D, U, L: Lane = Sole>: WasmCompatSend + 'static {
     /// Push taken frames towards the wire. The session polls it every turn
     /// and waits for it only in `close`.
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), ProviderError>>;
+
+    /// Queue one transport-level ping frame (`payload`), when the transport
+    /// supports pings (for example WebSocket). Returns `Ok(true)` once queued,
+    /// `Ok(false)` when unsupported or the link is closing.
+    fn poll_ping(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _payload: bytes::Bytes,
+    ) -> Poll<Result<bool, ProviderError>> {
+        Poll::Ready(Ok(false))
+    }
 
     /// Finish every lane, send `close`, and resolve when the transport's
     /// orderly shutdown has settled (FIN acknowledged, close capsule sent,
@@ -386,7 +402,7 @@ impl<Up, Down> Folded<Up, Down> {
         let next = ready!(self.down.as_mut().poll_next(cx)).unwrap_or(Ok(Recv::Closed(None)));
         match &next {
             Ok(Recv::Closed(_)) | Err(_) => self.read = self.read.ended(),
-            Ok(Recv::Frame(..) | Recv::Datagram(_) | Recv::Lane(..)) => {}
+            Ok(Recv::Frame(..) | Recv::Datagram(_) | Recv::Lane(..) | Recv::Pong(_)) => {}
         }
         Poll::Ready(next)
     }
@@ -478,7 +494,9 @@ impl<Up, Down> Folded<Up, Down> {
             }
             (self.read, drain) = match ready!(self.next::<D, L>(cx))? {
                 Recv::Closed(_) => self.read.drain(),
-                Recv::Frame(..) | Recv::Datagram(_) | Recv::Lane(..) => self.read.discarded(),
+                Recv::Frame(..) | Recv::Datagram(_) | Recv::Lane(..) | Recv::Pong(_) => {
+                    self.read.discarded()
+                }
             };
         }
     }
@@ -529,6 +547,33 @@ where
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), ProviderError>> {
         self.get_mut().drive::<D, U, L>(cx, fold::Call::Flush, None)
+    }
+
+    fn poll_ping(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        payload: bytes::Bytes,
+    ) -> Poll<Result<bool, ProviderError>> {
+        let this = self.get_mut();
+        match this.side {
+            fold::Up::Open { unflushed: true } => {
+                ready!(this.drive::<D, U, L>(cx, fold::Call::Flush, None))?;
+            }
+            fold::Up::Open { unflushed: false } => {}
+            fold::Up::Owed { .. }
+            | fold::Up::Finishing
+            | fold::Up::Shutting(_)
+            | fold::Up::Closed(_)
+            | fold::Up::Dropped => return Poll::Ready(Ok(false)),
+        }
+        let ready = ready!(this.up.as_mut().poll_ready(cx));
+        this.sink(ready)?;
+        if let fold::Do::Refuse(_) = this.ask(fold::Ask::Frame) {
+            return Poll::Ready(Ok(false));
+        }
+        let sent = this.up.as_mut().start_send(Outgoing::Ping(payload));
+        this.sink(sent)?;
+        Poll::Ready(Ok(true))
     }
 
     fn poll_close(

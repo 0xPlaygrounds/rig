@@ -149,7 +149,7 @@ then:
       text: '{"type":"session.delegation.created","offset_ms":13000,"delegation":{"id":"item_EryQUe6A7ei8XUzAJH7IZ","type":"delegation","target":"client"},"event_id":"event_EryQUZDuCaw6mQXk5AX2M"}'
     - dir: up
       us: 14218433
-      text: '{"type":"session.commentary.append","delegation_id":"item_EryQUe6A7ei8XUzAJH7IZ","content":"{\"celsius\":18,\"sky\":\"clear\"}"}'
+      text: '{"type":"session.commentary.append","client_event_id":"c-2","delegation_id":"item_EryQUe6A7ei8XUzAJH7IZ","content":"{\"celsius\":18,\"sky\":\"clear\"}"}'
     - dir: down
       us: 14394325
       text: '{"type":"session.output_transcript.delta","start_ms":13200,"end_ms":13400,"delta":" Checking.","event_id":"event_EryQUVhvWlm0EejZ9IvGw"}'

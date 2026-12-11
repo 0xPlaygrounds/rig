@@ -1,5 +1,5 @@
 use super::*;
-use google_cloud_auth::credentials::{CredentialsProvider, EntityTag};
+use google_cloud_auth::credentials::{CacheableResource, CredentialsProvider, EntityTag};
 use rig_core::message::AssistantContent;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
 

@@ -52,6 +52,7 @@ all_root = [
     "rig/websocket-rustls",
     "rig/websocket-native-tls",
     "rig/webrtc",
+    "rig/vad",
     "rig/rustls",
     "rig/native-tls",
     "rig/reqwest-middleware",

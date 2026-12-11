@@ -416,8 +416,47 @@ impl ChatDecoder {
                 self.stop(CALLS + index, &mut out)?;
             }
         }
-        for citation in message.arr("citations") {
-            self.cite(citation.clone(), &mut out)?;
+        let citations = message.arr("citations");
+        if citations.len() <= 1 {
+            for citation in citations {
+                self.cite(citation.clone(), &mut out)?;
+            }
+        } else {
+            let mut batched: BTreeMap<usize, (Vec<WireCitation>, Vec<Value>)> = BTreeMap::new();
+            for citation in citations {
+                let index = if citation.str("type") == Some("PLAN") {
+                    PLAN_INDEX
+                } else {
+                    checked(
+                        citation
+                            .u64("content_index")
+                            .map_or(Ok(0), usize::try_from)
+                            .unwrap_or(usize::MAX),
+                    )?
+                };
+                let Some(kind) = self.started.get(&index) else {
+                    let what = "Cohere cited a block the reply never opened; dropping it";
+                    out.note(Note::Item(what, index));
+                    continue;
+                };
+                let entry = batched.entry(index).or_default();
+                if *kind == Kind::Text
+                    && let Some(cited) = citation_of(citation)
+                {
+                    entry.0.push(cited);
+                }
+                entry.1.push(citation.clone());
+            }
+            for (index, (wired, raw)) in batched {
+                if !wired.is_empty() {
+                    out.set_citations(index, wired);
+                }
+                out.edit(index, |item| {
+                    if let Some(list) = list(item, "citations") {
+                        list.extend(raw);
+                    }
+                })?;
+            }
         }
         self.end(reply.get("usage"), reply.str("finish_reason"), None, out)
     }

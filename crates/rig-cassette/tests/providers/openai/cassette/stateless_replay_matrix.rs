@@ -464,6 +464,8 @@ async fn commentary_before_a_tool_call_replays_with_its_phase() {
                         "required": ["city"],
                     }),
                     annotations: Default::default(),
+                    strict: None,
+                    provenance: None,
                 };
                 let reply = streamed(
                     &model,

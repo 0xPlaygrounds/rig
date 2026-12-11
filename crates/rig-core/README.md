@@ -295,9 +295,11 @@ mapping, so authorization failures do not become recreation loops.
 ## Live voice
 
 `rig_core::live` is the vocabulary of a live voice session: an app sends
-`LiveRequest` (microphone audio, text, a cut, a tool result, a close) and reads
-`LiveEvent` (what was heard and said, a reply's audio as `AudioChunk`s placed in
-their reply, tool calls, how each reply ended, the provider's errors). Each
+`LiveInput` (`LiveMedia` for microphone/track audio and `LiveControl` for
+receipt-correlated text, cuts, tool results, and close via
+`LinkSession::media` / `LinkSession::control`) and reads `LiveEvent` (what was
+heard and said, a reply's audio as `AudioChunk`s placed in their reply, tool
+calls, command receipts, how each reply ended, the provider's errors). Each
 provider is one machine that, on a wire with audio in its events, implements `Voice`:
 `providers::openai::realtime::Realtime`, `providers::openai::gpt_live::GptLive`
 and `providers::gemini::live::GeminiLive`. A `LinkSession` runs a machine on a
@@ -306,7 +308,7 @@ provider's configuration builds the handshake request.
 
 ```rust,no_run
 use rig_core::link::socket::Sockets;
-use rig_core::live::{LiveEvent, LiveRequest, LiveSetup};
+use rig_core::live::{LiveControl, LiveEvent, LiveSetup};
 use rig_core::providers::openai::{OpenAIConfig, realtime::Realtime};
 use rig_core::session::{Clock, LinkSession};
 
@@ -321,10 +323,10 @@ while session.turn(&clock).await?.is_continue() {
             // A request before `Ready` is refused, all but a close and a
             // call's track frame: the setup is the first frame.
             LiveEvent::Ready { .. } => {
-                drop(session.command(clock.now(), LiveRequest::Text("Say hello.".into()))?);
+                drop(session.control(clock.now(), LiveControl::Text("Say hello.".into()))?);
             }
             LiveEvent::Said { text, .. } => print!("{text}"),
-            LiveEvent::ReplyEnded { .. } => drop(session.command(clock.now(), LiveRequest::Close)?),
+            LiveEvent::ReplyEnded { .. } => drop(session.control(clock.now(), LiveControl::Close)?),
             _ => {}
         }
     }
@@ -335,7 +337,7 @@ while session.turn(&clock).await?.is_continue() {
 
 A reply's audio can arrive faster than it plays: Realtime and Gemini Live
 send it ahead, GPT Live at the pace of speech. When the person speaks over a
-reply, the app drops what its player has queued and sends `LiveRequest::Cut`
+reply, the app drops what its player has queued and sends `LiveControl::Cut`
 with how much was heard: the machine emits no more audio of that reply and
 announces no new tool call of it, and where the provider keeps what was said
 (Realtime) it is truncated there, item by item. The calls the reply made take
@@ -366,7 +368,7 @@ let machine = Realtime::new(setup);
 let session = LinkSession::open(machine, &sockets, config.realtime_socket(model)?);
 
 // After: a call. The offer carries the setup, and the tracks carry the audio.
-let (machine, offered) = Realtime::for_call(setup, AudioFormat::pcm16(8_000));
+let (machine, offered) = Realtime::for_call(setup, AudioFormat::PCM_8K)?;
 let exchange = async |offer| config.realtime_offer(&offered, offer)?.post(&http).await;
 let connection = rig_webrtc::WebRtc::new(socket, clock).label("oai-events").dial(exchange).await?;
 let session = LinkSession::new(machine, connection.channel.opening());
@@ -375,11 +377,11 @@ let session = LinkSession::new(machine, connection.channel.opening());
 - **The setup** goes with the offer (`OpenAIConfig::realtime_offer`,
   `OpenAIConfig::live_offer`, posted with `live::Offer::post`), so the
   machine sends none on the channel.
-- **The microphone** is the track the app sends on. `LiveRequest::Audio` is
+- **The microphone** is the track the app sends on. `LiveMedia::Audio` is
   refused on this wire.
 - **A reply's audio** is the track the app reads. A track names no reply,
   so the app hands each decoded frame to the machine as
-  `LiveRequest::Track` and the machine places it by its own rule. Realtime
+  `LiveMedia::Track` and the machine places it by its own rule. Realtime
   places it in the reply the provider said it plays (from its
   `output_audio_buffer.started` until its stop, its clearing or the reply's
   end), and holds back and counts (`held()`) a frame handed over outside any. GPT Live

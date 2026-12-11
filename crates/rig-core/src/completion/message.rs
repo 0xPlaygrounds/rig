@@ -1077,13 +1077,52 @@ pub enum VideoMediaType {
 
 /// The resolution a wire that takes one reads an image at. Wires without the
 /// setting ignore it.
-#[derive(Default, Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Default, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ImageDetail {
     Low,
     High,
     #[default]
     Auto,
+    Original,
+    /// Any provider-specific resolution string not listed above.
+    Other(String),
+}
+
+impl ImageDetail {
+    /// Wire string representation of this detail level.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Low => "low",
+            Self::High => "high",
+            Self::Auto => "auto",
+            Self::Original => "original",
+            Self::Other(value) => value.as_str(),
+        }
+    }
+}
+
+impl Serialize for ImageDetail {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ImageDetail {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        if raw.trim().is_empty() {
+            return Err(serde::de::Error::custom(
+                "image detail must not be empty or whitespace",
+            ));
+        }
+        Ok(match raw.as_str() {
+            "low" => Self::Low,
+            "high" => Self::High,
+            "auto" => Self::Auto,
+            "original" => Self::Original,
+            _ => Self::Other(raw),
+        })
+    }
 }
 
 impl Message {

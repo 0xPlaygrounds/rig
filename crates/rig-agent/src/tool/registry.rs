@@ -123,6 +123,8 @@ impl RegisteredTool {
                 description,
                 parameters,
                 annotations: Default::default(),
+                strict: None,
+                provenance: None,
             }),
             embedding,
             key: Key::new_unchecked(descriptor.key),
@@ -179,6 +181,11 @@ impl RegisteredTool {
     /// The definition advertised to the model.
     pub(crate) fn definition(&self) -> Arc<ToolDefinition> {
         Arc::clone(&self.definition)
+    }
+
+    /// Borrow the advertised definition without cloning the `Arc`.
+    pub(crate) fn definition_ref(&self) -> &ToolDefinition {
+        &self.definition
     }
 
     /// The embedding context, for retrievable tools.

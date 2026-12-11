@@ -345,13 +345,37 @@ impl AgentBuilder {
     where
         T: JsonSchema,
     {
-        self.config.spec_mut().output_schema = Some(schema_for!(T));
+        self.config.spec_mut().output_schema =
+            Some(rig_core::completion::OutputSchema::new(schema_for!(T)));
         self
     }
 
     /// Constrain the output to a raw JSON schema.
     pub fn output_schema_raw(mut self, schema: Schema) -> Self {
+        self.config.spec_mut().output_schema =
+            Some(rig_core::completion::OutputSchema::new(schema));
+        self
+    }
+
+    /// Constrain the output to a configured
+    /// [`OutputSchema`](rig_core::completion::OutputSchema) (with explicit wire
+    /// name or sanitization override).
+    pub fn with_output_schema(mut self, schema: rig_core::completion::OutputSchema) -> Self {
         self.config.spec_mut().output_schema = Some(schema);
+        self
+    }
+
+    /// Set how many times a final answer that fails [`Self::output_schema`] may
+    /// be reprompted before failing the run.
+    pub fn max_output_retries(mut self, retries: usize) -> Self {
+        self.config.spec_mut().max_output_retries = retries;
+        self
+    }
+
+    /// Retry failed model turns according to `retry` while no tool body has run
+    /// and no answer text has been forwarded to the caller.
+    pub fn turn_retry(mut self, retry: impl Into<rig_core::driver::RetryPolicy>) -> Self {
+        self.config.turn_retry = Some(retry.into());
         self
     }
 

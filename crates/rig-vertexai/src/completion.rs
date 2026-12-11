@@ -1,6 +1,11 @@
 //! The Vertex AI `GenerateContent` completion wire and model identifiers.
-//! A streamed call re-emits the unary reply: this integration has no
-//! streaming RPC.
+//!
+//! Streamed calls (`Mode::Streaming`) and credentialed clients configured with
+//! HTTP options (`with_headers`, `with_http_client`, `with_base_url`) travel
+//! over Vertex AI REST (`:generateContent` and `:streamGenerateContent?alt=sse`)
+//! with fresh ADC credentials. Unconfigured unary calls and clients built
+//! around a host-supplied SDK `PredictionService` (`with_prediction_service`)
+//! call the SDK service directly (which replays unary responses when streamed).
 //!
 //! ```no_run
 //! use rig_core::Model;
@@ -185,18 +190,27 @@ impl rest::GenerateContentWire for GenerateContent {
     }
 }
 
-/// Both modes send the unary RPC; a streamed call re-emits its reply.
+/// Sends `GenerateContent` over Vertex AI REST (`:generateContent` unary and
+/// `:streamGenerateContent?alt=sse` streaming) when streaming or when HTTP
+/// options are configured on a credential-owning client, or via the SDK
+/// `PredictionService` otherwise.
 impl Transport<GenerateContent> for VertexAi {
     fn send(
         &self,
         mut request: vertexai::model::GenerateContentRequest,
-        _exchange: Exchange,
+        exchange: Exchange,
     ) -> Opening<GenerateContentChunk> {
+        if self.credentials().is_some()
+            && (matches!(exchange.mode, Mode::Streaming) || self.prefers_rest())
+        {
+            return self.send_generate_content_rest(request, exchange);
+        }
+
+        let model_id = request.model.clone();
         request.model = format!(
-            "projects/{}/locations/{}/publishers/google/models/{}",
+            "projects/{}/locations/{}/publishers/google/models/{model_id}",
             self.project(),
             self.location(),
-            request.model
         );
         let client = self.clone();
         Opening::new(async move {
@@ -211,13 +225,6 @@ impl Transport<GenerateContent> for VertexAi {
                 .await
             {
                 Ok(response) => {
-                    tracing::debug!(
-                        target: "rig_core::vertexai",
-                        "Vertex AI completion response: {response:?}"
-                    );
-                    // The reply's REST JSON is the response's `raw`, in both
-                    // modes, and the one frame. One that does not transcode
-                    // fails the call.
                     let chunk = rest_chunk(&response)?;
                     let document = serde_json::Value::Object(chunk.0.clone());
                     Ok(Opened::new(futures::stream::iter([Ok(chunk)])).with_document(document))

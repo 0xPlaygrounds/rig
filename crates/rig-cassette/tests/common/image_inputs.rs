@@ -113,6 +113,8 @@ pub async fn as_tool_result<W, T>(
         description: "Render the swatch image the user asks about.".to_owned(),
         parameters: serde_json::json!({ "type": "object", "properties": {}, "required": [] }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     };
     let prompt = Message::user(format!("Call render_swatch, then answer: {QUESTION}"));
     let first = model

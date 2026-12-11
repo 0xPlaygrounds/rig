@@ -27,7 +27,7 @@ use crate::{
     driver::DynModel,
     embeddings::{
         Embedding,
-        distance::{dot, dot4, dot8, magnitude},
+        distance::{dot, dot_n, magnitude},
     },
     operation::Embedding as EmbeddingOp,
     vector_store::{lsh::LSHIndex, request::Filter},
@@ -449,16 +449,11 @@ impl<'p, 'a, D: Serialize> BatchScorer<'p, 'a, D> {
             return;
         };
         self.len = 0;
-        let dots = dot8(
+        let dots = dot_n(
             self.prompt,
-            p0.vec,
-            p1.vec,
-            p2.vec,
-            p3.vec,
-            p4.vec,
-            p5.vec,
-            p6.vec,
-            p7.vec,
+            [
+                p0.vec, p1.vec, p2.vec, p3.vec, p4.vec, p5.vec, p6.vec, p7.vec,
+            ],
         );
         let pm = self.prompt_magnitude;
         for (p, d) in [p0, p1, p2, p3, p4, p5, p6, p7].into_iter().zip(dots) {
@@ -474,7 +469,7 @@ impl<'p, 'a, D: Serialize> BatchScorer<'p, 'a, D> {
             && let (Some(p0), Some(p1), Some(p2), Some(p3)) =
                 (iter.next(), iter.next(), iter.next(), iter.next())
         {
-            let dots = dot4(self.prompt, p0.vec, p1.vec, p2.vec, p3.vec);
+            let dots = dot_n(self.prompt, [p0.vec, p1.vec, p2.vec, p3.vec]);
             for (p, d) in [p0, p1, p2, p3].into_iter().zip(dots) {
                 self.consider(d / (p.magnitude * pm), p.id, p.doc);
             }

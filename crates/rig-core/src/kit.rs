@@ -307,6 +307,7 @@ impl<P: Protocol> futures::Sink<Outgoing<P::Up>> for Memory<P> {
         script.asked();
         match item {
             Outgoing::Frame(frame) => script.sent.push((P::Lane::MAIN, frame)),
+            Outgoing::Ping(_) => {}
             Outgoing::Close(close) => {
                 script.carries(true)?;
                 script.closed = Some(Some(close));

@@ -18,7 +18,7 @@ then:
       open: {}
     - dir: up
       us: 291643
-      text: '{"type":"session.start","session":{"model":"gpt-live-1","instructions":"When asked for a story, tell a long one. Answer any other question in one short sentence. For any question about the weather, delegate to the client, and say what it answers.","audio":{"format":{"type":"audio/pcm","rate":24000}},"delegation":{"type":"client"}}}'
+      text: '{"type":"session.start","session":{"model":"gpt-live-1","instructions":"When asked for a story, tell a long one. Answer any other question in one short sentence. For any question about the weather, delegate to the client, and say what it answers.","audio":{"format":{"type":"audio/pcm","rate":24000}},"delegation":{"type":"client"},"store":false}}'
     - dir: down
       us: 513670
       text: '{"event_id":"event_EruXmeA2ktI4pQvHRZ1U3","type":"session.started","session":{"id":"live_u7_EruXmp3oNAVvUfLXlo2mjLlJxLLOYpW8","expires_at":1796524646,"model":"gpt-live-1","instructions":"When asked for a story, tell a long one. Answer any other question in one short sentence. For any question about the weather, delegate to the client, and say what it answers.","audio":{"output":{"voice":"marin"},"format":{"type":"audio/pcm","rate":24000}},"delegation":{"type":"client"},"status":"active","input":[]}}'
@@ -915,7 +915,7 @@ then:
       text: '{"type":"session.delegation.created","offset_ms":5800,"delegation":{"id":"item_EruXslHdJmnOWI7QeTk73","type":"delegation","target":"client"},"event_id":"event_EruXstptUIsuaJuAIJgST"}'
     - dir: up
       us: 6989509
-      text: '{"type":"session.commentary.append","delegation_id":"item_EruXslHdJmnOWI7QeTk73","content":"{\"celsius\":18,\"sky\":\"clear\"}"}'
+      text: '{"type":"session.commentary.append","client_event_id":"c-2","delegation_id":"item_EruXslHdJmnOWI7QeTk73","content":"{\"celsius\":18,\"sky\":\"clear\"}"}'
     - dir: down
       us: 6998754
       text: '{"type":"session.output_audio.delta","delta":""}'

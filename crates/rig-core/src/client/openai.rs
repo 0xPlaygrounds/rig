@@ -5,6 +5,7 @@ use crate::client::macros::http_client;
 use crate::driver::Model;
 use crate::error::ProviderError;
 use crate::model::ModelList;
+use crate::providers::openai::decisions::Decisions;
 use crate::providers::openai::responses_api::wire::Responses;
 use crate::providers::openai::wire::{
     Chat, Embeddings, Images, OpenAIConfig, OpenAiWire, Rerank, Speech, Transcriptions,
@@ -85,6 +86,11 @@ impl OpenAI {
     /// The speech model for `model`.
     pub fn audio_generation(&self, model: impl Into<String>) -> Model<Speech> {
         self.model(self.config.audio_generation(model))
+    }
+
+    /// The Decisions model for `model`: `POST .../decisions`.
+    pub fn decisions(&self, model: impl Into<String>) -> Model<Decisions> {
+        self.model(self.config.decisions(model))
     }
 
     /// The models this provider serves, every page followed.

@@ -12,7 +12,6 @@
 //! assert_eq!(wire.model, "qwen3:4b");
 //! ```
 
-use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -27,9 +26,6 @@ use crate::message::{
     ToolCall, ToolResult, ToolResultContent, UserContent,
 };
 use crate::operation::Completion;
-use crate::providers::internal::json_stream::{
-    JoinedCows, JoinedStrs, JsonArrayWriter, estimate_history_json_bytes,
-};
 use crate::providers::internal::wire_ids::WireIds;
 use crate::wire::document::slot;
 use crate::wire::{Capabilities, Descriptor, Encoded, Framing, Mode, Wire};
@@ -124,8 +120,7 @@ impl Chat {
                 "Ollama `additional_params.options` must be an object",
             ));
         }
-        let (messages_json, answered) = self.messages_json(&request.chat_history, &model)?;
-        input.set_raw("messages", messages_json);
+        let messages = self.messages(&request.chat_history, &model)?;
 
         let mut tools: Vec<Value> = request
             .tools
@@ -153,6 +148,9 @@ impl Chat {
 
         // Defer the schema until a tool result exists: a constrained reply
         // cannot call a tool.
+        let answered = messages
+            .iter()
+            .any(|message| message.get("role").and_then(Value::as_str) == Some("tool"));
         let format = request
             .output_schema
             .clone()
@@ -161,6 +159,7 @@ impl Chat {
 
         Ok(crate::providers::internal::set_fields([
             ("model", Some(Value::String(model))),
+            ("messages", Some(Value::Array(messages))),
             ("tools", (!tools.is_empty()).then_some(Value::Array(tools))),
             ("format", format),
             (
@@ -171,127 +170,74 @@ impl Chat {
         ]))
     }
 
-    /// Stream the history directly as `/api/chat` JSON messages, returning
-    /// the encoded array bytes and whether any tool result was emitted.
-    fn messages_json(
-        &self,
-        history: &[Arc<Message>],
-        model: &str,
-    ) -> Result<(Vec<u8>, bool), EncodeError> {
-        #[derive(Serialize)]
-        struct SystemMsg<'a> {
-            content: &'a str,
-            role: &'static str,
-        }
-
+    /// The history as `/api/chat` messages, each call and result spelled by
+    /// one [`WireIds`].
+    fn messages(&self, history: &[Arc<Message>], model: &str) -> Result<Vec<Value>, EncodeError> {
         let ids = WireIds::for_target(history, self, model);
-        let mut out = JsonArrayWriter::with_capacity(estimate_history_json_bytes(history));
-        let mut answered = false;
-        let mut user = UserParts::default();
-        let mut texts: Vec<&str> = Vec::new();
-        let mut thinking: Vec<&str> = Vec::new();
-        let mut calls: Vec<OllamaCall<'_>> = Vec::new();
+        let mut messages = Vec::new();
         for message in history {
             match &**message {
                 Message::System { content } => {
-                    out.push(&SystemMsg {
-                        role: "system",
-                        content,
-                    })?;
+                    messages.push(json!({"role": "system", "content": content}));
                 }
                 Message::User { content } => {
-                    user.clear();
+                    let mut user = UserParts::default();
                     for part in content {
                         match part {
                             UserContent::ToolResult(result) => {
-                                user.push_to(&mut out)?;
-                                answered = true;
-                                write_tool_message(&mut out, result, &ids)?;
+                                user.push_to(&mut messages);
+                                messages.push(tool_message(result, &ids)?);
                             }
                             part => user.add(part)?,
                         }
                     }
-                    user.push_to(&mut out)?;
+                    user.push_to(&mut messages);
                 }
                 Message::Assistant(turn) => {
-                    self.write_assistant(
-                        &mut out,
-                        turn,
-                        &ids,
-                        &mut texts,
-                        &mut thinking,
-                        &mut calls,
-                    )?;
+                    messages.extend(self.assistant(turn, &ids));
                 }
             }
         }
-        if out.is_empty() {
+        if messages.is_empty() {
             return Err(EncodeError::request(
                 "Ollama chat request has no messages after conversion",
             ));
         }
-        Ok((out.finish(), answered))
+        Ok(messages)
     }
 
     /// One assistant turn: its text joined as `content`, its reasoning as
-    /// `thinking`, and its calls. Skipped when none of them is present.
-    fn write_assistant<'a>(
-        &self,
-        out: &mut JsonArrayWriter,
-        turn: &'a AssistantMessage,
-        ids: &'a WireIds<'a>,
-        texts: &mut Vec<&'a str>,
-        thinking: &mut Vec<&'a str>,
-        calls: &mut Vec<OllamaCall<'a>>,
-    ) -> Result<(), EncodeError> {
-        #[derive(Serialize)]
-        struct AssistantMsg<'a> {
-            content: JoinedStrs<'a>,
-            role: &'static str,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            thinking: Option<JoinedStrs<'a>>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            tool_calls: Option<&'a [OllamaCall<'a>]>,
-        }
-
-        texts.clear();
-        thinking.clear();
-        calls.clear();
-        let mut has_text = false;
+    /// `thinking`, and its calls. A turn with none of them is `None`.
+    fn assistant(&self, turn: &AssistantMessage, ids: &WireIds) -> Option<Value> {
+        let (mut text, mut thinking, mut calls) = (String::new(), Vec::new(), Vec::new());
         for block in &turn.content {
             match block {
-                AssistantContent::Text(block) => {
-                    if !block.text.is_empty() {
-                        has_text = true;
-                        texts.push(&block.text);
-                    }
-                }
+                AssistantContent::Text(block) => text.push_str(&block.text),
                 AssistantContent::Reasoning(block) if !block.text.is_empty() => {
                     thinking.push(block.text.as_str());
                 }
                 AssistantContent::ToolCall(call) => {
-                    calls.push(ollama_call(call, block.replay(self, ids), ids));
+                    calls.push(call_item(call, block.replay(self, ids), ids));
                 }
                 AssistantContent::Reasoning(_)
                 | AssistantContent::Image(_)
                 | AssistantContent::Opaque(_) => {}
             }
         }
-        if !has_text && thinking.is_empty() && calls.is_empty() {
-            return Ok(());
+        if text.is_empty() && thinking.is_empty() && calls.is_empty() {
+            return None;
         }
-        out.push(&AssistantMsg {
-            role: "assistant",
-            content: JoinedStrs {
-                parts: texts,
-                sep: "",
-            },
-            thinking: (!thinking.is_empty()).then_some(JoinedStrs {
-                parts: thinking,
-                sep: "\n",
-            }),
-            tool_calls: (!calls.is_empty()).then_some(calls.as_slice()),
-        })
+        let mut message = Map::from_iter([
+            ("role".to_owned(), Value::from("assistant")),
+            ("content".to_owned(), Value::String(text)),
+        ]);
+        if !thinking.is_empty() {
+            message.insert("thinking".to_owned(), Value::String(thinking.join("\n")));
+        }
+        if !calls.is_empty() {
+            message.insert("tool_calls".to_owned(), Value::Array(calls));
+        }
+        Some(Value::Object(message))
     }
 }
 
@@ -299,22 +245,17 @@ impl Chat {
 #[derive(Default)]
 struct UserParts<'a> {
     texts: Vec<&'a str>,
-    images: Vec<&'a str>,
+    images: Vec<String>,
 }
 
 impl<'a> UserParts<'a> {
-    fn clear(&mut self) {
-        self.texts.clear();
-        self.images.clear();
-    }
-
     /// Add a part: text, or an image as base64 data. The adapter has
     /// replaced every other part ([`ReplayTarget::encodes`]).
     fn add(&mut self, part: &'a UserContent) -> Result<(), EncodeError> {
         match part {
             UserContent::Text(text) => self.texts.push(&text.text),
             UserContent::Image(image) => match &image.data {
-                Source::Base64(data) => self.images.push(data.as_str()),
+                Source::Base64(data) => self.images.push(data.clone()),
                 _ => return Err(unsendable("an image that is not base64 data")),
             },
             UserContent::Document(document) => match &document.data {
@@ -329,28 +270,22 @@ impl<'a> UserParts<'a> {
     }
 
     /// Push the parts gathered so far as one user message, if there are any.
-    fn push_to(&mut self, out: &mut JsonArrayWriter) -> Result<(), EncodeError> {
-        #[derive(Serialize)]
-        struct UserMsg<'a> {
-            content: JoinedStrs<'a>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            images: Option<&'a [&'a str]>,
-            role: &'static str,
-        }
-
+    fn push_to(&mut self, messages: &mut Vec<Value>) {
         if self.texts.is_empty() && self.images.is_empty() {
-            return Ok(());
+            return;
         }
-        out.push(&UserMsg {
-            role: "user",
-            content: JoinedStrs {
-                parts: &self.texts,
-                sep: "\n",
-            },
-            images: (!self.images.is_empty()).then_some(self.images.as_slice()),
-        })?;
-        self.clear();
-        Ok(())
+        let mut message = Map::from_iter([
+            ("role".to_owned(), Value::from("user")),
+            ("content".to_owned(), Value::String(self.texts.join("\n"))),
+        ]);
+        if !self.images.is_empty() {
+            message.insert(
+                "images".to_owned(),
+                Value::Array(self.images.drain(..).map(Value::String).collect()),
+            );
+        }
+        self.texts.clear();
+        messages.push(Value::Object(message));
     }
 }
 
@@ -362,28 +297,7 @@ fn unsendable(what: &str) -> EncodeError {
 
 /// A result as the `tool` message answering its call: its text joined into
 /// one string, with the tool's name and the call's id.
-fn write_tool_message(
-    out: &mut JsonArrayWriter,
-    result: &ToolResult,
-    ids: &WireIds<'_>,
-) -> Result<(), EncodeError> {
-    #[derive(Serialize)]
-    struct ToolMsg<'a, C: Serialize> {
-        content: C,
-        role: &'static str,
-        tool_call_id: Cow<'a, str>,
-        tool_name: &'a str,
-    }
-
-    let call_id = ids.spell_cow(&result.call);
-    if let [ToolResultContent::Text(text)] = result.content.as_slice() {
-        return out.push(&ToolMsg {
-            role: "tool",
-            content: text.text.as_str(),
-            tool_name: result.name.as_str(),
-            tool_call_id: call_id,
-        });
-    }
+fn tool_message(result: &ToolResult, ids: &WireIds) -> Result<Value, EncodeError> {
     let texts = result
         .content
         .iter()
@@ -393,45 +307,20 @@ fn write_tool_message(
             ToolResultContent::Image(_) => Err(unsendable("an image in a tool result")),
         })
         .collect::<Result<Vec<_>, _>>()?;
-    out.push(&ToolMsg {
-        role: "tool",
-        content: JoinedCows {
-            parts: &texts,
-            sep: "\n",
-        },
-        tool_name: result.name.as_str(),
-        tool_call_id: call_id,
-    })
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum OllamaCall<'a> {
-    Borrowed {
-        function: OllamaFunction<'a>,
-        id: Cow<'a, str>,
-    },
-    Owned(Value),
-}
-
-#[derive(Serialize)]
-struct OllamaFunction<'a> {
-    arguments: &'a Map<String, Value>,
-    name: &'a str,
+    Ok(Value::Object(Map::from_iter([
+        ("role".to_owned(), Value::from("tool")),
+        ("content".to_owned(), Value::String(texts.join("\n"))),
+        ("tool_name".to_owned(), Value::from(result.name.as_str())),
+        (
+            "tool_call_id".to_owned(),
+            Value::String(ids.spell(&result.call)),
+        ),
+    ])))
 }
 
 /// `call` as a `tool_calls` entry: its item as the daemon sent it when it is
 /// current, with the canonical name and arguments and the call's spelled id.
-fn ollama_call<'a>(call: &'a ToolCall, replay: Replay<'_>, ids: &'a WireIds<'a>) -> OllamaCall<'a> {
-    if matches!(replay, Replay::Rebuild) {
-        return OllamaCall::Borrowed {
-            id: ids.spell_cow(&call.id),
-            function: OllamaFunction {
-                name: call.function.name.as_str(),
-                arguments: &call.function.arguments,
-            },
-        };
-    }
+fn call_item(call: &ToolCall, replay: Replay<'_>, ids: &WireIds) -> Value {
     let mut item = match replay {
         Replay::Item(item) => match item.into_owned() {
             Value::Object(item) => item,
@@ -448,7 +337,7 @@ fn ollama_call<'a>(call: &'a ToolCall, replay: Replay<'_>, ids: &'a WireIds<'a>)
             Value::Object(call.function.arguments.clone()),
         );
     }
-    OllamaCall::Owned(Value::Object(item))
+    Value::Object(item)
 }
 
 impl Wire for Chat {
@@ -526,10 +415,13 @@ impl ReplayTarget for Chat {
             }),
             cache: Mapping::of(fields.cache, |cache| match cache {
                 CacheRetention::None => Mapping::Omit("Ollama keeps no prompt cache to stop"),
-                CacheRetention::Short | CacheRetention::Long => Mapping::unsupported(
-                    "Ollama has no prompt cache retention; `keep_alive` keeps the model loaded",
-                ),
+                CacheRetention::Short | CacheRetention::Long | CacheRetention::For(_) => {
+                    Mapping::unsupported(
+                        "Ollama has no prompt cache retention; `keep_alive` keeps the model loaded",
+                    )
+                }
             }),
+            cache_mode: Mapping::no_cache_mode(fields.cache_mode),
             service_tier: Mapping::of(fields.service_tier, |_| Mapping::unsupported(NO_FIELD)),
             verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(NO_FIELD)),
             parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |_| {

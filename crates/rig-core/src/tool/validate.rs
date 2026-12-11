@@ -98,11 +98,41 @@ pub(crate) fn validate_object(
 
 fn validate_target(schema: &Value, target: Target<'_>) -> Result<(), Vec<Problem>> {
     let mut problems = Vec::new();
-    Validator { root: schema }.check_into(schema, target, &Path::Root, &Refs::Empty, &mut problems);
+    let mut sink = Sink::Collect(&mut problems);
+    Validator { root: schema }.check(schema, target, &Path::Root, &Refs::Empty, &mut sink);
     if problems.is_empty() {
         Ok(())
     } else {
         Err(problems)
+    }
+}
+
+/// How [`Validator`] handles a mismatch: short-circuit without allocating in
+/// `Probe` mode (for `anyOf`/`oneOf` checks), or collect every problem in
+/// document order in `Collect` mode.
+enum Sink<'a> {
+    Probe { failed: bool },
+    Collect(&'a mut Vec<Problem>),
+}
+
+impl Sink<'_> {
+    fn failed(&self) -> bool {
+        matches!(self, Self::Probe { failed: true })
+    }
+
+    /// Record a problem. Returns `true` when validation should stop early
+    /// (always in `Probe` mode).
+    fn push(&mut self, path: &Path<'_>, what: impl FnOnce() -> String) -> bool {
+        match self {
+            Self::Probe { failed } => {
+                *failed = true;
+                true
+            }
+            Self::Collect(problems) => {
+                problems.push(problem_at(path, what()));
+                false
+            }
+        }
     }
 }
 
@@ -186,161 +216,26 @@ struct Validator<'s> {
 impl<'s> Validator<'s> {
     /// Zero-allocation check whether `value` satisfies `schema`.
     fn fits(&self, schema: &'s Value, value: Target<'_>, refs: &Refs<'_, 's>) -> bool {
-        let schema = match schema {
-            Value::Object(schema) => schema,
-            Value::Bool(false) => return false,
-            _ => return true,
-        };
-        if let Some(Value::String(reference)) = schema.get("$ref")
-            && !refs.contains(reference.as_str())
-            && let Some(target) = self.resolve(reference)
-        {
-            let next_refs = Refs::Cons(reference.as_str(), refs);
-            if !self.fits(target, value, &next_refs) {
-                return false;
-            }
-        }
-        if let Some(types) = schema.get("type") {
-            if !fits_type(types, value) {
-                return false;
-            }
-            if schema.len() == 1 {
-                return true;
-            }
-        }
-        if let Some(Value::Array(allowed)) = schema.get("enum")
-            && !allowed.iter().any(|it| same(it, value))
-        {
-            return false;
-        }
-        if let Some(constant) = schema.get("const")
-            && !same(constant, value)
-        {
-            return false;
-        }
-        match value {
-            Target::Object(fields) | Target::Value(Value::Object(fields)) => {
-                if !self.fits_object(schema, fields) {
-                    return false;
-                }
-            }
-            Target::Value(Value::Array(items)) => {
-                if !self.fits_array(schema, items) {
-                    return false;
-                }
-            }
-            Target::Value(Value::String(text)) => {
-                if !count_fits(schema, "minLength", "maxLength", || text.chars().count()) {
-                    return false;
-                }
-            }
-            Target::Value(Value::Number(number)) => {
-                if !bounds_fit(schema, number) {
-                    return false;
-                }
-            }
-            Target::Value(Value::Null | Value::Bool(_)) => {}
-        }
-        if let Some(Value::Array(all)) = schema.get("allOf")
-            && !all.iter().all(|alt| self.fits(alt, value, refs))
-        {
-            return false;
-        }
-        if let Some(Value::Array(alternatives)) = schema.get("anyOf")
-            && !alternatives.iter().any(|alt| self.fits(alt, value, refs))
-        {
-            return false;
-        }
-        if let Some(Value::Array(alternatives)) = schema.get("oneOf") {
-            let mut matched = 0usize;
-            for alt in alternatives {
-                if self.fits(alt, value, refs) {
-                    matched += 1;
-                    if matched > 1 {
-                        return false;
-                    }
-                }
-            }
-            if matched != 1 {
-                return false;
-            }
-        }
-        true
+        let mut probe = Sink::Probe { failed: false };
+        self.check(schema, value, &Path::Root, refs, &mut probe);
+        !probe.failed()
     }
 
-    fn fits_object(&self, schema: &'s Map<String, Value>, fields: &Map<String, Value>) -> bool {
-        let properties = schema.get("properties").and_then(Value::as_object);
-        let additional = schema
-            .get("additionalProperties")
-            .filter(|_| !schema.contains_key("patternProperties"));
-        let required = schema.get("required").and_then(Value::as_array);
-        for (key, field) in fields {
-            match (
-                properties.and_then(|declared| declared.get(key)),
-                additional,
-            ) {
-                (Some(_), _) if field.is_null() && !is_required(required, key) => {}
-                (Some(property), _) => {
-                    if !self.fits(property, Target::Value(field), &Refs::Empty) {
-                        return false;
-                    }
-                }
-                (None, Some(Value::Bool(false))) => return false,
-                (None, Some(additional)) => {
-                    if !self.fits(additional, Target::Value(field), &Refs::Empty) {
-                        return false;
-                    }
-                }
-                (None, None) => {}
-            }
-        }
-        if let Some(required) = required {
-            for name in required.iter().filter_map(Value::as_str) {
-                if !fields.contains_key(name) {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
-    fn fits_array(&self, schema: &'s Map<String, Value>, items: &[Value]) -> bool {
-        if !count_fits(schema, "minItems", "maxItems", || items.len()) {
-            return false;
-        }
-        let (prefix, rest) = match (schema.get("prefixItems"), schema.get("items")) {
-            (Some(Value::Array(prefix)), rest) => (prefix.as_slice(), rest),
-            (_, Some(Value::Array(prefix))) => (prefix.as_slice(), None),
-            (_, rest) => (&[][..], rest),
-        };
-        for (index, item) in items.iter().enumerate() {
-            let subschema = prefix
-                .get(index)
-                .or_else(|| rest.filter(|_| index >= prefix.len()));
-            if let Some(subschema) = subschema
-                && !self.fits(subschema, Target::Value(item), &Refs::Empty)
-            {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Appends every problem of `value`, at `path`, against `schema` into
-    /// `problems`. `refs` are the references already followed at this value,
-    /// so a loop of them ends.
-    fn check_into(
+    /// Checks `value`, at `path`, against `schema`, reporting mismatches to
+    /// `sink`. `refs` are the references already followed at this value, so a
+    /// loop of them ends.
+    fn check(
         &self,
         schema: &'s Value,
         value: Target<'_>,
         path: &Path<'_>,
         refs: &Refs<'_, 's>,
-        problems: &mut Vec<Problem>,
+        sink: &mut Sink<'_>,
     ) {
         let schema = match schema {
             Value::Object(schema) => schema,
             Value::Bool(false) => {
-                problems.push(problem_at(path, "no value is allowed here"));
+                sink.push(path, || "no value is allowed here".to_owned());
                 return;
             }
             _ => return,
@@ -350,18 +245,20 @@ impl<'s> Validator<'s> {
             && let Some(target) = self.resolve(reference)
         {
             let next_refs = Refs::Cons(reference.as_str(), refs);
-            self.check_into(target, value, path, &next_refs, problems);
+            self.check(target, value, path, &next_refs, sink);
+            if sink.failed() {
+                return;
+            }
         }
         if let Some(types) = schema.get("type") {
             if !fits_type(types, value) {
-                problems.push(problem_at(
-                    path,
+                sink.push(path, || {
                     format!(
                         "expected {}, got {}",
                         expected(types),
                         got(names_integer(types), value)
-                    ),
-                ));
+                    )
+                });
                 return;
             }
             if schema.len() == 1 {
@@ -370,101 +267,129 @@ impl<'s> Validator<'s> {
         }
         if let Some(Value::Array(allowed)) = schema.get("enum")
             && !allowed.iter().any(|it| same(it, value))
+            && sink.push(path, || {
+                let allowed: Vec<String> = allowed.iter().map(Value::to_string).collect();
+                format!(
+                    "expected one of {}, got {}",
+                    allowed.join(", "),
+                    shown(value)
+                )
+            })
         {
-            let allowed: Vec<String> = allowed.iter().map(Value::to_string).collect();
-            let what = format!(
-                "expected one of {}, got {}",
-                allowed.join(", "),
-                shown(value)
-            );
-            problems.push(problem_at(path, what));
+            return;
         }
         if let Some(constant) = schema.get("const")
             && !same(constant, value)
+            && sink.push(path, || {
+                format!("expected {constant}, got {}", shown(value))
+            })
         {
-            problems.push(problem_at(
-                path,
-                format!("expected {constant}, got {}", shown(value)),
-            ));
+            return;
         }
         match value {
             Target::Object(fields) | Target::Value(Value::Object(fields)) => {
-                self.object_into(schema, fields, path, problems);
+                self.check_object(schema, fields, path, sink);
             }
             Target::Value(Value::Array(items)) => {
-                self.array_into(schema, items, path, problems);
+                self.check_array(schema, items, path, sink);
             }
             Target::Value(Value::String(text)) => {
-                if schema.contains_key("minLength") || schema.contains_key("maxLength") {
-                    let length = text.chars().count();
-                    count_into(
-                        schema,
-                        "minLength",
-                        "maxLength",
-                        "character",
-                        length,
-                        path,
-                        problems,
-                    );
-                }
+                check_count(
+                    schema,
+                    "minLength",
+                    "maxLength",
+                    "character",
+                    || text.chars().count(),
+                    path,
+                    sink,
+                );
             }
             Target::Value(Value::Number(number)) => {
-                bounds_into(schema, number, path, problems);
+                check_bounds(schema, number, path, sink);
             }
             Target::Value(Value::Null | Value::Bool(_)) => {}
         }
+        if sink.failed() {
+            return;
+        }
         if let Some(Value::Array(all)) = schema.get("allOf") {
             for alternative in all {
-                self.check_into(alternative, value, path, refs, problems);
+                self.check(alternative, value, path, refs, sink);
+                if sink.failed() {
+                    return;
+                }
             }
         }
         for (keyword, exactly_one) in [("anyOf", false), ("oneOf", true)] {
             let Some(Value::Array(alternatives)) = schema.get(keyword) else {
                 continue;
             };
-            if !exactly_one {
-                if alternatives.iter().any(|alt| self.fits(alt, value, refs)) {
-                    continue;
+            match sink {
+                Sink::Probe { failed } => {
+                    let ok = if !exactly_one {
+                        alternatives.iter().any(|alt| self.fits(alt, value, refs))
+                    } else {
+                        alternatives
+                            .iter()
+                            .filter(|alt| self.fits(alt, value, refs))
+                            .take(2)
+                            .count()
+                            == 1
+                    };
+                    if !ok {
+                        *failed = true;
+                        return;
+                    }
                 }
-            } else {
-                let fitting = alternatives
-                    .iter()
-                    .filter(|alt| self.fits(alt, value, refs))
-                    .count();
-                if fitting == 1 {
-                    continue;
-                }
-                if fitting > 1 {
-                    problems.push(problem_at(
-                        path,
-                        format!("fits {fitting} of its `oneOf` alternatives, not exactly one"),
-                    ));
-                    continue;
+                Sink::Collect(problems) => {
+                    if !exactly_one {
+                        if alternatives.iter().any(|alt| self.fits(alt, value, refs)) {
+                            continue;
+                        }
+                    } else {
+                        let fitting = alternatives
+                            .iter()
+                            .filter(|alt| self.fits(alt, value, refs))
+                            .count();
+                        if fitting == 1 {
+                            continue;
+                        }
+                        if fitting > 1 {
+                            problems.push(problem_at(
+                                path,
+                                format!(
+                                    "fits {fitting} of its `oneOf` alternatives, not exactly one"
+                                ),
+                            ));
+                            continue;
+                        }
+                    }
+                    let results: Vec<Vec<Problem>> = alternatives
+                        .iter()
+                        .map(|alt| {
+                            let mut sub = Vec::new();
+                            let mut sub_sink = Sink::Collect(&mut sub);
+                            self.check(alt, value, path, refs, &mut sub_sink);
+                            sub
+                        })
+                        .collect();
+                    let at = path.to_pointer();
+                    problems.extend(closest(alternatives, results, value, &at, keyword));
                 }
             }
-            let results: Vec<Vec<Problem>> = alternatives
-                .iter()
-                .map(|alt| {
-                    let mut sub = Vec::new();
-                    self.check_into(alt, value, path, refs, &mut sub);
-                    sub
-                })
-                .collect();
-            let at = path.to_pointer();
-            problems.extend(closest(alternatives, results, value, &at, keyword));
         }
     }
 
-    /// Appends the problems of an object's fields: each against its property's
-    /// schema or `additionalProperties`, then each required one missing. A
-    /// `null` for a declared property it does not require counts as absent,
-    /// as serde reads an `Option`.
-    fn object_into(
+    /// Checks an object's fields: each against its property's schema or
+    /// `additionalProperties`, then each required one missing. A `null` for a
+    /// declared property it does not require counts as absent, as serde reads
+    /// an `Option`.
+    fn check_object(
         &self,
         schema: &'s Map<String, Value>,
         fields: &Map<String, Value>,
         path: &Path<'_>,
-        problems: &mut Vec<Problem>,
+        sink: &mut Sink<'_>,
     ) {
         let properties = schema.get("properties").and_then(Value::as_object);
         let additional = schema
@@ -479,69 +404,74 @@ impl<'s> Validator<'s> {
             ) {
                 (Some(_), _) if field.is_null() && !is_required(required, key) => {}
                 (Some(property), _) => {
-                    self.check_into(
+                    self.check(
                         property,
                         Target::Value(field),
                         &child_path,
                         &Refs::Empty,
-                        problems,
+                        sink,
                     );
                 }
                 (None, Some(Value::Bool(false))) => {
-                    let allowed: Vec<String> = properties
-                        .into_iter()
-                        .flat_map(Map::keys)
-                        .map(|name| format!("`{name}`"))
-                        .collect();
-                    let what = if allowed.is_empty() {
-                        "not allowed: no keys are".to_owned()
-                    } else {
-                        format!("not allowed; the keys are {}", allowed.join(", "))
-                    };
-                    problems.push(problem_at(&child_path, what));
+                    sink.push(&child_path, || {
+                        let allowed: Vec<String> = properties
+                            .into_iter()
+                            .flat_map(Map::keys)
+                            .map(|name| format!("`{name}`"))
+                            .collect();
+                        if allowed.is_empty() {
+                            "not allowed: no keys are".to_owned()
+                        } else {
+                            format!("not allowed; the keys are {}", allowed.join(", "))
+                        }
+                    });
                 }
                 (None, Some(additional)) => {
-                    self.check_into(
+                    self.check(
                         additional,
                         Target::Value(field),
                         &child_path,
                         &Refs::Empty,
-                        problems,
+                        sink,
                     );
                 }
                 (None, None) => {}
             }
+            if sink.failed() {
+                return;
+            }
         }
         if let Some(required) = required {
             for name in required.iter().filter_map(Value::as_str) {
-                if !fields.contains_key(name) {
-                    let missing_path = Path::Key(path, name);
-                    problems.push(problem_at(&missing_path, "missing"));
+                if !fields.contains_key(name)
+                    && sink.push(&Path::Key(path, name), || "missing".to_owned())
+                {
+                    return;
                 }
             }
         }
     }
 
-    /// Appends the problems of an array's items, by position (`prefixItems`, or a
-    /// draft-07 `items` list) and then each against `items`, and of its
-    /// length.
-    fn array_into(
+    /// Checks an array's items, by position (`prefixItems`, or a draft-07
+    /// `items` list) and then each against `items`, and its length.
+    fn check_array(
         &self,
         schema: &'s Map<String, Value>,
         items: &[Value],
         path: &Path<'_>,
-        problems: &mut Vec<Problem>,
+        sink: &mut Sink<'_>,
     ) {
-        if schema.contains_key("minItems") || schema.contains_key("maxItems") {
-            count_into(
-                schema,
-                "minItems",
-                "maxItems",
-                "item",
-                items.len(),
-                path,
-                problems,
-            );
+        check_count(
+            schema,
+            "minItems",
+            "maxItems",
+            "item",
+            || items.len(),
+            path,
+            sink,
+        );
+        if sink.failed() {
+            return;
         }
         let (prefix, rest) = match (schema.get("prefixItems"), schema.get("items")) {
             (Some(Value::Array(prefix)), rest) => (prefix.as_slice(), rest),
@@ -554,13 +484,16 @@ impl<'s> Validator<'s> {
                 .or_else(|| rest.filter(|_| index >= prefix.len()));
             if let Some(subschema) = subschema {
                 let child_path = Path::Index(path, index);
-                self.check_into(
+                self.check(
                     subschema,
                     Target::Value(item),
                     &child_path,
                     &Refs::Empty,
-                    problems,
+                    sink,
                 );
+                if sink.failed() {
+                    return;
+                }
             }
         }
     }
@@ -651,33 +584,23 @@ fn count_limit(schema: &Map<String, Value>, key: &str) -> Option<u64> {
     }
 }
 
-fn count_fits(
-    schema: &Map<String, Value>,
-    min: &str,
-    max: &str,
-    length: impl FnOnce() -> usize,
-) -> bool {
-    let min_limit = count_limit(schema, min);
-    let max_limit = count_limit(schema, max);
-    if min_limit.is_none() && max_limit.is_none() {
-        return true;
-    }
-    let length = u64::try_from(length()).unwrap_or(u64::MAX);
-    min_limit.is_none_or(|min| length >= min) && max_limit.is_none_or(|max| length <= max)
-}
-
-/// Appends the problems of a length, in `unit`s, against `schema`'s `min` and
-/// `max` keywords. A limit is a count: `2` or `2.0`; any other value
-/// (`2.5`, `-1`, `"2"`) is no limit.
-fn count_into(
+/// Checks a length, in `unit`s, against `schema`'s `min` and `max` keywords.
+/// A limit is a count: `2` or `2.0`; any other value (`2.5`, `-1`, `"2"`) is
+/// no limit.
+fn check_count(
     schema: &Map<String, Value>,
     min: &str,
     max: &str,
     unit: &str,
-    length: usize,
+    length: impl FnOnce() -> usize,
     path: &Path<'_>,
-    problems: &mut Vec<Problem>,
+    sink: &mut Sink<'_>,
 ) {
+    let min_limit = count_limit(schema, min);
+    let max_limit = count_limit(schema, max);
+    if min_limit.is_none() && max_limit.is_none() {
+        return;
+    }
     let plural = |n: u64| {
         if n == 1 {
             format!("{n} {unit}")
@@ -685,18 +608,18 @@ fn count_into(
             format!("{n} {unit}s")
         }
     };
-    let length = u64::try_from(length).unwrap_or(u64::MAX);
-    if let Some(min) = count_limit(schema, min).filter(|min| length < *min) {
-        problems.push(problem_at(
-            path,
-            format!("expected at least {}, got {length}", plural(min)),
-        ));
+    let length = u64::try_from(length()).unwrap_or(u64::MAX);
+    if let Some(min) = min_limit.filter(|min| length < *min)
+        && sink.push(path, || {
+            format!("expected at least {}, got {length}", plural(min))
+        })
+    {
+        return;
     }
-    if let Some(max) = count_limit(schema, max).filter(|max| length > *max) {
-        problems.push(problem_at(
-            path,
-            format!("expected at most {}, got {length}", plural(max)),
-        ));
+    if let Some(max) = max_limit.filter(|max| length > *max) {
+        sink.push(path, || {
+            format!("expected at most {}, got {length}", plural(max))
+        });
     }
 }
 
@@ -707,31 +630,21 @@ const NUMBER_BOUNDS: [(&str, &str, fn(Ordering) -> bool); 4] = [
     ("exclusiveMaximum", "less than", Ordering::is_lt),
 ];
 
-fn bounds_fit(schema: &Map<String, Value>, number: &Number) -> bool {
-    NUMBER_BOUNDS.iter().all(|&(key, _, fits)| {
-        let Some(bound) = schema.get(key).and_then(Value::as_number) else {
-            return true;
-        };
-        compare_numbers(number, bound).is_none_or(fits)
-    })
-}
-
-/// Appends the problems of a number against `schema`'s bounds.
-fn bounds_into(
+/// Checks a number against `schema`'s bounds.
+fn check_bounds(
     schema: &Map<String, Value>,
     number: &Number,
     path: &Path<'_>,
-    problems: &mut Vec<Problem>,
+    sink: &mut Sink<'_>,
 ) {
     for &(key, words, fits) in &NUMBER_BOUNDS {
         let Some(bound) = schema.get(key).and_then(Value::as_number) else {
             continue;
         };
-        if !compare_numbers(number, bound).is_none_or(fits) {
-            problems.push(problem_at(
-                path,
-                format!("expected {words} {bound}, got {number}"),
-            ));
+        if !compare_numbers(number, bound).is_none_or(fits)
+            && sink.push(path, || format!("expected {words} {bound}, got {number}"))
+        {
+            return;
         }
     }
 }

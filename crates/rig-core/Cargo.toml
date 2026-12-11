@@ -8,8 +8,8 @@ readme = "README.md"
 description = "An opinionated library for building LLM powered applications."
 repository = "https://github.com/0xPlaygrounds/rig"
 exclude = [
-    "tests/macro_hygiene.rs",
-    "tests/fixtures/telemetry_macro_consumer",
+    "benches/**",
+    "tests/**",
 ]
 
 [package.metadata.docs.rs]
@@ -99,6 +99,10 @@ opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["rt-tokio"] }
 opentelemetry-otlp = { workspace = true }
 tracing-opentelemetry = { workspace = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+rig-core = { path = ".", features = ["tungstenite"] }
+rig-live-fakes = { path = "../../test-support/rig-live-fakes" }
 
 
 [features]

@@ -32,6 +32,13 @@ impl ErrorReport {
                     .map(|at| at.duration_since(now).unwrap_or_default()),
             };
         }
+        if let Some(hint) = self
+            .provider_response
+            .as_ref()
+            .and_then(|response| response.retry_after_hint.to_duration())
+        {
+            return Some(hint);
+        }
         let body = self
             .provider_response_body()
             .unwrap_or(&self.message)

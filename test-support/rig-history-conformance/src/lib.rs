@@ -615,6 +615,8 @@ pub fn tools_of(
             description: "a tool the history calls".to_owned(),
             parameters: serde_json::json!({"type": "object", "properties": {}}),
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         })
         .map(Into::into)
         .collect()
@@ -2000,6 +2002,8 @@ pub fn h14_model_identity<F: HistoryFixture>(fixture: &F) {
                 description: "a tool added since".to_owned(),
                 parameters: serde_json::json!({"type": "object", "properties": {}}),
                 annotations: Default::default(),
+                strict: None,
+                provenance: None,
             }
             .into(),
         ];

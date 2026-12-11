@@ -23,10 +23,18 @@
 /// the typed provider-options key.
 pub const PROVIDER_NAME: &str = "openai";
 
+/// OpenAI GPT Live 1 voice model (`gpt-live-1`).
+pub const GPT_LIVE_1: &str = "gpt-live-1";
+
+/// OpenAI GPT Live 1.1 voice model (`gpt-live-1.1`).
+pub const GPT_LIVE_1_1: &str = "gpt-live-1.1";
+
 pub mod completion;
+pub mod decisions;
 pub mod embedding;
 pub mod extension;
 pub mod gpt_live;
+pub mod live_api;
 pub(crate) mod options;
 pub mod realtime;
 pub mod responses_api;
@@ -83,21 +91,21 @@ pub(crate) fn sanitize_tool_schema(
     }
 }
 
-/// Return the schema title, or `response_schema` when absent, and a sanitized
-/// schema for either structured-output endpoint.
-pub(crate) fn structured_output_schema(schema: schemars::Schema) -> (String, serde_json::Value) {
-    let name = schema
-        .as_object()
-        .and_then(|object| object.get("title"))
-        .and_then(|title| title.as_str())
-        .unwrap_or("response_schema")
-        .to_string();
-    let mut value = schema.to_value();
-    sanitize_schema(&mut value);
+/// Return the resolved wire name and schema value (sanitized when
+/// `output.sanitize` is `true`, verbatim when `false`) for either
+/// structured-output endpoint.
+pub(crate) fn structured_output_schema(
+    output: &crate::completion::OutputSchema,
+) -> (String, serde_json::Value) {
+    let name = output.resolved_name();
+    let mut value = output.to_value();
+    if output.sanitize {
+        sanitize_schema(&mut value);
+    }
     (name, value)
 }
 
-pub use audio_generation::{TTS_1, TTS_1_HD};
+pub use audio_generation::{GPT_4O_MINI_TTS, TTS_1, TTS_1_HD};
 
 pub use transcription::*;
 

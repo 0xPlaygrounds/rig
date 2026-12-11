@@ -1,16 +1,16 @@
 //! One model's row as models.dev spells it, plus the facts rig adds under
 //! `rig`, and how a row becomes a [`ModelSpec`].
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 use super::details::{
     CostDetails, CostTier, Interleaved, Mode, ModelDetails, ProviderOverride, Rates, Tier,
 };
 use super::spec::{
-    CacheSupport, ChatTools, Compat, Modalities, ModelSpec, Pricing, ReasoningSupport, Sampling,
+    AudioPricing, CacheSupport, ChatTools, Compat, Modalities, ModelSpec, Pricing,
+    ReasoningSupport, Sampling, TierPricing,
 };
 use crate::completion::{CacheRetention, Effort};
 use crate::json_utils::struct_fields;
@@ -81,234 +81,21 @@ struct Experimental {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct ReasoningOption {
     #[serde(rename = "type")]
-    kind: OptionKind,
-    #[serde(default, skip_serializing_if = "EffortValues::is_empty")]
-    values: EffortValues,
+    kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    values: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     min: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max: Option<u32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OptionKind {
-    Effort,
-    Toggle,
-    BudgetTokens,
-    Other,
-}
-
-impl Serialize for OptionKind {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let s = match self {
-            Self::Effort => "effort",
-            Self::Toggle => "toggle",
-            Self::BudgetTokens => "budget_tokens",
-            Self::Other => "",
-        };
-        serializer.serialize_str(s)
-    }
-}
-
-impl<'de> Deserialize<'de> for OptionKind {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl serde::de::Visitor<'_> for Visitor {
-            type Value = OptionKind;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a reasoning option type string")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(match v {
-                    "effort" => OptionKind::Effort,
-                    "toggle" => OptionKind::Toggle,
-                    "budget_tokens" => OptionKind::BudgetTokens,
-                    _ => OptionKind::Other,
-                })
-            }
-        }
-        deserializer.deserialize_str(Visitor)
-    }
-}
-
-/// Ordered distinct effort levels plus whether `"none"` appeared, stored
-/// inline without heap allocations.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct EffortValues {
-    levels: [Option<Effort>; 6],
-    len: u8,
-    can_disable: bool,
-}
-
-impl EffortValues {
-    fn is_empty(&self) -> bool {
-        self.len == 0 && !self.can_disable
-    }
-
-    fn push_level(&mut self, level: Effort) {
-        let count = usize::from(self.len);
-        if self
-            .levels
-            .get(..count)
-            .is_some_and(|existing| existing.contains(&Some(level)))
-        {
-            return;
-        }
-        if let Some(slot) = self.levels.get_mut(count) {
-            *slot = Some(level);
-            self.len += 1;
-        }
-    }
-
-    fn iter_levels(&self) -> impl Iterator<Item = Effort> + '_ {
-        self.levels
-            .get(..usize::from(self.len))
-            .unwrap_or_default()
-            .iter()
-            .flatten()
-            .copied()
-    }
-}
-
-impl Serialize for EffortValues {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let len = usize::from(self.len) + usize::from(self.can_disable);
-        let mut seq = serializer.serialize_seq(Some(len))?;
-        if self.can_disable {
-            seq.serialize_element("none")?;
-        }
-        for level in self.iter_levels() {
-            seq.serialize_element(level.as_str())?;
-        }
-        seq.end()
-    }
-}
-
-impl<'de> Deserialize<'de> for EffortValues {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = EffortValues;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a list of effort value strings")
-            }
-
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut out = EffortValues::default();
-                while let Some(word) = seq.next_element::<Cow<'de, str>>()? {
-                    match Effort::named(&word) {
-                        Some(level) => out.push_level(level),
-                        None => out.can_disable |= word == "none",
-                    }
-                }
-                Ok(out)
-            }
-        }
-        deserializer.deserialize_seq(Visitor)
-    }
-}
-
-/// A list of modality names decoded directly into [`Modalities`] without
-/// allocating strings.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ModalityList {
-    modalities: Modalities,
-    non_empty: bool,
-}
-
-impl ModalityList {
-    fn is_empty(&self) -> bool {
-        !self.non_empty
-    }
-
-    fn from_modalities(modalities: Modalities) -> Self {
-        let non_empty = modalities.text
-            || modalities.image
-            || modalities.audio
-            || modalities.video
-            || modalities.pdf;
-        Self {
-            modalities,
-            non_empty,
-        }
-    }
-}
-
-impl Serialize for ModalityList {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let m = self.modalities;
-        let count = usize::from(m.text)
-            + usize::from(m.image)
-            + usize::from(m.audio)
-            + usize::from(m.video)
-            + usize::from(m.pdf);
-        let mut seq = serializer.serialize_seq(Some(count))?;
-        if m.text {
-            seq.serialize_element("text")?;
-        }
-        if m.image {
-            seq.serialize_element("image")?;
-        }
-        if m.audio {
-            seq.serialize_element("audio")?;
-        }
-        if m.video {
-            seq.serialize_element("video")?;
-        }
-        if m.pdf {
-            seq.serialize_element("pdf")?;
-        }
-        seq.end()
-    }
-}
-
-impl<'de> Deserialize<'de> for ModalityList {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = ModalityList;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a list of modality strings")
-            }
-
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut out = ModalityList::default();
-                while let Some(word) = seq.next_element::<Cow<'de, str>>()? {
-                    out.non_empty = true;
-                    match word.as_ref() {
-                        "text" => out.modalities.text = true,
-                        "image" => out.modalities.image = true,
-                        "audio" => out.modalities.audio = true,
-                        "video" => out.modalities.video = true,
-                        "pdf" => out.modalities.pdf = true,
-                        _ => {}
-                    }
-                }
-                Ok(out)
-            }
-        }
-        deserializer.deserialize_seq(Visitor)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct RowModalities {
     #[serde(default)]
-    input: ModalityList,
-    #[serde(default, skip_serializing_if = "ModalityList::is_empty")]
-    output: ModalityList,
+    input: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    output: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -336,7 +123,11 @@ struct Cost {
     #[serde(skip_serializing_if = "Option::is_none")]
     input_audio: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    cache_read_audio: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     output_audio: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_per_minute: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tiers: Option<Vec<CostTier>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -377,113 +168,11 @@ struct Facts {
     #[serde(skip_serializing_if = "Option::is_none")]
     prefill: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pinned: Option<PinnedSet>,
-}
-
-/// Compact bitset of [`Pinned`] keys stored inline without heap allocation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct PinnedSet(u32);
-
-impl PinnedSet {
-    const ALL: [Pinned; 32] = [
-        Pinned::Name,
-        Pinned::Description,
-        Pinned::Family,
-        Pinned::Type,
-        Pinned::CanonicalModelId,
-        Pinned::Reasoning,
-        Pinned::ReasoningOptions,
-        Pinned::ToolCall,
-        Pinned::StructuredOutput,
-        Pinned::Temperature,
-        Pinned::Attachment,
-        Pinned::Interleaved,
-        Pinned::Modalities,
-        Pinned::LimitContext,
-        Pinned::LimitInput,
-        Pinned::LimitOutput,
-        Pinned::CostInput,
-        Pinned::CostOutput,
-        Pinned::CostCacheRead,
-        Pinned::CostCacheWrite,
-        Pinned::CostReasoning,
-        Pinned::CostInputAudio,
-        Pinned::CostOutputAudio,
-        Pinned::CostTiers,
-        Pinned::CostContextOver200k,
-        Pinned::Knowledge,
-        Pinned::ReleaseDate,
-        Pinned::LastUpdated,
-        Pinned::OpenWeights,
-        Pinned::Status,
-        Pinned::Provider,
-        Pinned::Experimental,
-    ];
-
-    const fn bit(key: Pinned) -> u32 {
-        1u32 << (key as u32)
-    }
-
-    fn insert(&mut self, key: Pinned) {
-        self.0 |= Self::bit(key);
-    }
-
-    pub(super) const fn contains(self, key: Pinned) -> bool {
-        (self.0 & Self::bit(key)) != 0
-    }
-
-    pub(super) const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
-    #[cfg(test)]
-    pub(super) fn to_vec(self) -> Vec<Pinned> {
-        let mut out = Vec::with_capacity(self.0.count_ones() as usize);
-        for key in Self::ALL {
-            if self.contains(key) {
-                out.push(key);
-            }
-        }
-        out
-    }
-}
-
-impl Serialize for PinnedSet {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let mut seq = serializer.serialize_seq(Some(self.0.count_ones() as usize))?;
-        for key in Self::ALL {
-            if self.contains(key) {
-                seq.serialize_element(&key)?;
-            }
-        }
-        seq.end()
-    }
-}
-
-impl<'de> Deserialize<'de> for PinnedSet {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = PinnedSet;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a list of pinned row keys")
-            }
-
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut set = PinnedSet::default();
-                while let Some(key) = seq.next_element::<Pinned>()? {
-                    set.insert(key);
-                }
-                Ok(set)
-            }
-        }
-        deserializer.deserialize_seq(Visitor)
-    }
+    bills_output: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pricing_tiers: Option<Vec<TierPricing>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pinned: Option<Vec<Pinned>>,
 }
 
 /// A row key that rig's review or the generator's joins set, written by
@@ -524,8 +213,12 @@ pub(super) enum Pinned {
     CostReasoning,
     #[serde(rename = "cost.input_audio")]
     CostInputAudio,
+    #[serde(rename = "cost.cache_read_audio")]
+    CostCacheReadAudio,
     #[serde(rename = "cost.output_audio")]
     CostOutputAudio,
+    #[serde(rename = "cost.session_per_minute")]
+    CostSessionPerMinute,
     #[serde(rename = "cost.tiers")]
     CostTiers,
     #[serde(rename = "cost.context_over_200k")]
@@ -550,71 +243,6 @@ enum ReasoningControl {
     None,
 }
 
-/// Compact metadata stored beside [`ModelSpec`] when a [`Row`] can be
-/// reconstructed losslessly from the spec without keeping a duplicate copy
-/// of all its strings and maps.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct CompactRowMeta {
-    present: u32,
-    temperature: Option<bool>,
-    rig_format: Option<Format>,
-    rig_reasoning_control: Option<ReasoningControl>,
-    pinned: Option<PinnedSet>,
-}
-
-const P_NAME: u32 = 1 << 0;
-const P_REASONING: u32 = 1 << 1;
-const P_REASONING_OPTIONS: u32 = 1 << 2;
-const P_TOOL_CALL: u32 = 1 << 3;
-const P_STRUCTURED_OUTPUT: u32 = 1 << 4;
-const P_MODALITIES: u32 = 1 << 5;
-const P_MODALITIES_INPUT: u32 = 1 << 6;
-const P_MODALITIES_OUTPUT: u32 = 1 << 7;
-const P_STATUS_ACTIVE: u32 = 1 << 8;
-const P_RIG_SAMPLING: u32 = 1 << 9;
-const P_RIG_ADAPTIVE_THINKING: u32 = 1 << 10;
-const P_RIG_MID_CONV_SYSTEM: u32 = 1 << 11;
-const P_RIG_REJECTS_FORCED: u32 = 1 << 12;
-const P_RIG_BINDS_CONTEXT: u32 = 1 << 13;
-const P_RIG_PROMPT_CACHE_OPTS: u32 = 1 << 14;
-const P_RIG_PREFILL: u32 = 1 << 15;
-const P_RIG_CACHE_EMPTY: u32 = 1 << 16;
-const P_COST_TIERS_EMPTY: u32 = 1 << 17;
-const P_EXPERIMENTAL_EMPTY: u32 = 1 << 18;
-
-/// The row state stored beside a [`ModelSpec`] in a [`Catalog`](super::Catalog).
-#[derive(Clone, Debug)]
-pub(super) enum EntryRow {
-    /// Losslessly reconstructible from the sibling [`ModelSpec`] plus inline metadata.
-    Compact(CompactRowMeta),
-    /// Full row kept for sparse overrides or rows with fields not represented in [`ModelSpec`].
-    Full(std::sync::Arc<Row>),
-}
-
-impl EntryRow {
-    #[cfg(test)]
-    pub(super) fn pinned(&self) -> Vec<Pinned> {
-        match self {
-            Self::Compact(meta) => meta.pinned.unwrap_or_default().to_vec(),
-            Self::Full(row) => row.pinned_set().to_vec(),
-        }
-    }
-
-    pub(super) fn pinned_set(&self) -> PinnedSet {
-        match self {
-            Self::Compact(meta) => meta.pinned.unwrap_or_default(),
-            Self::Full(row) => row.pinned_set(),
-        }
-    }
-
-    pub(super) fn to_row(&self, spec: &ModelSpec) -> Row {
-        match self {
-            Self::Full(row) => Row::clone(row),
-            Self::Compact(meta) => Row::from_spec_and_meta(spec, *meta),
-        }
-    }
-}
-
 impl Row {
     /// The row that builds `spec` again: every fact the spec knows, set
     /// explicitly, so laid over another row it replaces that row's value.
@@ -624,29 +252,28 @@ impl Row {
             let mut options = Vec::new();
             let levels = reasoning.levels().unwrap_or_default();
             if !levels.is_empty() {
-                let mut values = EffortValues::default();
-                for &level in levels {
-                    values.push_level(level);
-                }
                 options.push(ReasoningOption {
-                    kind: OptionKind::Effort,
-                    values,
+                    kind: "effort".to_owned(),
+                    values: levels
+                        .iter()
+                        .map(|level| level.as_str().to_owned())
+                        .collect(),
                     min: None,
                     max: None,
                 });
             }
             if reasoning.can_disable() == Some(true) {
                 options.push(ReasoningOption {
-                    kind: OptionKind::Toggle,
-                    values: EffortValues::default(),
+                    kind: "toggle".to_owned(),
+                    values: Vec::new(),
                     min: None,
                     max: None,
                 });
             }
             if let Some(budget) = reasoning.budget() {
                 options.push(ReasoningOption {
-                    kind: OptionKind::BudgetTokens,
-                    values: EffortValues::default(),
+                    kind: "budget_tokens".to_owned(),
+                    values: Vec::new(),
                     min: Some(*budget.start()),
                     max: Some(*budget.end()),
                 });
@@ -662,9 +289,47 @@ impl Row {
             }
             _ => None,
         };
+        let modalities = words(spec.input);
         let compat = &spec.compat;
         let details = &spec.details;
         let cost = &details.cost;
+        let pricing = spec.pricing.as_ref();
+        let (tiers, context_over_200k) = match pricing {
+            Some(pricing) if pricing.long_context == cost.long_context() => (
+                (!cost.tiers.is_empty()).then(|| cost.tiers.clone()),
+                cost.context_over_200k,
+            ),
+            Some(pricing) => (
+                pricing.long_context.as_ref().map(|schedule| {
+                    let mut tiers = vec![CostTier {
+                        rates: schedule.rates,
+                        tier: Tier {
+                            kind: "context".to_owned(),
+                            size: schedule.threshold,
+                        },
+                    }];
+                    for bracket in &schedule.additional {
+                        tiers.push(CostTier {
+                            rates: bracket.rates,
+                            tier: Tier {
+                                kind: "context".to_owned(),
+                                size: bracket.threshold,
+                            },
+                        });
+                    }
+                    tiers
+                }),
+                None,
+            ),
+            None => (
+                (!cost.tiers.is_empty()).then(|| cost.tiers.clone()),
+                cost.context_over_200k,
+            ),
+        };
+        let mode_tiers = modes_to_tiers(&details.modes);
+        let pricing_tiers = pricing
+            .and_then(|pricing| (pricing.tiers != mode_tiers).then(|| pricing.tiers.clone()));
+        let bills_output = pricing.and_then(|pricing| (!pricing.bills_output).then_some(false));
         Row {
             name: Some(spec.display_name.clone()),
             description: details.description.clone(),
@@ -679,11 +344,8 @@ impl Row {
             attachment: details.attachment,
             interleaved: details.interleaved.clone(),
             modalities: Some(RowModalities {
-                input: ModalityList::from_modalities(spec.input),
-                output: details
-                    .output
-                    .map(ModalityList::from_modalities)
-                    .unwrap_or_default(),
+                input: modalities,
+                output: details.output.map(words).unwrap_or_default(),
             }),
             limit: Limit {
                 context: spec.context_window.map(u64::from),
@@ -691,15 +353,33 @@ impl Row {
                 output: spec.max_output_tokens.map(u64::from),
             },
             cost: Cost {
-                input: spec.pricing.map(|pricing| pricing.input),
-                output: spec.pricing.map(|pricing| pricing.output),
-                cache_read: spec.pricing.and_then(|pricing| pricing.cache_read),
-                cache_write: spec.pricing.and_then(|pricing| pricing.cache_write),
+                input: pricing
+                    .filter(|pricing| pricing.has_token_rates())
+                    .map(|pricing| pricing.input),
+                output: pricing
+                    .filter(|pricing| pricing.has_token_rates())
+                    .map(|pricing| pricing.output),
+                cache_read: pricing.and_then(|pricing| pricing.cache_read),
+                cache_write: pricing.and_then(|pricing| pricing.cache_write),
                 reasoning: cost.reasoning,
-                input_audio: cost.input_audio,
-                output_audio: cost.output_audio,
-                tiers: (!cost.tiers.is_empty()).then(|| cost.tiers.clone()),
-                context_over_200k: cost.context_over_200k,
+                input_audio: match pricing {
+                    Some(pricing) => pricing.audio.and_then(|audio| audio.input),
+                    None => cost.input_audio,
+                },
+                cache_read_audio: match pricing {
+                    Some(pricing) => pricing.audio.and_then(|audio| audio.cache_read),
+                    None => cost.cache_read_audio,
+                },
+                output_audio: match pricing {
+                    Some(pricing) => pricing.audio.and_then(|audio| audio.output),
+                    None => cost.output_audio,
+                },
+                session_per_minute: match pricing {
+                    Some(pricing) => pricing.session_per_minute,
+                    None => cost.session_per_minute,
+                },
+                tiers,
+                context_over_200k,
             },
             knowledge: details.knowledge.clone(),
             release_date: details.release_date.clone(),
@@ -731,195 +411,11 @@ impl Row {
                 prompt_cache_options: Some(compat.prompt_cache_options),
                 chat_tools: compat.chat_tools,
                 prefill: Some(compat.prefill),
+                bills_output,
+                pricing_tiers,
                 pinned: None,
             },
         }
-    }
-
-    fn from_spec_and_meta(spec: &ModelSpec, meta: CompactRowMeta) -> Row {
-        let mut row = Self::from_spec(spec);
-        let has = |bit: u32| (meta.present & bit) != 0;
-        if !has(P_NAME) {
-            row.name = None;
-        }
-        if !has(P_REASONING) {
-            row.reasoning = None;
-        }
-        if !has(P_REASONING_OPTIONS) {
-            row.reasoning_options = None;
-        }
-        if !has(P_TOOL_CALL) {
-            row.tool_call = None;
-        }
-        if !has(P_STRUCTURED_OUTPUT) {
-            row.structured_output = None;
-        }
-        row.temperature = meta.temperature;
-        if !has(P_MODALITIES) {
-            row.modalities = None;
-        } else if let Some(modalities) = &mut row.modalities {
-            modalities.input.non_empty = has(P_MODALITIES_INPUT);
-            modalities.output.non_empty = has(P_MODALITIES_OUTPUT);
-        }
-        if has(P_STATUS_ACTIVE) {
-            row.status = Some("active".to_owned());
-        } else if !spec.deprecated && spec.details.status.is_none() {
-            row.status = None;
-        }
-        if has(P_COST_TIERS_EMPTY) && row.cost.tiers.is_none() {
-            row.cost.tiers = Some(Vec::new());
-        }
-        if has(P_EXPERIMENTAL_EMPTY) && row.experimental.is_none() {
-            row.experimental = Some(Experimental::default());
-        }
-        row.rig.format = meta.rig_format;
-        row.rig.reasoning_control = meta.rig_reasoning_control;
-        if !has(P_RIG_SAMPLING) {
-            row.rig.sampling = None;
-        }
-        if !has(P_RIG_ADAPTIVE_THINKING) {
-            row.rig.adaptive_thinking = None;
-        }
-        if !has(P_RIG_MID_CONV_SYSTEM) {
-            row.rig.mid_conversation_system = None;
-        }
-        if !has(P_RIG_REJECTS_FORCED) {
-            row.rig.rejects_forced_tool_choice = None;
-        }
-        if !has(P_RIG_BINDS_CONTEXT) {
-            row.rig.binds_context = None;
-        }
-        if !has(P_RIG_PROMPT_CACHE_OPTS) {
-            row.rig.prompt_cache_options = None;
-        }
-        if !has(P_RIG_PREFILL) {
-            row.rig.prefill = None;
-        }
-        if has(P_RIG_CACHE_EMPTY) && row.rig.cache.is_none() {
-            row.rig.cache = Some(Vec::new());
-        }
-        row.rig.pinned = meta.pinned;
-        row
-    }
-
-    fn can_compact(&self) -> bool {
-        let valid_limit = |v: Option<u64>| v.is_none_or(|n| n > 0 && u32::try_from(n).is_ok());
-        if !valid_limit(self.limit.context)
-            || !valid_limit(self.limit.input)
-            || !valid_limit(self.limit.output)
-        {
-            return false;
-        }
-        let has_pricing = self.cost.input.is_some() && self.cost.output.is_some();
-        if !has_pricing
-            && (self.cost.input.is_some()
-                || self.cost.output.is_some()
-                || self.cost.cache_read.is_some()
-                || self.cost.cache_write.is_some())
-        {
-            return false;
-        }
-        if let Some(options) = &self.reasoning_options {
-            if self.reasoning != Some(true) {
-                return false;
-            }
-            for option in options {
-                match option.kind {
-                    OptionKind::Other => return false,
-                    // `budget_tokens` without explicit `max` depends on `limit.output`,
-                    // which a later overlay could change.
-                    OptionKind::BudgetTokens if option.max.is_none() => return false,
-                    _ => {}
-                }
-            }
-        }
-        if self.reasoning != Some(true) && self.rig.reasoning_default.is_some() {
-            return false;
-        }
-        if self.rig.sampling.is_some() && self.temperature.is_some() {
-            return false;
-        }
-        true
-    }
-
-    /// Consume `self` into `(ModelSpec, EntryRow)`, moving owned fields into
-    /// `ModelSpec` without cloning when the row can be represented compactly.
-    pub(super) fn into_entry(self, provider: ProviderId, id: String) -> (ModelSpec, EntryRow) {
-        if !self.can_compact() {
-            let spec = self.spec(provider, &id);
-            return (spec, EntryRow::Full(std::sync::Arc::new(self)));
-        }
-        let mut present = 0u32;
-        if self.name.is_some() {
-            present |= P_NAME;
-        }
-        if self.reasoning.is_some() {
-            present |= P_REASONING;
-        }
-        if self.reasoning_options.is_some() {
-            present |= P_REASONING_OPTIONS;
-        }
-        if self.tool_call.is_some() {
-            present |= P_TOOL_CALL;
-        }
-        if self.structured_output.is_some() {
-            present |= P_STRUCTURED_OUTPUT;
-        }
-        if let Some(modalities) = self.modalities {
-            present |= P_MODALITIES;
-            if modalities.input.non_empty {
-                present |= P_MODALITIES_INPUT;
-            }
-            if modalities.output.non_empty {
-                present |= P_MODALITIES_OUTPUT;
-            }
-        }
-        if self.status.as_deref() == Some("active") {
-            present |= P_STATUS_ACTIVE;
-        }
-        if self.rig.sampling.is_some() {
-            present |= P_RIG_SAMPLING;
-        }
-        if self.rig.adaptive_thinking.is_some() {
-            present |= P_RIG_ADAPTIVE_THINKING;
-        }
-        if self.rig.mid_conversation_system.is_some() {
-            present |= P_RIG_MID_CONV_SYSTEM;
-        }
-        if self.rig.rejects_forced_tool_choice.is_some() {
-            present |= P_RIG_REJECTS_FORCED;
-        }
-        if self.rig.binds_context.is_some() {
-            present |= P_RIG_BINDS_CONTEXT;
-        }
-        if self.rig.prompt_cache_options.is_some() {
-            present |= P_RIG_PROMPT_CACHE_OPTS;
-        }
-        if self.rig.prefill.is_some() {
-            present |= P_RIG_PREFILL;
-        }
-        if self.rig.cache.as_ref().is_some_and(Vec::is_empty) {
-            present |= P_RIG_CACHE_EMPTY;
-        }
-        if self.cost.tiers.as_ref().is_some_and(Vec::is_empty) {
-            present |= P_COST_TIERS_EMPTY;
-        }
-        if self
-            .experimental
-            .as_ref()
-            .is_some_and(|exp| exp.modes.is_empty())
-        {
-            present |= P_EXPERIMENTAL_EMPTY;
-        }
-        let meta = CompactRowMeta {
-            present,
-            temperature: self.temperature,
-            rig_format: self.rig.format,
-            rig_reasoning_control: self.rig.reasoning_control,
-            pinned: self.rig.pinned,
-        };
-        let spec = self.into_spec(provider, id);
-        (spec, EntryRow::Compact(meta))
     }
 
     /// The row as JSON, as an override file spells it.
@@ -958,7 +454,12 @@ impl Row {
                 cache_write: over.cost.cache_write.or(self.cost.cache_write),
                 reasoning: over.cost.reasoning.or(self.cost.reasoning),
                 input_audio: over.cost.input_audio.or(self.cost.input_audio),
+                cache_read_audio: over.cost.cache_read_audio.or(self.cost.cache_read_audio),
                 output_audio: over.cost.output_audio.or(self.cost.output_audio),
+                session_per_minute: over
+                    .cost
+                    .session_per_minute
+                    .or(self.cost.session_per_minute),
                 tiers: over.cost.tiers.or(self.cost.tiers),
                 context_over_200k: both(
                     self.cost.context_over_200k,
@@ -988,20 +489,14 @@ impl Row {
     }
 
     /// The keys the row's `rig` facts pin against a refresh.
-    pub(super) fn pinned_set(&self) -> PinnedSet {
-        self.rig.pinned.unwrap_or_default()
+    pub(super) fn pinned(&self) -> &[Pinned] {
+        self.rig.pinned.as_deref().unwrap_or_default()
     }
 
     /// `self` without the keys in `pinned`, so laid over a row it leaves
     /// that row's values of them.
-    pub(super) fn without(mut self, pinned: PinnedSet) -> Row {
-        if pinned.is_empty() {
-            return self;
-        }
-        for key in PinnedSet::ALL {
-            if !pinned.contains(key) {
-                continue;
-            }
+    pub(super) fn without(mut self, pinned: &[Pinned]) -> Row {
+        for key in pinned {
             match key {
                 Pinned::Name => self.name = None,
                 Pinned::Description => self.description = None,
@@ -1025,7 +520,9 @@ impl Row {
                 Pinned::CostCacheWrite => self.cost.cache_write = None,
                 Pinned::CostReasoning => self.cost.reasoning = None,
                 Pinned::CostInputAudio => self.cost.input_audio = None,
+                Pinned::CostCacheReadAudio => self.cost.cache_read_audio = None,
                 Pinned::CostOutputAudio => self.cost.output_audio = None,
+                Pinned::CostSessionPerMinute => self.cost.session_per_minute = None,
                 Pinned::CostTiers => self.cost.tiers = None,
                 Pinned::CostContextOver200k => self.cost.context_over_200k = None,
                 Pinned::Knowledge => self.knowledge = None,
@@ -1096,95 +593,8 @@ impl Row {
         }
     }
 
-    /// Consuming counterpart to [`Self::spec`] that moves owned fields into
-    /// the resulting [`ModelSpec`] without cloning.
-    fn into_spec(self, provider: ProviderId, id: String) -> ModelSpec {
-        let vendor = provider.vendor();
-        let provider = self
-            .rig
-            .format
-            .or(self.sdk_format())
-            .and_then(|format| ProviderId::new(vendor, format))
-            .or_else(|| ProviderId::catalog(vendor).filter(ProviderId::is_registered))
-            .unwrap_or(provider);
-        let max_output_tokens = positive(self.limit.output);
-        let input = self.input();
-        let reasoning = self.reasoning(max_output_tokens);
-        let pricing = self.pricing();
-        let deprecated = self.status.as_deref() == Some("deprecated");
-        let sampling = self.rig.sampling.or_else(|| {
-            self.temperature
-                .filter(|takes| *takes)
-                .map(|_| Sampling::Any)
-        });
-        let output = self
-            .modalities
-            .filter(|listed| !listed.output.is_empty())
-            .map(|listed| listed.output.modalities);
-        let display_name = self.name.unwrap_or_else(|| id.clone());
-        let details = ModelDetails {
-            description: self.description,
-            family: self.family,
-            kind: self.kind,
-            canonical_model_id: self.canonical_model_id,
-            attachment: self.attachment,
-            interleaved: self.interleaved,
-            output,
-            knowledge: self.knowledge,
-            release_date: self.release_date,
-            last_updated: self.last_updated,
-            open_weights: self.open_weights,
-            status: self.status.filter(|status| status != "active"),
-            cost: CostDetails {
-                reasoning: self.cost.reasoning,
-                input_audio: self.cost.input_audio,
-                output_audio: self.cost.output_audio,
-                tiers: self.cost.tiers.unwrap_or_default(),
-                context_over_200k: self.cost.context_over_200k,
-            },
-            provider: self.provider,
-            modes: self
-                .experimental
-                .map(|experimental| experimental.modes)
-                .unwrap_or_default(),
-        };
-        let compat = Compat {
-            reasoning_field: self.rig.reasoning_field,
-            adaptive_thinking: self.rig.adaptive_thinking.unwrap_or(false),
-            thinking_off: self.rig.thinking_off,
-            mid_conversation_system: self.rig.mid_conversation_system.unwrap_or(false),
-            rejects_forced_tool_choice: self.rig.rejects_forced_tool_choice.unwrap_or(false),
-            binds_context: self.rig.binds_context.unwrap_or(false),
-            prompt_cache_options: self.rig.prompt_cache_options.unwrap_or(false),
-            chat_tools: self.rig.chat_tools,
-            prefill: self.rig.prefill.unwrap_or(false),
-        };
-        ModelSpec {
-            id,
-            provider,
-            display_name,
-            context_window: positive(self.limit.context),
-            max_input_tokens: positive(self.limit.input),
-            max_output_tokens,
-            input,
-            reasoning,
-            caching: CacheSupport {
-                retention: self.rig.cache.unwrap_or_default(),
-            },
-            tools: self.tool_call.unwrap_or(false),
-            structured_output: self.structured_output.unwrap_or(false),
-            pricing,
-            deprecated,
-            sampling,
-            compat,
-            details,
-        }
-    }
-
     fn input(&self) -> Modalities {
-        self.modalities
-            .map(|m| m.input.modalities)
-            .unwrap_or_default()
+        modalities(self.modalities.iter().flat_map(|m| &m.input))
     }
 
     fn details(&self) -> ModelDetails {
@@ -1198,8 +608,9 @@ impl Row {
             interleaved: self.interleaved.clone(),
             output: self
                 .modalities
+                .as_ref()
                 .filter(|listed| !listed.output.is_empty())
-                .map(|listed| listed.output.modalities),
+                .map(|listed| modalities(&listed.output)),
             knowledge: self.knowledge.clone(),
             release_date: self.release_date.clone(),
             last_updated: self.last_updated.clone(),
@@ -1209,7 +620,9 @@ impl Row {
             cost: CostDetails {
                 reasoning: cost.reasoning,
                 input_audio: cost.input_audio,
+                cache_read_audio: cost.cache_read_audio,
                 output_audio: cost.output_audio,
+                session_per_minute: cost.session_per_minute,
                 tiers: cost.tiers.clone().unwrap_or_default(),
                 context_over_200k: cost.context_over_200k,
             },
@@ -1236,25 +649,23 @@ impl Row {
         let mut can_disable = false;
         let mut budget = None;
         for option in options {
-            match option.kind {
-                OptionKind::Effort => {
-                    if levels.is_empty() && option.values.len > 0 {
-                        levels.reserve_exact(usize::from(option.values.len));
-                    }
-                    for level in option.values.iter_levels() {
-                        if !levels.contains(&level) {
-                            levels.push(level);
+            match option.kind.as_str() {
+                "effort" => {
+                    for value in &option.values {
+                        match Effort::named(value) {
+                            Some(level) if !levels.contains(&level) => levels.push(level),
+                            Some(_) => {}
+                            None => can_disable |= value == "none",
                         }
                     }
-                    can_disable |= option.values.can_disable;
                 }
-                OptionKind::Toggle => can_disable = true,
-                OptionKind::BudgetTokens => {
+                "toggle" => can_disable = true,
+                "budget_tokens" => {
                     let min = option.min.unwrap_or(0);
                     let max = option.max.or(max_output_tokens).unwrap_or(u32::MAX);
                     budget = Some(min..=max);
                 }
-                OptionKind::Other => {}
+                _ => {}
             }
         }
         let lists_nothing = levels.is_empty() && budget.is_none() && !can_disable;
@@ -1270,12 +681,43 @@ impl Row {
     }
 
     fn pricing(&self) -> Option<Pricing> {
-        Some(Pricing {
-            input: self.cost.input?,
-            output: self.cost.output?,
-            cache_read: self.cost.cache_read,
-            cache_write: self.cost.cache_write,
-        })
+        let audio = AudioPricing {
+            input: self.cost.input_audio,
+            cache_read: self.cost.cache_read_audio,
+            output: self.cost.output_audio,
+        };
+        let audio = (!audio.is_empty()).then_some(audio);
+        let session_per_minute = self.cost.session_per_minute;
+        let tiers = match &self.rig.pricing_tiers {
+            Some(tiers) => tiers.clone(),
+            None => self
+                .experimental
+                .as_ref()
+                .map(|experimental| modes_to_tiers(&experimental.modes))
+                .unwrap_or_default(),
+        };
+        let mut pricing = match (self.cost.input, self.cost.output) {
+            (Some(input), Some(output)) => Pricing::new(input, output),
+            _ if audio.is_some() || session_per_minute.is_some() || !tiers.is_empty() => {
+                Pricing::without_token_rates()
+            }
+            _ => return None,
+        };
+        pricing.cache_read = self.cost.cache_read;
+        pricing.cache_write = self.cost.cache_write;
+        pricing.audio = audio;
+        pricing.session_per_minute = session_per_minute;
+        pricing.long_context = CostDetails {
+            tiers: self.cost.tiers.clone().unwrap_or_default(),
+            context_over_200k: self.cost.context_over_200k,
+            ..CostDetails::default()
+        }
+        .long_context();
+        pricing.tiers = tiers;
+        if let Some(bills_output) = self.rig.bills_output {
+            pricing.bills_output = bills_output;
+        }
+        Some(pricing)
     }
 }
 
@@ -1300,6 +742,8 @@ impl Facts {
             prompt_cache_options: over.prompt_cache_options.or(self.prompt_cache_options),
             chat_tools: over.chat_tools.or(self.chat_tools),
             prefill: over.prefill.or(self.prefill),
+            bills_output: over.bills_output.or(self.bills_output),
+            pricing_tiers: over.pricing_tiers.or(self.pricing_tiers),
             pinned: over.pinned.or(self.pinned),
         }
     }
@@ -1348,6 +792,37 @@ pub(super) fn known_fields(path: &[&str]) -> Option<Vec<&'static str>> {
     })
 }
 
+/// The modalities `words` names, as models.dev spells them.
+fn modalities<'a>(words: impl IntoIterator<Item = &'a String>) -> Modalities {
+    let mut read = Modalities::default();
+    for word in words {
+        match word.as_str() {
+            "text" => read.text = true,
+            "image" => read.image = true,
+            "audio" => read.audio = true,
+            "video" => read.video = true,
+            "pdf" => read.pdf = true,
+            _ => {}
+        }
+    }
+    read
+}
+
+/// `modalities` as models.dev spells them.
+fn words(modalities: Modalities) -> Vec<String> {
+    [
+        (modalities.text, "text"),
+        (modalities.image, "image"),
+        (modalities.audio, "audio"),
+        (modalities.video, "video"),
+        (modalities.pdf, "pdf"),
+    ]
+    .into_iter()
+    .filter(|(listed, _)| *listed)
+    .map(|(_, word)| word.to_owned())
+    .collect()
+}
+
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
@@ -1373,7 +848,7 @@ impl RowModalities {
     /// `over` laid over these, input and output apart: an empty list is
     /// one the override does not name.
     fn overlay(self, over: RowModalities) -> RowModalities {
-        let pick = |base: ModalityList, over: ModalityList| match over.is_empty() {
+        let pick = |base: Vec<String>, over: Vec<String>| match over.is_empty() {
             true => base,
             false => over,
         };
@@ -1401,6 +876,62 @@ impl Experimental {
     }
 }
 
+/// Extract service-tier schedules from `modes`. If two modes normalize to the
+/// same case-insensitive wire tier with different rates, that ambiguous tier
+/// is omitted so callers never bill an arbitrary winner.
+fn modes_to_tiers(modes: &BTreeMap<String, Mode>) -> Vec<TierPricing> {
+    let mut tiers: Vec<TierPricing> = Vec::new();
+    let mut ambiguous: Vec<String> = Vec::new();
+    for (mode_name, mode) in modes {
+        let Some(rates) = mode.cost else {
+            continue;
+        };
+        let tier_name = mode_served_tier(mode_name, mode);
+        if ambiguous
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(tier_name))
+        {
+            continue;
+        }
+        if let Some(pos) = tiers
+            .iter()
+            .position(|existing| existing.tier.eq_ignore_ascii_case(tier_name))
+        {
+            let matches_existing = tiers
+                .get(pos)
+                .is_some_and(|existing| existing.rate == super::spec::TierRate::Rates(rates));
+            if !matches_existing {
+                tiers.remove(pos);
+                ambiguous.push(tier_name.to_owned());
+            }
+            continue;
+        }
+        tiers.push(TierPricing::rates(tier_name, rates));
+    }
+    tiers
+}
+
+/// The served tier name a service mode corresponds to on the wire, falling
+/// back to the mode key when no explicit non-empty wire tier string is set.
+fn mode_served_tier<'a>(mode_name: &'a str, mode: &'a Mode) -> &'a str {
+    let nonempty = |value: Option<&'a serde_json::Value>| {
+        value
+            .and_then(serde_json::Value::as_str)
+            .filter(|tier| !tier.is_empty())
+    };
+    let Some(body) = mode
+        .provider
+        .as_ref()
+        .and_then(|provider| provider.body.as_ref())
+    else {
+        return mode_name;
+    };
+    nonempty(body.get("service_tier"))
+        .or_else(|| nonempty(body.pointer("/additionalModelRequestFields/service_tier")))
+        .or_else(|| nonempty(body.get("speed")))
+        .unwrap_or(mode_name)
+}
+
 /// `over` laid over `base`, price by price.
 fn rates(base: Rates, over: Rates) -> Rates {
     Rates {
@@ -1410,6 +941,7 @@ fn rates(base: Rates, over: Rates) -> Rates {
         cache_write: over.cache_write.or(base.cache_write),
         reasoning: over.reasoning.or(base.reasoning),
         input_audio: over.input_audio.or(base.input_audio),
+        cache_read_audio: over.cache_read_audio.or(base.cache_read_audio),
         output_audio: over.output_audio.or(base.output_audio),
     }
 }

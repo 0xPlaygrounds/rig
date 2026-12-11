@@ -38,6 +38,8 @@ fn lookup() -> ToolDefinition {
             "required": ["record"]
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 

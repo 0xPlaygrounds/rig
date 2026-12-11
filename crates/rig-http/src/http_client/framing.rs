@@ -38,6 +38,9 @@ pub enum Framing {
     Sse,
     /// Newline-delimited JSON ([`NdjsonFramer`]).
     Ndjson,
+    /// Raw byte chunks delivered incrementally as the transport yields them
+    /// (for example streamed binary audio).
+    Chunks,
     /// The whole body is one frame.
     Whole,
 }
@@ -55,6 +58,7 @@ impl Framing {
         let lines = match self {
             Self::Sse => Lines::Sse(SseFramer::with_limit(limit)),
             Self::Ndjson => Lines::Ndjson(NdjsonFramer::with_limit(limit)),
+            Self::Chunks => Lines::Chunks { limit },
             Self::Whole => return None,
         };
         Some(Framer { lines })
@@ -141,17 +145,32 @@ pub struct Framer {
 enum Lines {
     Sse(SseFramer),
     Ndjson(NdjsonFramer),
+    Chunks { limit: usize },
 }
 
 impl Framer {
     /// Feed one transport chunk; yields every frame it completed, and
     /// [`TooLarge`] in the place of a frame past the limit: SSE yields
-    /// nothing after it, NDJSON reads on after that line. An SSE event whose
-    /// data is only whitespace is a heartbeat, not a frame.
+    /// nothing after it, NDJSON reads on after that line, and raw chunk
+    /// framing emits each non-empty transport chunk directly. An SSE event
+    /// whose data is only whitespace is a heartbeat, not a frame.
     pub fn push(&mut self, chunk: &[u8]) -> impl Iterator<Item = Result<WireFrame, TooLarge>> + '_ {
-        let (sse, ndjson) = match &mut self.lines {
-            Lines::Sse(framer) => (Some(framer.push(chunk)), None),
-            Lines::Ndjson(framer) => (None, Some(framer.push(chunk))),
+        let (sse, ndjson, raw) = match &mut self.lines {
+            Lines::Sse(framer) => (Some(framer.push(chunk)), None, None),
+            Lines::Ndjson(framer) => (None, Some(framer.push(chunk)), None),
+            Lines::Chunks { limit } => {
+                let item = if chunk.is_empty() {
+                    None
+                } else if chunk.len() > *limit {
+                    Some(Err(TooLarge {
+                        limit: *limit,
+                        asked: chunk.len(),
+                    }))
+                } else {
+                    Some(Ok(WireFrame::Bytes(chunk.to_vec())))
+                };
+                (None, None, item)
+            }
         };
         let events = sse.into_iter().flatten();
         let events = events.filter(|event| {
@@ -161,14 +180,17 @@ impl Framer {
         });
         let events = events.map(|event| event.map(|event| WireFrame::Text(event.data)));
         let lines = ndjson.into_iter().flatten();
-        events.chain(lines.map(|line| line.map(WireFrame::from_bytes)))
+        events
+            .chain(lines.map(|line| line.map(WireFrame::from_bytes)))
+            .chain(raw)
     }
 
     /// The stream ended: NDJSON's unterminated last line. SSE dispatches
-    /// only on a blank line, so an unterminated event is never a frame.
+    /// only on a blank line, and chunk framing emits immediately, so neither
+    /// retains trailing bytes.
     pub fn finish(&mut self) -> Option<WireFrame> {
         match &mut self.lines {
-            Lines::Sse(_) => None,
+            Lines::Sse(_) | Lines::Chunks { .. } => None,
             Lines::Ndjson(framer) => framer.finish().map(WireFrame::from_bytes),
         }
     }
@@ -179,6 +201,7 @@ impl Framer {
         match &self.lines {
             Lines::Sse(framer) => framer.pending(),
             Lines::Ndjson(framer) => framer.pending(),
+            Lines::Chunks { .. } => 0,
         }
     }
 }

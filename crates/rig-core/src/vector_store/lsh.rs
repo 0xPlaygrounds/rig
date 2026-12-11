@@ -41,19 +41,6 @@ impl Hasher for BucketHasher {
 
 type BucketMap = HashMap<u64, Vec<u32>, BuildHasherDefault<BucketHasher>>;
 
-/// Four `f32` hyperplane dot products against `v` in one pass, preserving
-/// exact left-to-right summation order per hyperplane.
-fn dot4_f32(v: &[f32], p0: &[f32], p1: &[f32], p2: &[f32], p3: &[f32]) -> (f32, f32, f32, f32) {
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    for ((((&x, &a0), &a1), &a2), &a3) in v.iter().zip(p0).zip(p1).zip(p2).zip(p3) {
-        s0 += x * a0;
-        s1 += x * a1;
-        s2 += x * a2;
-        s3 += x * a3;
-    }
-    (s0, s1, s2, s3)
-}
-
 /// Convert `vector` to `f32` once and pass it to `f`, staying on the stack
 /// up to [`INLINE_DIM`].
 fn with_f32<R>(vector: &[f64], dim: usize, f: impl FnOnce(&[f32]) -> R) -> R {
@@ -123,8 +110,7 @@ impl LSH {
         with_f32(vector, self.dim, |v| self.hash_f32(v, table_idx))
     }
 
-    /// Hash a pre-converted `f32` vector for `table_idx`, evaluating four
-    /// hyperplanes per pass.
+    /// Hash a pre-converted `f32` vector for `table_idx`.
     fn hash_f32(&self, vector: &[f32], table_idx: usize) -> u64 {
         let table = self.dim.saturating_mul(self.num_hyperplanes);
         let planes = table_idx
@@ -134,41 +120,12 @@ impl LSH {
         if planes.is_empty() {
             return 0;
         }
-        let dim = self.dim.max(1);
         let mut hash = 0u64;
-        let mut bit = 0usize;
-        let quad = dim.saturating_mul(4);
-        let mut quads = planes.chunks_exact(quad);
-        for chunk in &mut quads {
-            let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
-                chunk.get(..dim),
-                chunk.get(dim..dim * 2),
-                chunk.get(dim * 2..dim * 3),
-                chunk.get(dim * 3..quad),
-            ) else {
-                break;
-            };
-            let (d0, d1, d2, d3) = dot4_f32(vector, p0, p1, p2, p3);
-            if d0 >= 0.0 {
-                hash |= 1u64 << bit;
-            }
-            if d1 >= 0.0 {
-                hash |= 1u64 << (bit + 1);
-            }
-            if d2 >= 0.0 {
-                hash |= 1u64 << (bit + 2);
-            }
-            if d3 >= 0.0 {
-                hash |= 1u64 << (bit + 3);
-            }
-            bit += 4;
-        }
-        for plane in quads.remainder().chunks(dim) {
+        for (bit, plane) in planes.chunks(self.dim.max(1)).enumerate() {
             let dot: f32 = vector.iter().zip(plane).map(|(&v, &h)| v * h).sum();
             if dot >= 0.0 {
                 hash |= 1u64 << bit;
             }
-            bit += 1;
         }
         hash
     }

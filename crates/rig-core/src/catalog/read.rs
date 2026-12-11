@@ -2,16 +2,14 @@
 //! which reports every mistake with its path, and a lenient one for
 //! models.dev's `api.json`, which skips what it cannot use and says so.
 
-use std::borrow::Cow;
 use std::fmt;
-use std::sync::Arc;
 
-use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::lookup::{self, closest_name};
 use super::row::{Row, known_fields};
-use super::{Catalog, CatalogError, Entry, KEYS, vendor_of};
+use super::{Catalog, CatalogError, KEYS, vendor_of};
 use crate::providers::registry::{Format, ProviderId};
 
 /// Object entries in file order, borrowing each value's JSON text.
@@ -278,204 +276,42 @@ impl Catalog {
     ///
     /// [`CatalogError::Json`] when the text is not a JSON object.
     pub fn from_models_dev(json: &str) -> Result<(Catalog, Vec<Skipped>), CatalogError> {
-        struct ModelsSeed<'a> {
-            key: &'a str,
-            provider: ProviderId,
-            entries: &'a mut Vec<Entry>,
-            skipped: &'a mut Vec<Skipped>,
+        #[derive(Deserialize)]
+        struct Section<'a> {
+            #[serde(borrow)]
+            models: Option<Entries<'a>>,
         }
-
-        impl<'de> DeserializeSeed<'de> for ModelsSeed<'_> {
-            type Value = bool;
-
-            fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
-                deserializer.deserialize_any(self)
-            }
-        }
-
-        impl<'de> Visitor<'de> for ModelsSeed<'_> {
-            type Value = bool;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a map of model ids to model rows")
-            }
-
-            fn visit_bool<E>(self, _: bool) -> Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_str<E>(self, _: &str) -> Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_unit<E>(self) -> Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(false)
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
-                while let Some((id, raw)) = map.next_entry::<Cow<'de, str>, &'de RawValue>()? {
-                    let row = match serde_json::from_str::<Row>(raw.get()) {
-                        Ok(row) => row,
-                        Err(error) => {
-                            self.skipped.push(Skipped {
-                                path: format!("{}.models.{id}", self.key),
-                                reason: SkipReason::Invalid(error.to_string()),
-                            });
-                            continue;
-                        }
-                    };
-                    if let Some((field, why)) = unserved(self.provider, &row) {
-                        self.skipped.push(Skipped {
-                            path: format!("{}.models.{id}", self.key),
-                            reason: SkipReason::Invalid(format!("`{field}`: {why}")),
-                        });
+        let sections: Entries<'_> = serde_json::from_str(json)?;
+        let mut skipped = Vec::new();
+        let mut skip = |path: String, reason| skipped.push(Skipped { path, reason });
+        let mut catalog = Catalog::default();
+        for (key, section) in sections {
+            let Some(provider) = ProviderId::catalog(vendor_of(&key)) else {
+                skip(key, SkipReason::UnknownVendor);
+                continue;
+            };
+            let section = serde_json::from_str::<Section<'_>>(section.get());
+            let Some(models) = section.ok().and_then(|section| section.models) else {
+                skip(key, SkipReason::Invalid("no `models` object".to_owned()));
+                continue;
+            };
+            for (id, text) in models {
+                let path = format!("{key}.models.{id}");
+                let row = match serde_json::from_str::<Row>(text.get()) {
+                    Ok(row) => row,
+                    Err(error) => {
+                        skip(path, SkipReason::Invalid(error.to_string()));
                         continue;
                     }
-                    let (spec, entry_row) = row.into_entry(self.provider, id.into_owned());
-                    self.entries.push(Entry {
-                        row: entry_row,
-                        spec: Arc::new(spec),
-                    });
+                };
+                if let Some((key, why)) = unserved(provider, &row) {
+                    skip(path, SkipReason::Invalid(format!("`{key}`: {why}")));
+                    continue;
                 }
-                Ok(true)
+                catalog.put(provider, &id, row, Row::overlay);
             }
         }
-
-        struct SectionSeed<'a> {
-            key: &'a str,
-            provider: ProviderId,
-            entries: &'a mut Vec<Entry>,
-            skipped: &'a mut Vec<Skipped>,
-        }
-
-        impl<'de> DeserializeSeed<'de> for SectionSeed<'_> {
-            type Value = bool;
-
-            fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
-                deserializer.deserialize_any(self)
-            }
-        }
-
-        impl<'de> Visitor<'de> for SectionSeed<'_> {
-            type Value = bool;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a provider section object")
-            }
-
-            fn visit_bool<E>(self, _: bool) -> Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_str<E>(self, _: &str) -> Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_unit<E>(self) -> Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(false)
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
-                let mut found_models = false;
-                let before_entries = self.entries.len();
-                let before_skipped = self.skipped.len();
-                while let Some(field) = map.next_key::<Cow<'de, str>>()? {
-                    if field == "models" {
-                        self.entries.truncate(before_entries);
-                        self.skipped.truncate(before_skipped);
-                        found_models = map.next_value_seed(ModelsSeed {
-                            key: self.key,
-                            provider: self.provider,
-                            entries: self.entries,
-                            skipped: self.skipped,
-                        })?;
-                    } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                Ok(found_models)
-            }
-        }
-
-        struct RootSeed {
-            entries: Vec<Entry>,
-            skipped: Vec<Skipped>,
-        }
-
-        impl<'de> DeserializeSeed<'de> for &mut RootSeed {
-            type Value = ();
-
-            fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-                deserializer.deserialize_map(self)
-            }
-        }
-
-        impl<'de> Visitor<'de> for &mut RootSeed {
-            type Value = ();
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a models.dev catalog JSON object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    let Some(provider) = ProviderId::catalog(vendor_of(&key)) else {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                        self.skipped.push(Skipped {
-                            path: key.into_owned(),
-                            reason: SkipReason::UnknownVendor,
-                        });
-                        continue;
-                    };
-                    let before = self.entries.len();
-                    let ok = map.next_value_seed(SectionSeed {
-                        key: &key,
-                        provider,
-                        entries: &mut self.entries,
-                        skipped: &mut self.skipped,
-                    })?;
-                    if !ok {
-                        self.entries.truncate(before);
-                        self.skipped.push(Skipped {
-                            path: key.into_owned(),
-                            reason: SkipReason::Invalid("no `models` object".to_owned()),
-                        });
-                    }
-                }
-                Ok(())
-            }
-        }
-
-        let mut root = RootSeed {
-            entries: Vec::with_capacity((json.len() / 640).min(4096)),
-            skipped: Vec::new(),
-        };
-        let mut de = serde_json::Deserializer::from_str(json);
-        root.deserialize(&mut de)?;
-        de.end()?;
-        Ok((Catalog::from_entries(root.entries), root.skipped))
+        Ok((catalog, skipped))
     }
 }
 

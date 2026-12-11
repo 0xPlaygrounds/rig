@@ -23,7 +23,8 @@ pub mod schema;
 pub mod validate;
 pub use cancel::{CancelReason, CancelScope, CancelToken, Cancelled, CleanupGuard};
 pub use context::{
-    ContextValue, PublishedContext, ToolContext, ToolContextError, ToolResultContext,
+    Caused, ContextValue, Produced, PublishedContext, ToolContext, ToolContextError,
+    ToolResultContext,
 };
 pub use contextual::{DynamicTool, LivenessFn, Tool, ToolEmbedding, tool_definition, tool_name};
 pub use decode::decode_args;
@@ -35,4 +36,4 @@ pub use footprint::{Scope, Touches};
 pub use managed::{ManagedToolSink, ManagedToolToken};
 pub use output::{IntoToolOutput, ToolOutput};
 pub use result::{ToolErrorKind, ToolExecutionError, ToolResult};
-pub use schema::args_schema;
+pub use schema::{OptionalArguments, apply_optional_arguments, args_schema, args_schema_with};

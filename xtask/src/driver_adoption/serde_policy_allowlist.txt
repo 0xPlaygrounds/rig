@@ -28,6 +28,9 @@ providers/openai/wire/chat.rs | serde_json::from_str::<Value>(&data) | `classify
 # --- openai modality wire: whole replies that have no frames ----------------
 providers/openai/wire/modality.rs | #[serde(untagged)] | `ImagesReplyImage` is the reply-side union of the two forms two dialects put under the `images` key (Hyperbolic `{"image": "<base64>"}`, Venice the bare base64); the image route answers with one whole reply and has no frames, so no inbound frame policy is decided here.
 providers/openai/wire/modality.rs | let reply = serde_json::from_slice::<SpeechReply>(&event) | `SpeechDecoder::interpret` unwraps the JSON envelope Hyperbolic alone wraps its audio in; `classify` already returned the bytes as `Known` because the speech reply is audio rather than JSON, and a decode failure is pushed as a ProviderError rather than skipped.
+providers/openai/decisions.rs | let value: Value = serde_json::from_slice(&event).map_err(scrubbed_json_error)?; | `DecisionsDecoder::decode` parses one unary `Framing::Whole` HTTP JSON document with scrubbed diagnostics and no streamed frames to triage; malformed JSON fails with ProviderError, never skipped.
+rig-typesafeai/src/wire.rs | serde_json::from_slice(&event) | `JevDecoder::decode` parses one unary `Framing::Whole` HTTP JSON document with scrubbed diagnostics and no streamed frames to triage; malformed JSON fails with ProviderError, never skipped.
+rig-typesafeai/src/wire.rs | let extra = match serde_json::from_slice::<Value>(&event) { | `JevDecoder::decode` captures top-level unknown fields into `DecisionResponse::extra` from a document already parsed and validated as a unary `Framing::Whole` reply; nothing is triaged or skipped.
 
 # --- openai responses websocket: envelope dispatch, not frame triage -------
 # The websocket carries the SAME Responses events the SSE path carries, and
@@ -53,6 +56,7 @@ rig-bedrock/src/image.rs | serde_json::from_str::<TextToImageResponse>(&body) | 
 rig-bedrock/src/streaming.rs | let input = serde_json::from_str::<Value>(input) | Reads a tool use's accumulated input text, already delivered by its classified events, as the object its provider item holds; text that is not an object keeps a client call's item off and gives a hosted use `{}`, nothing is skipped.
 
 # --- vertexai: SDK reply restated as the REST chunk ------------------------
+rig-vertexai/src/client.rs | let map: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(frame.as_bytes()) | Parses one Vertex REST or SSE JSON object frame into GenerateContentChunk before handing it to GenerateContentDecoder; malformed JSON is returned as ProviderError::Response, never skipped.
 
 # --- item-shaped decoders: typed views of classified frames ----------------
 # Each decoder keeps a classified frame as JSON so the provider's item survives

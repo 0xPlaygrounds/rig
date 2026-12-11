@@ -24,7 +24,7 @@ use rig::completion::ToolDefinition;
 use rig::http_client::{NoBody, Request};
 use rig::link::socket::Sockets;
 use rig::link::{Ordered, Protocol};
-use rig::live::{LiveEvent, LiveLane, LiveRequest, LiveSetup, ReplyStatus, Voice};
+use rig::live::{LiveControl, LiveEvent, LiveLane, LiveMedia, LiveSetup, ReplyStatus, Voice};
 use rig::rig_tungstenite::TungsteniteClient;
 use rig::session::{Clock, LinkSession};
 use serde_json::json;
@@ -68,15 +68,24 @@ pub fn setup(model: &str) -> Result<LiveSetup> {
         voice: None,
         tools: vec![weather],
         extra: None,
+        ..LiveSetup::default()
     })
 }
 
 /// How long after a spoken reply the examples wait for another before they end the session.
 pub(crate) const LINGER: Duration = Duration::from_secs(3);
 
-/// Ask `request` of a session that goes on.
-fn ask<M: Voice>(session: &mut LinkSession<M>, now: Duration, request: LiveRequest) -> Result<()> {
-    match session.command(now, request)? {
+/// Send a control command to a session that goes on.
+fn control<M: Voice>(session: &mut LinkSession<M>, now: Duration, cmd: LiveControl) -> Result<()> {
+    match session.control(now, cmd)? {
+        ControlFlow::Continue(_) => Ok(()),
+        ControlFlow::Break(()) => bail!("the session is over"),
+    }
+}
+
+/// Send media input to a session that goes on.
+fn media<M: Voice>(session: &mut LinkSession<M>, now: Duration, input: LiveMedia) -> Result<()> {
+    match session.media(now, input)? {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(()) => bail!("the session is over"),
     }
@@ -95,8 +104,10 @@ where
             Mode = Ordered,
         >,
 {
-    let mut microphone = audio::Source::open(clip, M::INPUT.rate, M::INPUT.rate as usize / 10)?;
-    let mut speaker = audio::Sink::open(out, M::OUTPUT.rate)?;
+    let input_rate = machine.input_format().rate();
+    let output_rate = machine.output_format().rate();
+    let mut microphone = audio::Source::open(clip, input_rate, input_rate as usize / 10)?;
+    let mut speaker = audio::Sink::open(out, output_rate)?;
 
     let clock = Instant::now();
     let mut session = LinkSession::open(machine, &Sockets::new(TungsteniteClient::new()), dial);
@@ -129,9 +140,9 @@ where
                 // Nothing more was said for a while after a spoken reply: end the session.
                 if quiet_since.is_some_and(|since| now >= since + LINGER) {
                     (next_frame, quiet_since) = (None, None);
-                    ask(&mut session, now, LiveRequest::Close)?;
+                    control(&mut session, now, LiveControl::Close)?;
                 } else {
-                    ask(&mut session, now, LiveRequest::Audio(audio.into()))?;
+                    media(&mut session, now, LiveMedia::Audio(audio.into()))?;
                     next_frame = next_frame.map(|at| at + Duration::from_millis(100));
                 }
             }
@@ -160,10 +171,25 @@ where
                 } => {
                     println!("tool call {call}: {name} {arguments}");
                     let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                    ask(&mut session, now, LiveRequest::ToolResult { call, output })?;
+                    control(&mut session, now, LiveControl::ToolResult { call, output })?;
                     quiet_since = None;
                 }
-                LiveEvent::ReplyEnded { reply, status } => {
+                LiveEvent::ToolCallBatch { calls, .. } => {
+                    for item in calls {
+                        println!("tool call {}: {} {}", item.call, item.name, item.arguments);
+                        let output = json!({"celsius": 18, "sky": "clear"}).to_string();
+                        control(
+                            &mut session,
+                            now,
+                            LiveControl::ToolResult {
+                                call: item.call,
+                                output,
+                            },
+                        )?;
+                    }
+                    quiet_since = None;
+                }
+                LiveEvent::ReplyEnded { reply, status, .. } => {
                     println!("reply {reply} ended: {status:?}");
                     quiet_since = (spoke && status == ReplyStatus::Completed).then_some(now);
                 }

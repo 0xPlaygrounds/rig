@@ -48,18 +48,37 @@ impl<C: Clock + Send> Time for C {
     }
 }
 
-/// The wakers of every link polled since the last wake.
+/// The wakers of every link polled since the last wake. A peer connection has
+/// at most three links (data channel, publish, subscribe), so four inline
+/// slots avoid heap allocations on the common wake cycle.
 #[derive(Default)]
-struct Fan(Mutex<Vec<Waker>>);
+struct FanSlots {
+    inline: [Option<Waker>; 4],
+    overflow: Vec<Waker>,
+}
+
+#[derive(Default)]
+struct Fan(Mutex<FanSlots>);
 
 impl Fan {
     fn add(&self, waker: &Waker) {
-        let mut wakers = self
+        let mut slots = self
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !wakers.iter().any(|held| held.will_wake(waker)) {
-            wakers.push(waker.clone());
+        if slots
+            .inline
+            .iter()
+            .flatten()
+            .chain(slots.overflow.iter())
+            .any(|held| held.will_wake(waker))
+        {
+            return;
+        }
+        if let Some(empty) = slots.inline.iter_mut().find(|slot| slot.is_none()) {
+            *empty = Some(waker.clone());
+        } else {
+            slots.overflow.push(waker.clone());
         }
     }
 }
@@ -71,8 +90,18 @@ impl Wake for Fan {
 
     /// The wakers are taken out under the lock and woken after it.
     fn wake_by_ref(self: &Arc<Self>) {
-        let wakers = std::mem::take(&mut *self.0.lock().unwrap_or_else(|p| p.into_inner()));
-        wakers.into_iter().for_each(Waker::wake);
+        let (inline, overflow) = {
+            let mut slots = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                std::mem::take(&mut slots.inline),
+                std::mem::take(&mut slots.overflow),
+            )
+        };
+        inline
+            .into_iter()
+            .flatten()
+            .chain(overflow)
+            .for_each(Waker::wake);
     }
 }
 
@@ -86,6 +115,7 @@ pub(crate) struct Peer {
     /// The timer armed, and the deadline it was armed for.
     timer: Option<(Instant, Timer)>,
     fan: Arc<Fan>,
+    fan_waker: Waker,
     /// The codecs agreed, each with its payload type.
     pub(crate) codecs: Vec<(Codec, Pt)>,
     closing: bool,
@@ -96,13 +126,16 @@ impl Peer {
     pub(crate) fn new(time: Box<dyn Time>, stack: impl FnOnce(Instant) -> Stack) -> Self {
         let base = Instant::now();
         let latest = base.checked_add(time.now()).unwrap_or(base);
+        let fan = Arc::new(Fan::default());
+        let fan_waker = Waker::from(fan.clone());
         Self {
             stack: stack(latest),
             time,
             base,
             latest,
             timer: None,
-            fan: Arc::default(),
+            fan,
+            fan_waker,
             codecs: Vec::new(),
             closing: false,
         }
@@ -126,14 +159,13 @@ impl Peer {
     /// neither a socket that stays readable nor a deadline that stays due
     /// keeps the other waiting. `true` when the budget ran out with more to do.
     fn drive(&mut self) -> Result<bool, Error> {
-        let fan = Waker::from(self.fan.clone());
-        let mut cx = Context::from_waker(&fan);
         for _ in 0..BUDGET {
             let now = self.now()?;
             let due = self.stack.alive() && self.stack.deadline() <= now;
             if due {
                 self.stack.tick(now)?;
             }
+            let mut cx = Context::from_waker(&self.fan_waker);
             if let Poll::Ready(read) = self.stack.receive(&mut cx, now) {
                 read?;
                 continue;
@@ -150,6 +182,7 @@ impl Peer {
                 let at = deadline.saturating_duration_since(self.base);
                 self.timer = Some((deadline, self.time.wait(at)));
             }
+            let mut cx = Context::from_waker(&self.fan_waker);
             let fired = self
                 .timer
                 .as_mut()
@@ -270,11 +303,11 @@ impl Shared {
     /// if something one may wait for happened.
     pub(crate) fn with<T>(&self, ask: impl FnOnce(&mut Peer) -> T) -> T {
         let mut peer = self.lock();
-        let (fan, before) = (peer.fan.clone(), peer.stack.state.news);
+        let before = peer.stack.state.news;
         let answer = ask(&mut peer);
-        let news = peer.stack.state.news != before;
+        let fan = (peer.stack.state.news != before).then(|| peer.fan.clone());
         drop(peer);
-        if news {
+        if let Some(fan) = fan {
             fan.wake_by_ref();
         }
         answer

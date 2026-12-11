@@ -111,6 +111,7 @@ impl Law {
     }
 
     /// One byte as the 16-bit sample in the middle of its step.
+    #[cfg(test)]
     #[inline]
     fn expand(self, byte: u8) -> i16 {
         let table = match self {
@@ -131,7 +132,10 @@ impl Law {
     pub fn encode_into(self, pcm: &[i16], out: &mut Vec<u8>) {
         out.clear();
         out.reserve(pcm.len());
-        out.extend(pcm.iter().map(|sample| self.compress(*sample)));
+        match self {
+            Self::Mu => out.extend(pcm.iter().map(|&sample| Self::Mu.compress(sample))),
+            Self::A => out.extend(pcm.iter().map(|&sample| Self::A.compress(sample))),
+        }
     }
 
     /// Bytes as samples, one each.
@@ -145,7 +149,14 @@ impl Law {
     pub fn decode_into(self, data: &[u8], out: &mut Vec<i16>) {
         out.clear();
         out.reserve(data.len());
-        out.extend(data.iter().map(|&b| self.expand(b)));
+        let table = match self {
+            Self::Mu => &MU_DECODE,
+            Self::A => &A_DECODE,
+        };
+        out.extend(
+            data.iter()
+                .map(|&b| table.get(usize::from(b)).copied().unwrap_or(0)),
+        );
     }
 }
 

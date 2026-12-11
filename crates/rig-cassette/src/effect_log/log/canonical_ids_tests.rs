@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use super::{canonical_compact_json, canonical_local_ids};
+use super::canonical_local_ids;
 
 #[test]
 fn renames_uuids_in_first_appearance_order_and_embedded_text() {
@@ -70,30 +70,4 @@ fn non_uuid_ids_and_object_keys_preserve_semantics() {
             ]
         })
     );
-}
-
-#[test]
-fn compact_json_preserves_object_keys_and_falls_back_for_embedded() {
-    let u0 = "7ecaf57b-5bbb-4b9e-a440-63738a5939ec";
-    let u1 = "11111111-2222-4333-8444-555555555555";
-    let with_key = json!({
-        "calls": [{"local": u0}, {"local": u1}],
-        "refs": [u1, u0],
-        "map": { u0: 1 }
-    });
-    let compact = canonical_compact_json(&with_key, 0);
-    assert!(compact.is_some());
-    if let Some(bytes) = compact {
-        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
-        assert_eq!(parsed, canonical_local_ids(with_key));
-    }
-
-    let embedded = json!({
-        "calls": [{"local": u0}],
-        "note": format!("saw {u0} in text")
-    });
-    assert!(canonical_compact_json(&embedded, 0).is_none());
-
-    let non_uuid = json!({"local": "short-id"});
-    assert!(canonical_compact_json(&non_uuid, 0).is_none());
 }

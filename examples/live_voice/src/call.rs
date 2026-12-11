@@ -15,8 +15,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use rig::ProviderError;
-use rig::link::Protocol;
-use rig::live::{Answer, LiveChannel, LiveEvent, LiveLane, LiveRequest, ReplyStatus};
+use rig::live::{
+    Answer, CommandId, LiveChannel, LiveControl, LiveEvent, LiveInput, LiveLane, LiveMachine,
+    LiveMedia, ReplyStatus,
+};
 use rig::rig_webrtc::g711::Law;
 use rig::rig_webrtc::{Audio, Hush, Microphone, Speaker, Udp, WebRtc};
 use rig::session::{Clock, LinkSession, Machine};
@@ -37,18 +39,26 @@ enum Woke {
 }
 
 /// A machine that speaks the live vocabulary on some wire.
-pub trait Live: Machine<Command = LiveRequest, Event = LiveEvent> {}
+pub trait Live: LiveMachine {}
 
-impl<M: Machine<Command = LiveRequest, Event = LiveEvent>> Live for M {}
+impl<M: LiveMachine> Live for M {}
 
 /// What a session told and its owner has not taken.
 fn told<M: Machine>(session: &mut LinkSession<M>) -> Vec<M::Event> {
     std::iter::from_fn(|| session.event()).collect()
 }
 
-/// Ask `request` of a session that goes on.
-fn ask<M: Live>(session: &mut LinkSession<M>, now: Duration, request: LiveRequest) -> Result<()> {
-    match session.command(now, request)? {
+/// Send a control command to a session that goes on.
+fn control<M: Live>(session: &mut LinkSession<M>, now: Duration, cmd: LiveControl) -> Result<()> {
+    match session.control(now, cmd)? {
+        ControlFlow::Continue(_) => Ok(()),
+        ControlFlow::Break(()) => bail!("the session is over"),
+    }
+}
+
+/// Send media input to a session that goes on.
+fn media<M: Live>(session: &mut LinkSession<M>, now: Duration, input: LiveMedia) -> Result<()> {
+    match session.media(now, input)? {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(()) => bail!("the session is over"),
     }
@@ -72,7 +82,6 @@ pub async fn call<M, S>(
 where
     M: Live<Link = LiveChannel>,
     S: Live,
-    S::Link: Protocol<Lane = LiveLane>,
 {
     let clock = Instant::now();
     let edge = WebRtc::new(Udp::bind()?, clock).label(label);
@@ -91,7 +100,7 @@ where
 
     let mut microphone = Source::open(clip, 8_000, FRAME)?;
     let mut sink = Sink::open(out, 8_000)?;
-    let mut control = LinkSession::new(machine, connection.channel.opening::<LiveLane>());
+    let mut control_session = LinkSession::new(machine, connection.channel.opening::<LiveLane>());
     let mut mic = LinkSession::new(Microphone, connection.publish.opening());
     let mut speaker = LinkSession::new(Speaker::default(), connection.subscribe.opening());
     let (mut attach, mut sideband) = (Some(attach), None::<LinkSession<S>>);
@@ -109,7 +118,7 @@ where
             if tick.as_mut().poll(cx).is_ready() {
                 return Poll::Ready((Woke::Tick, Ok(ControlFlow::Continue(()))));
             }
-            if let Poll::Ready(turned) = control.poll_turn(cx, &clock) {
+            if let Poll::Ready(turned) = control_session.poll_turn(cx, &clock) {
                 return Poll::Ready((Woke::Control, turned));
             }
             let side = sideband.as_mut().map(|side| side.poll_turn(cx, &clock));
@@ -125,7 +134,7 @@ where
         .await;
         let (ended, attached) = (turned?.is_break(), matches!(woke, Woke::Sideband));
         let (events, heard) = match woke {
-            Woke::Control => (told(&mut control), Vec::new()),
+            Woke::Control => (told(&mut control_session), Vec::new()),
             Woke::Sideband => (sideband.as_mut().map(told).unwrap_or_default(), Vec::new()),
             Woke::Speaker => (Vec::new(), told(&mut speaker)),
             Woke::Tick | Woke::Mic => (Vec::new(), Vec::new()),
@@ -142,7 +151,7 @@ where
             if quiet_since.is_some_and(|since| now >= since + crate::LINGER) && !closing {
                 (next_frame, closing) = (None, true);
                 if let Some(side) = &mut sideband {
-                    ask(side, now, LiveRequest::Close)?;
+                    control(side, now, LiveControl::Close)?;
                 }
             } else {
                 let frame = law.encode(&microphone.next()?);
@@ -156,7 +165,7 @@ where
         }
         // The attached session ends first, where there is one.
         if closing && sideband.is_none() && !std::mem::replace(&mut closed, true) {
-            ask(&mut control, now, LiveRequest::Close)?;
+            control(&mut control_session, now, LiveControl::Close)?;
         }
         for frame in heard {
             let Some(law) = Law::of(frame.codec) else {
@@ -167,10 +176,12 @@ where
                 .into_iter()
                 .flat_map(i16::to_le_bytes)
                 .collect();
-            ask(&mut control, now, LiveRequest::Track(pcm.into()))?;
+            media(&mut control_session, now, LiveMedia::Track(pcm.into()))?;
         }
         let events = events.into_iter().map(|event| (attached, event));
-        let placed = told(&mut control).into_iter().map(|event| (false, event));
+        let placed = told(&mut control_session)
+            .into_iter()
+            .map(|event| (false, event));
         for (attached, event) in events.chain(placed) {
             let who = if attached { "sideband " } else { "" };
             match event {
@@ -211,16 +222,35 @@ where
                 } => {
                     println!("{who}tool call {call}: {name} {arguments}");
                     let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                    let result = LiveRequest::ToolResult { call, output };
+                    let result = LiveControl::ToolResult { call, output };
                     // One owner answers: the attached socket when there is one.
                     match (&mut sideband, attached) {
-                        (Some(side), true) => ask(side, now, result)?,
-                        (None, false) => ask(&mut control, now, result)?,
+                        (Some(side), true) => control(side, now, result)?,
+                        (None, false) => control(&mut control_session, now, result)?,
                         _ => {}
                     }
                     quiet_since = None;
                 }
-                LiveEvent::ReplyEnded { reply, status } => {
+                LiveEvent::ToolCallBatch { calls, .. } => {
+                    for item in calls {
+                        println!(
+                            "{who}tool call {}: {} {}",
+                            item.call, item.name, item.arguments
+                        );
+                        let output = json!({"celsius": 18, "sky": "clear"}).to_string();
+                        let result = LiveControl::ToolResult {
+                            call: item.call,
+                            output,
+                        };
+                        match (&mut sideband, attached) {
+                            (Some(side), true) => control(side, now, result)?,
+                            (None, false) => control(&mut control_session, now, result)?,
+                            _ => {}
+                        }
+                    }
+                    quiet_since = None;
+                }
+                LiveEvent::ReplyEnded { reply, status, .. } => {
                     println!("reply {reply} ended: {status:?}");
                     quiet_since = (spoke && status == ReplyStatus::Completed).then_some(now);
                 }
@@ -244,7 +274,7 @@ where
         ended.map_err(|_| anyhow!("the attached session did not end within 90 seconds"))??;
     }
     sink.finish()?;
-    Ok(control.into_machine())
+    Ok(control_session.into_machine())
 }
 
 /// No socket is attached to the call.
@@ -255,15 +285,29 @@ pub fn alone(_: Option<&str>) -> Result<Option<LinkSession<Unattached>>> {
 /// The machine of a socket that is never opened.
 pub enum Unattached {}
 
+impl LiveMachine for Unattached {
+    fn next_command_id(&self) -> CommandId {
+        match *self {}
+    }
+
+    fn command_id_prefix(&self) -> &'static str {
+        match *self {}
+    }
+
+    fn capabilities(&self) -> rig::live::LiveCapabilities {
+        match *self {}
+    }
+}
+
 impl Machine for Unattached {
     type Link = rig::live::LiveSideband;
-    type Command = LiveRequest;
+    type Command = LiveInput;
     type Event = LiveEvent;
 
     fn step(
         &mut self,
         _: Duration,
-        _: rig::session::Input<LiveRequest, Self::Link>,
+        _: rig::session::Input<LiveInput, Self::Link>,
         _: &mut rig::session::Tx<Self::Link, LiveEvent>,
     ) -> rig::session::Turn {
         match *self {}

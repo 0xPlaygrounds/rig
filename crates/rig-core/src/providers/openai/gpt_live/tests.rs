@@ -12,6 +12,7 @@ fn setup(tools: bool) -> LiveSetup {
         voice: Some("marin".into()),
         tools: if tools { vec![tool] } else { Vec::new() },
         extra: None,
+        ..LiveSetup::default()
     }
 }
 
@@ -62,15 +63,21 @@ fn the_setup_is_the_first_frame_with_each_field_where_the_provider_reads_it() {
     }
     // A request before the link opened is refused, and a close then is the link's.
     let mut early = Bench::unopened(GptLive::new(setup(true)));
-    early.ask(LiveRequest::Text("too soon".into()));
-    assert_eq!(early.told(), [LiveEvent::Error(LiveError::NotReady)]);
+    let early_cmd = early.control(LiveControl::Text("too soon".into()));
+    assert_eq!(
+        early.told(),
+        [LiveEvent::Refused {
+            command: early_cmd,
+            error: LiveError::NotReady,
+        }]
+    );
     let sent = early.sent();
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(
         sent.first().map(|first| text(first, "/type")),
         Some("session.start")
     );
-    early.ask(LiveRequest::Close);
+    early.control(LiveControl::Close);
     assert_eq!(
         (early.sent().len(), early.link.script().closed.clone()),
         (1, Some(None))
@@ -108,6 +115,7 @@ fn a_reply_is_the_sound_between_silences_and_its_audio_is_never_the_next_replys(
     let ended = LiveEvent::ReplyEnded {
         reply: 1,
         status: ReplyStatus::Completed,
+        why: ReplyEndReason::Silence,
     };
     assert_eq!(
         told.get(10..12),
@@ -135,6 +143,7 @@ fn a_second_of_silence_ends_a_reply_that_never_sounded() {
     let ended = LiveEvent::ReplyEnded {
         reply: 1,
         status: ReplyStatus::Completed,
+        why: ReplyEndReason::Silence,
     };
     let said = LiveEvent::Said {
         reply: 2,
@@ -149,11 +158,11 @@ fn a_cut_holds_back_the_rest_of_the_reply_until_the_provider_falls_silent() {
     let mut bench = ready();
     bench.read(stream(2, true));
     let sent = bench.sent().len();
-    bench.ask(LiveRequest::Cut {
+    bench.control(LiveControl::Cut {
         reply: 1,
         played: Duration::from_millis(100),
     });
-    bench.ask(LiveRequest::EndOfSpeech);
+    bench.media(LiveMedia::EndOfSpeech);
     assert_eq!(
         bench.sent().len(),
         sent,
@@ -174,7 +183,8 @@ fn a_cut_holds_back_the_rest_of_the_reply_until_the_provider_falls_silent() {
     assert!(told.contains(&LiveEvent::NotTruncated { reply: 1 }));
     assert!(told.contains(&LiveEvent::ReplyEnded {
         reply: 1,
-        status: ReplyStatus::Cut
+        status: ReplyStatus::Cut,
+        why: ReplyEndReason::Cut,
     }));
     assert_eq!(bench.session.machine().held(), 16);
 }
@@ -187,7 +197,7 @@ fn a_cut_reply_also_ends_when_the_provider_speaks_after_it_heard_the_person() {
     for words_first in [true, false] {
         let mut bench = ready();
         bench.read([stream(2, true), vec![said(" Once")]].concat());
-        bench.ask(LiveRequest::Cut {
+        bench.control(LiveControl::Cut {
             reply: 1,
             played: Duration::ZERO,
         });
@@ -225,7 +235,8 @@ fn a_cut_reply_also_ends_when_the_provider_speaks_after_it_heard_the_person() {
         );
         assert!(told.contains(&LiveEvent::ReplyEnded {
             reply: 1,
-            status: ReplyStatus::Cut
+            status: ReplyStatus::Cut,
+            why: ReplyEndReason::Cut,
         }));
         assert_eq!(bench.session.machine().held(), 3);
     }
@@ -233,14 +244,22 @@ fn a_cut_reply_also_ends_when_the_provider_speaks_after_it_heard_the_person() {
 
 #[test]
 fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
+    use crate::live::DelegationTarget;
+
     let created = |made: &str| json!({"type": "session.delegation.created", "delegation": {"id": made, "target": "client"}});
+    let delegated = |reply, id: &str| LiveEvent::Delegated {
+        delegation: id.into(),
+        target: DelegationTarget::Client,
+        reply: Some(reply),
+        response: None,
+    };
     let call = |reply, id: &str| LiveEvent::ToolCall {
         reply,
         call: id.into(),
         name: String::new(),
         arguments: String::new(),
     };
-    let result = |call: &str| LiveRequest::ToolResult {
+    let result = |call: &str| LiveControl::ToolResult {
         call: call.into(),
         output: "18 degrees".into(),
     };
@@ -258,23 +277,31 @@ fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
     let ended = LiveEvent::ReplyEnded {
         reply: 1,
         status: ReplyStatus::Completed,
+        why: ReplyEndReason::Silence,
     };
-    assert_eq!(told.get(2), Some(&call(1, "d1")));
+    assert_eq!(told.get(2), Some(&delegated(1, "d1")));
+    assert_eq!(told.get(3), Some(&call(1, "d1")));
     assert_eq!(
         (told.len(), told.last()),
-        (14, Some(&ended)),
+        (15, Some(&ended)),
         "announced once"
     );
     // With no reply in progress the delegation begins the reply that says its answer.
     bench.read([vec![created("d2")], stream(3, false), stream(2, true)].concat());
     let told = bench.told();
     assert_eq!(
-        told.get(..2),
-        Some(&[LiveEvent::ReplyStarted { reply: 2 }, call(2, "d2")][..])
+        told.get(..3),
+        Some(
+            &[
+                LiveEvent::ReplyStarted { reply: 2 },
+                delegated(2, "d2"),
+                call(2, "d2"),
+            ][..]
+        )
     );
     assert_eq!(audio(&told), [(2, 0, 4_800), (2, 100, 4_800)]);
     // A cut reply delegates nothing: it ends, and the next reply made the call.
-    bench.ask(LiveRequest::Cut {
+    bench.control(LiveControl::Cut {
         reply: 2,
         played: Duration::ZERO,
     });
@@ -283,19 +310,34 @@ fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
     let cut = LiveEvent::ReplyEnded {
         reply: 2,
         status: ReplyStatus::Cut,
+        why: ReplyEndReason::Cut,
     };
     let told = bench.told();
     assert_eq!(
         told.get(1..),
-        Some(&[cut, LiveEvent::ReplyStarted { reply: 3 }, call(3, "d3")][..])
+        Some(
+            &[
+                cut,
+                LiveEvent::ReplyStarted { reply: 3 },
+                delegated(3, "d3"),
+                call(3, "d3"),
+            ][..]
+        )
     );
     let before = bench.sent().len();
+    let mut d2_cmd = None;
     for id in ["d1", "d2", "d3"] {
-        bench.ask(result(id));
+        let cmd = bench.control(result(id));
+        if id == "d2" {
+            d2_cmd = Some(cmd);
+        }
     }
     assert_eq!(
         bench.told(),
-        [LiveEvent::Error(LiveError::UnknownCall("d2".into()))]
+        [LiveEvent::Refused {
+            command: d2_cmd.expect("d2 command"),
+            error: LiveError::UnknownCall("d2".into()),
+        }]
     );
     assert_eq!(
         bench.sent().len(),
@@ -313,31 +355,45 @@ fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
 
 #[test]
 fn a_delegation_is_a_tool_call_answered_once_as_commentary() {
+    use crate::live::DelegationTarget;
+
     let mut bench = ready();
-    let result = |call: &str| LiveRequest::ToolResult {
+    let result = |call: &str| LiveControl::ToolResult {
         call: call.into(),
         output: "18 degrees".into(),
     };
     let sent = bench.sent().len();
     // A result for a delegation the provider has not made is not sent.
-    bench.ask(result("d1"));
+    let first_cmd = bench.control(result("d1"));
     assert_eq!(
         bench.told(),
-        [LiveEvent::Error(LiveError::UnknownCall("d1".into()))]
+        [LiveEvent::Refused {
+            command: first_cmd,
+            error: LiveError::UnknownCall("d1".into()),
+        }]
     );
     let created = json!({"type": "session.delegation.created", "delegation": {"id": "d1", "target": "client"}});
     bench.read([created]);
+    let delegated = LiveEvent::Delegated {
+        delegation: "d1".into(),
+        target: DelegationTarget::Client,
+        reply: Some(1),
+        response: None,
+    };
     let call = LiveEvent::ToolCall {
         reply: 1,
         call: "d1".into(),
         name: String::new(),
         arguments: String::new(),
     };
-    assert_eq!(bench.told(), [LiveEvent::ReplyStarted { reply: 1 }, call]);
-    bench.ask(result("d1"));
-    bench.ask(result("d1"));
+    assert_eq!(
+        bench.told(),
+        [LiveEvent::ReplyStarted { reply: 1 }, delegated, call]
+    );
+    let sent_cmd = bench.control(result("d1"));
+    let dup_cmd = bench.control(result("d1"));
     let frames = bench.sent();
-    // One frame went: the commentary, with the delegation it answers and the result.
+    // One frame went: the commentary, with its client_event_id, delegation, and result.
     let answer = match frames.get(sent..) {
         Some([one]) => one.as_object().expect("an object"),
         other => panic!("{other:?}"),
@@ -345,37 +401,46 @@ fn a_delegation_is_a_tool_call_answered_once_as_commentary() {
     let values: Vec<_> = answer.values().cloned().collect();
     let expected = [
         json!("session.commentary.append"),
+        json!(format!("c-{}", sent_cmd.get())),
         json!("d1"),
         json!("18 degrees"),
     ];
     assert!(
-        answer.len() == 3 && expected.iter().all(|value| values.contains(value)),
+        answer.len() == 4 && expected.iter().all(|value| values.contains(value)),
         "{answer:?}"
     );
     assert_eq!(
         bench.told(),
-        [LiveEvent::Error(LiveError::UnknownCall("d1".into()))]
+        [LiveEvent::Refused {
+            command: dup_cmd,
+            error: LiveError::UnknownCall("d1".into()),
+        }]
     );
 }
 
 #[test]
 fn the_session_ends_by_its_own_event_and_then_this_side_closes_the_link() {
     let mut bench = ready();
-    bench.ask(LiveRequest::Close);
+    bench.control(LiveControl::Close);
     assert_eq!(bench.sent().last(), Some(&json!({"type": "session.close"})));
     assert!(
         bench.link.script().closed.is_none(),
         "the link stays open for the final event"
     );
-    let error = json!({"type": "error", "error": {"code": null, "message": "response.item.create requires Responses delegation."}});
+    let error = json!({"type": "error", "error": {"code": "input_audio_rate_limit_exceeded", "message": "too fast"}});
     bench.read([error]);
     let refused = LiveError::Provider {
-        code: None,
-        message: "response.item.create requires Responses delegation.".into(),
+        code: Some("input_audio_rate_limit_exceeded".into()),
+        message: "too fast".into(),
+        param: None,
+        command: None,
+        class: ErrorClass::Survivable,
     };
     assert_eq!(bench.told(), [LiveEvent::Error(refused)]);
     let closed = json!({"type": "session.closed", "reason": "asked"});
-    bench.clock.advance(CLOSE_WAIT - Duration::from_secs(1));
+    bench
+        .clock
+        .advance(crate::live::DEFAULT_CLOSE_WAIT - Duration::from_secs(1));
     bench
         .link
         .script()
@@ -404,10 +469,12 @@ fn the_session_ends_by_its_own_event_and_then_this_side_closes_the_link() {
 #[test]
 fn a_close_the_provider_does_not_confirm_ends_the_session_as_timed_out() {
     let mut bench = ready();
-    bench.ask(LiveRequest::Close);
+    bench.control(LiveControl::Close);
     assert_eq!(bench.sent().last(), Some(&json!({"type": "session.close"})));
     // The peer took the frame, keeps the link open and says nothing.
-    bench.clock.advance(CLOSE_WAIT - Duration::from_millis(1));
+    bench
+        .clock
+        .advance(crate::live::DEFAULT_CLOSE_WAIT - Duration::from_millis(1));
     assert!(bench.turn().is_pending());
     bench.clock.advance(Duration::from_millis(1));
     let ended = format!("{:?}", bench.turn());
@@ -417,37 +484,45 @@ fn a_close_the_provider_does_not_confirm_ends_the_session_as_timed_out() {
 }
 
 /// `frames` frames of a session's track, 20 ms each, every sample at `level`.
-fn track(frames: usize, level: i16) -> Vec<LiveRequest> {
+fn track(frames: usize, level: i16) -> Vec<LiveMedia> {
     let frame: Vec<u8> = [level; 160]
         .into_iter()
         .flat_map(i16::to_le_bytes)
         .collect();
-    vec![LiveRequest::Track(frame.into()); frames]
+    vec![LiveMedia::Track(frame.into()); frames]
 }
 
 #[test]
 fn a_session_begun_with_an_offer_sends_no_start_and_its_replies_are_the_tracks_sound() {
-    let (machine, session) = GptLive::for_call(setup(true), AudioFormat::pcm16(8_000));
+    let (machine, session) = GptLive::for_call(setup(true), AudioFormat::PCM_8K)
+        .unwrap_or_else(|e| panic!("valid setup: {e}"));
     let expected = json!({
         "model": "gpt-live-1",
         "instructions": "Be brief.",
         "audio": {"output": {"voice": "marin"}},
         "delegation": {"type": "client"},
+        "store": false,
     });
     assert_eq!(session, expected, "the track's codec is the offer's");
     // Until the provider started the session a frame is nobody's and a request is refused.
     let mut bench = Bench::open(machine);
-    let hear = |bench: &mut Bench<_>, frames: Vec<LiveRequest>| {
-        frames.into_iter().for_each(|frame| bench.ask(frame));
+    let hear = |bench: &mut Bench<_>, frames: Vec<LiveMedia>| {
+        frames.into_iter().for_each(|frame| bench.media(frame));
     };
     hear(&mut bench, [track(1, 900), track(1, 0)].concat());
-    bench.ask(LiveRequest::Text("hello".into()));
-    assert_eq!(bench.told(), [LiveEvent::Error(LiveError::NotReady)]);
+    let early_cmd = bench.control(LiveControl::Text("hello".into()));
+    assert_eq!(
+        bench.told(),
+        [LiveEvent::Refused {
+            command: early_cmd,
+            error: LiveError::NotReady,
+        }]
+    );
     bench.read([json!({"type": "session.started", "session": {"id": "live_1"}})]);
     assert!(matches!(bench.told().as_slice(), [LiveEvent::Ready { .. }]));
 
     // The microphone is the track's, and audio in an event is not this wire's.
-    bench.ask(LiveRequest::Audio(vec![2; 480].into()));
+    bench.media(LiveMedia::Audio(vec![2; 480].into()));
     bench.read(stream(1, true));
     let refused = LiveEvent::Error(LiveError::Unsupported(
         "this wire carries the microphone on its media track",
@@ -469,7 +544,7 @@ fn a_session_begun_with_an_offer_sends_no_start_and_its_replies_are_the_tracks_s
     assert_eq!(audio(&told).get(1), Some(&(1, 20, 320)));
     assert_eq!((told.len(), audio(&told).len()), (52, 51));
     hear(&mut bench, [track(1, 40), track(2, 900)].concat());
-    bench.ask(LiveRequest::Cut {
+    bench.control(LiveControl::Cut {
         reply: 2,
         played: Duration::from_millis(20),
     });
@@ -479,7 +554,15 @@ fn a_session_begun_with_an_offer_sends_no_start_and_its_replies_are_the_tracks_s
         [track(5, 900), track(1, 0), track(1, 900)].concat(),
     );
     let told = bench.told();
-    let ended = |reply, status| LiveEvent::ReplyEnded { reply, status };
+    let ended = |reply, status| LiveEvent::ReplyEnded {
+        reply,
+        why: if status == ReplyStatus::Cut {
+            ReplyEndReason::Cut
+        } else {
+            ReplyEndReason::Silence
+        },
+        status,
+    };
     assert_eq!(told.get(1), Some(&ended(1, ReplyStatus::Completed)));
     assert!(told.contains(&ended(2, ReplyStatus::Cut)));
     let placed = audio(&told);
@@ -536,7 +619,7 @@ fn the_offer_is_posted_as_the_sessions_transport_and_a_reply_without_an_answer_i
 fn silence_after_a_cut_of_a_reply_that_never_sounded_is_not_counted_as_held_back() {
     let mut bench = ready();
     bench.read([json!({"type": "session.output_transcript.delta", "delta": "hi"})]);
-    bench.ask(LiveRequest::Cut {
+    bench.control(LiveControl::Cut {
         reply: 1,
         played: Duration::ZERO,
     });
@@ -544,6 +627,7 @@ fn silence_after_a_cut_of_a_reply_that_never_sounded_is_not_counted_as_held_back
     let ended = LiveEvent::ReplyEnded {
         reply: 1,
         status: ReplyStatus::Cut,
+        why: ReplyEndReason::Cut,
     };
     assert!(bench.told().ends_with(&[ended]));
     assert_eq!(bench.session.machine().held(), 0);
@@ -558,7 +642,7 @@ fn a_second_start_a_format_of_no_rate_and_a_frame_of_no_bytes_change_nothing() {
     assert_eq!(bench.told(), []);
     // A frame of no bytes is no silence: it does not end a reply that was cut.
     bench.read(stream(1, true));
-    bench.ask(LiveRequest::Cut {
+    bench.control(LiveControl::Cut {
         reply: 1,
         played: Duration::ZERO,
     });
@@ -566,11 +650,953 @@ fn a_second_start_a_format_of_no_rate_and_a_frame_of_no_bytes_change_nothing() {
     let told = bench.told();
     let ends = |event: &LiveEvent| matches!(event, LiveEvent::ReplyEnded { .. });
     assert!(!told.iter().any(ends), "{told:?}");
-    // A track decoded to a format of no rate still has replies longer than a frame.
-    let (machine, _) = GptLive::for_call(setup(true), AudioFormat::pcm16(0));
-    let mut bench = Bench::open(machine);
-    bench.read([started]);
-    track(3, 900).into_iter().for_each(|frame| bench.ask(frame));
+    // A zero sample rate cannot construct a valid AudioFormat.
+    assert_eq!(AudioFormat::try_pcm16(0), None);
+}
+
+/// P-L1 & P-L27: startup payloads for every delegation mode match between
+/// `GptLive::startup`, WebSocket `session.start.session`, and WebRTC `for_call`.
+#[test]
+fn startup_payload_and_delegation_modes_agree_across_wires() {
+    use crate::completion::{Effort, Reasoning, ServiceTier, Verbosity};
+    use crate::decision::{ChoiceOption, Question};
+    use crate::live::{Delegation, OutputTokens, ResponsesBackend};
+    use crate::message::ToolChoice;
+    use crate::providers::openai::GPT_LIVE_1_1;
+
+    let save_tool = ToolDefinition::new(
+        "save_answer".try_into().unwrap_or_else(|e| panic!("{e}")),
+        "Save a verified field.",
+        json!({
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"]
+        }),
+    );
+
+    let decisions_setup = LiveSetup {
+        model: GPT_LIVE_1_1.into(),
+        instructions: "Be concise.".into(),
+        voice: Some("marin".into()),
+        delegation: Delegation::Decisions {
+            model: "gpt-6-luna".into(),
+            questions: vec![Question::choice(
+                Some("helper".into()),
+                "Route the request.",
+                vec![ChoiceOption::new("LIGHT"), ChoiceOption::new("HEAVY")],
+            )],
+        },
+        ..LiveSetup::default()
+    };
+
+    let mut backend = ResponsesBackend::new("gpt-6.2-sol");
+    backend.instructions = Some("Handle complex questions.".into());
+    backend.tools = vec![save_tool.clone()];
+    backend.tool_choice = Some(ToolChoice::Auto);
+    backend.parallel_tool_calls = Some(false);
+    backend.max_output_tokens =
+        Some(OutputTokens::new(512).unwrap_or_else(|e| panic!("tokens: {e}")));
+    backend.service_tier = Some(ServiceTier::Priority);
+    backend.reasoning = Some(Reasoning::Effort(Effort::Low));
+    backend.reasoning_summary = Some("auto".into());
+    backend.verbosity = Some(Verbosity::Low);
+    let responses_setup = LiveSetup {
+        model: GPT_LIVE_1_1.into(),
+        instructions: "Speak naturally.".into(),
+        delegation: Delegation::responses(backend),
+        ..LiveSetup::default()
+    };
+
+    let client_setup = LiveSetup {
+        model: GPT_LIVE_1_1.into(),
+        instructions: "Delegate tool calls.".into(),
+        delegation: Delegation::Client,
+        ..LiveSetup::default()
+    };
+
+    let none_setup = LiveSetup {
+        model: GPT_LIVE_1_1.into(),
+        instructions: "Answer directly.".into(),
+        delegation: Delegation::None,
+        ..LiveSetup::default()
+    };
+
+    for (label, case, expected_type) in [
+        ("auto_with_tools", setup(true), Some("client")),
+        ("auto_without_tools", setup(false), None),
+        ("none", none_setup, None),
+        ("client", client_setup, Some("client")),
+        ("decisions", decisions_setup.clone(), Some("decisions")),
+        ("responses", responses_setup.clone(), Some("responses")),
+    ] {
+        let ws_startup = GptLive::startup::<LiveSocket>(&case, DEFAULT_FORMAT)
+            .unwrap_or_else(|e| panic!("{label} ws startup: {e}"));
+        let bench = Bench::open(GptLive::new(case.clone()));
+        let sent = bench.sent();
+        let ws_session = sent
+            .first()
+            .and_then(|frame| frame.get("session"))
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(
+            ws_startup, ws_session,
+            "{label}: GptLive::startup::<LiveSocket> must equal session.start.session"
+        );
+        assert_eq!(
+            ws_session
+                .pointer("/delegation/type")
+                .and_then(Value::as_str),
+            expected_type,
+            "{label}: delegation.type mismatch: {ws_session}"
+        );
+
+        let call_startup = GptLive::startup::<LiveChannel>(&case, DEFAULT_FORMAT)
+            .unwrap_or_else(|e| panic!("{label} call startup: {e}"));
+        let (_, call_session) = GptLive::for_call(case, AudioFormat::PCM_8K)
+            .unwrap_or_else(|e| panic!("{label} for_call: {e}"));
+        assert_eq!(
+            call_startup, call_session,
+            "{label}: GptLive::startup::<LiveChannel> must equal for_call session"
+        );
+    }
+
+    // Independently verify nested Decisions and Responses wire shapes.
+    let decisions_wire = GptLive::startup::<LiveSocket>(&decisions_setup, DEFAULT_FORMAT)
+        .unwrap_or_else(|e| panic!("decisions wire: {e}"));
+    assert_eq!(
+        decisions_wire.get("delegation"),
+        Some(&json!({
+            "type": "decisions",
+            "model": "gpt-6-luna",
+            "questions": [{
+                "type": "choice",
+                "name": "helper",
+                "instructions": "Route the request.",
+                "choices": ["LIGHT", "HEAVY"],
+            }],
+        }))
+    );
+
+    let responses_wire = GptLive::startup::<LiveSocket>(&responses_setup, DEFAULT_FORMAT)
+        .unwrap_or_else(|e| panic!("responses wire: {e}"));
+    assert_eq!(
+        responses_wire.pointer("/delegation/model"),
+        Some(&json!("gpt-6.2-sol"))
+    );
+    assert_eq!(
+        responses_wire.pointer("/delegation/instructions"),
+        Some(&json!("Handle complex questions."))
+    );
+    assert_eq!(
+        responses_wire.pointer("/delegation/tools/0/name"),
+        Some(&json!("save_answer"))
+    );
+    assert_eq!(
+        responses_wire.pointer("/delegation/tool_choice"),
+        Some(&json!("auto"))
+    );
+    assert_eq!(
+        responses_wire.pointer("/delegation/parallel_tool_calls"),
+        Some(&json!(false))
+    );
+    assert_eq!(
+        responses_wire.pointer("/delegation/max_output_tokens"),
+        Some(&json!(512))
+    );
+    assert_eq!(
+        responses_wire.pointer("/delegation/service_tier"),
+        Some(&json!("priority"))
+    );
+    assert_eq!(
+        responses_wire.pointer("/delegation/reasoning"),
+        Some(&json!({"effort": "low", "summary": "auto"}))
+    );
+    assert_eq!(
+        responses_wire.pointer("/delegation/text"),
+        Some(&json!({"verbosity": "low"}))
+    );
+
+    // Delegation::None combined with top-level tools is refused instead of silently dropping tools.
+    let conflicting_none = LiveSetup {
+        model: GPT_LIVE_1_1.into(),
+        instructions: "Answer directly.".into(),
+        tools: vec![save_tool],
+        delegation: Delegation::None,
+        ..LiveSetup::default()
+    };
+    let err = GptLive::validate(&conflicting_none)
+        .err()
+        .unwrap_or_else(|| panic!("expected tools conflict SetupError"));
+    assert_eq!(err.field, "tools");
+}
+
+/// P-L9: startup history is written in order to `session.start.session.input`
+/// without triggering a reply; `GptLive::startup` omits conversation history;
+/// backend history items go via `response.item.create` after `session.started`;
+/// mid-session `AppendHistory` is refused with `Unsupported`.
+#[test]
+fn seeded_history_at_start_and_mid_session_append_refusal() {
+    use crate::live::{Delegation, HistoryItem, ResponsesBackend};
+
+    let seeded = LiveSetup {
+        model: crate::providers::openai::GPT_LIVE_1_1.into(),
+        instructions: "Be helpful.".into(),
+        delegation: Delegation::responses(ResponsesBackend::new("gpt-6.2-sol")),
+        history: vec![
+            HistoryItem::Person("My name is Sam Rivera.".into()),
+            HistoryItem::Assistant("Thank you, Sam. What is your address?".into()),
+            HistoryItem::Person("12 Harbor Road.".into()),
+            HistoryItem::Backend(json!({
+                "type": "function_call_output",
+                "call_id": "call_prev",
+                "output": "{\"saved\":true}"
+            })),
+        ],
+        ..LiveSetup::default()
+    };
+
+    // Inspection startup payload holds NO conversation history (L27).
+    let inspection = GptLive::startup::<LiveSocket>(&seeded, DEFAULT_FORMAT)
+        .unwrap_or_else(|e| panic!("startup: {e}"));
+    assert!(
+        inspection.get("input").is_none(),
+        "GptLive::startup must not carry conversation history: {inspection}"
+    );
+
+    // WebSocket session.start carries frontend history in `session.input` in order.
+    let mut bench = Bench::open(GptLive::new(seeded));
+    let sent = bench.sent();
+    let start = sent.first().unwrap_or_else(|| panic!("session.start"));
+    assert_eq!(
+        start.pointer("/session/input"),
+        Some(&json!([
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "My name is Sam Rivera."}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Thank you, Sam. What is your address?"}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "12 Harbor Road."}]},
+        ]))
+    );
+    // No reply triggered before the provider speaks.
+    assert!(bench.told().is_empty());
+
+    // After session.started, backend history items are queued via response.item.create
+    // without requesting a response.
+    bench.read([json!({
+        "type": "session.started",
+        "session": {"id": "live_seeded", "model": "gpt-live-1.1"}
+    })]);
+    let sent_after = bench.sent();
+    assert_eq!(sent_after.len(), 2);
+    assert_eq!(
+        sent_after.get(1),
+        Some(&json!({
+            "type": "response.item.create",
+            "item": {
+                "type": "function_call_output",
+                "call_id": "call_prev",
+                "output": "{\"saved\":true}"
+            }
+        }))
+    );
+
+    // Mid-session history append is refused with Unsupported.
+    let _ = bench.told();
+    let cmd = bench.control(LiveControl::AppendHistory(vec![HistoryItem::Person(
+        "late turn".into(),
+    )]));
+    assert_eq!(
+        bench.told(),
+        [LiveEvent::Refused {
+            command: cmd,
+            error: LiveError::Unsupported(
+                "GPT Live does not support appending history mid-session",
+            ),
+        }]
+    );
+}
+
+/// P-L19 & P-L20 & P-L24: client permissions (`All` and `Only`), opt-in
+/// `store` defaulting to `false`, `GPT_LIVE_1` / `GPT_LIVE_1_1` constants,
+/// named and custom `VoiceId`, and configured-model fallback on `Ready`.
+#[test]
+fn client_permissions_store_default_and_voice_identities() {
+    use crate::live::{ClientPermissions, Permissions, VoiceId};
+    use crate::providers::openai::{GPT_LIVE_1, GPT_LIVE_1_1};
+
+    assert_eq!(GPT_LIVE_1, "gpt-live-1");
+    assert_eq!(GPT_LIVE_1_1, "gpt-live-1.1");
+
+    // store: None -> false; Some(true) -> true; Some(false) -> false.
+    let default_store = GptLive::startup::<LiveSocket>(&setup(false), DEFAULT_FORMAT)
+        .unwrap_or_else(|e| panic!("startup: {e}"));
+    assert_eq!(default_store.get("store"), Some(&json!(false)));
+
+    let mut store_true = setup(false);
+    store_true.store = Some(true);
+    let session_true = GptLive::startup::<LiveSocket>(&store_true, DEFAULT_FORMAT)
+        .unwrap_or_else(|e| panic!("startup: {e}"));
+    assert_eq!(session_true.get("store"), Some(&json!(true)));
+
+    let mut store_false = setup(false);
+    store_false.store = Some(false);
+    let session_false = GptLive::startup::<LiveSocket>(&store_false, DEFAULT_FORMAT)
+        .unwrap_or_else(|e| panic!("startup: {e}"));
+    assert_eq!(session_false.get("store"), Some(&json!(false)));
+
+    // ClientPermissions on WebRTC for_call (`Only` and `All`), refused on LiveSocket.
+    let mut restricted = setup(false);
+    restricted.client = Some(ClientPermissions {
+        send: Permissions::Only(vec!["session.input_audio.append".into()]),
+        receive: Permissions::Only(vec!["session.output_transcript.delta".into()]),
+    });
+    assert_eq!(
+        GptLive::startup::<LiveSocket>(&restricted, DEFAULT_FORMAT)
+            .err()
+            .map(|e| e.field),
+        Some("client")
+    );
+    let (_, offer_session) = GptLive::for_call(restricted, AudioFormat::PCM_8K)
+        .unwrap_or_else(|e| panic!("valid offer: {e}"));
+    assert_eq!(
+        offer_session.pointer("/client/data_channel"),
+        Some(&json!({
+            "allowed_client_events": ["session.input_audio.append"],
+            "allowed_server_events": ["session.output_transcript.delta"],
+        }))
+    );
+
+    let mut all_perms = setup(false);
+    all_perms.client = Some(ClientPermissions::default());
+    let (_, all_session) = GptLive::for_call(all_perms, AudioFormat::PCM_8K)
+        .unwrap_or_else(|e| panic!("valid offer: {e}"));
+    assert_eq!(
+        all_session.pointer("/client/data_channel"),
+        Some(&json!({
+            "allowed_client_events": "all",
+            "allowed_server_events": "all",
+        }))
+    );
+
+    // Custom voice serializes as `{"id": "..."}`, never as a bare string.
+    let mut custom_voice = setup(false);
+    custom_voice.model = GPT_LIVE_1_1.into();
+    custom_voice.voice = Some(VoiceId::custom("voice_custom_42"));
+    let custom_session = GptLive::startup::<LiveSocket>(&custom_voice, DEFAULT_FORMAT)
+        .unwrap_or_else(|e| panic!("custom voice startup: {e}"));
+    assert_eq!(
+        custom_session.pointer("/audio/output/voice"),
+        Some(&json!({"id": "voice_custom_42"}))
+    );
+
+    // When session.started omits `model`, Ready reports the configured model.
+    let mut bench = Bench::open(GptLive::new(custom_voice));
+    bench.read([json!({"type": "session.started", "session": {"id": "live_9"}})]);
+    assert_eq!(
+        bench.told(),
+        [LiveEvent::Ready {
+            session: Some("live_9".into()),
+            model: GPT_LIVE_1_1.into(),
+        }]
+    );
+}
+
+/// P-L26: pre-connect validation refuses bad setups naming field and value,
+/// `OutputTokens` enforces minimum at construction, and `LinkSession::open_validated`
+/// makes zero connection on a refused setup.
+#[test]
+fn pre_connect_validation_refuses_bad_setups_without_dialing() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::driver::{Exchange, Opening, Transport};
+    use crate::error::ProviderError;
+    use crate::http_client::{NoBody, Request};
+    use crate::live::{HistoryItem, LiveLane, LiveSocket, OutputTokens, VoiceId};
+    use crate::session::LinkSession;
+
+    // OutputTokens below minimum is refused at construction.
+    let bad_tokens = OutputTokens::new(15)
+        .err()
+        .unwrap_or_else(|| panic!("expected below-minimum SetupError"));
+    assert_eq!(bad_tokens.field, "max_output_tokens");
+    assert_eq!(bad_tokens.value, "15");
+    assert_eq!(
+        OutputTokens::new(16)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .get(),
+        16
+    );
+
+    // Too much startup history.
+    let mut too_much_history = setup(false);
+    too_much_history.history = (0..=128)
+        .map(|i| HistoryItem::Person(format!("turn {i}")))
+        .collect();
+    let err = GptLive::validate(&too_much_history)
+        .err()
+        .unwrap_or_else(|| panic!("expected too-many-history SetupError"));
+    assert_eq!(err.field, "history");
+    assert_eq!(err.value, "129");
+
+    // Invalid custom voice id form.
+    let mut bad_voice = setup(false);
+    bad_voice.voice = Some(VoiceId::custom("marin"));
+    let err = GptLive::validate(&bad_voice)
+        .err()
+        .unwrap_or_else(|| panic!("expected invalid-custom-voice SetupError"));
+    assert_eq!(err.field, "voice");
+    assert_eq!(err.value, "marin");
+
+    // Tool whose parameters are not a JSON object schema.
+    let mut bad_tool = setup(false);
+    bad_tool.tools = vec![ToolDefinition::new(
+        "bad".try_into().unwrap_or_else(|e| panic!("{e}")),
+        "bad schema",
+        json!({"type": "array"}),
+    )];
+    let err = GptLive::validate(&bad_tool)
+        .err()
+        .unwrap_or_else(|| panic!("expected non-object-tool SetupError"));
+    assert_eq!(err.field, "tools");
+    assert_eq!(err.value, "bad");
+
+    // Capabilities expose GPT Live's documented 16,384 instruction token limit.
+    let caps = GptLive::new(setup(false)).capabilities();
+    assert_eq!(caps.limits.max_instruction_tokens, Some(16_384));
+
+    // LinkSession::open_validated never dials the transport when setup is invalid.
+    #[derive(Clone)]
+    struct CountingTransport {
+        dials: Arc<AtomicUsize>,
+    }
+    impl Transport<LiveSocket> for CountingTransport {
+        fn send(
+            &self,
+            _dial: Request<NoBody>,
+            _exchange: Exchange,
+        ) -> Opening<String, String, LiveLane> {
+            self.dials.fetch_add(1, Ordering::SeqCst);
+            Opening::failed(ProviderError::Response("should not dial".into()))
+        }
+    }
+    let dials = Arc::new(AtomicUsize::new(0));
+    let transport = CountingTransport {
+        dials: Arc::clone(&dials),
+    };
+    let dial = OpenAIConfig::new("sk-test")
+        .live_socket()
+        .unwrap_or_else(|e| panic!("dial: {e}"));
+    let open_err = LinkSession::open_validated(GptLive::new(bad_voice), &transport, dial)
+        .err()
+        .unwrap_or_else(|| panic!("expected SetupError"));
+    assert_eq!(open_err.field, "voice");
+    assert_eq!(
+        dials.load(Ordering::SeqCst),
+        0,
+        "transport must never be dialed when setup validation fails"
+    );
+}
+
+/// Monster-barring regression tests covering fail-closed WebRTC offers, `extra`
+/// override protection, duplicate Decisions IDs, backend history shape/bounds,
+/// schema `type: object` requirement, socket format validation, and secret
+/// scrubbing in `SetupError`.
+#[test]
+fn setup_validation_blocks_fail_open_extra_bypass_and_secret_leaks() {
+    use crate::completion::Reasoning;
+    use crate::decision::{ChoiceOption, Question};
+    use crate::live::{Delegation, HistoryItem, ResponsesBackend, VoiceId};
+    use crate::message::ToolChoice;
+
+    // 1. GptLive::for_call refuses invalid setups instead of falling back to `{}`.
+    let mut budget_backend = ResponsesBackend::new("gpt-5");
+    budget_backend.reasoning = Some(Reasoning::Budget { tokens: 1024 });
+    let mut bad_call = setup(false);
+    bad_call.delegation = Delegation::responses(budget_backend);
+    assert_eq!(
+        GptLive::for_call(bad_call, AudioFormat::PCM_8K)
+            .err()
+            .map(|e| e.field),
+        Some("delegation.reasoning")
+    );
+
+    // 2. `extra` cannot override `store`, `input`, `client`, `model`, or `max_output_tokens`.
+    for (field, payload) in [
+        ("store", json!({"store": true})),
+        ("input", json!({"input": [{"role": "user"}]})),
+        (
+            "client",
+            json!({"client": {"data_channel": {"allowed_client_events": "all"}}}),
+        ),
+        ("model", json!({"model": "other"})),
+    ] {
+        let mut s = setup(false);
+        s.store = Some(false);
+        s.extra = Some(payload);
+        let err = GptLive::for_call(s, AudioFormat::PCM_8K)
+            .err()
+            .unwrap_or_else(|| panic!("expected extra collision error for {field}"));
+        assert_eq!(err.field, "extra");
+        assert_eq!(err.value, field);
+    }
+
+    let mut bad_backend_extra = ResponsesBackend::new("gpt-5");
+    bad_backend_extra.extra = Some(json!({"max_output_tokens": 1}));
+    let mut s_backend = setup(false);
+    s_backend.delegation = Delegation::responses(bad_backend_extra);
+    assert_eq!(
+        GptLive::validate(&s_backend).err().map(|e| e.field),
+        Some("delegation.extra")
+    );
+
+    // 3. Duplicate Decisions question IDs are rejected.
+    let mut dup_decisions = setup(false);
+    dup_decisions.delegation = Delegation::Decisions {
+        model: "gpt-6-luna".into(),
+        questions: vec![
+            Question::choice(
+                Some("route".into()),
+                "First",
+                vec![ChoiceOption::new("A"), ChoiceOption::new("B")],
+            ),
+            Question::choice(
+                Some("route".into()),
+                "Second",
+                vec![ChoiceOption::new("C"), ChoiceOption::new("D")],
+            ),
+        ],
+    };
+    assert_eq!(
+        GptLive::validate(&dup_decisions).err().map(|e| e.field),
+        Some("delegation.questions")
+    );
+
+    // 4. Specific tool_choice naming an undeclared tool and non-object schema without `type` fail.
+    let mut missing_choice = ResponsesBackend::new("gpt-5");
+    missing_choice.tool_choice = Some(ToolChoice::Specific {
+        function_names: vec!["ghost".try_into().unwrap_or_else(|e| panic!("{e}"))],
+    });
+    let mut s_choice = setup(false);
+    s_choice.delegation = Delegation::responses(missing_choice);
+    assert_eq!(
+        GptLive::validate(&s_choice).err().map(|e| e.field),
+        Some("delegation.tool_choice")
+    );
+
+    let mut untyped_tool = setup(false);
+    untyped_tool.tools = vec![ToolDefinition::new(
+        "enum_only".try_into().unwrap_or_else(|e| panic!("{e}")),
+        "missing type",
+        json!({"enum": [1]}),
+    )];
+    assert_eq!(
+        GptLive::validate(&untyped_tool).err().map(|e| e.field),
+        Some("tools")
+    );
+
+    // 5. Backend history requires object with non-empty `type` and counts toward MAX_HISTORY_ITEMS.
+    let mut null_backend_hist = setup(false);
+    null_backend_hist.delegation = Delegation::responses(ResponsesBackend::new("gpt-5"));
+    null_backend_hist.history = vec![HistoryItem::Backend(Value::Null)];
+    assert_eq!(
+        GptLive::validate(&null_backend_hist).err().map(|e| e.field),
+        Some("history")
+    );
+
+    let mut huge_backend_hist = setup(false);
+    huge_backend_hist.delegation = Delegation::responses(ResponsesBackend::new("gpt-5"));
+    huge_backend_hist.history = (0..=128)
+        .map(|i| {
+            HistoryItem::Backend(
+                json!({"type": "function_call_output", "call_id": format!("c{i}")}),
+            )
+        })
+        .collect();
+    assert_eq!(
+        GptLive::validate(&huge_backend_hist).err().map(|e| e.field),
+        Some("history")
+    );
+
+    // 6. Socket startup rejects unsupported PCM_8K format.
+    assert_eq!(
+        GptLive::startup::<LiveSocket>(&setup(false), AudioFormat::PCM_8K)
+            .err()
+            .map(|e| e.field),
+        Some("audio.format")
+    );
+
+    // 7. SetupError scrubs accidental credentials pasted into an invalid voice field.
+    let secret = "sk-proj-1234567890abcdefghijklmnopqrstuvwxyz123456";
+    let mut leaked_voice = setup(false);
+    leaked_voice.voice = Some(VoiceId::custom(secret));
+    let err = GptLive::validate(&leaked_voice)
+        .err()
+        .unwrap_or_else(|| panic!("expected voice error"));
+    let rendered = err.to_string();
+    assert!(
+        !rendered.contains(secret),
+        "SetupError must scrub secrets: {rendered}"
+    );
+}
+
+/// Regression tests covering bounded receipt eviction, malformed decision
+/// survival, cross-store failure attribution, `parse_size_limit`, append-only
+/// `TooLong` classification, `SessionPatch` collision/clear/tool_choice guards,
+/// context/item input validation, ratio bounds, idempotent close, and
+/// `DecisionFailed -> Described -> Ended` close ordering.
+#[test]
+fn live_controls_monster_barring_regressions() {
+    use crate::live::{
+        ContextChannel, DecisionItem, DecisionItemPart, DecisionItemRole, LiveOptions, Patch,
+        SessionPatch,
+    };
+    use crate::message::ToolChoice;
+
+    // 1. parse_size_limit distinguishes observed count from explicit bound.
+    assert_eq!(
+        wire::parse_size_limit("got 620 tokens, limit is 500"),
+        Some(500)
+    );
+    assert_eq!(
+        wire::parse_size_limit("Content has 620 tokens; maximum is 500 tokens"),
+        Some(500)
+    );
+    assert_eq!(
+        wire::parse_size_limit("Input exceeds maximum of 500 tokens"),
+        Some(500)
+    );
+    assert_eq!(wire::parse_size_limit("got 620 tokens"), None);
+    assert_eq!(
+        wire::parse_size_limit("limit is 500 or maximum is 400"),
+        None
+    );
+
+    // 2. Malformed decision payload emits DecisionFailed without ending session;
+    //    non-terminal `decision.created` with `answers: []` is ignored;
+    //    top-level `decision.failed` emits DecisionFailed.
+    let mut bench = ready();
+    bench.read([
+        json!({"type": "session.delegation.created", "delegation": {"id": "d_bad", "target": "decisions"}}),
+        json!({
+            "type": "decision.event",
+            "delegation_id": "d_bad",
+            "event": {"type": "decision.created", "answers": []}
+        }),
+        json!({
+            "type": "decision.event",
+            "delegation_id": "d_bad",
+            "event": {"type": "decision.completed", "answers": {}}
+        }),
+        json!({
+            "type": "decision.failed",
+            "delegation_id": "d_top",
+            "error": {"code": "decision_failed", "message": "failed"}
+        }),
+        json!({"type": "session.output_transcript.delta", "delta": "still open"}),
+    ]);
     let told = bench.told();
-    assert_eq!((audio(&told).len(), told.iter().any(ends)), (3, false));
+    assert!(
+        !told
+            .iter()
+            .any(|ev| matches!(ev, LiveEvent::Decided { .. })),
+        "decision.created must not emit Decided: {told:?}"
+    );
+    assert!(told.iter().any(|ev| matches!(
+        ev,
+        LiveEvent::DecisionFailed { delegation: Some(d), error: LiveError::Provider { code: Some(c), .. } }
+            if d == "d_bad" && c == "decode_error"
+    )));
+    assert!(told.iter().any(|ev| matches!(
+        ev,
+        LiveEvent::DecisionFailed { delegation: Some(d), .. } if d == "d_top"
+    )));
+    assert!(
+        told.iter()
+            .any(|ev| matches!(ev, LiveEvent::Said { text, .. } if text == "still open")),
+        "session must stay alive after malformed decision: {told:?}"
+    );
+
+    // 3. Cross-store attribution: message naming 1 pending decision and 1 waiting
+    //    client call is ambiguous (None); same ID in both settles both; 257th
+    //    decision emits DecisionFailed for the evicted 1st.
+    let mut bench = ready();
+    bench.read([
+        json!({"type": "session.delegation.created", "delegation": {"id": "dec_1", "target": "decisions"}}),
+        json!({"type": "session.delegation.created", "delegation": {"id": "cli_1", "target": "client"}}),
+        json!({"type": "error", "error": {"code": "decision_failed", "message": "dec_1 and cli_1 collided"}}),
+    ]);
+    let told = bench.told();
+    assert!(told.iter().any(|ev| matches!(
+        ev,
+        LiveEvent::DecisionFailed {
+            delegation: None,
+            ..
+        }
+    )));
+    // Neither dec_1 nor cli_1 was settled by the ambiguous error; closing fails both.
+    bench.read([json!({
+        "type": "session.closed",
+        "reason": "done",
+        "session": {"id": "s_end", "status": "closed"}
+    })]);
+    let close_events = bench.told();
+    let d_idx = close_events
+        .iter()
+        .position(|ev| matches!(ev, LiveEvent::DecisionFailed { delegation: Some(d), .. } if d == "dec_1"))
+        .expect("dec_1 failed on close");
+    let c_idx = close_events
+        .iter()
+        .position(|ev| matches!(ev, LiveEvent::DecisionFailed { delegation: Some(d), .. } if d == "cli_1"))
+        .expect("cli_1 failed on close");
+    let desc_idx = close_events
+        .iter()
+        .position(|ev| matches!(ev, LiveEvent::Described(s) if s.id.as_deref() == Some("s_end")))
+        .expect("Described emitted on close");
+    let end_idx = close_events
+        .iter()
+        .position(|ev| matches!(ev, LiveEvent::Ended(r) if r == "done"))
+        .expect("Ended emitted on close");
+    assert!(d_idx < desc_idx && c_idx < desc_idx && desc_idx < end_idx);
+
+    // 257th pending decision emits DecisionFailed for the evicted oldest delegation.
+    let mut bench = ready();
+    let flood: Vec<Value> = (0..=MAX_PENDING_DECISIONS)
+        .map(|i| {
+            json!({
+                "type": "session.delegation.created",
+                "delegation": {"id": format!("d_{i}"), "target": "decisions"}
+            })
+        })
+        .collect();
+    bench.read(flood);
+    let told = bench.told();
+    assert!(told.iter().any(|ev| matches!(
+        ev,
+        LiveEvent::DecisionFailed {
+            delegation: Some(id),
+            error: LiveError::TooManyPendingCommands { limit },
+        } if id == "d_0" && *limit == MAX_PENDING_DECISIONS
+    )));
+
+    // 4. TooLong ONLY triggers for Context appends, never Update / Text / AddDecisionItem.
+    let mut bench = ready();
+    let text_cmd = bench.control(LiveControl::Text("hello".into()));
+    let upd_cmd = bench.control(LiveControl::Update(SessionPatch::default()));
+    bench.read([
+        json!({
+            "type": "error",
+            "client_event_id": format!("c-{}", text_cmd.get()),
+            "error": {"code": "invalid_value", "message": "exceeds maximum of 500 tokens"}
+        }),
+        json!({
+            "type": "error",
+            "client_event_id": format!("c-{}", upd_cmd.get()),
+            "error": {"code": "invalid_value", "message": "max_output_tokens below limit of 16"}
+        }),
+    ]);
+    let told = bench.told();
+    assert!(
+        !told.iter().any(|ev| matches!(
+            ev,
+            LiveEvent::Refused {
+                error: LiveError::TooLong { .. },
+                ..
+            }
+        )),
+        "non-append commands must not become TooLong: {told:?}"
+    );
+    assert!(told.iter().any(|ev| matches!(
+        ev,
+        LiveEvent::Refused { command, error: LiveError::Provider { .. } } if *command == text_cmd
+    )));
+    assert!(told.iter().any(|ev| matches!(
+        ev,
+        LiveEvent::Refused { command, error: LiveError::Provider { .. } } if *command == upd_cmd
+    )));
+
+    // 5. Bounded removal eviction (> 256 removes) and wrong-kind ack isolation + raw fallback.
+    let mut bench = Bench::open(GptLive::new(setup(false)).with_options(LiveOptions {
+        raw_events: true,
+        ..LiveOptions::gpt_live()
+    }));
+    bench.read([
+        json!({"type": "session.started", "session": {"id": "s_raw", "model": "gpt-live-1"}}),
+    ]);
+    let _ = bench.told();
+    for i in 0..260_u32 {
+        bench.control(LiveControl::RemoveDecisionItem(format!("item_{i}")));
+    }
+    let text_cmd = bench.control(LiveControl::Text("not a removal".into()));
+    // A decision.item.deleted naming text_cmd must NOT consume text_cmd or emit empty item "".
+    bench.read([
+        json!({"type": "decision.item.deleted", "client_event_id": format!("c-{}", text_cmd.get())}),
+        json!({"type": "decision.item.created", "item_id": "server_side_item"}),
+    ]);
+    let told = bench.told();
+    assert!(
+        !told
+            .iter()
+            .any(|ev| matches!(ev, LiveEvent::DecisionItemRemoved { .. })),
+        "wrong-kind ack must not emit DecisionItemRemoved: {told:?}"
+    );
+    assert!(
+        told.iter()
+            .filter(|ev| matches!(ev, LiveEvent::Raw(_)))
+            .count()
+            == 2,
+        "unmatched item events should surface as Raw when raw_events is enabled: {told:?}"
+    );
+
+    // 6. SessionPatch guards: reasoning Clear+Keep, verbosity Clear, extra collision, Specific tool_choice.
+    let clear_effort_only = SessionPatch {
+        reasoning: Patch::Clear,
+        reasoning_summary: Patch::Keep,
+        verbosity: Patch::Clear,
+        ..SessionPatch::default()
+    };
+    let encoded = wire::encode_session_patch(&clear_effort_only).expect("valid patch");
+    assert_eq!(
+        encoded.pointer("/delegation/reasoning"),
+        Some(&json!({"effort": null}))
+    );
+    assert_eq!(
+        encoded.pointer("/delegation/text"),
+        Some(&json!({"verbosity": null}))
+    );
+
+    let extra_null_del = SessionPatch {
+        extra: Some(json!({"delegation": null})),
+        ..SessionPatch::default()
+    };
+    assert!(matches!(
+        wire::encode_session_patch(&extra_null_del),
+        Err(LiveError::Unsupported(_))
+    ));
+
+    let extra_override_keep = SessionPatch {
+        extra: Some(json!({"delegation": {"tools": []}})),
+        ..SessionPatch::default()
+    };
+    assert!(matches!(
+        wire::encode_session_patch(&extra_override_keep),
+        Err(LiveError::Unsupported(_))
+    ));
+
+    let specific_with_empty_tools = SessionPatch {
+        tools: Patch::Set(Vec::new()),
+        tool_choice: Patch::Set(ToolChoice::Specific {
+            function_names: vec!["missing".try_into().unwrap_or_else(|e| panic!("{e}"))],
+        }),
+        ..SessionPatch::default()
+    };
+    assert!(matches!(
+        wire::encode_session_patch(&specific_with_empty_tools),
+        Err(LiveError::Unsupported(_))
+    ));
+
+    let specific_with_clear_tools = SessionPatch {
+        tools: Patch::Clear,
+        tool_choice: Patch::Set(ToolChoice::Specific {
+            function_names: vec!["missing".try_into().unwrap_or_else(|e| panic!("{e}"))],
+        }),
+        ..SessionPatch::default()
+    };
+    assert!(matches!(
+        wire::encode_session_patch(&specific_with_clear_tools),
+        Err(LiveError::Unsupported(_))
+    ));
+
+    // 7. Context blank `about`, DecisionItem empty image URL & assistant image rejected.
+    let mut bench = ready();
+    let bad_about = bench.control(LiveControl::Context {
+        channel: ContextChannel::Commentary,
+        text: "hi".into(),
+        about: Some("   ".into()),
+    });
+    let bad_img_url = bench.control(LiveControl::AddDecisionItem(DecisionItem {
+        role: DecisionItemRole::User,
+        content: vec![DecisionItemPart::Image {
+            url: " ".into(),
+            detail: None,
+        }],
+    }));
+    let bad_asst_img = bench.control(LiveControl::AddDecisionItem(DecisionItem {
+        role: DecisionItemRole::Assistant,
+        content: vec![DecisionItemPart::Image {
+            url: "https://example.com/a.png".into(),
+            detail: None,
+        }],
+    }));
+    let told = bench.told();
+    for expected in [bad_about, bad_img_url, bad_asst_img] {
+        assert!(told.iter().any(|ev| matches!(
+            ev,
+            LiveEvent::Refused { command, error: LiveError::Unsupported(_) } if *command == expected
+        )));
+    }
+
+    // 8. Usage ratio enforces 0.0..=1.0 without dropping counters, and usage: null + ratio works.
+    let mut bench = ready();
+    bench.read([
+        json!({
+            "type": "session.usage.updated",
+            "usage": {"input_tokens": 10},
+            "context_window": {"usage_ratio": -0.1}
+        }),
+        json!({
+            "type": "session.usage.updated",
+            "usage": {"input_tokens": 20},
+            "context_window": {"usage_ratio": 1.1}
+        }),
+        json!({
+            "type": "session.usage.updated",
+            "usage": null,
+            "context_window": {"usage_ratio": 0.5}
+        }),
+    ]);
+    let told = bench.told();
+    assert_eq!(told.len(), 3);
+    assert!(matches!(
+        told.first(),
+        Some(LiveEvent::Usage { usage, context: None }) if usage.input_tokens == Some(10)
+    ));
+    assert!(matches!(
+        told.get(1),
+        Some(LiveEvent::Usage { usage, context: None }) if usage.input_tokens == Some(20)
+    ));
+    assert!(matches!(
+        told.get(2),
+        Some(LiveEvent::Usage { usage, context: Some(ctx) })
+            if usage.input_tokens.is_none() && (ctx.ratio - 0.5).abs() < 1e-9
+    ));
+
+    // 9a. Double Close sends exactly one session.close frame.
+    let mut bench = ready();
+    let before = bench.sent().len();
+    bench.control(LiveControl::Close);
+    bench.control(LiveControl::Close);
+    let sent = bench.sent();
+    let closes = sent
+        .get(before..)
+        .unwrap_or_default()
+        .iter()
+        .filter(|v| v.get("type").and_then(Value::as_str) == Some("session.close"))
+        .count();
+    assert_eq!(
+        closes, 1,
+        "duplicate Close must send only one session.close"
+    );
+
+    // 9b. close_wait == ZERO times out on the very next turn/tick.
+    let mut bench = Bench::open(GptLive::new(setup(false)).with_close_wait(Duration::ZERO));
+    bench.read([
+        json!({"type": "session.started", "session": {"id": "s_c", "model": "gpt-live-1"}}),
+    ]);
+    let _ = bench.told();
+    let asked = bench.session.control(Duration::ZERO, LiveControl::Close);
+    assert!(matches!(asked, Ok(ControlFlow::Continue(_))));
+    let ended = format!("{:?}", bench.turn());
+    assert!(
+        ended.contains("CloseTimedOut(0ns)"),
+        "zero close_wait should time out on next tick: {ended}"
+    );
 }

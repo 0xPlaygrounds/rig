@@ -28,8 +28,9 @@ pub struct Responses {
     pub model: String,
     /// Tools added to every request from this wire.
     pub tools: Vec<ResponsesToolDefinition>,
-    /// Whether Rig-generated tools request OpenAI's strict validation.
-    pub strict_tools: bool,
+    /// Default strictness for Rig function tools on this wire.
+    #[serde(default = "default_tool_strictness")]
+    pub tool_strictness: completion::Strictness,
     /// The `store` every request from this wire sends unless the request
     /// sets its own. `None` sends none, so the provider's default applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -42,13 +43,22 @@ pub struct Responses {
     pub facts: ModelFacts,
 }
 
+fn default_tool_strictness() -> completion::Strictness {
+    completion::Strictness::Off
+}
+
 impl Responses {
     /// Create a wire with the provider's instruction placement and dialect's
     /// strict-tool default, without additional tools.
     pub fn new(provider: OpenAIConfig, model: impl Into<String>) -> Self {
+        let tool_strictness = if provider.dialect.quirks.responses.strict_tools_by_default {
+            completion::Strictness::On
+        } else {
+            completion::Strictness::Off
+        };
         Self {
             system_instructions: provider.system_instructions_placement(),
-            strict_tools: provider.dialect.quirks.responses.strict_tools_by_default,
+            tool_strictness,
             provider,
             model: model.into(),
             tools: Vec::new(),
@@ -64,10 +74,17 @@ impl Responses {
         self
     }
 
-    /// Sanitize function schemas for strict mode and send `strict: true`.
-    pub fn with_strict_tools(mut self) -> Self {
-        self.strict_tools = true;
+    /// Set the default [`Strictness`](completion::Strictness) for function
+    /// tools sent on this wire. Individual [`ToolDefinition`](completion::ToolDefinition)
+    /// entries with an explicit `strict` override take precedence.
+    pub fn with_tool_strictness(mut self, strictness: completion::Strictness) -> Self {
+        self.tool_strictness = strictness;
         self
+    }
+
+    /// Sanitize function schemas for strict mode and send `strict: true`.
+    pub fn with_strict_tools(self) -> Self {
+        self.with_tool_strictness(completion::Strictness::On)
     }
 
     /// Send `store` on every request from this wire. A request that sets

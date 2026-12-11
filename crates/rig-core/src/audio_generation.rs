@@ -16,6 +16,43 @@ use crate::completion::Usage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Output container or sample encoding requested for text-to-speech.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioEncoding {
+    /// MP3 audio.
+    Mp3,
+    /// Opus audio (typically Ogg Opus).
+    Opus,
+    /// AAC audio.
+    Aac,
+    /// Lossless FLAC audio.
+    Flac,
+    /// Uncompressed WAV (RIFF/WAVE) audio.
+    Wav,
+    /// Raw 16-bit signed little-endian PCM samples with no container header.
+    Pcm,
+    /// Any other provider-defined format identifier.
+    #[serde(untagged)]
+    Other(String),
+}
+
+impl AudioEncoding {
+    /// Canonical lowercase wire spelling (for example `"pcm"`, `"wav"`, `"mp3"`).
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Mp3 => "mp3",
+            Self::Opus => "opus",
+            Self::Aac => "aac",
+            Self::Flac => "flac",
+            Self::Wav => "wav",
+            Self::Pcm => "pcm",
+            Self::Other(other) => other.as_str(),
+        }
+    }
+}
+
 /// Generated audio and normalized provider metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioGenerationResponse {
@@ -64,6 +101,11 @@ pub struct AudioGenerationRequest {
     pub text: String,
     pub voice: String,
     pub speed: f32,
+    /// Requested output audio encoding, or the provider's default when `None`.
+    pub format: Option<AudioEncoding>,
+    /// Optional style or delivery instructions (supported by instruction-capable
+    /// speech models such as `gpt-4o-mini-tts` and Gemini TTS).
+    pub instructions: Option<String>,
     pub additional_params: Option<Value>,
 }
 
@@ -80,6 +122,8 @@ impl AudioGenerationRequestBuilder {
                 text: text.into(),
                 voice: voice.into(),
                 speed: 1.0,
+                format: None,
+                instructions: None,
                 additional_params: None,
             },
         }
@@ -88,6 +132,18 @@ impl AudioGenerationRequestBuilder {
     /// The speed of the generated audio.
     pub fn speed(mut self, speed: f32) -> Self {
         self.request.speed = speed;
+        self
+    }
+
+    /// Sets the requested output [`AudioEncoding`].
+    pub fn format(mut self, format: AudioEncoding) -> Self {
+        self.request.format = Some(format);
+        self
+    }
+
+    /// Sets style or delivery instructions for instruction-capable speech models.
+    pub fn instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.request.instructions = Some(instructions.into());
         self
     }
 

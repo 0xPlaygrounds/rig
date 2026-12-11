@@ -256,6 +256,8 @@ async fn unicode_arguments_streaming() {
                     "required": ["message"]
                 }),
                 annotations: Default::default(),
+                strict: None,
+                provenance: None,
             });
 
             let observation = collect_raw_stream_observation(

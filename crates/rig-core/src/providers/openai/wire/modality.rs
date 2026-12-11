@@ -701,7 +701,17 @@ impl Transcriptions {
         if self.provider.deployment(&self.model).is_none() {
             form = form.text("model", self.model.clone());
         }
-        form = form.part(Part::bytes("file", request.data).filename(request.filename));
+        let mut file_part = Part::bytes("file", request.data).filename(request.filename.clone());
+        if let Some(mime_str) = request.content_type.as_deref() {
+            let parsed: mime::Mime = mime_str.parse().map_err(|err| {
+                EncodeError::request(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid transcription content_type: {err}"),
+                ))
+            })?;
+            file_part = file_part.content_type(parsed);
+        }
+        form = form.part(file_part);
         if let Some(language) = request.language {
             form = form.text("language", language);
         }
@@ -743,13 +753,18 @@ impl Transcriptions {
             )));
         }
 
+        let format = request
+            .content_type
+            .as_deref()
+            .and_then(audio_format_from_mime)
+            .unwrap_or_else(|| audio_format_of(&request.filename));
         let mut body = serde_json::Map::new();
         body.insert("model".to_owned(), serde_json::json!(self.model));
         body.insert(
             "input_audio".to_owned(),
             serde_json::json!({
                 "data": base64::engine::general_purpose::STANDARD.encode(&request.data),
-                "format": audio_format_of(&request.filename),
+                "format": format,
             }),
         );
         if let Some(language) = request.language {
@@ -788,6 +803,26 @@ fn additional_params_object(
             "additional transcription parameters must be a JSON object",
         ))
     })
+}
+
+/// Map a container MIME type to the short format name `input_audio.format` expects.
+fn audio_format_from_mime(content_type: &str) -> Option<&'static str> {
+    let base = content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "audio/wav" | "audio/wave" | "audio/x-wav" => Some("wav"),
+        "audio/webm" => Some("webm"),
+        "audio/mpeg" | "audio/mp3" => Some("mp3"),
+        "audio/flac" | "audio/x-flac" => Some("flac"),
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => Some("m4a"),
+        "audio/ogg" | "audio/opus" => Some("ogg"),
+        "audio/aac" => Some("aac"),
+        _ => None,
+    }
 }
 
 /// Infer the audio container from a case-insensitive filename extension.
@@ -1125,29 +1160,47 @@ impl Decoder<crate::operation::AudioGeneration> for SpeechDecoder {
     fn decode(
         &mut self,
         event: Self::Event,
-        out: Out<'_, crate::operation::AudioGeneration>,
+        mut out: Out<'_, crate::operation::AudioGeneration>,
     ) -> Result<Flow, ProviderError> {
         use base64::Engine;
 
-        let audio = match self.body {
-            // OpenAI and xAI answer with the audio itself.
-            SpeechBody::OpenAi | SpeechBody::Xai => event,
+        match self.body {
+            // OpenAI and xAI answer with raw audio bytes; emit incrementally so
+            // streaming calls yield chunks before EOF and unary calls fold them.
+            SpeechBody::OpenAi | SpeechBody::Xai => {
+                if !event.is_empty() {
+                    out.event(bytes::Bytes::from(event));
+                }
+                Ok(Flow::More)
+            }
             SpeechBody::MiniMax => {
                 let reply = crate::providers::minimax::decode_reply::<
                     crate::providers::minimax::audio_generation::SpeechReply,
                 >(&event)?;
-                return Ok(out.end(reply.into_response()?));
+                Ok(out.end(reply.into_response()?))
             }
             // Hyperbolic wraps it, base64-encoded, in a JSON envelope.
             SpeechBody::Hyperbolic => {
                 let reply = serde_json::from_slice::<SpeechReply>(&event)
                     .map_err(|error| ProviderError::Response(error.to_string()))?;
-                base64::prelude::BASE64_STANDARD
+                let audio = base64::prelude::BASE64_STANDARD
                     .decode(&reply.audio)
-                    .map_err(|error| ProviderError::Response(error.to_string()))?
+                    .map_err(|error| ProviderError::Response(error.to_string()))?;
+                Ok(out.end(crate::audio_generation::AudioGenerationResponse::new(audio)))
             }
-        };
-        Ok(out.end(crate::audio_generation::AudioGenerationResponse::new(audio)))
+        }
+    }
+
+    fn eof(
+        &mut self,
+        out: Out<'_, crate::operation::AudioGeneration>,
+    ) -> Result<Flow, ProviderError> {
+        match self.body {
+            SpeechBody::OpenAi | SpeechBody::Xai => Ok(out.end(
+                crate::audio_generation::AudioGenerationResponse::new(Vec::new()),
+            )),
+            SpeechBody::MiniMax | SpeechBody::Hyperbolic => Ok(Flow::More),
+        }
     }
 }
 
@@ -1166,16 +1219,41 @@ impl Wire for Speech {
     fn encode(
         &self,
         request: crate::audio_generation::AudioGenerationRequest,
-        _mode: Mode,
+        mode: Mode,
     ) -> Result<Encoded, EncodeError> {
         let mut additional_params = request.additional_params;
+        if !matches!(self.provider.dialect.quirks.speech_body, SpeechBody::OpenAi) {
+            if request.format.is_some() {
+                return Err(EncodeError::request(format!(
+                    "{} audio generation does not support typed `format`; pass provider-specific options via `additional_params`",
+                    self.provider.dialect.name
+                )));
+            }
+            if request.instructions.is_some() {
+                return Err(EncodeError::request(format!(
+                    "{} audio generation does not support `instructions`",
+                    self.provider.dialect.name
+                )));
+            }
+        }
         let mut body = match self.provider.dialect.quirks.speech_body {
-            SpeechBody::OpenAi => serde_json::json!({
-                "model": self.model,
-                "input": request.text,
-                "voice": request.voice,
-                "speed": request.speed,
-            }),
+            SpeechBody::OpenAi => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("model".to_owned(), serde_json::json!(self.model));
+                obj.insert("input".to_owned(), serde_json::json!(request.text));
+                obj.insert("voice".to_owned(), serde_json::json!(request.voice));
+                obj.insert("speed".to_owned(), serde_json::json!(request.speed));
+                if let Some(format) = request.format {
+                    obj.insert(
+                        "response_format".to_owned(),
+                        serde_json::json!(format.as_str()),
+                    );
+                }
+                if let Some(instructions) = request.instructions {
+                    obj.insert("instructions".to_owned(), serde_json::json!(instructions));
+                }
+                serde_json::Value::Object(obj)
+            }
             // xAI requires a default voice when the caller leaves it empty.
             SpeechBody::Xai => serde_json::json!({
                 "text": request.text,
@@ -1227,7 +1305,16 @@ impl Wire for Speech {
             self.provider.deployment(&self.model),
             self.provider.speech_api_version(),
         );
-        json_post_to(&self.provider, uri, &body)
+        let mut encoded = json_post_to(&self.provider, uri, &body)?;
+        if mode == Mode::Streaming
+            && matches!(
+                self.provider.dialect.quirks.speech_body,
+                SpeechBody::OpenAi | SpeechBody::Xai
+            )
+        {
+            encoded.framing = crate::wire::Framing::Chunks;
+        }
+        Ok(encoded)
     }
 
     fn decoder(&self) -> Self::Decoder {

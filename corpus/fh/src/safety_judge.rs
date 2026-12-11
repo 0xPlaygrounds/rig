@@ -340,7 +340,7 @@ fn send_to_judge(
         );
         let preamble = format!("{PREAMBLE}\n\nPolicy:\n{}", config.policy);
         let mut ask = CompletionRequest::new(Message::user(prompt)).preamble(preamble);
-        ask.output_schema = Some(schemars::schema_for!(Ruling));
+        ask.output_schema = Some(schemars::schema_for!(Ruling).into());
         let mut judge = commands.spawn((
             Name::new("waiting for the safety judge"),
             Judging { call, shown },

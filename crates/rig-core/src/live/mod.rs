@@ -1,0 +1,1092 @@
+//! The vocabulary of a live voice session: what an app asks ([`LiveInput`],
+//! split into high-frequency [`LiveMedia`] and receipt-correlated
+//! [`LiveControl`]) and is told ([`LiveEvent`]), audio as chunks placed in the
+//! reply they belong to, and the setup every provider's machine reads. A
+//! provider's machine on a wire that carries audio in its events is a [`Voice`]:
+//! an app written against these types runs on any of them. This module names no
+//! provider.
+//!
+//! A machine is a pure [`Machine`]: a [`LinkSession`]
+//! runs it on a link. A [`LiveWire`] says where the audio travels:
+//! [`LiveSocket`] is one WebSocket with audio inside the events,
+//! [`LiveChannel`] a channel of events beside media tracks, and
+//! [`LiveSideband`] a second socket attached to a session whose audio is on
+//! another connection. On a channel the app reads the track itself and
+//! hands each decoded frame to the machine as [`LiveMedia::Track`]. A
+//! track names no reply, so a machine places a frame by a rule of its own,
+//! which its documentation states: by what the events said before the
+//! frame was handed over, or by the frame's sound. A frame it places in no
+//! reply is held back. Nothing orders the events and the track: a frame
+//! still on its way when the next reply begins may be placed in that one,
+//! so stop the lane the track is read on when a reply is cut.
+//!
+//! A request made before [`LiveEvent::Ready`] is refused with
+//! [`LiveError::NotReady`], so that the setup is the first frame a machine
+//! sends. Two are not refused then: [`LiveControl::Close`] is carried out,
+//! on the link, and on a wire whose audio is on a track a
+//! [`LiveMedia::Track`] frame is taken and placed in no reply. On any
+//! other wire that frame is refused like the rest.
+//!
+//! ```
+//! use rig_core::live::{AudioFormat, LiveControl};
+//!
+//! let format = AudioFormat::PCM_24K;
+//! let played = format.duration(4_800);
+//! assert_eq!(played.as_millis(), 100);
+//! let cut = LiveControl::Cut { reply: 1, played };
+//! # drop(cut);
+//! ```
+
+use std::ops::ControlFlow;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::completion::ToolDefinition;
+use crate::decision::DecisionResponse;
+use crate::driver::Transport;
+use crate::error::ProviderError;
+use crate::http_client::{self, HttpClientExt, MultipartForm, NoBody, Request, RequestBody};
+use crate::link::{Close, Lane, Ordered, Protocol};
+use crate::session::{DialOf, LinkSession, Machine, Turn, Tx};
+
+/// The lanes of a live session. Frames of one lane keep their order. A
+/// frame of [`Control`](Self::Control) that is ready goes before queued
+/// microphone audio, but not before what the link already took.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum LiveLane {
+    /// Setup, cuts, tool results, text.
+    Control,
+    /// The microphone, and a request that must follow it in order, which
+    /// waits behind it.
+    Audio,
+}
+
+impl Lane for LiveLane {
+    const MAIN: Self = Self::Control;
+}
+
+/// Where a wire's audio travels.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AudioRoute {
+    /// Inside the events.
+    Events,
+    /// On media tracks beside the events: the app reads and writes them.
+    Track,
+    /// On another connection: this wire observes and steers.
+    Elsewhere,
+}
+
+/// A wire that carries a live provider's JSON events as text.
+pub trait LiveWire: Protocol<Up = String, Down = String, Lane = LiveLane, Mode = Ordered> {
+    /// Where the audio of a session on this wire travels.
+    const AUDIO: AudioRoute;
+}
+
+/// The events on a channel that has media tracks beside it, such as the
+/// data channel of a peer connection. It has no dial: its opening is the
+/// connection's.
+pub struct LiveChannel;
+
+/// A socket attached to a session that another connection carries. Its
+/// dial is the handshake request.
+pub struct LiveSideband;
+
+impl Protocol for LiveChannel {
+    type Dial = std::convert::Infallible;
+    type Up = String;
+    type Down = String;
+    type Lane = LiveLane;
+    type Mode = Ordered;
+
+    fn size(frame: &String) -> usize {
+        frame.len()
+    }
+}
+
+impl Protocol for LiveSideband {
+    type Dial = Request<NoBody>;
+    type Up = String;
+    type Down = String;
+    type Lane = LiveLane;
+    type Mode = Ordered;
+
+    fn size(frame: &String) -> usize {
+        frame.len()
+    }
+}
+
+impl LiveWire for LiveChannel {
+    const AUDIO: AudioRoute = AudioRoute::Track;
+}
+
+impl LiveWire for LiveSideband {
+    const AUDIO: AudioRoute = AudioRoute::Elsewhere;
+}
+
+/// The answer to a session description offered to a provider. Its `Debug`
+/// shows the id and not the description, which holds credentials.
+#[derive(Clone)]
+pub struct Answer {
+    /// The SDP answer.
+    pub sdp: String,
+    /// The id the answering side gave the connection, if it gave one.
+    pub id: Option<String>,
+}
+
+impl std::fmt::Debug for Answer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let answer = &mut f.debug_struct("Answer");
+        answer.field("id", &self.id).finish_non_exhaustive()
+    }
+}
+
+/// How a provider reads the answer in the headers and the body of a reply.
+type ReadAnswer = fn(&http::HeaderMap, &[u8]) -> Result<Answer, ProviderError>;
+
+enum Offered {
+    Form(Request<MultipartForm>),
+    Json(Request<Bytes>),
+}
+
+/// A session description offered to a provider, as the request that
+/// carries it: a provider's configuration builds one, and [`Offer::post`]
+/// sends it.
+pub struct Offer {
+    request: Offered,
+    read: ReadAnswer,
+}
+
+impl Offer {
+    /// An offer posted as a multipart form.
+    pub(crate) fn form(request: Request<MultipartForm>, read: ReadAnswer) -> Self {
+        let request = Offered::Form(request);
+        Self { request, read }
+    }
+
+    /// An offer posted as a JSON body.
+    pub(crate) fn json(request: Request<Bytes>, read: ReadAnswer) -> Self {
+        let request = Offered::Json(request);
+        Self { request, read }
+    }
+
+    /// Post the offer through `http` and read the answer.
+    ///
+    /// # Errors
+    ///
+    /// The provider's refusal, with its status and body, the transport's
+    /// error, or a reply that holds no answer.
+    pub async fn post<H: HttpClientExt>(self, http: &H) -> Result<Answer, ProviderError> {
+        let request = match self.request {
+            Offered::Form(request) => request.map(RequestBody::Multipart),
+            Offered::Json(request) => request.map(RequestBody::Bytes),
+        };
+        let sent = async {
+            let response = http_client::reject_non_success(http.send(request).await?).await?;
+            let (reply, body) = response.into_parts();
+            Ok::<_, http_client::Error>((reply, http_client::read_all(body).await?))
+        };
+        let (reply, body) = sent.await.map_err(ProviderError::from_transport_error)?;
+        let answer = (self.read)(&reply.headers, &body)?;
+        let blank = "an offer's reply holds no answer";
+        if answer.sdp.trim().is_empty() {
+            return Err(ProviderError::Response(blank.into()));
+        }
+        Ok(answer)
+    }
+}
+
+/// Opaque HTTP request body whose [`std::fmt::Debug`] never prints its bytes.
+///
+/// Used by live control-plane builders whose JSON payloads can carry SIP
+/// credentials or session instructions so formatting the surrounding
+/// [`http::Request`] cannot leak secrets into logs.
+#[derive(Clone, Eq, PartialEq)]
+pub struct RedactedBytes(Bytes);
+
+impl RedactedBytes {
+    /// Wrap raw body bytes with redacted `Debug` formatting.
+    #[must_use]
+    pub fn new(bytes: Bytes) -> Self {
+        Self(bytes)
+    }
+
+    /// Borrow the underlying bytes explicitly (for transport handoff or tests).
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Consume the wrapper and recover the underlying [`Bytes`].
+    #[must_use]
+    pub fn into_bytes(self) -> Bytes {
+        self.0
+    }
+
+    /// Byte length of the wrapped payload.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether the wrapped payload is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for RedactedBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<redacted {} bytes>", self.0.len())
+    }
+}
+
+/// Content-free error returned by single-attempt live HTTP control-plane calls.
+///
+/// Neither `Debug` nor `Display` ever carries response body text, headers, or
+/// credentials—even when the underlying transport rejects a non-success reply
+/// with [`http_client::Error::InvalidStatusCodeWithDetails`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LiveHttpError {
+    /// Transport surfaced a non-success HTTP status directly (body scrubbed).
+    Http {
+        /// HTTP status code returned by the peer.
+        status: http::StatusCode,
+    },
+    /// Transport failure before a complete HTTP reply was received.
+    Transport {
+        /// Whether the transport classified the failure as transient.
+        retryable: bool,
+    },
+}
+
+impl std::fmt::Display for LiveHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http { status } => write!(f, "live HTTP request rejected ({status})"),
+            Self::Transport { retryable: true } => {
+                f.write_str("live HTTP transport failure (retryable)")
+            }
+            Self::Transport { retryable: false } => f.write_str("live HTTP transport failure"),
+        }
+    }
+}
+
+impl std::error::Error for LiveHttpError {}
+
+fn map_live_http_error(err: http_client::Error) -> LiveHttpError {
+    match err {
+        http_client::Error::InvalidStatusCodeWithDetails { status, .. } => {
+            LiveHttpError::Http { status }
+        }
+        http_client::Error::Transient(_) | http_client::Error::StreamEnded => {
+            LiveHttpError::Transport { retryable: true }
+        }
+        http_client::Error::Protocol(_)
+        | http_client::Error::InvalidContentType(_)
+        | http_client::Error::Permanent(_)
+        | _ => LiveHttpError::Transport { retryable: false },
+    }
+}
+
+/// Send one `Request<RedactedBytes>` at most once through `http` without
+/// following redirects or retrying, returning its raw HTTP status and body.
+///
+/// Control-plane operations (such as SIP call creation or transfer) are not
+/// safe to retry or redirect automatically, so this helper enforces
+/// [`http_client::NoRedirects`] on the outgoing request, executes one attempt,
+/// and scrubs any transport-level error body into [`LiveHttpError`].
+pub async fn send_bytes_once<H: HttpClientExt>(
+    http: &H,
+    request: Request<RedactedBytes>,
+) -> Result<(http::StatusCode, Bytes), LiveHttpError> {
+    execute_once(http, request.map(|b| RequestBody::Bytes(b.into_bytes()))).await
+}
+
+/// Send one `Request<NoBody>` at most once through `http` without following
+/// redirects or retrying, returning its raw HTTP status and body.
+pub async fn send_empty_once<H: HttpClientExt>(
+    http: &H,
+    request: Request<NoBody>,
+) -> Result<(http::StatusCode, Bytes), LiveHttpError> {
+    execute_once(http, request.map(|NoBody| RequestBody::Bytes(Bytes::new()))).await
+}
+
+async fn execute_once<H: HttpClientExt>(
+    http: &H,
+    mut request: Request<RequestBody>,
+) -> Result<(http::StatusCode, Bytes), LiveHttpError> {
+    request.extensions_mut().insert(http_client::NoRedirects);
+    let response = http.send(request).await.map_err(map_live_http_error)?;
+    let (parts, body) = response.into_parts();
+    let bytes = http_client::read_all(body)
+        .await
+        .map_err(map_live_http_error)?;
+    Ok((parts.status, bytes))
+}
+
+/// The events on one WebSocket, with audio inside them. Its dial is the
+/// handshake request.
+pub struct LiveSocket;
+
+impl Protocol for LiveSocket {
+    type Dial = Request<NoBody>;
+    type Up = String;
+    type Down = String;
+    type Lane = LiveLane;
+    type Mode = Ordered;
+
+    fn size(frame: &String) -> usize {
+        frame.len()
+    }
+}
+
+impl LiveWire for LiveSocket {
+    const AUDIO: AudioRoute = AudioRoute::Events;
+}
+
+/// One chunk of a reply's audio.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioChunk {
+    /// The reply it belongs to.
+    pub reply: u64,
+    /// Where it starts in that reply's audio.
+    pub at: Duration,
+    /// Its format.
+    pub format: AudioFormat,
+    /// The samples.
+    pub data: Bytes,
+}
+
+/// What a session is set up with. Each machine puts each field where its
+/// provider reads it.
+#[derive(Clone, Debug, Default)]
+pub struct LiveSetup {
+    /// The model, where the setup names it. A provider whose dial names
+    /// the model does not read this.
+    pub model: String,
+    /// The instructions.
+    pub instructions: String,
+    /// The voice, or the provider's default.
+    pub voice: Option<VoiceId>,
+    /// The tools the model may call. A provider that takes no tool list is
+    /// told only that there are tools, and its call names none.
+    pub tools: Vec<ToolDefinition>,
+    /// Where the model sends work it does not answer directly.
+    pub delegation: Delegation,
+    /// Retained conversation the session starts with, asking for no reply.
+    pub history: Vec<HistoryItem>,
+    /// Client data-channel event permissions for a browser-direct WebRTC
+    /// session.
+    pub client: Option<ClientPermissions>,
+    /// Whether the provider may store/record the session. GPT Live writes
+    /// `false` when `None`, so recording is always opt-in.
+    pub store: Option<bool>,
+    /// Optional provider session-resumption handle (such as a handle emitted
+    /// by [`LiveEvent::Resumable`]). Providers that do not support resumption
+    /// refuse a non-`None` value during setup validation.
+    pub resume: Option<String>,
+    /// A JSON object of provider fields merged over the setup the machine
+    /// builds, such as a setting this type has no field for.
+    pub extra: Option<Value>,
+}
+
+/// One tool call inside a batched [`LiveEvent::ToolCallBatch`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiveToolCall {
+    /// The call's id, handed back in [`LiveControl::ToolResult`].
+    pub call: String,
+    /// The tool's name.
+    pub name: String,
+    /// The arguments, as JSON text.
+    pub arguments: String,
+}
+
+/// Identifier of a provider delegation or tool call within a live session.
+pub type DelegationId = String;
+
+/// High-frequency media input handed to a live session without a [`CommandId`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum LiveMedia {
+    /// Microphone samples in the machine's configured input [`AudioFormat`].
+    Audio(Bytes),
+    /// A frame read from the wire's media track, decoded to the format the
+    /// machine was built with. The machine places it in a reply by its own
+    /// rule, or holds it back. Only a wire whose audio is on a track takes it.
+    Track(Bytes),
+    /// Caller speech activity mark from a [`SpeechDetector`] or application.
+    Activity(Activity),
+    /// The microphone's audio ended for now. A machine whose provider
+    /// decides the turns alone sends nothing for it.
+    EndOfSpeech,
+}
+
+/// Control command sent to a live session and correlated by [`CommandId`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum LiveControl {
+    /// Text from the person. A provider that takes none answers it with
+    /// [`LiveEvent::Error`] or [`LiveEvent::Refused`].
+    Text(String),
+    /// Stop the reply: no more of its audio is emitted and no new tool call
+    /// of it is announced. The calls it made wait for no result if it has
+    /// not ended. A cut after the reply's end changes none of its calls: one
+    /// that end left waiting still waits, and one it retired takes no result.
+    /// Each machine says which ends retire a reply's calls. A transcript
+    /// that comes for it before its end is still told. Where the
+    /// audio is in the events and the provider keeps what was said, that is
+    /// cut at `played`, or at the end of the audio that came if that is
+    /// sooner. Where the audio is on a track `played` is not sent: a
+    /// provider that paces the track cuts its own record. A second cut of a
+    /// reply does nothing.
+    Cut {
+        /// The reply.
+        reply: u64,
+        /// How much of its audio the person heard.
+        played: Duration,
+    },
+    /// The result of a tool call that waits for one. The machine sends it
+    /// when the provider can take it: at once, or once the reply that made
+    /// the call has ended.
+    ToolResult {
+        /// The call, as [`LiveEvent::ToolCall`] named it.
+        call: String,
+        /// The result.
+        output: String,
+    },
+    /// Append retained conversation history mid-session. Refused with
+    /// [`LiveError::Unsupported`] on providers whose
+    /// [`LiveCapabilities::history_mid_session`] is `false` (such as GPT Live).
+    AppendHistory(Vec<HistoryItem>),
+    /// Append text to one of the voice's context channels (standing
+    /// instructions, private thinking facts, or delegation commentary).
+    Context {
+        /// Target context channel.
+        channel: ContextChannel,
+        /// Text to append.
+        text: String,
+        /// Optional delegation id this append responds to (`None` sends
+        /// explicit `null` for commentary on GPT Live).
+        about: Option<DelegationId>,
+    },
+    /// Add a typed context item for future native decisions without starting a
+    /// decision or asking the voice to speak.
+    AddDecisionItem(DecisionItem),
+    /// Remove a previously added decision context item by id.
+    RemoveDecisionItem(DecisionItemId),
+    /// Mute (`true`) or unmute (`false`) provider processing of incoming audio.
+    Mute(bool),
+    /// Patch resolved session or backend settings in place.
+    Update(SessionPatch),
+    /// Request a resolved [`SessionSnapshot`] via [`LiveEvent::Described`].
+    Describe,
+    /// Append an input item directly to the Responses backend
+    /// (`response.item.create`, without `delegation_id`).
+    BackendItem(Value),
+    /// Trigger a Responses backend turn (`response.create`) without holding the
+    /// voice's speech.
+    RunBackend,
+    /// Request an in-place language change. Refused with
+    /// [`LiveError::Unsupported`] on providers whose
+    /// [`LiveCapabilities::language_in_place`] is `false` (such as GPT Live).
+    SetLanguage(LanguageTag),
+    /// End the session in order.
+    Close,
+}
+
+/// What an app asks of a live session: either unnumbered media or a
+/// [`CommandId`]-tagged control command.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LiveInput {
+    /// High-frequency microphone, track, or turn-end media input.
+    Media(LiveMedia),
+    /// Control command correlated by [`CommandId`].
+    Control(CommandId, LiveControl),
+}
+
+impl From<LiveMedia> for LiveInput {
+    fn from(media: LiveMedia) -> Self {
+        Self::Media(media)
+    }
+}
+
+/// How a reply ended.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReplyStatus {
+    /// It ended and was not cut before that. Where the provider marks no
+    /// end, the machine takes its silence for one.
+    Completed,
+    /// It was cut before its end: by a [`LiveControl::Cut`], or by the
+    /// provider, as when the person spoke.
+    Cut,
+    /// Any other end, in the provider's word.
+    Other(String),
+}
+
+/// What an app is told by a live session.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LiveEvent {
+    /// The session is set up: audio and requests may be sent.
+    Ready {
+        /// The provider's id of the session, where it has one.
+        session: Option<String>,
+        /// The model: as the provider named it, or as the setup did where
+        /// the provider names none.
+        model: String,
+    },
+    /// The provider reported the person speaking. Some providers report it
+    /// only when it interrupts a reply, and some never.
+    PersonStarted,
+    /// The provider heard the person stop.
+    PersonStopped,
+    /// What the provider heard the person say, in pieces.
+    Heard(String),
+    /// A reply began.
+    ReplyStarted {
+        /// Its number in this session, from 1.
+        reply: u64,
+    },
+    /// Audio of a reply. None is emitted for a reply after it was cut or ended.
+    Audio(AudioChunk),
+    /// What a reply says, as text, in pieces. A cut does not stop them: a
+    /// piece that comes for a cut reply before its end is told.
+    Said {
+        /// The reply.
+        reply: u64,
+        /// The text.
+        text: String,
+    },
+    /// The model calls a tool. Answer with [`LiveControl::ToolResult`]. A
+    /// call is announced once, and none for a reply that was cut or ended.
+    ToolCall {
+        /// The reply that made the call: one that began before this event.
+        reply: u64,
+        /// The call's id.
+        call: String,
+        /// The tool, empty where the provider names none.
+        name: String,
+        /// Its arguments as JSON text, empty where the provider gives none.
+        arguments: String,
+    },
+    /// A reply ended.
+    ReplyEnded {
+        /// The reply.
+        reply: u64,
+        /// How.
+        status: ReplyStatus,
+        /// What boundary closed the reply.
+        why: ReplyEndReason,
+    },
+    /// Queued input audio reached a [`InputTrack::backlog_report`] threshold
+    /// (or one of its doublings).
+    InputBacklog {
+        /// Duration of audio currently queued on the input track.
+        queued: Duration,
+    },
+    /// One assembled caller utterance closed by [`Utterances`].
+    PersonSaid {
+        /// Joined spoken words of the utterance.
+        text: String,
+        /// Why the utterance closed.
+        why: UtteranceClose,
+    },
+    /// The provider cut what it keeps of the reply at `played`: where this
+    /// side asked on a wire with audio in its events, where the provider
+    /// had played to on a track.
+    Truncated {
+        /// The reply.
+        reply: u64,
+        /// Where it was cut.
+        played: Duration,
+    },
+    /// The reply was cut on this side only: the provider takes no cut, or
+    /// keeps none of its audio past what was heard.
+    NotTruncated {
+        /// The reply.
+        reply: u64,
+    },
+    /// The provider acknowledged a control command correlated by `command`.
+    Accepted {
+        /// The command that was accepted.
+        command: CommandId,
+        /// Provider event id and optional audio offsets.
+        receipt: Receipt,
+    },
+    /// The provider or local admission refused a specific control command.
+    Refused {
+        /// The command that was refused.
+        command: CommandId,
+        /// Why it was refused.
+        error: LiveError,
+    },
+    /// The provider delegated work to a client, Decisions model, or Responses
+    /// backend.
+    Delegated {
+        /// Provider delegation identifier.
+        delegation: DelegationId,
+        /// Delegation target mode.
+        target: DelegationTarget,
+        /// Reply in progress when the delegation was created, if any.
+        reply: Option<u64>,
+        /// Associated backend response identifier, when reported.
+        response: Option<String>,
+    },
+    /// A native Decisions evaluation completed inside the live session.
+    Decided {
+        /// Delegation that started this decision, or `None` when triggered
+        /// automatically by the provider.
+        delegation: Option<DelegationId>,
+        /// Trigger identifier when provider-initiated.
+        trigger: Option<String>,
+        /// Transcript source when provider-initiated.
+        source: Option<DecisionSource>,
+        /// Decoded decision response (shared with [`crate::decision::Decide`]).
+        decision: DecisionResponse,
+    },
+    /// A pending delegation or native decision failed.
+    DecisionFailed {
+        /// The delegation id, when known.
+        delegation: Option<DelegationId>,
+        /// Why it failed.
+        error: LiveError,
+    },
+    /// A decision context item was added by [`LiveControl::AddDecisionItem`].
+    DecisionItemAdded {
+        /// Correlated command id.
+        command: CommandId,
+        /// Provider-assigned item id, when included in the receipt.
+        item: Option<DecisionItemId>,
+    },
+    /// A decision context item was removed by [`LiveControl::RemoveDecisionItem`].
+    DecisionItemRemoved {
+        /// Correlated command id.
+        command: CommandId,
+        /// Removed item id.
+        item: DecisionItemId,
+    },
+    /// Cumulative live session token usage and optional context-window fill.
+    Usage {
+        /// Cumulative token counters (`None` when omitted by the provider).
+        usage: LiveUsage,
+        /// Context window fill ratio, when reported.
+        context: Option<ContextFill>,
+    },
+    /// Input audio mute state changed after [`LiveControl::Mute`].
+    Muted(bool),
+    /// Resolved session configuration snapshot (from [`LiveControl::Describe`],
+    /// [`LiveControl::Update`], or a final close receipt).
+    Described(SessionSnapshot),
+    /// A Responses backend event received inside a live session
+    /// (`response.event`).
+    Backend {
+        /// Associated delegation id, when reported.
+        delegation: Option<DelegationId>,
+        /// Associated backend response id, when reported.
+        response: Option<String>,
+        /// Decoded Responses stream event.
+        event: BackendEvent,
+    },
+    /// Decoded telephony/transport event (`transport.*`).
+    Transport(TransportEvent),
+    /// Informational notification from the provider (`info`).
+    Info {
+        /// Provider info code, when reported.
+        code: Option<String>,
+        /// Informational message.
+        message: String,
+    },
+    /// A batched tool-call message containing multiple calls in wire order.
+    ToolCallBatch {
+        /// The reply that made these calls.
+        reply: u64,
+        /// Calls in the exact order sent by the provider.
+        calls: Vec<LiveToolCall>,
+    },
+    /// The provider issued a session-resumption handle usable in
+    /// [`LiveSetup::resume`].
+    Resumable {
+        /// Opaque resumption handle.
+        handle: String,
+    },
+    /// The provider warned that the live connection will soon close (`goAway`).
+    GoAway {
+        /// Remaining time reported before disconnect, when provided.
+        time_left: Option<Duration>,
+    },
+    /// An unrecognized JSON object frame received on the wire (emitted only
+    /// when [`LiveOptions::raw_events`] is enabled).
+    Raw(RawFrame),
+    /// The provider ended the session in order, for this reason.
+    Ended(String),
+    /// Something was refused. The session goes on unless the error ends it or
+    /// the link ends.
+    Error(LiveError),
+}
+
+/// Why a request of a live session was not carried out, or why the provider closed it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LiveError {
+    /// The provider's error event, in its words.
+    #[error("the provider refused a request: {message} (code {code:?})")]
+    Provider {
+        /// Its code, when it gave one.
+        code: Option<String>,
+        /// Its message.
+        message: String,
+        /// The parameter named by the provider, when it gave one.
+        param: Option<String>,
+        /// The correlated command id, when the error named one.
+        command: Option<CommandId>,
+        /// Whether the session survives this refusal or ends.
+        class: ErrorClass,
+    },
+    /// The provider closed the link with a status other than a normal end.
+    #[error("the provider closed the session: {code} {reason}")]
+    Closed {
+        /// The close code.
+        code: u64,
+        /// The close reason.
+        reason: String,
+    },
+    /// A tool result for a call that is not waiting for one: it was never
+    /// announced, was answered or taken back, its reply was cut before it
+    /// ended, or its reply ended in a way that retires its calls on that machine.
+    #[error("no tool call `{0}` is waiting for a result")]
+    UnknownCall(String),
+    /// A cut of a reply that never began or is no longer kept.
+    #[error("no reply {0} is kept")]
+    UnknownReply(u64),
+    /// A request made before [`LiveEvent::Ready`], other than a close or a
+    /// frame of a wire's track. It was not carried out.
+    #[error("the session is not ready")]
+    NotReady,
+    /// The request cannot be made on this wire or of this provider.
+    #[error("{0}")]
+    Unsupported(&'static str),
+    /// A receipted command received no acknowledgment before [`LiveOptions::receipt_deadline`].
+    #[error("command {command} timed out waiting for a receipt")]
+    ReceiptTimedOut {
+        /// The command whose receipt did not arrive in time.
+        command: CommandId,
+    },
+    /// Too many unacknowledged commands are already in flight.
+    #[error("too many pending commands waiting for receipts (limit {limit})")]
+    TooManyPendingCommands {
+        /// Maximum number of pending receipted commands allowed at once.
+        limit: usize,
+    },
+    /// A context append exceeded the provider's size or token limit.
+    #[error("command {command} exceeded provider size limit")]
+    TooLong {
+        /// Correlated command id of the refused append.
+        command: CommandId,
+        /// Provider limit parsed from the refusal, when available.
+        limit: Option<u32>,
+    },
+}
+
+/// Common contract of every live voice machine across all wire topologies
+/// ([`LiveSocket`], [`LiveChannel`], [`LiveSideband`]).
+pub trait LiveMachine: Machine<Command = LiveInput, Event = LiveEvent, Link: LiveWire> {
+    /// Allocate the next monotonic [`CommandId`] for a control command.
+    fn next_command_id(&self) -> CommandId;
+
+    /// Wire `client_event_id` prefix used by this machine to prevent collisions
+    /// across connections attached to one session.
+    fn command_id_prefix(&self) -> &'static str;
+
+    /// Capabilities declared by this machine.
+    fn capabilities(&self) -> LiveCapabilities;
+
+    /// Validate this machine's initial setup before opening a transport
+    /// connection.
+    ///
+    /// # Errors
+    /// Returns [`SetupError`] naming the offending field when the setup cannot
+    /// be sent to the provider.
+    fn validate_setup(&self) -> Result<(), SetupError> {
+        Ok(())
+    }
+}
+
+/// A provider's live machine on a wire with audio in its events: any of
+/// them runs an app written against [`LiveInput`] and [`LiveEvent`].
+pub trait Voice: LiveMachine {
+    /// Validate `setup` for this provider before dialing.
+    ///
+    /// # Errors
+    /// Returns [`SetupError`] naming the offending field and value.
+    fn validate(setup: &LiveSetup) -> Result<(), SetupError>;
+    /// The format of the microphone audio this session takes.
+    fn input_format(&self) -> AudioFormat;
+    /// The format of the reply audio this session emits.
+    fn output_format(&self) -> AudioFormat;
+}
+
+impl<M: LiveMachine> LinkSession<M> {
+    /// Validate `machine`'s setup before opening a transport connection.
+    ///
+    /// Unlike [`LinkSession::open`], this refuses an invalid setup before
+    /// touching `edge`, so no socket or HTTP request is dialed.
+    ///
+    /// # Errors
+    /// Returns [`SetupError`] when [`LiveMachine::validate_setup`] rejects the
+    /// setup.
+    pub fn open_validated<T: Transport<M::Link>>(
+        machine: M,
+        edge: &T,
+        dial: DialOf<M>,
+    ) -> Result<Self, SetupError> {
+        machine.validate_setup()?;
+        Ok(Self::open(machine, edge, dial))
+    }
+
+    /// Step the live machine with a control command, assigning a fresh
+    /// [`CommandId`] and returning it when the session remains open.
+    pub fn control(
+        &mut self,
+        now: Duration,
+        control: LiveControl,
+    ) -> Result<ControlFlow<(), CommandId>, ProviderError> {
+        let id = self.machine.next_command_id();
+        match self.command(now, LiveInput::Control(id, control))? {
+            ControlFlow::Continue(()) => Ok(ControlFlow::Continue(id)),
+            ControlFlow::Break(()) => Ok(ControlFlow::Break(())),
+        }
+    }
+
+    /// Step the live machine with high-frequency media input (no [`CommandId`]).
+    pub fn media(&mut self, now: Duration, media: LiveMedia) -> Turn {
+        self.command(now, LiveInput::Media(media))
+    }
+
+    /// Install a [`LinkObserver`] with default [`ObserverOptions`] (`observe_audio: false`).
+    /// Handshake headers and credentials never reach the observer.
+    #[must_use]
+    pub fn with_observer(self, observer: Arc<dyn LinkObserver>) -> Self {
+        self.with_observer_options(observer, ObserverOptions::default())
+    }
+
+    /// Install a [`LinkObserver`] with explicit [`ObserverOptions`].
+    #[must_use]
+    pub fn with_observer_options(
+        self,
+        observer: Arc<dyn LinkObserver>,
+        options: ObserverOptions,
+    ) -> Self {
+        let prefix = self.machine.command_id_prefix();
+        self.with_tap(Box::new(LiveTap::new(observer, options, prefix)))
+    }
+}
+
+mod audio;
+mod control;
+mod json;
+mod observer;
+mod replies;
+mod setup;
+mod track;
+mod transcript;
+mod utterance;
+
+pub use crate::session::LinkHealth;
+pub use audio::{AudioFormat, SilenceLevel};
+pub use control::{
+    BackendEvent, CommandId, ContextFill, DEFAULT_CLOSE_WAIT, DecisionItem, DecisionItemId,
+    DecisionItemPart, DecisionItemRole, DecisionSource, DelegationTarget, ErrorClass, ErrorMatch,
+    ErrorPolicy, LanguageTag, LiveOptions, LiveUsage, MAX_PENDING_RECEIPTS, Patch, RawFrame,
+    Receipt, SessionPatch, SessionSnapshot, TransportEvent, split_at_lines,
+};
+pub use observer::{LinkObservation, LinkObserver, ObserverOptions, StartupOutcome, StartupPhase};
+pub use replies::{ReplyBoundary, ReplyEndReason};
+pub use setup::{
+    ClientPermissions, ContextChannel, CutSupport, Delegation, DelegationKind, HistoryItem,
+    LiveCapabilities, LiveLimits, OutputTokens, Permissions, ResponsesBackend, SetupError, VoiceId,
+};
+pub use track::{DEFAULT_INPUT_TRACK_CAPACITY_BYTES, InputTrack, MIC_STALE, Pacing, TrackAt};
+pub use transcript::{FilteredFragment, TranscriptFilter, filter_fragment};
+pub use utterance::{
+    Activity, ActivityBatch, CaptionAdmission, SpeechDetector, UtteranceClose, Utterances,
+};
+
+pub(crate) use control::{CommandIds, Receipts};
+pub(crate) use json::{InlineList, OptBool, OptObj, OptStr, OptU64, parse_object};
+use observer::LiveTap;
+#[cfg(test)]
+use replies::{CALLS, KEPT};
+pub(crate) use replies::{Replies, contains_token};
+pub(crate) use setup::{validate_extra_object, validate_named_voice, validate_tool_object_schema};
+pub(crate) use track::InputTrackState;
+pub(crate) use utterance::UtteranceTracker;
+
+/// `built` with the setup's extra fields merged over it, object by object.
+pub(crate) fn merged(mut built: Value, extra: Option<Value>) -> Value {
+    if let (Value::Object(lower), Some(Value::Object(upper))) = (&mut built, extra) {
+        crate::json_utils::deep_merge(lower, upper);
+    }
+    built
+}
+
+/// Audio out of a base64 field.
+pub(crate) fn decode(field: &str) -> Result<Bytes, ProviderError> {
+    let decoded = STANDARD.decode(field);
+    let decoded =
+        decoded.map_err(|_| ProviderError::Response("live audio that is not base64".into()))?;
+    Ok(decoded.into())
+}
+
+/// Audio as a base64 field.
+#[cfg(test)]
+pub(crate) fn encode(audio: &[u8]) -> String {
+    STANDARD.encode(audio)
+}
+
+/// Builds a JSON frame wrapping base64-encoded `samples` between literal JSON
+/// `prefix` and `suffix` in a single exact-capacity allocation. Base64 uses
+/// only ASCII `[A-Za-z0-9+/=]`, which requires no JSON escaping.
+pub(crate) fn encode_audio_frame(prefix: &str, samples: &[u8], suffix: &str) -> String {
+    let b64_len = base64::encoded_len(samples.len(), true).unwrap_or(0);
+    let mut out = String::with_capacity(
+        prefix
+            .len()
+            .saturating_add(b64_len)
+            .saturating_add(suffix.len()),
+    );
+    out.push_str(prefix);
+    STANDARD.encode_string(samples, &mut out);
+    out.push_str(suffix);
+    out
+}
+
+/// The string at `pointer` of `event`, or `""`.
+pub(crate) fn text<'a>(event: &'a Value, pointer: &str) -> &'a str {
+    event
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+/// Whether a session whose audio is on `route` takes `input` now. The
+/// setup is the first frame, so before the session is `ready` only a close
+/// and a frame of the wire's own track are taken.
+pub(crate) fn admit(route: AudioRoute, ready: bool, input: &LiveInput) -> Result<(), LiveError> {
+    use AudioRoute::{Elsewhere, Events, Track};
+    use LiveControl::{
+        AddDecisionItem, AppendHistory, BackendItem, Close, Context, Cut, Describe, Mute,
+        RemoveDecisionItem, RunBackend, SetLanguage, Text, ToolResult, Update,
+    };
+    use LiveInput::{Control, Media};
+    use LiveMedia::{Audio, EndOfSpeech};
+    let why = match (ready, route, input) {
+        (_, _, Control(_, Close | AppendHistory(_)) | Media(LiveMedia::Activity(_)))
+        | (_, Track, Media(LiveMedia::Track(_))) => return Ok(()),
+        (
+            false,
+            _,
+            Media(Audio(_) | EndOfSpeech)
+            | Control(
+                _,
+                Text(_)
+                | Cut { .. }
+                | ToolResult { .. }
+                | Context { .. }
+                | AddDecisionItem(_)
+                | RemoveDecisionItem(_)
+                | Mute(_)
+                | Update(_)
+                | Describe
+                | BackendItem(_)
+                | RunBackend
+                | SetLanguage(_),
+            ),
+        )
+        | (false, Events | Elsewhere, Media(LiveMedia::Track(_))) => {
+            return Err(LiveError::NotReady);
+        }
+        (
+            true,
+            _,
+            Control(
+                _,
+                Text(_)
+                | ToolResult { .. }
+                | Context { .. }
+                | AddDecisionItem(_)
+                | RemoveDecisionItem(_)
+                | Mute(_)
+                | Update(_)
+                | Describe
+                | BackendItem(_)
+                | RunBackend
+                | SetLanguage(_),
+            ),
+        )
+        | (true, Events, Media(Audio(_)))
+        | (true, Events | Track, Media(EndOfSpeech) | Control(_, Cut { .. })) => return Ok(()),
+        (true, Events | Elsewhere, Media(LiveMedia::Track(_))) => "this wire has no media track",
+        (true, Track, Media(Audio(_))) => "this wire carries the microphone on its media track",
+        (true, Elsewhere, Media(Audio(_) | EndOfSpeech) | Control(_, Cut { .. })) => {
+            "a sideband hears and plays nothing: audio, turns and cuts are the call's"
+        }
+    };
+    Err(LiveError::Unsupported(why))
+}
+
+/// Queue `event` on the control lane.
+pub(crate) fn send<W: LiveWire>(
+    out: &mut Tx<W, LiveEvent>,
+    event: Value,
+) -> Result<(), ProviderError> {
+    out.send(LiveLane::Control, event.to_string())
+}
+
+/// Serialize `event` directly to JSON and queue it on the control lane without
+/// allocating an intermediate `serde_json::Value`.
+pub(crate) fn send_typed<W: LiveWire, T: Serialize>(
+    out: &mut Tx<W, LiveEvent>,
+    event: &T,
+) -> Result<(), ProviderError> {
+    let frame = serde_json::to_string(event).map_err(|error| {
+        ProviderError::Response(format!("live event serialization failed: {error}"))
+    })?;
+    out.send(LiveLane::Control, frame)
+}
+
+/// Queue a pre-serialized microphone audio frame on [`LiveLane::Audio`],
+/// optionally expiring at `stale_until` (or reliably when `None`).
+pub(crate) fn send_mic_frame_until<W: LiveWire>(
+    out: &mut Tx<W, LiveEvent>,
+    stale_until: Option<Duration>,
+    frame: String,
+) -> Result<(), ProviderError> {
+    match stale_until {
+        Some(until) => out.send_until(LiveLane::Audio, frame, until),
+        None => out.send(LiveLane::Audio, frame),
+    }
+}
+
+/// Queue a pre-serialized microphone audio frame until [`MIC_STALE`] from `now`.
+pub(crate) fn send_mic_frame<W: LiveWire>(
+    out: &mut Tx<W, LiveEvent>,
+    now: Duration,
+    frame: String,
+) -> Result<(), ProviderError> {
+    send_mic_frame_until(out, Some(now.saturating_add(MIC_STALE)), frame)
+}
+
+/// The link's close as the end of the session: a status other than a normal
+/// end is told as an error first.
+pub(crate) fn closed<P: Protocol>(close: Option<Close>, out: &mut Tx<P, LiveEvent>) -> Turn {
+    if let Some(Close { code, reason }) = close.filter(|close| close.code != 1000) {
+        out.emit(LiveEvent::Error(LiveError::Closed { code, reason }))?;
+    }
+    Ok(ControlFlow::Break(()))
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

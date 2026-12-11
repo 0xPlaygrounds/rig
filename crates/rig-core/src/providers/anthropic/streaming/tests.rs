@@ -123,6 +123,8 @@ fn test_streaming_tool_build_marks_final_combined_tool() {
             description: "Rig tool".to_string(),
             parameters: json!({"type": "object", "properties": {}}),
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         }])
         .additional_params(json!({
             "tools": [{
@@ -1109,6 +1111,8 @@ fn progress_update_blocks_survive_decoding_and_replay_under_every_display() {
                     description: "Edit a file.".to_owned(),
                     parameters: json!({"type": "object", "properties": {}}),
                     annotations: Default::default(),
+                    strict: None,
+                    provenance: None,
                 }
                 .into(),
             ];
@@ -1583,7 +1587,7 @@ fn cache_lifetime_pricing_does_not_apply_to_gateways() {
     let split = json!({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 100});
     let pricing = crate::catalog::Catalog::builtin()
         .get_vendor("anthropic", CLAUDE_OPUS_5_5)
-        .and_then(|resolved| resolved.spec.pricing);
+        .and_then(|resolved| resolved.spec.pricing.as_ref());
     let usage = crate::completion::Usage::new()
         .input_tokens(104)
         .output_tokens(8)
@@ -1593,6 +1597,115 @@ fn cache_lifetime_pricing_does_not_apply_to_gateways() {
         priced(Quirks::gateway(), written(100, split)),
         pricing.and_then(|pricing| pricing.cost(&usage))
     );
+}
+
+/// Long-context replies bill both uncached input and 5m / 1h cache writes at
+/// the long-context tier's rates (1h writes at 2x the long-context input rate).
+#[test]
+fn anthropic_prices_long_context_cache_lifetimes_at_tier_rates() {
+    let model = "claude-haiku-5-5";
+    let usage = json!({
+        "input_tokens": 50_000,
+        "output_tokens": 10_000,
+        "cache_read_input_tokens": 40_000,
+        "cache_creation_input_tokens": 60_000,
+        "cache_creation": {
+            "ephemeral_5m_input_tokens": 20_000,
+            "ephemeral_1h_input_tokens": 40_000
+        }
+    });
+    // Total input = 50k + 40k + 60k = 150k > 100k threshold:
+    // long-context rates: input=0.5, output=2.5, cache_read=0.05, cache_write=0.625, 1h=1.0
+    let frames = vec![
+        json!({"type": "message_start", "message": {
+            "id": "msg_lc", "type": "message", "role": "assistant",
+            "content": [], "model": model, "stop_reason": null,
+            "usage": usage}}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 10_000}}),
+    ];
+    let Some(cost) = cost_of(Quirks::anthropic(), model, &frames) else {
+        panic!("claude-haiku-5-5 is priced");
+    };
+    assert!(cost.is_complete(), "{cost:?}");
+    let expected_input = 50_000.0 * 0.5 / 1_000_000.0;
+    let expected_output = 10_000.0 * 2.5 / 1_000_000.0;
+    let expected_read = 40_000.0 * 0.05 / 1_000_000.0;
+    let expected_write = (20_000.0 * 0.625 + 40_000.0 * 1.0) / 1_000_000.0;
+    assert!((cost.input.unwrap_or(-1.0) - expected_input).abs() < 1e-12);
+    assert!((cost.output.unwrap_or(-1.0) - expected_output).abs() < 1e-12);
+    assert!((cost.cache_read.unwrap_or(-1.0) - expected_read).abs() < 1e-12);
+    assert!((cost.cache_write.unwrap_or(-1.0) - expected_write).abs() < 1e-12);
+    assert!(
+        (cost.total - (expected_input + expected_output + expected_read + expected_write)).abs()
+            < 1e-12
+    );
+}
+
+/// A negative cache-write rate or sparse long-context bracket missing output
+/// never invents negative charges or borrows base rates on Anthropic TTL pricing.
+#[test]
+fn anthropic_ttl_pricing_rejects_negative_write_rate_and_sparse_long_context() {
+    let model = "claude-custom-ttl";
+    let anthropic = crate::providers::registry::ProviderId::catalog("anthropic").expect("known");
+    let usage = json!({
+        "input_tokens": 50_000,
+        "output_tokens": 10_000,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 60_000,
+        "cache_creation": {
+            "ephemeral_5m_input_tokens": 60_000,
+            "ephemeral_1h_input_tokens": 0
+        }
+    });
+    let frames = [
+        json!({"type": "message_start", "message": {
+            "id": "msg_bad", "type": "message", "role": "assistant",
+            "content": [], "model": model, "stop_reason": null,
+            "usage": usage}}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 10_000}}),
+    ];
+    let decode_cost = |spec: crate::catalog::ModelSpec| -> Option<crate::completion::Cost> {
+        let origin = crate::message::Origin::new(
+            crate::providers::anthropic::wire::MESSAGES_API,
+            "anthropic",
+            model,
+        );
+        let fold = crate::operation::ReplyFold::new(origin)
+            .with_facts(crate::catalog::ModelFacts::new(spec));
+        let wire_frames = frames.iter().map(|json| WireFrame::Text(json.to_string()));
+        let decoded = crate::driver::Reply::new(
+            fold,
+            MessagesDecoder::new(Quirks::anthropic()),
+            Some(document::Message::default()),
+        )
+        .decode(wire_frames, "anthropic", Value::Null);
+        match decoded.outcome {
+            Ok(response) => response.usage.cost,
+            Err(error) => panic!("the reply ends: {error}"),
+        }
+    };
+
+    // Negative cache_write rate leaves cache_write unknown (incomplete), never negative.
+    let neg_spec = crate::catalog::ModelSpec::new(anthropic, model)
+        .with_pricing(crate::catalog::Pricing::new(1.0, 5.0).with_cache_write(-1.0));
+    let neg_cost = decode_cost(neg_spec).expect("other parts still priced");
+    assert_eq!(neg_cost.cache_write, None);
+    assert!(!neg_cost.is_complete());
+
+    // Sparse long-context bracket missing output returns None (does not inherit base output).
+    let sparse_spec = crate::catalog::ModelSpec::new(anthropic, model).with_pricing(
+        crate::catalog::Pricing::new(1.0, 5.0).with_long_context(crate::catalog::LongContext::new(
+            100_000,
+            crate::catalog::Rates {
+                input: Some(2.0),
+                output: None,
+                ..crate::catalog::Rates::default()
+            },
+        )),
+    );
+    assert_eq!(decode_cost(sparse_spec), None);
 }
 
 /// Counts whose sum passes `u64::MAX` fail the reply, without a panic or a

@@ -186,6 +186,8 @@ fn generic_tool(name: &str) -> completion::ToolDefinition {
             "properties": {}
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 
@@ -2216,6 +2218,8 @@ fn adversarial_histories_encode_to_requests_anthropic_takes() {
                     description: "d".into(),
                     parameters: json!({"type": "object", "properties": {}}),
                     annotations: Default::default(),
+                    strict: None,
+                    provenance: None,
                 }
                 .into(),
             ];

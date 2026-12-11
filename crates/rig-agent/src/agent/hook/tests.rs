@@ -31,6 +31,7 @@ fn outcome_event<'a>(
         turn: 1,
         call_id: Some(call_id()),
         context: None,
+        definition: None,
     }
 }
 

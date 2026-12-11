@@ -237,80 +237,9 @@ struct Head<'a> {
 /// The record types that are changes of the conversation.
 const CHANGES: [&str; 5] = ["push", "splice", "halt", "aside", "reset"];
 
-/// Parse an unsigned decimal integer at the start of `bytes`, returning the
-/// value and the remaining slice.
-fn parse_u64_prefix(bytes: &[u8]) -> Option<(u64, &[u8])> {
-    let mut value = 0u64;
-    let mut count = 0usize;
-    for &b in bytes {
-        if !b.is_ascii_digit() {
-            break;
-        }
-        value = value.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
-        count += 1;
-    }
-    if count == 0 || (count > 1 && bytes.first() == Some(&b'0')) {
-        return None;
-    }
-    Some((value, bytes.get(count..)?))
-}
-
-/// Skip an unescaped JSON string literal `"..."` and return the inner bytes
-/// plus the remainder after the closing quote.
-fn take_simple_str(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
-    let rest = bytes.strip_prefix(b"\"")?;
-    for (i, &b) in rest.iter().enumerate() {
-        if b == b'"' {
-            return Some((rest.get(..i)?, rest.get(i + 1..)?));
-        }
-        if b == b'\\' || b < 0x20 {
-            return None;
-        }
-    }
-    None
-}
-
-/// Fast-path parser for the canonical prefix emitted by [`write`]:
-/// `{"seq":<u64>,"n":<u64>,"t":<u64>,["by":...,]"type":"<kind>"[,}]...}`
-/// Avoids scanning multi-kilobyte `entries` payloads during `tally`.
-fn fast_stamp_of(line: &[u8]) -> Option<(Stamp, bool)> {
-    let trimmed = line.trim_ascii_end();
-    if !trimmed.ends_with(b"}") {
-        return None;
-    }
-    let rest = trimmed.strip_prefix(br#"{"seq":"#)?;
-    let (seq, rest) = parse_u64_prefix(rest)?;
-    let rest = rest.strip_prefix(br#","n":"#)?;
-    let (n, rest) = parse_u64_prefix(rest)?;
-    let rest = rest.strip_prefix(br#","t":"#)?;
-    let (t, rest) = parse_u64_prefix(rest)?;
-    let rest = rest.strip_prefix(b",")?;
-    let rest = if let Some(after_by) = rest.strip_prefix(br#""by":"#) {
-        let after_val = if after_by.starts_with(b"\"") {
-            take_simple_str(after_by)?.1
-        } else {
-            let after_plugin = after_by.strip_prefix(br#"{"plugin":"#)?;
-            take_simple_str(after_plugin)?.1.strip_prefix(b"}")?
-        };
-        after_val.strip_prefix(b",")?
-    } else {
-        rest
-    };
-    let rest = rest.strip_prefix(br#""type":"#)?;
-    let (kind_bytes, after_kind) = take_simple_str(rest)?;
-    if !matches!(after_kind.first(), Some(b',' | b'}')) {
-        return None;
-    }
-    let kind = std::str::from_utf8(kind_bytes).ok()?;
-    Some((Stamp { n, seq, t }, CHANGES.contains(&kind)))
-}
-
 /// A line's stamp, and whether it is a change of the conversation, read
 /// without the rest of it.
 pub(crate) fn stamp_of(line: &[u8]) -> Result<(Stamp, bool), String> {
-    if let Some(parsed) = fast_stamp_of(line) {
-        return Ok(parsed);
-    }
     let head: Head<'_> = serde_json::from_slice(line).map_err(|error| error.to_string())?;
     Ok((head.stamp(), CHANGES.contains(&&*head.kind)))
 }

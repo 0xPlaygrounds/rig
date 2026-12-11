@@ -24,7 +24,7 @@ const MODEL: &str = "gpt-live-1";
 const CELL: &str = "gpt_live_webrtc/two_voice_turns_a_cut_and_a_tool_call";
 
 /// The call's track is G.711: 8 kHz once decoded.
-const HEARD: AudioFormat = AudioFormat::pcm16(8_000);
+const HEARD: AudioFormat = AudioFormat::PCM_8K;
 
 /// The cell's setup, told to delegate: this provider is given no tool list.
 fn delegating() -> rig::live::LiveSetup {
@@ -38,7 +38,8 @@ fn delegating() -> rig::live::LiveSetup {
 
 const EXCHANGE: Exchange = |config, http, offer| {
     Box::pin(async move {
-        let (_, session) = GptLive::for_call(delegating(), HEARD);
+        let (_, session) = GptLive::for_call(delegating(), HEARD)
+            .map_err(|err| rig::error::ProviderError::request(err.to_string()))?;
         config.live_offer(&session, offer)?.post(&http).await
     })
 };
@@ -47,7 +48,7 @@ async fn session(config: OpenAIConfig, links: Links, backend: impl WebSocketClie
     let offer = config.live_sessions().expect("the offer's request");
     let call = crate::peer::dial(&backend, offer).await;
     let call = call.unwrap_or_else(|_| panic!("the call was not dialled"));
-    let (machine, _) = GptLive::for_call(delegating(), HEARD);
+    let (machine, _) = GptLive::for_call(delegating(), HEARD).expect("valid setup");
     let alone = |_: Option<&str>| None::<rig::session::LinkSession<GptLive>>;
     let held = |machine: &GptLive<rig::live::LiveChannel>| machine.held();
     two_turns_a_cut_and_a_tool_on_a_call(machine, call, &links, alone, true, held).await

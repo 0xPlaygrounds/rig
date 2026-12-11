@@ -230,6 +230,9 @@ pub(crate) struct AgentConfig {
     /// The log of [`memory`](Self::memory) runs use; the agent's name, or
     /// `agent`, when `None`.
     pub(crate) conversation: Option<String>,
+    /// Optional whole-turn provider-failure retry policy, gated by the run's
+    /// monotonic `effect_committed` latch.
+    pub(crate) turn_retry: Option<rig_core::driver::RetryPolicy>,
 }
 
 /// The per-process counter behind an agent's default owner label.
@@ -285,6 +288,7 @@ impl AgentConfig {
             anonymous_model: None,
             memory: None,
             conversation: None,
+            turn_retry: None,
         }
     }
 

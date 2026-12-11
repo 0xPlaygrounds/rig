@@ -127,7 +127,7 @@ fn request_settings_land_where_cohere_reads_them() {
     request.tool_choice = Some(ToolChoice::Specific {
         function_names: vec![ToolName::new("lookup").expect("a tool name")],
     });
-    request.output_schema = Some(schemars::json_schema!({"type": "object"}));
+    request.output_schema = Some(schemars::json_schema!({"type": "object"}).into());
     request.additional_params = Some(json!({"seed": 7, "temperature": 0.5,
         "tools": [{"type": "function", "function": {"name": "raw", "parameters": {}}}]}));
     let (_, body) = sent(&native().with_strict_tools(), request, Mode::Unary);

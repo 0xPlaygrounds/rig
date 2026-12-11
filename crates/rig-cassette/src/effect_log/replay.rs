@@ -24,7 +24,7 @@ use rig_core::{
 use rig_core::serve::{Dispatch, Reply, Serve};
 use serde_json::Value;
 
-use super::log::{canonical_compact_json, canonical_tool_args, stable_hash_value};
+use super::log::{canonical_tool_args, stable_hash_value};
 use super::{EffectLog, canonical_local_ids};
 
 /// Selects request comparison by payload, by [`stable_hash`](super::stable_hash), or none. The
@@ -362,13 +362,6 @@ enum Compared {
     ToolCall {
         canonical_args: std::cell::OnceCell<String>,
     },
-    /// Compact JSON bytes with UUID local ids renamed in place; falls back
-    /// to a lazily materialized `Value` tree only on mismatch or when the
-    /// recorded side needs full `Value` canonicalization.
-    PayloadBytes {
-        bytes: Vec<u8>,
-        value: std::cell::OnceCell<serde_json::Result<Value>>,
-    },
     Payload(serde_json::Result<Value>),
     /// The stable hash of the canonical form, `None` when it has none.
     Hash(Option<u64>),
@@ -382,13 +375,7 @@ impl<'a> Incoming<'a> {
                 EffectKind::ToolCall { .. } => Compared::ToolCall {
                     canonical_args: std::cell::OnceCell::new(),
                 },
-                _ => match canonical_bytes(kind, 0) {
-                    Some(bytes) => Compared::PayloadBytes {
-                        bytes,
-                        value: std::cell::OnceCell::new(),
-                    },
-                    None => Compared::Payload(canonical(kind)),
-                },
+                _ => Compared::Payload(canonical(kind)),
             },
             RequestCheck::Hash => Compared::Hash(hash(canonical(kind))),
             RequestCheck::Skip => Compared::Nothing,
@@ -438,22 +425,6 @@ impl<'a> Incoming<'a> {
                     &canonical(self.kind),
                 )
             }
-            Compared::PayloadBytes { bytes, value } => {
-                if recorded.family() != self.kind.family() {
-                    return Some(format!(
-                        "family {:?} was recorded, {:?} arrived",
-                        recorded.family(),
-                        self.kind.family()
-                    ));
-                }
-                if let Some(rec_bytes) = canonical_bytes(recorded, bytes.len())
-                    && rec_bytes == *bytes
-                {
-                    return None;
-                }
-                let got = value.get_or_init(|| canonical(self.kind));
-                divergence(recorded, canonical(recorded), self.kind, got)
-            }
             Compared::Payload(got) => divergence(recorded, canonical(recorded), self.kind, got),
             Compared::Hash(got) => match (hash(canonical(recorded)), got) {
                 (Some(recorded), Some(got)) => (recorded != *got)
@@ -468,25 +439,6 @@ impl<'a> Incoming<'a> {
 /// The [`stable_hash`](super::stable_hash) of a canonical form, if it has one.
 fn hash(canonical: serde_json::Result<Value>) -> Option<u64> {
     canonical.map(|value| stable_hash_value(&value)).ok()
-}
-
-/// Compact canonical JSON bytes for `kind`, omitting a completion's
-/// prompt-cache key, or `None` when `Value` canonicalization is required.
-fn canonical_bytes(kind: &EffectKind, capacity_hint: usize) -> Option<Vec<u8>> {
-    match kind {
-        EffectKind::Completion { request, stream } if request.options.cache_key.is_some() => {
-            let mut request = rig_core::completion::CompletionRequest::clone(request);
-            request.options.cache_key = None;
-            canonical_compact_json(
-                &EffectKind::Completion {
-                    request: std::sync::Arc::new(request),
-                    stream: *stream,
-                },
-                capacity_hint,
-            )
-        }
-        _ => canonical_compact_json(kind, capacity_hint),
-    }
 }
 
 /// The effect as a replay compares it: serialized, with its rig-issued

@@ -1,5 +1,4 @@
 use serde::de::Deserializer;
-use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -153,38 +152,21 @@ impl Serialize for CanonicalRef<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0 {
             serde_json::Value::Object(map) => {
-                const INLINE: usize = 16;
-                let len = map.len();
-                if len <= 1 {
-                    let mut out = serializer.serialize_map(Some(len))?;
-                    for (key, value) in map {
-                        out.serialize_entry(key, &Self(value))?;
-                    }
-                    return out.end();
-                }
-                if len <= INLINE {
-                    let mut entries = [("", &serde_json::Value::Null); INLINE];
-                    for (slot, (key, value)) in entries.iter_mut().zip(map.iter()) {
-                        *slot = (key.as_str(), value);
-                    }
-                    let used = entries.get_mut(..len).unwrap_or(&mut []);
-                    used.sort_unstable_by_key(|(left, _)| *left);
-                    let mut out = serializer.serialize_map(Some(len))?;
-                    for (key, value) in used.iter() {
-                        out.serialize_entry(key, &Self(value))?;
-                    }
-                    return out.end();
+                if map.len() <= 1
+                    || map
+                        .keys()
+                        .zip(map.keys().skip(1))
+                        .all(|(left, right)| left <= right)
+                {
+                    return serializer
+                        .collect_map(map.iter().map(|(key, value)| (key, Self(value))));
                 }
                 let mut entries: Vec<(&str, &serde_json::Value)> = map
                     .iter()
                     .map(|(key, value)| (key.as_str(), value))
                     .collect();
                 entries.sort_unstable_by_key(|(left, _)| *left);
-                let mut out = serializer.serialize_map(Some(len))?;
-                for (key, value) in entries {
-                    out.serialize_entry(key, &Self(value))?;
-                }
-                out.end()
+                serializer.collect_map(entries.into_iter().map(|(key, value)| (key, Self(value))))
             }
             serde_json::Value::Array(items) => serializer.collect_seq(items.iter().map(Self)),
             other => other.serialize(serializer),
@@ -442,91 +424,6 @@ pub fn is_whole_object(arguments: &str) -> bool {
         )
 }
 
-/// Compact snapshot of open JSON containers (`{` = 0 bit, `[` = 1 bit) up to
-/// 128 levels deep without heap allocation; deeper inputs spill to a `Vec`.
-#[derive(Clone)]
-enum StackSnap {
-    Inline { bits: u128, len: u8 },
-    Deep { bits: u128, overflow: Vec<u8> },
-}
-
-struct OpenContainers {
-    bits: u128,
-    len: u8,
-    overflow: Vec<u8>,
-}
-
-impl OpenContainers {
-    fn new() -> Self {
-        Self {
-            bits: 0,
-            len: 0,
-            overflow: Vec::new(),
-        }
-    }
-
-    fn push(&mut self, container: u8) {
-        if self.overflow.is_empty() && self.len < 128 {
-            if container == b'[' {
-                self.bits |= 1_u128 << self.len;
-            } else {
-                self.bits &= !(1_u128 << self.len);
-            }
-            self.len += 1;
-        } else {
-            self.overflow.push(container);
-        }
-    }
-
-    fn pop(&mut self) {
-        if !self.overflow.is_empty() {
-            self.overflow.pop();
-        } else if self.len > 0 {
-            self.len -= 1;
-            self.bits &= !(1_u128 << self.len);
-        }
-    }
-
-    fn snapshot(&self) -> StackSnap {
-        if self.overflow.is_empty() {
-            StackSnap::Inline {
-                bits: self.bits,
-                len: self.len,
-            }
-        } else {
-            StackSnap::Deep {
-                bits: self.bits,
-                overflow: self.overflow.clone(),
-            }
-        }
-    }
-}
-
-impl StackSnap {
-    fn close_into(&self, candidate: &mut String) {
-        let (bits, inline_len) = match self {
-            Self::Inline { bits, len } => (*bits, *len),
-            Self::Deep { bits, overflow } => {
-                for &container in overflow.iter().rev() {
-                    candidate.push(if container == b'{' { '}' } else { ']' });
-                }
-                (*bits, 128)
-            }
-        };
-        for depth in (0..inline_len).rev() {
-            let is_array = ((bits >> depth) & 1) != 0;
-            candidate.push(if is_array { ']' } else { '}' });
-        }
-    }
-
-    fn depth(&self) -> usize {
-        match self {
-            Self::Inline { len, .. } => usize::from(*len),
-            Self::Deep { overflow, .. } => 128 + overflow.len(),
-        }
-    }
-}
-
 /// The longest object a cut-off JSON text `text` still states: open strings,
 /// arrays and objects are closed and a dangling key or separator dropped, as
 /// pi's streaming JSON parse does. `None` when no prefix states an object.
@@ -534,16 +431,16 @@ pub fn parse_partial_object(text: &str) -> Option<serde_json::Map<String, serde_
     // Bounds the work on a large cut-off input: the last valid cut is
     // almost always near its end.
     const MAX_ATTEMPTS: usize = 256;
-    let mut stack = OpenContainers::new();
+    let mut stack: Vec<u8> = Vec::new();
     let mut in_string = false;
     let mut escaped = false;
-    // Keep only the trailing `MAX_ATTEMPTS` cut points that `.rev().take(MAX_ATTEMPTS)` visits.
-    let mut cuts: VecDeque<(usize, StackSnap, bool)> = VecDeque::with_capacity(MAX_ATTEMPTS);
-    let mut record = |at: usize, stack: &OpenContainers, quote: bool| {
+    // Keep only the trailing `MAX_ATTEMPTS` cut points.
+    let mut cuts: VecDeque<(usize, Vec<u8>, bool)> = VecDeque::with_capacity(MAX_ATTEMPTS);
+    let mut record = |at: usize, stack: &[u8], quote: bool| {
         if cuts.len() == MAX_ATTEMPTS {
             cuts.pop_front();
         }
-        cuts.push_back((at, stack.snapshot(), quote));
+        cuts.push_back((at, stack.to_vec(), quote));
     };
     let bytes = text.as_bytes();
     for (at, byte) in bytes.iter().enumerate() {
@@ -588,12 +485,14 @@ pub fn parse_partial_object(text: &str) -> Option<serde_json::Map<String, serde_
     cuts.iter().rev().find_map(|(at, open, quote)| {
         let prefix = text.get(..*at)?;
         candidate.clear();
-        candidate.reserve(prefix.len() + usize::from(*quote) + open.depth());
+        candidate.reserve(prefix.len() + usize::from(*quote) + open.len());
         candidate.push_str(prefix);
         if *quote {
             candidate.push('"');
         }
-        open.close_into(&mut candidate);
+        for &container in open.iter().rev() {
+            candidate.push(if container == b'{' { '}' } else { ']' });
+        }
         match serde_json::from_str(&candidate) {
             Ok(serde_json::Value::Object(object)) => Some(object),
             _ => None,

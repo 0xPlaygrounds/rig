@@ -12,6 +12,7 @@ fn setup() -> LiveSetup {
         voice: Some("Kore".into()),
         tools: vec![weather],
         extra: Some(json!({"generationConfig": {"thinkingConfig": {"thinkingBudget": 0}}})),
+        ..LiveSetup::default()
     }
 }
 
@@ -79,8 +80,14 @@ fn the_setup_is_the_first_message_with_each_field_where_the_provider_reads_it() 
 
     // A request before the link opened is refused: the setup is the first message.
     let mut early = Bench::unopened(GeminiLive::new(setup()));
-    early.ask(LiveRequest::Text("too soon".into()));
-    assert_eq!(early.told(), [LiveEvent::Error(LiveError::NotReady)]);
+    let cmd = early.control(LiveControl::Text("too soon".into()));
+    assert_eq!(
+        early.told(),
+        [LiveEvent::Refused {
+            command: cmd,
+            error: LiveError::NotReady,
+        }]
+    );
     let sent = early.sent();
     assert!(sent.len() == 1 && sent.iter().all(|sent| sent.get("setup").is_some()));
     let request = GeminiConfig::new("key").live_socket().expect("a request");
@@ -129,6 +136,7 @@ fn a_model_turn_is_one_reply_and_audio_after_its_end_is_the_next_replys() {
     let ended = LiveEvent::ReplyEnded {
         reply: 1,
         status: ReplyStatus::Completed,
+        why: ReplyEndReason::Provider,
     };
     assert_eq!(
         order,
@@ -148,6 +156,7 @@ fn a_model_turn_is_one_reply_and_audio_after_its_end_is_the_next_replys() {
     let cut = LiveEvent::ReplyEnded {
         reply: 2,
         status: ReplyStatus::Cut,
+        why: ReplyEndReason::Cut,
     };
     assert_eq!(bench.told(), [LiveEvent::PersonStarted, cut]);
 }
@@ -157,7 +166,7 @@ fn a_cut_holds_back_the_rest_of_the_reply_and_sends_the_provider_nothing() {
     let mut bench = ready();
     bench.read([sound(4_800)]);
     let sent = bench.sent().len();
-    bench.ask(LiveRequest::Cut {
+    bench.control(LiveControl::Cut {
         reply: 1,
         played: Duration::from_millis(40),
     });
@@ -179,7 +188,8 @@ fn a_cut_holds_back_the_rest_of_the_reply_and_sends_the_provider_nothing() {
     assert!(told.contains(&LiveEvent::NotTruncated { reply: 1 }));
     assert!(told.contains(&LiveEvent::ReplyEnded {
         reply: 1,
-        status: ReplyStatus::Cut
+        status: ReplyStatus::Cut,
+        why: ReplyEndReason::Cut,
     }));
     assert_eq!(
         (bench.sent().len(), bench.session.machine().held()),
@@ -190,7 +200,7 @@ fn a_cut_holds_back_the_rest_of_the_reply_and_sends_the_provider_nothing() {
 #[test]
 fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio() {
     let mut bench = ready();
-    let result = |call: &str, output: &str| LiveRequest::ToolResult {
+    let result = |call: &str, output: &str| LiveControl::ToolResult {
         call: call.into(),
         output: output.into(),
     };
@@ -200,23 +210,32 @@ fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio()
         json!({"toolCallCancellation": {"ids": ["c2"]}}),
     ]);
     let told = bench.told();
-    let call = LiveEvent::ToolCall {
+    let batch = LiveEvent::ToolCallBatch {
         reply: 1,
-        call: "c1".into(),
-        name: "get_weather".into(),
-        arguments: r#"{"city":"Paris"}"#.into(),
+        calls: vec![
+            LiveToolCall {
+                call: "c1".into(),
+                name: "get_weather".into(),
+                arguments: r#"{"city":"Paris"}"#.into(),
+            },
+            LiveToolCall {
+                call: "c2".into(),
+                name: "get_weather".into(),
+                arguments: r#"{}"#.into(),
+            },
+        ],
     };
     assert_eq!(
         told.get(..2),
-        Some(&[LiveEvent::ReplyStarted { reply: 1 }, call][..])
+        Some(&[LiveEvent::ReplyStarted { reply: 1 }, batch][..])
     );
 
     let before = bench.sent().len();
     bench.link.script().blocked.push(LiveLane::Control);
-    (0..4).for_each(|_| bench.ask(LiveRequest::Audio(vec![2; 320].into())));
-    bench.ask(LiveRequest::EndOfSpeech);
-    bench.ask(result("c1", r#"{"celsius": 18}"#));
-    bench.ask(result("c2", "late"));
+    (0..4).for_each(|_| bench.media(LiveMedia::Audio(vec![2; 320].into())));
+    bench.media(LiveMedia::EndOfSpeech);
+    bench.control(result("c1", r#"{"celsius": 18}"#));
+    let c2_cmd = bench.control(result("c2", "late"));
     bench.link.script().blocked.clear();
     bench.drain();
     let sent = bench.sent();
@@ -261,9 +280,12 @@ fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio()
     // A call the provider took back waits for no result.
     assert_eq!(
         bench.told(),
-        [LiveEvent::Error(LiveError::UnknownCall("c2".into()))]
+        [LiveEvent::Refused {
+            command: c2_cmd,
+            error: LiveError::UnknownCall("c2".into()),
+        }]
     );
-    bench.ask(LiveRequest::Text("hi".into()));
+    bench.control(LiveControl::Text("hi".into()));
     assert_eq!(
         bench
             .sent()
@@ -273,7 +295,7 @@ fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio()
     );
     // Microphone audio still queued when it is stale is dropped, and not before.
     bench.link.script().blocked.push(LiveLane::Control);
-    bench.ask(LiveRequest::Audio(vec![2; 320].into()));
+    bench.media(LiveMedia::Audio(vec![2; 320].into()));
     let expired = |bench: &mut Bench<GeminiLive>, after| {
         bench.clock.advance(after);
         let _waits = bench.turn();
@@ -290,7 +312,7 @@ fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio()
 #[test]
 fn a_call_takes_no_result_once_its_turn_was_interrupted_or_complete() {
     let calls = |id: &str| json!({"toolCall": {"functionCalls": [{"id": id, "name": "get_weather", "args": {}}]}});
-    let result = |call: &str| LiveRequest::ToolResult {
+    let result = |call: &str| LiveControl::ToolResult {
         call: call.into(),
         output: "{}".into(),
     };
@@ -302,15 +324,15 @@ fn a_call_takes_no_result_once_its_turn_was_interrupted_or_complete() {
         calls("c1"),
         content(json!({"interrupted": true})),
     ]);
-    bench.ask(result("c1"));
+    bench.control(result("c1"));
     // The next turn's call is answered once, though the provider names it again after.
     bench.read([calls("c2")]);
-    bench.ask(result("c2"));
+    bench.control(result("c2"));
     bench.read([calls("c2")]);
-    bench.ask(result("c2"));
+    bench.control(result("c2"));
     // A turn that completed with its call unanswered takes no result either.
     bench.read([calls("c3"), content(json!({"turnComplete": true}))]);
-    bench.ask(result("c3"));
+    bench.control(result("c3"));
     // A call named again after its turn begins no reply.
     bench.read([calls("c3")]);
     let told = bench.told();
@@ -319,7 +341,10 @@ fn a_call_takes_no_result_once_its_turn_was_interrupted_or_complete() {
     let began = |event: &&LiveEvent| matches!(event, LiveEvent::ReplyStarted { .. });
     assert_eq!(told.iter().filter(began).count(), 2, "{told:?}");
     let unknown = |event: &LiveEvent| match event {
-        LiveEvent::Error(LiveError::UnknownCall(call)) => Some(call.clone()),
+        LiveEvent::Refused {
+            error: LiveError::UnknownCall(call),
+            ..
+        } => Some(call.clone()),
         _ => None,
     };
     let unknown: Vec<_> = told.iter().filter_map(unknown).collect();
@@ -340,4 +365,101 @@ fn a_call_takes_no_result_once_its_turn_was_interrupted_or_complete() {
             assert!(!bench.owed("c1", ended, cuts), "{end} {cuts}");
         }
     }
+}
+
+#[test]
+fn setup_recovery_close_promotion_validation_and_fatal_call_draining() {
+    // 1. `for_reconnect()` from `Initial` preserves unused recovery.
+    let mut initial = setup();
+    initial.instructions = "initial".into();
+    let mut fallback = setup();
+    fallback.instructions = "fallback".into();
+    let machine =
+        GeminiLive::new(initial.clone()).with_setup_recovery(SetupRecovery::new(fallback.clone()));
+    let reconnected = machine.for_reconnect();
+    assert_eq!(reconnected.active_setup().instructions, "initial");
+    assert!(reconnected.phase.pending_recovery().is_some());
+
+    // 2. Close code 1007 before setupComplete promotes fallback; network drop (None) does not.
+    let mut bench = Bench::open(
+        GeminiLive::new(initial.clone()).with_setup_recovery(SetupRecovery::new(fallback.clone())),
+    );
+    bench.read([json!({
+        "sessionResumptionUpdate": {"newHandle": "pre-ready-poison", "resumable": true}
+    })]);
+    // Pre-ready resumption update must be ignored.
+    assert!(bench.session.machine().resumption_handle().is_none());
+    bench
+        .link
+        .script()
+        .inbound
+        .push_back(crate::link::Recv::Closed(Some(crate::link::Close::new(
+            1007,
+            "invalid setup",
+        ))));
+    let _ = bench.turn();
+    let after_1007 = bench.session.machine().for_reconnect();
+    assert_eq!(after_1007.active_setup().instructions, "fallback");
+    assert!(after_1007.active_setup().resume.is_none());
+    assert!(after_1007.phase.pending_recovery().is_none());
+
+    // 3. Reserved `extra` fields, non-object tool args, empty backend parts, and proto duration bounds.
+    for key in [
+        "sessionResumption",
+        "historyConfig",
+        "contextWindowCompression",
+    ] {
+        let mut bad = setup();
+        bad.extra = Some(json!({ (key): {} }));
+        assert!(
+            GeminiLive::validate(&bad).is_err(),
+            "expected refusal for extra.{key}"
+        );
+    }
+    let mut bad_args = setup();
+    bad_args.history = vec![HistoryItem::ToolCall {
+        id: "c1".into(),
+        name: "fn".into(),
+        arguments: json!("not-an-object"),
+    }];
+    assert!(GeminiLive::validate(&bad_args).is_err());
+
+    let mut bad_backend = setup();
+    bad_backend.history = vec![HistoryItem::Backend(json!({"role": "user", "parts": []}))];
+    assert!(GeminiLive::validate(&bad_backend).is_err());
+
+    assert_eq!(
+        parse_proto_duration("315576000000s"),
+        Some(Duration::from_secs(315_576_000_000))
+    );
+    assert_eq!(parse_proto_duration("315576000001s"), None);
+    assert_eq!(parse_proto_duration("+5s"), None);
+
+    // 4. Fatal post-ready error drains pending tool calls as DecisionFailed.
+    let mut bench = Bench::open(GeminiLive::new(setup()).with_options(LiveOptions {
+        error_policy: crate::live::ErrorPolicy::strict(),
+        ..LiveOptions::default()
+    }));
+    bench.read([json!({"setupComplete": {}})]);
+    let _ = bench.told();
+    bench.read([json!({
+        "toolCall": {
+            "functionCalls": [{"id": "c_pending", "name": "get_weather", "args": {}}]
+        }
+    })]);
+    let _ = bench.told();
+    bench.read([json!({
+        "error": {"code": 500, "status": "INTERNAL", "message": "boom"}
+    })]);
+    let told = bench.told();
+    assert!(
+        told.iter().any(|ev| matches!(
+            ev,
+            LiveEvent::DecisionFailed {
+                delegation: Some(id),
+                ..
+            } if id == "c_pending"
+        )),
+        "fatal error must drain pending tool calls as DecisionFailed: {told:?}"
+    );
 }

@@ -15,6 +15,11 @@ use crate::http_client::{self, HttpClientExt, RequestBody};
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use crate::wire::{Body, Encoded, Mode, Wire, WireFrame};
 
+/// Request extension carrying an incremental byte limit on the response body
+/// (both unary and streamed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MaxResponseBytes(pub(crate) usize);
+
 impl<W, H> Transport<W> for H
 where
     W: Wire<Payload = Encoded, Frame = WireFrame>,
@@ -26,6 +31,7 @@ where
             framing,
             request_id_header,
             relaxed_content_type,
+            scrub_error_body,
         } = payload;
         let Exchange { mode, extensions } = exchange;
         request.extensions_mut().extend(extensions);
@@ -44,12 +50,18 @@ where
                 "a multipart request cannot open a streamed reply",
             ));
         }
+        let max_response_bytes = request
+            .extensions()
+            .get::<MaxResponseBytes>()
+            .map(|limit| limit.0);
         accept_header(&mut request, framing);
         let exchange = HttpExchange {
             framing,
             request_id_header,
             relaxed_content_type,
+            scrub_error_body,
             path: request.uri().path().to_owned(),
+            max_response_bytes,
         };
         let http = self.clone();
         Opening::new(async move { Ok(exchange.exchange(&http, request, streamed).await) })
@@ -61,7 +73,9 @@ struct HttpExchange {
     framing: Framing,
     request_id_header: Option<&'static str>,
     relaxed_content_type: bool,
+    scrub_error_body: bool,
     path: String,
+    max_response_bytes: Option<usize>,
 }
 
 impl HttpExchange {
@@ -86,19 +100,55 @@ impl HttpExchange {
                 let request_id = error
                     .non_success_headers()
                     .and_then(|headers| request_id_from(headers, self.request_id_header));
-                let error =
-                    ProviderError::from_transport_error(error).with_provider_request_id(request_id);
+                let error = self.classify_http_error(error, request_id);
                 return self.failed(error, None);
             }
         };
         let request_id = request_id_from(response.headers(), self.request_id_header);
-        let response = match http_client::reject_non_success(response).await {
-            Ok(response) => response,
-            // The error carries the id, so the reply does not report it twice.
-            Err(error) => {
-                let error =
-                    ProviderError::from_transport_error(error).with_provider_request_id(request_id);
-                return self.failed(error, None);
+        let response = if !response.status().is_success()
+            && let Some(limit) = self.max_response_bytes
+        {
+            let (parts, body) = response.into_parts();
+            let read = http_client::read_bounded(body, limit).await;
+            if read.truncated {
+                let failed = self.failed(
+                    ProviderError::TooLarge { limit },
+                    (!self.scrub_error_body).then_some(request_id).flatten(),
+                );
+                return if self.scrub_error_body {
+                    failed
+                } else {
+                    failed.with_http(parts.status, parts.headers)
+                };
+            }
+            let text = match read.failure {
+                Some(_) if read.bytes.is_empty() => String::new(),
+                _ => {
+                    const MAX_ERROR_BODY: usize = 64 * 1024;
+                    let bytes = read
+                        .bytes
+                        .strip_prefix(b"\xef\xbb\xbf")
+                        .unwrap_or(&read.bytes);
+                    let capped = bytes.get(..MAX_ERROR_BODY).unwrap_or(bytes);
+                    let mut out = String::from_utf8_lossy(capped).into_owned();
+                    if bytes.len() > MAX_ERROR_BODY {
+                        out.push_str("\n[Response body truncated after 64 KiB]");
+                    }
+                    out
+                }
+            };
+            let error =
+                http_client::Error::non_success_with_details(parts.status, parts.headers, text);
+            let error = self.classify_http_error(error, request_id);
+            return self.failed(error, None);
+        } else {
+            match http_client::reject_non_success(response).await {
+                Ok(response) => response,
+                // The error carries the id, so the reply does not report it twice.
+                Err(error) => {
+                    let error = self.classify_http_error(error, request_id);
+                    return self.failed(error, None);
+                }
             }
         };
         let (parts, body) = response.into_parts();
@@ -109,29 +159,107 @@ impl HttpExchange {
         if let Some(rejected) =
             wrong_content_type(&parts.headers, self.framing, self.relaxed_content_type)
         {
-            let error = ProviderError::from_transport_error(rejected);
-            return self
-                .failed(error, request_id)
-                .with_http(parts.status, parts.headers);
+            let error = self.classify_http_error(rejected, None);
+            let failed = self.failed(
+                error,
+                (!self.scrub_error_body).then_some(request_id).flatten(),
+            );
+            return if self.scrub_error_body {
+                failed
+            } else {
+                failed.with_http(parts.status, parts.headers)
+            };
         }
         let opened = match streamed {
             Some(framer) => Opened::new(Framed {
                 body: Some(body),
                 framer,
                 ready: VecDeque::new(),
+                max_bytes: self.max_response_bytes,
+                bytes_read: 0,
             }),
-            None => match http_client::read_all(body).await {
-                Ok(body) => self.whole(&body),
-                Err(error) => {
-                    let error = ProviderError::from_transport_error(error);
-                    return self.failed(error, request_id);
+            None => match self.max_response_bytes {
+                Some(limit) => {
+                    let read = http_client::read_bounded(body, limit).await;
+                    if read.truncated {
+                        let failed = self.failed(
+                            ProviderError::TooLarge { limit },
+                            (!self.scrub_error_body).then_some(request_id).flatten(),
+                        );
+                        return if self.scrub_error_body {
+                            failed
+                        } else {
+                            failed.with_http(parts.status, parts.headers)
+                        };
+                    }
+                    if let Some(error) = read.failure {
+                        let error = self.classify_http_error(error, None);
+                        return self.failed(
+                            error,
+                            (!self.scrub_error_body).then_some(request_id).flatten(),
+                        );
+                    }
+                    self.whole(&read.bytes)
                 }
+                None => match http_client::read_all(body).await {
+                    Ok(body) => self.whole(&body),
+                    Err(error) => {
+                        let error = self.classify_http_error(error, None);
+                        return self.failed(
+                            error,
+                            (!self.scrub_error_body).then_some(request_id).flatten(),
+                        );
+                    }
+                },
             },
         };
         opened
             .with_request_id(request_id)
             .with_http(parts.status, parts.headers)
             .with_route(self.path)
+    }
+
+    fn classify_http_error(
+        &self,
+        error: http_client::Error,
+        request_id: Option<String>,
+    ) -> ProviderError {
+        let mut classified = ProviderError::from_transport_error(error);
+        if !self.scrub_error_body {
+            return classified.with_provider_request_id(request_id);
+        }
+        let class = classified.failure_class();
+        let now = std::time::UNIX_EPOCH
+            + web_time::SystemTime::now()
+                .duration_since(web_time::UNIX_EPOCH)
+                .unwrap_or_default();
+        let retry_after_hint = classified.report().retry_after(now);
+        match classified {
+            ProviderError::ProviderResponse(ref mut response) => {
+                response.scrubbed_class = Some(class);
+                response.retry_after_hint =
+                    crate::provider_response::CompactRetryAfter::from_duration(retry_after_hint);
+                response.transient = Some(class.is_transient());
+                response.refusal = matches!(class, crate::error::FailureClass::Refusal);
+                response.headers = None;
+                response.provider_request_id = None;
+                response.code = None;
+                response.body = match response.status {
+                    Some(code) => format!("HTTP {} ({class})", code.as_u16()),
+                    None => format!("provider error ({class})"),
+                };
+                classified
+            }
+            other => {
+                let detail = format!("HTTP transport error ({})", other.failure_class());
+                let scrubbed = if other.failure_class().is_transient() {
+                    http_client::Error::transient(detail)
+                } else {
+                    http_client::Error::permanent(detail)
+                };
+                ProviderError::Http(scrubbed.into())
+            }
+        }
     }
 
     fn failed(&self, error: ProviderError, request_id: Option<String>) -> Opened<WireFrame> {
@@ -165,13 +293,21 @@ struct Framed {
     body: Option<http_client::BoxedStream>,
     framer: Framer,
     ready: VecDeque<Result<WireFrame, ProviderError>>,
+    max_bytes: Option<usize>,
+    bytes_read: usize,
 }
 
 impl futures::Stream for Framed {
     type Item = Result<WireFrame, ProviderError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        /// Maximum consecutive chunks that produce zero wire frames (for
+        /// example SSE comment-only keepalives) before yielding back to the
+        /// executor so deadlines and sibling tasks stay responsive.
+        const MAX_EMPTY_CHUNKS: usize = 64;
+
         let this = self.get_mut();
+        let mut empty_chunks = 0usize;
         loop {
             if let Some(frame) = this.ready.pop_front() {
                 // A failure is the last frame.
@@ -184,11 +320,29 @@ impl futures::Stream for Framed {
                 return Poll::Ready(None);
             };
             match ready!(body.poll_next_unpin(cx)) {
-                Some(Ok(chunk)) => this.ready.extend(this.framer.push(&chunk).map(|frame| {
-                    frame.map_err(|size| {
-                        ProviderError::Response(format!("the reply sent a frame of {size}"))
-                    })
-                })),
+                Some(Ok(chunk)) => {
+                    let next_bytes = this.bytes_read.checked_add(chunk.len());
+                    if let Some(limit) = this.max_bytes
+                        && next_bytes.is_none_or(|total| total > limit)
+                    {
+                        this.body = None;
+                        this.ready.clear();
+                        return Poll::Ready(Some(Err(ProviderError::TooLarge { limit })));
+                    }
+                    this.bytes_read = next_bytes.unwrap_or(usize::MAX);
+                    this.ready.extend(this.framer.push(&chunk).map(|frame| {
+                        frame.map_err(|size| {
+                            ProviderError::Response(format!("the reply sent a frame of {size}"))
+                        })
+                    }));
+                    if this.ready.is_empty() {
+                        empty_chunks = empty_chunks.saturating_add(1);
+                        if empty_chunks >= MAX_EMPTY_CHUNKS {
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                    }
+                }
                 Some(Err(error)) => {
                     this.ready
                         .push_back(Err(ProviderError::from_transport_error(error)));

@@ -10231,9 +10231,11 @@ name = "live_voice"
 version = "0.47.2"
 dependencies = [
  "anyhow",
+ "bytes",
  "cpal",
  "futures",
  "rig",
+ "schemars 1.2.1",
  "serde_json",
  "tokio",
 ]
@@ -14067,6 +14069,7 @@ dependencies = [
  "rig-test-support",
  "rig-tungstenite",
  "rig-typesafeai",
+ "rig-vad",
  "rig-vectorize",
  "rig-vertexai",
  "rig-webrtc",
@@ -14326,6 +14329,7 @@ dependencies = [
  "rig-core",
  "rig-derive",
  "rig-http",
+ "rig-live-fakes",
  "rig-reqwest",
  "rig-tungstenite",
  "schemars 1.2.1",
@@ -15133,6 +15137,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rig-vad"
+version = "0.47.2"
+dependencies = [
+ "futures",
+ "ort",
+ "rig-core",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "rig-vectorize"
 version = "0.47.2"
 dependencies = [
@@ -15167,7 +15185,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
  "tracing-subscriber",
 ]
 
@@ -15190,6 +15207,7 @@ dependencies = [
 name = "rig-webrtc"
 version = "0.47.2"
 dependencies = [
+ "divan",
  "futures",
  "opus-pure",
  "rig-core",
@@ -19381,6 +19399,15 @@ dependencies = [
  "aligned-vec",
  "num-traits",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "vad_marks"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "rig-core",
+ "rig-vad",
 ]
 
 [[package]]

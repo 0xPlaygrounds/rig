@@ -3,13 +3,49 @@
 # `sum` is FNV-1a 64 of the file. The recipe is in README.md.
 
 [[clip]]
+name = "long_story"
+text = "Tell me a long story about a lighthouse."
+bytes = 33446
+sum = "46de60ba4452cc99"
+
+[[clip]]
+name = "name_sam_rivera"
+text = "My name is Sam Rivera."
+bytes = 21934
+sum = "4a88d20dd10c1335"
+
+[[clip]]
 name = "paris_weather"
 text = "What is the weather in Paris right now"
 bytes = 31330
 sum = "44cd6398e3e56043"
 
 [[clip]]
+name = "save_and_move_on"
+text = "Please save that and go to the next question."
+bytes = 41860
+sum = "c5d2e8cb81fe7b42"
+
+[[clip]]
 name = "sea_story"
 text = "Please tell me a long story about the sea"
 bytes = 35960
 sum = "2a7fd555d980705e"
+
+[[clip]]
+name = "spanish_hello"
+text = "Hola, quiero hablar en espanol."
+bytes = 27858
+sum = "d863349b0ca1fe68"
+
+[[clip]]
+name = "uh_huh"
+text = "Uh huh, uh huh."
+bytes = 16718
+sum = "306c1f1fd3fa88ca"
+
+[[clip]]
+name = "whats_my_name"
+text = "What is my name?"
+bytes = 14820
+sum = "d398b766eb228b72"

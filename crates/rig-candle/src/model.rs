@@ -412,6 +412,7 @@ impl rig_core::completion::ReplayTarget for Generation {
         let OptionFields {
             reasoning,
             cache,
+            cache_mode,
             service_tier,
             verbosity,
             parallel_tool_calls,
@@ -432,6 +433,7 @@ impl rig_core::completion::ReplayTarget for Generation {
                 CacheRetention::None => Mapping::Omit("nothing is cached across requests"),
                 _ => Mapping::unsupported("a local generation keeps no prompt cache"),
             }),
+            cache_mode: Mapping::no_cache_mode(cache_mode),
             service_tier: Mapping::of(service_tier, |_| Mapping::unsupported(LOCAL)),
             verbosity: Mapping::of(verbosity, |_| Mapping::unsupported(LOCAL)),
             parallel_tool_calls: Mapping::of(parallel_tool_calls, |_| Mapping::unsupported(LOCAL)),

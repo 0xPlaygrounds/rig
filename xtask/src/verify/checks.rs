@@ -294,6 +294,16 @@ pub(super) fn all() -> Vec<Check> {
                     "--bench",
                     "live_latency",
                 ]),
+                cargo(&[
+                    "check",
+                    "--locked",
+                    "-p",
+                    "rig-webrtc",
+                    "--features",
+                    "opus",
+                    "--bench",
+                    "audio",
+                ]),
             ],
         ),
         // The agent's signals, closed-pipe check and process groups, and the
@@ -787,6 +797,7 @@ pub(super) fn all() -> Vec<Check> {
             "rig-tungstenite is a native websocket backend",
         ),
         ("rig-webrtc", "rig-webrtc is a native WebRTC edge"),
+        ("rig-vad", "rig-vad uses the native ONNX runtime"),
         (
             "rig-acp",
             "rig-acp runs sessions as processes: it needs a native target",

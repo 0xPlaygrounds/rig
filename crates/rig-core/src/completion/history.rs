@@ -29,6 +29,7 @@
 //!         let OptionFields {
 //!             reasoning,
 //!             cache,
+//!             cache_mode,
 //!             service_tier,
 //!             verbosity,
 //!             parallel_tool_calls,
@@ -44,6 +45,7 @@
 //!         OptionMap {
 //!             reasoning: none(reasoning.is_some()),
 //!             cache: none(cache.is_some()),
+//!             cache_mode: none(cache_mode.is_some()),
 //!             service_tier: none(service_tier.is_some()),
 //!             verbosity: none(verbosity.is_some()),
 //!             parallel_tool_calls: none(parallel_tool_calls.is_some()),
@@ -436,16 +438,8 @@ impl AssistantContent {
         if let Some(item) = self.native_item() {
             return match (self, target.call_id_slot()) {
                 (AssistantContent::ToolCall(call), Some(slot)) => {
-                    let id = ids.of(&call.id);
-                    if id.is_none_or(|id| {
-                        crate::json_utils::Lenient::at(item, slot)
-                            .and_then(serde_json::Value::as_str)
-                            == Some(id)
-                    }) {
-                        return Replay::Item(std::borrow::Cow::Borrowed(item));
-                    }
                     let mut item = item.clone();
-                    if let Some(id) = id {
+                    if let Some(id) = ids.of(&call.id) {
                         set_pointer(&mut item, slot, serde_json::Value::String(id.to_owned()));
                     }
                     Replay::Item(std::borrow::Cow::Owned(item))
@@ -461,32 +455,6 @@ impl AssistantContent {
             Replay::Rebuild
         } else {
             Replay::Identity(identity)
-        }
-    }
-
-    /// What `target`'s encoder sends for this block when the model carries no
-    /// tool-call ids, avoiding cloning a provider item only to drop its id.
-    pub(crate) fn replay_without_ids(&self, target: &dyn ReplayTarget) -> Replay<'_> {
-        if let Some(item) = self.native_item() {
-            return Replay::Item(std::borrow::Cow::Borrowed(item));
-        }
-        let identity = self
-            .stale_item()
-            .map(|item| target.identity(item))
-            .unwrap_or_default();
-        if identity.is_empty() {
-            Replay::Rebuild
-        } else {
-            Replay::Identity(identity)
-        }
-    }
-
-    /// Approximate extra JSON bytes for a block's provider item, when present.
-    pub(crate) fn estimated_native_bytes(&self) -> usize {
-        if self.native_item().is_some() {
-            1536
-        } else {
-            0
         }
     }
 }
@@ -679,38 +647,16 @@ struct CanonicalTool<'a>(&'a crate::completion::ToolDefinition);
 impl serde::Serialize for CanonicalTool<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap as _;
-        let has_annotations = !self.0.annotations.is_empty();
-        let mut map = serializer.serialize_map(Some(if has_annotations { 4 } else { 3 }))?;
-        if has_annotations {
-            map.serialize_entry("annotations", &CanonicalAnnotations(&self.0.annotations))?;
-        }
+        // `annotations` and `provenance` stay with the host and are never sent
+        // to the model. Explicit `strict` changes wire schemas so it enters the
+        // fingerprint only when set (preserving existing hashes for `None`).
+        let len = 3 + usize::from(self.0.strict.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
         map.serialize_entry("description", &self.0.description)?;
         map.serialize_entry("name", &self.0.name)?;
         map.serialize_entry("parameters", &crate::message::Canonical(&self.0.parameters))?;
-        map.end()
-    }
-}
-
-struct CanonicalAnnotations<'a>(&'a crate::completion::ToolAnnotations);
-
-impl serde::Serialize for CanonicalAnnotations<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap as _;
-        let mut map = serializer.serialize_map(None)?;
-        if let Some(v) = self.0.destructive_hint {
-            map.serialize_entry("destructiveHint", &v)?;
-        }
-        if let Some(v) = self.0.idempotent_hint {
-            map.serialize_entry("idempotentHint", &v)?;
-        }
-        if let Some(v) = self.0.open_world_hint {
-            map.serialize_entry("openWorldHint", &v)?;
-        }
-        if let Some(v) = self.0.read_only_hint {
-            map.serialize_entry("readOnlyHint", &v)?;
-        }
-        if let Some(ref v) = self.0.title {
-            map.serialize_entry("title", v)?;
+        if let Some(strict) = self.0.strict {
+            map.serialize_entry("strict", &strict)?;
         }
         map.end()
     }
@@ -1046,7 +992,10 @@ pub(crate) fn cache_points(
     let mut deferred: Vec<(usize, usize, Option<usize>)> = Vec::new();
     for (slot, point) in points.iter().enumerate() {
         match *point {
-            CachePoint::Tools | CachePoint::System | CachePoint::Messages(0) => {
+            CachePoint::Tools
+            | CachePoint::System
+            | CachePoint::SystemPrefix(_)
+            | CachePoint::Messages(0) => {
                 if let Some(out) = resolved.get_mut(slot) {
                     *out = Some(*point);
                 }

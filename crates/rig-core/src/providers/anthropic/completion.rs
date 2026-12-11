@@ -32,9 +32,6 @@ use crate::message::{
     self, AssistantContent, DocumentData, DocumentMediaType, DocumentSourceKind, ImageMediaType,
     Message, ToolResultContent, UserContent,
 };
-use crate::providers::internal::json_stream::{
-    JsonArrayWriter, MapWithout, estimate_history_json_bytes,
-};
 use crate::providers::internal::set_fields;
 use crate::providers::internal::wire_ids::WireIds;
 use crate::wire::Mode;
@@ -234,119 +231,92 @@ fn base(
     input: &mut BaseInput<'_>,
 ) -> Result<Map<String, Value>, EncodeError> {
     let top = top_level_cache_control(input.param("cache_control"))?;
-    let strict = wire.strict_tools && wire.provider.dialect.quirks.strict_tool_schemas;
+    let supports_strict = wire.provider.dialect.quirks.strict_tool_schemas;
+    let default_strict = wire.strict_tools && supports_strict;
     let eager = wire.tool_input_streaming == super::wire::ToolInputStreaming::Eager;
-    let mut tools = tools(&request.tools, input.raw_tools()?, strict, eager);
-    let (mut system, history) = split_system(
+    let mut tools = tools(
+        &request.tools,
+        input.raw_tools()?,
+        supports_strict,
+        default_strict,
+        eager,
+    );
+    let (mut system, leading_system_blocks, history) = split_system(
         &request.chat_history,
         takes_mid_conversation_system(&wire.facts, model),
     );
     let ids = WireIds::for_target(&history, wire, model);
+    let mut messages: Vec<Value> = Vec::new();
+    // How many wire messages the first `n` turns became, at `n`. System
+    // messages are placed apart, so the turns are counted alone.
+    let mut after = vec![0];
+    // Each turn with the index its wire message takes, if it sends one.
+    let mut turns = Vec::new();
+    for message in &history {
+        let at = messages.len();
+        messages.extend(message_json(message, wire, &ids)?);
+        if !matches!(&**message, Message::System { .. }) {
+            after.push(messages.len());
+            turns.push((at, message));
+        }
+    }
+    let ending = |turns: usize| {
+        after
+            .get(turns)
+            .map(|wired| wired.checked_sub(1).map_or(Spot::System, Spot::last))
+    };
+    let mut points = Vec::with_capacity(request.cache_points.len());
+    for point in &request.cache_points {
+        let spot = match *point {
+            completion::CachePoint::Tools => Some(Spot::Tools),
+            completion::CachePoint::System => Some(Spot::System),
+            completion::CachePoint::SystemPrefix(count) => {
+                (count >= 1 && count <= leading_system_blocks).then_some(Spot::SystemBlock(count))
+            }
+            completion::CachePoint::Messages(turns) => ending(turns),
+            completion::CachePoint::Within { message, items } => {
+                let Some(&(at, turn)) = turns.get(message) else {
+                    continue;
+                };
+                let blocks = match &**turn {
+                    Message::User { content } => {
+                        let mut blocks = 0;
+                        for part in content.iter().take(items) {
+                            blocks += usize::from(user_part(part, &ids)?.is_some());
+                        }
+                        blocks
+                    }
+                    Message::Assistant(turn) => turn
+                        .content
+                        .iter()
+                        .take(items)
+                        .filter_map(|block| assistant_part(block, wire, &ids))
+                        .count(),
+                    Message::System { .. } => 0,
+                };
+                if blocks == 0 {
+                    ending(message)
+                } else {
+                    Some(Spot::Message(at, blocks))
+                }
+            }
+        };
+        points.extend(spot);
+    }
     // MiniMax honours a cache through block markers the manual placement
     // writes.
     let placed = input.cache().is_some() && wire.provider.dialect.name == super::wire::MINIMAX.name;
-    let marks_messages = wire.prompt_caching
-        || placed
-        || request.cache_points.iter().any(|point| {
-            matches!(
-                point,
-                completion::CachePoint::Messages(_) | completion::CachePoint::Within { .. }
-            )
-        });
-    let mut messages_value = None;
-    let mut points = Vec::with_capacity(request.cache_points.len());
-    if !marks_messages {
-        let (bytes, has_cache_control) = messages_json(&history, wire, &ids)?;
-        for point in &request.cache_points {
-            match *point {
-                completion::CachePoint::Tools => points.push(Spot::Tools),
-                completion::CachePoint::System => points.push(Spot::System),
-                completion::CachePoint::Messages(_) | completion::CachePoint::Within { .. } => {}
-            }
-        }
-        apply_cache_control(
-            wire,
-            Markers {
-                placed,
-                top: top.as_ref(),
-                points,
-            },
-            &mut system,
-            &mut [],
-            &mut tools,
-        )?;
-        if has_cache_control {
-            messages_value = Some(serde_json::from_slice(&bytes)?);
-        } else {
-            input.set_raw("messages", bytes);
-        }
-    } else {
-        let mut messages: Vec<Value> = Vec::with_capacity(history.len());
-        // How many wire messages the first `n` turns became, at `n`. System
-        // messages are placed apart, so the turns are counted alone.
-        let mut after = vec![0];
-        // Each turn with the index its wire message takes, if it sends one.
-        let mut turns = Vec::new();
-        for message in &history {
-            let at = messages.len();
-            messages.extend(message_json(message, wire, &ids)?);
-            if !matches!(&**message, Message::System { .. }) {
-                after.push(messages.len());
-                turns.push((at, message));
-            }
-        }
-        let ending = |turns: usize| {
-            after
-                .get(turns)
-                .map(|wired| wired.checked_sub(1).map_or(Spot::System, Spot::last))
-        };
-        for point in &request.cache_points {
-            let spot = match *point {
-                completion::CachePoint::Tools => Some(Spot::Tools),
-                completion::CachePoint::System => Some(Spot::System),
-                completion::CachePoint::Messages(turns) => ending(turns),
-                completion::CachePoint::Within { message, items } => {
-                    let Some(&(at, turn)) = turns.get(message) else {
-                        continue;
-                    };
-                    let blocks = match &**turn {
-                        Message::User { content } => {
-                            let mut blocks = 0;
-                            for part in content.iter().take(items) {
-                                blocks += usize::from(user_part(part, &ids)?.is_some());
-                            }
-                            blocks
-                        }
-                        Message::Assistant(turn) => turn
-                            .content
-                            .iter()
-                            .take(items)
-                            .filter_map(|block| assistant_part(block, wire, &ids))
-                            .count(),
-                        Message::System { .. } => 0,
-                    };
-                    if blocks == 0 {
-                        ending(message)
-                    } else {
-                        Some(Spot::Message(at, blocks))
-                    }
-                }
-            };
-            points.extend(spot);
-        }
-        apply_cache_control(
-            wire,
-            Markers {
-                placed,
-                top: top.as_ref(),
-                points,
-            },
-            &mut system,
-            &mut messages,
-            &mut tools,
-        )?;
-        messages_value = Some(Value::Array(messages));
-    }
+    apply_cache_control(
+        wire,
+        Markers {
+            placed,
+            top: top.as_ref(),
+            points,
+        },
+        &mut system,
+        &mut messages,
+        &mut tools,
+    )?;
     let has_tools = !tools.is_empty();
     let output_format = wire.provider.dialect.quirks.supports_output_format;
     if request.output_schema.is_some() && !output_format {
@@ -356,11 +326,13 @@ fn base(
     }
     let output_config = request
         .output_schema
-        .clone()
+        .as_ref()
         .filter(|_| output_format)
-        .map(|schema| {
-            let mut schema = schema.to_value();
-            sanitize_schema(&mut schema);
+        .map(|output| {
+            let mut schema = output.to_value();
+            if output.sanitize {
+                sanitize_schema(&mut schema);
+            }
             json!({ "format": { "type": "json_schema", "schema": schema } })
         });
     let container = input
@@ -370,7 +342,7 @@ fn base(
         .flatten();
     Ok(set_fields([
         ("model", Some(json!(model))),
-        ("messages", messages_value),
+        ("messages", Some(Value::Array(messages))),
         ("max_tokens", Some(json!(max_tokens))),
         (
             "system",
@@ -393,318 +365,6 @@ fn base(
 /// A text content block.
 fn text(text: &str) -> Value {
     json!({ "type": "text", "text": text })
-}
-
-/// Stream `history` directly into a JSON byte buffer without allocating an
-/// intermediate `Vec<Value>`, returning `(bytes, any_cache_control_seen)`.
-fn messages_json(
-    history: &[Cow<'_, Message>],
-    target: &Messages,
-    ids: &WireIds<'_>,
-) -> Result<(Vec<u8>, bool), EncodeError> {
-    #[derive(Serialize)]
-    struct TextBlock<'a> {
-        text: Cow<'a, str>,
-        #[serde(rename = "type")]
-        kind: &'static str,
-    }
-    #[derive(Serialize)]
-    #[serde(untagged)]
-    enum ImageSource<'a> {
-        Base64 {
-            data: &'a str,
-            media_type: &'static str,
-            #[serde(rename = "type")]
-            kind: &'static str,
-        },
-        Url {
-            #[serde(rename = "type")]
-            kind: &'static str,
-            url: &'a str,
-        },
-        File {
-            file_id: &'a str,
-            #[serde(rename = "type")]
-            kind: &'static str,
-        },
-    }
-    #[derive(Serialize)]
-    struct ImageBlock<'a> {
-        source: ImageSource<'a>,
-        #[serde(rename = "type")]
-        kind: &'static str,
-    }
-    #[derive(Serialize)]
-    #[serde(untagged)]
-    enum ResultPart<'a> {
-        Text(TextBlock<'a>),
-        Image(ImageBlock<'a>),
-    }
-    #[derive(Serialize)]
-    #[serde(untagged)]
-    enum ResultContent<'a> {
-        Text(&'static str),
-        SingleText([TextBlock<'a>; 1]),
-        Parts(Vec<ResultPart<'a>>),
-    }
-    #[derive(Serialize)]
-    struct ToolResultBlock<'a> {
-        content: ResultContent<'a>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        is_error: Option<bool>,
-        tool_use_id: Cow<'a, str>,
-        #[serde(rename = "type")]
-        kind: &'static str,
-    }
-    #[derive(Serialize)]
-    #[serde(untagged)]
-    enum UserBlock<'a> {
-        Text(TextBlock<'a>),
-        ToolResult(ToolResultBlock<'a>),
-        Image(ImageBlock<'a>),
-        Owned(Value),
-    }
-    #[derive(Serialize)]
-    struct ToolUseBlock<'a> {
-        id: Cow<'a, str>,
-        input: &'a Map<String, Value>,
-        name: &'a str,
-        #[serde(rename = "type")]
-        kind: &'static str,
-    }
-    #[derive(Serialize)]
-    #[serde(untagged)]
-    enum AssistantBlock<'a> {
-        BorrowedValue(&'a Value),
-        OwnedValue(Value),
-        WithoutTokens(MapWithout<'a>),
-        Text(TextBlock<'a>),
-        ToolUse(ToolUseBlock<'a>),
-    }
-    #[derive(Serialize)]
-    struct WireMsg<C: Serialize> {
-        content: C,
-        role: &'static str,
-    }
-
-    fn borrowed_image(image: &message::Image) -> Result<ImageBlock<'_>, EncodeError> {
-        let source = match &image.data {
-            DocumentSourceKind::Base64(data) => {
-                let media_type = image
-                    .media_type
-                    .as_ref()
-                    .filter(|media_type| {
-                        use ImageMediaType::{GIF, JPEG, PNG, WEBP};
-                        matches!(media_type, JPEG | PNG | GIF | WEBP)
-                    })
-                    .ok_or_else(unsendable)?;
-                ImageSource::Base64 {
-                    data: data.as_str(),
-                    media_type: message::MimeType::to_mime_type(media_type),
-                    kind: "base64",
-                }
-            }
-            DocumentSourceKind::Url(url) => ImageSource::Url {
-                kind: "url",
-                url: url.as_str(),
-            },
-            DocumentSourceKind::FileId(file_id) => ImageSource::File {
-                file_id: file_id.as_str(),
-                kind: "file",
-            },
-            DocumentSourceKind::Raw(_) | DocumentSourceKind::Unknown => return Err(unsendable()),
-        };
-        Ok(ImageBlock {
-            kind: "image",
-            source,
-        })
-    }
-
-    let mut out = JsonArrayWriter::with_capacity(estimate_history_json_bytes(history));
-    let mut has_cache_control = false;
-    let mut user_parts: Vec<UserBlock<'_>> = Vec::new();
-    let mut error_images: Vec<ImageBlock<'_>> = Vec::new();
-    let mut assistant_parts: Vec<AssistantBlock<'_>> = Vec::new();
-
-    for message in history {
-        match &**message {
-            Message::System { content } => {
-                out.push(&WireMsg {
-                    role: "system",
-                    content: [TextBlock {
-                        kind: "text",
-                        text: Cow::Borrowed(content.as_str()),
-                    }],
-                })?;
-            }
-            Message::User { content } => {
-                user_parts.clear();
-                error_images.clear();
-                for part in content {
-                    match part {
-                        UserContent::Text(part) if part.text.trim().is_empty() => {}
-                        UserContent::Text(part) => {
-                            user_parts.push(UserBlock::Text(TextBlock {
-                                kind: "text",
-                                text: Cow::Borrowed(part.text.as_str()),
-                            }));
-                        }
-                        UserContent::ToolResult(result) => {
-                            let content = if let [ToolResultContent::Text(part)] =
-                                result.content.as_slice()
-                                && !part.text.trim().is_empty()
-                            {
-                                ResultContent::SingleText([TextBlock {
-                                    kind: "text",
-                                    text: Cow::Borrowed(part.text.as_str()),
-                                }])
-                            } else {
-                                let mut items = Vec::with_capacity(result.content.len());
-                                for item in &result.content {
-                                    match item {
-                                        ToolResultContent::Text(part)
-                                            if part.text.trim().is_empty() => {}
-                                        ToolResultContent::Text(part) => {
-                                            items.push(ResultPart::Text(TextBlock {
-                                                kind: "text",
-                                                text: Cow::Borrowed(part.text.as_str()),
-                                            }));
-                                        }
-                                        ToolResultContent::Json { value } => {
-                                            items.push(ResultPart::Text(TextBlock {
-                                                kind: "text",
-                                                text: Cow::Owned(value.to_string()),
-                                            }));
-                                        }
-                                        ToolResultContent::Image(image) if result.is_error => {
-                                            error_images.push(borrowed_image(image)?);
-                                        }
-                                        ToolResultContent::Image(image) => {
-                                            items.push(ResultPart::Image(borrowed_image(image)?));
-                                        }
-                                    }
-                                }
-                                if items.is_empty() {
-                                    ResultContent::Text(if result.is_error {
-                                        "Tool failed with no output."
-                                    } else {
-                                        ""
-                                    })
-                                } else {
-                                    ResultContent::Parts(items)
-                                }
-                            };
-                            user_parts.push(UserBlock::ToolResult(ToolResultBlock {
-                                kind: "tool_result",
-                                tool_use_id: ids.spell_cow(&result.call),
-                                content,
-                                is_error: result.is_error.then_some(true),
-                            }));
-                        }
-                        UserContent::Image(image) => {
-                            user_parts.push(UserBlock::Image(borrowed_image(image)?));
-                        }
-                        UserContent::Document(document) => {
-                            user_parts.push(UserBlock::Owned(document_part(document)?));
-                        }
-                        UserContent::Audio(_) | UserContent::Video(_) => {
-                            return Err(unsendable());
-                        }
-                    }
-                }
-                for image in error_images.drain(..) {
-                    user_parts.push(UserBlock::Image(image));
-                }
-                if !user_parts.is_empty() {
-                    out.push(&WireMsg {
-                        role: "user",
-                        content: user_parts.as_slice(),
-                    })?;
-                }
-            }
-            Message::Assistant(turn) => {
-                assistant_parts.clear();
-                for block in &turn.content {
-                    if let AssistantContent::Opaque(opaque) = block {
-                        if opaque.kind() != Some("container") {
-                            has_cache_control |= opaque.item.get("cache_control").is_some();
-                            assistant_parts.push(AssistantBlock::BorrowedValue(&opaque.item));
-                        }
-                        continue;
-                    }
-                    match block.replay(target, ids) {
-                        Replay::Item(Cow::Borrowed(item)) => {
-                            has_cache_control |= item.get("cache_control").is_some();
-                            if item.get("type").and_then(Value::as_str) == Some("thinking")
-                                && let Some(map) = item.as_object()
-                                && map.contains_key("estimated_tokens")
-                            {
-                                assistant_parts.push(AssistantBlock::WithoutTokens(MapWithout {
-                                    map,
-                                    skip: "estimated_tokens",
-                                }));
-                            } else {
-                                assistant_parts.push(AssistantBlock::BorrowedValue(item));
-                            }
-                        }
-                        Replay::Item(Cow::Owned(mut item)) => {
-                            has_cache_control |= item.get("cache_control").is_some();
-                            if item.get("type").and_then(Value::as_str) == Some("thinking")
-                                && let Some(fields) = item.as_object_mut()
-                            {
-                                remove_preserving_order(fields, "estimated_tokens");
-                            }
-                            assistant_parts.push(AssistantBlock::OwnedValue(item));
-                        }
-                        Replay::Identity(_) => {
-                            if let Some(value) = assistant_part(block, target, ids) {
-                                has_cache_control |= value.get("cache_control").is_some();
-                                assistant_parts.push(AssistantBlock::OwnedValue(value));
-                            }
-                        }
-                        Replay::Rebuild => match block {
-                            AssistantContent::Text(part) => {
-                                assistant_parts.push(AssistantBlock::Text(TextBlock {
-                                    kind: "text",
-                                    text: Cow::Borrowed(part.text.as_str()),
-                                }));
-                            }
-                            AssistantContent::Reasoning(reasoning)
-                                if !reasoning.redacted && !reasoning.text.trim().is_empty() =>
-                            {
-                                assistant_parts.push(AssistantBlock::Text(TextBlock {
-                                    kind: "text",
-                                    text: Cow::Borrowed(reasoning.text.as_str()),
-                                }));
-                            }
-                            AssistantContent::ToolCall(call) => {
-                                assistant_parts.push(AssistantBlock::ToolUse(ToolUseBlock {
-                                    kind: "tool_use",
-                                    id: ids.spell_cow(&call.id),
-                                    name: call.function.name.as_str(),
-                                    input: &call.function.arguments,
-                                }));
-                            }
-                            AssistantContent::Image(_) => {
-                                assistant_parts.push(AssistantBlock::Text(TextBlock {
-                                    kind: "text",
-                                    text: Cow::Borrowed(completion::history::IMAGE_OMITTED),
-                                }));
-                            }
-                            AssistantContent::Reasoning(_) | AssistantContent::Opaque(_) => {}
-                        },
-                    }
-                }
-                if !assistant_parts.is_empty() {
-                    out.push(&WireMsg {
-                        role: "assistant",
-                        content: assistant_parts.as_slice(),
-                    })?;
-                }
-            }
-        }
-    }
-    Ok((out.finish(), has_cache_control))
 }
 
 /// `message` on the wire, its tool ids spelled by `ids`. `None` when no
@@ -957,12 +617,23 @@ fn tool_choice(choice: message::ToolChoice) -> Result<Value, EncodeError> {
 fn tools(
     tools: &[Arc<completion::ToolDefinition>],
     extra: Vec<Value>,
-    strict: bool,
+    supports_strict: bool,
+    default_strict: bool,
     eager: bool,
 ) -> Vec<Value> {
     let rig = tools.iter().map(|tool| {
+        let strict_wire = if supports_strict {
+            match tool.strict {
+                Some(completion::Strictness::ProviderDefault) => None,
+                Some(completion::Strictness::Off) => Some(false),
+                Some(completion::Strictness::On) => Some(true),
+                None => default_strict.then_some(true),
+            }
+        } else {
+            None
+        };
         let mut schema = tool.parameters.clone();
-        if strict {
+        if strict_wire == Some(true) {
             sanitize_strict_tool_schema(&mut schema);
         } else {
             nest_root_combinators(&mut schema);
@@ -971,7 +642,7 @@ fn tools(
             ("name", Some(Value::from(tool.name.as_str()))),
             ("description", Some(Value::from(tool.description.as_str()))),
             ("input_schema", Some(schema)),
-            ("strict", strict.then_some(Value::Bool(true))),
+            ("strict", strict_wire.map(Value::Bool)),
             ("eager_input_streaming", eager.then_some(Value::Bool(true))),
         ]))
     });
@@ -1120,8 +791,9 @@ fn repoint_moved_references(schema: &mut Map<String, Value>, moved: &[String]) {
 pub(super) fn split_system(
     history: &[Arc<Message>],
     mid: bool,
-) -> (Vec<Value>, Vec<Cow<'_, Message>>) {
+) -> (Vec<Value>, usize, Vec<Cow<'_, Message>>) {
     let mut system = Vec::new();
+    let mut leading_system_blocks = 0usize;
     let mut remaining = Vec::new();
     let mut deferred: Vec<&str> = Vec::new();
     let lead = history
@@ -1132,7 +804,10 @@ pub(super) fn split_system(
         match &**message {
             Message::System { content } if content.is_empty() => {}
             // The system messages that lead the history are the prompt.
-            Message::System { content } if index < lead => system.push(text(content)),
+            Message::System { content } if index < lead => {
+                system.push(text(content));
+                leading_system_blocks += 1;
+            }
             Message::System { .. } if mid && valid_system_message(history, index) => {
                 remaining.push(Cow::Borrowed(&**message));
             }
@@ -1155,7 +830,7 @@ pub(super) fn split_system(
             }
         }
     }
-    (system, remaining)
+    (system, leading_system_blocks, remaining)
 }
 
 /// Whether a system message may sit right after `history[index]`: it is a
@@ -1273,13 +948,9 @@ fn validate_cache_control(body: &FinalBody) -> Result<(), EncodeError> {
             .into_iter()
             .flatten()
     };
-    let message_blocks = (!body.has_raw("messages"))
-        .then(|| array("messages").flat_map(|message| message.arr("content")))
-        .into_iter()
-        .flatten();
     let markers = array("tools")
         .chain(array("system"))
-        .chain(message_blocks)
+        .chain(array("messages").flat_map(|message| message.arr("content")))
         .filter_map(|block| block.get("cache_control"))
         .chain(body.get("cache_control"))
         .filter(|marker| !marker.is_null());
@@ -1319,6 +990,8 @@ struct Markers<'a> {
 enum Spot {
     /// The final non-deferred tool.
     Tools,
+    /// The last block of the first `n` system blocks (1-based).
+    SystemBlock(usize),
     /// The last system block.
     System,
     /// The last markable block among the first blocks, as many as the
@@ -1344,6 +1017,7 @@ fn spot_block<'a>(
         Spot::Tools => tools
             .iter_mut()
             .rfind(|tool| tool.get("defer_loading") != Some(&Value::Bool(true))),
+        Spot::SystemBlock(count) => count.checked_sub(1).and_then(|idx| system.get_mut(idx)),
         Spot::System => system.last_mut(),
         Spot::Message(at, blocks) => messages
             .get_mut(at)?

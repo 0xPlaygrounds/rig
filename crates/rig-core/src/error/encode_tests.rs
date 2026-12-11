@@ -48,6 +48,8 @@ fn assert_request_building(case: &str, error: &ProviderError) {
         | ProviderError::MismatchedDimensions { .. }
         | ProviderError::Truncated
         | ProviderError::Stalled(_)
+        | ProviderError::TimedOut(_)
+        | ProviderError::TooLarge { .. }
         | ProviderError::Link(_)
         | ProviderError::Relayed(_) => {
             panic!("{case}: an encode failure must not classify as {error:?}")
@@ -99,6 +101,8 @@ fn provider_encode_failures_classify_as_request_building() {
             description: "d".into(),
             parameters: json!({"type": "object"}),
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         })
         .tool_choice(ToolChoice::Specific {
             function_names: vec![crate::message::ToolName::new("f").expect("tool name")],
