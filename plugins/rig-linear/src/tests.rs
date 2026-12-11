@@ -835,18 +835,18 @@ fn waiting_for_input_keeps_the_run_open_until_a_reply_or_the_deadline() {
     let mut app = active_app(&linear.url, "wait_for_input_secs = 900\n", &runtime);
     let addr = listen(&mut app);
     wait_until_started(&mut app);
-    let Some(main) = main_agent_of(&mut app) else {
-        panic!("missing main agent");
-    };
+    let main = main_agent_of(&mut app);
+    assert!(main.is_some(), "missing main agent");
+    let Some(main) = main else { return };
     let ask = || OutcomeArgs {
         status: OutcomeKind::NeedsInput,
         summary: "Which database?".to_owned(),
         options: Vec::new(),
     };
     call_outcome(&mut app, main, ask());
-    let Some(first) = app.world().resource::<Linear>().input_wait else {
-        panic!("the run should wait for the reply");
-    };
+    let first = app.world().resource::<Linear>().input_wait;
+    assert!(first.is_some(), "the run should wait for the reply");
+    let Some(first) = first else { return };
     assert!(app.world().get::<KeepRunning>(first).is_some());
     ana_says(&addr, "warm-reply", Some("Use SQLite."));
     update_until(&mut app, |app| {
@@ -855,9 +855,12 @@ fn waiting_for_input_keeps_the_run_open_until_a_reply_or_the_deadline() {
     assert!(!app.world().contains_resource::<ReportedOutcome>());
 
     call_outcome(&mut app, main, ask());
-    let Some(second) = app.world().resource::<Linear>().input_wait else {
-        panic!("the next question should have its own wait");
-    };
+    let second = app.world().resource::<Linear>().input_wait;
+    assert!(
+        second.is_some(),
+        "the next question should have its own wait"
+    );
+    let Some(second) = second else { return };
     app.world_mut().entity_mut(second).insert(Due);
     app.update();
     assert!(app.world().get::<KeepRunning>(second).is_none());

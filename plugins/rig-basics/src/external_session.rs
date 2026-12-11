@@ -100,7 +100,7 @@ pub enum OutcomeKind {
     Done,
     /// The task cannot be completed.
     GaveUp,
-    /// A person must answer first.
+    /// Further input is required before continuing.
     NeedsInput,
 }
 
@@ -115,7 +115,7 @@ pub struct ReportedOutcome {
     pub options: Vec<String>,
 }
 
-/// While this entity lives the external session is waiting for a person's reply.
+/// Marks an external session that is waiting for input.
 #[derive(Component, Debug)]
 pub struct SessionInputWait;
 

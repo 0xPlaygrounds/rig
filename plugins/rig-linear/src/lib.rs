@@ -167,8 +167,8 @@ const SPACING: Duration = Duration::from_secs(1);
 /// What the outcome tool says to the model.
 const OUTCOME_DESCRIPTION: &str = "End the run by reporting its outcome on the Linear issue \
 it is shown on. `status` is `done` when the task is complete, `gave_up` when it cannot be \
-completed, `needs_input` when a person must answer first. `summary` is posted as written, in \
-Markdown, for the people watching the issue: what was done or why not, and what is needed from \
+completed, `needs_input` when further input is required to continue. `summary` is posted as \
+written, in Markdown, for the people watching the issue: what was done or why not, and what is needed from \
 them. With `needs_input`, `options` may list short clickable choices for them to pick from. \
 Call it once, as the last thing you do.";
 
@@ -814,7 +814,7 @@ fn section_with_elicitation(
 ) -> String {
     let mut text = section(issue, can_report_outcome);
     if let Some(question) = last_elicitation.map(str::trim).filter(|q| !q.is_empty()) {
-        text.push_str("\n\nYour previous question on this session (awaiting the user's reply):\n");
+        text.push_str("\n\nYour previous question on this session (awaiting a reply):\n");
         text.push_str(question);
     }
     text

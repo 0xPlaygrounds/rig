@@ -78,7 +78,7 @@ Optional workflow state settings (all unset by default, case-insensitive,
 with environment overrides taking precedence over `[linear]`):
 
 - `started_state` (`RIG_LINEAR_STARTED_STATE`): target workflow state name on
-  claim or when a person replies while the issue is in `needs_input_state`.
+  claim or when a reply arrives while the issue is in `needs_input_state`.
 - `needs_input_state` (`RIG_LINEAR_NEEDS_INPUT_STATE`): workflow state name set
   when `report_outcome` ends with `needs_input`; replying in the session moves
   the issue back to `started_state` (or the lowest-position non-protected
