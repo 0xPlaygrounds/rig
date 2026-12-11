@@ -234,7 +234,8 @@ fn a_reply_the_provider_is_cancelling_takes_no_cancel_and_one_with_no_audio_no_t
     assert!(told.contains(&LiveEvent::PersonStarted));
     assert!(told.contains(&LiveEvent::ReplyEnded {
         reply: 1,
-        status: ReplyStatus::Cut
+        status: ReplyStatus::Cut,
+        why: ReplyEndReason::Cut,
     }));
     assert!(told.contains(&LiveEvent::NotTruncated { reply: 2 }));
     // The provider ends the turns here: the app's end of speech sends nothing.
@@ -333,7 +334,8 @@ fn what_comes_for_a_reply_that_was_cut_or_ended_is_not_a_new_replys() {
     assert_eq!(told.iter().filter(called).count(), 1, "{told:?}");
     assert!(told.contains(&LiveEvent::ReplyEnded {
         reply: 1,
-        status: ReplyStatus::Cut
+        status: ReplyStatus::Cut,
+        why: ReplyEndReason::Cut,
     }));
     assert!(
         !told
@@ -496,7 +498,7 @@ fn buffer(kind: &str, id: &str) -> Value {
 
 /// A call whose channel opened and whose session the provider described.
 fn call() -> Bench<Realtime<LiveChannel>> {
-    let (machine, _) = Realtime::for_call(setup(), AudioFormat::pcm16(8_000));
+    let (machine, _) = Realtime::for_call(setup(), AudioFormat::PCM_8K);
     let mut bench = Bench::open(machine);
     bench.read([
         json!({"type": "session.created", "session": {"id": "sess_1"}}),
@@ -522,7 +524,7 @@ fn unsupported(told: &[LiveEvent]) -> usize {
 
 #[test]
 fn a_calls_offer_carries_the_setup_and_its_channel_sends_none() {
-    let (machine, session) = Realtime::for_call(setup(), AudioFormat::pcm16(8_000));
+    let (machine, session) = Realtime::for_call(setup(), AudioFormat::PCM_8K);
     // The whole of it: the track's codec is the offer's, so no format is named.
     let input = json!({"turn_detection": {"type": "server_vad"}, "transcription": {"model": "gpt-4o-mini-transcribe"}});
     let tool = json!({"type": "function", "name": "get_weather", "description": "The weather.", "parameters": {"type": "object"}});
@@ -535,7 +537,7 @@ fn a_calls_offer_carries_the_setup_and_its_channel_sends_none() {
     // What the extra fields name is theirs, the model too.
     let mut other = setup();
     other.extra = Some(json!({"model": "another"}));
-    let (_, session) = Realtime::for_call(other, AudioFormat::pcm16(8_000));
+    let (_, session) = Realtime::for_call(other, AudioFormat::PCM_8K);
     assert_eq!(session.get("model"), Some(&json!("another")));
     // Until the provider describes the session a frame is nobody's and a request is refused.
     let mut bench = Bench::open(machine);
@@ -554,7 +556,7 @@ fn a_calls_offer_carries_the_setup_and_its_channel_sends_none() {
     ]);
     assert!(matches!(bench.told().as_slice(), [LiveEvent::Ready { .. }]));
     // Before the session is ready a frame is nobody's, whatever the provider says it plays.
-    let (early, _) = Realtime::for_call(setup(), AudioFormat::pcm16(8_000));
+    let (early, _) = Realtime::for_call(setup(), AudioFormat::PCM_8K);
     let mut early = Bench::open(early);
     early.read([created("a"), buffer("started", "a")]);
     early.media(frame());
@@ -563,7 +565,7 @@ fn a_calls_offer_carries_the_setup_and_its_channel_sends_none() {
         (vec![], 1)
     );
     // On a channel that never opens a frame is nobody's and a request is refused too, and nothing waits.
-    let (unopened, _) = Realtime::for_call(setup(), AudioFormat::pcm16(8_000));
+    let (unopened, _) = Realtime::for_call(setup(), AudioFormat::PCM_8K);
     let never = crate::driver::Opening::new(std::future::pending());
     let mut never = crate::session::LinkSession::new(unopened, never);
     assert!(never.media(Duration::ZERO, frame()).is_ok());
@@ -711,6 +713,7 @@ fn a_track_frame_is_of_the_reply_the_provider_plays_when_it_is_handed_over_in_ev
         let ended = |reply| LiveEvent::ReplyEnded {
             reply,
             status: ReplyStatus::Completed,
+            why: ReplyEndReason::Provider,
         };
         let ends = |event: &&LiveEvent| matches!(event, LiveEvent::ReplyEnded { .. });
         assert_eq!(
@@ -746,7 +749,8 @@ fn a_cut_on_a_call_clears_what_the_provider_plays_and_what_is_in_flight_is_held_
     );
     assert!(told.contains(&LiveEvent::ReplyEnded {
         reply: 1,
-        status: ReplyStatus::Cut
+        status: ReplyStatus::Cut,
+        why: ReplyEndReason::Cut,
     }));
     // The provider knows what it played: it says where it cut, and the app's guess is not sent.
     let played = Duration::from_millis(60);
@@ -777,7 +781,8 @@ fn a_cut_on_a_call_clears_what_the_provider_plays_and_what_is_in_flight_is_held_
     let told = bench.told();
     assert!(told.contains(&LiveEvent::ReplyEnded {
         reply: 2,
-        status: ReplyStatus::Cut
+        status: ReplyStatus::Cut,
+        why: ReplyEndReason::Cut,
     }));
     assert!(
         told.contains(&LiveEvent::NotTruncated { reply: 4 }),
@@ -821,6 +826,7 @@ fn a_reply_the_provider_cleared_is_cut_whichever_of_its_two_ends_comes_first() {
     let cut = |reply| LiveEvent::ReplyEnded {
         reply,
         status: ReplyStatus::Cut,
+        why: ReplyEndReason::Cut,
     };
     let mut bench = call();
     // No cut was asked: the provider cleared its buffer before the reply's generation ended.
@@ -1051,6 +1057,7 @@ fn a_late_start_that_names_no_reply_in_progress_leaves_the_one_playing() {
     let ended = LiveEvent::ReplyEnded {
         reply: 2,
         status: ReplyStatus::Completed,
+        why: ReplyEndReason::Provider,
     };
     let told = bench.told();
     assert_eq!(audio(&told), [(2, 0, 320), (2, 20, 320)]);
@@ -1093,6 +1100,7 @@ fn on_a_call_a_reply_ends_when_the_provider_stopped_playing_it_and_its_tool_resu
     let ended = |reply| LiveEvent::ReplyEnded {
         reply,
         status: ReplyStatus::Completed,
+        why: ReplyEndReason::Provider,
     };
     assert_eq!(
         bench.told(),

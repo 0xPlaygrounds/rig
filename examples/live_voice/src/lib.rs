@@ -103,8 +103,10 @@ where
             Mode = Ordered,
         >,
 {
-    let mut microphone = audio::Source::open(clip, M::INPUT.rate, M::INPUT.rate as usize / 10)?;
-    let mut speaker = audio::Sink::open(out, M::OUTPUT.rate)?;
+    let input_rate = machine.input_format().rate();
+    let output_rate = machine.output_format().rate();
+    let mut microphone = audio::Source::open(clip, input_rate, input_rate as usize / 10)?;
+    let mut speaker = audio::Sink::open(out, output_rate)?;
 
     let clock = Instant::now();
     let mut session = LinkSession::open(machine, &Sockets::new(TungsteniteClient::new()), dial);
@@ -171,7 +173,7 @@ where
                     control(&mut session, now, LiveControl::ToolResult { call, output })?;
                     quiet_since = None;
                 }
-                LiveEvent::ReplyEnded { reply, status } => {
+                LiveEvent::ReplyEnded { reply, status, .. } => {
                     println!("reply {reply} ended: {status:?}");
                     quiet_since = (spoke && status == ReplyStatus::Completed).then_some(now);
                 }

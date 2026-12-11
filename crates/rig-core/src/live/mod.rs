@@ -30,7 +30,7 @@
 //! ```
 //! use rig_core::live::{AudioFormat, LiveControl};
 //!
-//! let format = AudioFormat::pcm16(24_000);
+//! let format = AudioFormat::PCM_24K;
 //! let played = format.duration(4_800);
 //! assert_eq!(played.as_millis(), 100);
 //! let cut = LiveControl::Cut { reply: 1, played };
@@ -219,33 +219,6 @@ impl LiveWire for LiveSocket {
     const AUDIO: AudioRoute = AudioRoute::Events;
 }
 
-/// How long a microphone frame may wait in the session before it is dropped.
-pub const MIC_STALE: Duration = Duration::from_secs(2);
-
-/// Audio as 16-bit little-endian mono PCM at `rate` samples a second.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct AudioFormat {
-    /// Samples a second.
-    pub rate: u32,
-}
-
-impl AudioFormat {
-    /// PCM at `rate` samples a second.
-    #[must_use]
-    pub const fn pcm16(rate: u32) -> Self {
-        Self { rate }
-    }
-
-    /// How long `bytes` bytes of this format play.
-    #[must_use]
-    pub fn duration(self, bytes: u64) -> Duration {
-        let (samples, rate) = (bytes / 2, u64::from(self.rate.max(1)));
-        // The part of a second is under a thousand million nanoseconds.
-        let nanos = (samples % rate) * 1_000_000_000 / rate;
-        Duration::new(samples / rate, u32::try_from(nanos).unwrap_or(u32::MAX))
-    }
-}
-
 /// One chunk of a reply's audio.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioChunk {
@@ -284,13 +257,14 @@ pub type DelegationId = String;
 /// High-frequency media input handed to a live session without a [`CommandId`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum LiveMedia {
-    /// Microphone samples in the machine's [`Voice::INPUT`] format. They may
-    /// be dropped if still queued when [`MIC_STALE`] has elapsed.
+    /// Microphone samples in the machine's configured input [`AudioFormat`].
     Audio(Bytes),
     /// A frame read from the wire's media track, decoded to the format the
     /// machine was built with. The machine places it in a reply by its own
     /// rule, or holds it back. Only a wire whose audio is on a track takes it.
     Track(Bytes),
+    /// Caller speech activity mark from a [`SpeechDetector`] or application.
+    Activity(Activity),
     /// The microphone's audio ended for now. A machine whose provider
     /// decides the turns alone sends nothing for it.
     EndOfSpeech,
@@ -412,6 +386,21 @@ pub enum LiveEvent {
         reply: u64,
         /// How.
         status: ReplyStatus,
+        /// What boundary closed the reply.
+        why: ReplyEndReason,
+    },
+    /// Queued input audio reached a [`InputTrack::backlog_report`] threshold
+    /// (or one of its doublings).
+    InputBacklog {
+        /// Duration of audio currently queued on the input track.
+        queued: Duration,
+    },
+    /// One assembled caller utterance closed by [`Utterances`].
+    PersonSaid {
+        /// Joined spoken words of the utterance.
+        text: String,
+        /// Why the utterance closed.
+        why: UtteranceClose,
     },
     /// The provider cut what it keeps of the reply at `played`: where this
     /// side asked on a wire with audio in its events, where the provider
@@ -527,10 +516,10 @@ pub trait LiveMachine: Machine<Command = LiveInput, Event = LiveEvent, Link: Liv
 /// A provider's live machine on a wire with audio in its events: any of
 /// them runs an app written against [`LiveInput`] and [`LiveEvent`].
 pub trait Voice: LiveMachine {
-    /// The format of the microphone audio it takes.
-    const INPUT: AudioFormat;
-    /// The format of the reply audio it emits.
-    const OUTPUT: AudioFormat;
+    /// The format of the microphone audio this session takes.
+    fn input_format(&self) -> AudioFormat;
+    /// The format of the reply audio this session emits.
+    fn output_format(&self) -> AudioFormat;
 }
 
 impl<M: LiveMachine> LinkSession<M> {
@@ -572,16 +561,27 @@ impl<M: LiveMachine> LinkSession<M> {
     }
 }
 
+mod audio;
 mod control;
 mod json;
 mod observer;
 mod replies;
+mod track;
+mod transcript;
+mod utterance;
 
+pub use audio::{AudioFormat, SilenceLevel};
 pub use control::{
     CommandId, ErrorClass, ErrorMatch, ErrorPolicy, LiveOptions, MAX_PENDING_RECEIPTS, RawFrame,
     Receipt,
 };
 pub use observer::{LinkObservation, LinkObserver, ObserverOptions, StartupOutcome, StartupPhase};
+pub use replies::{ReplyBoundary, ReplyEndReason};
+pub use track::{DEFAULT_INPUT_TRACK_CAPACITY_BYTES, InputTrack, MIC_STALE, Pacing, TrackAt};
+pub use transcript::{FilteredFragment, TranscriptFilter, filter_fragment};
+pub use utterance::{
+    Activity, ActivityBatch, CaptionAdmission, SpeechDetector, UtteranceClose, Utterances,
+};
 
 pub(crate) use control::{CommandIds, Receipts};
 pub(crate) use json::{InlineList, OptBool, OptObj, OptStr, OptU64, parse_object};
@@ -589,6 +589,8 @@ use observer::LiveTap;
 pub(crate) use replies::Replies;
 #[cfg(test)]
 use replies::{CALLS, KEPT};
+pub(crate) use track::InputTrackState;
+pub(crate) use utterance::UtteranceTracker;
 
 /// `built` with the setup's extra fields merged over it, object by object.
 pub(crate) fn merged(mut built: Value, extra: Option<Value>) -> Value {
@@ -646,7 +648,8 @@ pub(crate) fn admit(route: AudioRoute, ready: bool, input: &LiveInput) -> Result
     use LiveInput::{Control, Media};
     use LiveMedia::{Audio, EndOfSpeech};
     let why = match (ready, route, input) {
-        (_, _, Control(_, Close)) | (_, Track, Media(LiveMedia::Track(_))) => return Ok(()),
+        (_, _, Control(_, Close) | Media(LiveMedia::Activity(_)))
+        | (_, Track, Media(LiveMedia::Track(_))) => return Ok(()),
         (
             false,
             _,
@@ -687,14 +690,26 @@ pub(crate) fn send_typed<W: LiveWire, T: Serialize>(
     out.send(LiveLane::Control, frame)
 }
 
+/// Queue a pre-serialized microphone audio frame on [`LiveLane::Audio`],
+/// optionally expiring at `stale_until` (or reliably when `None`).
+pub(crate) fn send_mic_frame_until<W: LiveWire>(
+    out: &mut Tx<W, LiveEvent>,
+    stale_until: Option<Duration>,
+    frame: String,
+) -> Result<(), ProviderError> {
+    match stale_until {
+        Some(until) => out.send_until(LiveLane::Audio, frame, until),
+        None => out.send(LiveLane::Audio, frame),
+    }
+}
+
 /// Queue a pre-serialized microphone audio frame until [`MIC_STALE`] from `now`.
 pub(crate) fn send_mic_frame<W: LiveWire>(
     out: &mut Tx<W, LiveEvent>,
     now: Duration,
     frame: String,
 ) -> Result<(), ProviderError> {
-    let stale = now.saturating_add(MIC_STALE);
-    out.send_until(LiveLane::Audio, frame, stale)
+    send_mic_frame_until(out, Some(now.saturating_add(MIC_STALE)), frame)
 }
 
 /// The link's close as the end of the session: a status other than a normal

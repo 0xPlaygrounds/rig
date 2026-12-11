@@ -36,8 +36,8 @@ use crate::live::encode;
 use crate::live::{
     AudioFormat, AudioRoute, CommandId, CommandIds, InlineList, LiveControl, LiveEvent, LiveInput,
     LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool, OptObj, OptStr,
-    RawFrame, Replies, ReplyStatus, Voice, admit, closed, decode, encode_audio_frame, merged,
-    parse_object, send, send_mic_frame, send_typed, text,
+    RawFrame, Replies, ReplyEndReason, ReplyStatus, Voice, admit, closed, decode,
+    encode_audio_frame, merged, parse_object, send, send_mic_frame, send_typed, text,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -79,7 +79,7 @@ impl GeminiLive {
             options: LiveOptions::default(),
             ids: CommandIds::new("gm"),
             ready: false,
-            replies: Replies::new(Self::OUTPUT),
+            replies: Replies::new(AudioFormat::PCM_24K),
         }
     }
 
@@ -120,12 +120,12 @@ impl GeminiLive {
         interrupted: bool,
         out: &mut Tx<LiveSocket, LiveEvent>,
     ) -> Result<(), crate::ProviderError> {
-        let status = match interrupted {
-            true => ReplyStatus::Cut,
-            false => ReplyStatus::Completed,
+        let (status, why) = match interrupted {
+            true => (ReplyStatus::Cut, ReplyEndReason::Cut),
+            false => (ReplyStatus::Completed, ReplyEndReason::Provider),
         };
         let open = self.replies.open();
-        if let Some(ended) = open.and_then(|reply| self.replies.end(reply, status, true)) {
+        if let Some(ended) = open.and_then(|reply| self.replies.end(reply, status, why, true)) {
             out.emit(ended)?;
         }
         Ok(())
@@ -290,8 +290,13 @@ impl LiveMachine for GeminiLive {
 }
 
 impl Voice for GeminiLive {
-    const INPUT: AudioFormat = AudioFormat::pcm16(16_000);
-    const OUTPUT: AudioFormat = AudioFormat::pcm16(24_000);
+    fn input_format(&self) -> AudioFormat {
+        AudioFormat::PCM_16K
+    }
+
+    fn output_format(&self) -> AudioFormat {
+        AudioFormat::PCM_24K
+    }
 }
 
 impl Machine for GeminiLive {
@@ -432,8 +437,6 @@ impl GeminiLive {
         }
         match input {
             LiveInput::Media(LiveMedia::Audio(samples)) => {
-                // `Self::INPUT` is compile-time constant 16 kHz PCM16.
-                const { assert!(Self::INPUT.rate == 16_000) };
                 let frame = encode_audio_frame(
                     r#"{"realtimeInput":{"audio":{"data":""#,
                     &samples,
@@ -441,8 +444,8 @@ impl GeminiLive {
                 );
                 send_mic_frame(out, now, frame)?;
             }
-            // A socket has no track: the frame was refused.
-            LiveInput::Media(LiveMedia::Track(_)) => {}
+            // A socket has no track: the frame was refused; activity marks are unused here.
+            LiveInput::Media(LiveMedia::Track(_) | LiveMedia::Activity(_)) => {}
             // After the audio before it, on its lane.
             LiveInput::Media(LiveMedia::EndOfSpeech) => {
                 out.send(

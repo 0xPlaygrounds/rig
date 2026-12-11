@@ -6,7 +6,53 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use super::{AudioChunk, AudioFormat, LiveError, LiveEvent, ReplyStatus};
+use super::{AudioChunk, AudioFormat, LiveError, LiveEvent, ReplyStatus, SilenceLevel};
+
+/// What boundary closed an assistant reply on [`LiveEvent::ReplyEnded`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReplyEndReason {
+    /// Ended after [`ReplyBoundary::silence_ends_after`] of silent audio.
+    Silence,
+    /// Cut by the application or by an inbound caption when
+    /// [`ReplyBoundary::cut_on_caption`] is `true`.
+    Cut,
+    /// Explicitly ended by a provider event (for example `response.done`).
+    Provider,
+    /// Ended once a held backend delegation settled.
+    Backend,
+}
+
+/// Configurable reply boundary rules for continuous-stream live wires (`L14`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReplyBoundary {
+    /// Duration of continuous silence that infers the end of a reply (default `1 s`).
+    pub silence_ends_after: Duration,
+    /// Amplitude floor treated as silence. `None` defaults to `0` on event wires
+    /// and `64` on media tracks.
+    pub silence_level: Option<SilenceLevel>,
+    /// Whether a spoken caption from the person cuts the active reply on this
+    /// side (default `false`).
+    pub cut_on_caption: bool,
+    /// Minimum sounded duration for a reply to count as substantive (closing an
+    /// open caller utterance when `Utterances::close_on_substantive_reply` is
+    /// enabled). Default `None`.
+    pub substantive_after: Option<Duration>,
+    /// Hold a reply open across silence while a delegation/backend call is
+    /// still waiting (default `false`).
+    pub hold_for_backend: bool,
+}
+
+impl Default for ReplyBoundary {
+    fn default() -> Self {
+        Self {
+            silence_ends_after: Duration::from_secs(1),
+            silence_level: None,
+            cut_on_caption: false,
+            substantive_after: None,
+            hold_for_backend: false,
+        }
+    }
+}
 use crate::error::ProviderError;
 
 /// How many replies a session keeps.
@@ -296,25 +342,45 @@ impl Replies {
         })
     }
 
-    /// End `reply` with `status`, or as cut if it was cut, and with `retire`
-    /// its calls. The event of its end, unless it had ended.
+    /// End `reply` with `status` and `why`, or as cut (`ReplyEndReason::Cut`)
+    /// if it was cut, and with `retire` its calls. The event of its end, unless
+    /// it had ended.
     pub(crate) fn end(
         &mut self,
         reply: u64,
         status: ReplyStatus,
+        why: ReplyEndReason,
         retire: bool,
     ) -> Option<LiveEvent> {
         let ended = self.reply(reply)?;
-        let (cut, status) = match ended.stage {
-            Stage::Open => (None, status),
-            Stage::Cut(heard) => (Some(heard), ReplyStatus::Cut),
+        let (cut, status, why) = match ended.stage {
+            Stage::Open => (None, status, why),
+            Stage::Cut(heard) => (Some(heard), ReplyStatus::Cut, ReplyEndReason::Cut),
             Stage::Ended(_) => return None,
         };
         ended.stage = Stage::Ended(cut);
         if retire {
             ended.retire();
         }
-        Some(LiveEvent::ReplyEnded { reply, status })
+        Some(LiveEvent::ReplyEnded { reply, status, why })
+    }
+
+    /// Whether `reply` currently has any tool call waiting for a result.
+    pub(crate) fn has_waiting_calls(&self, reply: u64) -> bool {
+        self.kept
+            .iter()
+            .find(|kept| kept.number == reply)
+            .is_some_and(Reply::waits)
+    }
+
+    /// Total audio duration emitted so far for `reply`.
+    pub(crate) fn reply_audio_duration(&self, reply: u64) -> Duration {
+        let bytes = self
+            .kept
+            .iter()
+            .find(|kept| kept.number == reply)
+            .map_or(0, Reply::bytes);
+        self.format.duration(bytes)
     }
 
     /// Whether `reply` was cut and has not ended.

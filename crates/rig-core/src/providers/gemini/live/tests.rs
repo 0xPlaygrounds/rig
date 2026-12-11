@@ -135,6 +135,7 @@ fn a_model_turn_is_one_reply_and_audio_after_its_end_is_the_next_replys() {
     let ended = LiveEvent::ReplyEnded {
         reply: 1,
         status: ReplyStatus::Completed,
+        why: ReplyEndReason::Provider,
     };
     assert_eq!(
         order,
@@ -154,6 +155,7 @@ fn a_model_turn_is_one_reply_and_audio_after_its_end_is_the_next_replys() {
     let cut = LiveEvent::ReplyEnded {
         reply: 2,
         status: ReplyStatus::Cut,
+        why: ReplyEndReason::Cut,
     };
     assert_eq!(bench.told(), [LiveEvent::PersonStarted, cut]);
 }
@@ -185,7 +187,8 @@ fn a_cut_holds_back_the_rest_of_the_reply_and_sends_the_provider_nothing() {
     assert!(told.contains(&LiveEvent::NotTruncated { reply: 1 }));
     assert!(told.contains(&LiveEvent::ReplyEnded {
         reply: 1,
-        status: ReplyStatus::Cut
+        status: ReplyStatus::Cut,
+        why: ReplyEndReason::Cut,
     }));
     assert_eq!(
         (bench.sent().len(), bench.session.machine().held()),

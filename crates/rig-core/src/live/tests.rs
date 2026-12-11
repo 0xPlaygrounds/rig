@@ -196,7 +196,12 @@ pub(crate) fn audio(events: &[LiveEvent]) -> Vec<(u64, u128, usize)> {
 
 /// How `reply` ended as it is ended now with no status of its own, if this ended it.
 fn end(replies: &mut Replies, reply: u64) -> Option<ReplyStatus> {
-    match replies.end(reply, ReplyStatus::Completed, false)? {
+    match replies.end(
+        reply,
+        ReplyStatus::Completed,
+        ReplyEndReason::Provider,
+        false,
+    )? {
         LiveEvent::ReplyEnded { status, .. } => Some(status),
         other => panic!("{other:?}"),
     }
@@ -217,7 +222,7 @@ fn call(replies: &mut Replies, reply: u64, id: &str, name: &str) -> Option<bool>
 
 #[test]
 fn audio_is_placed_in_its_own_reply_and_a_cut_reply_is_held_back() {
-    let mut replies = Replies::new(AudioFormat::pcm16(24_000));
+    let mut replies = Replies::new(AudioFormat::PCM_24K);
     let first = replies.named("a").expect("room");
     let second = replies.named("b").expect("room");
     assert_eq!((first, second), (Some(1), Some(2)));
@@ -265,13 +270,14 @@ fn audio_is_placed_in_its_own_reply_and_a_cut_reply_is_held_back() {
     // A reply that ended can still be cut, where the person had not heard all of it.
     assert_eq!(replies.cut(2, Duration::from_secs(9)), Ok(Some(Vec::new())));
 
-    let long = AudioFormat::pcm16(1).duration(u64::MAX);
+    let long = AudioFormat::pcm16(std::num::NonZeroU32::MIN).duration(u64::MAX);
     assert_eq!(long.as_secs(), u64::MAX / 2, "no length plateaus");
+    assert_eq!(AudioFormat::try_pcm16(0), None);
 }
 
 #[test]
 fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
-    let mut replies = Replies::new(AudioFormat::pcm16(24_000));
+    let mut replies = Replies::new(AudioFormat::PCM_24K);
     let answer = |replies: &mut Replies, id: &str| replies.answer(id, "sunny".into());
     let unknown = |id: &str| Err(LiveError::UnknownCall(id.to_owned()));
     let first = replies.start().expect("room");
@@ -335,6 +341,91 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
         CALLS
     );
     assert_eq!(made.last(), Some(&None));
+}
+
+/// Proof `P-L16`: opt-in sound-tag stripping is a pure per-fragment rule
+/// (definitory unit test; a cassette cannot prove more because no wire frame
+/// is held across fragments).
+#[test]
+fn sound_tag_filter_strips_valid_tags_without_buffering_or_merging_words() {
+    let forty = format!("[{}]", "a".repeat(40));
+    let scenarios = [
+        "I said [lip smack] yes",
+        "[ch",
+        "uckle] ok",
+        "2[gasp].5",
+        "[unit 4B] is mine",
+        "[gasp]",
+        "Thr[gasp]oat",
+        forty.as_str(),
+    ];
+
+    // Default (`TranscriptFilter::None`) passes every fragment unchanged.
+    for frag in scenarios {
+        let out = filter_fragment(TranscriptFilter::None, frag);
+        assert_eq!(out.text, frag);
+        assert!(out.removed_sounds.is_empty());
+        assert_eq!(out.other_tags, 0);
+    }
+
+    // Enabled with `max_len: 31`:
+    let f31 = TranscriptFilter::SoundTags {
+        max_len: 31,
+        report: true,
+    };
+    let s1 = filter_fragment(f31, "I said [lip smack] yes");
+    assert_eq!(s1.text, "I said yes");
+    assert_eq!(s1.removed_sounds, vec!["lip smack"]);
+    assert_eq!(s1.other_tags, 0);
+    assert!(s1.has_spoken_words);
+
+    // Split tag across two fragments is never buffered and passes through verbatim.
+    let s2a = filter_fragment(f31, "[ch");
+    let s2b = filter_fragment(f31, "uckle] ok");
+    assert_eq!(s2a.text, "[ch");
+    assert_eq!(s2b.text, "uckle] ok");
+    assert!(s2a.removed_sounds.is_empty() && s2b.removed_sounds.is_empty());
+
+    // Numeric punctuation (`2[gasp].5`) stays `2.5` (no spurious space before `.`).
+    let s3 = filter_fragment(f31, "2[gasp].5");
+    assert_eq!(s3.text, "2.5");
+    assert_eq!(s3.removed_sounds, vec!["gasp"]);
+
+    // Digit inside brackets (`[unit 4B]`) is NOT a sound tag -> preserved verbatim and counted.
+    let s4 = filter_fragment(f31, "[unit 4B] is mine");
+    assert_eq!(s4.text, "[unit 4B] is mine");
+    assert!(s4.removed_sounds.is_empty());
+    assert_eq!(s4.other_tags, 1);
+
+    // Fragment with only a sound tag emits empty text (no text event, no spoken words).
+    let s5 = filter_fragment(f31, "[gasp]");
+    assert_eq!(s5.text, "");
+    assert_eq!(s5.removed_sounds, vec!["gasp"]);
+    assert!(!s5.has_spoken_words);
+
+    // Words on either side of a removed tag never join (`Thr[gasp]oat` -> two words).
+    let s6 = filter_fragment(f31, "Thr[gasp]oat");
+    assert_eq!(s6.text, "Thr oat");
+    assert_eq!(s6.removed_sounds, vec!["gasp"]);
+
+    // Over `max_len` (40 letters > 31) passes through verbatim and counts as other_tags.
+    let s7 = filter_fragment(f31, &forty);
+    assert_eq!(s7.text, forty);
+    assert!(s7.removed_sounds.is_empty());
+    assert_eq!(s7.other_tags, 1);
+
+    // Tighter `max_len: 10`: `[lip smack]` (9 chars) is still stripped; `[loud chuckle]` (12 chars) stays.
+    let f10 = TranscriptFilter::SoundTags {
+        max_len: 10,
+        report: false,
+    };
+    assert_eq!(
+        filter_fragment(f10, "I said [lip smack] yes").text,
+        "I said yes"
+    );
+    let over10 = filter_fragment(f10, "ok [loud chuckle] now");
+    assert_eq!(over10.text, "ok [loud chuckle] now");
+    assert_eq!(over10.other_tags, 1);
 }
 
 #[test]

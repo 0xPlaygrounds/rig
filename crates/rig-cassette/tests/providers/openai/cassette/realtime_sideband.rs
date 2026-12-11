@@ -24,7 +24,7 @@ const MODEL: &str = "gpt-realtime-mini";
 const CELL: &str = "realtime_sideband/a_call_set_up_and_answered_from_an_attached_socket";
 
 /// The call's track is G.711: 8 kHz once decoded.
-const HEARD: AudioFormat = AudioFormat::pcm16(8_000);
+const HEARD: AudioFormat = AudioFormat::PCM_8K;
 
 fn bare() -> LiveSetup {
     LiveSetup {

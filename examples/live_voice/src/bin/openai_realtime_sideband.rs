@@ -33,7 +33,7 @@ async fn main() -> Result<()> {
         model: model.clone(),
         ..LiveSetup::default()
     };
-    let (machine, session) = Realtime::for_call(bare, AudioFormat::pcm16(8_000));
+    let (machine, session) = Realtime::for_call(bare, AudioFormat::PCM_8K);
     let exchange = async |offer| config.realtime_offer(&session, offer)?.post(&http).await;
     let attach = |call: Option<&str>| {
         let call = call.ok_or_else(|| anyhow!("the answer named no call"))?;

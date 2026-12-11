@@ -185,8 +185,9 @@ where
         >,
 {
     let clock = links.clone();
-    let factor = i32::try_from(M::INPUT.rate / 8_000).expect("a small factor");
-    let frame = (M::INPUT.rate as usize / 10) * 2;
+    let input_rate = machine.input_format().rate();
+    let factor = i32::try_from(input_rate / 8_000).expect("a small factor");
+    let frame = (input_rate as usize / 10) * 2;
     let frames = |name: &str| -> VecDeque<Vec<u8>> {
         let audio = upsampled(&clip(name), factor);
         audio.chunks(frame).map(<[u8]>::to_vec).collect()
@@ -280,7 +281,7 @@ where
                     ask(LiveControl::ToolResult { call, output });
                     answered = true;
                 }
-                LiveEvent::ReplyEnded { reply, status } => {
+                LiveEvent::ReplyEnded { reply, status, .. } => {
                     let said = status == ReplyStatus::Completed && told.reply(reply).2 > 0;
                     told.reply(reply).1 = Some(status);
                     told.live.retain(|live| *live != reply);
@@ -300,6 +301,8 @@ where
                 LiveEvent::ReplyStarted { reply } => told.began(reply),
                 LiveEvent::Ended(reason) => told.ended = Some(reason),
                 LiveEvent::PersonStopped
+                | LiveEvent::PersonSaid { .. }
+                | LiveEvent::InputBacklog { .. }
                 | LiveEvent::NotTruncated { .. }
                 | LiveEvent::Accepted { .. }
                 | LiveEvent::Raw(_) => {}
@@ -790,7 +793,7 @@ where
                         });
                     }
                 }
-                LiveEvent::ReplyEnded { reply, status } => {
+                LiveEvent::ReplyEnded { reply, status, .. } => {
                     let said = status == ReplyStatus::Completed && told.reply(reply).2 > 0;
                     told.reply(reply).1 = Some(status);
                     told.live.retain(|live| *live != reply);
@@ -810,6 +813,8 @@ where
                 LiveEvent::ReplyStarted { reply } => told.began(reply),
                 LiveEvent::Ended(reason) => told.ended = Some(reason),
                 LiveEvent::PersonStopped
+                | LiveEvent::PersonSaid { .. }
+                | LiveEvent::InputBacklog { .. }
                 | LiveEvent::NotTruncated { .. }
                 | LiveEvent::Accepted { .. }
                 | LiveEvent::Raw(_) => {}

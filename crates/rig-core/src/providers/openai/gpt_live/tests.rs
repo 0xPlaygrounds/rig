@@ -114,6 +114,7 @@ fn a_reply_is_the_sound_between_silences_and_its_audio_is_never_the_next_replys(
     let ended = LiveEvent::ReplyEnded {
         reply: 1,
         status: ReplyStatus::Completed,
+        why: ReplyEndReason::Silence,
     };
     assert_eq!(
         told.get(10..12),
@@ -141,6 +142,7 @@ fn a_second_of_silence_ends_a_reply_that_never_sounded() {
     let ended = LiveEvent::ReplyEnded {
         reply: 1,
         status: ReplyStatus::Completed,
+        why: ReplyEndReason::Silence,
     };
     let said = LiveEvent::Said {
         reply: 2,
@@ -180,7 +182,8 @@ fn a_cut_holds_back_the_rest_of_the_reply_until_the_provider_falls_silent() {
     assert!(told.contains(&LiveEvent::NotTruncated { reply: 1 }));
     assert!(told.contains(&LiveEvent::ReplyEnded {
         reply: 1,
-        status: ReplyStatus::Cut
+        status: ReplyStatus::Cut,
+        why: ReplyEndReason::Cut,
     }));
     assert_eq!(bench.session.machine().held(), 16);
 }
@@ -231,7 +234,8 @@ fn a_cut_reply_also_ends_when_the_provider_speaks_after_it_heard_the_person() {
         );
         assert!(told.contains(&LiveEvent::ReplyEnded {
             reply: 1,
-            status: ReplyStatus::Cut
+            status: ReplyStatus::Cut,
+            why: ReplyEndReason::Cut,
         }));
         assert_eq!(bench.session.machine().held(), 3);
     }
@@ -264,6 +268,7 @@ fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
     let ended = LiveEvent::ReplyEnded {
         reply: 1,
         status: ReplyStatus::Completed,
+        why: ReplyEndReason::Silence,
     };
     assert_eq!(told.get(2), Some(&call(1, "d1")));
     assert_eq!(
@@ -289,6 +294,7 @@ fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
     let cut = LiveEvent::ReplyEnded {
         reply: 2,
         status: ReplyStatus::Cut,
+        why: ReplyEndReason::Cut,
     };
     let told = bench.told();
     assert_eq!(
@@ -450,7 +456,7 @@ fn track(frames: usize, level: i16) -> Vec<LiveMedia> {
 
 #[test]
 fn a_session_begun_with_an_offer_sends_no_start_and_its_replies_are_the_tracks_sound() {
-    let (machine, session) = GptLive::for_call(setup(true), AudioFormat::pcm16(8_000));
+    let (machine, session) = GptLive::for_call(setup(true), AudioFormat::PCM_8K);
     let expected = json!({
         "model": "gpt-live-1",
         "instructions": "Be brief.",
@@ -508,7 +514,15 @@ fn a_session_begun_with_an_offer_sends_no_start_and_its_replies_are_the_tracks_s
         [track(5, 900), track(1, 0), track(1, 900)].concat(),
     );
     let told = bench.told();
-    let ended = |reply, status| LiveEvent::ReplyEnded { reply, status };
+    let ended = |reply, status| LiveEvent::ReplyEnded {
+        reply,
+        why: if status == ReplyStatus::Cut {
+            ReplyEndReason::Cut
+        } else {
+            ReplyEndReason::Silence
+        },
+        status,
+    };
     assert_eq!(told.get(1), Some(&ended(1, ReplyStatus::Completed)));
     assert!(told.contains(&ended(2, ReplyStatus::Cut)));
     let placed = audio(&told);
@@ -573,6 +587,7 @@ fn silence_after_a_cut_of_a_reply_that_never_sounded_is_not_counted_as_held_back
     let ended = LiveEvent::ReplyEnded {
         reply: 1,
         status: ReplyStatus::Cut,
+        why: ReplyEndReason::Cut,
     };
     assert!(bench.told().ends_with(&[ended]));
     assert_eq!(bench.session.machine().held(), 0);
@@ -595,13 +610,6 @@ fn a_second_start_a_format_of_no_rate_and_a_frame_of_no_bytes_change_nothing() {
     let told = bench.told();
     let ends = |event: &LiveEvent| matches!(event, LiveEvent::ReplyEnded { .. });
     assert!(!told.iter().any(ends), "{told:?}");
-    // A track decoded to a format of no rate still has replies longer than a frame.
-    let (machine, _) = GptLive::for_call(setup(true), AudioFormat::pcm16(0));
-    let mut bench = Bench::open(machine);
-    bench.read([started]);
-    track(3, 900)
-        .into_iter()
-        .for_each(|frame| bench.media(frame));
-    let told = bench.told();
-    assert_eq!((audio(&told).len(), told.iter().any(ends)), (3, false));
+    // A zero sample rate cannot construct a valid AudioFormat.
+    assert_eq!(AudioFormat::try_pcm16(0), None);
 }

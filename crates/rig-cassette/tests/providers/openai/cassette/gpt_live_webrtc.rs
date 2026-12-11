@@ -24,7 +24,7 @@ const MODEL: &str = "gpt-live-1";
 const CELL: &str = "gpt_live_webrtc/two_voice_turns_a_cut_and_a_tool_call";
 
 /// The call's track is G.711: 8 kHz once decoded.
-const HEARD: AudioFormat = AudioFormat::pcm16(8_000);
+const HEARD: AudioFormat = AudioFormat::PCM_8K;
 
 /// The cell's setup, told to delegate: this provider is given no tool list.
 fn delegating() -> rig::live::LiveSetup {

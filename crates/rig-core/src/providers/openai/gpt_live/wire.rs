@@ -3,13 +3,20 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 
-use super::FORMAT;
-use crate::live::{AudioRoute, LiveSetup, LiveWire, OptObj, OptStr, OptU64, merged};
+use crate::live::{AudioFormat, AudioRoute, LiveSetup, LiveWire, OptObj, OptStr, OptU64, merged};
 
-/// The session `setup` starts on the wire `W`.
-pub(super) fn start<W: LiveWire>(setup: LiveSetup) -> Value {
+fn audio_format_json(format: AudioFormat) -> Value {
+    match format {
+        AudioFormat::Pcm16 { rate } => json!({"type": "audio/pcm", "rate": rate.get()}),
+        AudioFormat::G711Mu => json!({"type": "audio/pcmu"}),
+        AudioFormat::G711A => json!({"type": "audio/pcma"}),
+    }
+}
+
+/// The session `setup` starts on the wire `W` with `input_format`.
+pub(super) fn start<W: LiveWire>(setup: LiveSetup, input_format: AudioFormat) -> Value {
     // A track's codec is its offer's: the format is named only where audio is in the events.
-    let format = json!({"format": {"type": "audio/pcm", "rate": FORMAT.rate}});
+    let format = json!({"format": audio_format_json(input_format)});
     let audio = (W::AUDIO == AudioRoute::Events).then_some(format);
     let voice = setup.voice.map(|voice| json!({"output": {"voice": voice}}));
     let audio = merged(merged(json!({}), audio), voice);
