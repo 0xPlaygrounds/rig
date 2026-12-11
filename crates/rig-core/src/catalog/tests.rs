@@ -140,7 +140,7 @@ fn a_models_dev_row_becomes_a_spec() {
         ]
     );
     assert!(claude.compat.adaptive_thinking && !claude.compat.binds_context);
-    let pricing = claude.pricing.expect("priced");
+    let pricing = claude.pricing.as_ref().expect("priced");
     assert_eq!((pricing.input, pricing.output), (3.0, 15.0));
     assert_eq!((pricing.cache_read, pricing.cache_write), (Some(0.3), None));
 
@@ -189,7 +189,7 @@ fn an_override_wins_field_by_field() {
     assert_eq!(claude.max_output_tokens, Some(128_000));
     assert_eq!(claude.context_window, Some(200_000), "kept");
     assert_eq!(claude.reasoning.budget().cloned(), Some(1024..=128_000));
-    let pricing = claude.pricing.expect("priced");
+    let pricing = claude.pricing.as_ref().expect("priced");
     assert_eq!((pricing.input, pricing.output), (5.0, 15.0));
     assert!(claude.compat.binds_context && claude.compat.adaptive_thinking);
     assert!(claude.compat.prefill);
@@ -663,7 +663,7 @@ fn a_spec_built_in_code_joins_the_catalog() {
     assert_eq!((bare.context_window, bare.max_output_tokens), (None, None));
     assert!(bare.input.text && !bare.input.image);
     assert!(!bare.reasoning.supported() && !bare.tools && !bare.deprecated);
-    assert_eq!((bare.pricing, bare.sampling), (None, None));
+    assert_eq!((bare.pricing.as_ref(), bare.sampling), (None, None));
     assert_eq!(bare.compat, Compat::default());
 
     let mut catalog = Catalog::builtin().clone();
@@ -1413,7 +1413,10 @@ fn a_models_dev_refresh_updates_what_rig_does_not_pin() {
     .expect("reads");
     let refreshed = builtin.with_models_dev(&fetched);
     let chat = spec(&refreshed, "deepseek", "deepseek-v4-flash");
-    assert_eq!(chat.pricing.map(|p| (p.input, p.output)), Some((9.0, 18.0)));
+    assert_eq!(
+        chat.pricing.as_ref().map(|p| (p.input, p.output)),
+        Some((9.0, 18.0))
+    );
     assert_eq!(chat.context_window, Some(4096));
     assert_eq!(
         chat.max_output_tokens,
@@ -1429,7 +1432,7 @@ fn a_models_dev_refresh_updates_what_rig_does_not_pin() {
     let after = spec(&refreshed, "anthropic", "claude-sonnet-4-5");
     assert_eq!(after.reasoning, before.reasoning, "reviewed, so kept");
     assert_eq!(
-        after.pricing.map(|p| p.input),
+        after.pricing.as_ref().map(|p| p.input),
         Some(99.0),
         "not pinned, so updated"
     );
@@ -1747,5 +1750,590 @@ fn a_spec_with_no_input_writes_an_empty_input_list() {
     assert_eq!(
         bare.to_row_json().get("modalities"),
         Some(&serde_json::json!({"input": []}))
+    );
+}
+
+/// Decisions requests bill input and cache only (never output), Fast
+/// (`priority`) tier bills the tier's published rates, long-context requests
+/// above the model's threshold bill the long-context tier, live sessions bill
+/// linearly per active minute, audio tokens bill at audio rates, and unpriced
+/// models or parts never produce zero.
+#[test]
+fn extended_pricing_decisions_tiers_long_context_live_and_audio() {
+    use crate::completion::Usage;
+    use std::time::Duration;
+
+    let builtin = Catalog::builtin();
+
+    // 1. Decisions request on gpt-6-luna (below the 272k long-context
+    //    threshold) with input, cache, and output tokens costs input and cache
+    //    only (never output).
+    let luna = spec(builtin, "openai", "gpt-6-luna");
+    let luna_pricing = luna.pricing.as_ref().expect("gpt-6-luna is priced");
+    let decide_usage = Usage::new()
+        .input_tokens(100_000)
+        .cached_input_tokens(20_000)
+        .output_tokens(50_000);
+    let decide_cost = luna_pricing
+        .cost_for(&decide_usage, BilledOperation::Decisions, None)
+        .expect("decisions request is priced");
+    // Uncached input = 80k * $0.10/M = $0.008; cache read = 20k * $0.01/M = $0.0002; output = $0.
+    assert!((decide_cost.input.unwrap_or(-1.0) - 0.008).abs() < 1e-12);
+    assert!((decide_cost.cache_read.unwrap_or(-1.0) - 0.0002).abs() < 1e-12);
+    assert_eq!(decide_cost.output, Some(0.0));
+    assert!((decide_cost.total - 0.0082).abs() < 1e-12);
+    assert!(decide_cost.is_complete());
+
+    // A Decisions response that omits output_tokens still prices cleanly.
+    let decide_no_out = Usage::new()
+        .input_tokens(100_000)
+        .cached_input_tokens(20_000);
+    let decide_no_out_cost = luna_pricing
+        .cost_for(&decide_no_out, BilledOperation::Decisions, None)
+        .expect("output_tokens not required for Decisions");
+    assert!((decide_no_out_cost.total - 0.0082).abs() < 1e-12);
+
+    // Pricing with bills_output = false also skips output on Completion.
+    let no_out_pricing = luna_pricing.clone().with_bills_output(false);
+    let no_out_cost = no_out_pricing
+        .cost(&decide_usage)
+        .expect("bills_output=false prices input and cache only");
+    assert!((no_out_cost.total - 0.0082).abs() < 1e-12);
+
+    // 2. Same Decisions request at the Fast (`priority`) tier costs the tier's rate (2x).
+    let fast_decide = luna_pricing
+        .cost_for(&decide_usage, BilledOperation::Decisions, Some("priority"))
+        .expect("gpt-6-luna has priority tier pricing");
+    // Uncached input = 80k * $0.20/M = $0.016; cache read = 20k * $0.02/M = $0.0004; output = $0.
+    assert!((fast_decide.input.unwrap_or(-1.0) - 0.016).abs() < 1e-12);
+    assert!((fast_decide.cache_read.unwrap_or(-1.0) - 0.0004).abs() < 1e-12);
+    assert_eq!(fast_decide.output, Some(0.0));
+    assert!((fast_decide.total - 0.0164).abs() < 1e-12);
+
+    // Standard tier synonyms ("default", "standard", "auto") resolve to base rates.
+    for standard in ["default", "standard", "auto"] {
+        let same = luna_pricing
+            .cost_for(&decide_usage, BilledOperation::Decisions, Some(standard))
+            .expect("standard synonym prices at base");
+        assert!((same.total - 0.0082).abs() < 1e-12);
+    }
+
+    // An unlisted non-standard tier returns None, never standard rates or zero.
+    assert!(
+        luna_pricing
+            .cost_for(
+                &decide_usage,
+                BilledOperation::Completion,
+                Some("ultrafast")
+            )
+            .is_none()
+    );
+
+    // 3. Long-context tier: requests above the 272k threshold bill at
+    //    the long-context rate; requests at or below stay at the base rate.
+    let at_threshold = Usage::new().input_tokens(272_000).output_tokens(100_000);
+    let base_cost = luna_pricing.cost(&at_threshold).expect("base tier priced");
+    assert!((base_cost.total - (272_000.0 * 0.1 + 100_000.0 * 0.5) / 1_000_000.0).abs() < 1e-12);
+
+    let over_threshold = Usage::new()
+        .input_tokens(300_000)
+        .cached_input_tokens(100_000)
+        .output_tokens(100_000);
+    let lc_cost = luna_pricing
+        .cost(&over_threshold)
+        .expect("long-context tier priced");
+    // Uncached 200k * $0.20/M = $0.04; cached 100k * $0.02/M = $0.002; output 100k * $0.75/M = $0.075.
+    assert!((lc_cost.total - (0.04 + 0.002 + 0.075)).abs() < 1e-12);
+    assert!(lc_cost.is_complete());
+
+    // Factor tiers scale long-context rates cleanly too.
+    let factored = Pricing::new(1.0, 4.0)
+        .with_long_context(LongContext::new(
+            200_000,
+            Rates {
+                input: Some(2.0),
+                output: Some(6.0),
+                ..Rates::default()
+            },
+        ))
+        .with_tier(TierPricing::factor("priority", 2.0));
+    let factored_lc = factored
+        .cost_for(
+            &Usage::new().input_tokens(250_000).output_tokens(50_000),
+            BilledOperation::Completion,
+            Some("priority"),
+        )
+        .expect("factor tier scales long-context");
+    assert!((factored_lc.total - (250_000.0 * 4.0 + 50_000.0 * 12.0) / 1_000_000.0).abs() < 1e-12);
+
+    // 4. Live voice session pricing on gpt-live-1.1 and gpt-live-1:
+    //    90 s active costs 1.5x the per-minute price; token cost is None, never 0.
+    let live_1_1 = spec(builtin, "openai", "gpt-live-1.1");
+    assert!(!live_1_1.deprecated);
+    let live_pricing = live_1_1.pricing.as_ref().expect("gpt-live-1.1 is priced");
+    let per_minute = live_pricing
+        .session_per_minute
+        .expect("gpt-live-1.1 lists session_per_minute");
+    assert!((per_minute - 0.05).abs() < 1e-12);
+    let ninety_secs = live_pricing
+        .session_cost(Duration::from_secs(90))
+        .expect("session cost priced");
+    assert!((ninety_secs - 1.5 * per_minute).abs() < 1e-12);
+    assert!(
+        live_pricing.cost(&decide_usage).is_none(),
+        "session-only model has no token price, never zero"
+    );
+
+    let live_1 = spec(builtin, "openai", "gpt-live-1");
+    assert!(live_1.deprecated);
+    let live_1_pricing = live_1.pricing.as_ref().expect("gpt-live-1 is priced");
+    assert_eq!(live_1_pricing.session_per_minute, Some(0.05));
+
+    // 5. Audio token pricing on gpt-realtime-2.1 (input: 32, cache_read: 0.4, output: 64).
+    let realtime = spec(builtin, "openai", "gpt-realtime-2.1");
+    let rt_pricing = realtime
+        .pricing
+        .as_ref()
+        .expect("gpt-realtime-2.1 is priced");
+    let audio_usage = AudioUsage::new()
+        .input_tokens(500_000)
+        .cached_input_tokens(250_000)
+        .output_tokens(125_000);
+    let audio_cost = rt_pricing
+        .audio_cost(&audio_usage)
+        .expect("audio tokens priced");
+    // 0.5M * $32 = $16; 0.25M * $0.4 = $0.10; 0.125M * $64 = $8 -> $24.10.
+    assert!((audio_cost.input.unwrap_or(-1.0) - 16.0).abs() < 1e-12);
+    assert!((audio_cost.cache_read.unwrap_or(-1.0) - 0.10).abs() < 1e-12);
+    assert!((audio_cost.output.unwrap_or(-1.0) - 8.0).abs() < 1e-12);
+    assert!((audio_cost.total - 24.10).abs() < 1e-12);
+    assert!(audio_cost.is_complete());
+
+    // 6. Unpriced models and unpriced audio components return None, never 0.
+    let unpriced_model = spec(builtin, "openai", "tts-1");
+    assert_eq!(unpriced_model.pricing, None);
+    assert!(
+        luna_pricing.audio_cost(&audio_usage).is_none(),
+        "model without audio rates returns None"
+    );
+    assert!(
+        luna_pricing.session_cost(Duration::from_secs(60)).is_none(),
+        "model without session rate returns None"
+    );
+    let partial_audio = Pricing::new(1.0, 2.0).with_audio(AudioPricing::new().with_input(32.0));
+    assert!(
+        partial_audio
+            .audio_cost(&AudioUsage::new().input_tokens(1000).output_tokens(1000))
+            .is_none(),
+        "unpriced audio output component must return None, never zero"
+    );
+    assert!(
+        partial_audio
+            .audio_cost(&AudioUsage::new().input_tokens(1_000_000))
+            .is_some_and(|cost| (cost.total - 32.0).abs() < 1e-12),
+        "zero output tokens do not require an audio output rate"
+    );
+}
+
+/// Multi-bracket long-context schedules (e.g. 32k and 128k) select the highest
+/// exceeded threshold, and `CostDetails::tier_for` matches `Pricing::for_input_tokens`.
+#[test]
+fn multi_bracket_long_context_picks_the_highest_exceeded_threshold() {
+    let builtin = Catalog::builtin();
+    let qwen = spec(builtin, "openrouter", "qwen/qwen3-coder-flash");
+    let pricing = qwen.pricing.as_ref().expect("priced");
+    assert_eq!(qwen.details.cost.tier_for(32_000), None);
+    let mid = qwen
+        .details
+        .cost
+        .tier_for(50_000)
+        .expect("above 32k bracket");
+    let high = qwen
+        .details
+        .cost
+        .tier_for(200_000)
+        .expect("above 128k bracket");
+    assert_eq!(
+        pricing.for_input_tokens(50_000).input,
+        mid.input.unwrap_or(-1.0)
+    );
+    assert_eq!(
+        pricing.for_input_tokens(200_000).input,
+        high.input.unwrap_or(-1.0)
+    );
+    assert!(high.input > mid.input);
+}
+
+/// Session-only pricing round-trips through `Catalog::insert` without
+/// fabricating zero token rates.
+#[test]
+fn session_only_pricing_round_trips_through_catalog_insert() {
+    let openai = ProviderId::catalog("openai").expect("known vendor");
+    let mut catalog = Catalog::default();
+    catalog.insert(ModelSpec::new(openai, "custom-live").with_pricing(Pricing::session(0.08)));
+    let stored = spec(&catalog, "openai", "custom-live");
+    let pricing = stored.pricing.as_ref().expect("pricing preserved");
+    assert!(!pricing.has_token_rates());
+    assert_eq!(pricing.session_per_minute, Some(0.08));
+    assert!(
+        pricing
+            .cost(
+                &crate::completion::Usage::new()
+                    .input_tokens(100)
+                    .output_tokens(50)
+            )
+            .is_none()
+    );
+    let reloaded = Catalog::from_overrides(
+        &serde_json::json!({
+            "openai": { "models": { "custom-live": stored.to_row_json() } }
+        })
+        .to_string(),
+        &catalog,
+    )
+    .expect("row json reloads");
+    let reloaded_spec = spec(&reloaded, "openai", "custom-live");
+    assert_eq!(
+        reloaded_spec
+            .pricing
+            .as_ref()
+            .and_then(|p| p.session_per_minute),
+        Some(0.08)
+    );
+    assert!(
+        reloaded_spec
+            .pricing
+            .as_ref()
+            .is_some_and(|p| !p.has_token_rates())
+    );
+}
+
+/// Flattening via `for_input_tokens` must agree with direct `cost_for` across
+/// sparse brackets, Decisions, factor tiers, and explicit-rate tiers.
+#[test]
+fn flattened_and_direct_pricing_agree_on_sparse_brackets_and_tiers() {
+    use crate::completion::Usage;
+
+    // Sparse long-context bracket: only input is listed (output is omitted).
+    let sparse = Pricing::new(1.0, 2.0).with_long_context(LongContext::new(
+        100_000,
+        Rates {
+            input: Some(4.0),
+            output: None,
+            ..Rates::default()
+        },
+    ));
+    let over = Usage::new().input_tokens(150_000).output_tokens(1_000);
+    assert_eq!(sparse.cost(&over), None);
+    assert_eq!(sparse.for_input_tokens(150_000).cost(&over), None);
+    // Decisions does not require output, so both paths price input identically.
+    let direct_dec = sparse
+        .cost_for(&over, BilledOperation::Decisions, None)
+        .expect("decisions needs only input");
+    let flat_dec = sparse
+        .for_input_tokens(150_000)
+        .cost_for(&over, BilledOperation::Decisions, None)
+        .expect("flattened decisions needs only input");
+    assert_eq!(direct_dec, flat_dec);
+
+    // On gpt-6-luna above 272k, priority tier has no long-context schedule:
+    // both direct and flattened pricing must return None (never short-context rates).
+    let luna = spec(Catalog::builtin(), "openai", "gpt-6-luna")
+        .pricing
+        .as_ref()
+        .expect("priced");
+    let over_luna = Usage::new().input_tokens(300_000).output_tokens(1_000);
+    assert_eq!(
+        luna.cost_for(&over_luna, BilledOperation::Completion, Some("priority")),
+        None
+    );
+    assert_eq!(
+        luna.for_input_tokens(300_000).cost_for(
+            &over_luna,
+            BilledOperation::Completion,
+            Some("priority")
+        ),
+        None
+    );
+
+    // Explicit tier with its own long-context threshold (100k) while base has none.
+    let tier_only_lc = Pricing::new(1.0, 2.0).with_tier(
+        TierPricing::rates(
+            "priority",
+            Rates {
+                input: Some(2.0),
+                output: Some(4.0),
+                ..Rates::default()
+            },
+        )
+        .with_long_context(LongContext::new(
+            100_000,
+            Rates {
+                input: Some(6.0),
+                output: Some(12.0),
+                ..Rates::default()
+            },
+        )),
+    );
+    let direct = tier_only_lc
+        .cost_for(&over, BilledOperation::Completion, Some("priority"))
+        .expect("tier long-context applies even without base long-context");
+    let flat = tier_only_lc
+        .for_input_tokens(150_000)
+        .cost_for(&over, BilledOperation::Completion, Some("priority"))
+        .expect("flattened tier long-context agrees");
+    assert_eq!(direct, flat);
+    assert!((direct.total - (150_000.0 * 6.0 + 1_000.0 * 12.0) / 1_000_000.0).abs() < 1e-12);
+
+    // Base threshold 100k, tier threshold 200k: at 150k the tier stays in its own base bracket.
+    let higher_tier_lc = Pricing::new(1.0, 2.0)
+        .with_long_context(LongContext::new(
+            100_000,
+            Rates {
+                input: Some(3.0),
+                output: Some(6.0),
+                ..Rates::default()
+            },
+        ))
+        .with_tier(
+            TierPricing::rates(
+                "priority",
+                Rates {
+                    input: Some(2.0),
+                    output: Some(4.0),
+                    ..Rates::default()
+                },
+            )
+            .with_long_context(LongContext::new(
+                200_000,
+                Rates {
+                    input: Some(8.0),
+                    output: Some(16.0),
+                    ..Rates::default()
+                },
+            )),
+        );
+    let mid = higher_tier_lc
+        .cost_for(&over, BilledOperation::Completion, Some("priority"))
+        .expect("tier schedule puts 150k in its flat bracket");
+    let mid_flat = higher_tier_lc
+        .for_input_tokens(150_000)
+        .cost_for(&over, BilledOperation::Completion, Some("priority"))
+        .expect("flattened agrees");
+    assert_eq!(mid, mid_flat);
+    assert!((mid.total - (150_000.0 * 2.0 + 1_000.0 * 4.0) / 1_000_000.0).abs() < 1e-12);
+}
+
+/// Overflowing scaled rates, overflowing session durations, negative external
+/// write costs, and inconsistent cache counters never produce NaN, Inf, or an
+/// overcharge.
+#[test]
+fn invalid_rates_overflows_and_inconsistent_cache_counters_are_rejected() {
+    use crate::completion::Usage;
+    use std::time::Duration;
+
+    // Session rate overflow -> None, never Inf.
+    assert_eq!(
+        Pricing::session(f64::MAX).session_cost(Duration::from_secs(120)),
+        None
+    );
+
+    // Factor overflow with 0 tokens -> None, never NaN (0.0 * Inf).
+    let huge = Pricing::new(f64::MAX, 1.0).with_tier(TierPricing::factor("priority", 2.0));
+    let zero_tokens = Usage::new().input_tokens(0).output_tokens(0);
+    assert_eq!(
+        huge.cost_for(&zero_tokens, BilledOperation::Completion, Some("priority")),
+        None
+    );
+
+    // Inconsistent cache counters (read + written > input) -> None.
+    let p = Pricing::new(1.0, 2.0)
+        .with_cache_read(0.1)
+        .with_cache_write(1.25);
+    let exact_partition = Usage::new()
+        .input_tokens(10)
+        .cached_input_tokens(6)
+        .cache_creation_input_tokens(4)
+        .output_tokens(5);
+    assert!(p.cost(&exact_partition).is_some());
+    let over_partition = Usage::new()
+        .input_tokens(10)
+        .cached_input_tokens(8)
+        .cache_creation_input_tokens(8)
+        .output_tokens(5);
+    assert_eq!(p.cost(&over_partition), None);
+
+    // Negative external write_cost becomes unknown (incomplete), never negative.
+    let neg_write = p
+        .cost_with_cache_write(&exact_partition, Some(-5.0))
+        .expect("other parts still priced");
+    assert_eq!(neg_write.cache_write, None);
+    assert!(!neg_write.is_complete());
+}
+
+/// Edited Pricing (including bills_output=false, factor tiers, tier-specific
+/// long-context, audio, and session rates) survives Catalog::insert followed by
+/// an unrelated name-only overlay and to_row_json reload with identical charges.
+#[test]
+fn edited_pricing_survives_name_only_overlay_and_row_reload() {
+    use crate::completion::Usage;
+
+    let openai = ProviderId::catalog("openai").expect("known vendor");
+    let custom_pricing = Pricing::new(1.0, 10.0)
+        .with_cache_read(0.1)
+        .with_bills_output(false)
+        .with_audio(AudioPricing::new().with_input(20.0).with_output(40.0))
+        .with_tier(TierPricing::factor("priority", 2.0))
+        .with_tier(
+            TierPricing::rates(
+                "flex",
+                Rates {
+                    input: Some(0.5),
+                    output: Some(5.0),
+                    cache_read: Some(0.05),
+                    ..Rates::default()
+                },
+            )
+            .with_long_context(LongContext::new(
+                100_000,
+                Rates {
+                    input: Some(1.5),
+                    output: Some(7.5),
+                    ..Rates::default()
+                },
+            )),
+        );
+    let mut catalog = Catalog::builtin().clone();
+    let base = spec(&catalog, "openai", "gpt-6-luna").clone();
+    catalog.insert(base.with_pricing(custom_pricing.clone()));
+
+    let name_only = Catalog::from_overrides(
+        r#"{"openai": {"models": {"gpt-6-luna": {"name": "Renamed Luna"}}}}"#,
+        &catalog,
+    )
+    .expect("valid override");
+    let overlaid = catalog.with_overrides(&name_only);
+    let after = spec(&overlaid, "openai", "gpt-6-luna");
+    assert_eq!(after.display_name, "Renamed Luna");
+    let after_pricing = after.pricing.as_ref().expect("pricing preserved");
+    assert_eq!(after_pricing, &custom_pricing);
+
+    let small = Usage::new()
+        .input_tokens(50_000)
+        .cached_input_tokens(10_000)
+        .output_tokens(20_000);
+    let large = Usage::new().input_tokens(150_000).output_tokens(20_000);
+    assert_eq!(after_pricing.cost(&small), custom_pricing.cost(&small));
+    assert_eq!(
+        after_pricing.cost_for(&small, BilledOperation::Completion, Some("priority")),
+        custom_pricing.cost_for(&small, BilledOperation::Completion, Some("priority"))
+    );
+    assert_eq!(
+        after_pricing.cost_for(&large, BilledOperation::Completion, Some("flex")),
+        custom_pricing.cost_for(&large, BilledOperation::Completion, Some("flex"))
+    );
+    let audio = AudioUsage::new().input_tokens(1000).output_tokens(500);
+    assert_eq!(
+        after_pricing.audio_cost(&audio),
+        custom_pricing.audio_cost(&audio)
+    );
+
+    // Exported row JSON reloads cleanly into an empty catalog.
+    let mut fresh = Catalog::default();
+    fresh.insert(ModelSpec::new(openai, "m").with_pricing(custom_pricing.clone()));
+    let exported = spec(&fresh, "openai", "m").to_row_json();
+    let reloaded = Catalog::from_overrides(
+        &serde_json::json!({ "openai": { "models": { "m": exported } } }).to_string(),
+        &Catalog::default(),
+    )
+    .expect("exported row reloads strictly");
+    assert_eq!(
+        spec(&reloaded, "openai", "m").pricing.as_ref(),
+        Some(&custom_pricing)
+    );
+}
+
+/// Mode-only priced rows, explicit audio tiers without base audio, Anthropic
+/// `speed` mode tiers, and conflicting mode aliases behave safely.
+#[test]
+fn mode_only_rows_audio_tiers_anthropic_speed_and_alias_collisions() {
+    use crate::completion::Usage;
+
+    // Anthropic `speed: "fast"` maps to served tier "fast".
+    let opus = spec(Catalog::builtin(), "anthropic", "claude-opus-5-5");
+    let opus_pricing = opus.pricing.as_ref().expect("priced");
+    let u = Usage::new().input_tokens(100_000).output_tokens(10_000);
+    let std_cost = opus_pricing.cost(&u).expect("standard priced");
+    let fast_cost = opus_pricing
+        .cost_for(&u, BilledOperation::Completion, Some("fast"))
+        .expect("Anthropic fast mode priced");
+    assert!(fast_cost.total > std_cost.total);
+
+    // Mode-only row with no base input/output still prices that explicit tier
+    // (and returns None at standard tier).
+    let mode_only = models_dev(
+        r#"{"openai": {"models": {
+            "mode-only": {
+                "name": "Mode Only",
+                "experimental": {
+                    "modes": {
+                        "fast": {
+                            "cost": {"input": 2.0, "output": 8.0, "input_audio": 16.0},
+                            "provider": {"body": {"service_tier": null, "speed": "fast"}}
+                        }
+                    }
+                }
+            }
+        }}}"#,
+    )
+    .expect("parses");
+    let mode_pricing = spec(&mode_only, "openai", "mode-only")
+        .pricing
+        .as_ref()
+        .expect("mode-only row is priced");
+    assert_eq!(mode_pricing.cost(&u), None);
+    let priced_fast = mode_pricing
+        .cost_for(&u, BilledOperation::Completion, Some("fast"))
+        .expect("explicit tier works without base token rates");
+    assert!((priced_fast.total - (100_000.0 * 2.0 + 10_000.0 * 8.0) / 1_000_000.0).abs() < 1e-12);
+    let audio = AudioUsage::new().input_tokens(1_000_000);
+    let audio_fast = mode_pricing
+        .audio_cost_for(&audio, Some("fast"))
+        .expect("explicit audio tier works without base audio rates");
+    assert!((audio_fast.total - 16.0).abs() < 1e-12);
+
+    // Audio-only constructor prices audio and never bills text as zero.
+    let audio_only = Pricing::audio_only(AudioPricing::new().with_input(10.0).with_output(20.0));
+    assert_eq!(audio_only.cost(&u), None);
+    assert!(
+        audio_only
+            .audio_cost(&audio)
+            .is_some_and(|c| (c.total - 10.0).abs() < 1e-12)
+    );
+
+    // Conflicting mode aliases mapping to the same wire tier drop that ambiguous tier.
+    let colliding = models_dev(
+        r#"{"openai": {"models": {
+            "clash": {
+                "name": "Clash",
+                "cost": {"input": 1.0, "output": 2.0},
+                "experimental": {
+                    "modes": {
+                        "fast": {"cost": {"input": 2.0, "output": 4.0}, "provider": {"body": {"service_tier": "priority"}}},
+                        "priority": {"cost": {"input": 3.0, "output": 6.0}, "provider": {"body": {"service_tier": "PRIORITY"}}}
+                    }
+                }
+            }
+        }}}"#,
+    )
+    .expect("parses");
+    let clash_pricing = spec(&colliding, "openai", "clash")
+        .pricing
+        .as_ref()
+        .expect("base priced");
+    assert_eq!(
+        clash_pricing.cost_for(&u, BilledOperation::Completion, Some("priority")),
+        None,
+        "conflicting aliases must not silently pick an arbitrary price"
     );
 }

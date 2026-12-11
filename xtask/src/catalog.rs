@@ -154,7 +154,7 @@ const RIG_KEYS: [&str; 14] = [
 /// The row keys a row may pin, in the order `rig.pinned` lists them: the
 /// keys rig-core reads, with `limit` and `cost` by part, as a refresh
 /// replaces those part by part.
-const PINNABLE: [&str; 31] = [
+const PINNABLE: [&str; 33] = [
     "name",
     "description",
     "family",
@@ -176,7 +176,9 @@ const PINNABLE: [&str; 31] = [
     "cost.cache_write",
     "cost.reasoning",
     "cost.input_audio",
+    "cost.cache_read_audio",
     "cost.output_audio",
+    "cost.session_per_minute",
     "cost.tiers",
     "cost.context_over_200k",
     "knowledge",
@@ -855,6 +857,7 @@ const RATE_KEYS: &[&str] = &[
     "cache_write",
     "reasoning",
     "input_audio",
+    "cache_read_audio",
     "output_audio",
 ];
 
@@ -874,7 +877,9 @@ fn nested_keys(at: &str) -> Option<&'static [&'static str]> {
             "cache_write",
             "reasoning",
             "input_audio",
+            "cache_read_audio",
             "output_audio",
+            "session_per_minute",
             "tiers",
             "context_over_200k",
         ]),
@@ -886,6 +891,7 @@ fn nested_keys(at: &str) -> Option<&'static [&'static str]> {
             "cache_write",
             "reasoning",
             "input_audio",
+            "cache_read_audio",
             "output_audio",
             "tier",
         ]),

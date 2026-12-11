@@ -258,7 +258,10 @@ fn model_of(
     options.model.clone().or(set).or_else(|| {
         let reachable = models.0.reachable();
         let price = |spec: &&&rig_harness::rig_core::catalog::ModelSpec| {
-            spec.pricing.map(|pricing| pricing.input + pricing.output)
+            spec.pricing
+                .as_ref()
+                .filter(|pricing| pricing.has_token_rates())
+                .map(|pricing| pricing.input + pricing.output)
         };
         let cheapest = reachable
             .iter()

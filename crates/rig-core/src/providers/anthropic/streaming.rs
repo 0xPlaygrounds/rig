@@ -137,12 +137,13 @@ impl Counts {
         })
     }
 
-    /// What the cache writes cost at `pricing` by their TTL split:
-    /// five-minute writes at the write rate, one-hour writes at twice the
-    /// input rate. `None` when the split is absent or does not add up to
-    /// the writes. These are standard API list prices, not subscription
-    /// charges or a custom endpoint's invoice.
-    fn write_cost(&self, pricing: &crate::catalog::Pricing) -> Option<f64> {
+    /// What the cache writes cost at `(input_rate, cache_write_rate)` by their
+    /// TTL split: five-minute writes at `cache_write_rate`, one-hour writes at
+    /// twice `input_rate`. `None` when the split is absent, does not add up to
+    /// the writes, or any required rate is missing, negative, or non-finite.
+    /// These are standard API list prices, not subscription charges or a custom
+    /// endpoint's invoice.
+    fn write_cost(&self, input_rate: f64, cache_write_rate: Option<f64>) -> Option<f64> {
         let written = self.cache_creation.unwrap_or(0);
         if written == 0 {
             return Some(0.0);
@@ -156,9 +157,33 @@ impl Counts {
         let short_cost = if short == 0 {
             0.0
         } else {
-            short as f64 * pricing.cache_write?
+            let rate = cache_write_rate.filter(|rate| rate.is_finite() && *rate >= 0.0)?;
+            short as f64 * rate
         };
-        Some((short_cost + long as f64 * pricing.input * 2.0) / 1_000_000.0)
+        let long_cost = if long == 0 {
+            0.0
+        } else {
+            if !input_rate.is_finite() || input_rate < 0.0 {
+                return None;
+            }
+            long as f64 * input_rate * 2.0
+        };
+        let total = if (short_cost + long_cost).is_finite() {
+            (short_cost + long_cost) / 1_000_000.0
+        } else {
+            let s = if short == 0 {
+                0.0
+            } else {
+                (short as f64 / 1_000_000.0) * cache_write_rate?
+            };
+            let l = if long == 0 {
+                0.0
+            } else {
+                (long as f64 / 1_000_000.0) * (input_rate * 2.0)
+            };
+            s + l
+        };
+        (total.is_finite() && total >= 0.0).then_some(total)
     }
 }
 
@@ -590,8 +615,9 @@ impl MessagesDecoder {
             counted.cost = out
                 .catalog_pricing(self.response_model.as_deref())
                 .and_then(|pricing| {
-                    let write = usage.write_cost(&pricing);
-                    pricing.cost_with_cache_write(&counted, write)
+                    pricing.cost_with_resolved_write(&counted, |input_rate, cache_write_rate| {
+                        usage.write_cost(input_rate, cache_write_rate)
+                    })
                 });
         }
         Ok(out.end(Finish {

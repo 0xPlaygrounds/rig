@@ -998,11 +998,11 @@ replacing them, so a refresh keeps the reviewed facts.
 | (none) | `caching.retention` | hand-entered per provider and model generation |
 | `tool_call` | `tools` | |
 | `structured_output` | `structured_output` | absent: `false` |
-| `cost.{input,output,cache_read,cache_write}` | `pricing` | USD per million tokens |
+| `cost.{input,output,cache_read,cache_write,input_audio,cache_read_audio,output_audio,session_per_minute,tiers,context_over_200k}` | `pricing` | USD per million tokens (or per active minute); `Pricing::cost` applies long-context tiers and `Pricing::cost_for` also applies service tiers and operation billing rules |
 | `status == "deprecated"` | `deprecated` | |
 | `description`, `family`, `type`, `canonical_model_id`, `attachment`, `interleaved`, `modalities.output`, `knowledge`, `release_date`, `last_updated`, `open_weights`, `status` | `details` | as listed |
-| `cost.{reasoning,input_audio,output_audio,tiers,context_over_200k}` | `details.cost` | as listed; `Pricing::cost` does not apply them |
-| `provider`, `experimental.modes` | `details.provider`, `details.modes` | as listed; no wire applies them |
+| `cost.{reasoning,input_audio,cache_read_audio,output_audio,session_per_minute,tiers,context_over_200k}` | `details.cost` | as listed |
+| `provider`, `experimental.modes` | `details.provider`, `details.modes` | as listed; `experimental.modes.*.cost` also populates `pricing.tiers` |
 
 Sync keeps every key of a models.dev row but `id`, which is its key, and
 warns about a key rig-core does not read. A reviewed row of a model

@@ -581,6 +581,13 @@ impl ReplyFold {
         self
     }
 
+    /// This fold, pricing and validating against `facts`.
+    #[cfg(test)]
+    pub(crate) fn with_facts(mut self, facts: crate::catalog::ModelFacts) -> Self {
+        self.facts = facts;
+        self
+    }
+
     /// The writer of a reply from `origin`. The seed of the ids it issues
     /// is drawn here, before the reply's first step.
     pub(crate) fn new(origin: Origin) -> Self {
@@ -638,6 +645,7 @@ impl ReplyFold {
         self.facts
             .for_model(&origin.provider, &origin.model)?
             .pricing
+            .clone()
     }
 
     /// The next position in the choice.

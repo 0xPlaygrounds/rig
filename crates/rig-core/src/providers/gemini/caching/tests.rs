@@ -27,11 +27,10 @@ fn a_policy_for_a_spec_reads_its_cached_ratio_from_its_pricing() {
 /// positive pair gives their quotient.
 #[test]
 fn a_policy_keeps_the_default_ratio_for_prices_it_cannot_divide() {
-    let pricing = |input, cache_read| crate::catalog::Pricing {
-        input,
-        output: 1.0,
-        cache_read,
-        cache_write: None,
+    let pricing = |input, cache_read| {
+        let mut pricing = crate::catalog::Pricing::new(input, 1.0);
+        pricing.cache_read = cache_read;
+        pricing
     };
     for unusable in [
         pricing(1.0, None),
