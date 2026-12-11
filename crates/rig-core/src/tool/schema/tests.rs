@@ -204,7 +204,13 @@ fn add_null_handles_const_and_boolean_false_soundly() {
         "required": []
     });
     apply_optional_arguments(&mut schema, OptionalArguments::NullableRequired);
-    assert_eq!(schema.get("required"), Some(&json!(["never", "order"])));
+    let mut required: Vec<&str> = schema
+        .get("required")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
+    required.sort_unstable();
+    assert_eq!(required, vec!["never", "order"]);
 
     // Both `null` and the original valid value pass; unrelated strings still fail.
     assert!(validate(&schema, &json!({"order": null, "never": null})).is_ok());
