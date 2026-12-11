@@ -43,6 +43,10 @@ impl AudioFormat {
     pub const PCM_24K: Self = Self::Pcm16 {
         rate: NonZeroU32::MIN.saturating_add(23_999),
     };
+    /// 48 kHz mono 16-bit PCM.
+    pub const PCM_48K: Self = Self::Pcm16 {
+        rate: NonZeroU32::MIN.saturating_add(47_999),
+    };
 
     /// Construct a 16-bit mono PCM format at `rate` Hz.
     #[must_use]
