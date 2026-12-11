@@ -25,7 +25,6 @@ use std::collections::VecDeque;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
-use bytes::Bytes;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
@@ -160,8 +159,7 @@ pub struct GeminiLive {
     last_resumption_handle: Option<String>,
     context_compression: Option<ContextWindowCompression>,
     pre_roll_cap: usize,
-    pre_roll_bytes: usize,
-    pre_roll_buf: VecDeque<Bytes>,
+    pre_roll_buf: VecDeque<u8>,
     silent_timeout: Option<Duration>,
     last_activity: Option<Duration>,
     /// The model the setup named on the wire, once it was sent.
@@ -185,7 +183,6 @@ impl GeminiLive {
             last_resumption_handle: None,
             context_compression: None,
             pre_roll_cap: 0,
-            pre_roll_bytes: 0,
             pre_roll_buf: VecDeque::new(),
             silent_timeout: None,
             last_activity: None,
@@ -196,11 +193,32 @@ impl GeminiLive {
     }
 
     /// Build an unsigned WebSocket handshake request for an explicit Gemini
-    /// Live or Vertex AI `BidiGenerateContent` URL, intended for transports
-    /// wrapped in [`crate::driver::Signed`].
+    /// Live or Vertex AI `BidiGenerateContent` URL, preserving its exact path
+    /// and query string (mapping `http`/`https` to `ws`/`wss`), intended for
+    /// transports wrapped in [`crate::driver::Signed`].
     pub fn dial_url(url: &str) -> Result<Request<NoBody>, EncodeError> {
-        let ws_url = crate::ws_client::websocket_url(url, "").map_err(EncodeError::request)?;
-        let request = Request::builder().method(http::Method::GET).uri(ws_url);
+        let mut parsed = url::Url::parse(url)
+            .map_err(|err| EncodeError::request(format!("invalid Gemini Live URL: {err}")))?;
+        let new_scheme = match parsed.scheme() {
+            "ws" => "ws",
+            "wss" => "wss",
+            "http" => "ws",
+            "https" => "wss",
+            other => {
+                return Err(EncodeError::request(format!(
+                    "unsupported Gemini Live URL scheme `{other}`"
+                )));
+            }
+        };
+        if parsed.host_str().is_none() {
+            return Err(EncodeError::request("Gemini Live URL must include a host"));
+        }
+        parsed
+            .set_scheme(new_scheme)
+            .map_err(|()| EncodeError::request("failed to set WebSocket scheme"))?;
+        let request = Request::builder()
+            .method(http::Method::GET)
+            .uri(parsed.as_str());
         Ok(request.body(NoBody)?)
     }
 
@@ -219,7 +237,8 @@ impl GeminiLive {
     }
 
     /// Configure a one-shot [`SetupRecovery`] fallback sent if the server
-    /// refuses the initial setup before `setupComplete`.
+    /// refuses the initial setup before `setupComplete`. Must be called before
+    /// the socket opens (no-op once the initial setup has been sent).
     #[must_use]
     pub fn with_setup_recovery(mut self, recovery: SetupRecovery) -> Self {
         if let SetupPhase::Initial {
@@ -253,7 +272,8 @@ impl GeminiLive {
     /// ready. `Duration::ZERO` disables pre-roll buffering.
     #[must_use]
     pub fn with_pre_roll(mut self, duration: Duration) -> Self {
-        self.pre_roll_cap = AudioFormat::PCM_16K.bytes_for(duration);
+        // Keep 2-byte PCM16 sample alignment.
+        self.pre_roll_cap = AudioFormat::PCM_16K.bytes_for(duration) & !1;
         self
     }
 
@@ -280,26 +300,28 @@ impl GeminiLive {
 
     /// Build a fresh [`GeminiLive`] for reconnecting after a recovery or
     /// disconnect: retains the accepted/recovered setup (never resending a
-    /// refused initial setup and never triggering a third setup), carries the
-    /// latest resumption handle when one was received, and preserves options.
+    /// refused initial setup and never triggering a third setup), preserves an
+    /// unused recovery fallback if the first dial never received a refusal,
+    /// carries the latest post-ready resumption handle when one was received,
+    /// and preserves options.
     #[must_use]
     pub fn for_reconnect(&self) -> Self {
         let mut next_setup = self.phase.current_setup().clone();
         if let Some(handle) = &self.last_resumption_handle {
             next_setup.resume = Some(handle.clone());
         }
+        let recovery = self.phase.pending_recovery().cloned();
         Self {
             phase: SetupPhase::Initial {
                 setup: next_setup,
-                recovery: None,
+                recovery,
             },
             options: self.options.clone(),
             ids: CommandIds::new("gm"),
             resumption: self.resumption,
-            last_resumption_handle: self.last_resumption_handle.clone(),
+            last_resumption_handle: None,
             context_compression: self.context_compression,
             pre_roll_cap: self.pre_roll_cap,
-            pre_roll_bytes: 0,
             pre_roll_buf: VecDeque::new(),
             silent_timeout: self.silent_timeout,
             last_activity: None,
@@ -375,50 +397,33 @@ impl GeminiLive {
         send(out, message)
     }
 
-    fn buffer_pre_roll(&mut self, samples: Bytes) {
+    fn buffer_pre_roll(&mut self, samples: &[u8]) -> Result<(), LiveError> {
         if self.pre_roll_cap == 0 || samples.is_empty() {
-            return;
+            return Ok(());
         }
-        let chunk = if samples.len() > self.pre_roll_cap {
-            let mut keep = self.pre_roll_cap;
-            // Preserve 2-byte PCM16 sample alignment.
-            if keep % 2 == 1 {
-                keep = keep.saturating_sub(1);
-            }
-            if keep == 0 {
-                return;
-            }
-            let start = samples.len().saturating_sub(keep);
+        if !samples.len().is_multiple_of(2) {
+            return Err(LiveError::Unsupported(
+                "PCM16 pre-roll audio chunk must have an even byte length",
+            ));
+        }
+        // Copy only the retained tail into owned storage bounded by `pre_roll_cap`
+        // so oversized caller buffers are never pinned.
+        let slice = if samples.len() >= self.pre_roll_cap {
             self.pre_roll_buf.clear();
-            self.pre_roll_bytes = 0;
-            samples.slice(start..)
+            let start = samples.len().saturating_sub(self.pre_roll_cap);
+            samples.get(start..).unwrap_or_default()
         } else {
+            let total = self.pre_roll_buf.len().saturating_add(samples.len());
+            if total > self.pre_roll_cap {
+                let drop_bytes = total.saturating_sub(self.pre_roll_cap);
+                let _ = self
+                    .pre_roll_buf
+                    .drain(..drop_bytes.min(self.pre_roll_buf.len()));
+            }
             samples
         };
-        self.pre_roll_bytes = self.pre_roll_bytes.saturating_add(chunk.len());
-        self.pre_roll_buf.push_back(chunk);
-
-        while self.pre_roll_bytes > self.pre_roll_cap {
-            let excess = self.pre_roll_bytes.saturating_sub(self.pre_roll_cap);
-            let Some(front) = self.pre_roll_buf.front_mut() else {
-                self.pre_roll_bytes = 0;
-                break;
-            };
-            if front.len() <= excess {
-                let len = front.len();
-                let _ = self.pre_roll_buf.pop_front();
-                self.pre_roll_bytes = self.pre_roll_bytes.saturating_sub(len);
-            } else {
-                // Trim an even number of bytes so PCM16 sample alignment holds.
-                let mut trim = excess;
-                if trim % 2 == 1 && trim < front.len() {
-                    trim = trim.saturating_add(1);
-                }
-                let trimmed = front.slice(trim..);
-                *front = trimmed;
-                self.pre_roll_bytes = self.pre_roll_bytes.saturating_sub(trim);
-            }
-        }
+        self.pre_roll_buf.extend(slice.iter().copied());
+        Ok(())
     }
 
     fn flush_pre_roll(
@@ -426,17 +431,29 @@ impl GeminiLive {
         now: Duration,
         out: &mut Tx<LiveSocket, LiveEvent>,
     ) -> Result<(), ProviderError> {
-        while let Some(samples) = self.pre_roll_buf.pop_front() {
-            self.pre_roll_bytes = self.pre_roll_bytes.saturating_sub(samples.len());
-            let frame = encode_audio_frame(
-                r#"{"realtimeInput":{"audio":{"data":""#,
-                &samples,
-                r#"","mimeType":"audio/pcm;rate=16000"}}}"#,
-            );
-            send_mic_frame(out, now, frame)?;
+        if self.pre_roll_buf.is_empty() {
+            return Ok(());
         }
-        self.pre_roll_bytes = 0;
-        Ok(())
+        let samples = self.pre_roll_buf.make_contiguous();
+        let frame = encode_audio_frame(
+            r#"{"realtimeInput":{"audio":{"data":""#,
+            samples,
+            r#"","mimeType":"audio/pcm;rate=16000"}}}"#,
+        );
+        self.pre_roll_buf.clear();
+        send_mic_frame(out, now, frame)
+    }
+}
+
+/// Format a Gemini Live model name, preserving fully qualified Vertex AI
+/// resource names (`projects/.../models/...`) and `models/...` prefixes while
+/// qualifying bare Gemini model identifiers with `models/`.
+fn format_gemini_model_name(model: &str) -> String {
+    let trimmed = model.trim();
+    if trimmed.starts_with("projects/") || trimmed.starts_with("models/") {
+        trimmed.to_owned()
+    } else {
+        format!("models/{trimmed}")
     }
 }
 
@@ -450,7 +467,7 @@ fn setup_message(
         json!({"speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}})
     });
     let message = json!({
-        "model": format!("models/{}", setup.model.trim_start_matches("models/")),
+        "model": format_gemini_model_name(&setup.model),
         "generationConfig": merged(json!({"responseModalities": ["AUDIO"]}), voice),
         "systemInstruction": {"parts": [{"text": setup.instructions}]},
         "inputAudioTranscription": {},
@@ -570,18 +587,26 @@ fn encode_initial_history_turns(history: &[HistoryItem]) -> Vec<Value> {
 }
 
 /// Parse a Google protobuf JSON duration (for example `"30s"`, `"1.5s"`,
-/// `"0.250s"`) into a [`Duration`] without panicking.
+/// `"0.250s"`) into a [`Duration`] without panicking, enforcing the protobuf
+/// maximum seconds bound (`315_576_000_000`).
 fn parse_proto_duration(raw: &str) -> Option<Duration> {
+    const MAX_PROTO_SECONDS: u64 = 315_576_000_000;
     let trimmed = raw.trim();
     let body = trimmed.strip_suffix('s')?;
-    if body.is_empty() || body.starts_with('-') {
+    if body.is_empty() || body.starts_with('-') || body.starts_with('+') {
         return None;
     }
     let (secs_str, frac_str) = match body.split_once('.') {
         Some((s, f)) => (s, Some(f)),
         None => (body, None),
     };
+    if secs_str.is_empty() || !secs_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let secs: u64 = secs_str.parse().ok()?;
+    if secs > MAX_PROTO_SECONDS {
+        return None;
+    }
     let nanos: u32 = match frac_str {
         None | Some("") => 0,
         Some(frac) => {
@@ -597,6 +622,25 @@ fn parse_proto_duration(raw: &str) -> Option<Duration> {
         }
     };
     Some(Duration::new(secs, nanos))
+}
+
+/// Whether an in-band pre-ready error represents a setup refusal (triggering
+/// one-shot [`SetupRecovery`]) rather than an auth, quota, or transient
+/// service failure.
+fn is_setup_refusal_error(err: &GeminiError<'_>) -> bool {
+    if let Some(status) = err.status.as_option().filter(|s| !s.is_empty()) {
+        return matches!(
+            status,
+            "INVALID_ARGUMENT" | "FAILED_PRECONDITION" | "UNIMPLEMENTED"
+        );
+    }
+    matches!(err.code, Some(3 | 9 | 12 | 400 | 422))
+}
+
+/// Whether a WebSocket close code before `setupComplete` indicates a refused
+/// setup rather than a normal close or network drop.
+fn is_setup_refusal_close(close: Option<&crate::link::Close>) -> bool {
+    matches!(close.map(|c| c.code), Some(1003 | 1007 | 1008))
 }
 
 #[derive(Deserialize)]
@@ -790,8 +834,14 @@ impl LiveMachine for GeminiLive {
 
 fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
     let trimmed = setup.model.trim();
-    let bare = trimmed.strip_prefix("models/").unwrap_or(trimmed);
-    if bare.is_empty() {
+    let model_ok = if let Some(rest) = trimmed.strip_prefix("projects/") {
+        rest.rsplit_once("/models/")
+            .is_some_and(|(prefix, name)| !prefix.is_empty() && !name.is_empty())
+    } else {
+        let bare = trimmed.strip_prefix("models/").unwrap_or(trimmed);
+        !bare.is_empty()
+    };
+    if !model_ok {
         return Err(SetupError::new(
             "model",
             &setup.model,
@@ -842,7 +892,27 @@ fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
     for item in &setup.history {
         match item {
             HistoryItem::Person(_) | HistoryItem::Assistant(_) => {}
-            HistoryItem::ToolCall { id, name, .. } | HistoryItem::ToolResult { id, name, .. } => {
+            HistoryItem::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
+                if id.trim().is_empty() || name.trim().is_empty() {
+                    return Err(SetupError::new(
+                        "history",
+                        "tool_history",
+                        "tool history items require non-empty id and name",
+                    ));
+                }
+                if !arguments.is_object() {
+                    return Err(SetupError::new(
+                        "history",
+                        "tool_history",
+                        "tool call history arguments must be a JSON object",
+                    ));
+                }
+            }
+            HistoryItem::ToolResult { id, name, .. } => {
                 if id.trim().is_empty() || name.trim().is_empty() {
                     return Err(SetupError::new(
                         "history",
@@ -855,14 +925,17 @@ fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
                 let ok = val.as_object().is_some_and(|obj| {
                     obj.get("role")
                         .and_then(Value::as_str)
-                        .is_some_and(|r| !r.is_empty())
-                        && obj.get("parts").and_then(Value::as_array).is_some()
+                        .is_some_and(|r| matches!(r, "user" | "model"))
+                        && obj
+                            .get("parts")
+                            .and_then(Value::as_array)
+                            .is_some_and(|parts| !parts.is_empty())
                 });
                 if !ok {
                     return Err(SetupError::new(
                         "history",
                         "backend",
-                        "Gemini Live backend history item must be an object with `role` and `parts`",
+                        "Gemini Live backend history item must be an object with `role` (`user`/`model`) and non-empty `parts`",
                     ));
                 }
             }
@@ -891,7 +964,21 @@ fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
             "Gemini Live does not support LiveSetup::store",
         ));
     }
-    let _ = validate_extra_object(&setup.extra, "extra")?;
+    if let Some(extra) = validate_extra_object(&setup.extra, "extra")? {
+        for reserved in [
+            "sessionResumption",
+            "historyConfig",
+            "contextWindowCompression",
+        ] {
+            if extra.contains_key(reserved) {
+                return Err(SetupError::new(
+                    "extra",
+                    reserved,
+                    "use the typed GeminiLive / LiveSetup option instead of setting this field in `extra`",
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -927,15 +1014,15 @@ impl Machine for GeminiLive {
             }
             Input::Opened(_) => {
                 self.last_activity = Some(now);
-                // The setup is the first message: a request before it is complete is refused.
-                self.validate_all()
-                    .map_err(|err| ProviderError::request(err.to_string()))?;
-                if let SetupPhase::Initial { setup, recovery } = std::mem::replace(
-                    &mut self.phase,
-                    SetupPhase::Accepted {
-                        active: LiveSetup::default(),
-                    },
-                ) {
+                // The setup is sent once from `Initial`; repeated `Opened`
+                // events leave the active phase untouched. Validate and enqueue
+                // before mutating `self.phase` so a failed send never drops the
+                // setup.
+                if let SetupPhase::Initial { setup, recovery } = &self.phase {
+                    let setup = setup.clone();
+                    let recovery = recovery.clone();
+                    self.validate_all()
+                        .map_err(|err| ProviderError::request(err.to_string()))?;
                     self.send_setup(&setup, out)?;
                     self.phase = SetupPhase::AwaitingInitial {
                         sent: setup,
@@ -946,34 +1033,20 @@ impl Machine for GeminiLive {
             }
             Input::Command(command) => return self.ask(now, command, out),
             Input::Closed(close) => {
-                // If the peer closed with an error before setupComplete while a
-                // one-shot SetupRecovery fallback is configured, promote the
-                // fallback so `for_reconnect()` uses it and never resends the
-                // refused initial setup.
-                let abnormal = close.as_ref().is_none_or(|c| c.code != 1000);
-                if abnormal
+                // If the peer closed with a setup-refusal close code before
+                // `setupComplete` while a one-shot SetupRecovery fallback is
+                // configured, promote the fallback and clear any stale handle
+                // so `for_reconnect()` sends the replacement setup.
+                if is_setup_refusal_close(close.as_ref())
                     && !self.ready
-                    && matches!(
-                        self.phase,
-                        SetupPhase::AwaitingInitial {
-                            recovery: Some(_),
-                            ..
-                        }
-                    )
-                {
-                    let old = std::mem::replace(
-                        &mut self.phase,
-                        SetupPhase::Accepted {
-                            active: LiveSetup::default(),
-                        },
-                    );
-                    if let SetupPhase::AwaitingInitial {
+                    && let SetupPhase::AwaitingInitial {
                         recovery: Some(fallback),
                         ..
-                    } = old
-                    {
-                        self.phase = SetupPhase::AwaitingRecovered { sent: fallback };
-                    }
+                    } = &self.phase
+                {
+                    let fallback = fallback.clone();
+                    self.last_resumption_handle = None;
+                    self.phase = SetupPhase::AwaitingRecovered { sent: fallback };
                 }
                 return closed(close, out);
             }
@@ -998,31 +1071,20 @@ impl Machine for GeminiLive {
 
         if let Some(err) = event.error.0 {
             // One-shot SetupRecovery: if the initial setup was refused before
-            // `setupComplete`, send the replacement setup once and retain it.
+            // `setupComplete` with a setup-refusal error, send the replacement
+            // setup once, clear any stale handle, and retain the replacement.
             if !self.ready
-                && matches!(
-                    self.phase,
-                    SetupPhase::AwaitingInitial {
-                        recovery: Some(_),
-                        ..
-                    }
-                )
-            {
-                let old = std::mem::replace(
-                    &mut self.phase,
-                    SetupPhase::Accepted {
-                        active: LiveSetup::default(),
-                    },
-                );
-                if let SetupPhase::AwaitingInitial {
+                && is_setup_refusal_error(&err)
+                && let SetupPhase::AwaitingInitial {
                     recovery: Some(fallback),
                     ..
-                } = old
-                {
-                    self.send_setup(&fallback, out)?;
-                    self.phase = SetupPhase::AwaitingRecovered { sent: fallback };
-                    return Ok(ControlFlow::Continue(()));
-                }
+                } = &self.phase
+            {
+                let fallback = fallback.clone();
+                self.send_setup(&fallback, out)?;
+                self.last_resumption_handle = None;
+                self.phase = SetupPhase::AwaitingRecovered { sent: fallback };
+                return Ok(ControlFlow::Continue(()));
             }
             let code = err
                 .status
@@ -1038,13 +1100,22 @@ impl Machine for GeminiLive {
                     .error_policy
                     .classify(code.as_deref(), None, &message)
             };
-            out.emit(LiveEvent::Error(LiveError::Provider {
+            let live_error = LiveError::Provider {
                 code,
                 message,
                 param: None,
                 command: None,
                 class,
-            }))?;
+            };
+            if class == ErrorClass::EndsSession {
+                for delegation in self.replies.drain_unsettled_calls() {
+                    out.emit(LiveEvent::DecisionFailed {
+                        delegation: Some(delegation),
+                        error: live_error.clone(),
+                    })?;
+                }
+            }
+            out.emit(LiveEvent::Error(live_error))?;
             if class == ErrorClass::EndsSession {
                 out.close(None);
             }
@@ -1082,7 +1153,10 @@ impl Machine for GeminiLive {
 
         if let Some(update) = event.session_resumption_update.0 {
             recognized = true;
-            if update.resumable != Some(false)
+            // Ignore resumption updates before setup acceptance so a refused
+            // initial setup can never poison a recovered session's handle.
+            if self.ready
+                && update.resumable != Some(false)
                 && let Some(handle) = update.new_handle.as_option().filter(|h| !h.is_empty())
             {
                 let owned = handle.to_owned();
@@ -1103,7 +1177,7 @@ impl Machine for GeminiLive {
             let mut batch_reply: Option<u64> = None;
             for call in tool_call.function_calls.as_slice() {
                 let (id, name) = (call.id.as_str(), call.name.as_str());
-                if id.is_empty() || self.replies.made(id) {
+                if self.replies.made(id) {
                     continue;
                 }
                 let arguments = call
@@ -1246,7 +1320,9 @@ impl GeminiLive {
             && self.pre_roll_cap > 0
             && let LiveInput::Media(LiveMedia::Audio(samples)) = input
         {
-            self.buffer_pre_roll(samples);
+            if let Err(err) = self.buffer_pre_roll(&samples) {
+                out.emit(LiveEvent::Error(err))?;
+            }
             return Ok(ControlFlow::Continue(()));
         }
         if let Err(refused) = admit(AudioRoute::Events, self.ready, &input) {

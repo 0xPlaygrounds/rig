@@ -121,6 +121,26 @@ async fn credential_source_signs_every_gemini_live_dial_without_api_key() -> Res
         "unsigned Gemini Live dial must carry no x-goog-api-key header"
     );
 
+    // Verify `GeminiLive::dial_url` preserves exact path + query string without
+    // appending a trailing slash, and maps https -> wss.
+    let explicit = GeminiLive::dial_url(
+        "https://us-central1-aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent?alt=ws",
+    )?;
+    ensure!(
+        explicit.uri()
+            == "wss://us-central1-aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent?alt=ws",
+        "dial_url must preserve exact path and query without trailing slash, got {}",
+        explicit.uri()
+    );
+    ensure!(!explicit.headers().contains_key("x-goog-api-key"));
+    ensure!(GeminiLive::dial_url("ftp://example.com/ws").is_err());
+
+    // Qualified Vertex AI model resource names must pass through without a bogus `models/` prefix.
+    let mut vertex_setup = base_setup();
+    vertex_setup.model =
+        "projects/demo-proj/locations/us-central1/publishers/google/models/gemini-live-2.5".into();
+    ensure!(rig_core::live::LiveMachine::validate_setup(&GeminiLive::new(vertex_setup)).is_ok());
+
     let calls = Arc::new(AtomicUsize::new(0));
     let signed_ws = Signed::new(
         TungsteniteClient::new(),
@@ -464,9 +484,17 @@ async fn three_tool_calls_arrive_as_one_ordered_batch_with_boundary_facts() -> R
                     ]
                 }
             }),
+            // Separate generationComplete-only and turnComplete-only frames so
+            // conflating the two flags would fail this test!
             json!({
                 "serverContent": {
                     "generationComplete": true,
+                    "turnComplete": false
+                }
+            }),
+            json!({
+                "serverContent": {
+                    "generationComplete": false,
                     "turnComplete": true
                 }
             }),
@@ -523,14 +551,35 @@ async fn three_tool_calls_arrive_as_one_ordered_batch_with_boundary_facts() -> R
     ];
     ensure!(batches.first().copied() == Some(&expected));
 
-    let logs = captured.lock().map(|g| g.join("\n")).unwrap_or_default();
+    let events_logged = captured.lock().map(|g| g.clone()).unwrap_or_default();
     ensure!(
-        logs.contains("call_count=3"),
-        "expected boundary log with call_count=3: {logs}"
+        events_logged.len() == 3,
+        "expected 3 distinct boundary events (tool batch, generation_complete, turn_complete), got {events_logged:?}"
     );
     ensure!(
-        logs.contains("generation_complete=true") && logs.contains("turn_complete=true"),
-        "expected boundary log with generation_complete=true and turn_complete=true: {logs}"
+        events_logged
+            .first()
+            .is_some_and(|e| e.contains("call_count=3")
+                && e.contains("generation_complete=false")
+                && e.contains("turn_complete=false")),
+        "unexpected batch boundary event: {events_logged:?}"
+    );
+    ensure!(
+        events_logged.get(1).is_some_and(
+            |e| e.contains("generation_complete=true") && e.contains("turn_complete=false")
+        ),
+        "expected distinct generation_complete-only event: {events_logged:?}"
+    );
+    ensure!(
+        events_logged.get(2).is_some_and(
+            |e| e.contains("generation_complete=false") && e.contains("turn_complete=true")
+        ),
+        "expected distinct turn_complete-only event: {events_logged:?}"
+    );
+    let logs = events_logged.join("\n");
+    ensure!(
+        !logs.contains("lookup_a") && !logs.contains("lookup_b") && !logs.contains("lookup_c"),
+        "boundary telemetry must stay content-free (no tool names/args): {logs}"
     );
 
     let _ = fake.finish().await?;
@@ -589,27 +638,42 @@ async fn compression_pre_roll_and_silent_timeout_proven_at_two_settings_each() -
             .with_silent_timeout(silent_timeout);
         let mut session = LinkSession::open(machine, &sockets, cfg.live_socket()?);
 
-        // Turn 1: complete WebSocket dial -> Opened -> queues setup; then poll once
-        // to flush setup over the wire so the fake receives it at t=0 and arms `.wait(1s)`.
+        // Turn 1: complete WebSocket dial -> Opened -> queues setup; drive the session
+        // concurrently with `fake.settled(2)` (frame 1 = open, frame 2 = setup) so TCP
+        // flush completes and the fake has armed `.wait(1s)`.
         ensure!(matches!(
             session.turn(&clock).await?,
             ControlFlow::Continue(())
         ));
-        {
-            let mut pending = std::pin::pin!(session.turn(&clock));
-            let _ = futures::poll!(pending.as_mut());
+        tokio::select! {
+            turn = session.turn(&clock) => {
+                let _ = turn?;
+            }
+            res = fake.settled(2) => res?,
         }
-        tokio::task::yield_now().await;
-        // Buffer oversized pre-roll audio BEFORE setupComplete arrives!
-        let _ = session.media(clock.now(), LiveMedia::Audio(oversized_audio))?;
 
-        // Advance past the 1 s setupComplete delay while polling so setupComplete arrives and flushes pre-roll.
+        // Buffer multi-chunk pre-roll audio exceeding capacity BEFORE setupComplete arrives,
+        // and verify odd-length PCM16 chunk emits an error instead of misaligning samples!
+        let _ = session.media(clock.now(), LiveMedia::Audio(Bytes::from(vec![0x01_u8; 3])))?;
+        let odd_err = session.event();
+        ensure!(
+            matches!(odd_err, Some(LiveEvent::Error(_))),
+            "expected error for odd-length PCM16 pre-roll chunk, got {odd_err:?}"
+        );
+        let half = oversized_audio.len() / 2;
+        let even_half = half & !1;
+        let _ = session.media(
+            clock.now(),
+            LiveMedia::Audio(oversized_audio.slice(..even_half)),
+        )?;
+        let _ = session.media(
+            clock.now(),
+            LiveMedia::Audio(oversized_audio.slice(even_half..)),
+        )?;
+
+        // Advance past the 1 s setupComplete delay deterministically now that the fake is settled.
+        clock.0.advance(Duration::from_secs(1));
         let mut ready = false;
-        let clock_adv = clock.0.clone();
-        let setup_wake = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            clock_adv.advance(Duration::from_secs(1));
-        });
         while !ready {
             ensure!(matches!(
                 session.turn(&clock).await?,
@@ -621,13 +685,13 @@ async fn compression_pre_roll_and_silent_timeout_proven_at_two_settings_each() -
                 }
             }
         }
-        setup_wake.await?;
-        // Flush the outbound pre-roll audio frame on one turn poll and let the fake read it.
-        {
-            let mut pending = std::pin::pin!(session.turn(&clock));
-            let _ = futures::poll!(pending.as_mut());
+        // Drive the outbound TCP flush concurrently until the fake confirms receipt of frame #3 (audio)!
+        tokio::select! {
+            turn = session.turn(&clock) => {
+                let _ = turn?;
+            }
+            res = fake.settled(3) => res?,
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
 
         // Advance to just BEFORE `silent_timeout`: must NOT time out yet.
         let almost = silent_timeout.saturating_sub(Duration::from_millis(100));

@@ -127,12 +127,46 @@ pub(super) fn validate_setup(setup: &LiveSetup) -> Result<(), SetupError> {
     for item in &setup.history {
         match item {
             HistoryItem::Person(_) | HistoryItem::Assistant(_) => {}
-            HistoryItem::ToolCall { .. } | HistoryItem::ToolResult { .. } => {
+            HistoryItem::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
                 if !matches!(setup.delegation, Delegation::Responses(_)) {
                     return Err(SetupError::new(
                         "history",
                         "tool_history",
                         "tool call/result history items on GPT Live require Delegation::Responses",
+                    ));
+                }
+                if id.trim().is_empty() || name.trim().is_empty() {
+                    return Err(SetupError::new(
+                        "history",
+                        "tool_history",
+                        "tool history items require non-empty id and name",
+                    ));
+                }
+                if !arguments.is_object() {
+                    return Err(SetupError::new(
+                        "history",
+                        "tool_history",
+                        "tool call history arguments must be a JSON object",
+                    ));
+                }
+            }
+            HistoryItem::ToolResult { id, name, .. } => {
+                if !matches!(setup.delegation, Delegation::Responses(_)) {
+                    return Err(SetupError::new(
+                        "history",
+                        "tool_history",
+                        "tool call/result history items on GPT Live require Delegation::Responses",
+                    ));
+                }
+                if id.trim().is_empty() || name.trim().is_empty() {
+                    return Err(SetupError::new(
+                        "history",
+                        "tool_history",
+                        "tool history items require non-empty id and name",
                     ));
                 }
             }

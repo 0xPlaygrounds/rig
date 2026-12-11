@@ -231,6 +231,25 @@ where
                     }
                     quiet_since = None;
                 }
+                LiveEvent::ToolCallBatch { calls, .. } => {
+                    for item in calls {
+                        println!(
+                            "{who}tool call {}: {} {}",
+                            item.call, item.name, item.arguments
+                        );
+                        let output = json!({"celsius": 18, "sky": "clear"}).to_string();
+                        let result = LiveControl::ToolResult {
+                            call: item.call,
+                            output,
+                        };
+                        match (&mut sideband, attached) {
+                            (Some(side), true) => control(side, now, result)?,
+                            (None, false) => control(&mut control_session, now, result)?,
+                            _ => {}
+                        }
+                    }
+                    quiet_since = None;
+                }
                 LiveEvent::ReplyEnded { reply, status, .. } => {
                     println!("reply {reply} ended: {status:?}");
                     quiet_since = (spoke && status == ReplyStatus::Completed).then_some(now);
