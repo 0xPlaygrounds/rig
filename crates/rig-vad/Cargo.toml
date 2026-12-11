@@ -1,0 +1,36 @@
+[package]
+name = "rig-vad"
+version.workspace = true
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = "MIT"
+readme = "README.md"
+description = "Local Silero ONNX voice activity detection for Rig live sessions."
+repository = "https://github.com/0xPlaygrounds/rig"
+exclude = ["tests/**"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+ort = { workspace = true }
+rig-core = { path = "../rig-core", version = "0.47.2", default-features = false }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+futures = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tempfile = "3"
+
+[features]
+default = ["download-binaries"]
+# Download prebuilt ONNX Runtime binaries at build time.
+download-binaries = ["ort/download-binaries", "ort/copy-dylibs"]
+# Load libonnxruntime dynamically at runtime (set ORT_DYLIB_PATH).
+load-dynamic = ["ort/load-dynamic"]
