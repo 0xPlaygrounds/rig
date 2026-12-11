@@ -241,7 +241,7 @@ fn base(
         default_strict,
         eager,
     );
-    let (mut system, history) = split_system(
+    let (mut system, leading_system_blocks, history) = split_system(
         &request.chat_history,
         takes_mid_conversation_system(&wire.facts, model),
     );
@@ -271,7 +271,7 @@ fn base(
             completion::CachePoint::Tools => Some(Spot::Tools),
             completion::CachePoint::System => Some(Spot::System),
             completion::CachePoint::SystemPrefix(count) => {
-                (count > 0).then_some(Spot::SystemBlock(count))
+                (count >= 1 && count <= leading_system_blocks).then_some(Spot::SystemBlock(count))
             }
             completion::CachePoint::Messages(turns) => ending(turns),
             completion::CachePoint::Within { message, items } => {
@@ -791,8 +791,9 @@ fn repoint_moved_references(schema: &mut Map<String, Value>, moved: &[String]) {
 pub(super) fn split_system(
     history: &[Arc<Message>],
     mid: bool,
-) -> (Vec<Value>, Vec<Cow<'_, Message>>) {
+) -> (Vec<Value>, usize, Vec<Cow<'_, Message>>) {
     let mut system = Vec::new();
+    let mut leading_system_blocks = 0usize;
     let mut remaining = Vec::new();
     let mut deferred: Vec<&str> = Vec::new();
     let lead = history
@@ -803,7 +804,10 @@ pub(super) fn split_system(
         match &**message {
             Message::System { content } if content.is_empty() => {}
             // The system messages that lead the history are the prompt.
-            Message::System { content } if index < lead => system.push(text(content)),
+            Message::System { content } if index < lead => {
+                system.push(text(content));
+                leading_system_blocks += 1;
+            }
             Message::System { .. } if mid && valid_system_message(history, index) => {
                 remaining.push(Cow::Borrowed(&**message));
             }
@@ -826,7 +830,7 @@ pub(super) fn split_system(
             }
         }
     }
-    (system, remaining)
+    (system, leading_system_blocks, remaining)
 }
 
 /// Whether a system message may sit right after `history[index]`: it is a

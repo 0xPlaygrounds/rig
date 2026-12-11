@@ -147,3 +147,68 @@ fn apply_optional_arguments_transforms_manual_and_nested_schemas() {
     assert_eq!(decoded.page.after, None);
     assert_eq!(decoded.tags, vec![Some("x".into()), None]);
 }
+
+#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DefaultFieldArgs {
+    query: String,
+    after: Option<String>,
+    #[serde(default)]
+    limit: u32,
+}
+
+#[test]
+fn serde_default_non_option_field_stays_non_nullable_under_nullable_required() {
+    let schema = args_schema_with::<DefaultFieldArgs>(OptionalArguments::NullableRequired);
+    assert_eq!(
+        schema.get("required"),
+        Some(&json!(["query", "after", "limit"]))
+    );
+    // `Option<String>` stays nullable while `#[serde(default)] limit: u32`
+    // stays integer-only so the schema never authorizes `null` for a `u32`.
+    assert_eq!(
+        schema.pointer("/properties/after"),
+        Some(&json!({"type": ["string", "null"]}))
+    );
+    assert_eq!(
+        schema.pointer("/properties/limit/type"),
+        Some(&json!("integer"))
+    );
+
+    let valid = json!({"query": "rust", "after": null, "limit": 25});
+    assert!(validate(&schema, &valid).is_ok());
+    let decoded: DefaultFieldArgs =
+        decode_args(&valid).unwrap_or_else(|e| panic!("valid decodes: {e}"));
+    assert_eq!(
+        decoded,
+        DefaultFieldArgs {
+            query: "rust".into(),
+            after: None,
+            limit: 25,
+        }
+    );
+
+    // Sending `limit: null` must be rejected by the schema itself.
+    let null_limit = json!({"query": "rust", "after": null, "limit": null});
+    assert!(validate(&schema, &null_limit).is_err());
+}
+
+#[test]
+fn add_null_handles_const_and_boolean_false_soundly() {
+    let mut schema = json!({
+        "type": "object",
+        "properties": {
+            "order": {"type": "string", "const": "asc"},
+            "never": false
+        },
+        "required": []
+    });
+    apply_optional_arguments(&mut schema, OptionalArguments::NullableRequired);
+    assert_eq!(schema.get("required"), Some(&json!(["never", "order"])));
+
+    // Both `null` and the original valid value pass; unrelated strings still fail.
+    assert!(validate(&schema, &json!({"order": null, "never": null})).is_ok());
+    assert!(validate(&schema, &json!({"order": "asc", "never": null})).is_ok());
+    assert!(validate(&schema, &json!({"order": "desc", "never": null})).is_err());
+    assert!(validate(&schema, &json!({"order": null, "never": 1})).is_err());
+}

@@ -647,11 +647,17 @@ struct CanonicalTool<'a>(&'a crate::completion::ToolDefinition);
 impl serde::Serialize for CanonicalTool<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap as _;
-        // `annotations` stay with the host and are never sent to the model.
-        let mut map = serializer.serialize_map(Some(3))?;
+        // `annotations` and `provenance` stay with the host and are never sent
+        // to the model. Explicit `strict` changes wire schemas so it enters the
+        // fingerprint only when set (preserving existing hashes for `None`).
+        let len = 3 + usize::from(self.0.strict.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
         map.serialize_entry("description", &self.0.description)?;
         map.serialize_entry("name", &self.0.name)?;
         map.serialize_entry("parameters", &crate::message::Canonical(&self.0.parameters))?;
+        if let Some(strict) = self.0.strict {
+            map.serialize_entry("strict", &strict)?;
+        }
         map.end()
     }
 }

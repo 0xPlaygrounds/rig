@@ -749,10 +749,22 @@ impl AgentRun {
             match request {
                 RetryRequest::Repeat => {}
                 RetryRequest::Feedback(feedback) => {
-                    self.history
-                        .commit(assistant_message(turn.head, turn.items.clone()));
-                    let content = invalid_call_feedback(&turn.items, position, &feedback);
-                    self.history.commit([Message::User { content }]);
+                    // A failed or aborted assistant turn is dropped (with its
+                    // paired results) on replay, which would lose the feedback.
+                    // Commit user feedback directly in that case so the model
+                    // still receives the correction with valid history.
+                    let non_replayable = turn.head.stop.as_ref().is_some_and(|stop| {
+                        stop.is_failure()
+                            || matches!(stop, rig_core::message::StopReason::Aborted(_))
+                    });
+                    if non_replayable {
+                        self.history.commit([Message::user(feedback)]);
+                    } else {
+                        self.history
+                            .commit(assistant_message(turn.head, turn.items.clone()));
+                        let content = invalid_call_feedback(&turn.items, position, &feedback);
+                        self.history.commit([Message::User { content }]);
+                    }
                 }
             }
             self.state = RunState::READY;

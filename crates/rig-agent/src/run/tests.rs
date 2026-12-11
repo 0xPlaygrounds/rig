@@ -2761,3 +2761,54 @@ fn run_spec_max_output_retries_defaults_and_overrides() {
         "expected OutputSchemaMismatch with 0 output retries, got {err:?}"
     );
 }
+
+/// Regression (B3): `retry_model_turn(Feedback)` on an output-tool turn whose
+/// stop reason is non-replayable (`StopReason::Error`) commits user feedback
+/// directly so history replay never silently drops the correction.
+#[test]
+fn retry_model_turn_feedback_preserves_correction_on_failed_output_tool_turn() {
+    let policy = TurnPolicy::new(Default::default(), None, Some("final_result".to_string()))
+        .unwrap_or_else(|e| panic!("policy: {e}"));
+    let output_call = AssistantContent::ToolCall(ToolCall::new(
+        rig_core::message::CallId::from_wire("out_err"),
+        ToolFunction::new(
+            rig_core::message::ToolName::new("final_result").unwrap_or_else(|e| panic!("{e}")),
+            json!({"x": 1}),
+        ),
+    ));
+    let mut head = AssistantMessage::default();
+    head.stop = Some(rig_core::message::StopReason::Error(
+        "content_filter".into(),
+    ));
+
+    let mut run = AgentRun::new("go")
+        .max_turns(2)
+        .with_output_tool_name("final_result");
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(ModelTurn::new(
+            head,
+            vec![output_call],
+            Usage::default(),
+            policy,
+            hand_raw(),
+        ))
+        .unwrap_or_else(|e| panic!("model_response: {e}")),
+    );
+    run.retry_model_turn(RetryRequest::Feedback("rephrase safely".to_owned()))
+        .unwrap_or_else(|e| panic!("feedback retry: {e}"));
+    let history = run.full_history();
+    assert!(
+        history
+            .iter()
+            .any(|msg| matches!(msg, Message::User { content } if content.iter().any(|c| matches!(c, UserContent::Text(t) if t.text == "rephrase safely")))),
+        "user feedback must remain in history: {history:?}"
+    );
+    assert!(
+        !history
+            .iter()
+            .any(|msg| matches!(msg, Message::Assistant(_))),
+        "failed assistant tool turn must not enter history with feedback: {history:?}"
+    );
+    expect_call_model(&mut run);
+}

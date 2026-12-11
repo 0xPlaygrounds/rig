@@ -559,33 +559,42 @@ impl wire::Responses {
         };
         let marks_points =
             self.marks_cache_points(&model) && layers.cache() != Some(CacheRetention::None);
-        let keeps_system_for_cache = marks_points
-            && request
-                .cache_points
-                .iter()
-                .any(|point| matches!(point, completion::CachePoint::SystemPrefix(_)));
+        let leading_system = items
+            .iter()
+            .take_while(|item| system(item).is_some())
+            .count();
+        let has_valid_system_prefix = marks_points
+            && request.cache_points.iter().any(|point| {
+                matches!(
+                    point,
+                    completion::CachePoint::SystemPrefix(n) if *n >= 1 && *n <= leading_system
+                )
+            });
         let lift: Vec<bool> = match self.system_instructions {
-            // Keep leading system messages in `input` when a cache point marks
-            // a system/preamble prefix, since top-level string `instructions`
-            // cannot hold a `prompt_cache_breakpoint`.
-            SystemInstructionsPlacement::Instructions if keeps_system_for_cache => {
+            // Keep leading system messages in `input` when a valid
+            // `SystemPrefix` cache point targets one of them, since top-level
+            // string `instructions` cannot hold a `prompt_cache_breakpoint`.
+            SystemInstructionsPlacement::Instructions if has_valid_system_prefix => {
                 vec![false; items.len()]
             }
             // The leading run of system messages, unless it is the whole
             // request, which then keeps them in `input` so it is not empty.
             SystemInstructionsPlacement::Instructions => {
-                let leading = items
-                    .iter()
-                    .take_while(|item| system(item).is_some())
-                    .count();
-                let leading = if leading < items.len() || !caller.is_empty() {
-                    leading
+                let leading = if leading_system < items.len() || !caller.is_empty() {
+                    leading_system
                 } else {
                     0
                 };
                 (0..items.len()).map(|at| at < leading).collect()
             }
             SystemInstructionsPlacement::AllInstructions => {
+                if has_valid_system_prefix {
+                    return Err(EncodeError::request(
+                        "CachePoint::SystemPrefix cannot be placed when \
+                         SystemInstructionsPlacement::AllInstructions lifts all system \
+                         messages out of `input`",
+                    ));
+                }
                 items.iter().map(|item| system(item).is_some()).collect()
             }
             SystemInstructionsPlacement::InputSystemMessages => vec![false; items.len()],
@@ -795,6 +804,9 @@ impl Serialize for ResponsesToolDefinition {
             map.serialize_entry("description", &self.description)?;
         }
         for (key, value) in &self.config {
+            if key == "strict" && (self.kind != "function" || self.strict.is_some()) {
+                continue;
+            }
             map.serialize_entry(key, value)?;
         }
         map.end()

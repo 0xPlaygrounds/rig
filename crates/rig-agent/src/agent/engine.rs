@@ -443,7 +443,7 @@ pub(crate) fn drive_agent(
                                                     break 'stream_turn;
                                                 }
                                                 if let Some(item) = item_slot.take() {
-                                                    if is_forwarded_answer_text(&item) {
+                                                    if is_caller_visible_stream_item(&item) {
                                                         run.record_answer_forwarded();
                                                     }
                                                     yield Ok(DriveItem::Surfaced(
@@ -490,11 +490,13 @@ pub(crate) fn drive_agent(
                                                         turn_err = Some(run.cancel_error(reason));
                                                         break 'stream_turn;
                                                     }
+                                                    run.record_answer_forwarded();
                                                     yield Ok(DriveItem::Surfaced(
                                                         Surfaced::Provider(Item::Event(event)),
                                                     ));
                                                 }
                                                 if let Some(part) = end {
+                                                    run.record_answer_forwarded();
                                                     yield Ok(DriveItem::Surfaced(
                                                         Surfaced::Provider(Item::Event(
                                                             StreamEvent::End {
@@ -692,9 +694,7 @@ pub(crate) fn drive_agent(
                         {
                             let wait = turn_retry_delay(policy, &err, turn_retries_used);
                             turn_retries_used = turn_retries_used.saturating_add(1);
-                            if !wait.is_zero() {
-                                rig_core::wasm_compat::sleep(wait).await;
-                            }
+                            rig_core::driver::RetryPolicy::sleep_bounded(wait).await;
                             continue 'outer;
                         }
                         fail!(err, break 'outer);
@@ -1655,16 +1655,10 @@ pub(crate) async fn run_single_tool(
     Ok(ToolCallOutcome { result, executed })
 }
 
-/// Whether `item` forwards visible answer text to the caller.
-fn is_forwarded_answer_text(item: &Item<StreamEvent>) -> bool {
-    match item {
-        Item::Event(StreamEvent::Text { text, .. }) => !text.is_empty(),
-        Item::Event(StreamEvent::End {
-            content: AssistantContent::Text(text),
-            ..
-        }) => !text.text.is_empty(),
-        _ => false,
-    }
+/// Whether `item` forwards any caller-visible streamed turn event (text,
+/// reasoning, or tool-call start/arguments/end).
+fn is_caller_visible_stream_item(item: &Item<StreamEvent>) -> bool {
+    matches!(item, Item::Event(_))
 }
 
 /// Failure class for a failed model turn eligible for whole-turn retry.

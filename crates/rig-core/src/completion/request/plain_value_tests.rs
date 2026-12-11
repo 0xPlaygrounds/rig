@@ -258,6 +258,23 @@ fn output_schema_sets_and_none_clears() {
 }
 
 #[test]
+fn output_schema_round_trips_envelope_collision_schemas_losslessly() {
+    for raw in [
+        serde_json::json!({"$rig_output_schema": 42}),
+        serde_json::json!({"$rig_output_schema": {"schema": false}}),
+    ] {
+        let schema: schemars::Schema =
+            serde_json::from_value(raw).unwrap_or_else(|e| panic!("schema: {e}"));
+        let wrapped = OutputSchema::new(schema);
+        let serialized =
+            serde_json::to_string(&wrapped).unwrap_or_else(|e| panic!("serialize: {e}"));
+        let round_tripped: OutputSchema =
+            serde_json::from_str(&serialized).unwrap_or_else(|e| panic!("deserialize: {e}"));
+        assert_eq!(round_tripped, wrapped);
+    }
+}
+
+#[test]
 fn every_prompt_form_converts_to_the_same_request() {
     let expected = bare(vec![Message::user("hi")]);
     assert_same(&CompletionRequest::from("hi"), &expected);

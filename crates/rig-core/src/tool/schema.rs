@@ -122,13 +122,43 @@ fn plain_omittable(schema: &mut Schema) {
 }
 
 /// Normalize one subschema and turn every non-required property into a
-/// required nullable property.
+/// required property, preserving `schemars`'s own nullability (`Option<T>` is
+/// already nullable; `#[serde(default)]` non-`Option` fields stay non-null so
+/// `decode_args` can never fail on a model-emitted `null`).
 fn plain_nullable_required(schema: &mut Schema) {
     let Some(schema) = schema.as_object_mut() else {
         return;
     };
     normalize_object(schema);
-    make_optional_nullable_required(schema);
+    require_all_properties(schema);
+}
+
+fn require_all_properties(schema: &mut serde_json::Map<String, Value>) {
+    let existing: Vec<String> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some(Value::Object(properties)) = schema.get("properties") else {
+        return;
+    };
+    let mut required = existing;
+    for name in properties.keys() {
+        if !required.iter().any(|entry| entry == name) {
+            required.push(name.clone());
+        }
+    }
+    if !required.is_empty() {
+        schema.insert(
+            "required".to_owned(),
+            Value::Array(required.into_iter().map(Value::String).collect()),
+        );
+    }
 }
 
 fn normalize_object(schema: &mut serde_json::Map<String, Value>) {
@@ -186,51 +216,89 @@ fn make_optional_nullable_required(schema: &mut serde_json::Map<String, Value>) 
 
 /// Ensure `schema` accepts JSON `null` in addition to its existing domain.
 fn add_null(schema: &mut Value) {
+    if let Value::Bool(allow) = schema {
+        if !*allow {
+            *schema = serde_json::json!({"type": "null"});
+        }
+        return;
+    }
     let Some(object) = schema.as_object_mut() else {
         return;
     };
-    if let Some(Value::String(kind)) = object.get("type") {
-        if kind == "null" {
+    if object.is_empty() {
+        return;
+    }
+    const NULL_REJECTING_SIBLINGS: [&str; 10] = [
+        "const",
+        "$ref",
+        "allOf",
+        "oneOf",
+        "not",
+        "if",
+        "then",
+        "else",
+        "dependentSchemas",
+        "dependentRequired",
+    ];
+    let has_restricting_siblings = NULL_REJECTING_SIBLINGS
+        .iter()
+        .any(|key| object.contains_key(*key));
+
+    if !has_restricting_siblings {
+        let has_any_of = object.contains_key("anyOf");
+        if !has_any_of && let Some(Value::String(kind)) = object.get("type") {
+            if kind == "null" {
+                return;
+            }
+            let kind = kind.clone();
+            object.insert(
+                "type".to_owned(),
+                Value::Array(vec![Value::String(kind), Value::String("null".to_owned())]),
+            );
+            if let Some(Value::Array(values)) = object.get_mut("enum")
+                && !values.iter().any(Value::is_null)
+            {
+                values.push(Value::Null);
+            }
             return;
         }
-        let kind = kind.clone();
-        object.insert(
-            "type".to_owned(),
-            Value::Array(vec![Value::String(kind), Value::String("null".to_owned())]),
-        );
-        if let Some(Value::Array(values)) = object.get_mut("enum")
-            && !values.iter().any(Value::is_null)
+        if !has_any_of && let Some(Value::Array(types)) = object.get_mut("type") {
+            if !types.iter().any(|kind| kind == "null") {
+                types.push(Value::String("null".to_owned()));
+            }
+            if let Some(Value::Array(values)) = object.get_mut("enum")
+                && !values.iter().any(Value::is_null)
+            {
+                values.push(Value::Null);
+            }
+            return;
+        }
+        let has_type = object.contains_key("type");
+        let has_enum = object.contains_key("enum");
+        if !has_type
+            && !has_enum
+            && let Some(Value::Array(alternatives)) = object.get_mut("anyOf")
         {
-            values.push(Value::Null);
+            let null = serde_json::json!({"type": "null"});
+            if !alternatives.contains(&null) {
+                alternatives.push(null);
+            }
+            return;
         }
-        return;
-    }
-    if let Some(Value::Array(types)) = object.get_mut("type") {
-        if !types.iter().any(|kind| kind == "null") {
-            types.push(Value::String("null".to_owned()));
-        }
-        if let Some(Value::Array(values)) = object.get_mut("enum")
-            && !values.iter().any(Value::is_null)
+        if !has_type
+            && !has_any_of
+            && let Some(Value::Array(values)) = object.get_mut("enum")
         {
-            values.push(Value::Null);
+            if !values.iter().any(Value::is_null) {
+                values.push(Value::Null);
+            }
+            return;
         }
-        return;
     }
-    if let Some(Value::Array(alternatives)) = object.get_mut("anyOf") {
-        let null = serde_json::json!({"type": "null"});
-        if !alternatives.contains(&null) {
-            alternatives.push(null);
-        }
-        return;
-    }
-    if let Some(Value::Array(values)) = object.get_mut("enum") {
-        if !values.iter().any(Value::is_null) {
-            values.push(Value::Null);
-        }
-        return;
-    }
-    // Complex schema (e.g. oneOf / allOf / $ref): wrap in anyOf with null,
-    // preserving top-level description.
+
+    // Complex schema (const, $ref, oneOf, allOf, not, or mixed combinators):
+    // wrap the entire original schema in anyOf with null, preserving an outer
+    // description.
     let description = remove_preserving_order(object, "description");
     let inner = Value::Object(std::mem::take(object));
     if let Some(description) = description {

@@ -1306,3 +1306,62 @@ fn output_schema_explicit_name_and_verbatim_sanitize_false_beside_tools() {
         "tools must stay intact alongside text.format"
     );
 }
+
+/// Hosted and custom tools must never serialize `strict`, even if a caller
+/// places `"strict"` inside the public `config` map.
+#[test]
+fn hosted_and_custom_tools_never_serialize_strict_even_from_config() {
+    let web = ResponsesToolDefinition::web_search().with_config("strict", json!(true));
+    let web_json = serde_json::to_value(&web).unwrap_or_else(|e| panic!("serialize web: {e}"));
+    assert!(
+        web_json.get("strict").is_none(),
+        "hosted web_search must never serialize strict: {web_json}"
+    );
+
+    let custom = ResponsesToolDefinition::hosted("custom").with_config("strict", json!(false));
+    let custom_json =
+        serde_json::to_value(&custom).unwrap_or_else(|e| panic!("serialize custom: {e}"));
+    assert!(
+        custom_json.get("strict").is_none(),
+        "custom tool must never serialize strict: {custom_json}"
+    );
+}
+
+/// Out-of-range or zero `CachePoint::SystemPrefix` leaves `instructions`
+/// untouched, and `AllInstructions` refuses a valid `SystemPrefix` instead of
+/// silently dropping it.
+#[test]
+fn system_prefix_edge_cases_and_all_instructions_refusal() {
+    for bad in [
+        completion::CachePoint::SystemPrefix(0),
+        completion::CachePoint::SystemPrefix(5),
+    ] {
+        let mut req = completion::CompletionRequest::from(vec![
+            message::Message::system("Stable."),
+            message::Message::user("Hi"),
+        ]);
+        req.cache_points = vec![bad];
+        let body = prepared("gpt-5.6-luna", req);
+        assert_eq!(
+            body.get("instructions"),
+            Some(&json!("Stable.")),
+            "{bad:?} must not disturb instructions lifting: {body}"
+        );
+    }
+
+    let mut req = completion::CompletionRequest::from(vec![
+        message::Message::system("Stable."),
+        message::Message::system("Changing."),
+        message::Message::user("Hi"),
+    ]);
+    req.cache_points = vec![completion::CachePoint::SystemPrefix(1)];
+    let wire = openai_wire("gpt-5.6-luna")
+        .with_system_instructions_placement(SystemInstructionsPlacement::AllInstructions);
+    let err = wire
+        .responses_request(&req, Delivery::Http(Mode::Unary))
+        .expect_err("AllInstructions must refuse valid SystemPrefix");
+    assert!(
+        err.to_string().contains("SystemPrefix"),
+        "expected SystemPrefix error, got: {err}"
+    );
+}

@@ -1480,12 +1480,18 @@ fn default_sanitize_true() -> bool {
     true
 }
 
+fn is_envelope_collision(schema: &schemars::Schema) -> bool {
+    schema
+        .as_object()
+        .is_some_and(|map| map.len() == 1 && map.contains_key(OUTPUT_SCHEMA_ENVELOPE))
+}
+
 impl Serialize for OutputSchema {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
-        if self.name.is_none() && self.sanitize {
+        if self.name.is_none() && self.sanitize && !is_envelope_collision(&self.schema) {
             return self.schema.serialize(serializer);
         }
         use serde::ser::SerializeMap;

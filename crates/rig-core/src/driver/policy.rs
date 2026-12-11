@@ -483,8 +483,8 @@ impl RetryPolicy {
 
     /// Delay before retry attempt `retry_index` (`0` for the first retry) for
     /// an [`ErrorReport`](crate::error::ErrorReport), honoring a provider
-    /// `Retry-After` hint when present (capped at `LONGEST_TIMER`) and falling
-    /// back to [`Self::backoff`].
+    /// `Retry-After` hint when present and falling back to [`Self::backoff`],
+    /// capped at `LONGEST_TIMER`.
     #[must_use]
     pub fn delay_for_report(
         &self,
@@ -494,8 +494,20 @@ impl RetryPolicy {
     ) -> Duration {
         report
             .retry_after(system_time)
-            .map(|hint| hint.min(LONGEST_TIMER))
             .unwrap_or_else(|| self.backoff.delay(retry_index))
+            .min(LONGEST_TIMER)
+    }
+
+    /// Sleep for `duration` using the same bounded timer slicing as
+    /// [`WallClock`] so large waits never overflow native `Instant` or fire
+    /// early on WASM.
+    pub async fn sleep_bounded(duration: Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        let clock = WallClock::default();
+        let target = clock.now().saturating_add(duration);
+        clock.sleep_until(target).await;
     }
 
     /// Wall-clock `SystemTime` usable on both native and WASM targets.

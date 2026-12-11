@@ -357,3 +357,60 @@ async fn stream_retries_when_failure_happens_before_any_text_is_forwarded() -> R
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn stream_does_not_retry_after_reasoning_delta_was_forwarded() -> Result<()> {
+    let reasoning_chunk = Bytes::from(format!(
+        "data: {}\n\n",
+        json!({
+            "id": "chatcmpl-reasoning",
+            "object": "chat.completion.chunk",
+            "created": 1_700_000_000,
+            "model": "gpt-5.4",
+            "choices": [{
+                "index": 0,
+                "delta": {"role": "assistant", "reasoning_content": "thinking step"},
+                "finish_reason": null
+            }]
+        })
+    ));
+    let http = ScriptedHttp::new([
+        HttpAction::Sse(vec![
+            Ok(reasoning_chunk),
+            Err(http_client::Error::transient("dropped after reasoning")),
+        ]),
+        HttpAction::Sse(vec![Ok(Bytes::from_static(b"data: [DONE]\n\n"))]),
+    ]);
+
+    let agent = AgentBuilder::new(model_over(&http))
+        .turn_retry(zero_backoff_retry(2))
+        .build();
+
+    let mut stream = agent.prompt("think first").stream();
+    let mut saw_reasoning = false;
+    let mut saw_error = false;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Reasoning {
+                text,
+                ..
+            }))) if text == "thinking step" => {
+                saw_reasoning = true;
+            }
+            Ok(_) => {}
+            Err(_) => {
+                saw_error = true;
+                break;
+            }
+        }
+    }
+
+    ensure!(saw_reasoning, "expected reasoning delta to reach caller");
+    ensure!(saw_error, "expected stream failure error");
+    ensure!(
+        http.call_count() == 1,
+        "must not silently retry after forwarding reasoning delta (got {} HTTP calls)",
+        http.call_count()
+    );
+    Ok(())
+}
