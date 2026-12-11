@@ -174,6 +174,21 @@ where
                     control(&mut session, now, LiveControl::ToolResult { call, output })?;
                     quiet_since = None;
                 }
+                LiveEvent::ToolCallBatch { calls, .. } => {
+                    for item in calls {
+                        println!("tool call {}: {} {}", item.call, item.name, item.arguments);
+                        let output = json!({"celsius": 18, "sky": "clear"}).to_string();
+                        control(
+                            &mut session,
+                            now,
+                            LiveControl::ToolResult {
+                                call: item.call,
+                                output,
+                            },
+                        )?;
+                    }
+                    quiet_since = None;
+                }
                 LiveEvent::ReplyEnded { reply, status, .. } => {
                     println!("reply {reply} ended: {status:?}");
                     quiet_since = (spoke && status == ReplyStatus::Completed).then_some(now);

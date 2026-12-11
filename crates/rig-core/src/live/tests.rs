@@ -693,7 +693,7 @@ fn declared_capabilities_match_live_machines() {
     let gm = GeminiLive::new(base_setup("gemini-live-2.5-flash"));
     let gm_caps = gm.capabilities();
     assert_eq!(gm_caps.delegation, vec![DelegationKind::Client]);
-    assert!(!gm_caps.history_at_start);
+    assert!(gm_caps.history_at_start);
     assert!(!gm_caps.history_mid_session);
     assert_eq!(gm_caps.cut, CutSupport::LocalOnly);
     assert_eq!(gm_caps.input_formats, vec![AudioFormat::PCM_16K]);

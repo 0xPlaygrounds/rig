@@ -210,15 +210,24 @@ fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio()
         json!({"toolCallCancellation": {"ids": ["c2"]}}),
     ]);
     let told = bench.told();
-    let call = LiveEvent::ToolCall {
+    let batch = LiveEvent::ToolCallBatch {
         reply: 1,
-        call: "c1".into(),
-        name: "get_weather".into(),
-        arguments: r#"{"city":"Paris"}"#.into(),
+        calls: vec![
+            LiveToolCall {
+                call: "c1".into(),
+                name: "get_weather".into(),
+                arguments: r#"{"city":"Paris"}"#.into(),
+            },
+            LiveToolCall {
+                call: "c2".into(),
+                name: "get_weather".into(),
+                arguments: r#"{}"#.into(),
+            },
+        ],
     };
     assert_eq!(
         told.get(..2),
-        Some(&[LiveEvent::ReplyStarted { reply: 1 }, call][..])
+        Some(&[LiveEvent::ReplyStarted { reply: 1 }, batch][..])
     );
 
     let before = bench.sent().len();
@@ -356,4 +365,101 @@ fn a_call_takes_no_result_once_its_turn_was_interrupted_or_complete() {
             assert!(!bench.owed("c1", ended, cuts), "{end} {cuts}");
         }
     }
+}
+
+#[test]
+fn setup_recovery_close_promotion_validation_and_fatal_call_draining() {
+    // 1. `for_reconnect()` from `Initial` preserves unused recovery.
+    let mut initial = setup();
+    initial.instructions = "initial".into();
+    let mut fallback = setup();
+    fallback.instructions = "fallback".into();
+    let machine =
+        GeminiLive::new(initial.clone()).with_setup_recovery(SetupRecovery::new(fallback.clone()));
+    let reconnected = machine.for_reconnect();
+    assert_eq!(reconnected.active_setup().instructions, "initial");
+    assert!(reconnected.phase.pending_recovery().is_some());
+
+    // 2. Close code 1007 before setupComplete promotes fallback; network drop (None) does not.
+    let mut bench = Bench::open(
+        GeminiLive::new(initial.clone()).with_setup_recovery(SetupRecovery::new(fallback.clone())),
+    );
+    bench.read([json!({
+        "sessionResumptionUpdate": {"newHandle": "pre-ready-poison", "resumable": true}
+    })]);
+    // Pre-ready resumption update must be ignored.
+    assert!(bench.session.machine().resumption_handle().is_none());
+    bench
+        .link
+        .script()
+        .inbound
+        .push_back(crate::link::Recv::Closed(Some(crate::link::Close::new(
+            1007,
+            "invalid setup",
+        ))));
+    let _ = bench.turn();
+    let after_1007 = bench.session.machine().for_reconnect();
+    assert_eq!(after_1007.active_setup().instructions, "fallback");
+    assert!(after_1007.active_setup().resume.is_none());
+    assert!(after_1007.phase.pending_recovery().is_none());
+
+    // 3. Reserved `extra` fields, non-object tool args, empty backend parts, and proto duration bounds.
+    for key in [
+        "sessionResumption",
+        "historyConfig",
+        "contextWindowCompression",
+    ] {
+        let mut bad = setup();
+        bad.extra = Some(json!({ (key): {} }));
+        assert!(
+            GeminiLive::validate(&bad).is_err(),
+            "expected refusal for extra.{key}"
+        );
+    }
+    let mut bad_args = setup();
+    bad_args.history = vec![HistoryItem::ToolCall {
+        id: "c1".into(),
+        name: "fn".into(),
+        arguments: json!("not-an-object"),
+    }];
+    assert!(GeminiLive::validate(&bad_args).is_err());
+
+    let mut bad_backend = setup();
+    bad_backend.history = vec![HistoryItem::Backend(json!({"role": "user", "parts": []}))];
+    assert!(GeminiLive::validate(&bad_backend).is_err());
+
+    assert_eq!(
+        parse_proto_duration("315576000000s"),
+        Some(Duration::from_secs(315_576_000_000))
+    );
+    assert_eq!(parse_proto_duration("315576000001s"), None);
+    assert_eq!(parse_proto_duration("+5s"), None);
+
+    // 4. Fatal post-ready error drains pending tool calls as DecisionFailed.
+    let mut bench = Bench::open(GeminiLive::new(setup()).with_options(LiveOptions {
+        error_policy: crate::live::ErrorPolicy::strict(),
+        ..LiveOptions::default()
+    }));
+    bench.read([json!({"setupComplete": {}})]);
+    let _ = bench.told();
+    bench.read([json!({
+        "toolCall": {
+            "functionCalls": [{"id": "c_pending", "name": "get_weather", "args": {}}]
+        }
+    })]);
+    let _ = bench.told();
+    bench.read([json!({
+        "error": {"code": 500, "status": "INTERNAL", "message": "boom"}
+    })]);
+    let told = bench.told();
+    assert!(
+        told.iter().any(|ev| matches!(
+            ev,
+            LiveEvent::DecisionFailed {
+                delegation: Some(id),
+                ..
+            } if id == "c_pending"
+        )),
+        "fatal error must drain pending tool calls as DecisionFailed: {told:?}"
+    );
 }

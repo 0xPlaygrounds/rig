@@ -282,6 +282,17 @@ where
                     ask(LiveControl::ToolResult { call, output });
                     answered = true;
                 }
+                LiveEvent::ToolCallBatch { calls, .. } => {
+                    for item in calls {
+                        told.tool_calls.push((item.name, item.arguments));
+                        let output = json!({"celsius": 18, "sky": "clear"}).to_string();
+                        ask(LiveControl::ToolResult {
+                            call: item.call,
+                            output,
+                        });
+                    }
+                    answered = true;
+                }
                 LiveEvent::ReplyEnded { reply, status, .. } => {
                     let said = status == ReplyStatus::Completed && told.reply(reply).2 > 0;
                     told.reply(reply).1 = Some(status);
@@ -316,6 +327,8 @@ where
                 | LiveEvent::Backend { .. }
                 | LiveEvent::Transport(_)
                 | LiveEvent::Info { .. }
+                | LiveEvent::Resumable { .. }
+                | LiveEvent::GoAway { .. }
                 | LiveEvent::Raw(_) => {}
             }
         }
@@ -838,6 +851,9 @@ where
                 | LiveEvent::Backend { .. }
                 | LiveEvent::Transport(_)
                 | LiveEvent::Info { .. }
+                | LiveEvent::ToolCallBatch { .. }
+                | LiveEvent::Resumable { .. }
+                | LiveEvent::GoAway { .. }
                 | LiveEvent::Raw(_) => {}
             }
         }

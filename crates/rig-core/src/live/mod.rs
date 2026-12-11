@@ -388,9 +388,24 @@ pub struct LiveSetup {
     /// Whether the provider may store/record the session. GPT Live writes
     /// `false` when `None`, so recording is always opt-in.
     pub store: Option<bool>,
+    /// Optional provider session-resumption handle (such as a handle emitted
+    /// by [`LiveEvent::Resumable`]). Providers that do not support resumption
+    /// refuse a non-`None` value during setup validation.
+    pub resume: Option<String>,
     /// A JSON object of provider fields merged over the setup the machine
     /// builds, such as a setting this type has no field for.
     pub extra: Option<Value>,
+}
+
+/// One tool call inside a batched [`LiveEvent::ToolCallBatch`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiveToolCall {
+    /// The call's id, handed back in [`LiveControl::ToolResult`].
+    pub call: String,
+    /// The tool's name.
+    pub name: String,
+    /// The arguments, as JSON text.
+    pub arguments: String,
 }
 
 /// Identifier of a provider delegation or tool call within a live session.
@@ -684,6 +699,24 @@ pub enum LiveEvent {
         code: Option<String>,
         /// Informational message.
         message: String,
+    },
+    /// A batched tool-call message containing multiple calls in wire order.
+    ToolCallBatch {
+        /// The reply that made these calls.
+        reply: u64,
+        /// Calls in the exact order sent by the provider.
+        calls: Vec<LiveToolCall>,
+    },
+    /// The provider issued a session-resumption handle usable in
+    /// [`LiveSetup::resume`].
+    Resumable {
+        /// Opaque resumption handle.
+        handle: String,
+    },
+    /// The provider warned that the live connection will soon close (`goAway`).
+    GoAway {
+        /// Remaining time reported before disconnect, when provided.
+        time_left: Option<Duration>,
     },
     /// An unrecognized JSON object frame received on the wire (emitted only
     /// when [`LiveOptions::raw_events`] is enabled).
