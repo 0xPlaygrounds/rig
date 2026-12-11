@@ -1369,7 +1369,7 @@ fn live_controls_monster_barring_regressions() {
         .expect("dec_1 failed on close");
     let c_idx = close_events
         .iter()
-        .position(|ev| matches!(ev, LiveEvent::Native(GptLiveEvent::DecisionFailed { delegation: Some(d), .. }) if d == "cli_1"))
+        .position(|ev| matches!(ev, LiveEvent::ToolCallFailed { call, .. } if call == "cli_1"))
         .expect("cli_1 failed on close");
     let desc_idx = close_events
         .iter()
@@ -1652,4 +1652,57 @@ fn pending_backend_delegations_eviction_emits_decision_failed() {
         )),
         "evicting oldest pending backend delegation must emit DecisionFailed: {told:?}"
     );
+}
+
+#[test]
+fn into_call_preserves_command_prefix_and_counter_and_inbound_audio_is_filtered() {
+    // 1. Custom prefix + pre-allocated command ID survives `into_call`.
+    let base = GptLive::new(setup(false)).with_command_prefix("primary");
+    let first = base.next_command_id();
+    assert_eq!(base.command_id_prefix(), "primary");
+    let (machine, _session) = base
+        .into_call(AudioFormat::PCM_8K)
+        .expect("valid call setup");
+    assert_eq!(machine.command_id_prefix(), "primary");
+    let mut bench = Bench::open(machine);
+    bench.read([json!({
+        "type": "session.started",
+        "session": {"id": "s_call", "model": "gpt-live-1"}
+    })]);
+    let second = bench.native(GptLiveControl::Describe);
+    assert_ne!(second, first, "into_call must not reissue an allocated id");
+    let sent = bench.sent();
+    assert_eq!(
+        sent.last().and_then(|v| v.pointer("/client_event_id")),
+        Some(&json!("primary-2")),
+        "expected preserved prefix and counter after into_call: {sent:?}"
+    );
+
+    // 2. Inbound `response.item.created` audio envelopes and nested
+    // `response.event` audio frames are withheld by `is_audio_wire_frame`.
+    let item_created_audio = json!({
+        "type": "response.item.created",
+        "item": {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_audio", "audio": "AAAA"}]
+        }
+    });
+    let nested_audio_delta = json!({
+        "type": "response.event",
+        "event": {"type": "response.output_audio.delta", "delta": "AAAA"}
+    });
+    let nested_text_delta = json!({
+        "type": "response.event",
+        "event": {"type": "response.output_text.delta", "delta": "hello"}
+    });
+    assert!(GptLive::<LiveSocket>::is_audio_wire_frame(
+        item_created_audio.as_object().expect("obj")
+    ));
+    assert!(GptLive::<LiveSocket>::is_audio_wire_frame(
+        nested_audio_delta.as_object().expect("obj")
+    ));
+    assert!(!GptLive::<LiveSocket>::is_audio_wire_frame(
+        nested_text_delta.as_object().expect("obj")
+    ));
 }

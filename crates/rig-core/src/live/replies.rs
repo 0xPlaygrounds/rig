@@ -420,6 +420,17 @@ impl Replies {
         }))
     }
 
+    /// Maximum tool calls permitted within a single reply.
+    pub(crate) const fn max_calls_per_reply() -> usize {
+        CALLS
+    }
+
+    /// Remaining tool-call capacity on `reply` if it is currently open.
+    pub(crate) fn remaining_call_capacity(&self, reply: u64) -> Option<usize> {
+        let kept = self.kept.iter().find(|r| r.number == reply)?;
+        matches!(kept.stage, Stage::Open).then(|| CALLS.saturating_sub(kept.calls.len()))
+    }
+
     /// Whether a kept reply made a call of the id `id`.
     pub(crate) fn made(&self, id: &str) -> bool {
         let mut calls = self.kept.iter().flat_map(|reply| &reply.calls);
@@ -494,6 +505,22 @@ impl Replies {
             }
         }
         unsettled
+    }
+
+    /// Emit [`LiveEvent::ToolCallFailed`] for every still-unsettled call and
+    /// mark them done so subsequent drains never double-emit.
+    pub(crate) fn fail_unsettled<W: super::LiveWire, E>(
+        &mut self,
+        error: &LiveError,
+        out: &mut crate::session::Tx<W, LiveEvent<E>>,
+    ) -> Result<(), ProviderError> {
+        for call in self.drain_unsettled_calls() {
+            out.emit(LiveEvent::ToolCallFailed {
+                call,
+                error: error.clone(),
+            })?;
+        }
+        Ok(())
     }
 
     /// How many chunks of audio were held back.

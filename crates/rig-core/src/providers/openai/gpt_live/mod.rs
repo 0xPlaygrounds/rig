@@ -47,7 +47,6 @@ use super::OpenAIConfig;
 use super::realtime::parse_provider_error;
 use crate::error::{EncodeError, LinkError, ProviderError};
 use crate::http_client::{NoBody, Request};
-use crate::link::Close;
 #[cfg(test)]
 use crate::live::encode;
 use crate::live::{
@@ -56,9 +55,9 @@ use crate::live::{
     LiveChannel, LiveControl, LiveError, LiveEvent, LiveExtension, LiveInput, LiveLane, LiveLimits,
     LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket, LiveWire, Offer,
     RawFrame, Receipt, Receipts, Replies, ReplyBoundary, ReplyEndReason, ReplyStatus, SetupError,
-    SilenceLevel, TrackAt, TranscriptFilter, UtteranceTracker, Utterances, Voice, admit, closed,
-    contains_token, decode, encode_audio_frame, filter_fragment, parse_object, send,
-    send_mic_frame_until, send_typed, text,
+    SilenceLevel, TrackAt, TranscriptFilter, UtteranceTracker, Utterances, Voice, admit,
+    close_live_error, closed, contains_token, decode, encode_audio_frame, filter_fragment,
+    parse_object, send, send_mic_frame_until, send_typed, text,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -218,7 +217,11 @@ impl GptLive {
         AudioFormat::G711A,
     ];
 
-    /// Validate `setup` against OpenAI GPT Live's default pre-connect rules.
+    /// Validate `setup` against OpenAI GPT Live's default pre-connect rules
+    /// (with default delegation, permissions, and `store` settings). Callers
+    /// configuring GPT Live options via builders such as
+    /// [`GptLive::with_delegation`] should validate the configured machine
+    /// with [`LiveMachine::validate_setup`].
     ///
     /// # Errors
     /// Returns [`SetupError`] naming the offending field and a scrubbed value.
@@ -269,11 +272,35 @@ impl GptLive {
         Self::new(setup).into_call(heard)
     }
 
+    /// Configure where GPT Live delegates work it does not answer directly
+    /// (client, Decisions model, or Responses backend).
+    #[must_use]
+    pub fn with_delegation(mut self, delegation: Delegation) -> Self {
+        self.config.delegation = delegation;
+        self
+    }
+
+    /// Configure WebRTC client data-channel event allowlists (for use with
+    /// [`GptLive::into_call`]).
+    #[must_use]
+    pub fn with_client_permissions(mut self, permissions: ClientPermissions) -> Self {
+        self.config.client = Some(permissions);
+        self
+    }
+
+    /// Configure whether OpenAI may store/record the session (`false` by
+    /// default on the wire).
+    #[must_use]
+    pub fn with_store(mut self, store: bool) -> Self {
+        self.config.store = Some(store);
+        self
+    }
+
     /// Convert this configured WebSocket [`GptLive`] machine into a WebRTC
     /// data-channel machine together with the session object for
     /// [`OpenAIConfig::live_offer`]. The returned machine sends no
-    /// `session.start` and preserves options, reply boundary, utterances, and
-    /// transcript filters.
+    /// `session.start` and preserves options, command-ID prefix and counter,
+    /// input track, reply boundary, utterances, and transcript filters.
     ///
     /// # Errors
     /// Returns [`SetupError`] when the configured setup fails pre-connect
@@ -300,7 +327,9 @@ impl GptLive {
             heard,
             "c",
         );
+        machine.ids = self.ids;
         machine.options = self.options;
+        machine.input_track = self.input_track;
         machine.boundary = self.boundary;
         machine.utterances = self.utterances;
         machine.input_filter = self.input_filter;
@@ -401,30 +430,6 @@ impl<W: LiveWire> GptLive<W> {
             closing: None,
             wire: PhantomData,
         }
-    }
-
-    /// Configure where GPT Live delegates work it does not answer directly
-    /// (client, Decisions model, or Responses backend).
-    #[must_use]
-    pub fn with_delegation(mut self, delegation: Delegation) -> Self {
-        self.config.delegation = delegation;
-        self
-    }
-
-    /// Configure WebRTC client data-channel event allowlists (for use with
-    /// [`GptLive::into_call`]).
-    #[must_use]
-    pub fn with_client_permissions(mut self, permissions: ClientPermissions) -> Self {
-        self.config.client = Some(permissions);
-        self
-    }
-
-    /// Configure whether OpenAI may store/record the session (`false` by
-    /// default on the wire).
-    #[must_use]
-    pub fn with_store(mut self, store: bool) -> Self {
-        self.config.store = Some(store);
-        self
     }
 
     /// Build the prepared startup `session` payload for this machine's
@@ -640,8 +645,21 @@ impl<W: LiveWire> LiveMachine for GptLive<W> {
         ) {
             return true;
         }
-        // Withhold audio payloads embedded inside backend item envelopes.
-        kind == Some("response.item.create") && item_envelope_has_audio(obj)
+        // Withhold audio payloads embedded inside outbound or inbound backend
+        // item envelopes and nested `response.event` frames.
+        if matches!(kind, Some("response.item.create" | "response.item.created")) {
+            return item_envelope_has_audio(obj);
+        }
+        if kind == Some("response.event")
+            && let Some(nested) = obj.get("event").and_then(Value::as_object)
+        {
+            let nested_kind = nested.get("type").and_then(Value::as_str);
+            return matches!(
+                nested_kind,
+                Some("response.output_audio.delta" | "response.audio.delta")
+            ) || item_envelope_has_audio(nested);
+        }
+        false
     }
 
     fn is_startup_wire_frame(obj: &serde_json::Map<String, Value>) -> bool {
@@ -705,16 +723,7 @@ impl<W: LiveWire> Machine for GptLive<W> {
             Input::Command(command) => return self.ask(now, command, out),
             Input::Closed(close) => {
                 self.flush_utterance_on_close(out)?;
-                let close_err = match &close {
-                    Some(Close { code, reason }) => LiveError::Closed {
-                        code: *code,
-                        reason: reason.clone(),
-                    },
-                    None => LiveError::Closed {
-                        code: 1006,
-                        reason: "connection closed".to_owned(),
-                    },
-                };
+                let close_err = close_live_error(close.as_ref());
                 self.fail_all_pending_delegations(&close_err, out)?;
                 return closed(close, out);
             }
@@ -1414,10 +1423,10 @@ impl<W: LiveWire> GptLive<W> {
             if emitted.iter().any(|seen| seen == &id) {
                 continue;
             }
-            out.emit(LiveEvent::Native(GptLiveEvent::DecisionFailed {
-                delegation: Some(id),
+            out.emit(LiveEvent::ToolCallFailed {
+                call: id,
                 error: error.clone(),
-            }))?;
+            })?;
         }
         Ok(())
     }

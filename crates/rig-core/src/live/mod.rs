@@ -1089,6 +1089,20 @@ pub(crate) fn send_mic_frame<W: LiveWire, E>(
     send_mic_frame_until(out, Some(now.saturating_add(MIC_STALE)), frame)
 }
 
+/// Convert a link close frame (or abrupt close) into a [`LiveError::Closed`].
+pub(crate) fn close_live_error(close: Option<&Close>) -> LiveError {
+    match close {
+        Some(Close { code, reason }) => LiveError::Closed {
+            code: *code,
+            reason: reason.clone(),
+        },
+        None => LiveError::Closed {
+            code: 1006,
+            reason: "connection closed".to_owned(),
+        },
+    }
+}
+
 /// The link's close as the end of the session: a status other than a normal
 /// end is told as an error first.
 pub(crate) fn closed<P: Protocol, E>(close: Option<Close>, out: &mut Tx<P, LiveEvent<E>>) -> Turn {

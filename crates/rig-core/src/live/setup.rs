@@ -181,7 +181,9 @@ pub struct LiveCapabilities {
     pub text_input: bool,
     /// Whether reply cuts are sent to the provider or enforced locally.
     pub cut: CutSupport,
-    /// Whether transcription/session language can be updated in place.
+    /// Whether transcription/session language can be updated in place via the
+    /// provider's native control extension (for example,
+    /// `RealtimeControl::SetLanguage`).
     pub language_in_place: bool,
     /// Microphone input audio formats accepted by this machine.
     pub input_formats: Vec<AudioFormat>,

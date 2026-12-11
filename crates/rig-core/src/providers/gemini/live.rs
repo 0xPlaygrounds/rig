@@ -40,8 +40,9 @@ use crate::live::{
     InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveExtension, LiveInput,
     LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool,
     OptObj, OptStr, RawFrame, Replies, ReplyEndReason, ReplyStatus, SetupError, Voice, VoiceId,
-    admit, closed, decode, encode_audio_frame, merged, parse_object, send, send_mic_frame,
-    send_typed, text, validate_extra_object, validate_named_voice, validate_tool_object_schema,
+    admit, close_live_error, closed, decode, encode_audio_frame, merged, parse_object, send,
+    send_mic_frame, send_typed, text, validate_extra_object, validate_named_voice,
+    validate_tool_object_schema,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -50,6 +51,9 @@ use crate::session::{Input, Machine, Turn, Tx};
 pub enum GeminiLiveEvent {
     /// The provider issued a session-resumption handle usable in
     /// [`GeminiLive::with_resume`].
+    ///
+    /// Treat resumption handles as session-bearing tokens: avoid logging them
+    /// to untrusted destinations.
     Resumable {
         /// Opaque resumption handle.
         handle: String,
@@ -239,7 +243,9 @@ impl GeminiLive {
 
     /// Configure a one-shot fallback [`LiveSetup`] sent if the server refuses
     /// the initial setup before `setupComplete`. Must be called before the
-    /// socket opens (no-op once the initial setup has been sent).
+    /// socket opens (no-op once the initial setup has been sent). When
+    /// triggered, recovery clears any configured `resume` handle so a stale or
+    /// rejected handle cannot stall the fallback session.
     #[must_use]
     pub fn with_setup_recovery(mut self, fallback: LiveSetup) -> Self {
         if let SetupPhase::Initial {
@@ -1066,14 +1072,28 @@ impl Machine for GeminiLive {
                     self.last_resumption_handle = None;
                     self.phase = SetupPhase::AwaitingRecovered { sent: fallback };
                 }
+                let close_err = close_live_error(close.as_ref());
+                self.replies.fail_unsettled(&close_err, out)?;
                 return closed(close, out);
             }
-            Input::Failed(error) => return Err(error),
+            Input::Failed(error) => {
+                let fail_err = LiveError::Closed {
+                    code: 1006,
+                    reason: "link failed".to_owned(),
+                };
+                self.replies.fail_unsettled(&fail_err, out)?;
+                return Err(error);
+            }
             Input::Tick => {
                 if let Some(limit) = self.silent_timeout
                     && let Some(last) = self.last_activity
                     && now.saturating_sub(last) >= limit
                 {
+                    let timeout_err = LiveError::Closed {
+                        code: 1006,
+                        reason: "silent timeout".to_owned(),
+                    };
+                    self.replies.fail_unsettled(&timeout_err, out)?;
                     return Err(ProviderError::Stalled(limit));
                 }
                 return Ok(ControlFlow::Continue(()));
@@ -1193,41 +1213,56 @@ impl Machine for GeminiLive {
 
         if let Some(tool_call) = event.tool_call.0 {
             recognized = true;
-            let mut admitted: Vec<LiveEvent<GeminiLiveEvent>> = Vec::new();
-            let mut batch_reply: Option<u64> = None;
+            // Filter out malformed entries (missing id or name) and deduplicate
+            // against both previously known calls and earlier entries in this
+            // batch before opening a reply or mutating `Replies`.
+            let mut candidates: Vec<(&str, &str, String)> = Vec::new();
             for call in tool_call.function_calls.as_slice() {
                 let (id, name) = (call.id.as_str(), call.name.as_str());
-                if self.replies.made(id) {
+                if id.is_empty() || name.is_empty() {
+                    continue;
+                }
+                if self.replies.made(id) || candidates.iter().any(|(seen, _, _)| *seen == id) {
                     continue;
                 }
                 let arguments = call
                     .args
                     .map(|raw| raw.get().to_owned())
                     .unwrap_or_default();
-                let reply = match batch_reply {
-                    Some(reply) => reply,
-                    None => {
-                        let r = self.reply(out)?;
-                        batch_reply = Some(r);
-                        r
-                    }
-                };
-                if let Some(ev) = self.replies.call(reply, (id, name), arguments)? {
-                    admitted.push(ev);
-                }
+                candidates.push((id, name, arguments));
             }
-            if !admitted.is_empty() {
-                tracing::info!(
-                    target: "live_provider_boundary",
-                    live_provider_boundary = true,
-                    call_count = admitted.len(),
-                    generation_complete = false,
-                    turn_complete = false,
-                    interrupted = false,
-                    "live provider boundary"
-                );
-                for ev in admitted {
-                    out.emit(ev)?;
+            if !candidates.is_empty() {
+                let remaining = self
+                    .replies
+                    .open()
+                    .and_then(|reply| self.replies.remaining_call_capacity(reply))
+                    .unwrap_or_else(Replies::max_calls_per_reply);
+                if candidates.len() > remaining {
+                    return Err(ProviderError::Response(
+                        "too many tool calls in one reply".to_owned(),
+                    ));
+                }
+                let reply = self.reply(out)?;
+                let mut admitted: Vec<LiveEvent<GeminiLiveEvent>> =
+                    Vec::with_capacity(candidates.len());
+                for (id, name, arguments) in candidates {
+                    if let Some(ev) = self.replies.call(reply, (id, name), arguments)? {
+                        admitted.push(ev);
+                    }
+                }
+                if !admitted.is_empty() {
+                    tracing::info!(
+                        target: "live_provider_boundary",
+                        live_provider_boundary = true,
+                        call_count = admitted.len(),
+                        generation_complete = false,
+                        turn_complete = false,
+                        interrupted = false,
+                        "live provider boundary"
+                    );
+                    for ev in admitted {
+                        out.emit(ev)?;
+                    }
                 }
             }
         }

@@ -521,28 +521,40 @@ async fn three_tool_calls_arrive_as_one_ordered_batch_with_boundary_facts() -> R
         events.push(ev);
     }
 
-    // All three batched calls arrive in wire order as standard ToolCall events,
-    // accompanied by the `live_provider_boundary` call_count=3 telemetry event.
-    let calls: Vec<(&str, &str, &str)> = events
+    // All three batched calls arrive in wire order under the SAME single
+    // ReplyStarted reply ID, accompanied by the `live_provider_boundary`
+    // call_count=3 telemetry event.
+    let started_replies: Vec<u64> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            LiveEvent::ReplyStarted { reply } => Some(*reply),
+            _ => None,
+        })
+        .collect();
+    ensure!(
+        started_replies == vec![1],
+        "expected a single shared ReplyStarted for the 3-call batch, got {started_replies:?}"
+    );
+    let calls: Vec<(u64, &str, &str, &str)> = events
         .iter()
         .filter_map(|ev| match ev {
             LiveEvent::ToolCall {
+                reply,
                 call,
                 name,
                 arguments,
-                ..
-            } => Some((call.as_str(), name.as_str(), arguments.as_str())),
+            } => Some((*reply, call.as_str(), name.as_str(), arguments.as_str())),
             _ => None,
         })
         .collect();
     ensure!(
         calls
             == vec![
-                ("c1", "lookup_a", r#"{"k":1}"#),
-                ("c2", "lookup_b", r#"{"k":2}"#),
-                ("c3", "lookup_c", r#"{"k":3}"#),
+                (1, "c1", "lookup_a", r#"{"k":1}"#),
+                (1, "c2", "lookup_b", r#"{"k":2}"#),
+                (1, "c3", "lookup_c", r#"{"k":3}"#),
             ],
-        "expected 3 ordered ToolCall events, got {calls:?}"
+        "expected 3 ordered ToolCall events sharing reply 1, got {calls:?}"
     );
 
     let events_logged = captured.lock().map(|g| g.clone()).unwrap_or_default();
@@ -731,5 +743,112 @@ async fn compression_pre_roll_and_silent_timeout_proven_at_two_settings_each() -
 
         let _ = LiveControl::<std::convert::Infallible>::Close;
     }
+    Ok(())
+}
+
+#[test]
+fn gemini_batch_rejects_malformed_preflights_overflow_and_drains_unsettled_on_transport_close()
+-> Result<()> {
+    use rig_core::live::{LiveInput, LiveLane, LiveMachine, LiveSocket};
+    use rig_core::session::{Input, Machine, Tx};
+
+    // 1. Mixed malformed (missing id / missing name) + valid batch emits ONLY
+    // the valid calls (never `call == ""`) and deduplicates repeated IDs.
+    let mut m = GeminiLive::new(base_setup());
+    let mut tx = Tx::<LiveSocket, LiveEvent<GeminiLiveEvent>>::default();
+    let _ = m.step(
+        Duration::ZERO,
+        Input::Frame(LiveLane::Control, r#"{"setupComplete":{}}"#.into()),
+        &mut tx,
+    )?;
+    while tx.take().is_some() {}
+
+    let mixed_batch = json!({
+        "toolCall": {
+            "functionCalls": [
+                {"name": "no_id", "args": {}},
+                {"id": "no_name", "args": {}},
+                {"id": "c_answer", "name": "ok_a", "args": {}},
+                {"id": "c_answer", "name": "ok_a_dup", "args": {}},
+                {"id": "c_cancel", "name": "ok_b", "args": {}},
+                {"id": "c_wait", "name": "ok_c", "args": {}}
+            ]
+        }
+    });
+    let _ = m.step(
+        Duration::ZERO,
+        Input::Frame(LiveLane::Control, mixed_batch.to_string()),
+        &mut tx,
+    )?;
+    let mut announced = Vec::new();
+    while let Some(ev) = tx.take() {
+        if let LiveEvent::ToolCall { call, .. } = ev {
+            announced.push(call);
+        }
+    }
+    ensure!(
+        announced == vec!["c_answer", "c_cancel", "c_wait"],
+        "expected only valid deduplicated calls, got {announced:?}"
+    );
+
+    // Answer c_answer and cancel c_cancel, then close transport -> ONLY c_wait fails!
+    let cmd = m.next_command_id();
+    let _ = m.step(
+        Duration::ZERO,
+        Input::Command(LiveInput::Control(
+            cmd,
+            LiveControl::ToolResult {
+                call: "c_answer".into(),
+                output: "{}".into(),
+            },
+        )),
+        &mut tx,
+    )?;
+    let _ = m.step(
+        Duration::ZERO,
+        Input::Frame(
+            LiveLane::Control,
+            r#"{"toolCallCancellation":{"ids":["c_cancel"]}}"#.into(),
+        ),
+        &mut tx,
+    )?;
+    while tx.take().is_some() {}
+    let _ = m.step(Duration::ZERO, Input::Closed(None), &mut tx)?;
+    let mut failed = Vec::new();
+    while let Some(ev) = tx.take() {
+        if let LiveEvent::ToolCallFailed { call, .. } = ev {
+            failed.push(call);
+        }
+    }
+    ensure!(
+        failed == vec!["c_wait"],
+        "transport close must fail only unsettled c_wait: {failed:?}"
+    );
+
+    // 2. Oversized 33-call batch is rejected BEFORE opening a reply or mutating Replies.
+    let mut overflow = GeminiLive::new(base_setup());
+    let mut otx = Tx::<LiveSocket, LiveEvent<GeminiLiveEvent>>::default();
+    let _ = overflow.step(
+        Duration::ZERO,
+        Input::Frame(LiveLane::Control, r#"{"setupComplete":{}}"#.into()),
+        &mut otx,
+    )?;
+    while otx.take().is_some() {}
+    let too_many: Vec<Value> = (0..33)
+        .map(|i| json!({"id": format!("c_{i}"), "name": "f", "args": {}}))
+        .collect();
+    let res = overflow.step(
+        Duration::ZERO,
+        Input::Frame(
+            LiveLane::Control,
+            json!({"toolCall": {"functionCalls": too_many}}).to_string(),
+        ),
+        &mut otx,
+    );
+    ensure!(res.is_err(), "33-call batch must be rejected");
+    ensure!(
+        otx.take().is_none(),
+        "rejected oversized batch must not emit ReplyStarted or partial ToolCall events"
+    );
     Ok(())
 }

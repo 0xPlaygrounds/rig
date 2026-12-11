@@ -67,9 +67,9 @@ use crate::live::{
     LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveExtension, LiveInput,
     LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket,
     LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies, ReplyEndReason,
-    ReplyStatus, SetupError, Voice, VoiceId, admit, closed, decode, encode_audio_frame, merged,
-    parse_object, send, send_mic_frame, send_typed, text, validate_extra_object,
-    validate_named_voice, validate_tool_object_schema,
+    ReplyStatus, SetupError, Voice, VoiceId, admit, close_live_error, closed, decode,
+    encode_audio_frame, merged, parse_object, send, send_mic_frame, send_typed, text,
+    validate_extra_object, validate_named_voice, validate_tool_object_schema,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -687,8 +687,19 @@ impl<W: LiveWire> Machine for Realtime<W> {
         let frame = match input {
             Input::Frame(_, frame) => frame,
             Input::Command(command) => return self.ask(now, command, out),
-            Input::Closed(close) => return closed(close, out),
-            Input::Failed(error) => return Err(error),
+            Input::Closed(close) => {
+                let close_err = close_live_error(close.as_ref());
+                self.replies.fail_unsettled(&close_err, out)?;
+                return closed(close, out);
+            }
+            Input::Failed(error) => {
+                let fail_err = LiveError::Closed {
+                    code: 1006,
+                    reason: "link failed".to_owned(),
+                };
+                self.replies.fail_unsettled(&fail_err, out)?;
+                return Err(error);
+            }
             Input::Opened(_) => {
                 // An attached socket is told of no session: its setup opens it.
                 if W::AUDIO == AudioRoute::Elsewhere {

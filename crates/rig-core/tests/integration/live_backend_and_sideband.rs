@@ -1,8 +1,8 @@
 //! Integration tests for GPT Live Responses backend delegation (`response.event`
-//! -> `LiveEvent::Backend` + `LiveEvent::ToolCall`, `ToolResult` via
-//! `response.item.create` without `delegation_id`, `BackendItem`, `RunBackend`,
-//! and holding the delegation open across tool rounds) AND `GptLive::sideband`
-//! + `OpenAIConfig::live_sideband`.
+//! -> `LiveEvent::Native(GptLiveEvent::Backend)` + `LiveEvent::ToolCall`,
+//! `ToolResult` via `response.item.create` without `delegation_id`,
+//! `BackendItem`, `RunBackend`, and holding the delegation open across tool
+//! rounds) AND `GptLive::sideband` + `OpenAIConfig::live_sideband`.
 
 use std::ops::ControlFlow;
 use std::time::Duration;

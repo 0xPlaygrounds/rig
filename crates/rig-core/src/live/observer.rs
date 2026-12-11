@@ -86,6 +86,11 @@ pub enum LinkObservation<'a> {
 /// Sink installed on a [`LinkSession`](crate::session::LinkSession) to observe
 /// wire frames, startup outcomes, and machine-local decisions without ever
 /// receiving handshake headers or credentials.
+///
+/// Non-audio frames (including prompt text, transcripts, and provider session
+/// handles such as Gemini resumption handles) are delivered verbatim to the
+/// sink, so install observers only on trusted diagnostic sinks and avoid
+/// logging raw frames wholesale to untrusted destinations.
 pub trait LinkObserver: WasmCompatSend + WasmCompatSync + 'static {
     /// Record one observation.
     fn observe(&self, observation: LinkObservation<'_>);

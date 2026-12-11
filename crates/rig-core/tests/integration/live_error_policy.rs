@@ -227,27 +227,27 @@ async fn default_gpt_live_policy_survives_four_classes_and_ends_on_unknown() -> 
     let failed_pos_1 = fatal_events.iter().position(|ev| {
         matches!(
             ev,
-            LiveEvent::Native(GptLiveEvent::DecisionFailed {
-                delegation: Some(d),
+            LiveEvent::ToolCallFailed {
+                call,
                 error: LiveError::Provider {
                     code: Some(c),
                     class: ErrorClass::EndsSession,
                     ..
                 },
-            }) if d == "dlg_open_1" && c == "something_new"
+            } if call == "dlg_open_1" && c == "something_new"
         )
     });
     let failed_pos_2 = fatal_events.iter().position(|ev| {
         matches!(
             ev,
-            LiveEvent::Native(GptLiveEvent::DecisionFailed {
-                delegation: Some(d),
+            LiveEvent::ToolCallFailed {
+                call,
                 error: LiveError::Provider {
                     code: Some(c),
                     class: ErrorClass::EndsSession,
                     ..
                 },
-            }) if d == "dlg_open_2" && c == "something_new"
+            } if call == "dlg_open_2" && c == "something_new"
         )
     });
     let refused_pending_pos = fatal_events.iter().position(|ev| {
@@ -547,6 +547,50 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
     ensure!(
         matches!((pos_given, pos_wait, pos_err), (Some(g), Some(w), Some(e)) if g < e && w < e),
         "Realtime must fail both Given and Waiting calls before fatal Error: {rt_events:?}"
+    );
+
+    // 3. Realtime transport close drains ONLY unsettled calls (not settled/cancelled),
+    // and never double-emits on a subsequent close.
+    let mut rt_close = Realtime::<LiveSocket>::new(setup());
+    let mut c_tx = Tx::<LiveSocket, LiveEvent>::default();
+    for frame in [
+        r#"{"type":"session.created","session":{"id":"rt2","model":"gpt-realtime"}}"#,
+        r#"{"type":"session.updated","session":{"id":"rt2","model":"gpt-realtime"}}"#,
+        r#"{"type":"response.created","response":{"id":"r1"}}"#,
+        r#"{"type":"response.function_call_arguments.done","response_id":"r1","call_id":"c_done","name":"f","arguments":"{}"}"#,
+        r#"{"type":"response.function_call_arguments.done","response_id":"r1","call_id":"c_pending","name":"f","arguments":"{}"}"#,
+        r#"{"type":"response.done","response":{"id":"r1","status":"completed"}}"#,
+    ] {
+        let _ = rt_close.step(
+            Duration::ZERO,
+            Input::Frame(LiveLane::Control, frame.into()),
+            &mut c_tx,
+        )?;
+    }
+    // Settle c_done immediately (response r1 already ended -> Done).
+    let done_cmd = rt_close.next_command_id();
+    let _ = rt_close.step(
+        Duration::ZERO,
+        Input::Command(LiveInput::Control(
+            done_cmd,
+            LiveControl::ToolResult {
+                call: "c_done".into(),
+                output: "ok".into(),
+            },
+        )),
+        &mut c_tx,
+    )?;
+    while c_tx.take().is_some() {}
+    let _ = rt_close.step(Duration::ZERO, Input::Closed(None), &mut c_tx)?;
+    let mut close_failed = Vec::new();
+    while let Some(ev) = c_tx.take() {
+        if let LiveEvent::ToolCallFailed { call, .. } = ev {
+            close_failed.push(call);
+        }
+    }
+    ensure!(
+        close_failed == vec!["c_pending"],
+        "Realtime transport close must fail only unsettled call c_pending: {close_failed:?}"
     );
     Ok(())
 }
