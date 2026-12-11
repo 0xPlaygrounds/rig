@@ -47,6 +47,10 @@ pub struct ProviderResponseError {
     /// serialization.
     #[serde(skip)]
     pub route: Option<String>,
+    /// Pre-classified failure class preserved when `body` was scrubbed so
+    /// status-only re-classification cannot promote a final 429 to retryable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scrubbed_class: Option<FailureClass>,
 }
 
 impl ProviderResponseError {
@@ -71,6 +75,7 @@ impl ProviderResponseError {
             transient: None,
             refusal: false,
             route: None,
+            scrubbed_class: None,
         }
     }
 
@@ -137,6 +142,9 @@ impl ProviderResponseError {
     /// The body is read on every call, so the same envelope gets the same
     /// verdict from every decoder and transport, streamed or unary.
     pub fn failure_class(&self) -> FailureClass {
+        if let Some(class) = self.scrubbed_class {
+            return class;
+        }
         if self.refusal {
             return FailureClass::Refusal;
         }

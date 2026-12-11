@@ -45,6 +45,7 @@ pub mod catalog;
 pub mod client;
 pub mod completion;
 pub mod conversation;
+pub mod decision;
 pub mod driver;
 pub mod effect;
 pub mod embeddings;

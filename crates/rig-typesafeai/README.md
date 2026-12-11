@@ -12,32 +12,36 @@ Implement `Query` on a generic named struct. Its associated `Output` replaces
 question fields with their answer types while preserving their names and layout:
 
 ```rust
+use std::collections::BTreeMap;
+
 use rig_core::error::ProviderError;
-use rig_typesafeai::{Noul, NoulAnswer, Query};
-use serde::{Serialize, Deserialize};
+use rig_typesafeai::{Answer, Predicate, PredicateAnswer, Query, Question};
 
 // The fields are declared once, for both questions and answers.
-#[derive(Serialize, Deserialize)]
 struct Assessment<R, V> {
     ready: R,
     needs_review: V,
 }
 
 impl<R: Query, V: Query> Query for Assessment<R, V> {
-    type Response = Assessment<R::Response, V::Response>;
     type Output = Assessment<R::Output, V::Output>;
 
-    fn decode(&self, response: Self::Response) -> Result<Self::Output, ProviderError> {
+    fn collect(&self, out: &mut BTreeMap<String, Question>) -> Result<(), ProviderError> {
+        self.ready.collect(out)?;
+        self.needs_review.collect(out)
+    }
+
+    fn decode(&self, answers: &BTreeMap<String, Answer>) -> Result<Self::Output, ProviderError> {
         Ok(Assessment {
-            ready: self.ready.decode(response.ready)?,
-            needs_review: self.needs_review.decode(response.needs_review)?,
+            ready: self.ready.decode(answers)?,
+            needs_review: self.needs_review.decode(answers)?,
         })
     }
 }
 
 let query = Assessment {
-    ready: Noul::new("Is this ready to ship?")?,
-    needs_review: Noul::new("Does this need human review?")?,
+    ready: Predicate::new("Is this ready to ship?")?.named("ready")?,
+    needs_review: Predicate::new("Does this need human review?")?.named("needs_review")?,
 };
 # Ok::<(), ProviderError>(())
 ```
@@ -45,33 +49,32 @@ let query = Assessment {
 With a Jev model (`Jev::from_env()?.evaluation()`), evaluate it directly:
 
 ```rust,ignore
-let answers: Assessment<NoulAnswer, NoulAnswer> =
+let answers: Assessment<PredicateAnswer, PredicateAnswer> =
     jev.evaluate(&state, &query).await?.answers;
 ```
 
-The query is reusable by reference. `.await?` handles construction-independent
-transport and response errors once; the result contains ordinary typed fields.
-Serde field names and `rename` attributes supply question IDs. The request is
-serialized directly, and Serde reconstructs the matching response struct before
-`decode` validates each answer against its question. No manual map construction
-or lookup is needed. Use `#[serde(flatten)]` to compose named groups.
+The query is reusable by reference and provider-neutral: the same `Query` runs
+on both `Jev` and `OpenAI::decisions(...)`. `.await?` handles transport and
+response errors once; the result contains ordinary typed fields.
 See [triage](../../examples/typesafeai_triage/src/main.rs) for a complete example
-using Choice, Score, and Noul in the same generic struct. Its query and answer
-forms are concrete instantiations of one type, with no type erasure.
+using `Choice`, `Score`, and `Predicate` in the same generic struct. Its query
+and answer forms are concrete instantiations of one type, with no type erasure.
 
 ## Question builders
 
 - `Choice::new(instructions, [(variant, description), ...])` returns
   `ChoiceAnswer<T>` on evaluation. Values implement `Serialize`,
-  `DeserializeOwned`, and `Ord`; their Serde representation must be a string.
+  `DeserializeOwned`, and `Ord`; their Serde representation must be a string or
+  boolean (`bool` choices are supported directly).
 - `Score::new(instructions, [(level, description), ...])` returns
   `ScoreAnswer<L>` with enum-keyed probabilities. **Array order** determines
   numeric positions, independently of enum discriminants and `Ord`.
   Evaluation requires `L: Ord + Clone` and the WASM-compatible transport bounds.
 - `DynamicScore::new(instructions, descriptions)` returns `DynamicScoreAnswer`
   with numeric indices and a legend when rubric identities are runtime-defined.
-- `Noul::new(instructions)` returns `NoulAnswer`, the probability of yes.
-  `.criteria(yes, no)?` accepts structured descriptions for both outcomes.
+- `Predicate::new(instructions)` returns `PredicateAnswer`, the probability of
+  yes (serialized as Jev's `noul` primitive on the wire). `.criteria(yes, no)?`
+  accepts structured descriptions for both outcomes.
 
 Fixed arrays check choice counts (2–255) and score counts (2–10) at compile time.
 `try_from_iter` constructors check runtime collections and reject duplicate
@@ -83,7 +86,7 @@ gives a standalone question an ID. `.join(other)` flattens two query objects;
 `.map(...)` projects validated answers. Empty or duplicate IDs and missing or
 unexpected response IDs are rejected at the evaluation boundary.
 For a fully runtime-defined question set, use `DynamicQuery::new(definitions)?`.
-Its output is explicitly `BTreeMap<String, types::Answer>`; construction validates
+Its output is explicitly `BTreeMap<String, Answer>`; construction validates
 the definitions and evaluation validates the provider's answers.
 
 `Jev::from_env()` reads `JEV_TOKEN` without loading a secrets file. Its default

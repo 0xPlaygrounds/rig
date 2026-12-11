@@ -311,3 +311,103 @@ async fn a_text_part_keeps_its_filename_and_content_type() {
     );
     assert!(request.contains("name=\"note\"\r\n\r\nhello"), "{request}");
 }
+
+/// `NoRedirects` suppresses all 5 HTTP redirect statuses before sending a hop
+/// on the shared client, leaves unmarked requests on the same shared client
+/// following redirects, and fails closed when a wrapped custom client follows.
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn no_redirects_blocks_all_redirect_statuses_and_leaves_unmarked_alone() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let target = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+    let target_addr = target.local_addr().expect("target addr");
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_hits_bg = Arc::clone(&target_hits);
+    let target_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = target.accept().await else {
+                break;
+            };
+            target_hits_bg.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0_u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let reply = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+            let _ = socket.write_all(reply).await;
+        }
+    });
+
+    let redirector = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind redirector");
+    let redir_addr = redirector.local_addr().expect("redir addr");
+    let redir_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = redirector.accept().await else {
+                break;
+            };
+            let mut buf = [0_u8; 2048];
+            let read = socket.read(&mut buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(buf.get(..read).unwrap_or(&[]));
+            let code = head
+                .split_whitespace()
+                .nth(1)
+                .and_then(|p| p.trim_start_matches('/').parse::<u16>().ok())
+                .unwrap_or(302);
+            let reply = format!(
+                "HTTP/1.1 {code} Redirect\r\nlocation: http://{target_addr}/dest\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+
+    let shared = ReqwestClient::default();
+    for code in [301_u16, 302, 303, 307, 308] {
+        let mut req = Request::builder()
+            .method(http::Method::POST)
+            .uri(format!("http://{redir_addr}/{code}"))
+            .body(RequestBody::Bytes(Bytes::from_static(b"payload")))
+            .expect("build req");
+        req.extensions_mut()
+            .insert(rig_http::http_client::NoRedirects);
+        let resp = shared.send(req).await.expect("shared returns 3xx");
+        assert_eq!(resp.status().as_u16(), code);
+    }
+    assert_eq!(
+        target_hits.load(Ordering::SeqCst),
+        0,
+        "target must receive zero requests when NoRedirects is set"
+    );
+
+    // Same shared client WITHOUT NoRedirects still follows redirects.
+    let unmarked = Request::builder()
+        .method(http::Method::GET)
+        .uri(format!("http://{redir_addr}/302"))
+        .body(RequestBody::Bytes(Bytes::new()))
+        .expect("build unmarked");
+    let followed = shared.send(unmarked).await.expect("unmarked follows");
+    assert_eq!(followed.status(), StatusCode::OK);
+    assert_eq!(target_hits.load(Ordering::SeqCst), 1);
+
+    // Wrapped custom reqwest::Client with default redirect policy fails when NoRedirects is set.
+    let custom = ReqwestClient::from(reqwest::Client::builder().no_proxy().build().expect("c"));
+    let mut custom_req = Request::builder()
+        .method(http::Method::GET)
+        .uri(format!("http://{redir_addr}/302"))
+        .body(RequestBody::Bytes(Bytes::new()))
+        .expect("build custom");
+    custom_req
+        .extensions_mut()
+        .insert(rig_http::http_client::NoRedirects);
+    let err = custom
+        .send(custom_req)
+        .await
+        .err()
+        .expect("custom client must reject followed redirect");
+    assert!(matches!(err, Error::Permanent(_)), "{err:?}");
+
+    redir_task.abort();
+    target_task.abort();
+}

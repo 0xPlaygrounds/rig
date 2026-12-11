@@ -835,6 +835,11 @@ impl OpenAIConfig {
         Chat::new(self.clone(), model)
     }
 
+    /// The Decisions wire for `model`: `POST .../decisions`.
+    pub fn decisions(&self, model: impl Into<String>) -> super::decisions::Decisions {
+        super::decisions::Decisions::new(self.clone(), model)
+    }
+
     pub(crate) fn completion_headers(
         &self,
         request: &crate::completion::CompletionRequest,

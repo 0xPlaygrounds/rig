@@ -49,6 +49,9 @@ pub struct Encoded {
     /// replays Responses bodies without it). A *wrong* content type is
     /// still rejected.
     pub relaxed_content_type: bool,
+    /// Whether non-success HTTP replies drop raw provider prose from the
+    /// surfaced error message after classifying the status and class.
+    pub scrub_error_body: bool,
 }
 
 impl Encoded {
@@ -59,6 +62,7 @@ impl Encoded {
             framing,
             request_id_header: None,
             relaxed_content_type: false,
+            scrub_error_body: false,
         }
     }
 
@@ -71,6 +75,13 @@ impl Encoded {
     /// Accept a streamed reply that names no content type.
     pub fn with_relaxed_content_type(mut self) -> Self {
         self.relaxed_content_type = true;
+        self
+    }
+
+    /// Drop raw provider prose from non-success HTTP error messages after
+    /// classifying status and failure class.
+    pub fn with_scrubbed_error_body(mut self) -> Self {
+        self.scrub_error_body = true;
         self
     }
 }

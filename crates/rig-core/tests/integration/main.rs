@@ -3,6 +3,7 @@
 //! websocket conformance suite the `tungstenite` feature.
 
 mod custom_token_store;
+mod decisions_http;
 #[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
 mod live_fake_smoke;
 mod macro_hygiene;

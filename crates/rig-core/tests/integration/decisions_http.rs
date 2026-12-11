@@ -1,0 +1,587 @@
+//! Offline HTTP proofs for `rig_core::decision::Decide` and OpenAI's Decisions
+//! wire (`P-D1`): mixed question types, boolean vs string choices, per-question
+//! refusals, preserved unknown fields, scrubbed HTTP/decode errors, and
+//! non-redirect enforcement.
+
+use anyhow::{Result, ensure};
+use http::{Response, StatusCode};
+use rig_core::completion::message::ImageDetail;
+use rig_core::decision::{
+    Answer, Choice, ChoiceOption, ChoiceValue, DecisionMessage, DecisionPart, DecisionRequest,
+    Evaluate, Query, Question, ScoreLevel,
+};
+use rig_core::error::FailureClass;
+use rig_core::http_client::{Bytes, DynHttpClient, Error as HttpError, HttpClientExt, RequestBody};
+use rig_core::providers::openai::OpenAIConfig;
+use serde_json::json;
+
+#[derive(Clone)]
+struct FixedReplyHttp {
+    status: StatusCode,
+    body: Bytes,
+    location: Option<&'static str>,
+}
+
+impl HttpClientExt for FixedReplyHttp {
+    fn send(
+        &self,
+        req: http::Request<RequestBody>,
+    ) -> impl std::future::Future<
+        Output = std::result::Result<Response<rig_core::http_client::BoxedStream>, HttpError>,
+    > + rig_core::wasm_compat::WasmCompatSend
+    + 'static {
+        let status = self.status;
+        let body = self.body.clone();
+        let location = self.location;
+        let has_no_redirects = req
+            .extensions()
+            .get::<rig_core::http_client::NoRedirects>()
+            .is_some();
+        async move {
+            if !has_no_redirects {
+                return Err(HttpError::permanent("missing NoRedirects extension"));
+            }
+            let mut builder = Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .header("x-request-id", "req_dec_1");
+            if let Some(loc) = location {
+                builder = builder.header("location", loc);
+            }
+            let stream: rig_core::http_client::BoxedStream =
+                Box::pin(futures::stream::once(async move { Ok(body) }));
+            builder.body(stream).map_err(HttpError::Protocol)
+        }
+    }
+}
+
+#[tokio::test]
+async fn openai_decisions_batch_handles_booleans_refusals_images_and_extra_fields() -> Result<()> {
+    let reply = json!({
+        "model": "gpt-6-luna",
+        "answers": [
+            {"type": "predicate", "name": "approves_review", "probability": 0.91},
+            {
+                "type": "choice",
+                "name": "next",
+                "choice": true,
+                "confidence": 0.87,
+                "distribution": [
+                    {"value": "SAVE", "probability": 0.08},
+                    {"value": "ASK", "probability": 0.05},
+                    {"value": true, "probability": 0.87}
+                ]
+            },
+            {
+                "type": "score",
+                "name": "certainty",
+                "score": 4.0,
+                "confidence": 0.82,
+                "distribution": {"1": 0.02, "2": 0.03, "3": 0.1, "4": 0.65, "5": 0.2}
+            },
+            {"type": "refusal", "name": "blocked", "reason": "policy"}
+        ],
+        "usage": {
+            "input_tokens": 120,
+            "input_tokens_details": {"cached_tokens": 64},
+            "output_tokens": 0,
+            "total_tokens": 120
+        },
+        "vendor_trace": "kept-verbatim"
+    });
+    let http = DynHttpClient::new(FixedReplyHttp {
+        status: StatusCode::OK,
+        body: Bytes::from(serde_json::to_vec(&reply)?),
+        location: None,
+    });
+    let model = OpenAIConfig::new("sk-test")
+        .with_base_url("https://api.example.com/v1")
+        .connect(http)
+        .decisions("gpt-6-luna");
+
+    let request = DecisionRequest::new(
+        vec![DecisionMessage::user(vec![
+            DecisionPart::Text(
+                "The person said: yes, that looks right. The screen shows a review.".into(),
+            ),
+            DecisionPart::Image {
+                url: "data:image/jpeg;base64,AA==".into(),
+                detail: Some(ImageDetail::Original),
+            },
+        ])],
+        vec![
+            Question::predicate(Some("approves_review".into()), "Does the person approve?"),
+            Question::choice(
+                Some("next".into()),
+                "What next?",
+                vec![
+                    ChoiceOption::new("SAVE"),
+                    ChoiceOption::new("ASK"),
+                    ChoiceOption::new(true),
+                ],
+            ),
+            Question::score(
+                Some("certainty".into()),
+                "How certain?",
+                (1..=5).map(ScoreLevel::new).collect(),
+            ),
+            Question::predicate(Some("blocked".into()), "Refused question"),
+        ],
+    );
+
+    let response = model.call(request).await?;
+    ensure!(response.model.as_deref() == Some("gpt-6-luna"));
+    ensure!(response.provider_request_id.as_deref() == Some("req_dec_1"));
+    ensure!(response.extra.get("vendor_trace") == Some(&json!("kept-verbatim")));
+    ensure!(response.answers.len() == 4);
+
+    ensure!(matches!(
+        response.answers.first(),
+        Some(Answer::Predicate { name: Some(n), probability, .. })
+            if n == "approves_review" && (*probability - 0.91).abs() < 1e-9
+    ));
+    ensure!(matches!(
+        response.answers.get(1),
+        Some(Answer::Choice { name: Some(n), choice: ChoiceValue::Boolean(true), .. })
+            if n == "next"
+    ));
+    ensure!(matches!(
+        response.answers.get(2),
+        Some(Answer::Score { name: Some(n), score, .. })
+            if n == "certainty" && (*score - 4.0).abs() < 1e-9
+    ));
+    ensure!(matches!(
+        response.answers.get(3),
+        Some(Answer::Refusal { name: Some(n), reason: Some(r) })
+            if n == "blocked" && r == "policy"
+    ));
+    ensure!(
+        response
+            .usage
+            .as_ref()
+            .is_some_and(|u| u.input_tokens == Some(120) && u.cached_input_tokens == Some(64))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn openai_decisions_scrubs_http_prose_decode_values_and_rejects_redirects() -> Result<()> {
+    // 1. HTTP 429 with spent-quota body preserves FailureClass::Final while hiding provider prose.
+    let secret_prose = "SENSITIVE_PROVIDER_PROSE_DO_NOT_ECHO";
+    let quota_http = DynHttpClient::new(FixedReplyHttp {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        body: Bytes::from(
+            json!({"error": {"code": "insufficient_quota", "message": secret_prose}}).to_string(),
+        ),
+        location: None,
+    });
+    let quota_model = OpenAIConfig::new("sk-test")
+        .with_base_url("https://api.example.com/v1")
+        .connect(quota_http)
+        .decisions("gpt-6-luna");
+    let err = quota_model
+        .call(DecisionRequest::new(
+            "hi",
+            vec![Question::predicate(Some("p".into()), "ok?")],
+        ))
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("expected HTTP error"))?;
+    let shown = err.to_string();
+    ensure!(shown.contains("429"), "expected status in Display: {shown}");
+    ensure!(
+        shown.contains("final"),
+        "expected failure class in Display: {shown}"
+    );
+    ensure!(
+        !shown.contains(secret_prose),
+        "provider prose leaked into Display: {shown}"
+    );
+    ensure!(err.failure_class() == FailureClass::Final);
+
+    // 2. Malformed JSON decode error reports category + position and never echoes rejected value.
+    let secret_token = "SECRET_REJECTED_VALUE_999";
+    let bad_json_http = DynHttpClient::new(FixedReplyHttp {
+        status: StatusCode::OK,
+        body: Bytes::from(format!("{{\"answers\": [{secret_token}]}}")),
+        location: None,
+    });
+    let bad_model = OpenAIConfig::new("sk-test")
+        .with_base_url("https://api.example.com/v1")
+        .connect(bad_json_http)
+        .decisions("gpt-6-luna");
+    let decode_err = bad_model
+        .call(DecisionRequest::new(
+            "hi",
+            vec![Question::predicate(Some("p".into()), "ok?")],
+        ))
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("expected decode error"))?;
+    let decode_shown = decode_err.to_string();
+    ensure!(
+        decode_shown.contains("syntax") && decode_shown.contains("line 1"),
+        "expected category and position: {decode_shown}"
+    );
+    ensure!(
+        !decode_shown.contains(secret_token),
+        "rejected value leaked into decode error: {decode_shown}"
+    );
+
+    // 3. HTTP 302 redirect fails instead of following.
+    let redirect_http = DynHttpClient::new(FixedReplyHttp {
+        status: StatusCode::FOUND,
+        body: Bytes::from_static(b"redirect prose"),
+        location: Some("https://elsewhere.example.com/decisions"),
+    });
+    let redirect_model = OpenAIConfig::new("sk-test")
+        .with_base_url("https://api.example.com/v1")
+        .connect(redirect_http)
+        .decisions("gpt-6-luna");
+    let redirect_err = redirect_model
+        .call(DecisionRequest::new(
+            "hi",
+            vec![Question::predicate(Some("p".into()), "ok?")],
+        ))
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("expected 302 redirect failure"))?;
+    ensure!(redirect_err.provider_response_status() == Some(StatusCode::FOUND));
+    ensure!(!redirect_err.to_string().contains("redirect prose"));
+
+    // 4. Typed Choice query works directly over OpenAI Decisions.
+    let typed_http = DynHttpClient::new(FixedReplyHttp {
+        status: StatusCode::OK,
+        body: Bytes::from(
+            json!({
+                "model": "gpt-6-luna",
+                "answers": [{
+                    "type": "choice",
+                    "name": "next",
+                    "choice": "ADDRESS",
+                    "confidence": 0.9,
+                    "distribution": {"NAME": 0.1, "ADDRESS": 0.9}
+                }]
+            })
+            .to_string(),
+        ),
+        location: None,
+    });
+    let typed_model = OpenAIConfig::new("sk-test")
+        .with_base_url("https://api.example.com/v1")
+        .connect(typed_http)
+        .decisions("gpt-6-luna");
+    let query = Choice::from_values(
+        "Which field is next?",
+        ["NAME".to_owned(), "ADDRESS".to_owned()],
+    )?
+    .named("next")?;
+    let eval = typed_model.evaluate(&"Name saved.", query).await?;
+    ensure!(eval.answers.choice == "ADDRESS");
+    ensure!(eval.answers.probabilities.get("ADDRESS") == Some(&0.9));
+    Ok(())
+}
+
+#[derive(Clone)]
+struct ErrorHttp(fn() -> rig_core::http_client::Error);
+
+impl HttpClientExt for ErrorHttp {
+    fn send(
+        &self,
+        _req: http::Request<RequestBody>,
+    ) -> impl std::future::Future<
+        Output = rig_core::http_client::Result<http::Response<rig_core::http_client::BoxedStream>>,
+    > + rig_core::wasm_compat::WasmCompatSend
+    + 'static {
+        let err = (self.0)();
+        async move { Err(err) }
+    }
+}
+
+#[tokio::test]
+async fn decisions_monster_barring_regressions() -> anyhow::Result<()> {
+    // 1. Mixed-choice object distributions resolve by question options, not winner.
+    let mixed_http = DynHttpClient::new(FixedReplyHttp {
+        status: StatusCode::OK,
+        body: Bytes::from(
+            json!({
+                "model": "gpt-6-luna",
+                "answers": [
+                    {
+                        "type": "choice",
+                        "name": "mixed_a",
+                        "choice": "SAVE",
+                        "confidence": 0.6,
+                        "distribution": {"SAVE": 0.6, "ASK": 0.3, "true": 0.1}
+                    },
+                    {
+                        "type": "choice",
+                        "name": "mixed_b",
+                        "choice": true,
+                        "confidence": 0.8,
+                        "distribution": {"true": 0.8, "false": 0.2}
+                    },
+                    {
+                        "type": "predicate",
+                        "name": "null_refusal",
+                        "probability": 0.75,
+                        "refusal": null
+                    }
+                ]
+            })
+            .to_string(),
+        ),
+        location: None,
+    });
+    let mixed_model = OpenAIConfig::new("sk-test")
+        .with_base_url("https://api.example.com/v1?tenant=alpha")
+        .connect(mixed_http)
+        .decisions("gpt-6-luna");
+    let mixed_req = DecisionRequest::new(
+        "hello",
+        vec![
+            Question::choice(
+                Some("mixed_a".into()),
+                "action",
+                vec![
+                    ChoiceOption::new(ChoiceValue::String("SAVE".into())),
+                    ChoiceOption::new(ChoiceValue::String("ASK".into())),
+                    ChoiceOption::new(ChoiceValue::Boolean(true)),
+                ],
+            ),
+            Question::choice(
+                Some("mixed_b".into()),
+                "flag or string",
+                vec![
+                    ChoiceOption::new(ChoiceValue::Boolean(true)),
+                    ChoiceOption::new(ChoiceValue::String("false".into())),
+                ],
+            ),
+            Question::predicate(Some("null_refusal".into()), "ok?"),
+        ],
+    );
+    let mixed_resp = mixed_model.call(mixed_req).await?;
+    match mixed_resp.answers.first() {
+        Some(Answer::Choice {
+            choice,
+            distribution: Some(dist),
+            ..
+        }) => {
+            ensure!(*choice == ChoiceValue::String("SAVE".into()));
+            ensure!(dist.get(&ChoiceValue::Boolean(true)) == Some(&0.1));
+        }
+        other => anyhow::bail!("expected mixed_a choice: {other:?}"),
+    }
+    match mixed_resp.answers.get(1) {
+        Some(Answer::Choice {
+            choice,
+            distribution: Some(dist),
+            ..
+        }) => {
+            ensure!(*choice == ChoiceValue::Boolean(true));
+            ensure!(dist.get(&ChoiceValue::Boolean(true)) == Some(&0.8));
+            ensure!(dist.get(&ChoiceValue::String("false".into())) == Some(&0.2));
+        }
+        other => anyhow::bail!("expected mixed_b choice: {other:?}"),
+    }
+    ensure!(matches!(
+        mixed_resp.answers.get(2),
+        Some(Answer::Predicate { probability, .. }) if (*probability - 0.75).abs() < 1e-9
+    ));
+
+    // 2. Scrubbing covers Display AND Debug on middleware status errors, headers, transport errors,
+    //    data decode errors, and typed query refusals.
+    let mw_http = DynHttpClient::new(ErrorHttp(|| {
+        let mut headers = http::HeaderMap::new();
+        if let Ok(val) = http::HeaderValue::from_str("https://evil.test?secret=SENTINEL_HDR") {
+            headers.insert(http::header::LOCATION, val);
+        }
+        rig_core::http_client::Error::non_success_with_details(
+            StatusCode::TOO_MANY_REQUESTS,
+            headers,
+            r#"{"error":{"code":"insufficient_quota","message":"SENTINEL_MW_BODY"}}"#.to_owned(),
+        )
+    }));
+    let mw_err = OpenAIConfig::new("sk-test")
+        .with_base_url("https://api.example.com/v1")
+        .connect(mw_http)
+        .decisions("gpt-6-luna")
+        .call(DecisionRequest::new(
+            "hi",
+            vec![Question::predicate(Some("p".into()), "ok?")],
+        ))
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("expected middleware error"))?;
+    let mw_display = mw_err.to_string();
+    let mw_debug = format!("{mw_err:?}");
+    ensure!(!mw_display.contains("SENTINEL_MW_BODY") && !mw_debug.contains("SENTINEL_MW_BODY"));
+    ensure!(!mw_display.contains("SENTINEL_HDR") && !mw_debug.contains("SENTINEL_HDR"));
+    ensure!(mw_err.failure_class() == FailureClass::Final);
+
+    // Persisted scrubbed_class survives serde round-trip on ProviderResponseError.
+    if let rig_core::error::ProviderError::ProviderResponse(ref resp_err) = mw_err {
+        let wire_json = serde_json::to_string(resp_err)?;
+        let round_trip: rig_core::ProviderResponseError = serde_json::from_str(&wire_json)?;
+        ensure!(round_trip.failure_class() == FailureClass::Final);
+    } else {
+        anyhow::bail!("expected ProviderResponse error");
+    }
+
+    // Transport error is scrubbed in both Display and Debug.
+    let tx_http = DynHttpClient::new(ErrorHttp(|| {
+        rig_core::http_client::Error::permanent("http://internal?token=SENTINEL_TX")
+    }));
+    let tx_err = OpenAIConfig::new("sk-test")
+        .with_base_url("https://api.example.com/v1")
+        .connect(tx_http)
+        .decisions("gpt-6-luna")
+        .call(DecisionRequest::new(
+            "hi",
+            vec![Question::predicate(Some("p".into()), "ok?")],
+        ))
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("expected transport error"))?;
+    ensure!(!tx_err.to_string().contains("SENTINEL_TX"));
+    ensure!(!format!("{tx_err:?}").contains("SENTINEL_TX"));
+
+    // Valid JSON with rejected unknown answer type never echoes rejected value.
+    let data_http = DynHttpClient::new(FixedReplyHttp {
+        status: StatusCode::OK,
+        body: Bytes::from(r#"{"answers":[{"type":"SENTINEL_UNKNOWN_KIND"}]}"#),
+        location: None,
+    });
+    let data_err = OpenAIConfig::new("sk-test")
+        .with_base_url("https://api.example.com/v1")
+        .connect(data_http)
+        .decisions("gpt-6-luna")
+        .call(DecisionRequest::new(
+            "hi",
+            vec![Question::predicate(Some("p".into()), "ok?")],
+        ))
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("expected data decode error"))?;
+    ensure!(!data_err.to_string().contains("SENTINEL_UNKNOWN_KIND"));
+    ensure!(!format!("{data_err:?}").contains("SENTINEL_UNKNOWN_KIND"));
+
+    // Typed query refusal never echoes refusal reason prose.
+    let refusal_http = DynHttpClient::new(FixedReplyHttp {
+        status: StatusCode::OK,
+        body: Bytes::from(
+            json!({
+                "answers": [{"name": "p", "refusal": "SENTINEL_REFUSAL_PROSE"}]
+            })
+            .to_string(),
+        ),
+        location: None,
+    });
+    let refusal_err = OpenAIConfig::new("sk-test")
+        .with_base_url("https://api.example.com/v1")
+        .connect(refusal_http)
+        .decisions("gpt-6-luna")
+        .evaluate(
+            &"hi",
+            rig_core::decision::Predicate::new("ok?")?.named("p")?,
+        )
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("expected refusal error"))?;
+    ensure!(!refusal_err.to_string().contains("SENTINEL_REFUSAL_PROSE"));
+    ensure!(!format!("{refusal_err:?}").contains("SENTINEL_REFUSAL_PROSE"));
+
+    // 3. DecideFold rejects mismatched counts and missing names, and aligns shuffled named answers.
+    let shuffled_http = DynHttpClient::new(FixedReplyHttp {
+        status: StatusCode::OK,
+        body: Bytes::from(
+            json!({
+                "answers": [
+                    {"type": "predicate", "name": "b", "probability": 0.2},
+                    {"type": "predicate", "name": "a", "probability": 0.9}
+                ]
+            })
+            .to_string(),
+        ),
+        location: None,
+    });
+    let shuffled = OpenAIConfig::new("sk-test")
+        .with_base_url("https://api.example.com/v1")
+        .connect(shuffled_http)
+        .decisions("gpt-6-luna")
+        .call(DecisionRequest::new(
+            "hi",
+            vec![
+                Question::predicate(Some("a".into()), "A?"),
+                Question::predicate(Some("b".into()), "B?"),
+            ],
+        ))
+        .await?;
+    ensure!(matches!(
+        shuffled.answers.first(),
+        Some(Answer::Predicate { name: Some(n), probability, .. }) if n == "a" && (*probability - 0.9).abs() < 1e-9
+    ));
+    ensure!(matches!(
+        shuffled.answers.get(1),
+        Some(Answer::Predicate { name: Some(n), probability, .. }) if n == "b" && (*probability - 0.2).abs() < 1e-9
+    ));
+
+    let misaligned_http = DynHttpClient::new(FixedReplyHttp {
+        status: StatusCode::OK,
+        body: Bytes::from(
+            json!({
+                "answers": [
+                    {"type": "predicate", "name": "b", "probability": 0.2},
+                    {"type": "predicate", "probability": 0.9}
+                ]
+            })
+            .to_string(),
+        ),
+        location: None,
+    });
+    let misaligned = OpenAIConfig::new("sk-test")
+        .with_base_url("https://api.example.com/v1")
+        .connect(misaligned_http)
+        .decisions("gpt-6-luna")
+        .call(DecisionRequest::new(
+            "hi",
+            vec![
+                Question::predicate(Some("a".into()), "A?"),
+                Question::predicate(Some("b".into()), "B?"),
+            ],
+        ))
+        .await;
+    ensure!(
+        misaligned.is_err(),
+        "partial-named response must be rejected"
+    );
+
+    // 4. Reject non-HTTP(S) schemes, fragments, and userinfo in base URL.
+    for bad_base in [
+        "ftp://api.example.com/v1",
+        "file:///tmp/decisions",
+        "https://api.example.com/v1#frag",
+        "https://user:pass@api.example.com/v1",
+    ] {
+        let model = OpenAIConfig::new("sk-test")
+            .with_base_url(bad_base)
+            .connect(DynHttpClient::new(FixedReplyHttp {
+                status: StatusCode::OK,
+                body: Bytes::new(),
+                location: None,
+            }))
+            .decisions("gpt-6-luna");
+        let err = model
+            .call(DecisionRequest::new(
+                "hi",
+                vec![Question::predicate(Some("p".into()), "ok?")],
+            ))
+            .await;
+        ensure!(
+            err.is_err(),
+            "expected invalid base URL rejection: {bad_base}"
+        );
+    }
+
+    Ok(())
+}

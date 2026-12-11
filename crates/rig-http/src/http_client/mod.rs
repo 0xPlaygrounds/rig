@@ -21,6 +21,11 @@ pub use erased::DynHttpClient;
 pub use middleware::{Exchange, HttpMiddleware};
 pub use multipart::MultipartForm;
 
+/// Request extension instructing transports not to follow HTTP redirects so a
+/// 3xx response surfaces directly as a non-success error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoRedirects;
+
 /// A boxed error: `Send + Sync` except on wasm.
 #[cfg(not(target_family = "wasm"))]
 pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;

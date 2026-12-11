@@ -22,6 +22,7 @@ mod listing;
 mod modality;
 mod verify;
 
+pub use crate::decision::Decide;
 pub use completion::{Block, CallFragment, Completion, Finish, ReplyFold, merge};
 pub use listing::ModelListing;
 pub use modality::{

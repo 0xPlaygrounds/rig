@@ -7,9 +7,10 @@ cargo run -p typesafeai_triage
 ```
 
 This sends a synthetic support ticket as a Serde struct and evaluates Choice,
-Score, and Noul together. The selected route is a Rust enum. The example prints
-distributions and confidence instead of hiding uncertainty behind that selection.
-Score is an expected zero-based rubric index; Noul is a probability of yes.
+Score, and Predicate (Jev's noul primitive) together. The selected route is a
+Rust enum. The example prints distributions and confidence instead of hiding
+uncertainty behind that selection. Score is an expected zero-based rubric index;
+Predicate is a probability of yes.
 
 The questions are independent: they share the ticket, not each other's answers.
 See the [Jev primitives documentation](https://docs.typesafe.ai/primitives).
