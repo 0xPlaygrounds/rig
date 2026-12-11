@@ -1354,6 +1354,17 @@ fn stopper_does_not_overwrite_observer_outcome_with_discarded_fallback_review() 
             "c2 record.reviewed must hold the filtered observer answer: {record:?}"
         );
     }
+
+    let results = results_of(&app, agent);
+    let saved_c2 = results
+        .iter()
+        .find(|(id, _, _)| id == "c2")
+        .map(|(_, _, text)| text.as_str());
+    assert_eq!(
+        saved_c2,
+        Some("filtered: observer live answer"),
+        "saved conversation must commit the same frozen observer answer as Settled: {results:?}"
+    );
 }
 
 /// When an unsettled reply call already had an `Outcome` before stop and a
@@ -1480,6 +1491,17 @@ fn stopper_refilters_existing_outcome_replaced_by_stop_observer() {
             "c2 record.reviewed must hold the filtered observer replacement: {record:?}"
         );
     }
+
+    let results = results_of(&app, agent);
+    let saved_c2 = results
+        .iter()
+        .find(|(id, _, _)| id == "c2")
+        .map(|(_, _, text)| text.as_str());
+    assert_eq!(
+        saved_c2,
+        Some("filtered: observer replacement"),
+        "saved conversation must commit the same frozen replacement as Settled: {results:?}"
+    );
 }
 
 /// A targeted `Add<Outcome>` observer that edits a freshly installed fallback
@@ -1589,6 +1611,16 @@ fn stopper_refilters_same_tick_fallback_edit_and_replaced_decision() {
     };
     assert_eq!(text_of("c1"), Some("filtered: same-tick edited"));
     assert_eq!(text_of("c2"), Some("filtered: replaced decision"));
+
+    let results = results_of(&app, agent);
+    let saved = |id: &str| {
+        results
+            .iter()
+            .find(|(cid, _, _)| cid == id)
+            .map(|(_, _, text)| text.as_str())
+    };
+    assert_eq!(saved("c1"), Some("filtered: same-tick edited"));
+    assert_eq!(saved("c2"), Some("filtered: replaced decision"));
 }
 
 /// An observer that replaces a failed tool result with identical serialized
@@ -1701,6 +1733,56 @@ fn stopper_refilters_when_only_tool_error_source_changes() {
     assert_eq!(
         app.world().resource::<SettledText>().0.as_deref(),
         Some("saw-source-b")
+    );
+    let results = results_of(&app, agent);
+    assert_eq!(
+        results.first().map(|(_, _, text)| text.as_str()),
+        Some("saw-source-b"),
+        "saved conversation must commit the same source-filtered answer as Settled: {results:?}"
+    );
+}
+
+/// Triggering two stops on the same running turn before commands flush must
+/// commit the stopped tool result, end the turn, and emit a user notice once.
+#[test]
+fn double_stop_in_same_frame_commits_and_notifies_once() {
+    let model = MockCompletionModel::from_stream_turns([vec![
+        MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let setup = batch_app(&model);
+    assert!(setup.is_some());
+    let Some((mut app, wakes, agent)) = setup else {
+        return;
+    };
+    #[derive(Resource, Default)]
+    struct SeenNotices(Vec<String>);
+    app.init_resource::<SeenNotices>().add_systems(
+        Last,
+        |mut reader: MessageReader<crate::Notice>, mut seen: ResMut<SeenNotices>| {
+            for notice in reader.read() {
+                seen.0.push(notice.text.clone());
+            }
+        },
+    );
+
+    app.world_mut()
+        .trigger(Deliver::new(agent, "run step", DeliveryMode::Steer));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<StartedCalls>().0.is_empty()
+    });
+
+    app.world_mut().trigger(StopTurn::new(agent));
+    app.world_mut().trigger(StopTurn::new(agent));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+
+    assert_eq!(results_of(&app, agent).len(), 1);
+    assert_eq!(
+        app.world().resource::<SeenNotices>().0,
+        vec!["Stopped.".to_owned()],
+        "a duplicate stop in the same frame must not emit a second notice"
     );
 }
 

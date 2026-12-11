@@ -263,47 +263,13 @@ impl Streamed {
     }
 }
 
-/// Whether `line` contains any of [`SECRET_NAMES`] not immediately followed by
-/// a token character, in a single pass.
-fn has_secret_name_in_line(line: &str) -> bool {
-    let bytes = line.as_bytes();
-    let mut idx = 0;
-    while idx < bytes.len() {
-        let Some(&b) = bytes.get(idx) else {
-            break;
-        };
-        if matches!(b, b'T' | b'N' | b'D' | b'Y')
-            && bytes.get(idx + 1).is_none_or(|&next| !is_token_byte(next))
-            && let Some(prefix) = line.get(..=idx)
-        {
-            let matched = match b {
-                b'T' => prefix.ends_with("SECRET"),
-                b'N' => prefix.ends_with("TOKEN"),
-                b'D' => prefix.ends_with("PASSWORD") || prefix.ends_with("PASSWD"),
-                b'Y' => {
-                    prefix.ends_with("API_KEY")
-                        || prefix.ends_with("ACCESS_KEY")
-                        || prefix.ends_with("SECRET_KEY")
-                        || prefix.ends_with("PRIVATE_KEY")
-                }
-                _ => false,
-            };
-            if matched {
-                return true;
-            }
-        }
-        idx += 1;
-    }
-    false
-}
-
 /// How much of `input`, a text that may still grow, no secret found in the
 /// grown text can cross: up to the last run of key characters, the line
 /// that names a secret, or the line of a secret that runs to the end, such
 /// as a private key block. At most [`HELD_MOST`] bytes stay held.
 fn settled(input: &str) -> usize {
     // Every kept character (`is_token_char`, `.`, `+`, `/`) is ASCII, so the
-    // rightmost byte outside `WORD_KEEP_BYTE` is either ASCII or the last UTF-8
+    // rightmost byte outside `is_word_keep_byte` is either ASCII or the last UTF-8
     // continuation byte of a non-ASCII char; `at + 1` is always a char boundary.
     let word = input
         .as_bytes()
@@ -318,8 +284,14 @@ fn settled(input: &str) -> usize {
     };
     let line = line_of(input.len());
     let last = input.get(line..).unwrap_or_default();
+    let named = SECRET_NAMES.iter().any(|name| {
+        last.match_indices(name).any(|(at, _)| {
+            last.get(at + name.len()..)
+                .is_none_or(|after| !after.starts_with(is_token_char))
+        })
+    });
     let mut cut = word;
-    if cut > line && (has_secret_name_in_line(last) || last.contains("-----BEGIN ")) {
+    if cut > line && (named || last.contains("-----BEGIN ")) {
         cut = line;
     }
     let least = input.len().saturating_sub(HELD_MOST);
@@ -683,36 +655,10 @@ fn write(
 
 /// Appends JSON-escaped contents of `text` (without surrounding quotes) to `out`.
 fn push_json_escaped(text: &str, out: &mut String) {
-    let bytes = text.as_bytes();
-    let mut start = 0;
-    for (idx, &byte) in bytes.iter().enumerate() {
-        if byte >= 0x20 && byte != b'"' && byte != b'\\' {
-            continue;
-        }
-        if start < idx {
-            out.push_str(text.get(start..idx).unwrap_or_default());
-        }
-        match byte {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            0x08 => out.push_str("\\b"),
-            0x0C => out.push_str("\\f"),
-            b'\n' => out.push_str("\\n"),
-            b'\r' => out.push_str("\\r"),
-            b'\t' => out.push_str("\\t"),
-            other => {
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                let hi = HEX.get(usize::from(other >> 4)).copied().unwrap_or(b'0') as char;
-                let lo = HEX.get(usize::from(other & 0x0f)).copied().unwrap_or(b'0') as char;
-                out.push_str("\\u00");
-                out.push(hi);
-                out.push(lo);
-            }
-        }
-        start = idx + 1;
-    }
-    if start < bytes.len() {
-        out.push_str(text.get(start..).unwrap_or_default());
+    if let Ok(quoted) = serde_json::to_string(text)
+        && let Some(inner) = quoted.get(1..quoted.len().saturating_sub(1))
+    {
+        out.push_str(inner);
     }
 }
 
@@ -1143,7 +1089,7 @@ fn may_be_named(token: &[u8]) -> bool {
 /// starts as a key's prefix, a private key's header or a JSON Web Token
 /// does, or it is upper case and ends as a secret name does. A cheap test
 /// before the full one.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn may_be_secret(token: &[u8]) -> bool {
     may_be_shaped(token) || may_be_named(token)
 }
