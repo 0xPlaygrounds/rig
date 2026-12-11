@@ -91,6 +91,11 @@ mod plugin {
         pub grok: PathBuf,
         /// The Antigravity program.
         pub antigravity: PathBuf,
+        /// When Antigravity compacts a conversation, as its
+        /// `AGY_CLI_AUTO_COMPACT_OVERRIDE` takes it: tokens (`700000`, `800K`)
+        /// or a share of the model's context window (`90%`). Empty leaves
+        /// Antigravity's own default.
+        pub antigravity_compact_at: String,
         /// The Codex program.
         pub codex: PathBuf,
         /// The Meta AI Muse program.
@@ -109,6 +114,7 @@ mod plugin {
                 claude: "claude".into(),
                 grok: "grok".into(),
                 antigravity: "agy".into(),
+                antigravity_compact_at: "90%".to_owned(),
                 codex: "codex".into(),
                 muse: "muse".into(),
                 copilot: "copilot".into(),
@@ -249,7 +255,9 @@ mod plugin {
                         Vendor::Antigravity,
                         &settings.antigravity,
                         Some((
-                            Arc::new(Acp(Arc::new(crate::antigravity::Antigravity))),
+                            Arc::new(Acp(Arc::new(crate::antigravity::Antigravity {
+                                compact_at: settings.antigravity_compact_at.clone(),
+                            }))),
                             agy_specs,
                         )),
                     ),

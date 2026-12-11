@@ -1169,7 +1169,9 @@ async fn a_cold_opening_counts_utf16_units() {
 /// window is much larger (as with Antigravity's ~191 KiB `USER_INPUT` cap).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cold_opening_respects_harness_opening_prompt_bytes_cap() {
-    let antigravity = crate::acp::Acp(Arc::new(crate::antigravity::Antigravity));
+    let antigravity = crate::acp::Acp(Arc::new(crate::antigravity::Antigravity {
+        compact_at: String::new(),
+    }));
     assert_eq!(
         antigravity.opening_prompt_bytes(),
         Some(crate::antigravity::OPENING_PROMPT_BYTES)

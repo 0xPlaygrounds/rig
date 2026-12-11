@@ -1,3 +1,6 @@
+use std::ffi::OsStr;
+use std::process::Command;
+
 use serde_json::json;
 
 use super::{Antigravity, definition, models};
@@ -13,6 +16,12 @@ fn opening(tools: &[&str]) -> Opening {
         mcp_url: "http://127.0.0.1:1/mcp".to_owned(),
         mcp_token: "secret".to_owned(),
         tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
+    }
+}
+
+fn antigravity(compact_at: &str) -> Antigravity {
+    Antigravity {
+        compact_at: compact_at.to_owned(),
     }
 }
 
@@ -55,7 +64,7 @@ fn only_a_tool_of_rig_s_server_is_a_rig_tool() {
     let native = json!({ "name": "run_command", "title": "Run command" });
     let other = json!({ "name": "mcp_rigged_read" });
 
-    let judged = [ours, native, other].map(|call| Antigravity.is_rig_tool(&call, None));
+    let judged = [ours, native, other].map(|call| antigravity("").is_rig_tool(&call, None));
 
     assert_eq!(judged, [true, false, false]);
 }
@@ -65,7 +74,7 @@ fn a_prompt_steers_the_running_one_from_1_5_0() {
     let steers = |version: &str| {
         let started = json!({ "agentInfo": { "name": "Antigravity", "version": version } });
         matches!(
-            Antigravity.steer(&started, "s1", &[]),
+            antigravity("").steer(&started, "s1", &[]),
             Some(Steering::Prompt)
         )
     };
@@ -76,5 +85,28 @@ fn a_prompt_steers_the_running_one_from_1_5_0() {
     // The 1.4 program answers the next prompt after the running one.
     assert!(!steers("1.4.9"));
     assert!(!steers("soon"));
-    assert!(Antigravity.steer(&json!({}), "s1", &[]).is_none());
+    assert!(antigravity("").steer(&json!({}), "s1", &[]).is_none());
+}
+
+#[test]
+fn the_compaction_threshold_reaches_the_program_unless_it_is_empty() {
+    let dir = std::env::temp_dir().join(format!("rig-agy-compact-{}", std::process::id()));
+    let override_of = |compact_at: &str| {
+        let mut opening = opening(&[]);
+        opening.dir = dir.clone();
+        let mut command = Command::new("agy");
+        let prepared = antigravity(compact_at).prepare(&mut command, &opening);
+        let value = command
+            .get_envs()
+            .find(|(key, _)| *key == OsStr::new("AGY_CLI_AUTO_COMPACT_OVERRIDE"))
+            .and_then(|(_, value)| value.map(OsStr::to_os_string));
+        (prepared, value)
+    };
+
+    let set = override_of("90%");
+    let unset = override_of("");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(set, (Ok(()), Some("90%".into())));
+    assert_eq!(unset, (Ok(()), None));
 }

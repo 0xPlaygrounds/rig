@@ -47,7 +47,8 @@ the tools; the program is started with everything of its own turned off:
   system prompt, none of Antigravity's tools or customizations, and rig's
   tools as `mcp_rig_<tool>`. Antigravity adds `manage_task`, `list_resources`
   and `read_resource`, which cannot be turned off: rig refuses the first and
-  answers the others with nothing.
+  answers the others with nothing. It compacts a conversation at 90% of the
+  model's context window unless `antigravity_compact_at` says otherwise.
 
 - **Codex**: a home directory of its own, so none of your settings,
   `AGENTS.md`, hooks or MCP servers, with its shell, patching, web search,
@@ -216,6 +217,7 @@ conversation written out, as their saved sessions keep the tools they had.
 claude = "claude"      # each program: a name on PATH or a path
 grok = "grok"
 antigravity = "agy"
+antigravity_compact_at = "90%"  # when agy compacts: tokens ("800K") or a share; "" is agy's default
 codex = "codex"
 muse = "muse"
 copilot = "copilot"

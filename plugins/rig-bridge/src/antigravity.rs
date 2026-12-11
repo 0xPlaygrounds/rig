@@ -44,7 +44,11 @@ const TOOL_TIMEOUT_SECS: u64 = 86_400;
 pub(crate) const OPENING_PROMPT_BYTES: usize = 160_000;
 
 /// Antigravity.
-pub(crate) struct Antigravity;
+pub(crate) struct Antigravity {
+    /// When the program compacts a conversation, as
+    /// `AGY_CLI_AUTO_COMPACT_OVERRIDE`; empty leaves its own default.
+    pub compact_at: String,
+}
 
 /// The agent definition: the system prompt under a header that turns
 /// everything of Antigravity's own off and lists each of Rig's tools, which
@@ -117,6 +121,9 @@ impl Agent for Antigravity {
             // The sign-in answers, not an API key.
             .env_remove("GEMINI_API_KEY")
             .env_remove("GOOGLE_API_KEY");
+        if !self.compact_at.is_empty() {
+            command.env("AGY_CLI_AUTO_COMPACT_OVERRIDE", &self.compact_at);
+        }
         Ok(())
     }
 
