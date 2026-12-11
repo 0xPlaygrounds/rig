@@ -244,7 +244,15 @@ fn a_cut_reply_also_ends_when_the_provider_speaks_after_it_heard_the_person() {
 
 #[test]
 fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
+    use crate::live::DelegationTarget;
+
     let created = |made: &str| json!({"type": "session.delegation.created", "delegation": {"id": made, "target": "client"}});
+    let delegated = |reply, id: &str| LiveEvent::Delegated {
+        delegation: id.into(),
+        target: DelegationTarget::Client,
+        reply: Some(reply),
+        response: None,
+    };
     let call = |reply, id: &str| LiveEvent::ToolCall {
         reply,
         call: id.into(),
@@ -271,18 +279,25 @@ fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
         status: ReplyStatus::Completed,
         why: ReplyEndReason::Silence,
     };
-    assert_eq!(told.get(2), Some(&call(1, "d1")));
+    assert_eq!(told.get(2), Some(&delegated(1, "d1")));
+    assert_eq!(told.get(3), Some(&call(1, "d1")));
     assert_eq!(
         (told.len(), told.last()),
-        (14, Some(&ended)),
+        (15, Some(&ended)),
         "announced once"
     );
     // With no reply in progress the delegation begins the reply that says its answer.
     bench.read([vec![created("d2")], stream(3, false), stream(2, true)].concat());
     let told = bench.told();
     assert_eq!(
-        told.get(..2),
-        Some(&[LiveEvent::ReplyStarted { reply: 2 }, call(2, "d2")][..])
+        told.get(..3),
+        Some(
+            &[
+                LiveEvent::ReplyStarted { reply: 2 },
+                delegated(2, "d2"),
+                call(2, "d2"),
+            ][..]
+        )
     );
     assert_eq!(audio(&told), [(2, 0, 4_800), (2, 100, 4_800)]);
     // A cut reply delegates nothing: it ends, and the next reply made the call.
@@ -300,7 +315,14 @@ fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
     let told = bench.told();
     assert_eq!(
         told.get(1..),
-        Some(&[cut, LiveEvent::ReplyStarted { reply: 3 }, call(3, "d3")][..])
+        Some(
+            &[
+                cut,
+                LiveEvent::ReplyStarted { reply: 3 },
+                delegated(3, "d3"),
+                call(3, "d3"),
+            ][..]
+        )
     );
     let before = bench.sent().len();
     let mut d2_cmd = None;
@@ -333,6 +355,8 @@ fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
 
 #[test]
 fn a_delegation_is_a_tool_call_answered_once_as_commentary() {
+    use crate::live::DelegationTarget;
+
     let mut bench = ready();
     let result = |call: &str| LiveControl::ToolResult {
         call: call.into(),
@@ -350,13 +374,22 @@ fn a_delegation_is_a_tool_call_answered_once_as_commentary() {
     );
     let created = json!({"type": "session.delegation.created", "delegation": {"id": "d1", "target": "client"}});
     bench.read([created]);
+    let delegated = LiveEvent::Delegated {
+        delegation: "d1".into(),
+        target: DelegationTarget::Client,
+        reply: Some(1),
+        response: None,
+    };
     let call = LiveEvent::ToolCall {
         reply: 1,
         call: "d1".into(),
         name: String::new(),
         arguments: String::new(),
     };
-    assert_eq!(bench.told(), [LiveEvent::ReplyStarted { reply: 1 }, call]);
+    assert_eq!(
+        bench.told(),
+        [LiveEvent::ReplyStarted { reply: 1 }, delegated, call]
+    );
     let sent_cmd = bench.control(result("d1"));
     let dup_cmd = bench.control(result("d1"));
     let frames = bench.sent();
@@ -405,7 +438,9 @@ fn the_session_ends_by_its_own_event_and_then_this_side_closes_the_link() {
     };
     assert_eq!(bench.told(), [LiveEvent::Error(refused)]);
     let closed = json!({"type": "session.closed", "reason": "asked"});
-    bench.clock.advance(CLOSE_WAIT - Duration::from_secs(1));
+    bench
+        .clock
+        .advance(crate::live::DEFAULT_CLOSE_WAIT - Duration::from_secs(1));
     bench
         .link
         .script()
@@ -437,7 +472,9 @@ fn a_close_the_provider_does_not_confirm_ends_the_session_as_timed_out() {
     bench.control(LiveControl::Close);
     assert_eq!(bench.sent().last(), Some(&json!({"type": "session.close"})));
     // The peer took the frame, keeps the link open and says nothing.
-    bench.clock.advance(CLOSE_WAIT - Duration::from_millis(1));
+    bench
+        .clock
+        .advance(crate::live::DEFAULT_CLOSE_WAIT - Duration::from_millis(1));
     assert!(bench.turn().is_pending());
     bench.clock.advance(Duration::from_millis(1));
     let ended = format!("{:?}", bench.turn());

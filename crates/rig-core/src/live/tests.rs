@@ -566,13 +566,23 @@ fn declared_capabilities_match_live_machines() {
             DelegationKind::Responses,
         ]
     );
+    assert_eq!(
+        gpt_caps.context_channels,
+        vec![
+            ContextChannel::Instructions,
+            ContextChannel::Thinking,
+            ContextChannel::Commentary,
+        ]
+    );
+    assert!(gpt_caps.decision_items);
     assert!(gpt_caps.history_at_start);
     assert!(!gpt_caps.history_mid_session);
     assert_eq!(gpt_caps.cut, CutSupport::LocalOnly);
     assert!(!gpt_caps.language_in_place);
-    assert!(!gpt_caps.mute);
+    assert!(gpt_caps.mute);
     assert_eq!(gpt_caps.output_formats, vec![AudioFormat::PCM_24K]);
     assert_eq!(gpt_caps.limits.max_instruction_tokens, Some(16_384));
+    assert_eq!(gpt_caps.limits.max_append_tokens, Some(500));
     assert_eq!(gpt_caps.limits.min_output_tokens, Some(OutputTokens::MIN));
 
     // WebRTC GptLive reports its decoded track format.
@@ -721,4 +731,37 @@ fn declared_capabilities_match_live_machines() {
         gm_bench.told().as_slice(),
         [LiveEvent::Refused { command, error: LiveError::Unsupported(_) }] if *command == cmd
     ));
+}
+
+/// P-L6 unit proof: `split_at_lines` preserves exact text when rejoined,
+/// cuts on line boundaries when lines fit, splits over-budget lines on UTF-8
+/// character boundaries, and handles empty / zero-budget inputs cleanly.
+#[test]
+fn split_at_lines_preserves_text_and_respects_boundaries() {
+    assert!(split_at_lines("", 10).is_empty());
+    assert!(split_at_lines("hello\nworld", 0).is_empty());
+
+    let text = "line one\nline two\nline three\nline four";
+    let parts = split_at_lines(text, 20);
+    assert_eq!(parts.concat(), text);
+    for part in &parts {
+        assert!(part.len() <= 20, "part exceeded budget: {part:?}");
+    }
+    assert_eq!(parts, vec!["line one\nline two\n", "line three\nline four"]);
+
+    // Single over-budget line containing multi-byte UTF-8 characters splits
+    // cleanly without ever breaking a codepoint.
+    let unicode = "café—résumé—naïve\nshort";
+    let u_parts = split_at_lines(unicode, 6);
+    assert_eq!(u_parts.concat(), unicode);
+    for part in &u_parts {
+        assert!(part.len() <= 6, "unicode part exceeded budget: {part:?}");
+    }
+
+    // Budget smaller than a single 4-byte character still makes forward
+    // progress and preserves exact concatenation.
+    let emoji = "😀😃";
+    let e_parts = split_at_lines(emoji, 2);
+    assert_eq!(e_parts, vec!["😀", "😃"]);
+    assert_eq!(e_parts.concat(), emoji);
 }

@@ -322,7 +322,7 @@ fn decode_error(position: &str, category: &str) -> ProviderError {
     ProviderError::Response(format!("decisions decode error ({category} at {position})"))
 }
 
-fn decode_response(value: Value) -> Result<DecisionResponse, ProviderError> {
+pub(crate) fn decode_response(value: Value) -> Result<DecisionResponse, ProviderError> {
     let Value::Object(mut obj) = value else {
         return Err(decode_error("root", "expected_object"));
     };

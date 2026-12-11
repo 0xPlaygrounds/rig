@@ -535,7 +535,7 @@ fn is_id_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
 }
 
-fn contains_token(haystack: &str, needle: &str) -> bool {
+pub(crate) fn contains_token(haystack: &str, needle: &str) -> bool {
     let bytes = haystack.as_bytes();
     let nlen = needle.len();
     let mut start = 0;
