@@ -100,7 +100,7 @@ pub enum OutcomeKind {
     Done,
     /// The task cannot be completed.
     GaveUp,
-    /// A person must answer first.
+    /// Further input is required before continuing.
     NeedsInput,
 }
 
@@ -114,6 +114,10 @@ pub struct ReportedOutcome {
     /// Options offered when `status` is [`OutcomeKind::NeedsInput`].
     pub options: Vec<String>,
 }
+
+/// Marks an external session that is waiting for input.
+#[derive(Component, Debug)]
+pub struct SessionInputWait;
 
 /// Identity and target of an external session mirroring this run.
 #[derive(Resource, Clone, Debug, Default, PartialEq, Eq)]

@@ -827,6 +827,50 @@ fn a_persons_message_goes_to_the_main_agent_and_is_acknowledged() {
 }
 
 #[test]
+fn waiting_for_input_keeps_the_run_open_until_a_reply_or_the_deadline() {
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+    let linear = StandIn::start();
+    let mut app = active_app(&linear.url, "wait_for_input_secs = 900\n", &runtime);
+    let addr = listen(&mut app);
+    wait_until_started(&mut app);
+    let main = main_agent_of(&mut app);
+    assert!(main.is_some(), "missing main agent");
+    let Some(main) = main else { return };
+    let ask = || OutcomeArgs {
+        status: OutcomeKind::NeedsInput,
+        summary: "Which database?".to_owned(),
+        options: Vec::new(),
+    };
+    call_outcome(&mut app, main, ask());
+    let first = app.world().resource::<Linear>().input_wait;
+    assert!(first.is_some(), "the run should wait for the reply");
+    let Some(first) = first else { return };
+    assert!(app.world().get::<KeepRunning>(first).is_some());
+    ana_says(&addr, "warm-reply", Some("Use SQLite."));
+    update_until(&mut app, |app| {
+        app.world().get::<KeepRunning>(first).is_none()
+    });
+    assert!(!app.world().contains_resource::<ReportedOutcome>());
+
+    call_outcome(&mut app, main, ask());
+    let second = app.world().resource::<Linear>().input_wait;
+    assert!(
+        second.is_some(),
+        "the next question should have its own wait"
+    );
+    let Some(second) = second else { return };
+    app.world_mut().entity_mut(second).insert(Due);
+    app.update();
+    assert!(app.world().get::<KeepRunning>(second).is_none());
+    assert_eq!(
+        app.world().resource::<ReportedOutcome>().status,
+        OutcomeKind::NeedsInput
+    );
+}
+
+#[test]
 fn a_stop_from_linear_exits_as_a_signal_and_posts_only_the_stop() {
     let Ok(runtime) = tokio::runtime::Runtime::new() else {
         return;

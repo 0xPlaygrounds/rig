@@ -221,6 +221,8 @@ pub(crate) struct Started {
     pub(crate) last_elicitation: Option<String>,
     /// Exchanged client-credentials access token to add to `Linear.redactor`.
     pub(crate) exchanged_token: Option<String>,
+    /// Whether the app can receive new prompts over the webhook listener.
+    pub(crate) listening: bool,
 }
 
 /// The most non-ending activities kept ahead of [`Job::Close`], so the
@@ -390,6 +392,7 @@ pub(crate) async fn run_with_wake(
             source_comment: sender.session.source_comment.clone(),
             last_elicitation: sender.session.last_elicitation.clone(),
             exchanged_token,
+            listening: listener.is_some(),
         }),
     )
     .await;

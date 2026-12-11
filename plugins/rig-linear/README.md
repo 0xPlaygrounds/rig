@@ -78,7 +78,7 @@ Optional workflow state settings (all unset by default, case-insensitive,
 with environment overrides taking precedence over `[linear]`):
 
 - `started_state` (`RIG_LINEAR_STARTED_STATE`): target workflow state name on
-  claim or when a person replies while the issue is in `needs_input_state`.
+  claim or when a reply arrives while the issue is in `needs_input_state`.
 - `needs_input_state` (`RIG_LINEAR_NEEDS_INPUT_STATE`): workflow state name set
   when `report_outcome` ends with `needs_input`; replying in the session moves
   the issue back to `started_state` (or the lowest-position non-protected
@@ -119,6 +119,11 @@ A launcher that does not own `settings.toml` names a plan file in
 `RIG_LINEAR_PLAN` instead: TOML with the same `[[plan]]` tables, which
 replaces `[linear] plan`. Likewise `RIG_LINEAR_LISTEN` replaces
 `[linear] listen`.
+
+Set `[linear] wait_for_input_secs` or `RIG_LINEAR_WAIT_FOR_INPUT_SECS` to keep a
+headless run listening after `report_outcome` reports `needs_input`. A reply
+continues the run in the same process. The wait ends on timeout or stop. The
+default is zero, and a run without an open webhook listener exits as usual.
 
 ```toml
 [[plan]]
