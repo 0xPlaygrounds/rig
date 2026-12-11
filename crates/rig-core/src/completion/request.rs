@@ -683,10 +683,10 @@ pub struct Usage {
     /// counters here, and none of them is derived from it. A cost the
     /// provider reports is its figure. One priced from the model's catalog
     /// spec ([`Pricing::cost`](crate::catalog::Pricing::cost), from the
-    /// facts the wire was connected with) is the
-    /// standard-tier list price of the counted tokens: it leaves out the
-    /// service tier, long-context price tiers and hosted-tool fees (web
-    /// search, code execution), so it can be lower than the bill.
+    /// facts the wire was connected with) is the standard-tier list price of
+    /// the counted tokens, including any applicable long-context bracket: it
+    /// leaves out service-tier adjustments and hosted-tool fees (web search,
+    /// code execution), so it can differ from the invoice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<Cost>,
     /// Whether this sum misses a figure, as [`Self::tokens_complete`] reads it.

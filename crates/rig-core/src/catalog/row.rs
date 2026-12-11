@@ -10,7 +10,7 @@ use super::details::{
 };
 use super::spec::{
     AudioPricing, CacheSupport, ChatTools, Compat, Modalities, ModelSpec, Pricing,
-    ReasoningSupport, Sampling, TierPricing, TierRate,
+    ReasoningSupport, Sampling, TierPricing,
 };
 use crate::completion::{CacheRetention, Effort};
 use crate::json_utils::struct_fields;
@@ -168,6 +168,10 @@ struct Facts {
     #[serde(skip_serializing_if = "Option::is_none")]
     prefill: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    bills_output: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pricing_tiers: Option<Vec<TierPricing>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pinned: Option<Vec<Pinned>>,
 }
 
@@ -289,6 +293,43 @@ impl Row {
         let compat = &spec.compat;
         let details = &spec.details;
         let cost = &details.cost;
+        let pricing = spec.pricing.as_ref();
+        let (tiers, context_over_200k) = match pricing {
+            Some(pricing) if pricing.long_context == cost.long_context() => (
+                (!cost.tiers.is_empty()).then(|| cost.tiers.clone()),
+                cost.context_over_200k,
+            ),
+            Some(pricing) => (
+                pricing.long_context.as_ref().map(|schedule| {
+                    let mut tiers = vec![CostTier {
+                        rates: schedule.rates,
+                        tier: Tier {
+                            kind: "context".to_owned(),
+                            size: schedule.threshold,
+                        },
+                    }];
+                    for bracket in &schedule.additional {
+                        tiers.push(CostTier {
+                            rates: bracket.rates,
+                            tier: Tier {
+                                kind: "context".to_owned(),
+                                size: bracket.threshold,
+                            },
+                        });
+                    }
+                    tiers
+                }),
+                None,
+            ),
+            None => (
+                (!cost.tiers.is_empty()).then(|| cost.tiers.clone()),
+                cost.context_over_200k,
+            ),
+        };
+        let mode_tiers = modes_to_tiers(&details.modes);
+        let pricing_tiers = pricing
+            .and_then(|pricing| (pricing.tiers != mode_tiers).then(|| pricing.tiers.clone()));
+        let bills_output = pricing.and_then(|pricing| (!pricing.bills_output).then_some(false));
         Row {
             name: Some(spec.display_name.clone()),
             description: details.description.clone(),
@@ -312,74 +353,33 @@ impl Row {
                 output: spec.max_output_tokens.map(u64::from),
             },
             cost: Cost {
-                input: spec
-                    .pricing
-                    .as_ref()
+                input: pricing
                     .filter(|pricing| pricing.has_token_rates())
                     .map(|pricing| pricing.input),
-                output: spec
-                    .pricing
-                    .as_ref()
+                output: pricing
                     .filter(|pricing| pricing.has_token_rates())
                     .map(|pricing| pricing.output),
-                cache_read: spec.pricing.as_ref().and_then(|pricing| pricing.cache_read),
-                cache_write: spec
-                    .pricing
-                    .as_ref()
-                    .and_then(|pricing| pricing.cache_write),
+                cache_read: pricing.and_then(|pricing| pricing.cache_read),
+                cache_write: pricing.and_then(|pricing| pricing.cache_write),
                 reasoning: cost.reasoning,
-                input_audio: cost.input_audio.or_else(|| {
-                    spec.pricing
-                        .as_ref()
-                        .and_then(|pricing| pricing.audio)
-                        .and_then(|audio| audio.input)
-                }),
-                cache_read_audio: cost.cache_read_audio.or_else(|| {
-                    spec.pricing
-                        .as_ref()
-                        .and_then(|pricing| pricing.audio)
-                        .and_then(|audio| audio.cache_read)
-                }),
-                output_audio: cost.output_audio.or_else(|| {
-                    spec.pricing
-                        .as_ref()
-                        .and_then(|pricing| pricing.audio)
-                        .and_then(|audio| audio.output)
-                }),
-                session_per_minute: cost.session_per_minute.or_else(|| {
-                    spec.pricing
-                        .as_ref()
-                        .and_then(|pricing| pricing.session_per_minute)
-                }),
-                tiers: if !cost.tiers.is_empty() {
-                    Some(cost.tiers.clone())
-                } else if cost.context_over_200k.is_some() {
-                    None
-                } else {
-                    spec.pricing
-                        .as_ref()
-                        .and_then(|pricing| pricing.long_context.as_ref())
-                        .map(|schedule| {
-                            let mut tiers = vec![CostTier {
-                                rates: schedule.rates,
-                                tier: Tier {
-                                    kind: "context".to_owned(),
-                                    size: schedule.threshold,
-                                },
-                            }];
-                            for bracket in &schedule.additional {
-                                tiers.push(CostTier {
-                                    rates: bracket.rates,
-                                    tier: Tier {
-                                        kind: "context".to_owned(),
-                                        size: bracket.threshold,
-                                    },
-                                });
-                            }
-                            tiers
-                        })
+                input_audio: match pricing {
+                    Some(pricing) => pricing.audio.and_then(|audio| audio.input),
+                    None => cost.input_audio,
                 },
-                context_over_200k: cost.context_over_200k,
+                cache_read_audio: match pricing {
+                    Some(pricing) => pricing.audio.and_then(|audio| audio.cache_read),
+                    None => cost.cache_read_audio,
+                },
+                output_audio: match pricing {
+                    Some(pricing) => pricing.audio.and_then(|audio| audio.output),
+                    None => cost.output_audio,
+                },
+                session_per_minute: match pricing {
+                    Some(pricing) => pricing.session_per_minute,
+                    None => cost.session_per_minute,
+                },
+                tiers,
+                context_over_200k,
             },
             knowledge: details.knowledge.clone(),
             release_date: details.release_date.clone(),
@@ -393,29 +393,9 @@ impl Row {
                 (false, _) => "active".to_owned(),
             }),
             provider: details.provider.clone(),
-            experimental: if !details.modes.is_empty() {
-                Some(Experimental {
-                    modes: details.modes.clone(),
-                })
-            } else {
-                let modes: BTreeMap<String, Mode> = spec
-                    .pricing
-                    .as_ref()
-                    .into_iter()
-                    .flat_map(|pricing| &pricing.tiers)
-                    .filter_map(|tier| match tier.rate {
-                        TierRate::Rates(rates) => Some((
-                            tier.tier.clone(),
-                            Mode {
-                                cost: Some(rates),
-                                provider: None,
-                            },
-                        )),
-                        TierRate::Factor(_) => None,
-                    })
-                    .collect();
-                (!modes.is_empty()).then_some(Experimental { modes })
-            },
+            experimental: (!details.modes.is_empty()).then(|| Experimental {
+                modes: details.modes.clone(),
+            }),
             rig: Facts {
                 format: spec.provider.format(),
                 reasoning_default: reasoning.default_effort(),
@@ -431,6 +411,8 @@ impl Row {
                 prompt_cache_options: Some(compat.prompt_cache_options),
                 chat_tools: compat.chat_tools,
                 prefill: Some(compat.prefill),
+                bills_output,
+                pricing_tiers,
                 pinned: None,
             },
         }
@@ -706,9 +688,19 @@ impl Row {
         };
         let audio = (!audio.is_empty()).then_some(audio);
         let session_per_minute = self.cost.session_per_minute;
+        let tiers = match &self.rig.pricing_tiers {
+            Some(tiers) => tiers.clone(),
+            None => self
+                .experimental
+                .as_ref()
+                .map(|experimental| modes_to_tiers(&experimental.modes))
+                .unwrap_or_default(),
+        };
         let mut pricing = match (self.cost.input, self.cost.output) {
             (Some(input), Some(output)) => Pricing::new(input, output),
-            _ if audio.is_some() || session_per_minute.is_some() => Pricing::without_token_rates(),
+            _ if audio.is_some() || session_per_minute.is_some() || !tiers.is_empty() => {
+                Pricing::without_token_rates()
+            }
             _ => return None,
         };
         pricing.cache_read = self.cost.cache_read;
@@ -721,21 +713,9 @@ impl Row {
             ..CostDetails::default()
         }
         .long_context();
-        if let Some(experimental) = &self.experimental {
-            let mut tiers = Vec::new();
-            for (mode_name, mode) in &experimental.modes {
-                let Some(rates) = mode.cost else {
-                    continue;
-                };
-                let tier_name = mode_served_tier(mode_name, mode);
-                if !tiers
-                    .iter()
-                    .any(|existing: &TierPricing| existing.tier.eq_ignore_ascii_case(tier_name))
-                {
-                    tiers.push(TierPricing::rates(tier_name, rates));
-                }
-            }
-            pricing.tiers = tiers;
+        pricing.tiers = tiers;
+        if let Some(bills_output) = self.rig.bills_output {
+            pricing.bills_output = bills_output;
         }
         Some(pricing)
     }
@@ -762,6 +742,8 @@ impl Facts {
             prompt_cache_options: over.prompt_cache_options.or(self.prompt_cache_options),
             chat_tools: over.chat_tools.or(self.chat_tools),
             prefill: over.prefill.or(self.prefill),
+            bills_output: over.bills_output.or(self.bills_output),
+            pricing_tiers: over.pricing_tiers.or(self.pricing_tiers),
             pinned: over.pinned.or(self.pinned),
         }
     }
@@ -894,21 +876,60 @@ impl Experimental {
     }
 }
 
+/// Extract service-tier schedules from `modes`. If two modes normalize to the
+/// same case-insensitive wire tier with different rates, that ambiguous tier
+/// is omitted so callers never bill an arbitrary winner.
+fn modes_to_tiers(modes: &BTreeMap<String, Mode>) -> Vec<TierPricing> {
+    let mut tiers: Vec<TierPricing> = Vec::new();
+    let mut ambiguous: Vec<String> = Vec::new();
+    for (mode_name, mode) in modes {
+        let Some(rates) = mode.cost else {
+            continue;
+        };
+        let tier_name = mode_served_tier(mode_name, mode);
+        if ambiguous
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(tier_name))
+        {
+            continue;
+        }
+        if let Some(pos) = tiers
+            .iter()
+            .position(|existing| existing.tier.eq_ignore_ascii_case(tier_name))
+        {
+            let matches_existing = tiers
+                .get(pos)
+                .is_some_and(|existing| existing.rate == super::spec::TierRate::Rates(rates));
+            if !matches_existing {
+                tiers.remove(pos);
+                ambiguous.push(tier_name.to_owned());
+            }
+            continue;
+        }
+        tiers.push(TierPricing::rates(tier_name, rates));
+    }
+    tiers
+}
+
 /// The served tier name a service mode corresponds to on the wire, falling
-/// back to the mode key when no explicit wire tier field is set.
+/// back to the mode key when no explicit non-empty wire tier string is set.
 fn mode_served_tier<'a>(mode_name: &'a str, mode: &'a Mode) -> &'a str {
-    let body = mode
+    let nonempty = |value: Option<&'a serde_json::Value>| {
+        value
+            .and_then(serde_json::Value::as_str)
+            .filter(|tier| !tier.is_empty())
+    };
+    let Some(body) = mode
         .provider
         .as_ref()
-        .and_then(|provider| provider.body.as_ref());
-    body.and_then(|body| {
-        body.get("service_tier")
-            .or_else(|| body.pointer("/additionalModelRequestFields/service_tier"))
-            .or_else(|| body.get("speed"))
-            .and_then(serde_json::Value::as_str)
-    })
-    .filter(|tier| !tier.is_empty())
-    .unwrap_or(mode_name)
+        .and_then(|provider| provider.body.as_ref())
+    else {
+        return mode_name;
+    };
+    nonempty(body.get("service_tier"))
+        .or_else(|| nonempty(body.pointer("/additionalModelRequestFields/service_tier")))
+        .or_else(|| nonempty(body.get("speed")))
+        .unwrap_or(mode_name)
 }
 
 /// `over` laid over `base`, price by price.

@@ -1638,6 +1638,72 @@ fn anthropic_prices_long_context_cache_lifetimes_at_tier_rates() {
     );
 }
 
+/// A negative cache-write rate or sparse long-context bracket missing output
+/// never invents negative charges or borrows base rates on Anthropic TTL pricing.
+#[test]
+fn anthropic_ttl_pricing_rejects_negative_write_rate_and_sparse_long_context() {
+    let model = "claude-custom-ttl";
+    let anthropic = crate::providers::registry::ProviderId::catalog("anthropic").expect("known");
+    let usage = json!({
+        "input_tokens": 50_000,
+        "output_tokens": 10_000,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 60_000,
+        "cache_creation": {
+            "ephemeral_5m_input_tokens": 60_000,
+            "ephemeral_1h_input_tokens": 0
+        }
+    });
+    let frames = [
+        json!({"type": "message_start", "message": {
+            "id": "msg_bad", "type": "message", "role": "assistant",
+            "content": [], "model": model, "stop_reason": null,
+            "usage": usage}}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 10_000}}),
+    ];
+    let decode_cost = |spec: crate::catalog::ModelSpec| -> Option<crate::completion::Cost> {
+        let origin = crate::message::Origin::new(
+            crate::providers::anthropic::wire::MESSAGES_API,
+            "anthropic",
+            model,
+        );
+        let fold = crate::operation::ReplyFold::new(origin)
+            .with_facts(crate::catalog::ModelFacts::new(spec));
+        let wire_frames = frames.iter().map(|json| WireFrame::Text(json.to_string()));
+        let decoded = crate::driver::Reply::new(
+            fold,
+            MessagesDecoder::new(Quirks::anthropic()),
+            Some(document::Message::default()),
+        )
+        .decode(wire_frames, "anthropic", Value::Null);
+        match decoded.outcome {
+            Ok(response) => response.usage.cost,
+            Err(error) => panic!("the reply ends: {error}"),
+        }
+    };
+
+    // Negative cache_write rate leaves cache_write unknown (incomplete), never negative.
+    let neg_spec = crate::catalog::ModelSpec::new(anthropic, model)
+        .with_pricing(crate::catalog::Pricing::new(1.0, 5.0).with_cache_write(-1.0));
+    let neg_cost = decode_cost(neg_spec).expect("other parts still priced");
+    assert_eq!(neg_cost.cache_write, None);
+    assert!(!neg_cost.is_complete());
+
+    // Sparse long-context bracket missing output returns None (does not inherit base output).
+    let sparse_spec = crate::catalog::ModelSpec::new(anthropic, model).with_pricing(
+        crate::catalog::Pricing::new(1.0, 5.0).with_long_context(crate::catalog::LongContext::new(
+            100_000,
+            crate::catalog::Rates {
+                input: Some(2.0),
+                output: None,
+                ..crate::catalog::Rates::default()
+            },
+        )),
+    );
+    assert_eq!(decode_cost(sparse_spec), None);
+}
+
 /// Counts whose sum passes `u64::MAX` fail the reply, without a panic or a
 /// wrapped total.
 #[test]

@@ -7,9 +7,11 @@ use serde::{Deserialize, Serialize};
 
 use super::spec::Modalities;
 
-/// What models.dev records about a model that rig does not act on: its
-/// description, lifecycle dates, extra prices, request overrides and
-/// service modes. Each field is `None` or empty when the row does not say.
+/// What models.dev records about a model beyond the core request validation
+/// facts: its description, lifecycle dates, extra prices, request overrides
+/// and service modes. Each field is `None` or empty when the row does not say.
+/// Price schedules under `cost` and `modes.*.cost` also feed
+/// [`Pricing`](super::Pricing).
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -94,25 +96,7 @@ impl CostDetails {
     /// `context_over_200k` (`input_tokens > 200_000`) when no context tier is
     /// listed.
     pub fn tier_for(&self, input_tokens: u64) -> Option<Rates> {
-        let mut saw_context_tier = false;
-        let mut matched: Option<(u64, Rates)> = None;
-        for entry in &self.tiers {
-            if entry.tier.kind != "context" {
-                continue;
-            }
-            saw_context_tier = true;
-            if input_tokens > entry.tier.size
-                && matched.is_none_or(|(best, _)| entry.tier.size >= best)
-            {
-                matched = Some((entry.tier.size, entry.rates));
-            }
-        }
-        if saw_context_tier {
-            return matched.map(|(_, rates)| rates);
-        }
-        (input_tokens > 200_000)
-            .then_some(self.context_over_200k)
-            .flatten()
+        self.long_context()?.rates_for(input_tokens)
     }
 
     /// The long-context schedule represented by these details, if any.
