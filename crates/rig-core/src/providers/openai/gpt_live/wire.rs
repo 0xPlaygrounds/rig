@@ -117,26 +117,45 @@ pub(super) fn validate_setup(setup: &LiveSetup) -> Result<(), SetupError> {
             format!("at most {MAX_HISTORY_ITEMS} startup history items are supported"),
         ));
     }
+    if setup.resume.is_some() {
+        return Err(SetupError::new(
+            "resume",
+            "unsupported",
+            "GPT Live does not support LiveSetup::resume",
+        ));
+    }
     for item in &setup.history {
-        if let HistoryItem::Backend(value) = item {
-            if !matches!(setup.delegation, Delegation::Responses(_)) {
-                return Err(SetupError::new(
-                    "history",
-                    "backend",
-                    "backend history items require Delegation::Responses",
-                ));
+        match item {
+            HistoryItem::Person(_) | HistoryItem::Assistant(_) => {}
+            HistoryItem::ToolCall { .. } | HistoryItem::ToolResult { .. } => {
+                if !matches!(setup.delegation, Delegation::Responses(_)) {
+                    return Err(SetupError::new(
+                        "history",
+                        "tool_history",
+                        "tool call/result history items on GPT Live require Delegation::Responses",
+                    ));
+                }
             }
-            let valid_item = value
-                .as_object()
-                .and_then(|obj| obj.get("type"))
-                .and_then(Value::as_str)
-                .is_some_and(|kind| !kind.trim().is_empty());
-            if !valid_item {
-                return Err(SetupError::new(
-                    "history",
-                    "backend",
-                    "backend history item must be a JSON object with a non-empty string `type`",
-                ));
+            HistoryItem::Backend(value) => {
+                if !matches!(setup.delegation, Delegation::Responses(_)) {
+                    return Err(SetupError::new(
+                        "history",
+                        "backend",
+                        "backend history items require Delegation::Responses",
+                    ));
+                }
+                let valid_item = value
+                    .as_object()
+                    .and_then(|obj| obj.get("type"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| !kind.trim().is_empty());
+                if !valid_item {
+                    return Err(SetupError::new(
+                        "history",
+                        "backend",
+                        "backend history item must be a JSON object with a non-empty string `type`",
+                    ));
+                }
             }
         }
     }
@@ -488,6 +507,30 @@ pub(super) fn start_with_history<W: LiveWire>(
                 "role": "assistant",
                 "content": [{"type": "output_text", "text": text}],
             })),
+            HistoryItem::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
+                let args = serde_json::to_string(arguments).unwrap_or_else(|_| "{}".to_owned());
+                backend.push(json!({
+                    "type": "function_call",
+                    "call_id": id,
+                    "name": name,
+                    "arguments": args,
+                }));
+            }
+            HistoryItem::ToolResult { id, output, .. } => {
+                let out_str = match output {
+                    Value::String(s) => s.clone(),
+                    other => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_owned()),
+                };
+                backend.push(json!({
+                    "type": "function_call_output",
+                    "call_id": id,
+                    "output": out_str,
+                }));
+            }
             HistoryItem::Backend(value) => backend.push(value.clone()),
         }
     }

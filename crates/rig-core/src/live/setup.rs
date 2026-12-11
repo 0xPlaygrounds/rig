@@ -224,6 +224,24 @@ pub enum HistoryItem {
     Person(String),
     /// Prior assistant reply.
     Assistant(String),
+    /// Prior tool call made by the assistant.
+    ToolCall {
+        /// Tool call identifier matching a subsequent [`Self::ToolResult`].
+        id: String,
+        /// Tool name invoked.
+        name: String,
+        /// JSON arguments object passed to the tool.
+        arguments: Value,
+    },
+    /// Prior tool result returned for a [`Self::ToolCall`].
+    ToolResult {
+        /// Tool call identifier being answered.
+        id: String,
+        /// Tool name that produced the result.
+        name: String,
+        /// Tool result payload.
+        output: Value,
+    },
     /// Pre-encoded backend conversation item (for example a Responses tool call
     /// or result item under [`Delegation::Responses`]).
     Backend(Value),

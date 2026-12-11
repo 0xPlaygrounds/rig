@@ -21,6 +21,8 @@ mod live_error_policy;
 #[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
 mod live_fake_smoke;
 #[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
+mod live_gemini;
+#[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
 mod live_health;
 #[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
 mod live_input_track;

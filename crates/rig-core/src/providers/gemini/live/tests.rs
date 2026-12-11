@@ -210,15 +210,24 @@ fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio()
         json!({"toolCallCancellation": {"ids": ["c2"]}}),
     ]);
     let told = bench.told();
-    let call = LiveEvent::ToolCall {
+    let batch = LiveEvent::ToolCallBatch {
         reply: 1,
-        call: "c1".into(),
-        name: "get_weather".into(),
-        arguments: r#"{"city":"Paris"}"#.into(),
+        calls: vec![
+            LiveToolCall {
+                call: "c1".into(),
+                name: "get_weather".into(),
+                arguments: r#"{"city":"Paris"}"#.into(),
+            },
+            LiveToolCall {
+                call: "c2".into(),
+                name: "get_weather".into(),
+                arguments: r#"{}"#.into(),
+            },
+        ],
     };
     assert_eq!(
         told.get(..2),
-        Some(&[LiveEvent::ReplyStarted { reply: 1 }, call][..])
+        Some(&[LiveEvent::ReplyStarted { reply: 1 }, batch][..])
     );
 
     let before = bench.sent().len();

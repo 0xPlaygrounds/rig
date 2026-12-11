@@ -664,6 +664,13 @@ fn validate_realtime_setup(setup: &LiveSetup) -> Result<(), SetupError> {
             "OpenAI Realtime does not support LiveSetup::store",
         ));
     }
+    if setup.resume.is_some() {
+        return Err(SetupError::new(
+            "resume",
+            "unsupported",
+            "OpenAI Realtime does not support LiveSetup::resume",
+        ));
+    }
     let _ = validate_extra_object(&setup.extra, "extra")?;
     Ok(())
 }

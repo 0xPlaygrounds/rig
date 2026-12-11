@@ -316,6 +316,9 @@ where
                 | LiveEvent::Backend { .. }
                 | LiveEvent::Transport(_)
                 | LiveEvent::Info { .. }
+                | LiveEvent::ToolCallBatch { .. }
+                | LiveEvent::Resumable { .. }
+                | LiveEvent::GoAway { .. }
                 | LiveEvent::Raw(_) => {}
             }
         }
@@ -838,6 +841,9 @@ where
                 | LiveEvent::Backend { .. }
                 | LiveEvent::Transport(_)
                 | LiveEvent::Info { .. }
+                | LiveEvent::ToolCallBatch { .. }
+                | LiveEvent::Resumable { .. }
+                | LiveEvent::GoAway { .. }
                 | LiveEvent::Raw(_) => {}
             }
         }
