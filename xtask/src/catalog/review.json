@@ -3161,6 +3161,18 @@
           ]
         }
       },
+      "gpt-4o-mini-tts": {
+        "source": "https://developers.openai.com/api/docs/models/gpt-4o-mini-tts",
+        "name": "GPT-4o mini TTS",
+        "modalities": {
+          "input": [
+            "text"
+          ],
+          "output": [
+            "audio"
+          ]
+        }
+      },
       "gpt-5": {
         "source": "https://developers.openai.com/api/docs/pricing",
         "rig": {
