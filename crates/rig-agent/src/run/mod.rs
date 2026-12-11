@@ -705,22 +705,24 @@ impl AgentRun {
         Ok(())
     }
 
-    /// Reject the accepted, tool-free model turn and prepare another model call.
+    /// Reject the accepted model turn and prepare another model call.
+    ///
+    /// Text-only turns and turns carrying the synthetic output tool may be
+    /// retried. Turns whose tool calls include no synthetic output-tool call
+    /// cannot be retried through this operation because preserving them
+    /// without matching tool results would create invalid provider-visible
+    /// history; use tool-call hooks to steer those turns.
     ///
     /// [`RetryRequest::Repeat`] discards the rejected assistant response and
     /// reuses the same prompt and preceding history with fresh request
     /// preparation. [`RetryRequest::Feedback`] records the rejected response
-    /// followed by corrective user feedback. Canonical empty assistant turns
-    /// are omitted from history, matching normal turn advancement. Both modes
-    /// preserve completion-call and usage accounting, and the next call consumes
-    /// the existing total model-call budget.
-    /// Retry the accepted model turn instead of advancing it.
-    ///
-    /// Text-only turns and turns finalizing through the synthetic output tool
-    /// may be retried. Turns carrying executable tool calls cannot be retried
-    /// through this operation because preserving them without matching tool
-    /// results would create invalid provider-visible history; use tool-call
-    /// hooks to steer those turns.
+    /// followed by corrective feedback (as an error tool result for the
+    /// synthetic output call, with any sibling tool calls closed unexecuted,
+    /// or as a plain user message for text-only and failed/aborted turns).
+    /// Canonical empty assistant turns are omitted from history, matching
+    /// normal turn advancement. Both modes preserve completion-call and usage
+    /// accounting, and the next call consumes the existing total model-call
+    /// budget.
     pub fn retry_model_turn(&mut self, request: RetryRequest) -> Result<(), PromptError> {
         let turn = match std::mem::replace(&mut self.state, RunState::Failed) {
             RunState::AwaitingAdvance(turn) => turn,

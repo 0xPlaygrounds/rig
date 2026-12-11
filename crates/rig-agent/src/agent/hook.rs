@@ -328,7 +328,7 @@ pub struct ModelSelection<'a> {
 ///
 /// The turn is canonicalized and parked in the run state, but has not yet been
 /// advanced into tool execution or finalization. A hook may therefore reject a
-/// tool-free turn with [`ModelTurnAction::Retry`].
+/// tool-free or output-tool turn with [`ModelTurnAction::Retry`].
 #[derive(Clone, Copy)]
 pub struct ModelTurnFinished<'a> {
     /// One-based model-call index.
@@ -357,9 +357,13 @@ pub struct ModelTurnFinished<'a> {
 ///
 /// Every retry consumes the run's existing total model-call budget. Rig does
 /// not impose a separate response-retry limit; hooks that need one should keep
-/// run-scoped state in [`HookContext::scratchpad`]. Retrying a turn containing
-/// tool calls is rejected so provider-visible history never contains unanswered
-/// calls. Use tool-call hooks to steer those turns instead.
+/// run-scoped state in [`HookContext::scratchpad`]. A turn whose tool calls
+/// include no synthetic output-tool call cannot be retried so provider-visible
+/// history never contains unanswered calls; use tool-call hooks to steer those
+/// turns instead. Turns carrying the synthetic output tool may be retried: on
+/// feedback retry, the output call receives the feedback as an error tool
+/// result and any sibling tool calls are closed unexecuted (failed or aborted
+/// turns commit plain user feedback instead).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelTurnAction {
     /// Accept the turn and continue the run.
@@ -974,8 +978,9 @@ pub trait AgentHook: WasmCompatSend + WasmCompatSync {
 
     /// Observes or rejects the content produced at the end of a model turn.
     ///
-    /// A retry is valid only for a tool-free turn and consumes the existing
-    /// total model-call budget. The default action accepts the turn.
+    /// A retry is valid for a tool-free turn or a turn carrying the synthetic
+    /// output tool, and consumes the existing total model-call budget. The
+    /// default action accepts the turn.
     fn on_model_turn_finished(
         &self,
         _ctx: &HookContext,

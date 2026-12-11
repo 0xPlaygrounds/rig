@@ -6,5 +6,6 @@ mod http_and_embeddings;
 mod raw_api;
 mod runtime_ownership;
 mod sdk_boundary;
+mod streaming_conformance;
 #[path = "../support/mod.rs"]
 mod support;
