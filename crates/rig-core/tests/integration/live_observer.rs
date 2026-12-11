@@ -88,6 +88,7 @@ impl LinkObserver for MemoryObserver {
                 kind: kind.to_owned(),
                 detail: detail.clone(),
             },
+            LinkObservation::Health(_) => return,
         };
         if let Ok(mut guard) = self.records.lock() {
             guard.push(record);

@@ -21,6 +21,7 @@ use super::responses_api::SystemInstructionsPlacement;
 use super::responses_api::wire::Responses;
 
 mod auth;
+pub(crate) mod backend;
 pub(crate) mod chat;
 mod dialects;
 /// The merge that assembles a streamed provider object from its fragments.

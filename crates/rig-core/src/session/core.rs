@@ -330,6 +330,7 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
                         Ok(Recv::Frame(lane, frame)) => Input::Frame(lane, frame),
                         Ok(Recv::Datagram(frame)) => Input::Datagram(frame),
                         Ok(Recv::Lane(lane, event)) => Input::Lane(lane, event),
+                        Ok(Recv::Pong(_)) => return self.idle(run, due),
                         Ok(Recv::Closed(close)) => Input::Closed(close),
                         Err(error) => Input::Failed(error),
                     };

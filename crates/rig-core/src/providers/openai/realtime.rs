@@ -63,12 +63,12 @@ use crate::http_client::{MultipartForm, NoBody, Request};
 use crate::live::encode;
 use crate::live::{
     Answer, AudioFormat, AudioRoute, CommandId, CommandIds, CutSupport, Delegation, DelegationKind,
-    ErrorClass, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveInput,
-    LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket,
-    LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Replies, ReplyEndReason, ReplyStatus,
-    SetupError, Voice, VoiceId, admit, closed, decode, encode_audio_frame, merged, parse_object,
-    send, send_mic_frame, send_typed, text, validate_extra_object, validate_named_voice,
-    validate_tool_object_schema,
+    ErrorClass, LanguageTag, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent,
+    LiveInput, LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband,
+    LiveSocket, LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies,
+    ReplyEndReason, ReplyStatus, SetupError, Voice, VoiceId, admit, closed, decode,
+    encode_audio_frame, merged, parse_object, send, send_mic_frame, send_typed, text,
+    validate_extra_object, validate_named_voice, validate_tool_object_schema,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -136,6 +136,12 @@ pub struct Realtime<W = LiveSocket> {
     ids: CommandIds,
     manual: bool,
     ready: bool,
+    /// Input transcription model when input transcription is enabled (`None`
+    /// disables in-place `SetLanguage`).
+    transcription_model: Option<String>,
+    /// Pending in-place `SetLanguage` commands waiting on a matching
+    /// `session.updated` (bounded and deadline-tracked via [`Receipts`]).
+    pending_language_updates: Receipts<LanguageTag>,
     /// The provider cancels a reply the person speaks over, by the setup as sent.
     interrupts: bool,
     replies: Replies,
@@ -179,7 +185,7 @@ impl Realtime {
         validate_realtime_setup_for_wire::<LiveChannel>(&setup)?;
         let mut machine = Realtime::on_wire(None, heard, "rt");
         let session = machine.session(setup);
-        machine.detects(&session);
+        machine.sync_session_flags(&session);
         Ok((machine, session))
     }
 
@@ -202,6 +208,12 @@ impl<W: LiveWire> Realtime<W> {
             ids: CommandIds::new(prefix),
             manual: false,
             ready: false,
+            transcription_model: if W::AUDIO == AudioRoute::Elsewhere {
+                None
+            } else {
+                Some("gpt-4o-mini-transcribe".to_owned())
+            },
+            pending_language_updates: Receipts::default(),
             interrupts: false,
             replies: Replies::new(format),
             interrupting: false,
@@ -295,24 +307,62 @@ impl<W: LiveWire> Realtime<W> {
         let session = self.session(setup);
         // A sideband's setup says nothing of the turns: they are the call's.
         if W::AUDIO != AudioRoute::Elsewhere {
-            self.detects(&session);
+            self.sync_session_flags(&session);
         }
         send(out, json!({"type": "session.update", "session": session}))
     }
 
     /// The session is set up, as `session` describes it. A later description
     /// is read for who ends the turns: an attached socket may change that.
+    /// Read turn-detection and transcription state from `session`.
+    fn sync_session_flags(&mut self, session: &Value) {
+        if session.pointer("/audio/input/turn_detection").is_some() {
+            self.detects(session);
+        }
+        if let Some(transcription) = session.pointer("/audio/input/transcription") {
+            self.transcription_model = match transcription {
+                Value::Null => None,
+                Value::Object(map) => Some(
+                    map.get("model")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("gpt-4o-mini-transcribe")
+                        .to_owned(),
+                ),
+                _ => self.transcription_model.clone(),
+            };
+        }
+    }
+
     fn set_up(
         &mut self,
+        event_id: Option<&str>,
         session: Option<&RawValue>,
         out: &mut Tx<W, LiveEvent>,
     ) -> Result<(), ProviderError> {
         let parsed: Option<Value> = session.and_then(|raw| serde_json::from_str(raw.get()).ok());
-        let described = |session: &&Value| session.pointer("/audio/input/turn_detection").is_some();
-        if let Some(session) = parsed.as_ref().filter(described) {
-            self.detects(session);
+        if let Some(session) = parsed.as_ref() {
+            self.sync_session_flags(session);
         }
         if std::mem::replace(&mut self.ready, true) {
+            if let Some(returned_lang) = parsed
+                .as_ref()
+                .and_then(|s| s.pointer("/audio/input/transcription/language"))
+                .and_then(Value::as_str)
+                .filter(|lang| !lang.is_empty())
+                && let Some((command, _)) = self
+                    .pending_language_updates
+                    .take_first_matching(|tag| tag.as_str().eq_ignore_ascii_case(returned_lang))
+            {
+                out.emit(LiveEvent::Accepted {
+                    command,
+                    receipt: Receipt {
+                        event_id: event_id.filter(|id| !id.is_empty()).map(str::to_owned),
+                        start_ms: None,
+                        end_ms: None,
+                    },
+                })?;
+            }
             return Ok(());
         }
         let session = parsed
@@ -405,6 +455,8 @@ pub(super) fn parse_provider_error(error: Option<&RawValue>) -> ParsedProviderEr
 struct RealtimeFrame<'a> {
     #[serde(rename = "type", default, borrow)]
     kind: OptStr<'a>,
+    #[serde(default, borrow)]
+    event_id: OptStr<'a>,
     #[serde(default, borrow)]
     response_id: OptStr<'a>,
     #[serde(default, borrow)]
@@ -522,7 +574,7 @@ impl<W: LiveWire> LiveMachine for Realtime<W> {
             history_mid_session: false,
             text_input: true,
             cut,
-            language_in_place: false,
+            language_in_place: self.transcription_model.is_some(),
             mute: false,
             input_formats,
             output_formats,
@@ -653,7 +705,16 @@ impl<W: LiveWire> Machine for Realtime<W> {
                 }
                 return Ok(ControlFlow::Continue(()));
             }
-            Input::Lane(..) | Input::Datagram(_) | Input::Tick => {
+            Input::Tick => {
+                for command in self.pending_language_updates.drain_expired(now) {
+                    out.emit(LiveEvent::Refused {
+                        command,
+                        error: LiveError::ReceiptTimedOut { command },
+                    })?;
+                }
+                return Ok(ControlFlow::Continue(()));
+            }
+            Input::Lane(..) | Input::Datagram(_) => {
                 return Ok(ControlFlow::Continue(()));
             }
         };
@@ -669,7 +730,9 @@ impl<W: LiveWire> Machine for Realtime<W> {
         );
         match event.kind.as_str() {
             "session.created" => self.configure(out)?,
-            "session.updated" if self.setup.is_none() => self.set_up(event.session, out)?,
+            "session.updated" if self.setup.is_none() => {
+                self.set_up(event.event_id.as_option(), event.session, out)?
+            }
             "input_audio_buffer.speech_started" => {
                 self.interrupting = self.interrupts && self.replies.open().is_some();
                 out.emit(LiveEvent::PersonStarted)?;
@@ -792,6 +855,12 @@ impl<W: LiveWire> Machine for Realtime<W> {
             }
             "error" => {
                 let parsed = parse_provider_error(event.error);
+                let command = parsed
+                    .client_event_id
+                    .as_deref()
+                    .or(parsed.event_id.as_deref())
+                    .and_then(|wire| self.ids.parse_wire_id(wire))
+                    .filter(|cmd| self.pending_language_updates.take_meta(*cmd).is_some());
                 let class = self.options.error_policy.classify(
                     parsed.code.as_deref(),
                     parsed.param.as_deref(),
@@ -801,7 +870,7 @@ impl<W: LiveWire> Machine for Realtime<W> {
                     code: parsed.code,
                     message: parsed.message,
                     param: parsed.param,
-                    command: None,
+                    command,
                     class,
                 };
                 if class == ErrorClass::EndsSession {
@@ -811,8 +880,20 @@ impl<W: LiveWire> Machine for Realtime<W> {
                             error: error.clone(),
                         })?;
                     }
+                    for pending_cmd in self.pending_language_updates.drain_all() {
+                        out.emit(LiveEvent::Refused {
+                            command: pending_cmd,
+                            error: error.clone(),
+                        })?;
+                    }
                 }
-                out.emit(LiveEvent::Error(error))?;
+                match command {
+                    Some(cmd) => out.emit(LiveEvent::Refused {
+                        command: cmd,
+                        error,
+                    })?,
+                    None => out.emit(LiveEvent::Error(error))?,
+                }
                 if class == ErrorClass::EndsSession {
                     out.close(None);
                 }
@@ -827,6 +908,10 @@ impl<W: LiveWire> Machine for Realtime<W> {
             }
         }
         Ok(ControlFlow::Continue(()))
+    }
+
+    fn deadline(&self) -> Option<Duration> {
+        self.pending_language_updates.next_deadline()
     }
 }
 
@@ -960,6 +1045,48 @@ impl<W: LiveWire> Realtime<W> {
                     ),
                 })?;
             }
+            LiveInput::Control(command, LiveControl::SetLanguage(tag)) => {
+                let Some(model) = self.transcription_model.as_deref() else {
+                    out.emit(LiveEvent::Refused {
+                        command,
+                        error: LiveError::Unsupported(
+                            "OpenAI Realtime cannot change transcription language when input transcription is disabled",
+                        ),
+                    })?;
+                    return Ok(ControlFlow::Continue(()));
+                };
+                if let Err(limit_err) = self.pending_language_updates.register_with(
+                    command,
+                    now,
+                    self.options.receipt_deadline,
+                    tag.clone(),
+                ) {
+                    out.emit(LiveEvent::Refused {
+                        command,
+                        error: limit_err,
+                    })?;
+                    return Ok(ControlFlow::Continue(()));
+                }
+                let wire_id = self.ids.wire_id(command);
+                send(
+                    out,
+                    json!({
+                        "type": "session.update",
+                        "event_id": wire_id,
+                        "session": {
+                            "type": "realtime",
+                            "audio": {
+                                "input": {
+                                    "transcription": {
+                                        "model": model,
+                                        "language": tag.as_str(),
+                                    }
+                                }
+                            }
+                        }
+                    }),
+                )?;
+            }
             LiveInput::Control(
                 command,
                 LiveControl::Context { .. }
@@ -967,7 +1094,9 @@ impl<W: LiveWire> Realtime<W> {
                 | LiveControl::RemoveDecisionItem(_)
                 | LiveControl::Mute(_)
                 | LiveControl::Update(_)
-                | LiveControl::Describe,
+                | LiveControl::Describe
+                | LiveControl::BackendItem(_)
+                | LiveControl::RunBackend,
             ) => {
                 out.emit(LiveEvent::Refused {
                     command,

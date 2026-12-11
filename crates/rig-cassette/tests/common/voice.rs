@@ -313,6 +313,9 @@ where
                 | LiveEvent::Usage { .. }
                 | LiveEvent::Muted(_)
                 | LiveEvent::Described(_)
+                | LiveEvent::Backend { .. }
+                | LiveEvent::Transport(_)
+                | LiveEvent::Info { .. }
                 | LiveEvent::Raw(_) => {}
             }
         }
@@ -832,6 +835,9 @@ where
                 | LiveEvent::Usage { .. }
                 | LiveEvent::Muted(_)
                 | LiveEvent::Described(_)
+                | LiveEvent::Backend { .. }
+                | LiveEvent::Transport(_)
+                | LiveEvent::Info { .. }
                 | LiveEvent::Raw(_) => {}
             }
         }

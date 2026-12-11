@@ -34,6 +34,7 @@ pub mod decisions;
 pub mod embedding;
 pub mod extension;
 pub mod gpt_live;
+pub mod live_api;
 pub(crate) mod options;
 pub mod realtime;
 pub mod responses_api;

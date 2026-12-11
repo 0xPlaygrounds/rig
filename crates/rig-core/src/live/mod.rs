@@ -201,6 +201,136 @@ impl Offer {
     }
 }
 
+/// Opaque HTTP request body whose [`std::fmt::Debug`] never prints its bytes.
+///
+/// Used by live control-plane builders whose JSON payloads can carry SIP
+/// credentials or session instructions so formatting the surrounding
+/// [`http::Request`] cannot leak secrets into logs.
+#[derive(Clone, Eq, PartialEq)]
+pub struct RedactedBytes(Bytes);
+
+impl RedactedBytes {
+    /// Wrap raw body bytes with redacted `Debug` formatting.
+    #[must_use]
+    pub fn new(bytes: Bytes) -> Self {
+        Self(bytes)
+    }
+
+    /// Borrow the underlying bytes explicitly (for transport handoff or tests).
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Consume the wrapper and recover the underlying [`Bytes`].
+    #[must_use]
+    pub fn into_bytes(self) -> Bytes {
+        self.0
+    }
+
+    /// Byte length of the wrapped payload.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether the wrapped payload is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for RedactedBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<redacted {} bytes>", self.0.len())
+    }
+}
+
+/// Content-free error returned by single-attempt live HTTP control-plane calls.
+///
+/// Neither `Debug` nor `Display` ever carries response body text, headers, or
+/// credentials—even when the underlying transport rejects a non-success reply
+/// with [`http_client::Error::InvalidStatusCodeWithDetails`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LiveHttpError {
+    /// Transport surfaced a non-success HTTP status directly (body scrubbed).
+    Http {
+        /// HTTP status code returned by the peer.
+        status: http::StatusCode,
+    },
+    /// Transport failure before a complete HTTP reply was received.
+    Transport {
+        /// Whether the transport classified the failure as transient.
+        retryable: bool,
+    },
+}
+
+impl std::fmt::Display for LiveHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http { status } => write!(f, "live HTTP request rejected ({status})"),
+            Self::Transport { retryable: true } => {
+                f.write_str("live HTTP transport failure (retryable)")
+            }
+            Self::Transport { retryable: false } => f.write_str("live HTTP transport failure"),
+        }
+    }
+}
+
+impl std::error::Error for LiveHttpError {}
+
+fn map_live_http_error(err: http_client::Error) -> LiveHttpError {
+    match err {
+        http_client::Error::InvalidStatusCodeWithDetails { status, .. } => {
+            LiveHttpError::Http { status }
+        }
+        http_client::Error::Transient(_) | http_client::Error::StreamEnded => {
+            LiveHttpError::Transport { retryable: true }
+        }
+        http_client::Error::Protocol(_)
+        | http_client::Error::InvalidContentType(_)
+        | http_client::Error::Permanent(_)
+        | _ => LiveHttpError::Transport { retryable: false },
+    }
+}
+
+/// Send one `Request<RedactedBytes>` at most once through `http` without
+/// following redirects or retrying, returning its raw HTTP status and body.
+///
+/// Control-plane operations (such as SIP call creation or transfer) are not
+/// safe to retry or redirect automatically, so this helper enforces
+/// [`http_client::NoRedirects`] on the outgoing request, executes one attempt,
+/// and scrubs any transport-level error body into [`LiveHttpError`].
+pub async fn send_bytes_once<H: HttpClientExt>(
+    http: &H,
+    request: Request<RedactedBytes>,
+) -> Result<(http::StatusCode, Bytes), LiveHttpError> {
+    execute_once(http, request.map(|b| RequestBody::Bytes(b.into_bytes()))).await
+}
+
+/// Send one `Request<NoBody>` at most once through `http` without following
+/// redirects or retrying, returning its raw HTTP status and body.
+pub async fn send_empty_once<H: HttpClientExt>(
+    http: &H,
+    request: Request<NoBody>,
+) -> Result<(http::StatusCode, Bytes), LiveHttpError> {
+    execute_once(http, request.map(|NoBody| RequestBody::Bytes(Bytes::new()))).await
+}
+
+async fn execute_once<H: HttpClientExt>(
+    http: &H,
+    mut request: Request<RequestBody>,
+) -> Result<(http::StatusCode, Bytes), LiveHttpError> {
+    request.extensions_mut().insert(http_client::NoRedirects);
+    let response = http.send(request).await.map_err(map_live_http_error)?;
+    let (parts, body) = response.into_parts();
+    let bytes = http_client::read_all(body)
+        .await
+        .map_err(map_live_http_error)?;
+    Ok((parts.status, bytes))
+}
+
 /// The events on one WebSocket, with audio inside them. Its dial is the
 /// handshake request.
 pub struct LiveSocket;
@@ -340,6 +470,16 @@ pub enum LiveControl {
     Update(SessionPatch),
     /// Request a resolved [`SessionSnapshot`] via [`LiveEvent::Described`].
     Describe,
+    /// Append an input item directly to the Responses backend
+    /// (`response.item.create`, without `delegation_id`).
+    BackendItem(Value),
+    /// Trigger a Responses backend turn (`response.create`) without holding the
+    /// voice's speech.
+    RunBackend,
+    /// Request an in-place language change. Refused with
+    /// [`LiveError::Unsupported`] on providers whose
+    /// [`LiveCapabilities::language_in_place`] is `false` (such as GPT Live).
+    SetLanguage(LanguageTag),
     /// End the session in order.
     Close,
 }
@@ -526,6 +666,25 @@ pub enum LiveEvent {
     /// Resolved session configuration snapshot (from [`LiveControl::Describe`],
     /// [`LiveControl::Update`], or a final close receipt).
     Described(SessionSnapshot),
+    /// A Responses backend event received inside a live session
+    /// (`response.event`).
+    Backend {
+        /// Associated delegation id, when reported.
+        delegation: Option<DelegationId>,
+        /// Associated backend response id, when reported.
+        response: Option<String>,
+        /// Decoded Responses stream event.
+        event: BackendEvent,
+    },
+    /// Decoded telephony/transport event (`transport.*`).
+    Transport(TransportEvent),
+    /// Informational notification from the provider (`info`).
+    Info {
+        /// Provider info code, when reported.
+        code: Option<String>,
+        /// Informational message.
+        message: String,
+    },
     /// An unrecognized JSON object frame received on the wire (emitted only
     /// when [`LiveOptions::raw_events`] is enabled).
     Raw(RawFrame),
@@ -702,12 +861,13 @@ mod track;
 mod transcript;
 mod utterance;
 
+pub use crate::session::LinkHealth;
 pub use audio::{AudioFormat, SilenceLevel};
 pub use control::{
-    CommandId, ContextFill, DEFAULT_CLOSE_WAIT, DecisionItem, DecisionItemId, DecisionItemPart,
-    DecisionItemRole, DecisionSource, DelegationTarget, ErrorClass, ErrorMatch, ErrorPolicy,
-    LiveOptions, LiveUsage, MAX_PENDING_RECEIPTS, Patch, RawFrame, Receipt, SessionPatch,
-    SessionSnapshot, split_at_lines,
+    BackendEvent, CommandId, ContextFill, DEFAULT_CLOSE_WAIT, DecisionItem, DecisionItemId,
+    DecisionItemPart, DecisionItemRole, DecisionSource, DelegationTarget, ErrorClass, ErrorMatch,
+    ErrorPolicy, LanguageTag, LiveOptions, LiveUsage, MAX_PENDING_RECEIPTS, Patch, RawFrame,
+    Receipt, SessionPatch, SessionSnapshot, TransportEvent, split_at_lines,
 };
 pub use observer::{LinkObservation, LinkObserver, ObserverOptions, StartupOutcome, StartupPhase};
 pub use replies::{ReplyBoundary, ReplyEndReason};
@@ -784,8 +944,8 @@ pub(crate) fn text<'a>(event: &'a Value, pointer: &str) -> &'a str {
 pub(crate) fn admit(route: AudioRoute, ready: bool, input: &LiveInput) -> Result<(), LiveError> {
     use AudioRoute::{Elsewhere, Events, Track};
     use LiveControl::{
-        AddDecisionItem, AppendHistory, Close, Context, Cut, Describe, Mute, RemoveDecisionItem,
-        Text, ToolResult, Update,
+        AddDecisionItem, AppendHistory, BackendItem, Close, Context, Cut, Describe, Mute,
+        RemoveDecisionItem, RunBackend, SetLanguage, Text, ToolResult, Update,
     };
     use LiveInput::{Control, Media};
     use LiveMedia::{Audio, EndOfSpeech};
@@ -806,7 +966,10 @@ pub(crate) fn admit(route: AudioRoute, ready: bool, input: &LiveInput) -> Result
                 | RemoveDecisionItem(_)
                 | Mute(_)
                 | Update(_)
-                | Describe,
+                | Describe
+                | BackendItem(_)
+                | RunBackend
+                | SetLanguage(_),
             ),
         )
         | (false, Events | Elsewhere, Media(LiveMedia::Track(_))) => {
@@ -824,7 +987,10 @@ pub(crate) fn admit(route: AudioRoute, ready: bool, input: &LiveInput) -> Result
                 | RemoveDecisionItem(_)
                 | Mute(_)
                 | Update(_)
-                | Describe,
+                | Describe
+                | BackendItem(_)
+                | RunBackend
+                | SetLanguage(_),
             ),
         )
         | (true, Events, Media(Audio(_)))

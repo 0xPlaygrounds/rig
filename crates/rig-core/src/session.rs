@@ -36,7 +36,7 @@ use std::time::Duration;
 
 use crate::driver::{Exchange, Frames, LinkMeta, Opened, Opening, Transport};
 use crate::error::{LinkError, ProviderError};
-use crate::link::{Boxed, Close, Datagrams, End, LaneEvent, Protocol, Recv};
+use crate::link::{Boxed, Close, Datagrams, End, Lane, LaneEvent, Protocol, Recv};
 
 mod close;
 mod core;
@@ -204,6 +204,44 @@ pub struct LinkStats {
     /// not handed over yet count against that limit and are not counted
     /// here. Returns to 1 when lanes end.
     pub lanes: usize,
+    /// Most recent time spent waiting for the edge to accept and flush a sent
+    /// frame.
+    pub last_write_wait: Option<Duration>,
+    /// Maximum time spent waiting for the edge to accept and flush a sent
+    /// frame.
+    pub max_write_wait: Option<Duration>,
+    /// Most recent WebSocket ping-pong round-trip time, when heartbeat is
+    /// enabled.
+    pub ping_rtt: Option<Duration>,
+    /// Elapsed time of the currently unanswered WebSocket ping, if one is in
+    /// flight.
+    pub ping_outstanding: Option<Duration>,
+    /// Longest gap observed between consecutive inbound frames.
+    pub max_output_gap: Option<Duration>,
+}
+
+/// Periodic transport health snapshot emitted by [`LinkSession`] when
+/// configured with [`LinkSession::with_heartbeat`]. Contains only timing and
+/// queue telemetry, never frame content or credentials.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinkHealth {
+    /// Maximum write-to-flush wait observed during this heartbeat window.
+    pub write_wait: Option<Duration>,
+    /// Most recent completed WebSocket ping-pong round-trip time.
+    pub ping_rtt: Option<Duration>,
+    /// How long an unanswered ping has been in flight, if any.
+    pub ping_outstanding: Option<Duration>,
+    /// Longest gap between inbound frames (or since the last inbound frame)
+    /// observed during this heartbeat window.
+    pub output_gap: Option<Duration>,
+    /// Reliable frames queued when the snapshot was emitted.
+    pub pending_reliable: usize,
+    /// Expirable frames queued when the snapshot was emitted.
+    pub pending_expirable: usize,
+    /// Age in milliseconds of the oldest queued reliable frame, or `0` when
+    /// none is queued.
+    pub backlog_ms: u64,
 }
 
 /// Edge-side observation hook installed on a [`LinkSession`]. Pure
@@ -217,6 +255,7 @@ pub(crate) trait SessionTap<P: Protocol, E>: WasmCompatSend {
     fn on_received(&mut self, frame: &P::Down);
     fn on_event(&mut self, event: &E);
     fn on_note(&mut self, kind: &'static str, detail: &serde_json::Value);
+    fn on_health(&mut self, _health: LinkHealth) {}
     fn on_session_ended(&mut self, error: Option<&ProviderError>);
 }
 
@@ -545,6 +584,290 @@ impl Clock for web_time::Instant {
     }
 }
 
+/// Maximum number of unread [`LinkHealth`] snapshots buffered on a session.
+const MAX_HEALTH_EVENTS: usize = 256;
+
+/// Maximum consecutive WebSocket Pongs drained in a single `Act::Read` poll
+/// before yielding so commands, timers, and close handling cannot starve.
+const MAX_PONGS_PER_POLL: usize = 64;
+
+struct HeartbeatState {
+    interval: Duration,
+    next_at: Option<Duration>,
+    timer: Option<(Duration, WasmBoxedFuture<'static, ()>)>,
+    ping_seq: u64,
+    pending_ping: Option<u64>,
+    ping_unflushed: bool,
+    ping_in_flight: Option<(u64, Duration)>,
+    ping_rtt: Option<Duration>,
+    window_write_wait: Option<Duration>,
+    window_output_gap: Option<Duration>,
+    events: VecDeque<LinkHealth>,
+}
+
+impl HeartbeatState {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            next_at: None,
+            timer: None,
+            ping_seq: 0,
+            pending_ping: None,
+            ping_unflushed: false,
+            ping_in_flight: None,
+            ping_rtt: None,
+            window_write_wait: None,
+            window_output_gap: None,
+            events: VecDeque::new(),
+        }
+    }
+
+    fn queue_ping(&mut self) {
+        if self.ping_in_flight.is_none() && self.pending_ping.is_none() {
+            self.ping_seq = self.ping_seq.saturating_add(1);
+            self.pending_ping = Some(self.ping_seq);
+        }
+    }
+}
+
+#[derive(Default)]
+struct HealthTracker {
+    write_started: Option<Duration>,
+    last_write_wait: Option<Duration>,
+    max_write_wait: Option<Duration>,
+    last_recv: Option<Duration>,
+    max_output_gap: Option<Duration>,
+    last_now: Duration,
+    heartbeat: Option<Box<HeartbeatState>>,
+}
+
+impl HealthTracker {
+    fn duration_ms(duration: Option<Duration>) -> Option<u64> {
+        duration.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    fn bump_max(slot: &mut Option<Duration>, value: Duration) {
+        *slot = Some(slot.map_or(value, |cur| cur.max(value)));
+    }
+
+    fn on_opened(&mut self, now: Duration) {
+        self.last_now = now;
+        self.last_recv = Some(now);
+        if let Some(hb) = self.heartbeat.as_deref_mut() {
+            hb.next_at = Some(now.saturating_add(hb.interval));
+            hb.queue_ping();
+        }
+    }
+
+    fn on_write_begin(&mut self, now: Duration) {
+        self.last_now = now;
+        if self.write_started.is_none() {
+            self.write_started = Some(now);
+        }
+    }
+
+    fn on_write_flushed(&mut self, now: Duration) {
+        self.last_now = now;
+        if let Some(started) = self.write_started.take() {
+            let wait = now.saturating_sub(started);
+            self.last_write_wait = Some(wait);
+            Self::bump_max(&mut self.max_write_wait, wait);
+            if let Some(hb) = self.heartbeat.as_deref_mut() {
+                Self::bump_max(&mut hb.window_write_wait, wait);
+            }
+        }
+    }
+
+    fn on_frame_received(&mut self, now: Duration) {
+        self.last_now = now;
+        if let Some(prev) = self.last_recv {
+            let gap = now.saturating_sub(prev);
+            Self::bump_max(&mut self.max_output_gap, gap);
+            if let Some(hb) = self.heartbeat.as_deref_mut() {
+                Self::bump_max(&mut hb.window_output_gap, gap);
+            }
+        }
+        self.last_recv = Some(now);
+    }
+
+    fn on_pong(&mut self, now: Duration, payload: &[u8]) {
+        self.last_now = now;
+        if let Some(hb) = self.heartbeat.as_deref_mut()
+            && let Some((seq, sent_at)) = hb.ping_in_flight
+            && payload == seq.to_be_bytes()
+        {
+            hb.ping_rtt = Some(now.saturating_sub(sent_at));
+            hb.ping_in_flight = None;
+        }
+    }
+
+    fn ping_rtt(&self) -> Option<Duration> {
+        self.heartbeat.as_deref().and_then(|hb| hb.ping_rtt)
+    }
+
+    fn ping_outstanding(&self) -> Option<Duration> {
+        self.heartbeat.as_deref().and_then(|hb| {
+            hb.ping_in_flight
+                .map(|(_, sent_at)| self.last_now.saturating_sub(sent_at))
+        })
+    }
+
+    fn try_send_ping<D: 'static, U: 'static, L: Lane>(
+        hb: &mut HeartbeatState,
+        link: &mut Boxed<D, U, L>,
+        cx: &mut Context<'_>,
+        now: Duration,
+    ) -> Result<(), ProviderError> {
+        if let Some(seq) = hb.pending_ping {
+            let payload = bytes::Bytes::copy_from_slice(&seq.to_be_bytes());
+            match link.link().poll_ping(cx, payload) {
+                Poll::Ready(Ok(true)) => {
+                    hb.ping_in_flight = Some((seq, now));
+                    hb.pending_ping = None;
+                    hb.ping_unflushed = true;
+                }
+                Poll::Ready(Ok(false)) => {
+                    hb.pending_ping = None;
+                }
+                Poll::Ready(Err(err)) => return Err(err),
+                Poll::Pending => {}
+            }
+        }
+        if hb.ping_unflushed {
+            match link.link().poll_flush(cx) {
+                Poll::Ready(Ok(())) => hb.ping_unflushed = false,
+                Poll::Ready(Err(err)) => {
+                    hb.ping_unflushed = false;
+                    return Err(err);
+                }
+                Poll::Pending => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn poll_heartbeat<P: Protocol, E>(
+        &mut self,
+        link: &mut Boxed<P::Down, P::Up, P::Lane>,
+        cx: &mut Context<'_>,
+        clock: &impl Clock,
+        tx: &Tx<P, E>,
+        tap: Option<&mut TapCell<P, E>>,
+    ) -> Result<bool, ProviderError> {
+        let now = clock.now();
+        self.last_now = now;
+        let Some(hb) = self.heartbeat.as_deref_mut() else {
+            return Ok(false);
+        };
+        if hb.next_at.is_none() {
+            hb.next_at = Some(now.saturating_add(hb.interval));
+            hb.queue_ping();
+        }
+        Self::try_send_ping(hb, link, cx, now)?;
+
+        let Some(due) = hb.next_at else {
+            return Ok(false);
+        };
+        if now >= due {
+            let live_gap = self.last_recv.map(|prev| now.saturating_sub(prev));
+            let output_gap = match (hb.window_output_gap.take(), live_gap) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(gap) = output_gap {
+                Self::bump_max(&mut self.max_output_gap, gap);
+            }
+            let write_wait = hb.window_write_wait.take();
+            let ping_outstanding = hb
+                .ping_in_flight
+                .map(|(_, sent_at)| now.saturating_sub(sent_at));
+            let pending_reliable = tx.lanes.pending(true);
+            let pending_expirable = tx.lanes.pending(false);
+            let oldest_wait = tx.lanes.oldest().map(|at| tx.lanes.now.since(at));
+            let backlog_ms = Self::duration_ms(oldest_wait).unwrap_or(0);
+
+            let snapshot = LinkHealth {
+                write_wait,
+                ping_rtt: hb.ping_rtt,
+                ping_outstanding,
+                output_gap,
+                pending_reliable,
+                pending_expirable,
+                backlog_ms,
+            };
+
+            let ping_rtt_ms = Self::duration_ms(snapshot.ping_rtt);
+            let ping_outstanding_ms = Self::duration_ms(snapshot.ping_outstanding);
+            let write_wait_ms = Self::duration_ms(snapshot.write_wait);
+            let output_gap_ms = Self::duration_ms(snapshot.output_gap);
+            tracing::info!(
+                target: "live_transport",
+                live_transport = true,
+                ping_rtt_ms = ping_rtt_ms,
+                ping_outstanding_ms = ping_outstanding_ms,
+                backlog_ms = snapshot.backlog_ms,
+                write_wait_ms = write_wait_ms,
+                output_gap_ms = output_gap_ms,
+                pending_reliable = snapshot.pending_reliable,
+                pending_expirable = snapshot.pending_expirable,
+                "live transport health"
+            );
+
+            if let Some(cell) = tap {
+                cell.0.on_health(snapshot);
+            }
+            if hb.events.len() >= MAX_HEALTH_EVENTS {
+                let _ = hb.events.pop_front();
+            }
+            hb.events.push_back(snapshot);
+
+            // Send at most one ping in flight; if the previous ping is still
+            // unanswered, report `ping_outstanding` and do not queue another.
+            hb.queue_ping();
+            Self::try_send_ping(hb, link, cx, now)?;
+
+            // Advance past any missed intervals in O(1) without looping.
+            let interval_ns = hb.interval.as_nanos();
+            let elapsed_ns = now.saturating_sub(due).as_nanos();
+            let steps = elapsed_ns
+                .checked_div(interval_ns)
+                .unwrap_or(0)
+                .saturating_add(1);
+            let advance_ns = steps.saturating_mul(interval_ns);
+            let secs = advance_ns
+                .checked_div(1_000_000_000)
+                .and_then(|s| u64::try_from(s).ok())
+                .unwrap_or(u64::MAX);
+            let nanos = advance_ns
+                .checked_rem(1_000_000_000)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0);
+            let next = due.saturating_add(Duration::new(secs, nanos));
+            hb.next_at = Some(next);
+            hb.timer = None;
+            return Ok(true);
+        }
+
+        let need_arm = hb
+            .timer
+            .as_ref()
+            .is_none_or(|(armed_at, _)| *armed_at != due);
+        if need_arm {
+            let sleep: WasmBoxedFuture<'static, ()> = Box::pin(clock.wait_until(due));
+            hb.timer = Some((due, sleep));
+        }
+        if let Some((_, sleep)) = hb.timer.as_mut()
+            && sleep.as_mut().poll(cx).is_ready()
+        {
+            hb.timer = None;
+            cx.waker().wake_by_ref();
+        }
+        Ok(false)
+    }
+}
+
 /// One session: a machine, the link it reads and writes, and the frames it
 /// has not handed to the edge yet. It is the only place a frame is read or
 /// sent, or a timer armed.
@@ -561,6 +884,7 @@ pub struct LinkSession<M: Machine> {
     timer: Timer<Real<M>>,
     ticks: Ticks,
     tap: Option<Box<TapCell<M::Link, M::Event>>>,
+    health: Option<Box<HealthTracker>>,
 }
 
 /// The handles of a real session: what a transport opens, and a clock's timer.
@@ -595,7 +919,35 @@ impl<M: Machine> LinkSession<M> {
             timer: None,
             ticks: Ticks::default(),
             tap: None,
+            health: None,
         }
+    }
+
+    /// Enable periodic transport health heartbeats and single-in-flight
+    /// WebSocket ping monitoring every `interval` (`None` or zero disables
+    /// heartbeats and sends no pings).
+    #[must_use]
+    pub fn with_heartbeat(mut self, interval: Option<Duration>) -> Self {
+        match interval.filter(|iv| !iv.is_zero()) {
+            Some(iv) => {
+                let tracker = self.health.get_or_insert_with(Box::default);
+                tracker.heartbeat = Some(Box::new(HeartbeatState::new(iv)));
+            }
+            None => {
+                if let Some(tracker) = self.health.as_deref_mut() {
+                    tracker.heartbeat = None;
+                }
+            }
+        }
+        self
+    }
+
+    /// Pop the oldest [`LinkHealth`] snapshot emitted by the heartbeat loop.
+    pub fn health(&mut self) -> Option<LinkHealth> {
+        self.health
+            .as_deref_mut()
+            .and_then(|h| h.heartbeat.as_deref_mut())
+            .and_then(|hb| hb.events.pop_front())
     }
 
     /// Install an internal edge observation tap, synchronized with the
@@ -769,9 +1121,13 @@ impl<M: Machine> LinkSession<M> {
             timer,
             ticks,
             tap,
+            health,
         } = self;
         loop {
             let now = At::of(clock.now());
+            if let Some(h) = health.as_deref_mut() {
+                h.last_now = now.get();
+            }
             let core = Core {
                 machine,
                 tx,
@@ -783,6 +1139,29 @@ impl<M: Machine> LinkSession<M> {
             resume = match act {
                 Act::Return(turn) => {
                     flush_tap_parts(tx, tap.as_deref_mut());
+                    if matches!(
+                        turn,
+                        Poll::Pending | Poll::Ready(Ok(ControlFlow::Continue(())))
+                    ) && let Phase::Live(Stage::Running, Wire::Full(link)) = phase
+                        && let Some(h) = health.as_deref_mut()
+                    {
+                        match h.poll_heartbeat(link, cx, clock, tx, tap.as_deref_mut()) {
+                            Ok(true) if matches!(turn, Poll::Pending) => {
+                                return Done::Turn(Poll::Ready(Ok(ControlFlow::Continue(()))));
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                // Transition the session cleanly to terminal `Gone` so a
+                                // ping/flush failure never leaves a broken link running.
+                                *phase = Phase::Gone(close::Gone::Dropped);
+                                *timer = None;
+                                if let Some(cell) = tap.as_deref_mut() {
+                                    cell.0.on_session_ended(Some(&err));
+                                }
+                                return Done::Turn(Poll::Ready(Err(err)));
+                            }
+                        }
+                    }
                     if let Some(cell) = tap.as_deref_mut() {
                         match &turn {
                             Poll::Ready(Ok(ControlFlow::Break(()))) => {
@@ -815,6 +1194,7 @@ impl<M: Machine> LinkSession<M> {
                             Dialed::Failed(error)
                         }
                         Poll::Ready(Ok(Opened { frames, meta, .. })) => {
+                            health.get_or_insert_with(Box::default).on_opened(now.get());
                             if let Some(cell) = tap.as_deref_mut() {
                                 cell.0.on_opened();
                             }
@@ -829,24 +1209,77 @@ impl<M: Machine> LinkSession<M> {
                 }
                 Act::Read(Reader::Plain(frames), then) => {
                     let read = frames.poll_recv(cx);
-                    if let (Some(cell), Poll::Ready(Ok(Recv::Frame(_, frame)))) =
-                        (tap.as_deref_mut(), &read)
-                    {
-                        cell.0.on_received(frame);
+                    match &read {
+                        Poll::Ready(Ok(Recv::Frame(lane, frame))) if tx.lanes.hears(*lane) => {
+                            health
+                                .get_or_insert_with(Box::default)
+                                .on_frame_received(now.get());
+                            if let Some(cell) = tap.as_deref_mut() {
+                                cell.0.on_received(frame);
+                            }
+                        }
+                        Poll::Ready(Ok(Recv::Pong(payload))) => {
+                            if let Some(h) = health.as_deref_mut() {
+                                h.on_pong(now.get(), payload);
+                            }
+                        }
+                        Poll::Pending
+                        | Poll::Ready(
+                            Ok(
+                                Recv::Frame(..)
+                                | Recv::Datagram(_)
+                                | Recv::Lane(..)
+                                | Recv::Closed(_),
+                            )
+                            | Err(_),
+                        ) => {}
                     }
                     Resume::Read(then, read)
                 }
                 Act::Read(Reader::Full(link), then) => {
-                    let read = link.link().poll_recv(cx);
-                    if let (Some(cell), Poll::Ready(Ok(Recv::Frame(_, frame)))) =
-                        (tap.as_deref_mut(), &read)
+                    let mut pongs = 0usize;
+                    let read = loop {
+                        let poll = link.link().poll_recv(cx);
+                        if let Poll::Ready(Ok(Recv::Pong(payload))) = &poll {
+                            if let Some(h) = health.as_deref_mut() {
+                                h.on_pong(now.get(), payload);
+                            }
+                            pongs = pongs.saturating_add(1);
+                            if pongs >= MAX_PONGS_PER_POLL {
+                                cx.waker().wake_by_ref();
+                                break Poll::Pending;
+                            }
+                            continue;
+                        }
+                        break poll;
+                    };
+                    if let Poll::Ready(Ok(Recv::Frame(lane, frame))) = &read
+                        && tx.lanes.hears(*lane)
                     {
-                        cell.0.on_received(frame);
+                        health
+                            .get_or_insert_with(Box::default)
+                            .on_frame_received(now.get());
+                        if let Some(cell) = tap.as_deref_mut() {
+                            cell.0.on_received(frame);
+                        }
                     }
                     Resume::Read(then, read)
                 }
                 Act::Ready(link, lane, then) => {
                     let ready = link.link().poll_ready(cx, lane);
+                    match &ready {
+                        Poll::Pending => {
+                            health
+                                .get_or_insert_with(Box::default)
+                                .on_write_begin(now.get());
+                        }
+                        Poll::Ready(Err(_)) => {
+                            if let Some(h) = health.as_deref_mut() {
+                                h.write_started = None;
+                            }
+                        }
+                        Poll::Ready(Ok(())) => {}
+                    }
                     let held = matches!(ready, Poll::Ready(Err(_))) && link.link().holds();
                     Resume::Ready(then, ready, held)
                 }
@@ -856,6 +1289,13 @@ impl<M: Machine> LinkSession<M> {
                         cell.0.prepare_send(lane, &frame);
                     }
                     let sent = link.link().start_send(lane, frame);
+                    if sent.is_ok() {
+                        health
+                            .get_or_insert_with(Box::default)
+                            .on_write_begin(now.get());
+                    } else if let Some(h) = health.as_deref_mut() {
+                        h.write_started = None;
+                    }
                     if let Some(cell) = tap.as_deref_mut() {
                         cell.0.commit_send(sent.is_ok());
                     }
@@ -863,7 +1303,15 @@ impl<M: Machine> LinkSession<M> {
                 }
                 Act::Datagram(link, frame, then) => Resume::Posted(then, link.datagram(frame)),
                 Act::End(link, lane, how, then) => Resume::Ended(then, link.link().end(lane, how)),
-                Act::Flush(link, then) => Resume::Flushed(then, link.link().poll_flush(cx)),
+                Act::Flush(link, then) => {
+                    let flushed = link.link().poll_flush(cx);
+                    if matches!(flushed, Poll::Ready(Ok(())))
+                        && let Some(h) = health.as_deref_mut()
+                    {
+                        h.on_write_flushed(now.get());
+                    }
+                    Resume::Flushed(then, flushed)
+                }
                 Act::Shut(link, status, then) => {
                     Resume::Shut(then, link.link().poll_close(cx, status))
                 }
@@ -959,12 +1407,26 @@ impl<M: Machine> LinkSession<M> {
     /// What the session did so far, and what it holds.
     pub fn stats(&self) -> LinkStats {
         let lanes = &self.tx.lanes;
+        let counts = lanes.stats;
+        let health = self.health.as_deref();
         LinkStats {
+            taken: counts.taken,
+            taken_expirable: counts.taken_expirable,
+            datagrams_taken: counts.datagrams_taken,
+            expired: counts.expired,
+            evicted: counts.evicted,
+            cleared: counts.cleared,
+            refused: counts.refused,
+            dropped_bytes: counts.dropped_bytes,
             pending_reliable: lanes.pending(true),
             pending_expirable: lanes.pending(false),
             oldest_wait: lanes.oldest().map(|at| lanes.now.since(at)),
             lanes: lanes.count(),
-            ..lanes.stats
+            last_write_wait: health.and_then(|h| h.last_write_wait),
+            max_write_wait: health.and_then(|h| h.max_write_wait),
+            ping_rtt: health.and_then(HealthTracker::ping_rtt),
+            ping_outstanding: health.and_then(HealthTracker::ping_outstanding),
+            max_output_gap: health.and_then(|h| h.max_output_gap),
         }
     }
 

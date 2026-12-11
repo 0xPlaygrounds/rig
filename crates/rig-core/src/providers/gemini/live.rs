@@ -643,7 +643,10 @@ impl GeminiLive {
                 | LiveControl::RemoveDecisionItem(_)
                 | LiveControl::Mute(_)
                 | LiveControl::Update(_)
-                | LiveControl::Describe,
+                | LiveControl::Describe
+                | LiveControl::BackendItem(_)
+                | LiveControl::RunBackend
+                | LiveControl::SetLanguage(_),
             ) => {
                 out.emit(LiveEvent::Refused {
                     command,

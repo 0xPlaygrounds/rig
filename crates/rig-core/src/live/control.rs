@@ -7,6 +7,7 @@ use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::completion::{Reasoning, ServiceTier, ToolDefinition, Verbosity};
@@ -213,6 +214,18 @@ impl<M> Receipts<M> {
             return None;
         }
         self.pending.remove(pos).map(|entry| entry.meta)
+    }
+
+    /// Remove and return the first pending `(CommandId, M)` whose metadata
+    /// satisfies `matches`.
+    pub(crate) fn take_first_matching(
+        &mut self,
+        mut matches: impl FnMut(&M) -> bool,
+    ) -> Option<(CommandId, M)> {
+        let pos = self.pending.iter().position(|entry| matches(&entry.meta))?;
+        self.pending
+            .remove(pos)
+            .map(|entry| (entry.command, entry.meta))
     }
 
     /// Drain all remaining pending command ids in FIFO order (used on fatal
@@ -620,6 +633,255 @@ pub struct SessionPatch {
     pub verbosity: Patch<Verbosity>,
     /// Additional JSON object merged into the `session` update payload.
     pub extra: Option<Value>,
+}
+
+/// Validated BCP-47 language tag (for example `"en"`, `"es"`, `"en-US"`) used
+/// by [`super::LiveControl::SetLanguage`].
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct LanguageTag(String);
+
+impl LanguageTag {
+    /// Validate and construct a BCP-47 language tag (RFC 5646 langtag or
+    /// private-use tag).
+    ///
+    /// # Errors
+    /// Returns [`LiveError::Unsupported`] when `tag` is empty, longer than 35
+    /// characters, or fails RFC 5646 subtag syntax validation.
+    pub fn new(tag: impl Into<String>) -> Result<Self, LiveError> {
+        let raw = tag.into();
+        if is_valid_bcp47(&raw) {
+            Ok(Self(raw))
+        } else {
+            Err(LiveError::Unsupported("invalid BCP-47 language tag"))
+        }
+    }
+
+    /// Underlying language tag string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+fn is_valid_bcp47(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 35 || raw.starts_with('-') || raw.ends_with('-') {
+        return false;
+    }
+    let parts: Vec<&str> = raw.split('-').collect();
+    if parts.iter().any(|p| p.is_empty() || !p.is_ascii()) {
+        return false;
+    }
+    let is_alpha = |s: &str| s.bytes().all(|b| b.is_ascii_alphabetic());
+    let is_alnum = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric());
+    let is_digit = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+
+    let Some((&first, mut rest)) = parts.split_first() else {
+        return false;
+    };
+
+    // Private-use tag: `x` followed by 1+ subtags of 1..=8 alnum.
+    if first.eq_ignore_ascii_case("x") {
+        return !rest.is_empty()
+            && rest
+                .iter()
+                .all(|s| (1..=8).contains(&s.len()) && is_alnum(s));
+    }
+
+    // Primary language subtag: 2..=3 alpha (ISO 639) or 4..=8 alpha.
+    if !(2..=8).contains(&first.len()) || !is_alpha(first) {
+        return false;
+    }
+
+    // Optional extlang: up to 3 subtags of 3 alpha (only when primary is 2..=3).
+    if (2..=3).contains(&first.len()) {
+        let mut extlangs = 0usize;
+        while extlangs < 3
+            && let Some(&sub) = rest.first()
+            && sub.len() == 3
+            && is_alpha(sub)
+        {
+            extlangs = extlangs.saturating_add(1);
+            rest = rest.get(1..).unwrap_or_default();
+        }
+    }
+
+    // Optional script: 4 alpha.
+    if let Some(&sub) = rest.first()
+        && sub.len() == 4
+        && is_alpha(sub)
+    {
+        rest = rest.get(1..).unwrap_or_default();
+    }
+
+    // Optional region: 2 alpha or 3 digits.
+    if let Some(&sub) = rest.first()
+        && ((sub.len() == 2 && is_alpha(sub)) || (sub.len() == 3 && is_digit(sub)))
+    {
+        rest = rest.get(1..).unwrap_or_default();
+    }
+
+    // Optional variants: 5..=8 alnum, or 4 chars starting with digit + 3 alnum.
+    while let Some(&sub) = rest.first() {
+        let is_variant = ((5..=8).contains(&sub.len()) && is_alnum(sub))
+            || (sub.len() == 4
+                && sub.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                && is_alnum(sub));
+        if is_variant {
+            rest = rest.get(1..).unwrap_or_default();
+        } else {
+            break;
+        }
+    }
+
+    // Optional extensions: singleton (1 alnum, != 'x') + 1+ subtags of 2..=8 alnum.
+    let mut seen_singletons = [false; 128];
+    while let Some(&singleton) = rest.first() {
+        if singleton.len() != 1 || singleton.eq_ignore_ascii_case("x") || !is_alnum(singleton) {
+            break;
+        }
+        let key = usize::from(
+            singleton
+                .as_bytes()
+                .first()
+                .copied()
+                .unwrap_or(0)
+                .to_ascii_lowercase(),
+        );
+        if seen_singletons.get(key).copied().unwrap_or(true) {
+            return false;
+        }
+        if let Some(slot) = seen_singletons.get_mut(key) {
+            *slot = true;
+        }
+        rest = rest.get(1..).unwrap_or_default();
+        let mut ext_count = 0usize;
+        while let Some(&sub) = rest.first()
+            && (2..=8).contains(&sub.len())
+            && is_alnum(sub)
+        {
+            ext_count = ext_count.saturating_add(1);
+            rest = rest.get(1..).unwrap_or_default();
+        }
+        if ext_count == 0 {
+            return false;
+        }
+    }
+
+    // Optional trailing private-use: `x` + 1+ subtags of 1..=8 alnum.
+    if let Some(&sub) = rest.first()
+        && sub.eq_ignore_ascii_case("x")
+    {
+        rest = rest.get(1..).unwrap_or_default();
+        if rest.is_empty() {
+            return false;
+        }
+        return rest
+            .iter()
+            .all(|s| (1..=8).contains(&s.len()) && is_alnum(s));
+    }
+
+    rest.is_empty()
+}
+
+impl AsRef<str> for LanguageTag {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for LanguageTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<LanguageTag> for String {
+    fn from(tag: LanguageTag) -> Self {
+        tag.0
+    }
+}
+
+impl TryFrom<String> for LanguageTag {
+    type Error = LiveError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+/// Decoded telephony/transport event received on a live session
+/// ([`super::LiveEvent::Transport`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TransportEvent {
+    /// Outbound or inbound call is ringing (`transport.ringing`).
+    Ringing {
+        /// Provider call identifier, when reported.
+        call_id: Option<String>,
+    },
+    /// Call was answered (`transport.answered`).
+    Answered {
+        /// Provider call identifier, when reported.
+        call_id: Option<String>,
+    },
+    /// DTMF tone received from the remote caller (`transport.dtmf.received`).
+    DtmfReceived {
+        /// DTMF digit (`"0"`–`"9"`, `"*"`, `"#"`, `"A"`–`"D"`).
+        digit: String,
+        /// Tone duration in milliseconds, when reported.
+        duration_ms: Option<u64>,
+    },
+    /// DTMF tone sent toward the remote peer (`transport.dtmf.send`).
+    DtmfSend {
+        /// DTMF digit.
+        digit: String,
+        /// Tone duration in milliseconds, when reported.
+        duration_ms: Option<u64>,
+    },
+    /// Transport-level failure reported by the provider (`transport.failed`).
+    Failed {
+        /// Provider error code, when reported.
+        code: Option<String>,
+        /// Human-readable failure description.
+        message: String,
+    },
+}
+
+/// Decoded Responses backend stream event received inside a live session
+/// (`response.event` -> [`super::LiveEvent::Backend`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum BackendEvent {
+    /// Backend response lifecycle event (`response.created`,
+    /// `response.in_progress`, `response.completed`, `response.failed`,
+    /// `response.incomplete`).
+    Lifecycle {
+        /// Responses event type (for example `"response.completed"`).
+        kind: String,
+        /// Resolved response status string, when reported.
+        status: Option<String>,
+        /// Error description on failure, when reported.
+        error: Option<String>,
+    },
+    /// Incremental text output delta from the backend response.
+    TextDelta(String),
+    /// Incremental reasoning text or summary delta from the backend response.
+    ReasoningDelta(String),
+    /// Completed backend tool call (also emitted as [`super::LiveEvent::ToolCall`]).
+    ToolCall {
+        /// Tool call identifier (`call_id`).
+        call: String,
+        /// Tool name.
+        name: String,
+        /// JSON arguments string.
+        arguments: String,
+    },
+    /// Any other recognized Responses stream event (`kind` + payload).
+    Other {
+        /// Responses event type.
+        kind: String,
+        /// Event payload JSON.
+        payload: Value,
+    },
 }
 
 /// Snapshot of a live session's resolved configuration reported by

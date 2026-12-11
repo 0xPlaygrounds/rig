@@ -431,7 +431,7 @@ impl<F: 'static> Frames<F> {
         loop {
             match std::future::poll_fn(|cx| self.poll_recv(cx)).await {
                 Ok(Recv::Frame(_, frame) | Recv::Datagram(frame)) => return Some(Ok(frame)),
-                Ok(Recv::Lane(..)) => continue,
+                Ok(Recv::Lane(..) | Recv::Pong(_)) => continue,
                 Ok(Recv::Closed(_)) => return None,
                 Err(error) => return Some(Err(error)),
             }
