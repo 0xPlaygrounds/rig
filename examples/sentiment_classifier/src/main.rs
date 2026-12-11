@@ -26,7 +26,7 @@ struct DocumentSentiment {
 async fn main() -> Result<()> {
     let client = OpenAI::from_env()?;
     let extractor =
-        ExtractorBuilder::<DocumentSentiment>::new(client.completion(openai::GPT_4)).build();
+        ExtractorBuilder::<DocumentSentiment>::new(client.completion(openai::GPT_4O)).build();
 
     let sentiment = extractor.extract("I am happy").await?.output;
 

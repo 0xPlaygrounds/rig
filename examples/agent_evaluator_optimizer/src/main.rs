@@ -26,7 +26,7 @@ async fn main() -> Result<(), anyhow::Error> {
     // The OpenAI client, from `OPENAI_API_KEY`.
     let openai_client = OpenAI::from_env()?;
     // One model serves both agents: erase it once, clone the handle.
-    let model = openai_client.completion(openai::GPT_4).erase();
+    let model = openai_client.completion(openai::GPT_4O).erase();
 
     let generator_agent = AgentBuilder::new(model.clone())
         .preamble(

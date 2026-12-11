@@ -20,10 +20,6 @@ pub const API_BASE_URL: &str = "https://api.xiaomimimo.com/v1";
 /// Anthropic-compatible base URL.
 pub const ANTHROPIC_API_BASE_URL: &str = "https://api.xiaomimimo.com/anthropic";
 
-/// `mimo-v2.5`
-pub const MIMO_V2_5: &str = "mimo-v2.5";
-/// `mimo-v2.5-pro`
-pub const MIMO_V2_5_PRO: &str = "mimo-v2.5-pro";
 /// `mimo-v2.6-flash`
 pub const MIMO_V2_6_FLASH: &str = "mimo-v2.6-flash";
 /// `mimo-v2.6-pro`

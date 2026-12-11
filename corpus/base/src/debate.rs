@@ -28,7 +28,7 @@ const MAX_ROUNDS: u32 = 10;
 /// ```toml
 /// [debate]
 /// pro = "openai/gpt-5.1"
-/// con = "anthropic/claude-sonnet-4-5"
+/// con = "anthropic/claude-sonnet-4-6"
 /// rounds = 3
 /// ```
 #[derive(Resource, Clone, Debug, Default, Deserialize)]

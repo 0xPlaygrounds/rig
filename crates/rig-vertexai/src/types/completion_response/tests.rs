@@ -25,7 +25,7 @@ pub(crate) fn replay(
     use rig_core::wire::{Mode, Wire};
     let mut request = CompletionRequest::new("next");
     request.chat_history = vec![rig_core::message::Message::from(choice).into()];
-    let request = crate::completion::GenerateContent::new(crate::completion::GEMINI_2_5_FLASH)
+    let request = crate::completion::GenerateContent::new(crate::completion::GEMINI_3_8_FLASH)
         .encode(request, Mode::Unary)?;
     request
         .contents
@@ -42,7 +42,7 @@ pub(crate) trait Complete {
 impl Complete for vertexai::model::GenerateContentResponse {
     fn complete(self) -> Result<CompletionResponse, ProviderError> {
         let model = Model::new(
-            crate::completion::GenerateContent::new(crate::completion::GEMINI_2_5_FLASH),
+            crate::completion::GenerateContent::new(crate::completion::GEMINI_3_8_FLASH),
             Reply(self),
         );
         futures::executor::block_on(model.call(CompletionRequest::new("hello")))

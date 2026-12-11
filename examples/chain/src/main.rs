@@ -54,7 +54,7 @@ async fn main() -> Result<(), anyhow::Error> {
     }
     let vector_store = InMemoryVectorStore::from_documents(builder.build().await?);
     let index = vector_store.index(embedding_model);
-    let agent = build_dictionary_agent(client.completion(openai::GPT_4));
+    let agent = build_dictionary_agent(client.completion(openai::GPT_4O));
 
     // Retrieve the most relevant definition, fold it into the prompt, then
     // prompt the agent. (The old pipeline ran the lookup "in parallel" with a

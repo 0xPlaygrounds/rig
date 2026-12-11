@@ -14,7 +14,7 @@ use rig_core::test_utils::streaming_conformance::{
     fixtures::drain,
 };
 use rig_vertexai::VertexAi;
-use rig_vertexai::completion::GEMINI_2_5_FLASH;
+use rig_vertexai::completion::GEMINI_3_8_FLASH;
 
 #[derive(Debug)]
 struct ScriptedPredictionService {
@@ -86,7 +86,7 @@ fn driver() -> WireDriver {
                 .build()
                 .map_err(ProviderError::request)?;
             let stream = client
-                .completion(GEMINI_2_5_FLASH)
+                .completion(GEMINI_3_8_FLASH)
                 .stream(CompletionRequest::new("hello"))?;
             Ok(drain(stream).await)
         })
@@ -107,7 +107,7 @@ fn response(
     }
     vertexai::model::GenerateContentResponse::new()
         .set_candidates([candidate])
-        .set_model_version(GEMINI_2_5_FLASH)
+        .set_model_version(GEMINI_3_8_FLASH)
         .set_response_id("resp-1")
 }
 

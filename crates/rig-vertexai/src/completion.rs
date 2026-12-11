@@ -11,10 +11,10 @@
 //!
 //! ```no_run
 //! use rig_core::Model;
-//! use rig_vertexai::{VertexAi, completion::{GEMINI_2_5_FLASH, GenerateContent}};
+//! use rig_vertexai::{VertexAi, completion::{GEMINI_3_8_FLASH, GenerateContent}};
 //!
 //! # async fn example() -> Result<(), rig_vertexai::client::VertexAiClientError> {
-//! let model = VertexAi::from_env()?.completion(GEMINI_2_5_FLASH);
+//! let model = VertexAi::from_env()?.completion(GEMINI_3_8_FLASH);
 //! # let _ = model;
 //! # Ok(())
 //! # }
@@ -35,7 +35,7 @@ use rig_core::providers::gemini::streaming::document::GenerateContentResponse;
 use rig_core::providers::gemini::streaming::{GenerateContentChunk, GenerateContentDecoder};
 use rig_core::wire::{Descriptor, Mode, Wire};
 
-pub use rig_core::providers::gemini::completion::GEMINI_2_5_FLASH;
+pub use rig_core::providers::gemini::completion::GEMINI_3_8_FLASH;
 
 /// The `GenerateContent` endpoint for one model.
 #[derive(Clone, Debug, PartialEq)]
