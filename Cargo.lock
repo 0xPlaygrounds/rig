@@ -10231,9 +10231,11 @@ name = "live_voice"
 version = "0.47.2"
 dependencies = [
  "anyhow",
+ "bytes",
  "cpal",
  "futures",
  "rig",
+ "schemars 1.2.1",
  "serde_json",
  "tokio",
 ]
