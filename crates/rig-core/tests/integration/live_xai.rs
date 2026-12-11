@@ -72,7 +72,7 @@ async fn grok_voice_round_trips_audio_tool_call_language_hint_and_scrubs_observe
             "path": "/v1/realtime",
             "headers": {"authorization": format!("Bearer {secret}")}
         }))
-        .send([json!({"type": "session.created"})])
+        .send([json!({"type": "conversation.created"})])
         .expect(json!({
             "type": "session.update",
             "session": {
@@ -280,13 +280,22 @@ async fn grok_voice_round_trips_audio_tool_call_language_hint_and_scrubs_observe
             .lock()
             .map_err(|_| anyhow::anyhow!("observer lock poisoned"))?;
         ensure!(
+            observed.iter().any(|f| f.contains("session.updated"))
+                && observed
+                    .iter()
+                    .any(|f| f.contains("response.audio_transcript.delta")),
+            "observer must receive non-audio session and transcript frames: {observed:?}"
+        );
+        ensure!(
             observed.iter().all(|f| !f.contains(secret)),
             "observer must never receive xAI credentials"
         );
         ensure!(
-            observed
-                .iter()
-                .all(|f| !f.contains(&audio_100ms_b64) && !f.contains("input_audio_buffer.append")),
+            observed.iter().all(|f| {
+                !f.contains("response.audio.delta")
+                    && !f.contains(&audio_100ms_b64)
+                    && !f.contains("input_audio_buffer.append")
+            }),
             "observer with default observe_audio: false must withhold xAI audio frames"
         );
     }

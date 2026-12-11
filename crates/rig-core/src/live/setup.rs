@@ -86,7 +86,7 @@ fn scrub_setup_value(raw: &str) -> String {
     const MAX_CHARS: usize = 32;
     let lower = raw.to_ascii_lowercase();
     let looks_like_secret = [
-        "sk-", "pk-", "rk-", "bearer ", "aiza", "ghp_", "gho_", "xoxb-", "xoxp-", "eyj",
+        "sk-", "pk-", "rk-", "xai-", "bearer ", "aiza", "ghp_", "gho_", "xoxb-", "xoxp-", "eyj",
     ]
     .iter()
     .any(|prefix| lower.contains(prefix));

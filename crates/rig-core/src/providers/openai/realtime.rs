@@ -99,15 +99,6 @@ pub(crate) enum RealtimeDialect {
 /// The Realtime API's default audio: PCM at 24 kHz, both ways.
 const FORMAT: AudioFormat = AudioFormat::PCM_24K;
 
-const XAI_FORMATS: [AudioFormat; 6] = [
-    AudioFormat::PCM_8K,
-    AudioFormat::PCM_16K,
-    AudioFormat::PCM_24K,
-    AudioFormat::PCM_48K,
-    AudioFormat::G711Mu,
-    AudioFormat::G711A,
-];
-
 fn is_xai_audio_format(format: AudioFormat) -> bool {
     match format {
         AudioFormat::G711Mu | AudioFormat::G711A => true,
@@ -127,11 +118,22 @@ fn encode_audio_format(format: AudioFormat) -> Value {
 }
 
 impl OpenAIConfig {
+    /// Whether this configuration uses the named provider dialect.
+    pub(crate) fn is_dialect(&self, name: &str) -> bool {
+        self.dialect.name == name
+    }
+
     /// The handshake request of a Realtime WebSocket whose query names `value` as `name`.
     fn realtime_ws(&self, name: &str, value: &str) -> Result<Request<NoBody>, EncodeError> {
-        let path = if self.dialect.name == crate::providers::xai::PROVIDER_NAME
-            && !self.base_url.trim_end_matches('/').ends_with("/v1")
-        {
+        let base_has_v1 = url::Url::parse(&self.base_url)
+            .ok()
+            .and_then(|u| {
+                u.path_segments()
+                    .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
+                    .map(|last| last == "v1")
+            })
+            .unwrap_or(false);
+        let path = if self.dialect.name == crate::providers::xai::PROVIDER_NAME && !base_has_v1 {
             "v1/realtime"
         } else {
             "realtime"
@@ -311,13 +313,8 @@ impl<W: LiveWire> Realtime<W> {
     pub(crate) fn with_dialect(mut self, dialect: RealtimeDialect) -> Self {
         self.dialect = dialect;
         if dialect == RealtimeDialect::Xai {
-            let prefix = if W::AUDIO == AudioRoute::Elsewhere {
-                "xaisb"
-            } else {
-                "xai"
-            };
-            self.ids = CommandIds::new(prefix);
-            self.transcription_model = (W::AUDIO != AudioRoute::Elsewhere).then(String::new);
+            self.ids = CommandIds::new("xai");
+            self.transcription_model = Some(String::new());
         }
         self
     }
@@ -351,26 +348,15 @@ impl<W: LiveWire> Realtime<W> {
         });
         let tools: Vec<_> = tools.collect();
         if self.dialect == RealtimeDialect::Xai {
-            // A sideband changes only what its setup holds: the call keeps the rest.
-            if W::AUDIO == AudioRoute::Elsewhere {
-                let instructions = (!setup.instructions.is_empty())
-                    .then(|| json!({"instructions": setup.instructions}));
-                let tools = (!tools.is_empty()).then(|| json!({"tools": tools}));
-                let voice = voice_name.map(|voice| json!({"voice": voice}));
-                let session = merged(json!({}), instructions);
-                return merged(merged(merged(session, tools), voice), setup.extra);
-            }
             let detection = match self.manual {
                 true => Value::Null,
                 false => json!({"type": "server_vad"}),
             };
-            let audio = (W::AUDIO == AudioRoute::Events).then(|| {
-                json!({
-                    "audio": {
-                        "input": {"format": encode_audio_format(self.input_format)},
-                        "output": {"format": encode_audio_format(self.replies.format)},
-                    }
-                })
+            let audio = json!({
+                "audio": {
+                    "input": {"format": encode_audio_format(self.input_format)},
+                    "output": {"format": encode_audio_format(self.replies.format)},
+                }
             });
             let voice = voice_name.map(|voice| json!({"voice": voice}));
             let session = json!({
@@ -378,7 +364,7 @@ impl<W: LiveWire> Realtime<W> {
                 "turn_detection": detection,
                 "tools": tools,
             });
-            return merged(merged(merged(session, voice), audio), setup.extra);
+            return merged(merged(merged(session, voice), Some(audio)), setup.extra);
         }
 
         let voice = voice_name.map(|voice| json!({"output": {"voice": voice}}));
@@ -417,12 +403,17 @@ impl<W: LiveWire> Realtime<W> {
         merged(merged(session, model), setup.extra)
     }
 
+    fn turn_detection_pointer(&self) -> &'static str {
+        match self.dialect {
+            RealtimeDialect::OpenAi => "/audio/input/turn_detection",
+            RealtimeDialect::Xai => "/turn_detection",
+        }
+    }
+
     /// Read from `session`, the setup as it is sent, who ends the turns
     /// and whether the provider cancels a reply the person speaks over.
     fn detects(&mut self, session: &Value) {
-        let detection = session
-            .pointer("/turn_detection")
-            .or_else(|| session.pointer("/audio/input/turn_detection"));
+        let detection = session.pointer(self.turn_detection_pointer());
         let detection = detection.filter(|detection| !detection.is_null());
         self.manual = detection.is_none();
         let kept = Some(&Value::Bool(false));
@@ -454,9 +445,7 @@ impl<W: LiveWire> Realtime<W> {
     /// is read for who ends the turns: an attached socket may change that.
     /// Read turn-detection and transcription state from `session`.
     fn sync_session_flags(&mut self, session: &Value) {
-        if session.pointer("/turn_detection").is_some()
-            || session.pointer("/audio/input/turn_detection").is_some()
-        {
+        if session.pointer(self.turn_detection_pointer()).is_some() {
             self.detects(session);
         }
         if let Some(transcription) = session.pointer("/audio/input/transcription") {
@@ -713,17 +702,9 @@ impl<W: LiveWire> LiveMachine for Realtime<W> {
     fn capabilities(&self) -> LiveCapabilities {
         let (cut, input_formats, output_formats) = match W::AUDIO {
             AudioRoute::Elsewhere => (CutSupport::None, Vec::new(), Vec::new()),
-            AudioRoute::Events => match self.dialect {
-                RealtimeDialect::OpenAi => (CutSupport::Provider, vec![FORMAT], vec![FORMAT]),
-                RealtimeDialect::Xai => (
-                    CutSupport::Provider,
-                    XAI_FORMATS.to_vec(),
-                    XAI_FORMATS.to_vec(),
-                ),
-            },
-            AudioRoute::Track => (
+            AudioRoute::Events | AudioRoute::Track => (
                 CutSupport::Provider,
-                vec![self.replies.format],
+                vec![self.input_format],
                 vec![self.replies.format],
             ),
         };
@@ -804,6 +785,16 @@ fn validate_realtime_setup_for_wire<W: LiveWire>(
                 };
                 return Err(SetupError::new(field, format!("{format:?}"), reason));
             }
+        }
+        if let Some(extra) = &setup.extra
+            && (extra.pointer("/audio/input/format").is_some()
+                || extra.pointer("/audio/output/format").is_some())
+        {
+            return Err(SetupError::new(
+                "extra",
+                "audio.format",
+                "configure WebSocket audio formats with Realtime::with_audio_format(s), not extra",
+            ));
         }
     }
     validate_realtime_setup(setup)
@@ -909,6 +900,9 @@ impl<W: LiveWire> Machine for Realtime<W> {
         );
         match event.kind.as_str() {
             "session.created" => self.configure(out)?,
+            "conversation.created" if self.dialect == RealtimeDialect::Xai => {
+                self.configure(out)?
+            }
             "session.updated" if self.setup.is_none() => {
                 self.set_up(event.event_id.as_option(), event.session, out)?
             }

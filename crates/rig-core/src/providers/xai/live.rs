@@ -31,7 +31,7 @@
 
 use crate::error::EncodeError;
 use crate::http_client::{NoBody, Request};
-use crate::live::{LiveSetup, LiveSideband};
+use crate::live::LiveSetup;
 use crate::providers::openai::OpenAIConfig;
 use crate::providers::openai::realtime::{Realtime, RealtimeDialect};
 
@@ -57,29 +57,22 @@ pub fn new(setup: LiveSetup) -> Realtime {
     Realtime::new(setup).with_dialect(RealtimeDialect::Xai)
 }
 
-/// Build a sideband [`Realtime<LiveSideband>`] machine attached to an existing
-/// xAI Grok Voice session.
-#[must_use]
-pub fn sideband(setup: LiveSetup) -> Realtime<LiveSideband> {
-    Realtime::sideband(setup).with_dialect(RealtimeDialect::Xai)
-}
-
 /// Build the authenticated WebSocket handshake request for an xAI Grok Voice
 /// session (`wss://api.x.ai/v1/realtime?model=...`).
 ///
-/// # Errors
-/// Returns [`EncodeError`] if the base URL cannot form a valid WebSocket URI.
-pub fn socket(config: &OpenAIConfig, model: &str) -> Result<Request<NoBody>, EncodeError> {
-    config.realtime_socket(model)
-}
-
-/// Build the authenticated WebSocket handshake request for an xAI Grok Voice
-/// sideband connection (`wss://api.x.ai/v1/realtime?call_id=...`).
+/// Requires an [`OpenAIConfig`] constructed with [`super::DIALECT`] (custom
+/// base URLs on that config are supported).
 ///
 /// # Errors
-/// Returns [`EncodeError`] if the base URL cannot form a valid WebSocket URI.
-pub fn sideband_socket(config: &OpenAIConfig, call: &str) -> Result<Request<NoBody>, EncodeError> {
-    config.realtime_sideband(call)
+/// Returns [`EncodeError`] if `config` does not use the xAI dialect or if the
+/// base URL cannot form a valid WebSocket URI.
+pub fn socket(config: &OpenAIConfig, model: &str) -> Result<Request<NoBody>, EncodeError> {
+    if !config.is_dialect(super::PROVIDER_NAME) {
+        return Err(EncodeError::request(
+            "xai::live::socket requires an OpenAIConfig configured with xai::DIALECT",
+        ));
+    }
+    config.realtime_socket(model)
 }
 
 #[cfg(test)]
