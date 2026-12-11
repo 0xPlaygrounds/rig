@@ -426,6 +426,63 @@ fn sound_tag_filter_strips_valid_tags_without_buffering_or_merging_words() {
     let over10 = filter_fragment(f10, "ok [loud chuckle] now");
     assert_eq!(over10.text, "ok [loud chuckle] now");
     assert_eq!(over10.other_tags, 1);
+
+    // Adjacent sound tags never merge surrounding words and collapse spaces.
+    assert_eq!(filter_fragment(f31, "Thr[gasp][cough]oat").text, "Thr oat");
+    assert_eq!(
+        filter_fragment(f31, "I said [gasp][cough] yes").text,
+        "I said yes"
+    );
+    // Exact max_len boundary: 31 letters stripped, 32 preserved.
+    let exact_31 = format!("a [{}] b", "x".repeat(31));
+    let over_32 = format!("a [{}] b", "x".repeat(32));
+    assert_eq!(filter_fragment(f31, &exact_31).text, "a b");
+    assert_eq!(filter_fragment(f31, &over_32).text, over_32);
+    // Nested bracket does not drop outer text or scan quadratically.
+    assert_eq!(
+        filter_fragment(f31, "[prefix [gasp] suffix]").text,
+        "[prefix suffix]"
+    );
+}
+
+#[test]
+fn alaw_event_silence_floor_and_pcm16_track_alignment_invariants() {
+    // G.711 A-law silence bytes (0xD5 and 0x55) decode to +-8 and must count as
+    // silent under the codec's default event silence floor.
+    let floor = AudioFormat::G711A.event_silence_floor();
+    assert!(AudioFormat::G711A.is_silent(&[0xD5, 0x55, 0xD5, 0x55], floor));
+    assert!(AudioFormat::G711A.is_silent(
+        &AudioFormat::G711A.silence_bytes(Duration::from_millis(20)),
+        floor
+    ));
+
+    // Odd-length PCM16 pushes must never emit a half-sample or shift phase on overflow.
+    let track = InputTrack::wall_time(
+        AudioFormat::PCM_16K,
+        Duration::from_millis(20),
+        Duration::from_millis(20),
+        true,
+    )
+    .with_capacity_bytes(5); // rounds down to 4 bytes (2 samples)
+    let mut state = InputTrackState::new(track);
+    state.on_ready(Duration::ZERO);
+
+    // Push 1 stray byte -> must NOT emit 1 byte and must NOT inject silence over it.
+    let _ = state.push(Duration::ZERO, Bytes::from_static(&[0x11]));
+    assert_eq!(state.on_tick(Duration::from_millis(20)), None);
+
+    // Push 4 more bytes (total stream: [0x11, 0x22] [0x33, 0x44] [0x55]):
+    // drops whole first sample [0x11, 0x22], retaining [0x33, 0x44, 0x55].
+    let _ = state.push(
+        Duration::from_millis(20),
+        Bytes::from_static(&[0x22, 0x33, 0x44, 0x55]),
+    );
+    let sent = state
+        .on_tick(Duration::from_millis(40))
+        .map(|(chunk, _)| chunk.to_vec());
+    assert_eq!(sent, Some(vec![0x33, 0x44]));
+    // 1 trailing byte [0x55] remains -> still must NOT emit 1 byte.
+    assert_eq!(state.on_tick(Duration::from_millis(60)), None);
 }
 
 #[test]

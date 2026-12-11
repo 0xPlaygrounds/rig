@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
+use super::LiveError;
 use super::audio::AudioFormat;
 
 /// Default age after which queued microphone frames are dropped under
@@ -52,6 +53,10 @@ impl Periodic {
         if self.next_due.is_none() && !self.period.is_zero() {
             self.next_due = Some(now.saturating_add(self.period));
         }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.next_due = None;
     }
 
     pub(crate) const fn deadline(&self) -> Option<Duration> {
@@ -178,6 +183,33 @@ impl InputTrack {
         self.capacity_bytes = capacity_bytes;
         self
     }
+
+    /// Validate that wall-time pacing parameters are representable and cover
+    /// at least one whole sample per tick.
+    pub(crate) fn validate(&self) -> Result<(), LiveError> {
+        if let Pacing::WallTime {
+            tick,
+            max_per_tick,
+            fill_silence,
+        } = self.pacing
+        {
+            if tick.is_zero()
+                || max_per_tick.is_zero()
+                || self.format.bytes_for(tick) == 0
+                || self.format.bytes_for(max_per_tick) == 0
+            {
+                return Err(LiveError::Unsupported(
+                    "wall-time pacing tick and max_per_tick must cover at least one sample",
+                ));
+            }
+            if fill_silence && tick > max_per_tick {
+                return Err(LiveError::Unsupported(
+                    "wall-time silence fill tick cannot exceed max_per_tick",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Result of handing raw microphone bytes to [`InputTrackState::push`].
@@ -228,9 +260,14 @@ impl InputTrackState {
         self.config.format.duration(self.queue.len() as u64)
     }
 
-    /// Arm the wall-time pacer once the session becomes ready.
+    /// Arm the wall-time pacer once the session becomes ready (only when
+    /// silence fill is enabled or audio is already queued).
     pub(crate) fn on_ready(&mut self, now: Duration) {
-        if let Some(pacer) = self.pacer.as_mut() {
+        let should_arm = match self.config.pacing {
+            Pacing::WallTime { fill_silence, .. } => fill_silence || !self.queue.is_empty(),
+            Pacing::AsReceived => false,
+        };
+        if should_arm && let Some(pacer) = self.pacer.as_mut() {
             pacer.arm_if_idle(now);
         }
     }
@@ -278,66 +315,80 @@ impl InputTrackState {
         else {
             return None;
         };
-        let pacer = self.pacer.as_mut()?;
-        if !pacer.poll_fire(now) {
+        if !self.pacer.as_mut()?.poll_fire(now) {
             return None;
         }
         let stale_until = self
             .config
             .stale_after
             .map(|stale| now.saturating_add(stale));
-        if !self.queue.is_empty() {
-            let max_bytes = self
-                .config
-                .format
-                .bytes_for(max_per_tick)
-                .max(self.config.format.bytes_per_sample());
+        let bps = self.config.format.bytes_per_sample();
+        if self.queue.len() >= bps {
+            let max_bytes = self.config.format.bytes_for(max_per_tick).max(bps);
             let take = max_bytes.min(self.queue.len());
-            // Keep sample alignment when draining.
-            let bps = self.config.format.bytes_per_sample();
-            let aligned = take - (take % bps);
-            let count = if aligned > 0 { aligned } else { take };
+            // Send only complete samples so PCM16 byte phase is never shifted.
+            let count = take - (take % bps);
             let mut chunk = Vec::with_capacity(count);
             for byte in self.queue.drain(..count) {
                 chunk.push(byte);
             }
             self.maybe_reset_backlog();
+            if self.queue.len() < bps
+                && !fill_silence
+                && let Some(pacer) = self.pacer.as_mut()
+            {
+                pacer.disarm();
+            }
             return Some((Bytes::from(chunk), stale_until));
+        }
+        // Never inject silence while a partial sample is buffered, or phase shifts.
+        if !self.queue.is_empty() {
+            if !fill_silence && let Some(pacer) = self.pacer.as_mut() {
+                pacer.disarm();
+            }
+            return None;
         }
         if fill_silence {
             let silence = self.config.format.silence_bytes(tick);
             if !silence.is_empty() {
                 return Some((silence, stale_until));
             }
+        } else if let Some(pacer) = self.pacer.as_mut() {
+            pacer.disarm();
         }
         None
     }
 
     fn enqueue_bounded(&mut self, data: &[u8]) {
-        let cap = self.config.capacity_bytes;
+        let bps = self.config.format.bytes_per_sample();
+        let cap = self.config.capacity_bytes - (self.config.capacity_bytes % bps);
         if cap == 0 {
             return;
         }
-        let bps = self.config.format.bytes_per_sample();
-        if data.len() >= cap {
-            self.queue.clear();
-            let drop_bytes = data.len().saturating_sub(cap);
-            let aligned_start = drop_bytes.saturating_add((bps - (drop_bytes % bps)) % bps);
-            let slice = data.get(aligned_start..).unwrap_or(&[]);
-            self.queue.extend(slice.iter().copied());
+        let total = self.queue.len().saturating_add(data.len());
+        if total <= cap {
+            self.queue.extend(data.iter().copied());
             return;
         }
-        let overflow = self
-            .queue
-            .len()
-            .saturating_add(data.len())
-            .saturating_sub(cap);
-        if overflow > 0 {
-            let aligned = overflow.saturating_add((bps - (overflow % bps)) % bps);
-            let drop_count = aligned.min(self.queue.len());
-            self.queue.drain(..drop_count);
+        // Drop the smallest whole number of samples from the oldest end of the
+        // combined stream (`queue ++ data`) so PCM16 byte phase stays intact.
+        let excess = total.saturating_sub(cap);
+        let rem = excess % bps;
+        let drop_total = if rem == 0 {
+            excess
+        } else {
+            excess.saturating_add(bps - rem)
+        };
+        if drop_total <= self.queue.len() {
+            self.queue.drain(..drop_total);
+            self.queue.extend(data.iter().copied());
+        } else {
+            let skip_in_data = drop_total.saturating_sub(self.queue.len());
+            self.queue.clear();
+            if let Some(tail) = data.get(skip_in_data..) {
+                self.queue.extend(tail.iter().copied());
+            }
         }
-        self.queue.extend(data.iter().copied());
     }
 
     fn collect_backlog_reports(&mut self) -> Vec<Duration> {

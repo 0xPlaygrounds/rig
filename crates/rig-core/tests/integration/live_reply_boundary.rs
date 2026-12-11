@@ -250,19 +250,28 @@ async fn cut_on_caption_and_hold_for_backend_and_silence_level() -> Result<()> {
         false,
     )
     .await?;
+    let cut_ended: Vec<_> = cut_events
+        .iter()
+        .filter_map(|e| match e {
+            LiveEvent::ReplyEnded { reply, status, why } => Some((*reply, status.clone(), *why)),
+            _ => None,
+        })
+        .collect();
     ensure!(
-        cut_events.iter().any(|e| matches!(
-            e,
-            LiveEvent::ReplyEnded {
-                reply: 1,
-                status: ReplyStatus::Cut,
-                why: ReplyEndReason::Cut,
-            }
-        )),
-        "cut_on_caption=true must end reply 1 with ReplyEndReason::Cut: {cut_events:?}"
+        cut_ended == vec![(1, ReplyStatus::Cut, ReplyEndReason::Cut)],
+        "cut_on_caption=true must end reply 1 with Cut without leaking trailing speech into reply 2: {cut_ended:?}"
+    );
+    let emitted_audio_chunks = cut_events
+        .iter()
+        .filter(|e| matches!(e, LiveEvent::Audio(_)))
+        .count();
+    ensure!(
+        emitted_audio_chunks == 5,
+        "trailing 5 speech frames after caption cut must be held back, emitted {emitted_audio_chunks}"
     );
 
-    // 2. hold_for_backend=true holds reply open across silence until delegation is answered.
+    // 2. hold_for_backend=true holds reply open across silence until delegation is answered,
+    //    AND clears the hold if sound resumes before the delegation answers!
     let mut backend_frames = Vec::new();
     backend_frames.extend(audio_frames(3, 1200));
     backend_frames.push(json!({
@@ -288,13 +297,13 @@ async fn cut_on_caption_and_hold_for_backend_and_silence_level() -> Result<()> {
         "hold_for_backend=true must hold reply open across 1.5s silence: {held_events:?}"
     );
 
-    // Once the delegation is answered, reply closes with ReplyEndReason::Backend!
+    // Once the delegation is answered while still silent, reply closes with ReplyEndReason::Backend!
     let (released_events, _) = run_boundary_script(
         ReplyBoundary {
             hold_for_backend: true,
             ..ReplyBoundary::default()
         },
-        backend_frames,
+        backend_frames.clone(),
         true,
     )
     .await?;
@@ -310,7 +319,109 @@ async fn cut_on_caption_and_hold_for_backend_and_silence_level() -> Result<()> {
         "answering held delegation must close reply with ReplyEndReason::Backend: {released_events:?}"
     );
 
-    // 3. Custom silence_level(500) treats amplitude 200 as silence.
+    // If sound resumes after silence held the reply, answering the delegation must NOT end mid-speech!
+    let mut resumed_frames = backend_frames;
+    resumed_frames.extend(audio_frames(2, 1200)); // sound resumes!
+    let (resumed_events, _) = run_boundary_script(
+        ReplyBoundary {
+            hold_for_backend: true,
+            ..ReplyBoundary::default()
+        },
+        resumed_frames,
+        true,
+    )
+    .await?;
+    ensure!(
+        !resumed_events
+            .iter()
+            .any(|e| matches!(e, LiveEvent::ReplyEnded { .. })),
+        "resumed sound must clear hold_for_backend so tool result does not end reply mid-speech: {resumed_events:?}"
+    );
+
+    // 3. G.711 A-law idle silence (`0xD5`) does not start a reply and ends an A-law reply cleanly.
+    let alaw_silence =
+        STANDARD.encode(AudioFormat::G711A.silence_bytes(Duration::from_millis(100)));
+    let alaw_speech = STANDARD.encode(vec![
+        0x2A_u8;
+        AudioFormat::G711A.bytes_for(Duration::from_millis(100))
+    ]);
+    let mut alaw_frames = vec![
+        json!({"type": "session.started", "session": {"id": "live_alaw", "model": "gpt-live-1"}}),
+        json!({"type": "session.output_audio.delta", "delta": alaw_silence}),
+        json!({"type": "session.output_audio.delta", "delta": alaw_speech}),
+    ];
+    for _ in 0..10 {
+        alaw_frames.push(json!({"type": "session.output_audio.delta", "delta": alaw_silence}));
+    }
+    alaw_frames.push(json!({"type": "test.boundary_done"}));
+    let alaw_script = Script::new()
+        .expect_open(json!({"upgrade": "websocket", "path": "/v1/live/sessions"}))
+        .expect(json!({"type": "session.start"}))
+        .send(alaw_frames)
+        .expect(json!({"type": "session.close"}))
+        .send([json!({"type": "session.closed", "reason": "done"})])
+        .close(1000, "");
+    let alaw_clock = Clock::new();
+    let alaw_fake = Fake::start(Protocol::GptLive, alaw_script, &alaw_clock).await?;
+    let alaw_sclock = FakeClock(alaw_clock);
+    let alaw_cfg =
+        OpenAIConfig::new("sk-test").with_base_url(format!("{}/v1", alaw_fake.http_url()));
+    let alaw_machine = GptLive::new(setup())
+        .with_input_track(rig_core::live::InputTrack::as_received(AudioFormat::G711A))?
+        .with_raw_events(true);
+    let mut alaw_sess = LinkSession::open(
+        alaw_machine,
+        &Sockets::new(TungsteniteClient::new()),
+        alaw_cfg.live_socket()?,
+    );
+    let mut alaw_events = Vec::new();
+    let mut saw_alaw_done = false;
+    while !saw_alaw_done {
+        let _ =
+            tokio::time::timeout(Duration::from_secs(5), alaw_sess.turn(&alaw_sclock)).await??;
+        while let Some(ev) = alaw_sess.event() {
+            if matches!(ev, LiveEvent::Raw(ref raw) if raw.kind == "test.boundary_done") {
+                saw_alaw_done = true;
+            } else {
+                alaw_events.push(ev);
+            }
+        }
+    }
+    let _ = alaw_sess.control(alaw_sclock.now(), LiveControl::Close)?;
+    loop {
+        let turn =
+            tokio::time::timeout(Duration::from_secs(5), alaw_sess.turn(&alaw_sclock)).await??;
+        while let Some(ev) = alaw_sess.event() {
+            alaw_events.push(ev);
+        }
+        if matches!(turn, ControlFlow::Break(())) {
+            break;
+        }
+    }
+    alaw_sess.close(&alaw_sclock).await?;
+    alaw_fake.finish().await?;
+    ensure!(
+        alaw_events.iter().any(|e| matches!(
+            e,
+            LiveEvent::ReplyEnded {
+                reply: 1,
+                status: ReplyStatus::Completed,
+                why: ReplyEndReason::Silence,
+            }
+        )),
+        "A-law silence must end reply 1 cleanly: {alaw_events:?}"
+    );
+    // Leading silence frame must NOT have been emitted as audio.
+    let alaw_audio_count = alaw_events
+        .iter()
+        .filter(|e| matches!(e, LiveEvent::Audio(_)))
+        .count();
+    ensure!(
+        alaw_audio_count == 11,
+        "expected 1 speech + 10 trailing silence chunks, got {alaw_audio_count}"
+    );
+
+    // 4. Custom silence_level(500) treats amplitude 200 as silence.
     let mut floor_frames = Vec::new();
     floor_frames.extend(audio_frames(5, 1200));
     floor_frames.extend(audio_frames(10, 200)); // amplitude 200 <= 500 -> 1.0s silence!

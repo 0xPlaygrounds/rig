@@ -115,12 +115,13 @@ async fn utterance_closes_on_quiet_tick_without_provider_frame_and_drops_late_ca
     // - CaptionAdmission::Heard { after_end: 4s } drops a caption arriving 5 s after end
     //   and records the drop in LinkObserver (`caption_admission`, `admitted: false`).
     let script = Script::new()
+        .ignore(json!({"type": "session.input_audio.append"}))
         .expect_open(json!({"upgrade": "websocket", "path": "/v1/live/sessions"}))
         .expect(json!({"type": "session.start"}))
         .send([
             json!({"type": "session.started", "session": {"id": "live_q", "model": "gpt-live-1"}}),
-            json!({"type": "session.input_transcript.delta", "delta": "my name is"}),
-            json!({"type": "session.input_transcript.delta", "delta": "Sam Rivera"}),
+            json!({"type": "session.input_transcript.delta", "delta": "caller phrase one"}),
+            json!({"type": "session.input_transcript.delta", "delta": "and two"}),
         ])
         .wait(Duration::from_secs(5))
         .send([json!({"type": "session.input_transcript.delta", "delta": "phantom late echo"})])
@@ -190,13 +191,17 @@ async fn utterance_closes_on_quiet_tick_without_provider_frame_and_drops_late_ca
     }
     ensure!(
         events.contains(&LiveEvent::PersonSaid {
-            text: "my name is Sam Rivera".into(),
+            text: "caller phrase one and two".into(),
             why: UtteranceClose::Quiet,
         }),
         "expected Quiet close at 800ms: {events:?}"
     );
 
-    // Advance to t = 5 s -> fake sends "phantom late echo" 5 s after end (> 4 s grace).
+    // Advance input track position by 5 s (> 4 s `after_end` grace) before the late caption arrives.
+    let five_sec_silence = AudioFormat::PCM_24K.silence_bytes(Duration::from_secs(5));
+    let _ = session.media(sclock.now(), LiveMedia::Audio(five_sec_silence))?;
+
+    // Advance to t = 5 s -> fake sends "phantom late echo" at track_at = 5 s (> 4 s grace).
     clock.advance(Duration::from_millis(4_200));
     let _ = tokio::time::timeout(Duration::from_secs(5), session.turn(&sclock)).await??;
     while let Some(ev) = session.event() {
@@ -473,5 +478,93 @@ async fn utterance_closes_on_deadline_next_speech_substantive_reply_and_session(
             .any(|e| matches!(e, LiveEvent::PersonSaid { .. })),
         "without with_utterances, no PersonSaid should be emitted"
     );
+
+    // 5. Bare Ended with no transcribed words emits NO empty PersonSaid,
+    //    and a late caption arriving inside grace after Quiet re-arms Quiet!
+    let script_edge = Script::new()
+        .expect_open(json!({"upgrade": "websocket", "path": "/v1/live/sessions"}))
+        .expect(json!({"type": "session.start"}))
+        .send([json!({"type": "session.started", "session": {"id": "live_edge", "model": "gpt-live-1"}})])
+        .wait(Duration::from_millis(1_000))
+        .send([json!({"type": "session.input_transcript.delta", "delta": "[secret phrase] late words"})])
+        .expect(json!({"type": "session.close"}))
+        .send([json!({"type": "session.closed", "reason": "done"})])
+        .close(1000, "");
+    let clock_edge = Clock::new();
+    let fake_edge = Fake::start(Protocol::GptLive, script_edge, &clock_edge).await?;
+    let sclock_edge = FakeClock(clock_edge.clone());
+    let obs_edge = Arc::new(DecisionObserver::default());
+    let cfg_edge =
+        OpenAIConfig::new("sk-test").with_base_url(format!("{}/v1", fake_edge.http_url()));
+    let mut sess_edge = LinkSession::open(
+        GptLive::new(setup())
+            .with_utterances(Utterances {
+                admission: CaptionAdmission::Heard {
+                    after_end: Duration::from_secs(4),
+                },
+                quiet: Duration::from_millis(400),
+                ..Utterances::default()
+            })
+            .with_input_transcript_filter(rig_core::live::TranscriptFilter::SoundTags {
+                max_len: 31,
+                report: true,
+            }),
+        &Sockets::new(TungsteniteClient::new()),
+        cfg_edge.live_socket()?,
+    )
+    .with_observer(Arc::clone(&obs_edge) as Arc<dyn LinkObserver>);
+    wait_ready(&mut sess_edge, &sclock_edge).await?;
+    // Bare Started + Ended with zero captions -> Quiet fires at 400ms but emits NO empty PersonSaid!
+    let _ = sess_edge.media(sclock_edge.now(), LiveMedia::Activity(Activity::Started))?;
+    let _ = sess_edge.media(sclock_edge.now(), LiveMedia::Activity(Activity::Ended))?;
+    clock_edge.advance(Duration::from_millis(400));
+    let _ = tokio::time::timeout(Duration::from_secs(5), sess_edge.turn(&sclock_edge)).await??;
+    let mut edge_events = Vec::new();
+    while let Some(ev) = sess_edge.event() {
+        edge_events.push(ev);
+    }
+    ensure!(
+        !edge_events
+            .iter()
+            .any(|e| matches!(e, LiveEvent::PersonSaid { .. })),
+        "bare Ended with no text must not emit empty PersonSaid: {edge_events:?}"
+    );
+
+    // At t = 1000ms (still inside 4s grace since TrackAt == 0), late caption arrives -> re-arms Quiet!
+    clock_edge.advance(Duration::from_millis(600));
+    while !edge_events.iter().any(|e| matches!(e, LiveEvent::Heard(_))) {
+        let _ =
+            tokio::time::timeout(Duration::from_secs(5), sess_edge.turn(&sclock_edge)).await??;
+        while let Some(ev) = sess_edge.event() {
+            edge_events.push(ev);
+        }
+    }
+    // 400ms later (t = 1400ms), Quiet MUST fire for the late caption!
+    clock_edge.advance(Duration::from_millis(400));
+    let _ = tokio::time::timeout(Duration::from_secs(5), sess_edge.turn(&sclock_edge)).await??;
+    while let Some(ev) = sess_edge.event() {
+        edge_events.push(ev);
+    }
+    ensure!(
+        edge_events.contains(&LiveEvent::PersonSaid {
+            text: "late words".into(),
+            why: UtteranceClose::Quiet,
+        }),
+        "late caption inside grace must re-arm Quiet: {edge_events:?}"
+    );
+    // Sound-tag observer note must contain ONLY counts, NEVER the bracketed text!
+    let obs_decisions = obs_edge.snapshot();
+    ensure!(
+        obs_decisions.iter().any(|(kind, detail)| {
+            kind == "sound_tags"
+                && detail.get("removed_sounds").and_then(Value::as_u64) == Some(1)
+                && !detail.to_string().contains("secret phrase")
+        }),
+        "sound_tags observer note must report counts only without transcript text: {obs_decisions:?}"
+    );
+    finish_close(&mut sess_edge, &sclock_edge, &mut edge_events).await?;
+    sess_edge.close(&sclock_edge).await?;
+    fake_edge.finish().await?;
+
     Ok(())
 }

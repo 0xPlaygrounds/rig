@@ -17,8 +17,8 @@ pub enum TranscriptFilter {
         /// Maximum inner character length of a removed tag (typically `31`).
         max_len: usize,
         /// When `true`, emit a privacy-safe [`LinkObservation::Decision`](super::LinkObservation::Decision)
-        /// naming only the removed sound words and the count of other bracket
-        /// tags (never surrounding transcript text).
+        /// carrying only the count of removed sound tags and the count of other
+        /// bracket tags (never any transcript or bracket text).
         report: bool,
     },
 }
@@ -55,68 +55,64 @@ pub fn filter_fragment(filter: TranscriptFilter, fragment: &str) -> FilteredFrag
     let mut removed_sounds = Vec::new();
     let mut other_tags = 0_usize;
     let mut cursor = 0_usize;
+    // Tracks whether a consecutive run of removed sound tags immediately
+    // precedes `cursor`, so `Thr[gasp][cough]oat` becomes `Thr oat` and
+    // `I said [gasp][cough] yes` collapses double spaces cleanly.
+    let mut after_removed_tag = false;
 
-    while let Some(rel_open) = fragment.get(cursor..).and_then(|s| s.find('[')) {
-        let open = cursor.saturating_add(rel_open);
-        if let Some(before) = fragment.get(cursor..open) {
-            out.push_str(before);
+    while let Some(tail) = fragment.get(cursor..) {
+        let Some(rel_delim) = tail.find(['[', ']']) else {
+            push_segment(&mut out, tail, &mut after_removed_tag);
+            break;
+        };
+        let pos = cursor.saturating_add(rel_delim);
+        if let Some(before) = fragment.get(cursor..pos)
+            && !before.is_empty()
+        {
+            push_segment(&mut out, before, &mut after_removed_tag);
         }
-        let after_open = open.saturating_add(1);
-        let Some(rest) = fragment.get(after_open..) else {
-            out.push('[');
-            cursor = fragment.len();
-            break;
-        };
-        let Some(rel_close) = rest.find(']') else {
-            // Unclosed `[` (possibly split across fragments): pass through verbatim.
-            if let Some(tail) = fragment.get(open..) {
-                out.push_str(tail);
-            }
-            cursor = fragment.len();
-            break;
-        };
-        let close = after_open.saturating_add(rel_close);
-        let inner = fragment.get(after_open..close).unwrap_or("");
-
-        // If another `[` sits before this `]`, emit up to that `[` verbatim and retry from it.
-        if let Some(nested) = inner.find('[') {
-            let next_open = after_open.saturating_add(nested);
-            if let Some(chunk) = fragment.get(open..next_open) {
-                out.push_str(chunk);
-            }
-            cursor = next_open;
+        let delim = tail.as_bytes().get(rel_delim).copied();
+        if delim != Some(b'[') {
+            // Stray `]` with no matching `[`: emit verbatim.
+            push_segment(&mut out, "]", &mut after_removed_tag);
+            cursor = pos.saturating_add(1);
             continue;
         }
-
+        let after_open = pos.saturating_add(1);
+        let Some(rest) = fragment.get(after_open..) else {
+            push_segment(&mut out, "[", &mut after_removed_tag);
+            break;
+        };
+        let Some(rel_next) = rest.find(['[', ']']) else {
+            // Unclosed `[` (possibly split across fragments): pass through verbatim.
+            if let Some(unclosed) = fragment.get(pos..) {
+                push_segment(&mut out, unclosed, &mut after_removed_tag);
+            }
+            break;
+        };
+        let next_pos = after_open.saturating_add(rel_next);
+        if rest.as_bytes().get(rel_next).copied() == Some(b'[') {
+            // Nested `[` before `]`: emit `[...` up to the inner `[` in O(1)
+            // per character without re-scanning past `]`.
+            if let Some(chunk) = fragment.get(pos..next_pos) {
+                push_segment(&mut out, chunk, &mut after_removed_tag);
+            }
+            cursor = next_pos;
+            continue;
+        }
+        let inner = fragment.get(after_open..next_pos).unwrap_or("");
+        let after_close = next_pos.saturating_add(1);
         if is_sound_tag(inner, max_len) {
             removed_sounds.push(inner.trim().to_owned());
-            let after_close = close.saturating_add(1);
-            let next_char = fragment.get(after_close..).and_then(|s| s.chars().next());
-            let prev_char = out.chars().next_back();
-            match (prev_char, next_char) {
-                // Two words separated only by the tag must not merge (`Thr[gasp]oat` -> `Thr oat`).
-                (Some(prev), Some(next)) if prev.is_alphabetic() && next.is_alphabetic() => {
-                    out.push(' ');
-                }
-                // Collapse double spaces left around a removed tag (`I said [gasp] yes` -> `I said yes`).
-                (Some(' '), Some(' ')) => {
-                    out.pop();
-                }
-                _ => {}
-            }
+            after_removed_tag = true;
             cursor = after_close;
         } else {
             other_tags = other_tags.saturating_add(1);
-            let after_close = close.saturating_add(1);
-            if let Some(raw_tag) = fragment.get(open..after_close) {
-                out.push_str(raw_tag);
+            if let Some(raw_tag) = fragment.get(pos..after_close) {
+                push_segment(&mut out, raw_tag, &mut after_removed_tag);
             }
             cursor = after_close;
         }
-    }
-
-    if let Some(tail) = fragment.get(cursor..) {
-        out.push_str(tail);
     }
 
     // If sound tags were removed and only whitespace remains, treat as empty.
@@ -131,6 +127,29 @@ pub fn filter_fragment(filter: TranscriptFilter, fragment: &str) -> FilteredFrag
         other_tags,
         has_spoken_words,
     }
+}
+
+fn push_segment(out: &mut String, segment: &str, after_removed_tag: &mut bool) {
+    if segment.is_empty() {
+        return;
+    }
+    if *after_removed_tag {
+        let prev = out.chars().next_back();
+        let next = segment.chars().next();
+        match (prev, next) {
+            // Never merge adjacent words across one or more removed tags (`Thr[gasp][cough]oat` -> `Thr oat`).
+            (Some(p), Some(n)) if p.is_alphabetic() && n.is_alphabetic() => {
+                out.push(' ');
+            }
+            // Collapse whitespace left around removed tags (`I said [gasp] yes` -> `I said yes`).
+            (Some(p), Some(n)) if p.is_whitespace() && n.is_whitespace() => {
+                out.pop();
+            }
+            _ => {}
+        }
+        *after_removed_tag = false;
+    }
+    out.push_str(segment);
 }
 
 fn is_sound_tag(inner: &str, max_len: usize) -> bool {

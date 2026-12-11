@@ -92,14 +92,27 @@ impl AudioFormat {
     /// down to whole samples).
     #[must_use]
     pub fn bytes_for(self, duration: Duration) -> usize {
+        let bps = self.bytes_per_sample();
         let rate = u128::from(self.rate());
         let samples = u128::from(duration.as_secs())
             .saturating_mul(rate)
             .saturating_add(
                 u128::from(duration.subsec_nanos()).saturating_mul(rate) / 1_000_000_000,
             );
-        let bytes = samples.saturating_mul(self.bytes_per_sample() as u128);
-        usize::try_from(bytes).unwrap_or(usize::MAX)
+        let bytes = samples.saturating_mul(bps as u128);
+        let max_aligned = usize::MAX - (usize::MAX % bps);
+        usize::try_from(bytes).map_or(max_aligned, |b| b - (b % bps))
+    }
+
+    /// Default silence floor for event-carried audio in this codec: `0` for
+    /// linear PCM16 and μ-law (`0xFF`/`0x7F` decode to `0`), and `8` for
+    /// G.711 A-law (whose quietest codes `0xD5`/`0x55` decode to `±8`).
+    #[must_use]
+    pub const fn event_silence_floor(self) -> SilenceLevel {
+        match self {
+            Self::Pcm16 { .. } | Self::G711Mu => SilenceLevel::ZERO,
+            Self::G711A => SilenceLevel(8),
+        }
     }
 
     /// Codec-native silence frame covering `duration`.

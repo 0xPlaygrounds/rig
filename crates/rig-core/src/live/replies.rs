@@ -550,7 +550,11 @@ fn contains_token(haystack: &str, needle: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        start = pos.saturating_add(1);
+        let step = haystack
+            .get(pos..)
+            .and_then(|s| s.chars().next())
+            .map_or(1, char::len_utf8);
+        start = pos.saturating_add(step);
     }
     false
 }

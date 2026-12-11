@@ -162,6 +162,9 @@ impl Default for Utterances {
 
 /// Outcome of feeding a caption fragment to [`UtteranceTracker`].
 pub(crate) struct AdmissionOutcome {
+    /// Previously open utterance whose deadline had already elapsed before this
+    /// caption arrived.
+    pub(crate) closed_before: Option<(String, UtteranceClose)>,
     pub(crate) admitted: bool,
     pub(crate) note: serde_json::Value,
 }
@@ -174,10 +177,7 @@ pub(crate) struct UtteranceTracker {
     speaking: bool,
     stopped: bool,
     last_ended_track: Option<TrackAt>,
-    /// Session time of the most recent speech-end mark (retained across utterance
-    /// close so late fragments arriving after `after_end` are still dropped).
-    last_ended_session: Option<Duration>,
-    /// Session time at which the current open utterance's speech-end mark arrived.
+    /// Session time at which the current open utterance's close clock started.
     ended_at_session: Option<Duration>,
     /// Session time of the most recently admitted fragment for the open utterance.
     last_fragment_session: Option<Duration>,
@@ -192,7 +192,6 @@ impl UtteranceTracker {
             speaking: false,
             stopped: false,
             last_ended_track: None,
-            last_ended_session: None,
             ended_at_session: None,
             last_fragment_session: None,
             fragments: Vec::new(),
@@ -200,7 +199,7 @@ impl UtteranceTracker {
     }
 
     /// Exact session-time deadline for closing the open utterance (`Quiet` or
-    /// `Deadline`), or `None` when no end mark is pending.
+    /// `Deadline`), or `None` when no close timer is armed.
     pub(crate) fn next_deadline(&self) -> Option<Duration> {
         let end_at = self.ended_at_session?;
         let quiet_base = self
@@ -212,55 +211,57 @@ impl UtteranceTracker {
     }
 
     /// Apply a caller [`Activity`] mark at session time `now` and input track
-    /// position `track_at`. May close a prior open utterance with
-    /// [`UtteranceClose::NextSpeech`].
+    /// position `track_at`. Settles any already-due boundary first, then may
+    /// close a remaining open utterance with [`UtteranceClose::NextSpeech`].
     pub(crate) fn on_activity(
         &mut self,
         now: Duration,
         track_at: TrackAt,
         activity: Activity,
-    ) -> Option<(String, UtteranceClose)> {
+    ) -> Vec<(String, UtteranceClose)> {
+        let mut closed = Vec::new();
+        if let Some(due) = self.on_tick(now) {
+            closed.push(due);
+        }
         match activity {
             Activity::Started => {
-                let closed = if self.config.close_on_next_speech && self.has_open_utterance() {
-                    self.finish(UtteranceClose::NextSpeech)
-                } else {
-                    None
-                };
+                if self.config.close_on_next_speech
+                    && self.has_open_utterance()
+                    && let Some(prev) = self.finish(UtteranceClose::NextSpeech)
+                {
+                    closed.push(prev);
+                }
                 self.ever_marked = true;
                 self.stopped = false;
                 self.speaking = true;
                 self.last_ended_track = None;
-                self.last_ended_session = None;
                 self.ended_at_session = None;
                 self.last_fragment_session = None;
-                closed
             }
             Activity::Ended => {
                 self.ever_marked = true;
                 self.stopped = false;
                 self.speaking = false;
                 self.last_ended_track = Some(track_at);
-                self.last_ended_session = Some(now);
                 self.ended_at_session = Some(now);
-                None
             }
             Activity::EndedAt(explicit_track) => {
                 self.ever_marked = true;
                 self.stopped = false;
                 self.speaking = false;
                 self.last_ended_track = Some(explicit_track);
-                self.last_ended_session = Some(now);
                 self.ended_at_session = Some(now);
-                None
             }
             Activity::Stopped => {
                 self.stopped = true;
                 self.speaking = false;
-                None
+                if !self.fragments.is_empty() && self.ended_at_session.is_none() {
+                    self.ended_at_session = Some(now);
+                }
             }
-            Activity::Lagging { .. } => None,
+            Activity::Lagging { .. } => {}
         }
+        closed
     }
 
     /// Evaluate caption admission for `text` arriving at session time `now`
@@ -271,6 +272,8 @@ impl UtteranceTracker {
         track_at: TrackAt,
         text: &str,
     ) -> AdmissionOutcome {
+        // Settle any already-due boundary before mutating fragment timestamps.
+        let closed_before = self.on_tick(now);
         let (admitted, reason) = match self.config.admission {
             CaptionAdmission::Every => (true, "every"),
             CaptionAdmission::Heard { after_end } => {
@@ -283,9 +286,6 @@ impl UtteranceTracker {
                 } else if self
                     .last_ended_track
                     .is_some_and(|end| track_at.0 <= end.0.saturating_add(after_end))
-                    && self
-                        .last_ended_session
-                        .is_some_and(|end| now <= end.saturating_add(after_end))
                 {
                     (true, "within_grace")
                 } else {
@@ -297,15 +297,25 @@ impl UtteranceTracker {
             let trimmed = text.trim();
             if !trimmed.is_empty() {
                 self.fragments.push(trimmed.to_owned());
+                self.last_fragment_session = Some(now);
+                // Re-arm quiet/deadline clock when assembling while not speaking
+                // (unmarked mode, after `Stopped`, or a late fragment inside
+                // grace after a prior close).
+                if !self.speaking && self.ended_at_session.is_none() {
+                    self.ended_at_session = Some(now);
+                }
             }
-            self.last_fragment_session = Some(now);
         }
         let note = json!({
             "admitted": admitted,
             "reason": reason,
             "track_ms": u64::try_from(track_at.0.as_millis()).unwrap_or(u64::MAX),
         });
-        AdmissionOutcome { admitted, note }
+        AdmissionOutcome {
+            closed_before,
+            admitted,
+            note,
+        }
     }
 
     /// Advance deadlines at session time `now`, emitting a closed utterance if
@@ -353,6 +363,6 @@ impl UtteranceTracker {
         self.ended_at_session = None;
         self.last_fragment_session = None;
         let joined = self.fragments.drain(..).collect::<Vec<_>>().join(" ");
-        Some((joined, why))
+        (!joined.is_empty()).then_some((joined, why))
     }
 }
