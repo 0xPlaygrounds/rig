@@ -444,7 +444,8 @@ async fn separate_openai_configs_route_voice_and_helper_requests_to_distinct_bas
             200,
             json!({
                 "id": "dec_helper_1",
-                "answers": [{"question_id": "ok", "value": true}]
+                "model": "gpt-6-luna",
+                "answers": [{"type": "predicate", "name": "ok", "probability": 0.95}]
             }),
         );
 
