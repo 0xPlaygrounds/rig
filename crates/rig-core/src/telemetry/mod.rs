@@ -768,5 +768,9 @@ impl SpanCombinator for tracing::Span {
     }
 }
 
+mod request;
+pub(crate) use request::ProviderRequestSpan;
+pub use request::{RequestTelemetry, ResponseTelemetry};
+
 #[cfg(test)]
 mod tests;

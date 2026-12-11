@@ -168,6 +168,37 @@ impl Operation for Decide {
             questions: request.questions.clone(),
         }
     }
+
+    fn clone_request(request: &DecisionRequest) -> Option<DecisionRequest> {
+        Some(request.clone())
+    }
+
+    fn request_telemetry(request: &DecisionRequest) -> crate::telemetry::RequestTelemetry {
+        let count = u64::try_from(request.questions.len()).unwrap_or(u64::MAX);
+        crate::telemetry::RequestTelemetry {
+            operation: "decide",
+            requested_tier: None,
+            question_count: Some(count),
+        }
+    }
+
+    fn response_telemetry(state: &crate::wire::State<Self>) -> crate::telemetry::ResponseTelemetry {
+        let served_tier = state
+            .end
+            .as_ref()
+            .and_then(|end| end.extra.get("service_tier"))
+            .and_then(Value::as_str)
+            .filter(|tier| !tier.is_empty())
+            .map(str::to_owned);
+        let usage = state.end.as_ref().and_then(|end| end.usage.as_ref());
+        crate::telemetry::ResponseTelemetry {
+            served_tier,
+            input_tokens: usage.and_then(|u| u.input_tokens),
+            output_tokens: usage.and_then(|u| u.output_tokens),
+            cache_read_tokens: usage.and_then(|u| u.cached_input_tokens),
+            cache_write_tokens: usage.and_then(|u| u.cache_creation_input_tokens),
+        }
+    }
 }
 
 /// Model-independent input to a [`Decide`] call.

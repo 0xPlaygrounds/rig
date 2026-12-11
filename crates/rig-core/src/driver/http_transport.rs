@@ -15,6 +15,11 @@ use crate::http_client::{self, HttpClientExt, RequestBody};
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use crate::wire::{Body, Encoded, Mode, Wire, WireFrame};
 
+/// Request extension carrying an incremental byte limit on the response body
+/// (both unary and streamed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MaxResponseBytes(pub(crate) usize);
+
 impl<W, H> Transport<W> for H
 where
     W: Wire<Payload = Encoded, Frame = WireFrame>,
@@ -45,6 +50,10 @@ where
                 "a multipart request cannot open a streamed reply",
             ));
         }
+        let max_response_bytes = request
+            .extensions()
+            .get::<MaxResponseBytes>()
+            .map(|limit| limit.0);
         accept_header(&mut request, framing);
         let exchange = HttpExchange {
             framing,
@@ -52,6 +61,7 @@ where
             relaxed_content_type,
             scrub_error_body,
             path: request.uri().path().to_owned(),
+            max_response_bytes,
         };
         let http = self.clone();
         Opening::new(async move { Ok(exchange.exchange(&http, request, streamed).await) })
@@ -65,6 +75,7 @@ struct HttpExchange {
     relaxed_content_type: bool,
     scrub_error_body: bool,
     path: String,
+    max_response_bytes: Option<usize>,
 }
 
 impl HttpExchange {
@@ -126,16 +137,42 @@ impl HttpExchange {
                 body: Some(body),
                 framer,
                 ready: VecDeque::new(),
+                max_bytes: self.max_response_bytes,
+                bytes_read: 0,
             }),
-            None => match http_client::read_all(body).await {
-                Ok(body) => self.whole(&body),
-                Err(error) => {
-                    let error = self.classify_http_error(error, None);
-                    return self.failed(
-                        error,
-                        (!self.scrub_error_body).then_some(request_id).flatten(),
-                    );
+            None => match self.max_response_bytes {
+                Some(limit) => {
+                    let read = http_client::read_bounded(body, limit).await;
+                    if read.truncated {
+                        let failed = self.failed(
+                            ProviderError::TooLarge { limit },
+                            (!self.scrub_error_body).then_some(request_id).flatten(),
+                        );
+                        return if self.scrub_error_body {
+                            failed
+                        } else {
+                            failed.with_http(parts.status, parts.headers)
+                        };
+                    }
+                    if let Some(error) = read.failure {
+                        let error = self.classify_http_error(error, None);
+                        return self.failed(
+                            error,
+                            (!self.scrub_error_body).then_some(request_id).flatten(),
+                        );
+                    }
+                    self.whole(&read.bytes)
                 }
+                None => match http_client::read_all(body).await {
+                    Ok(body) => self.whole(&body),
+                    Err(error) => {
+                        let error = self.classify_http_error(error, None);
+                        return self.failed(
+                            error,
+                            (!self.scrub_error_body).then_some(request_id).flatten(),
+                        );
+                    }
+                },
             },
         };
         opened
@@ -211,6 +248,8 @@ struct Framed {
     body: Option<http_client::BoxedStream>,
     framer: Framer,
     ready: VecDeque<Result<WireFrame, ProviderError>>,
+    max_bytes: Option<usize>,
+    bytes_read: usize,
 }
 
 impl futures::Stream for Framed {
@@ -230,11 +269,21 @@ impl futures::Stream for Framed {
                 return Poll::Ready(None);
             };
             match ready!(body.poll_next_unpin(cx)) {
-                Some(Ok(chunk)) => this.ready.extend(this.framer.push(&chunk).map(|frame| {
-                    frame.map_err(|size| {
-                        ProviderError::Response(format!("the reply sent a frame of {size}"))
-                    })
-                })),
+                Some(Ok(chunk)) => {
+                    this.bytes_read = this.bytes_read.saturating_add(chunk.len());
+                    if let Some(limit) = this.max_bytes
+                        && this.bytes_read > limit
+                    {
+                        this.body = None;
+                        this.ready.clear();
+                        return Poll::Ready(Some(Err(ProviderError::TooLarge { limit })));
+                    }
+                    this.ready.extend(this.framer.push(&chunk).map(|frame| {
+                        frame.map_err(|size| {
+                            ProviderError::Response(format!("the reply sent a frame of {size}"))
+                        })
+                    }));
+                }
                 Some(Err(error)) => {
                     this.ready
                         .push_back(Err(ProviderError::from_transport_error(error)));

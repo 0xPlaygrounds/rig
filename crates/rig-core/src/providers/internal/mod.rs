@@ -87,14 +87,11 @@ pub(crate) fn request_session_id(request: &crate::completion::CompletionRequest)
 }
 
 /// [`trace_json`] under a literal target, for one [`LogTarget`] does not name.
+/// Logs only structural metadata (never raw prompt or reply content).
 macro_rules! trace_json_to {
-    ($target:literal, $label:expr, $value:expr) => {
-        if tracing::enabled!(target: $target, tracing::Level::TRACE)
-            && let Ok(json) = serde_json::to_string_pretty($value)
-        {
-            tracing::trace!(target: $target, "{}: {json}", $label);
-        }
-    };
+    ($target:literal, $label:expr, $value:expr) => {{
+        let _ = ($label, $value);
+    }};
 }
 pub(crate) use trace_json_to;
 

@@ -29,7 +29,7 @@ use crate::link::{
     Boxed, DatagramLink, Downlink, Folded, Lane, Link, LinkMode, Ordered, Outgoing, Protocol, Recv,
     Sole,
 };
-use crate::session::{Input, LinkSession, Machine, Turn, Tx};
+use crate::session::{Input, Machine, Turn, Tx};
 use crate::streaming::{Item, Streamed};
 use crate::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend, WasmCompatSync};
 use crate::wire::document::Reassemble;
@@ -43,9 +43,14 @@ use std::marker::PhantomData;
 mod dyn_model;
 pub(crate) mod http_transport;
 mod local;
+mod policy;
 
 pub use dyn_model::DynModel;
 pub use local::{Local, Step};
+pub use policy::{
+    AcquirePermit, Backoff, Deadline, Fallback, Hedge, Limits, Permit, PermitPool, Permits,
+    PolicyClock, RequestLayer, RequestPlan, Retry, RetryPolicy, StallPolicy, WallClock,
+};
 
 /// An endpoint of one provider: a wire bound to a transport.
 ///
@@ -63,6 +68,11 @@ pub struct Model<W, T = crate::http_client::DynHttpClient> {
     prepared: crate::wire::Prepared,
     /// How long a streamed reply may send no frame before it fails.
     idle_timeout: Option<Duration>,
+    /// Composable request execution plan (permits, deadline, retry, stall,
+    /// hedge, fallback, limits).
+    plan: RequestPlan,
+    /// Monotonic clock driving timers inside [`Self::plan`] and stream stalls.
+    clock: policy::SharedClock,
 }
 
 /// How long a streamed reply may send no frame, from when it was sent to its
@@ -88,6 +98,8 @@ impl<W, T> Model<W, T> {
             transport,
             prepared: crate::wire::Prepared::default(),
             idle_timeout: Some(STREAM_IDLE_TIMEOUT),
+            plan: RequestPlan::default(),
+            clock: policy::SharedClock::default(),
         }
     }
 
@@ -100,6 +112,36 @@ impl<W, T> Model<W, T> {
     pub fn with_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.idle_timeout = timeout;
         self
+    }
+
+    /// Compose a request [`RequestLayer`] ([`Permits`], [`Deadline`],
+    /// [`Retry`], [`StallPolicy`], [`Hedge`], [`Fallback`], or [`Limits`])
+    /// onto this model without changing its type.
+    #[must_use]
+    pub fn layer(mut self, layer: impl RequestLayer) -> Self {
+        layer.apply(&mut self.plan);
+        self
+    }
+
+    /// Apply response [`Limits`] (such as `max_response_bytes`) to this model.
+    #[must_use]
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        limits.apply(&mut self.plan);
+        self
+    }
+
+    /// Replace the [`PolicyClock`] used by request layers and stream stall
+    /// timers (for example with a deterministic test clock).
+    #[must_use]
+    pub fn with_clock(mut self, clock: std::sync::Arc<dyn PolicyClock>) -> Self {
+        self.clock = policy::SharedClock(clock);
+        self
+    }
+
+    /// Read the compiled [`RequestPlan`] attached to this model.
+    #[must_use]
+    pub fn plan(&self) -> &RequestPlan {
+        &self.plan
     }
 }
 
@@ -267,7 +309,7 @@ pub struct Exchange {
 
 impl Exchange {
     /// The exchange of a dial that is not a model call: a socket, a stream
-    /// session. What [`LinkSession::open`] hands an edge.
+    /// session. What [`crate::session::LinkSession::open`] hands an edge.
     pub fn duplex() -> Self {
         let (mode, extensions) = (Mode::Streaming, http::Extensions::new());
         Self { mode, extensions }
@@ -637,24 +679,32 @@ where
         };
         let request = <W::Op as Operation>::prepare(request, &describe)?;
         let provider = describe.name.to_owned();
+        let primary_model = describe.model.unwrap_or_default().to_owned();
+        let request_telemetry = <W::Op as Operation>::request_telemetry(&request);
+        let prepared_request = <W::Op as Operation>::clone_request(&request);
         let mut call = Call::new(&describe, mode);
         let fold = <W::Op as Operation>::fold(&request, &mut call);
         let span = call.span;
+        let mut silent_call = Call::silent(&describe, mode);
+        let placeholder_fold = <W::Op as Operation>::fold(&request, &mut silent_call);
         let payload = self.wire.encode(request, mode)?;
-        let exchange = Exchange {
+        let reading = Box::new(policy::PlannedReading::new(policy::PlanLaunch {
+            wire: self.wire.clone(),
+            transport: self.transport.clone(),
             mode,
-            extensions: sending.extensions,
-        };
-        let opening = self.transport.send(payload, exchange);
-        let wire = self.wire.clone();
-        let make = move |whole: bool| ((!whole).then(|| wire.reassembler()), Some(wire.decoder()));
-        let mut reply = Reply::with(fold, Some(make), None, None);
-        // Only a streamed reply sends as it goes, so only it can stall.
-        match mode {
-            Mode::Streaming => reply.idle = self.idle_timeout.filter(|idle| *idle <= LONGEST_TIMER),
-            Mode::Unary => reply.http = Some(Default::default()),
-        }
-        let reading = Box::new(LinkSession::new(reply, opening));
+            base_extensions: sending.extensions,
+            plan: self.plan.clone(),
+            idle_timeout: self.idle_timeout,
+            clock: self.clock.clone(),
+            prepared: self.prepared.clone(),
+            first_payload: Some(payload),
+            first_state: Some(State::new(fold)),
+            placeholder_state: State::new(placeholder_fold),
+            prepared_request,
+            request_telemetry,
+            provider: provider.clone(),
+            primary_model,
+        }));
         Ok(Streamed::new(reading, span, provider))
     }
 }
@@ -675,9 +725,9 @@ pub(crate) struct Reply<Op: Operation, F, D, R, M = fn(bool) -> (Option<R>, Opti
     pub(crate) decoder: Option<D>,
     pub(crate) reassembler: Option<R>,
     /// What the transport reported, for a unary reply's failure: `None` for a stream.
-    http: Option<(Option<http::StatusCode>, Option<http::HeaderMap>)>,
+    pub(crate) http: Option<(Option<http::StatusCode>, Option<http::HeaderMap>)>,
     /// How long the reply may send no frame, and when the last one came.
-    idle: Option<Duration>,
+    pub(crate) idle: Option<Duration>,
     last_frame: Duration,
     frame: std::marker::PhantomData<fn(F)>,
 }
@@ -685,14 +735,25 @@ pub(crate) struct Reply<Op: Operation, F, D, R, M = fn(bool) -> (Option<R>, Opti
 impl<Op: Operation, F, D, R, M> Reply<Op, F, D, R, M> {
     /// The machine of a streamed reply that is never timed, folding into `fold`.
     fn with(fold: Op::Fold, make: Option<M>, decoder: Option<D>, reassembler: Option<R>) -> Self {
+        Self::with_state(State::new(fold), make, decoder, reassembler, Duration::ZERO)
+    }
+
+    /// Build a reply machine from an existing [`State`] and attempt start time.
+    pub(crate) fn with_state(
+        state: State<Op>,
+        make: Option<M>,
+        decoder: Option<D>,
+        reassembler: Option<R>,
+        started_at: Duration,
+    ) -> Self {
         Self {
-            state: State::new(fold),
+            state,
             make,
             decoder,
             reassembler,
             http: None,
             idle: None,
-            last_frame: Duration::ZERO,
+            last_frame: started_at,
             frame: std::marker::PhantomData,
         }
     }
@@ -747,6 +808,7 @@ where
         let flow = match input {
             Input::Opened(meta) => {
                 state.request_id = meta.request_id;
+                state.status = meta.status.map(|status| status.as_u16());
                 state.route = meta.route.unwrap_or_default();
                 state.document = meta.document;
                 self.http = self.http.take().map(|_| (meta.status, meta.headers));

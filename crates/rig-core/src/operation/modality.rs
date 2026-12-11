@@ -64,12 +64,16 @@ macro_rules! modality_operation {
                     .telemetry
                     .map_or(GenAiOperation::$telemetry, |telemetry| telemetry(call.mode));
                 debug_assert!(!telemetry.is_completion());
-                let span = SpanBuilder::new(
-                    call.wire.name,
-                    call.wire.model.unwrap_or_default(),
-                    telemetry,
-                )
-                .build();
+                let span = if call.is_silent() {
+                    tracing::Span::none()
+                } else {
+                    SpanBuilder::new(
+                        call.wire.name,
+                        call.wire.model.unwrap_or_default(),
+                        telemetry,
+                    )
+                    .build()
+                };
                 call.instrument(span.clone());
                 #[allow(clippy::redundant_closure_call)]
                 let inner = ($seed)(request, &*call);

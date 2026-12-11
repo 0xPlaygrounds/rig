@@ -145,6 +145,12 @@ impl Wire for Decisions {
     fn decoder(&self) -> Self::Decoder {
         DecisionsDecoder
     }
+
+    fn with_model(&self, model: &str) -> Option<Self> {
+        let mut next = self.clone();
+        next.model = model.to_owned();
+        Some(next)
+    }
 }
 
 /// Validate that `base_url` is an absolute HTTP(S) URL and append `/decisions`.

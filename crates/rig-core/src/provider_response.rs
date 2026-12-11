@@ -38,8 +38,10 @@ pub struct ProviderResponseError {
     /// known provider code decides; refusals are never retryable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transient: Option<bool>,
-    /// Whether this error represents a content refusal. Refusals are never
-    /// retryable; refusal content in a successful model answer is separate.
+    /// Whether the decoder marked this error a content refusal.
+    /// [`Self::is_refusal`] also inspects the preserved body for provider
+    /// content-refusal verdicts. Refusal content in a successful model answer
+    /// is separate.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refusal: bool,
     /// The provider and request path the reply answered, when the operation
@@ -127,6 +129,16 @@ impl ProviderResponseError {
         self.failure_class().is_transient()
     }
 
+    /// Whether the provider declined the content, so retrying the same request
+    /// fails the same way: either the decoder marked it via
+    /// [`Self::with_refusal`], or the preserved error body carries a provider
+    /// content-refusal code, OpenRouter `error_type`, Z.AI filter code `1301`
+    /// alongside `contentFilter`, or known refusal wording.
+    pub fn is_refusal(&self) -> bool {
+        self.refusal
+            || serde_json::from_str::<serde_json::Value>(&self.body).is_ok_and(|doc| refused(&doc))
+    }
+
     /// What this reply means, decided in this order: a refusal is
     /// [`FailureClass::Refusal`]; a provider code the one table (`CODES`)
     /// classes as final or an overflow decides whatever the status, as a
@@ -145,7 +157,7 @@ impl ProviderResponseError {
         if let Some(class) = self.scrubbed_class {
             return class;
         }
-        if self.refusal {
+        if self.is_refusal() {
             return FailureClass::Refusal;
         }
         let envelope = self
@@ -323,6 +335,32 @@ const fn outranks_status(class: FailureClass) -> bool {
     matches!(class, FailureClass::Final | FailureClass::ContextOverflow)
 }
 
+/// Provider error codes denoting a content-safety refusal (OpenAI, Azure
+/// OpenAI, Moonshot, Alibaba Model Studio, OpenRouter).
+const REFUSAL_CODES: &[&str] = &[
+    "content_filter",
+    "content_policy_violation",
+    "cyber_policy",
+    "data_inspection_failed",
+    "refusal",
+];
+
+/// Lowercase refusal phrases emitted by providers that omit a dedicated
+/// refusal code (DeepSeek, Anthropic, OpenAI reasoning models).
+const REFUSAL_PHRASES: &[&str] = &[
+    "content exists risk",
+    "output blocked by content filtering policy",
+    "flagged as potentially violating our usage policy",
+];
+
+/// Whether `doc` carries a provider HTTP content-refusal verdict.
+fn refused(doc: &serde_json::Value) -> bool {
+    let has_zai_filter = doc.get("contentFilter").is_some();
+    delivered(doc).is_some_and(|env| {
+        env.is_refusal() || (has_zai_filter && env.code().as_deref() == Some("1301"))
+    })
+}
+
 /// The class [`CODES`] gives `code`, whatever its case.
 pub(crate) fn classify_code(code: &str) -> Option<FailureClass> {
     CODES
@@ -407,6 +445,35 @@ impl<'a> Envelope<'a> {
     /// The class [`CODES`] gives the name.
     fn class(&self) -> Option<FailureClass> {
         self.name.and_then(classify_code)
+    }
+
+    /// Whether the envelope's code, OpenRouter `error_type`, or message text
+    /// denotes a content-policy refusal.
+    fn is_refusal(&self) -> bool {
+        let matches_code = |name: &str| {
+            REFUSAL_CODES
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(name))
+        };
+        if self.name.is_some_and(matches_code) {
+            return true;
+        }
+        let Some(error) = self.error else {
+            return false;
+        };
+        let extra_type = ["/error_type", "/metadata/error_type"]
+            .iter()
+            .find_map(|path| error.pointer(path)?.as_str());
+        if extra_type.is_some_and(matches_code) {
+            return true;
+        }
+        error
+            .as_str()
+            .or_else(|| error.get("message")?.as_str())
+            .is_some_and(|msg| {
+                let lower = msg.to_ascii_lowercase();
+                REFUSAL_PHRASES.iter().any(|phrase| lower.contains(phrase))
+            })
     }
 
     fn http_status(&self) -> Option<u16> {

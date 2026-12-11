@@ -178,6 +178,35 @@ pub trait Operation: Sized + 'static {
         let _ = wire;
         Ok(request)
     }
+
+    /// Clone `request` for a retry, hedge, stall resend, or fallback attempt.
+    /// Operations whose requests are `Clone` return `Some(request.clone())`.
+    fn clone_request(request: &Self::Request) -> Option<Self::Request> {
+        let _ = request;
+        None
+    }
+
+    /// Return a copy of `request` targeting `model` (used by [`Fallback`](crate::driver::Fallback)
+    /// to send the identical request to a fallback model with only the model
+    /// field changed). Returns `None` when the operation's request carries no
+    /// model override field.
+    fn with_model_override(request: &Self::Request, model: &str) -> Option<Self::Request> {
+        let _ = (request, model);
+        None
+    }
+
+    /// Content-free structural telemetry metadata for `request`.
+    fn request_telemetry(request: &Self::Request) -> crate::telemetry::RequestTelemetry {
+        let _ = request;
+        crate::telemetry::RequestTelemetry::default()
+    }
+
+    /// Content-free structural telemetry metadata extracted from `state` once
+    /// an attempt settles.
+    fn response_telemetry(state: &State<Self>) -> crate::telemetry::ResponseTelemetry {
+        let _ = state;
+        crate::telemetry::ResponseTelemetry::default()
+    }
 }
 
 /// What a model keeps from preparing one request for the next
@@ -218,6 +247,7 @@ pub struct Call<'a> {
     /// How the reply arrives.
     pub mode: Mode,
     pub(crate) span: tracing::Span,
+    pub(crate) silent: bool,
 }
 
 impl<'a> Call<'a> {
@@ -227,7 +257,24 @@ impl<'a> Call<'a> {
             wire,
             mode,
             span: tracing::Span::none(),
+            silent: false,
         }
+    }
+
+    /// A silent fold build (no GenAI tracing span emitted), used for secondary
+    /// attempts and pre-commit placeholder state.
+    pub(crate) fn silent(wire: &'a Descriptor<'a>, mode: Mode) -> Self {
+        Self {
+            wire,
+            mode,
+            span: tracing::Span::none(),
+            silent: true,
+        }
+    }
+
+    /// Whether this call suppresses GenAI span creation.
+    pub(crate) fn is_silent(&self) -> bool {
+        self.silent
     }
 
     /// Run the call under `span`: a unary call sends under it and a stream
@@ -303,9 +350,10 @@ pub(crate) mod reply {
         pub(crate) raw: Option<serde_json::Value>,
         /// The response a relayed reply's origin already folded.
         pub(crate) response: Option<Op::Response>,
-        /// What the transport reported: the reply's request id, its whole
-        /// document and its request path.
+        /// What the transport reported: the reply's request id, HTTP status,
+        /// its whole document and its request path.
         pub(crate) request_id: Option<String>,
+        pub(crate) status: Option<u16>,
         pub(crate) document: Option<serde_json::Value>,
         pub(crate) route: String,
         /// What the steps reported for the log, until an item is next asked for.
@@ -382,6 +430,7 @@ pub(crate) mod reply {
                 raw: None,
                 response: None,
                 request_id: None,
+                status: None,
                 document: None,
                 route: String::new(),
                 notes: Vec::new(),
@@ -816,6 +865,14 @@ pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
     /// reply builds the matching one.
     fn reassembler(&self) -> Self::Reassembler {
         Self::Reassembler::default()
+    }
+
+    /// Return a copy of this wire addressing `model`, used by
+    /// [`Fallback`](crate::driver::Fallback) when an operation's request has
+    /// no model override field. Returns `None` by default.
+    fn with_model(&self, model: &str) -> Option<Self> {
+        let _ = model;
+        None
     }
 }
 
