@@ -4,6 +4,8 @@
 
 mod custom_token_store;
 mod decisions_http;
+mod fallback;
+mod layers;
 #[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
 mod live_error_policy;
 #[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
@@ -14,10 +16,14 @@ mod live_observer;
 mod live_receipts;
 mod macro_hygiene;
 mod model_listing_warnings;
+mod observer_scope;
 #[cfg(feature = "kit")]
 mod openai_responses_websocket;
 mod out_of_tree_decoder;
 mod provider_config_base_url_env;
 mod pull_protocol;
+mod response_limit;
+mod stall_resend;
 #[cfg(feature = "tungstenite")]
 mod streaming_conformance_websocket;
+mod telemetry_fields;

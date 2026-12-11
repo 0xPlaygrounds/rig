@@ -466,6 +466,15 @@ pub enum ProviderError {
     /// no frame, such as an event stream's comments, do not count.
     /// Retryable.
     Stalled(std::time::Duration),
+    /// The operation exceeded its configured total deadline (including any
+    /// permit wait, retries, or hedges).
+    TimedOut(std::time::Duration),
+    /// The response body exceeded the configured `max_response_bytes` limit
+    /// and reading stopped before consuming the rest of the reply.
+    TooLarge {
+        /// Configured response size limit in bytes.
+        limit: usize,
+    },
     /// A [`GenerationOptions`](crate::completion::GenerationOptions) field
     /// the wire or model cannot honour, under
     /// [`OnUnsupported::Error`](crate::completion::OnUnsupported::Error).
@@ -645,6 +654,14 @@ impl fmt::Display for ProviderError {
                 "TimeoutError: the streamed reply sent no event for {}s",
                 idle.as_secs_f64()
             ),
+            Self::TimedOut(total) => write!(
+                f,
+                "TimeoutError: the operation exceeded its {}s deadline",
+                total.as_secs_f64()
+            ),
+            Self::TooLarge { limit } => {
+                write!(f, "ResponseError: response exceeded the {limit}-byte limit")
+            }
             Self::UnsupportedOption(option) => write!(f, "RequestError: {option}"),
             Self::Link(error @ (LinkError::Stuck { .. } | LinkError::CloseTimedOut(_))) => {
                 write!(f, "TimeoutError: {error}")
@@ -713,11 +730,12 @@ impl ProviderError {
             Self::Json(_) => ErrorKind::Json,
             Self::Url(_) => ErrorKind::Url,
             Self::Request(_) | Self::UnsupportedOption(_) => ErrorKind::Request,
-            Self::Response(_) | Self::MismatchedDimensions { .. } | Self::Truncated => {
-                ErrorKind::Response
-            }
+            Self::Response(_)
+            | Self::MismatchedDimensions { .. }
+            | Self::Truncated
+            | Self::TooLarge { .. } => ErrorKind::Response,
             Self::Provider(_) => ErrorKind::Provider,
-            Self::Stalled(_) => ErrorKind::Timeout,
+            Self::Stalled(_) | Self::TimedOut(_) => ErrorKind::Timeout,
             Self::Link(LinkError::Stuck { .. } | LinkError::CloseTimedOut(_)) => ErrorKind::Timeout,
             Self::Link(_) => ErrorKind::Request,
             Self::ProviderResponse(_)
@@ -750,7 +768,9 @@ impl ProviderError {
             Self::InvalidAuthentication(_) => FailureClass::Auth,
             Self::Relayed(report) => report.failure_class(),
             Self::Truncated => FailureClass::Transport,
-            Self::Stalled(_) | Self::Link(LinkError::Stuck { .. }) => FailureClass::Timeout,
+            Self::Stalled(_) | Self::TimedOut(_) | Self::Link(LinkError::Stuck { .. }) => {
+                FailureClass::Timeout
+            }
             Self::Provider(message) | Self::Response(message) if says_context_overflow(message) => {
                 FailureClass::ContextOverflow
             }
@@ -874,7 +894,7 @@ impl ProviderError {
                         .http_status
                         .or_else(|| response.status.map(|status| status.as_u16()));
                     report.code = report.code.or_else(|| response.machine_code());
-                    report.refusal |= response.refusal;
+                    report.refusal |= response.is_refusal();
                     report.provider_response = Some(response);
                 }
                 Self::Relayed(report)
@@ -1010,7 +1030,7 @@ impl ErrorReport {
             message: error.to_string(),
             code: from.and_then(ProviderResponseError::machine_code),
             http_status: from.and_then(|response| Some(response.status?.as_u16())),
-            refusal: from.is_some_and(|response| response.refusal),
+            refusal: from.is_some_and(ProviderResponseError::is_refusal),
             source_chain: source_chain(error),
             request_id: from.and_then(|response| response.provider_request_id.clone()),
             provider_response: response,

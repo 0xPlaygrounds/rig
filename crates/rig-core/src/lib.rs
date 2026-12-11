@@ -64,6 +64,7 @@ pub mod live;
 pub mod loaders;
 pub mod markers;
 pub mod model;
+pub use rig_http::observer;
 pub mod operation;
 pub mod prelude;
 pub(crate) mod provider_response;

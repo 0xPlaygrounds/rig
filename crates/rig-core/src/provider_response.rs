@@ -38,8 +38,10 @@ pub struct ProviderResponseError {
     /// known provider code decides; refusals are never retryable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transient: Option<bool>,
-    /// Whether this error represents a content refusal. Refusals are never
-    /// retryable; refusal content in a successful model answer is separate.
+    /// Whether the decoder marked this error a content refusal.
+    /// [`Self::is_refusal`] also inspects the preserved body for provider
+    /// content-refusal verdicts. Refusal content in a successful model answer
+    /// is separate.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refusal: bool,
     /// The provider and request path the reply answered, when the operation
@@ -51,6 +53,51 @@ pub struct ProviderResponseError {
     /// status-only re-classification cannot promote a final 429 to retryable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) scrubbed_class: Option<FailureClass>,
+    /// Pre-parsed `Retry-After` wait preserved when headers and body are
+    /// scrubbed so retry policies can still honor server pacing without
+    /// retaining raw headers or body text (stored in 3 padding bytes so
+    /// `ProviderResponseError` and `LinkSession` do not grow).
+    #[serde(skip)]
+    pub(crate) retry_after_hint: CompactRetryAfter,
+}
+
+/// 3-byte compact representation of `Option<Duration>` that fits inside
+/// `ProviderResponseError`'s existing alignment padding.
+///
+/// - `0` => `None`
+/// - `1..=0xFF_FF_FE` => `Some(Duration::from_millis(raw - 1))` (exact ms up to ~4.66 h)
+/// - `0xFF_FF_FF` => `Some(LONGEST_TIMER)` (capped sentinel for waits > ~4.66 h)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CompactRetryAfter([u8; 3]);
+
+impl CompactRetryAfter {
+    const SENTINEL: u32 = 0x00FF_FFFF;
+
+    pub(crate) fn from_duration(duration: Option<std::time::Duration>) -> Self {
+        let Some(duration) = duration else {
+            return Self([0, 0, 0]);
+        };
+        let encoded = duration
+            .as_millis()
+            .checked_add(1)
+            .and_then(|ms| u32::try_from(ms).ok())
+            .filter(|&v| v < Self::SENTINEL)
+            .unwrap_or(Self::SENTINEL);
+        let [b0, b1, b2, _] = encoded.to_le_bytes();
+        Self([b0, b1, b2])
+    }
+
+    pub(crate) fn to_duration(self) -> Option<std::time::Duration> {
+        let [b0, b1, b2] = self.0;
+        let raw = u32::from_le_bytes([b0, b1, b2, 0]);
+        match raw {
+            0 => None,
+            Self::SENTINEL => Some(crate::driver::LONGEST_TIMER),
+            v => Some(std::time::Duration::from_millis(u64::from(
+                v.saturating_sub(1),
+            ))),
+        }
+    }
 }
 
 impl ProviderResponseError {
@@ -76,6 +123,7 @@ impl ProviderResponseError {
             refusal: false,
             route: None,
             scrubbed_class: None,
+            retry_after_hint: CompactRetryAfter::default(),
         }
     }
 
@@ -127,6 +175,31 @@ impl ProviderResponseError {
         self.failure_class().is_transient()
     }
 
+    /// Whether the provider declined the content, so retrying the same request
+    /// fails the same way: either the decoder marked it via
+    /// [`Self::with_refusal`], the scrubbed class is [`FailureClass::Refusal`],
+    /// the explicit [`Self::code`] is a refusal code, or the preserved error
+    /// body carries a provider content-refusal code, OpenRouter `error_type`,
+    /// Z.AI filter code `1301` alongside `contentFilter`, or known refusal
+    /// wording when no structured non-refusal code already classifies it.
+    pub fn is_refusal(&self) -> bool {
+        if let Some(class) = self.scrubbed_class {
+            return class == FailureClass::Refusal;
+        }
+        if self.refusal {
+            return true;
+        }
+        if let Some(code) = self.code.as_deref() {
+            if is_refusal_code(code) {
+                return true;
+            }
+            if is_non_refusal_code(code) {
+                return false;
+            }
+        }
+        serde_json::from_str::<serde_json::Value>(&self.body).is_ok_and(|doc| refused(&doc))
+    }
+
     /// What this reply means, decided in this order: a refusal is
     /// [`FailureClass::Refusal`]; a provider code the one table (`CODES`)
     /// classes as final or an overflow decides whatever the status, as a
@@ -145,7 +218,7 @@ impl ProviderResponseError {
         if let Some(class) = self.scrubbed_class {
             return class;
         }
-        if self.refusal {
+        if self.is_refusal() {
             return FailureClass::Refusal;
         }
         let envelope = self
@@ -323,6 +396,45 @@ const fn outranks_status(class: FailureClass) -> bool {
     matches!(class, FailureClass::Final | FailureClass::ContextOverflow)
 }
 
+/// Provider error codes denoting a content-safety refusal (OpenAI, Azure
+/// OpenAI, Moonshot, Alibaba Model Studio, OpenRouter).
+const REFUSAL_CODES: &[&str] = &[
+    "content_filter",
+    "content_policy_violation",
+    "cyber_policy",
+    "data_inspection_failed",
+    "refusal",
+];
+
+/// Lowercase refusal phrases emitted by providers that omit a dedicated
+/// refusal code (DeepSeek, Anthropic, OpenAI reasoning models).
+const REFUSAL_PHRASES: &[&str] = &[
+    "content exists risk",
+    "output blocked by content filtering policy",
+    "flagged as potentially violating our usage policy",
+];
+
+fn is_refusal_code(name: &str) -> bool {
+    REFUSAL_CODES
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(name))
+}
+
+/// Known structured codes that rule out free-text refusal phrase heuristics
+/// (everything in [`CODES`] except `invalid_prompt`, which OpenAI reuses for
+/// reasoning-model policy refusals).
+fn is_non_refusal_code(name: &str) -> bool {
+    classify_code(name).is_some() && !name.eq_ignore_ascii_case("invalid_prompt")
+}
+
+/// Whether `doc` carries a provider HTTP content-refusal verdict.
+fn refused(doc: &serde_json::Value) -> bool {
+    let has_zai_filter = doc.get("contentFilter").is_some();
+    delivered(doc).is_some_and(|env| {
+        env.is_refusal() || (has_zai_filter && env.code().as_deref() == Some("1301"))
+    })
+}
+
 /// The class [`CODES`] gives `code`, whatever its case.
 pub(crate) fn classify_code(code: &str) -> Option<FailureClass> {
     CODES
@@ -407,6 +519,35 @@ impl<'a> Envelope<'a> {
     /// The class [`CODES`] gives the name.
     fn class(&self) -> Option<FailureClass> {
         self.name.and_then(classify_code)
+    }
+
+    /// Whether the envelope's code, OpenRouter `error_type`, or message text
+    /// denotes a content-policy refusal.
+    fn is_refusal(&self) -> bool {
+        if let Some(name) = self.name {
+            if is_refusal_code(name) {
+                return true;
+            }
+            if is_non_refusal_code(name) {
+                return false;
+            }
+        }
+        let Some(error) = self.error else {
+            return false;
+        };
+        let extra_type = ["/error_type", "/metadata/error_type"]
+            .iter()
+            .find_map(|path| error.pointer(path)?.as_str());
+        if extra_type.is_some_and(is_refusal_code) {
+            return true;
+        }
+        error
+            .as_str()
+            .or_else(|| error.get("message")?.as_str())
+            .is_some_and(|msg| {
+                let lower = msg.to_ascii_lowercase();
+                REFUSAL_PHRASES.iter().any(|phrase| lower.contains(phrase))
+            })
     }
 
     fn http_status(&self) -> Option<u16> {

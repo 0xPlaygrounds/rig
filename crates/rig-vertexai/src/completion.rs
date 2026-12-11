@@ -211,10 +211,6 @@ impl Transport<GenerateContent> for VertexAi {
                 .await
             {
                 Ok(response) => {
-                    tracing::debug!(
-                        target: "rig_core::vertexai",
-                        "Vertex AI completion response: {response:?}"
-                    );
                     // The reply's REST JSON is the response's `raw`, in both
                     // modes, and the one frame. One that does not transcode
                     // fails the call.

@@ -313,6 +313,19 @@ pub enum ServiceTier {
     Priority,
 }
 
+impl ServiceTier {
+    /// Lower-case wire name for this service tier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Default => "default",
+            Self::Flex => "flex",
+            Self::Priority => "priority",
+        }
+    }
+}
+
 /// How long the answer should be.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

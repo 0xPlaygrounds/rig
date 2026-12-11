@@ -26,6 +26,7 @@
 //! ```
 
 pub mod http_client;
+pub mod observer;
 #[cfg(all(feature = "tokio", not(target_family = "wasm")))]
 #[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
 pub mod runtime;
