@@ -98,8 +98,16 @@ impl Wire for Decisions {
         if request.questions.is_empty() {
             return Err(EncodeError::request("at least one question is required"));
         }
+        let mut seen_names = std::collections::BTreeSet::new();
         for question in &request.questions {
             validate_question(question).map_err(|error| EncodeError::request(error.to_string()))?;
+            if let Some(name) = question.name()
+                && !seen_names.insert(name)
+            {
+                return Err(EncodeError::request(
+                    "question IDs must be nonempty and unique",
+                ));
+            }
         }
         let uri = decisions_uri(&self.provider.base_url)?;
         let mut body = Map::new();
@@ -114,7 +122,17 @@ impl Wire for Decisions {
         if let Some(safety) = request.safety_identifier {
             body.insert("safety_identifier".into(), Value::String(safety));
         }
-        if let Some(Value::Object(extra)) = request.extra {
+        if let Some(extra) = request.extra {
+            let Value::Object(extra) = extra else {
+                return Err(EncodeError::request(
+                    "decisions extra must be a JSON object",
+                ));
+            };
+            if extra.contains_key("questions") {
+                return Err(EncodeError::request(
+                    "decisions extra must not override questions",
+                ));
+            }
             crate::json_utils::deep_merge(&mut body, extra);
         }
         let bytes = serde_json::to_vec(&Value::Object(body))?;
@@ -131,15 +149,24 @@ impl Wire for Decisions {
 
 /// Validate that `base_url` is an absolute HTTP(S) URL and append `/decisions`.
 fn decisions_uri(base_url: &str) -> Result<String, EncodeError> {
-    let trimmed = base_url.trim_end_matches('/');
-    let parsed = url::Url::parse(trimmed)
+    let mut parsed = url::Url::parse(base_url)
         .map_err(|_| EncodeError::request("decisions base URL must be an absolute HTTP(S) URL"))?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
         return Err(EncodeError::request(
             "decisions base URL must be an absolute HTTP(S) URL",
         ));
     }
-    Ok(format!("{trimmed}/decisions"))
+    parsed
+        .path_segments_mut()
+        .map_err(|()| EncodeError::request("decisions base URL cannot be a base"))?
+        .pop_if_empty()
+        .push("decisions");
+    Ok(parsed.into())
 }
 
 fn encode_input(input: DecisionInput) -> Result<Value, EncodeError> {
@@ -213,8 +240,15 @@ fn encode_question(question: Question) -> Result<Value, EncodeError> {
     let mut obj = Map::new();
     match question {
         Question::Predicate {
-            name, instructions, ..
+            name,
+            instructions,
+            criteria,
         } => {
+            if criteria.is_some() {
+                return Err(EncodeError::request(
+                    "OpenAI Decisions predicate questions do not accept criteria",
+                ));
+            }
             obj.insert("type".into(), Value::String("predicate".into()));
             if let Some(name) = name {
                 obj.insert("name".into(), Value::String(name));
@@ -348,16 +382,20 @@ fn decode_answer(index: usize, value: Value) -> Result<Answer, ProviderError> {
             ));
         }
     };
-    if let Some(refusal) = remove_preserving_order(&mut obj, "refusal") {
+    if let Some(refusal) = remove_preserving_order(&mut obj, "refusal").filter(|v| !v.is_null()) {
         let reason = match refusal {
             Value::String(reason) => Some(reason),
-            Value::Null => None,
             Value::Object(ref map) => map
                 .get("reason")
                 .or_else(|| map.get("message"))
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            _ => None,
+            _ => {
+                return Err(decode_error(
+                    &format!("answers[{index}].refusal"),
+                    "expected_string_or_object",
+                ));
+            }
         };
         return Ok(Answer::Refusal { name, reason });
     }
@@ -381,7 +419,7 @@ fn decode_answer(index: usize, value: Value) -> Result<Answer, ProviderError> {
             let probability = required_f64(&obj, "probability", index)?;
             let distribution = remove_preserving_order(&mut obj, "distribution")
                 .filter(|v| !v.is_null())
-                .map(|v| decode_choice_distribution(v, index, true))
+                .map(|v| decode_predicate_distribution(v, index))
                 .transpose()?;
             Ok(Answer::Predicate {
                 name,
@@ -394,10 +432,9 @@ fn decode_answer(index: usize, value: Value) -> Result<Answer, ProviderError> {
                 .ok_or_else(|| decode_error(&format!("answers[{index}].choice"), "missing"))?;
             let choice = decode_choice_value(choice_raw, &format!("answers[{index}].choice"))?;
             let confidence = optional_f64(&obj, "confidence", index)?;
-            let is_bool_choice = matches!(choice, ChoiceValue::Boolean(_));
             let distribution = remove_preserving_order(&mut obj, "distribution")
                 .filter(|v| !v.is_null())
-                .map(|v| decode_choice_distribution(v, index, is_bool_choice))
+                .map(|v| decode_choice_distribution(v, index))
                 .transpose()?;
             Ok(Answer::Choice {
                 name,
@@ -460,10 +497,31 @@ fn decode_choice_value(value: Value, position: &str) -> Result<ChoiceValue, Prov
     }
 }
 
+fn decode_predicate_distribution(
+    value: Value,
+    index: usize,
+) -> Result<BTreeMap<ChoiceValue, f64>, ProviderError> {
+    let raw = decode_choice_distribution(value, index)?;
+    let mut out = BTreeMap::new();
+    for (k, p) in raw {
+        let key = match k {
+            ChoiceValue::String(ref label) if label == "true" => ChoiceValue::Boolean(true),
+            ChoiceValue::String(ref label) if label == "false" => ChoiceValue::Boolean(false),
+            other => other,
+        };
+        if out.insert(key, p).is_some() {
+            return Err(decode_error(
+                &format!("answers[{index}].distribution"),
+                "duplicate_key",
+            ));
+        }
+    }
+    Ok(out)
+}
+
 fn decode_choice_distribution(
     value: Value,
     index: usize,
-    prefer_bool_keys: bool,
 ) -> Result<BTreeMap<ChoiceValue, f64>, ProviderError> {
     let mut out = BTreeMap::new();
     match value {
@@ -472,16 +530,12 @@ fn decode_choice_distribution(
                 let p = v.as_f64().filter(|p| p.is_finite()).ok_or_else(|| {
                     decode_error(&format!("answers[{index}].distribution"), "expected_number")
                 })?;
-                let key = if prefer_bool_keys {
-                    match k.as_str() {
-                        "true" => ChoiceValue::Boolean(true),
-                        "false" => ChoiceValue::Boolean(false),
-                        _ => ChoiceValue::String(k),
-                    }
-                } else {
-                    ChoiceValue::String(k)
-                };
-                out.insert(key, p);
+                if out.insert(ChoiceValue::String(k), p).is_some() {
+                    return Err(decode_error(
+                        &format!("answers[{index}].distribution"),
+                        "duplicate_key",
+                    ));
+                }
             }
             Ok(out)
         }
@@ -515,7 +569,12 @@ fn decode_choice_distribution(
                             "expected_number",
                         )
                     })?;
-                out.insert(key, p);
+                if out.insert(key, p).is_some() {
+                    return Err(decode_error(
+                        &format!("answers[{index}].distribution[{entry_idx}].value"),
+                        "duplicate_key",
+                    ));
+                }
             }
             Ok(out)
         }

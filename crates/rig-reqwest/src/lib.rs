@@ -348,16 +348,16 @@ impl Execute for ReqwestClient {
             Built::Shared(client) | Built::Client(client) => client,
             Built::Failed(error) => return Err(unbuilt(error)),
         };
+        let no_redirects = parts
+            .extensions
+            .get::<rig_http::http_client::NoRedirects>()
+            .is_some();
         #[cfg(not(target_family = "wasm"))]
-        let follow = (matches!(self.0, Built::Shared(_))
-            && parts
-                .extensions
-                .get::<rig_http::http_client::NoRedirects>()
-                .is_none())
-        .then(|| match &payload {
-            Ok(Payload::Bytes(bytes)) => Some(bytes.clone()),
-            _ => None,
-        });
+        let follow =
+            (matches!(self.0, Built::Shared(_)) && !no_redirects).then(|| match &payload {
+                Ok(Payload::Bytes(bytes)) => Some(bytes.clone()),
+                _ => None,
+            });
         let request = client
             .request(parts.method, parts.uri.to_string())
             .headers(parts.headers);
@@ -366,13 +366,20 @@ impl Execute for ReqwestClient {
             Payload::Form(form) => request.multipart(form),
         };
         let request = request.build().map_err(from_reqwest)?;
+        let requested_url = no_redirects.then(|| request.url().clone());
         let client = Arc::clone(client);
         Ok(async move {
             #[cfg(not(target_family = "wasm"))]
             if let Some(body) = follow {
                 return follow_redirects(client, request, body).await;
             }
-            client.execute(request).await.map_err(from_reqwest)
+            let response = client.execute(request).await.map_err(from_reqwest)?;
+            if let Some(expected) = requested_url
+                && response.url() != &expected
+            {
+                return Err(Error::permanent("redirect refused for no-redirect request"));
+            }
+            Ok(response)
         })
     }
 }

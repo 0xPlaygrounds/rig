@@ -49,7 +49,7 @@ pub struct ProviderResponseError {
     pub route: Option<String>,
     /// Pre-classified failure class preserved when `body` was scrubbed so
     /// status-only re-classification cannot promote a final 429 to retryable.
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) scrubbed_class: Option<FailureClass>,
 }
 

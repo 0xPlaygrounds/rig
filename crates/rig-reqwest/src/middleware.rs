@@ -48,15 +48,28 @@ impl Execute for ReqwestMiddlewareClient {
         parts: http::request::Parts,
         payload: Result<Payload>,
     ) -> Result<impl Future<Output = Result<reqwest::Response>> + WasmCompatSend + 'static> {
-        let request = self
-            .0
-            .request(parts.method, parts.uri.to_string())
-            .headers(parts.headers);
+        let no_redirects = parts
+            .extensions
+            .get::<rig_http::http_client::NoRedirects>()
+            .is_some();
+        let uri = parts.uri.to_string();
+        let requested_url = no_redirects
+            .then(|| reqwest::Url::parse(&uri).ok())
+            .flatten();
+        let request = self.0.request(parts.method, uri).headers(parts.headers);
         let request = match payload? {
             Payload::Bytes(bytes) => request.body(bytes),
             Payload::Form(form) => request.multipart(form),
         };
-        Ok(async move { request.send().await.map_err(from_middleware) })
+        Ok(async move {
+            let response = request.send().await.map_err(from_middleware)?;
+            if let Some(expected) = requested_url
+                && response.url() != &expected
+            {
+                return Err(Error::permanent("redirect refused for no-redirect request"));
+            }
+            Ok(response)
+        })
     }
 }
 

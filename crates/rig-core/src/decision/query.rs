@@ -88,7 +88,8 @@ where
                 ));
             }
         }
-        let state_value = serde_json::to_value(state)?;
+        let state_value = serde_json::to_value(state)
+            .map_err(|_| ProviderError::request("failed to serialize decision input"))?;
         let input = match state_value {
             Value::Null => {
                 return Err(ProviderError::request("evaluation state cannot be null"));
@@ -225,8 +226,14 @@ fn take_one(answers: &[Answer]) -> Result<(&Answer, &[Answer]), ProviderError> {
     })
 }
 
-fn decode_choice_value<T: DeserializeOwned>(value: &ChoiceValue) -> Result<T, serde_json::Error> {
-    serde_json::from_value(value.to_json_value())
+fn refused_error() -> ProviderError {
+    ProviderError::Response("question refused".into())
+}
+
+fn decode_choice_value<T: DeserializeOwned>(value: &ChoiceValue) -> Result<T, ProviderError> {
+    serde_json::from_value(value.to_json_value()).map_err(|_| {
+        ProviderError::Response("choice value failed to decode into target type".into())
+    })
 }
 
 /// A yes/no question whose successful answer is [`PredicateAnswer`].
@@ -293,13 +300,7 @@ impl Query for Predicate {
                 },
                 rest,
             )),
-            Answer::Refusal { reason, .. } => Err(ProviderError::Response(format!(
-                "question refused{}",
-                reason
-                    .as_deref()
-                    .map(|r| format!(": {r}"))
-                    .unwrap_or_default()
-            ))),
+            Answer::Refusal { .. } => Err(refused_error()),
             _ => Err(ProviderError::Response(
                 "answer kind differs from question kind".into(),
             )),
@@ -463,13 +464,7 @@ impl<T: Serialize + DeserializeOwned + Ord + WasmCompatSend + WasmCompatSync> Qu
                     rest,
                 ))
             }
-            Answer::Refusal { reason, .. } => Err(ProviderError::Response(format!(
-                "question refused{}",
-                reason
-                    .as_deref()
-                    .map(|r| format!(": {r}"))
-                    .unwrap_or_default()
-            ))),
+            Answer::Refusal { .. } => Err(refused_error()),
             _ => Err(ProviderError::Response(
                 "answer kind differs from question kind".into(),
             )),
@@ -524,10 +519,15 @@ impl<L: Ord> Score<L> {
             }
             let value = i64::try_from(idx)
                 .map_err(|_| ProviderError::request("score level index out of range"))?;
-            parsed.push((
-                level,
-                ScoreLevel::with_description(value, content(description)?),
-            ));
+            let description = match serde_json::to_value(description)? {
+                Value::Null => None,
+                other => Some(content(other)?),
+            };
+            let score_level = match description {
+                Some(desc) => ScoreLevel::with_description(value, desc),
+                None => ScoreLevel::new(value),
+            };
+            parsed.push((level, score_level));
         }
         if !(2..=10).contains(&parsed.len()) {
             return Err(ProviderError::request("score requires 2 to 10 levels"));
@@ -592,13 +592,7 @@ impl<L: Ord + Clone + WasmCompatSend + WasmCompatSync> Query for Score<L> {
                     rest,
                 ))
             }
-            Answer::Refusal { reason, .. } => Err(ProviderError::Response(format!(
-                "question refused{}",
-                reason
-                    .as_deref()
-                    .map(|r| format!(": {r}"))
-                    .unwrap_or_default()
-            ))),
+            Answer::Refusal { .. } => Err(refused_error()),
             _ => Err(ProviderError::Response(
                 "answer kind differs from question kind".into(),
             )),
@@ -643,7 +637,14 @@ impl DynamicScore {
             .map(|(idx, desc)| {
                 let value = i64::try_from(idx)
                     .map_err(|_| ProviderError::request("score level index out of range"))?;
-                Ok(ScoreLevel::with_description(value, content(desc)?))
+                let description = match serde_json::to_value(desc)? {
+                    Value::Null => None,
+                    other => Some(content(other)?),
+                };
+                Ok(match description {
+                    Some(desc) => ScoreLevel::with_description(value, desc),
+                    None => ScoreLevel::new(value),
+                })
             })
             .collect::<Result<Vec<_>, ProviderError>>()?;
         if !(2..=10).contains(&levels.len()) {
@@ -705,13 +706,7 @@ impl Query for DynamicScore {
                     rest,
                 ))
             }
-            Answer::Refusal { reason, .. } => Err(ProviderError::Response(format!(
-                "question refused{}",
-                reason
-                    .as_deref()
-                    .map(|r| format!(": {r}"))
-                    .unwrap_or_default()
-            ))),
+            Answer::Refusal { .. } => Err(refused_error()),
             _ => Err(ProviderError::Response(
                 "answer kind differs from question kind".into(),
             )),

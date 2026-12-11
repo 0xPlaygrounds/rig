@@ -35,14 +35,26 @@ impl Fold<Decide> for DecideFold {
         response
             .provider_request_id
             .clone_from(&reply.provider_request_id);
-        let all_named = !self.questions.is_empty()
-            && self.questions.iter().all(|q| q.name().is_some())
-            && response.answers.len() == self.questions.len()
-            && response.answers.iter().all(|a| a.name().is_some());
+        if response.answers.len() != self.questions.len() {
+            return Err(ProviderError::Response(
+                "response answer count differs from requested questions".into(),
+            ));
+        }
+        let mut requested_names = std::collections::BTreeSet::new();
+        for question in &self.questions {
+            if let Some(name) = question.name()
+                && (name.is_empty() || !requested_names.insert(name))
+            {
+                return Err(ProviderError::Response(
+                    "requested question IDs must be nonempty and unique".into(),
+                ));
+            }
+        }
+        let all_named = !self.questions.is_empty() && requested_names.len() == self.questions.len();
         if all_named {
             let mut by_name: BTreeMap<String, Answer> = BTreeMap::new();
             for answer in response.answers {
-                let Some(name) = answer.name().map(str::to_owned) else {
+                let Some(name) = answer.name().filter(|n| !n.is_empty()).map(str::to_owned) else {
                     return Err(ProviderError::Response(
                         "response question IDs differ from request".into(),
                     ));
@@ -66,54 +78,81 @@ impl Fold<Decide> for DecideFold {
                 ordered.push(answer);
             }
             response.answers = ordered;
+        } else {
+            for (question, answer) in self.questions.iter().zip(&response.answers) {
+                match (question.name(), answer.name()) {
+                    (Some(expected), Some(actual)) if expected != actual => {
+                        return Err(ProviderError::Response(
+                            "response question IDs differ from request".into(),
+                        ));
+                    }
+                    (None, Some(_)) => {
+                        return Err(ProviderError::Response(
+                            "response named an unnamed question".into(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
         }
         for (question, answer) in self.questions.iter().zip(&mut response.answers) {
-            normalize_string_keyed_booleans(question, answer);
+            normalize_string_keyed_booleans(question, answer)?;
+            validate_answer(question, answer)?;
         }
         Ok(response)
     }
 }
 
-fn normalize_string_keyed_booleans(question: &Question, answer: &mut Answer) {
-    let Question::Choice { choices, .. } = question else {
-        return;
+fn resolve_choice_against_question(choices: &[ChoiceOption], value: ChoiceValue) -> ChoiceValue {
+    let ChoiceValue::String(ref label) = value else {
+        return value;
     };
-    let bool_only = !choices.is_empty()
-        && choices
-            .iter()
-            .all(|option| matches!(option.value, ChoiceValue::Boolean(_)));
-    if !bool_only {
-        return;
+    let Ok(flag) = label.parse::<bool>() else {
+        return value;
+    };
+    let declares_bool = choices
+        .iter()
+        .any(|opt| opt.value == ChoiceValue::Boolean(flag));
+    let declares_string = choices
+        .iter()
+        .any(|opt| matches!(&opt.value, ChoiceValue::String(s) if s == label));
+    if declares_bool && !declares_string {
+        ChoiceValue::Boolean(flag)
+    } else {
+        value
     }
+}
+
+fn normalize_string_keyed_booleans(
+    question: &Question,
+    answer: &mut Answer,
+) -> Result<(), ProviderError> {
+    let Question::Choice { choices, .. } = question else {
+        return Ok(());
+    };
     let Answer::Choice {
         choice,
         distribution,
         ..
     } = answer
     else {
-        return;
+        return Ok(());
     };
-    if let ChoiceValue::String(label) = choice
-        && let Ok(flag) = label.parse::<bool>()
-    {
-        *choice = ChoiceValue::Boolean(flag);
-    }
+    let current = std::mem::replace(choice, ChoiceValue::Boolean(false));
+    *choice = resolve_choice_against_question(choices, current);
     if let Some(dist) = distribution {
-        let converted = std::mem::take(dist)
-            .into_iter()
-            .map(|(key, prob)| {
-                let key = match key {
-                    ChoiceValue::String(ref label) => label
-                        .parse::<bool>()
-                        .map(ChoiceValue::Boolean)
-                        .unwrap_or(key),
-                    other => other,
-                };
-                (key, prob)
-            })
-            .collect();
+        let mut converted = BTreeMap::new();
+        for (key, prob) in std::mem::take(dist) {
+            let resolved = resolve_choice_against_question(choices, key);
+            if converted.insert(resolved, prob).is_some() {
+                return Err(ProviderError::Response(
+                    "choice distribution contains duplicate alternatives".into(),
+                ));
+            }
+        }
         *dist = converted;
     }
+    Ok(())
 }
 
 impl Operation for Decide {
@@ -718,11 +757,16 @@ pub fn validate_answer(question: &Question, answer: &Answer) -> Result<(), Provi
                 score,
                 confidence,
                 distribution,
+                legend,
                 ..
             },
         ) => {
-            if !score.is_finite() {
-                return Err(ProviderError::Response("score must be finite".into()));
+            let min_level = levels.iter().map(|l| l.value).min().unwrap_or(0) as f64;
+            let max_level = levels.iter().map(|l| l.value).max().unwrap_or(0) as f64;
+            if !score.is_finite() || *score < min_level || *score > max_level {
+                return Err(ProviderError::Response(
+                    "score is outside the requested rubric".into(),
+                ));
             }
             if let Some(confidence) = confidence {
                 valid_probability(*confidence)?;
@@ -735,6 +779,36 @@ pub fn validate_answer(question: &Question, answer: &Answer) -> Result<(), Provi
                         ));
                     }
                     valid_probability(p)?;
+                }
+            }
+            if let Some(legend) = legend {
+                if legend.len() != levels.len() {
+                    return Err(ProviderError::Response(
+                        "score legend differs from the requested rubric".into(),
+                    ));
+                }
+                for (idx, level) in levels.iter().enumerate() {
+                    let Some(actual) = legend.get(&idx) else {
+                        return Err(ProviderError::Response(
+                            "score legend differs from the requested rubric".into(),
+                        ));
+                    };
+                    let expected = level
+                        .description
+                        .clone()
+                        .unwrap_or_else(|| Value::from(level.value));
+                    if actual != &expected {
+                        return Err(ProviderError::Response(
+                            "score legend differs from the requested rubric".into(),
+                        ));
+                    }
+                }
+                if let Some(distribution) = distribution
+                    && distribution.len() != levels.len()
+                {
+                    return Err(ProviderError::Response(
+                        "score levels differ from the requested rubric".into(),
+                    ));
                 }
             }
             Ok(())

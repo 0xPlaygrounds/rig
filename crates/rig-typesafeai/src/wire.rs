@@ -149,8 +149,8 @@ impl Decoder<Decide> for JevDecoder {
     }
 
     fn decode(&mut self, event: Self::Event, out: Out<'_, Decide>) -> Result<Flow, ProviderError> {
-        let reply: types::Response = serde_json::from_slice(&event)
-            .map_err(|error| ProviderError::Response(format!("jev decode error: {error}")))?;
+        let reply: types::Response =
+            serde_json::from_slice(&event).map_err(scrubbed_jev_json_error)?;
         let raw_answers = decode_unique_answers(reply.answers.get())?;
         let mut answers = Vec::with_capacity(raw_answers.len());
         for (id, answer) in raw_answers {
@@ -238,8 +238,18 @@ impl Wire for JevConfig {
             state,
             questions,
         })?;
-        if let (Value::Object(map), Some(Value::Object(extra))) = (&mut body, request.extra) {
-            rig_core::json_utils::deep_merge(map, extra);
+        if let Some(extra) = request.extra {
+            let Value::Object(extra) = extra else {
+                return Err(EncodeError::request("Jev extra must be a JSON object"));
+            };
+            if extra.contains_key("questions") {
+                return Err(EncodeError::request(
+                    "Jev extra must not override questions",
+                ));
+            }
+            if let Value::Object(map) = &mut body {
+                rig_core::json_utils::deep_merge(map, extra);
+            }
         }
         let mut authorization =
             http::HeaderValue::from_str(&format!("Bearer {}", self.token.expose()))
@@ -292,6 +302,13 @@ fn convert_question(question: Question) -> Result<types::Question, EncodeError> 
             levels,
             ..
         } => {
+            for (idx, level) in levels.iter().enumerate() {
+                if i64::try_from(idx).ok() != Some(level.value) {
+                    return Err(EncodeError::request(
+                        "Jev score levels must be zero-based consecutive indices",
+                    ));
+                }
+            }
             let criteria = levels
                 .into_iter()
                 .map(|level| {
@@ -308,18 +325,79 @@ fn convert_question(question: Question) -> Result<types::Question, EncodeError> 
     }
 }
 
+fn valid_probability(value: f64) -> Result<(), ProviderError> {
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(ProviderError::Response(
+            "probability or confidence is outside [0, 1]".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn rounded_to_hundredths(probabilities: &BTreeMap<String, f64>) -> bool {
+    probabilities.values().all(|value| {
+        let cents = value * 100.0;
+        (cents - cents.round()).abs() <= 1e-9
+    })
+}
+
+fn validate_jev_distribution(probabilities: &BTreeMap<String, f64>) -> Result<(), ProviderError> {
+    for &weight in probabilities.values() {
+        valid_probability(weight)?;
+    }
+    // Recorded Jev responses round probabilities to hundredths independently.
+    let tolerance = if rounded_to_hundredths(probabilities) {
+        (probabilities.len() as f64 * 0.005).min(0.02) + 1e-12
+    } else {
+        1e-3
+    };
+    if (probabilities.values().sum::<f64>() - 1.0).abs() > tolerance {
+        return Err(ProviderError::Response(
+            "probabilities do not sum to one".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn scrubbed_jev_json_error(error: serde_json::Error) -> ProviderError {
+    let category = match error.classify() {
+        serde_json::error::Category::Io => "io",
+        serde_json::error::Category::Syntax => "syntax",
+        serde_json::error::Category::Data => "data",
+        serde_json::error::Category::Eof => "eof",
+    };
+    ProviderError::Response(format!(
+        "jev decode error ({category} at line {} column {})",
+        error.line(),
+        error.column()
+    ))
+}
+
 fn convert_answer(id: String, answer: types::Answer) -> Result<Answer, ProviderError> {
     match answer {
-        types::Answer::Noul { noul } => Ok(Answer::Predicate {
-            name: Some(id),
-            probability: noul,
-            distribution: None,
-        }),
+        types::Answer::Noul { noul } => {
+            valid_probability(noul)?;
+            Ok(Answer::Predicate {
+                name: Some(id),
+                probability: noul,
+                distribution: None,
+            })
+        }
         types::Answer::Choice {
             choice,
             probabilities,
             confidence,
         } => {
+            validate_jev_distribution(&probabilities)?;
+            valid_probability(confidence)?;
+            let selected = probabilities.get(&choice).copied().ok_or_else(|| {
+                ProviderError::Response("selected choice has no probability".into())
+            })?;
+            if probabilities.values().any(|p| *p > selected + 1e-6) {
+                return Err(ProviderError::Response(
+                    "selected choice is not a maximum".into(),
+                ));
+            }
             let distribution = probabilities
                 .into_iter()
                 .map(|(k, p)| (ChoiceValue::String(k), p))
@@ -337,19 +415,53 @@ fn convert_answer(id: String, answer: types::Answer) -> Result<Answer, ProviderE
             legend,
             confidence,
         } => {
-            let mut dist = BTreeMap::new();
-            for (k, p) in probabilities {
-                let idx = k.parse::<i64>().map_err(|_| {
-                    ProviderError::Response(format!("non-integer score probability key: {k}"))
-                })?;
-                dist.insert(idx, p);
+            if probabilities.len() < 2 || !legend.keys().eq(probabilities.keys()) {
+                return Err(ProviderError::Response(
+                    "score levels differ from the requested rubric".into(),
+                ));
             }
+            validate_jev_distribution(&probabilities)?;
+            valid_probability(confidence)?;
+            let count = probabilities.len();
+            let mut dist = BTreeMap::new();
             let mut parsed_legend = BTreeMap::new();
-            for (k, v) in legend {
-                let idx = k.parse::<usize>().map_err(|_| {
-                    ProviderError::Response(format!("non-integer score legend key: {k}"))
-                })?;
-                parsed_legend.insert(idx, v);
+            let mut mean = 0.0_f64;
+            let total = probabilities.values().sum::<f64>();
+            for idx in 0..count {
+                let key = idx.to_string();
+                let Some(&p) = probabilities.get(&key) else {
+                    return Err(ProviderError::Response(
+                        "score levels differ from the requested rubric".into(),
+                    ));
+                };
+                let Some(desc) = legend.get(&key) else {
+                    return Err(ProviderError::Response(
+                        "score levels differ from the requested rubric".into(),
+                    ));
+                };
+                mean += idx as f64 * p;
+                let level = i64::try_from(idx)
+                    .map_err(|_| ProviderError::Response("score level out of range".into()))?;
+                dist.insert(level, p);
+                parsed_legend.insert(idx, desc.clone());
+            }
+            mean /= total;
+            if !score.is_finite() || score < 0.0 || score > (count - 1) as f64 {
+                return Err(ProviderError::Response(
+                    "score is outside the rubric".into(),
+                ));
+            }
+            let weight_error = if rounded_to_hundredths(&probabilities) {
+                (0..count)
+                    .map(|idx| (idx as f64 - mean).abs() * 0.005)
+                    .sum::<f64>()
+            } else {
+                0.0
+            };
+            if (score - mean).abs() > weight_error + 0.005 + 1e-12 {
+                return Err(ProviderError::Response(
+                    "score differs from the probability-weighted mean".into(),
+                ));
             }
             Ok(Answer::Score {
                 name: Some(id),
@@ -388,8 +500,7 @@ fn decode_unique_answers(raw: &str) -> Result<BTreeMap<String, types::Answer>, P
     let mut de = serde_json::Deserializer::from_str(raw);
     let answers = de
         .deserialize_map(UniqueAnswers)
-        .map_err(|error| ProviderError::Response(format!("jev answers decode error: {error}")))?;
-    de.end()
-        .map_err(|error| ProviderError::Response(format!("jev answers decode error: {error}")))?;
+        .map_err(scrubbed_jev_json_error)?;
+    de.end().map_err(scrubbed_jev_json_error)?;
     Ok(answers)
 }

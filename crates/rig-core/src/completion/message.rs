@@ -1110,6 +1110,11 @@ impl Serialize for ImageDetail {
 impl<'de> Deserialize<'de> for ImageDetail {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
+        if raw.trim().is_empty() {
+            return Err(serde::de::Error::custom(
+                "image detail must not be empty or whitespace",
+            ));
+        }
         Ok(match raw.as_str() {
             "low" => Self::Low,
             "high" => Self::High,

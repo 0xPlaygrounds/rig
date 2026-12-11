@@ -248,3 +248,152 @@ fn jev_config_redacts_token_rejects_unknown_fields_and_keeps_openrouter_prefs() 
     ensure!(bad.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn jev_restores_distribution_score_and_mixed_boolean_invariants() -> anyhow::Result<()> {
+    let server = httpmock::MockServer::start_async().await;
+
+    // 1. Unnormalized choice distribution {a: 0.5, b: 0.0} is rejected.
+    let unnorm = server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::POST).path("/unnorm");
+            then.status(200)
+                .header("content-type", "application/json")
+                .json_body(json!({
+                    "model": "jev-latest",
+                    "answers": {
+                        "c": {
+                            "type": "choice",
+                            "choice": "a",
+                            "confidence": 0.5,
+                            "probabilities": {"a": 0.5, "b": 0.0}
+                        }
+                    }
+                }));
+        })
+        .await;
+    let model = JevConfig::new("tok")
+        .with_endpoint(server.url("/unnorm"))
+        .connect(rig_reqwest::ReqwestClient::default())
+        .evaluation();
+    let q = Choice::from_values("pick", ["a".to_owned(), "b".to_owned()])?.named("c")?;
+    ensure!(model.evaluate(&"s", &q).await.is_err());
+    unnorm.assert_async().await;
+
+    // 2. Non-max choice winner is rejected.
+    let nonmax = server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::POST).path("/nonmax");
+            then.status(200)
+                .header("content-type", "application/json")
+                .json_body(json!({
+                    "model": "jev-latest",
+                    "answers": {
+                        "c": {
+                            "type": "choice",
+                            "choice": "a",
+                            "confidence": 0.7,
+                            "probabilities": {"a": 0.3, "b": 0.7}
+                        }
+                    }
+                }));
+        })
+        .await;
+    let model = JevConfig::new("tok")
+        .with_endpoint(server.url("/nonmax"))
+        .connect(rig_reqwest::ReqwestClient::default())
+        .evaluation();
+    ensure!(model.evaluate(&"s", &q).await.is_err());
+    nonmax.assert_async().await;
+
+    // 3. Out-of-rubric score (99 on 0..=1) is rejected.
+    let bad_score = server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::POST).path("/bad_score");
+            then.status(200)
+                .header("content-type", "application/json")
+                .json_body(json!({
+                    "model": "jev-latest",
+                    "answers": {
+                        "s": {
+                            "type": "score",
+                            "score": 99.0,
+                            "confidence": 1.0,
+                            "probabilities": {"0": 0.0, "1": 1.0},
+                            "legend": {"0": "low", "1": "high"}
+                        }
+                    }
+                }));
+        })
+        .await;
+    let model = JevConfig::new("tok")
+        .with_endpoint(server.url("/bad_score"))
+        .connect(rig_reqwest::ReqwestClient::default())
+        .evaluation();
+    let sq = DynamicScore::new("rate", ["low", "high"])?.named("s")?;
+    ensure!(model.evaluate(&"s", &sq).await.is_err());
+    bad_score.assert_async().await;
+
+    // 4. Non-zero-based score levels (10, 20) are rejected at encode time.
+    let raw_req = DecisionRequest::new(
+        "s",
+        vec![Question::score(
+            Some("s".into()),
+            "rate",
+            vec![ScoreLevel::new(10), ScoreLevel::new(20)],
+        )],
+    );
+    ensure!(model.call(raw_req).await.is_err());
+
+    // 5. Mixed [true, "ASK"] choice resolves "true" back to Boolean(true) on Jev.
+    let mixed = server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::POST).path("/mixed");
+            then.status(200)
+                .header("content-type", "application/json")
+                .json_body(json!({
+                    "model": "jev-latest",
+                    "answers": {
+                        "m": {
+                            "type": "choice",
+                            "choice": "true",
+                            "confidence": 0.8,
+                            "probabilities": {"true": 0.8, "ASK": 0.2}
+                        }
+                    }
+                }));
+        })
+        .await;
+    let mixed_model = JevConfig::new("tok")
+        .with_endpoint(server.url("/mixed"))
+        .connect(rig_reqwest::ReqwestClient::default())
+        .evaluation();
+    let mixed_resp = mixed_model
+        .call(DecisionRequest::new(
+            "s",
+            vec![Question::choice(
+                Some("m".into()),
+                "pick",
+                vec![
+                    ChoiceOption::new(ChoiceValue::Boolean(true)),
+                    ChoiceOption::new(ChoiceValue::String("ASK".into())),
+                ],
+            )],
+        ))
+        .await?;
+    mixed.assert_async().await;
+    match mixed_resp.answers.first() {
+        Some(Answer::Choice {
+            choice,
+            distribution: Some(dist),
+            ..
+        }) => {
+            ensure!(*choice == ChoiceValue::Boolean(true));
+            ensure!(dist.get(&ChoiceValue::Boolean(true)) == Some(&0.8));
+            ensure!(dist.get(&ChoiceValue::String("ASK".into())) == Some(&0.2));
+        }
+        other => anyhow::bail!("expected mixed boolean choice: {other:?}"),
+    }
+
+    Ok(())
+}
