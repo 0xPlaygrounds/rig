@@ -32,7 +32,9 @@ pub mod client;
 pub mod completion;
 pub mod embedding;
 pub mod extension;
+pub mod google_tts;
 pub(crate) mod types;
 
 pub use auth::AdcCredentials;
 pub use client::{VertexAi, VertexAiBuilder};
+pub use google_tts::GoogleTts;

@@ -11,19 +11,20 @@ use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use futures::StreamExt;
 use google_cloud_aiplatform_v1::client::PredictionService;
-use rig_core::audio_generation::AudioGenerationRequestBuilder;
+use rig_core::audio_generation::{AudioEncoding, AudioGenerationRequestBuilder};
 use rig_core::completion::CompletionRequest;
+use rig_core::driver::{Model, Signed};
 use rig_core::http_client::{
     BoxedStream, Bytes, HeaderMap, HeaderValue, HttpClientExt, Request, RequestBody, Response,
     StatusCode,
 };
 use rig_core::message::{Audio, AudioMediaType, DocumentSourceKind, Message, UserContent};
-use rig_core::providers::google_tts::GoogleTts;
 use rig_core::streaming::{Item, StreamEvent};
-use rig_vertexai::VertexAi;
 use rig_vertexai::client::VertexAiClientError;
 use rig_vertexai::completion::GEMINI_2_5_FLASH;
 use rig_vertexai::embedding::{GEMINI_EMBEDDING_001, VertexEmbeddingTaskType};
+use rig_vertexai::google_tts::GoogleTts;
+use rig_vertexai::{AdcCredentials, VertexAi};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -389,12 +390,50 @@ async fn vertex_regional_predict_embeddings_and_dimension_guards() -> Result<()>
         ensure!(body.pointer("/parameters/outputDimensionality") == Some(&json!(768)));
     }
 
+    // Float `token_count` (as returned by protobuf JSON Value) must parse cleanly,
+    // and `gemini-embedding-001` must reject batches of > 1 document pre-send.
+    let float_http = MockVertexHttp::new(|_, _| {
+        json_ok(&json!({
+            "predictions": [{
+                "embeddings": {
+                    "values": vec![0.25_f64; 768],
+                    "statistics": {"token_count": 6.0, "truncated": false}
+                }
+            }]
+        }))
+    });
+    let float_client = VertexAi::builder()
+        .with_project("rig-proj")
+        .with_location("us-central1")
+        .with_credentials(creds.credentials())
+        .with_http_client(float_http.clone())
+        .build()?;
+    let float_model = float_client.embedding_with(
+        float_client
+            .predict_embedding(GEMINI_EMBEDDING_001)
+            .with_dimensions(768),
+    );
+    let float_reply = float_model.call(vec!["Single doc".into()]).await?;
+    ensure!(float_reply.usage.input_tokens == Some(6));
+
+    let batch_err = float_model.call(vec!["Doc 1".into(), "Doc 2".into()]).await;
+    ensure!(
+        batch_err.is_err(),
+        "gemini-embedding-001 must reject > 1 document pre-send"
+    );
+    ensure!(
+        float_http.calls().len() == 1,
+        "oversized embedding batch must fail before hitting the wire"
+    );
+
     Ok(())
 }
 
-/// `VertexAi::google_tts` reuses the client's ADC credentials, extra headers,
-/// and HTTP client; combining `with_headers` with `with_prediction_service` is
-/// refused fail-closed at `build()`.
+/// `GoogleTts` supports regional Chirp 3 HD and global Gemini TTS (both via
+/// `VertexAi::google_tts` and `Signed` + `AdcCredentials`), deep-merges
+/// `additional_params`, maps `Aac -> M4A`, rejects `Flac` and empty audio,
+/// and validates `with_headers`/`with_base_url`/`with_http_client` fail-closed
+/// against `with_prediction_service`.
 #[tokio::test]
 async fn vertex_google_tts_and_headers_fail_closed_on_sdk_service() -> Result<()> {
     let wav = b"RIFF\x24\x00\x00\x00WAVEfmt ";
@@ -402,19 +441,98 @@ async fn vertex_google_tts_and_headers_fail_closed_on_sdk_service() -> Result<()
     let http = MockVertexHttp::new(move |_, _| json_ok(&json!({"audioContent": b64})));
     let creds = SentinelCredentials::rotating("tts-adc-tok");
 
+    // 1. Regional Chirp 3 HD + deep-merged audioConfig + Authorization collision check.
+    let mut extra = HeaderMap::new();
+    extra.insert("x-client", HeaderValue::from_static("rig-tts"));
+    extra.insert(
+        http::header::AUTHORIZATION,
+        HeaderValue::from_static("Bearer static-decoy-secret"),
+    );
     let client = VertexAi::builder()
         .with_project("rig-proj")
         .with_location("us-central1")
         .with_credentials(creds.credentials())
+        .with_headers(extra)
         .with_http_client(http.clone())
         .build()?;
     let reply = client
         .google_tts(GoogleTts::regional("us")?.with_language("en-US"))
-        .call(AudioGenerationRequestBuilder::new("Hello.", "en-US-Chirp3-HD-Aoede").build())
+        .call(
+            AudioGenerationRequestBuilder::new("Hello.", "en-US-Chirp3-HD-Aoede")
+                .additional_params(json!({"audioConfig": {"volumeGainDb": 3.0}}))
+                .build(),
+        )
         .await?;
     ensure!(reply.audio == wav);
 
-    // Fail-closed: with_headers + with_prediction_service is rejected at build().
+    // 2. Global Gemini TTS via Signed + AdcCredentials.
+    let signed = Signed::new(http.clone(), AdcCredentials::new(creds.credentials()));
+    let gemini_model = Model::new(
+        GoogleTts::global()
+            .with_language("es-US")
+            .with_model("gemini-2.5-flash-tts"),
+        signed,
+    );
+    let gemini_reply = gemini_model
+        .call(
+            AudioGenerationRequestBuilder::new("Hola.", "Aoede")
+                .format(AudioEncoding::Aac)
+                .instructions("Speak slowly.")
+                .build(),
+        )
+        .await?;
+    ensure!(gemini_reply.audio == wav);
+
+    let calls = http.calls();
+    ensure!(calls.len() == 2);
+    if let Some(first) = calls.first() {
+        ensure!(first.uri == "https://us-texttospeech.googleapis.com/v1/text:synthesize");
+        let auths: Vec<&HeaderValue> = first
+            .headers
+            .get_all(http::header::AUTHORIZATION)
+            .iter()
+            .collect();
+        ensure!(
+            auths.len() == 1,
+            "fresh ADC Authorization must replace decoy without duplicating"
+        );
+        ensure!(
+            auths
+                .first()
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.contains("tts-adc-tok") && !s.contains("decoy"))
+        );
+        let body: Value = serde_json::from_slice(&first.body)?;
+        // deep_merge must preserve audioEncoding alongside caller volumeGainDb.
+        ensure!(body.pointer("/audioConfig/audioEncoding") == Some(&json!("LINEAR16")));
+        ensure!(body.pointer("/audioConfig/volumeGainDb") == Some(&json!(3.0)));
+    }
+    if let Some(second) = calls.get(1) {
+        ensure!(second.uri == "https://texttospeech.googleapis.com/v1/text:synthesize");
+        let body: Value = serde_json::from_slice(&second.body)?;
+        ensure!(body.pointer("/voice/modelName") == Some(&json!("gemini-2.5-flash-tts")));
+        ensure!(body.pointer("/input/prompt") == Some(&json!("Speak slowly.")));
+        ensure!(body.pointer("/audioConfig/audioEncoding") == Some(&json!("M4A")));
+    }
+
+    // 3. Unsupported FLAC encoding and non-loopback http:// fail pre-send.
+    let flac_res = client
+        .google_tts(GoogleTts::global())
+        .call(
+            AudioGenerationRequestBuilder::new("Hi", "en-US-Chirp3-HD-Aoede")
+                .format(AudioEncoding::Flac)
+                .build(),
+        )
+        .await;
+    ensure!(flac_res.is_err());
+    let cleartext_res = client
+        .google_tts(GoogleTts::global().with_base_url("http://remote.example/v1"))
+        .call(AudioGenerationRequestBuilder::new("Hi", "en-US-Chirp3-HD-Aoede").build())
+        .await;
+    ensure!(cleartext_res.is_err());
+    ensure!(http.calls().len() == 2);
+
+    // 4. Fail-closed builder checks with with_prediction_service.
     let service = PredictionService::builder()
         .with_endpoint("http://127.0.0.1:1")
         .with_credentials(creds.credentials())
@@ -425,7 +543,7 @@ async fn vertex_google_tts_and_headers_fail_closed_on_sdk_service() -> Result<()
     let err = VertexAi::builder()
         .with_project("rig-proj")
         .with_location("us-central1")
-        .with_prediction_service(service)
+        .with_prediction_service(service.clone())
         .with_headers(headers)
         .build()
         .err()
@@ -434,6 +552,117 @@ async fn vertex_google_tts_and_headers_fail_closed_on_sdk_service() -> Result<()
         err,
         VertexAiClientError::HeadersUnsupportedOnPredictionService
     ));
+
+    let err_http = VertexAi::builder()
+        .with_project("rig-proj")
+        .with_location("us-central1")
+        .with_prediction_service(service)
+        .with_base_url("https://proxy.example")
+        .build()
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("expected HttpOptionsUnsupportedOnPredictionService"))?;
+    ensure!(matches!(
+        err_http,
+        VertexAiClientError::HttpOptionsUnsupportedOnPredictionService
+    ));
+
+    Ok(())
+}
+
+/// Authority injection, per-destination universe-domain enforcement, and
+/// redacted `Debug` formatting on `VertexAiBuilder` / `VertexAi`.
+#[tokio::test]
+async fn vertex_security_boundaries_resource_validation_universe_and_redacted_debug() -> Result<()>
+{
+    let http = MockVertexHttp::new(|_, _| json_ok(&json!({"audioContent": "UklGRg=="})));
+
+    // 1. Location/project/base_url injection rejected at build time.
+    let creds = SentinelCredentials::rotating("sec-tok");
+    ensure!(matches!(
+        VertexAi::builder()
+            .with_project("rig-proj")
+            .with_location("evil.example/x?")
+            .with_credentials(creds.credentials())
+            .build(),
+        Err(VertexAiClientError::InvalidResourceIdentifier { field: "location" })
+    ));
+    ensure!(matches!(
+        VertexAi::builder()
+            .with_project("proj/../../other")
+            .with_location("us-central1")
+            .with_credentials(creds.credentials())
+            .build(),
+        Err(VertexAiClientError::InvalidResourceIdentifier { field: "project" })
+    ));
+    ensure!(matches!(
+        VertexAi::builder()
+            .with_project("rig-proj")
+            .with_location("us-central1")
+            .with_credentials(creds.credentials())
+            .with_base_url("http://remote.example")
+            .build(),
+        Err(VertexAiClientError::InvalidBaseUrl)
+    ));
+
+    // 2. Per-request model override injection fails closed before signing.
+    let clean_client = VertexAi::builder()
+        .with_project("rig-proj")
+        .with_location("us-central1")
+        .with_credentials(creds.credentials())
+        .with_http_client(http.clone())
+        .build()?;
+    let bad_model_res = clean_client
+        .completion("gemini?injected=1")
+        .call(CompletionRequest::new("hi"))
+        .await;
+    ensure!(bad_model_res.is_err());
+    ensure!(http.calls().is_empty());
+
+    // 3. Per-destination universe check: custom Vertex base_url does NOT bypass
+    //    universe check when signing GoogleTts targeting public googleapis.com!
+    let wrong_universe =
+        SentinelCredentials::rotating("wrong-uni-tok").with_universe_domain("other.invalid");
+    let proxy_client = VertexAi::builder()
+        .with_project("rig-proj")
+        .with_location("us-central1")
+        .with_credentials(wrong_universe.credentials())
+        .with_base_url("https://proxy.example")
+        .with_http_client(http.clone())
+        .build()?;
+    let tts_err = proxy_client
+        .google_tts(GoogleTts::global())
+        .call(AudioGenerationRequestBuilder::new("Hello.", "en-US-Chirp3-HD-Aoede").build())
+        .await;
+    ensure!(
+        tts_err.is_err(),
+        "GoogleTts targeting googleapis.com must still fail closed on universe mismatch"
+    );
+    ensure!(http.calls().is_empty());
+    ensure!(
+        wrong_universe.issued() == 0,
+        "no token may be minted on universe mismatch"
+    );
+
+    // 4. Redacted Debug on VertexAiBuilder and VertexAi never prints header values.
+    let secret_header = "super-secret-gateway-key-98765";
+    let mut secret_headers = HeaderMap::new();
+    secret_headers.insert("x-gateway-key", HeaderValue::from_static(secret_header));
+    let builder = VertexAi::builder()
+        .with_project("rig-proj")
+        .with_location("us-central1")
+        .with_credentials(creds.credentials())
+        .with_headers(secret_headers);
+    let builder_dbg = format!("{builder:?}");
+    ensure!(
+        !builder_dbg.contains(secret_header),
+        "VertexAiBuilder Debug leaked header value: {builder_dbg}"
+    );
+    let client = builder.build()?;
+    let client_dbg = format!("{client:?}");
+    ensure!(
+        !client_dbg.contains(secret_header),
+        "VertexAi Debug leaked header value: {client_dbg}"
+    );
 
     Ok(())
 }

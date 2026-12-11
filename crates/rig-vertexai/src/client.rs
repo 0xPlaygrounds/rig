@@ -10,12 +10,16 @@ use crate::anthropic::RawPredict;
 use crate::auth::{build_credentials, resolve_headers};
 use crate::completion::GenerateContent;
 use crate::embedding::PredictEmbedding;
+use crate::google_tts::GoogleTts;
+use futures::StreamExt;
 use rig_core::Model;
 use rig_core::driver::{Exchange, Opening, Transport};
 use rig_core::error::ProviderError;
 use rig_core::http_client::{DynHttpClient, HeaderMap, HttpClientExt};
-use rig_core::providers::google_tts::GoogleTts;
-use rig_core::wire::{Encoded, Wire, WireFrame};
+use rig_core::json_utils::remove_preserving_order;
+use rig_core::providers::gemini::streaming::GenerateContentChunk;
+use rig_core::wire::{Body, Encoded, Framing, Mode, Wire, WireFrame};
+use std::fmt;
 
 // Env vars and terminology (location, project) chosen to match google genai client
 // https://googleapis.github.io/python-genai/genai.html#genai.client.Client
@@ -23,13 +27,91 @@ use rig_core::wire::{Encoded, Wire, WireFrame};
 /// Default model-resource location, used when neither the builder nor environment sets one.
 pub const DEFAULT_LOCATION: &str = "global";
 
+/// Validate a Vertex AI location identifier as a single ASCII DNS label.
+pub(crate) fn validate_location(location: &str) -> Result<(), VertexAiClientError> {
+    let valid = !location.is_empty()
+        && location.len() <= 63
+        && location
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !location.starts_with('-')
+        && !location.ends_with('-');
+    if valid {
+        Ok(())
+    } else {
+        Err(VertexAiClientError::InvalidResourceIdentifier { field: "location" })
+    }
+}
+
+/// Validate a single URL resource segment (`project` or `model`).
+pub(crate) fn validate_resource_segment(
+    field: &'static str,
+    value: &str,
+) -> Result<(), VertexAiClientError> {
+    let valid = !value.is_empty()
+        && value != "."
+        && value != ".."
+        && !value.contains("..")
+        && value.bytes().all(|b| {
+            (b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%' | b'@'))
+                || (field == "model" && b == b'@')
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(VertexAiClientError::InvalidResourceIdentifier { field })
+    }
+}
+
+/// True when `host` is a loopback address safe for local `http://` testing.
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+        || host.strip_suffix(".localhost").is_some()
+}
+
+/// True when `host` is `googleapis.com` or a subdomain of `googleapis.com`.
+fn is_google_api_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("googleapis.com")
+        || host
+            .len()
+            .checked_sub(".googleapis.com".len())
+            .and_then(|start| host.get(start..))
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".googleapis.com"))
+}
+
+/// Validate a REST base URL (must be `https://`, or `http://` on loopback,
+/// with no query parameters).
+pub(crate) fn validate_https_or_loopback_origin(raw: &str) -> Result<String, VertexAiClientError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let uri: http::Uri = trimmed
+        .parse()
+        .map_err(|_| VertexAiClientError::InvalidBaseUrl)?;
+    let scheme = uri
+        .scheme_str()
+        .ok_or(VertexAiClientError::InvalidBaseUrl)?;
+    let host = uri.host().ok_or(VertexAiClientError::InvalidBaseUrl)?;
+    if uri.query().is_some() {
+        return Err(VertexAiClientError::InvalidBaseUrl);
+    }
+    let allowed = match scheme {
+        "https" => true,
+        "http" => is_loopback_host(host),
+        _ => false,
+    };
+    if !allowed {
+        return Err(VertexAiClientError::InvalidBaseUrl);
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// The Vertex AI API host serving `location`.
-pub(crate) fn host_for_location(location: &str) -> String {
-    match location {
+pub(crate) fn host_for_location(location: &str) -> Result<String, VertexAiClientError> {
+    validate_location(location)?;
+    Ok(match location {
         "global" => "aiplatform.googleapis.com".to_owned(),
         "us" | "eu" => format!("aiplatform.{location}.rep.googleapis.com"),
         region => format!("{region}-aiplatform.googleapis.com"),
-    }
+    })
 }
 
 #[derive(Clone, Debug, Error)]
@@ -68,16 +150,33 @@ pub enum VertexAiClientError {
         "extra headers require the HTTP transport; drop either `VertexAiBuilder::with_headers()` or `VertexAiBuilder::with_prediction_service()`"
     )]
     HeadersUnsupportedOnPredictionService,
+    /// HTTP transport overrides (`with_http_client`, `with_base_url`) cannot
+    /// be combined with a host-supplied SDK prediction service.
+    #[error(
+        "HTTP transport options cannot be combined with a supplied `PredictionService`; configure the endpoint on `PredictionService::builder()` or drop `with_prediction_service()`"
+    )]
+    HttpOptionsUnsupportedOnPredictionService,
     /// The credentials produced no request headers.
     #[error("failed to get Google credentials headers")]
     Credentials(#[source] Arc<google_cloud_auth::errors::CredentialsError>),
-    /// The credentials belong to a non-default universe domain while no custom
-    /// REST base URL was configured.
+    /// The credential provider returned no `Authorization` header.
+    #[error("Google credentials returned no Authorization header")]
+    MissingAuthHeaders,
+    /// The credentials belong to a non-default universe domain while targeting
+    /// a `googleapis.com` endpoint.
     #[error("credentials universe domain `{found}` does not match `googleapis.com`")]
     UniverseDomainMismatch { found: String },
+    /// A configured Vertex AI resource identifier (`project`, `location`, or
+    /// `model`) contains invalid URI characters.
+    #[error("invalid Vertex AI {field} identifier")]
+    InvalidResourceIdentifier { field: &'static str },
+    /// A configured REST base URL is not a valid `https://` (or loopback
+    /// `http://`) origin without query parameters.
+    #[error("invalid Vertex AI base URL: expected https:// or loopback http:// without query")]
+    InvalidBaseUrl,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct VertexAiBuilder {
     project: Option<String>,
     location: Option<String>,
@@ -86,6 +185,21 @@ pub struct VertexAiBuilder {
     http: Option<DynHttpClient>,
     headers: HeaderMap,
     base_url: Option<String>,
+}
+
+impl fmt::Debug for VertexAiBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let header_names: Vec<&str> = self.headers.keys().map(http::HeaderName::as_str).collect();
+        f.debug_struct("VertexAiBuilder")
+            .field("project", &self.project)
+            .field("location", &self.location)
+            .field("has_credentials", &self.credentials.is_some())
+            .field("has_prediction_service", &self.prediction_service.is_some())
+            .field("has_custom_http", &self.http.is_some())
+            .field("header_names", &header_names)
+            .field("base_url", &self.base_url)
+            .finish()
+    }
 }
 
 impl VertexAiBuilder {
@@ -199,11 +313,19 @@ impl VertexAiBuilder {
             .project
             .or_else(|| std::env::var("GOOGLE_CLOUD_PROJECT").ok())
             .ok_or(VertexAiClientError::MissingProject)?;
+        validate_resource_segment("project", &project)?;
 
         let location = self
             .location
             .or_else(|| std::env::var("GOOGLE_CLOUD_LOCATION").ok())
             .unwrap_or_else(|| DEFAULT_LOCATION.to_string());
+        validate_location(&location)?;
+
+        let base_url = self
+            .base_url
+            .as_deref()
+            .map(validate_https_or_loopback_origin)
+            .transpose()?;
 
         let service = match self.prediction_service {
             Some(prediction_service) => {
@@ -212,6 +334,9 @@ impl VertexAiBuilder {
                 }
                 if !self.headers.is_empty() {
                     return Err(VertexAiClientError::HeadersUnsupportedOnPredictionService);
+                }
+                if self.http.is_some() || base_url.is_some() {
+                    return Err(VertexAiClientError::HttpOptionsUnsupportedOnPredictionService);
                 }
                 PredictionServiceSource::Supplied(prediction_service)
             }
@@ -229,7 +354,7 @@ impl VertexAiBuilder {
             http: self.http.unwrap_or_else(rig_reqwest::shared),
             custom_http,
             headers: self.headers,
-            base_url: self.base_url,
+            base_url,
         })
     }
 }
@@ -255,7 +380,7 @@ enum PredictionServiceSource {
     Supplied(vertexai::client::PredictionService),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct VertexAi {
     project: String,
     location: String,
@@ -268,6 +393,19 @@ pub struct VertexAi {
     headers: HeaderMap,
     /// Optional REST API origin override.
     base_url: Option<String>,
+}
+
+impl fmt::Debug for VertexAi {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let header_names: Vec<&str> = self.headers.keys().map(http::HeaderName::as_str).collect();
+        f.debug_struct("VertexAi")
+            .field("project", &self.project)
+            .field("location", &self.location)
+            .field("custom_http", &self.custom_http)
+            .field("header_names", &header_names)
+            .field("base_url", &self.base_url)
+            .finish_non_exhaustive()
+    }
 }
 
 impl VertexAi {
@@ -371,7 +509,11 @@ impl VertexAi {
     pub fn rest_origin(&self) -> String {
         match &self.base_url {
             Some(origin) => origin.trim_end_matches('/').to_owned(),
-            None => format!("https://{}", host_for_location(&self.location)),
+            None => format!(
+                "https://{}",
+                host_for_location(&self.location)
+                    .unwrap_or_else(|_| "aiplatform.googleapis.com".to_owned())
+            ),
         }
     }
 
@@ -396,9 +538,10 @@ impl VertexAi {
         self.custom_http || !self.headers.is_empty() || self.base_url.is_some()
     }
 
-    /// Send an HTTP wire payload through `self.http`, applying `self.headers`
-    /// first and fresh Google credential headers second so static headers can
-    /// never shadow authentication headers.
+    /// Send an HTTP wire payload through `self.http`, validating the request
+    /// destination, checking the credential universe against the target host,
+    /// and applying `self.headers` first and fresh Google credential headers
+    /// second so static headers can never shadow authentication headers.
     pub(crate) fn send_signed_http<W>(
         &self,
         mut payload: Encoded,
@@ -412,7 +555,17 @@ impl VertexAi {
             let credentials = client
                 .credentials()
                 .ok_or_else(|| ProviderError::request(VertexAiClientError::NoCredentials))?;
-            if client.base_url.is_none()
+            let uri = payload.request.uri();
+            let scheme = uri
+                .scheme_str()
+                .ok_or_else(|| ProviderError::request(VertexAiClientError::InvalidBaseUrl))?;
+            let host = uri
+                .host()
+                .ok_or_else(|| ProviderError::request(VertexAiClientError::InvalidBaseUrl))?;
+            if scheme != "https" && !(scheme == "http" && is_loopback_host(host)) {
+                return Err(ProviderError::request(VertexAiClientError::InvalidBaseUrl));
+            }
+            if is_google_api_host(host)
                 && let Some(domain) = credentials.universe_domain().await
                 && domain != "googleapis.com"
             {
@@ -424,6 +577,58 @@ impl VertexAi {
             payload.request.headers_mut().extend(client.headers.clone());
             payload.request.headers_mut().extend(auth);
             <_ as Transport<W>>::send(client.http(), payload, exchange).await
+        })
+    }
+
+    /// Send a Vertex AI Gemini `GenerateContent` request over REST
+    /// (`:generateContent` unary or `:streamGenerateContent?alt=sse`
+    /// streaming), validating the per-request model identifier before signing.
+    pub(crate) fn send_generate_content_rest(
+        &self,
+        request: vertexai::model::GenerateContentRequest,
+        exchange: Exchange,
+    ) -> Opening<GenerateContentChunk> {
+        let model_id = request.model.clone();
+        if let Err(err) = validate_resource_segment("model", &model_id) {
+            return Opening::failed(ProviderError::request(err));
+        }
+        let method = match exchange.mode {
+            Mode::Unary => "generateContent",
+            Mode::Streaming => "streamGenerateContent?alt=sse",
+        };
+        let uri = format!(
+            "{}/v1/projects/{}/locations/{}/publishers/google/models/{model_id}:{method}",
+            self.rest_origin(),
+            self.project(),
+            self.location(),
+        );
+        let mut body_value = match serde_json::to_value(&request) {
+            Ok(value) => value,
+            Err(err) => return Opening::failed(ProviderError::request(err)),
+        };
+        if let Some(obj) = body_value.as_object_mut() {
+            remove_preserving_order(obj, "model");
+        }
+        let bytes = match serde_json::to_vec(&body_value) {
+            Ok(bytes) => bytes,
+            Err(err) => return Opening::failed(ProviderError::request(err)),
+        };
+        let http_req = match http::Request::post(uri)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Body::Bytes(bytes))
+        {
+            Ok(req) => req,
+            Err(err) => return Opening::failed(ProviderError::request(err)),
+        };
+        let framing = match exchange.mode {
+            Mode::Unary => Framing::Whole,
+            Mode::Streaming => Framing::Sse,
+        };
+        let encoded = Encoded::new(http_req, framing);
+        let opening = self.send_signed_http::<PredictEmbedding>(encoded, exchange);
+        Opening::new(async move {
+            let opened = opening.await?;
+            Ok(opened.map_frames(|frames| frames.map(|item| item.and_then(parse_rest_chunk))))
         })
     }
 
@@ -452,8 +657,12 @@ impl VertexAi {
     }
 }
 
-impl Transport<GoogleTts> for VertexAi {
-    fn send(&self, payload: Encoded, exchange: Exchange) -> Opening<WireFrame> {
-        self.send_signed_http::<GoogleTts>(payload, exchange)
-    }
+fn parse_rest_chunk(frame: WireFrame) -> Result<GenerateContentChunk, ProviderError> {
+    let map: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(frame.as_bytes())
+        .map_err(|err| {
+            ProviderError::Response(format!(
+                "invalid Vertex AI GenerateContent JSON chunk: {err}"
+            ))
+        })?;
+    Ok(GenerateContentChunk(map))
 }

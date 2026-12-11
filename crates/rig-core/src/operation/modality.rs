@@ -34,12 +34,13 @@ pub struct RerankRequest {
     pub documents: Vec<String>,
 }
 
-/// Declare one unary modality operation.
+/// Declare one modality operation.
 macro_rules! modality_operation {
     (
         $(#[$doc:meta])*
         $op:ident {
             request: $request:ty,
+            $(event: $event:ty,)?
             response: $response:ty,
             telemetry: $telemetry:ident,
             fold: $fold:ty,
@@ -52,7 +53,7 @@ macro_rules! modality_operation {
 
         impl Operation for $op {
             type Request = $request;
-            type Event = Infallible;
+            type Event = modality_operation!(@event $($event)?);
             type End = $response;
             type Response = $response;
             type Fold = Traced<Self, $fold>;
@@ -97,6 +98,8 @@ macro_rules! modality_operation {
             fold: Whole<Self>, seed: |_: &_, _: &Call<'_>| Whole::stamping(stamp_fn!($response)),
         });
     };
+    (@event $event:ty) => { $event };
+    (@event) => { Infallible };
 }
 
 /// A fold whose response is recorded on the call's telemetry span.
@@ -176,58 +179,28 @@ modality_operation!(
     ImageGeneration(ImageGenerationRequest => ImageGenerationResponse, ImageGeneration)
 );
 
-/// Generating speech.
-///
-/// Unary calls return the complete [`AudioGenerationResponse`]. Streaming calls
-/// on raw-audio wires yield [`bytes::Bytes`] chunks incrementally as they
-/// arrive while folding the full audio into the final response.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AudioGeneration;
-
-impl Operation for AudioGeneration {
-    type Request = AudioGenerationRequest;
-    type Event = bytes::Bytes;
-    type End = AudioGenerationResponse;
-    type Response = AudioGenerationResponse;
-    type Fold = Traced<Self, AudioFold>;
-    type Emit = Free;
-
-    fn fold(_request: &Self::Request, call: &mut Call<'_>) -> Self::Fold {
-        let telemetry = call
-            .wire
-            .telemetry
-            .map_or(GenAiOperation::AudioGeneration, |telemetry| {
-                telemetry(call.mode)
-            });
-        debug_assert!(!telemetry.is_completion());
-        let span = if let Some(existing) = call.reused_span() {
-            existing
-        } else {
-            SpanBuilder::new(
-                call.wire.name,
-                call.wire.model.unwrap_or_default(),
-                telemetry,
-            )
-            .build()
-        };
-        call.instrument(span.clone());
-        Traced {
-            inner: AudioFold { audio: Vec::new() },
-            span,
-            record: |span, response| {
-                span.record_response(
-                    response.response_id.as_deref(),
-                    response.model.as_deref(),
-                    &response.usage,
-                )
-            },
-        }
+modality_operation!(
+    /// Generating speech.
+    ///
+    /// Unary calls return the complete [`AudioGenerationResponse`]. Streaming
+    /// calls on raw-audio wires yield [`bytes::Bytes`] chunks incrementally as
+    /// they arrive while `AudioFold` accumulates the full audio in memory;
+    /// pair streaming calls with
+    /// [`Limits::max_response_bytes`](crate::driver::Limits::max_response_bytes)
+    /// to bound memory use.
+    AudioGeneration {
+        request: AudioGenerationRequest,
+        event: bytes::Bytes,
+        response: AudioGenerationResponse,
+        telemetry: AudioGeneration,
+        fold: AudioFold,
+        seed: |_: &_, _: &Call<'_>| AudioFold { audio: Vec::new() },
     }
-}
+);
 
 /// Folds streamed [`bytes::Bytes`] audio chunks into an
 /// [`AudioGenerationResponse`] while preserving whole-document replies from
-/// JSON-envelope speech providers.
+/// JSON-envelope speech providers. Rejects empty responses.
 pub struct AudioFold {
     audio: Vec<u8>,
 }
@@ -245,6 +218,11 @@ impl Fold<AudioGeneration> for AudioFold {
     ) -> Result<AudioGenerationResponse, ProviderError> {
         if response.audio.is_empty() && !self.audio.is_empty() {
             response.audio = self.audio;
+        }
+        if response.audio.is_empty() {
+            return Err(ProviderError::Response(
+                "audio generation returned empty audio".to_owned(),
+            ));
         }
         stamp_fn!(AudioGenerationResponse)(&mut response, &reply);
         Ok(response)

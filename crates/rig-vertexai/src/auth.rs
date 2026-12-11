@@ -41,12 +41,31 @@ impl HttpCredentialSource for AdcCredentials {
 }
 
 /// Resolve fresh HTTP authentication headers from Google Cloud [`Credentials`].
+///
+/// Fails closed if the credential provider returns `NotModified` without a
+/// cached header set or returns headers without `Authorization`.
 pub(crate) async fn resolve_headers(
     credentials: &Credentials,
 ) -> Result<http::HeaderMap, ProviderError> {
     match credentials.headers(http::Extensions::new()).await {
-        Ok(CacheableResource::New { data, .. }) => Ok(data),
-        Ok(CacheableResource::NotModified) => Ok(http::HeaderMap::new()),
+        Ok(CacheableResource::New { mut data, .. }) => {
+            if !data.contains_key(http::header::AUTHORIZATION) {
+                return Err(ProviderError::request(
+                    VertexAiClientError::MissingAuthHeaders,
+                ));
+            }
+            if let http::header::Entry::Occupied(mut entry) =
+                data.entry(http::header::AUTHORIZATION)
+            {
+                for value in entry.iter_mut() {
+                    value.set_sensitive(true);
+                }
+            }
+            Ok(data)
+        }
+        Ok(CacheableResource::NotModified) => Err(ProviderError::request(
+            VertexAiClientError::MissingAuthHeaders,
+        )),
         Err(error) => Err(ProviderError::request(VertexAiClientError::Credentials(
             Arc::new(error),
         ))),

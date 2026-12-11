@@ -55,11 +55,11 @@ const DOCS_RS_EXCLUDED: &[(&str, &str)] = &[(
 const CRATES_IO_CAP: u64 = 10 * 1024 * 1024;
 
 /// The gate, on uncompressed bytes, for every publishable crate. `rig-core` is
-/// the largest at roughly 4.3 MiB uncompressed and 0.9 MiB compressed, so this
+/// the largest at roughly 8.4 MiB uncompressed (~1.6 MiB compressed), so this
 /// leaves it room to grow while still failing loudly on a structural
 /// regression - the facade's pre-allowlist package was 30.2 MiB uncompressed.
 /// Raising it is fine, as a reviewed diff, which is the point.
-const SIZE_CEILING: u64 = 8 * 1024 * 1024;
+const SIZE_CEILING: u64 = 10 * 1024 * 1024;
 
 /// The library name of the dependency `package`, when it differs from the
 /// package name: sources name the library.

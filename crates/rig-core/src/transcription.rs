@@ -19,255 +19,49 @@ use std::fmt;
 use std::io;
 use std::{fs, path::Path};
 
-/// Typed ISO-639-1 language hint for Whisper-compatible transcription models.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum WhisperLanguage {
-    /// Afrikaans (`"af"`).
-    Af,
-    /// Arabic (`"ar"`).
-    Ar,
-    /// Azerbaijani (`"az"`).
-    Az,
-    /// Belarusian (`"be"`).
-    Be,
-    /// Bulgarian (`"bg"`).
-    Bg,
-    /// Bengali (`"bn"`).
-    Bn,
-    /// Bosnian (`"bs"`).
-    Bs,
-    /// Catalan (`"ca"`).
-    Ca,
-    /// Czech (`"cs"`).
-    Cs,
-    /// Welsh (`"cy"`).
-    Cy,
-    /// Danish (`"da"`).
-    Da,
-    /// German (`"de"`).
-    De,
-    /// Greek (`"el"`).
-    El,
-    /// English (`"en"`).
-    En,
-    /// Spanish (`"es"`).
-    Es,
-    /// Estonian (`"et"`).
-    Et,
-    /// Basque (`"eu"`).
-    Eu,
-    /// Persian (`"fa"`).
-    Fa,
-    /// Finnish (`"fi"`).
-    Fi,
-    /// French (`"fr"`).
-    Fr,
-    /// Galician (`"gl"`).
-    Gl,
-    /// Gujarati (`"gu"`).
-    Gu,
-    /// Hebrew (`"he"`).
-    He,
-    /// Hindi (`"hi"`).
-    Hi,
-    /// Croatian (`"hr"`).
-    Hr,
-    /// Hungarian (`"hu"`).
-    Hu,
-    /// Armenian (`"hy"`).
-    Hy,
-    /// Indonesian (`"id"`).
-    Id,
-    /// Icelandic (`"is"`).
-    Is,
-    /// Italian (`"it"`).
-    It,
-    /// Japanese (`"ja"`).
-    Ja,
-    /// Georgian (`"ka"`).
-    Ka,
-    /// Kazakh (`"kk"`).
-    Kk,
-    /// Khmer (`"km"`).
-    Km,
-    /// Kannada (`"kn"`).
-    Kn,
-    /// Korean (`"ko"`).
-    Ko,
-    /// Lao (`"lo"`).
-    Lo,
-    /// Lithuanian (`"lt"`).
-    Lt,
-    /// Latvian (`"lv"`).
-    Lv,
-    /// Macedonian (`"mk"`).
-    Mk,
-    /// Malayalam (`"ml"`).
-    Ml,
-    /// Mongolian (`"mn"`).
-    Mn,
-    /// Marathi (`"mr"`).
-    Mr,
-    /// Malay (`"ms"`).
-    Ms,
-    /// Maltese (`"mt"`).
-    Mt,
-    /// Burmese (`"my"`).
-    My,
-    /// Nepali (`"ne"`).
-    Ne,
-    /// Dutch (`"nl"`).
-    Nl,
-    /// Norwegian (`"no"`).
-    No,
-    /// Punjabi (`"pa"`).
-    Pa,
-    /// Polish (`"pl"`).
-    Pl,
-    /// Pashto (`"ps"`).
-    Ps,
-    /// Portuguese (`"pt"`).
-    Pt,
-    /// Romanian (`"ro"`).
-    Ro,
-    /// Russian (`"ru"`).
-    Ru,
-    /// Sinhala (`"si"`).
-    Si,
-    /// Slovak (`"sk"`).
-    Sk,
-    /// Slovenian (`"sl"`).
-    Sl,
-    /// Somali (`"so"`).
-    So,
-    /// Albanian (`"sq"`).
-    Sq,
-    /// Serbian (`"sr"`).
-    Sr,
-    /// Swedish (`"sv"`).
-    Sv,
-    /// Swahili (`"sw"`).
-    Sw,
-    /// Tamil (`"ta"`).
-    Ta,
-    /// Telugu (`"te"`).
-    Te,
-    /// Tajik (`"tg"`).
-    Tg,
-    /// Thai (`"th"`).
-    Th,
-    /// Turkmen (`"tk"`).
-    Tk,
-    /// Tagalog (`"tl"`).
-    Tl,
-    /// Turkish (`"tr"`).
-    Tr,
-    /// Ukrainian (`"uk"`).
-    Uk,
-    /// Urdu (`"ur"`).
-    Ur,
-    /// Uzbek (`"uz"`).
-    Uz,
-    /// Vietnamese (`"vi"`).
-    Vi,
-    /// Yiddish (`"yi"`).
-    Yi,
-    /// Yoruba (`"yo"`).
-    Yo,
-    /// Chinese (`"zh"`).
-    Zh,
-    /// Any other ISO-639 language code accepted by the provider.
-    #[serde(untagged)]
-    Other(String),
+macro_rules! whisper_languages {
+    ($($variant:ident => $code:literal),* $(,)?) => {
+        /// Typed ISO-639-1 language hint for Whisper-compatible transcription models.
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        pub enum WhisperLanguage {
+            $(
+                #[doc = concat!("ISO-639-1 `\"", $code, "\"`.")]
+                $variant,
+            )*
+            /// Any other ISO-639 language code accepted by the provider.
+            #[serde(untagged)]
+            Other(String),
+        }
+
+        impl WhisperLanguage {
+            /// ISO-639-1 wire code sent in the transcription `language` field.
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                match self {
+                    $(Self::$variant => $code,)*
+                    Self::Other(code) => code.as_str(),
+                }
+            }
+        }
+    };
 }
 
-impl WhisperLanguage {
-    /// ISO-639-1 wire code sent in the transcription `language` field.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::Af => "af",
-            Self::Ar => "ar",
-            Self::Az => "az",
-            Self::Be => "be",
-            Self::Bg => "bg",
-            Self::Bn => "bn",
-            Self::Bs => "bs",
-            Self::Ca => "ca",
-            Self::Cs => "cs",
-            Self::Cy => "cy",
-            Self::Da => "da",
-            Self::De => "de",
-            Self::El => "el",
-            Self::En => "en",
-            Self::Es => "es",
-            Self::Et => "et",
-            Self::Eu => "eu",
-            Self::Fa => "fa",
-            Self::Fi => "fi",
-            Self::Fr => "fr",
-            Self::Gl => "gl",
-            Self::Gu => "gu",
-            Self::He => "he",
-            Self::Hi => "hi",
-            Self::Hr => "hr",
-            Self::Hu => "hu",
-            Self::Hy => "hy",
-            Self::Id => "id",
-            Self::Is => "is",
-            Self::It => "it",
-            Self::Ja => "ja",
-            Self::Ka => "ka",
-            Self::Kk => "kk",
-            Self::Km => "km",
-            Self::Kn => "kn",
-            Self::Ko => "ko",
-            Self::Lo => "lo",
-            Self::Lt => "lt",
-            Self::Lv => "lv",
-            Self::Mk => "mk",
-            Self::Ml => "ml",
-            Self::Mn => "mn",
-            Self::Mr => "mr",
-            Self::Ms => "ms",
-            Self::Mt => "mt",
-            Self::My => "my",
-            Self::Ne => "ne",
-            Self::Nl => "nl",
-            Self::No => "no",
-            Self::Pa => "pa",
-            Self::Pl => "pl",
-            Self::Ps => "ps",
-            Self::Pt => "pt",
-            Self::Ro => "ro",
-            Self::Ru => "ru",
-            Self::Si => "si",
-            Self::Sk => "sk",
-            Self::Sl => "sl",
-            Self::So => "so",
-            Self::Sq => "sq",
-            Self::Sr => "sr",
-            Self::Sv => "sv",
-            Self::Sw => "sw",
-            Self::Ta => "ta",
-            Self::Te => "te",
-            Self::Tg => "tg",
-            Self::Th => "th",
-            Self::Tk => "tk",
-            Self::Tl => "tl",
-            Self::Tr => "tr",
-            Self::Uk => "uk",
-            Self::Ur => "ur",
-            Self::Uz => "uz",
-            Self::Vi => "vi",
-            Self::Yi => "yi",
-            Self::Yo => "yo",
-            Self::Zh => "zh",
-            Self::Other(code) => code.as_str(),
-        }
-    }
-}
+whisper_languages!(
+    Af => "af", Ar => "ar", Az => "az", Be => "be", Bg => "bg", Bn => "bn",
+    Bs => "bs", Ca => "ca", Cs => "cs", Cy => "cy", Da => "da", De => "de",
+    El => "el", En => "en", Es => "es", Et => "et", Eu => "eu", Fa => "fa",
+    Fi => "fi", Fr => "fr", Gl => "gl", Gu => "gu", He => "he", Hi => "hi",
+    Hr => "hr", Hu => "hu", Hy => "hy", Id => "id", Is => "is", It => "it",
+    Ja => "ja", Ka => "ka", Kk => "kk", Km => "km", Kn => "kn", Ko => "ko",
+    Lo => "lo", Lt => "lt", Lv => "lv", Mk => "mk", Ml => "ml", Mn => "mn",
+    Mr => "mr", Ms => "ms", Mt => "mt", My => "my", Ne => "ne", Nl => "nl",
+    No => "no", Pa => "pa", Pl => "pl", Ps => "ps", Pt => "pt", Ro => "ro",
+    Ru => "ru", Si => "si", Sk => "sk", Sl => "sl", So => "so", Sq => "sq",
+    Sr => "sr", Sv => "sv", Sw => "sw", Ta => "ta", Te => "te", Tg => "tg",
+    Th => "th", Tk => "tk", Tl => "tl", Tr => "tr", Uk => "uk", Ur => "ur",
+    Uz => "uz", Vi => "vi", Yi => "yi", Yo => "yo", Zh => "zh",
+);
 
 impl fmt::Display for WhisperLanguage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

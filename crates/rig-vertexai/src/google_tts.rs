@@ -4,17 +4,17 @@
 //! Supports both Chirp 3 HD voices and Gemini TTS models served through Cloud
 //! TTS, with configurable regional endpoints (such as
 //! `https://us-texttospeech.googleapis.com/v1`) and transport-level signing
-//! via [`Signed`](crate::driver::Signed) / [`HttpCredentialSource`](crate::driver::HttpCredentialSource).
+//! via [`VertexAi::google_tts`] or
+//! [`Signed`](rig_core::driver::Signed) + [`AdcCredentials`](crate::AdcCredentials).
 //!
 //! ```no_run
 //! use rig_core::audio_generation::AudioGenerationRequestBuilder;
-//! use rig_core::driver::{Model, Signed, StaticBearer};
-//! use rig_core::providers::google_tts::GoogleTts;
+//! use rig_vertexai::VertexAi;
+//! use rig_vertexai::google_tts::GoogleTts;
 //!
-//! # async fn example(http: rig_core::http_client::DynHttpClient) -> Result<(), Box<dyn std::error::Error>> {
-//! let wire = GoogleTts::regional("us")?.with_language("en-US");
-//! let transport = Signed::new(http, StaticBearer::new("ya29.example"));
-//! let model = Model::new(wire, transport);
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! let client = VertexAi::from_env()?;
+//! let model = client.google_tts(GoogleTts::regional("us")?.with_language("en-US"));
 //! let req = AudioGenerationRequestBuilder::new("Hello.", "en-US-Chirp3-HD-Aoede").build();
 //! let reply = model.call(req).await?;
 //! # let _ = reply;
@@ -24,15 +24,18 @@
 
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
+use rig_core::audio_generation::{AudioEncoding, AudioGenerationRequest, AudioGenerationResponse};
+use rig_core::driver::{Exchange, Opening, Transport};
+use rig_core::error::{EncodeError, ProviderError};
+use rig_core::operation::AudioGeneration;
+use rig_core::wire::{
+    Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire, WireEvent, WireFrame,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::audio_generation::{AudioEncoding, AudioGenerationRequest, AudioGenerationResponse};
-use crate::error::{EncodeError, ProviderError};
-use crate::operation::AudioGeneration;
-use crate::wire::{
-    Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire, WireEvent, WireFrame,
-};
+use crate::VertexAi;
+use crate::client::{validate_https_or_loopback_origin, validate_location};
 
 /// Default global Google Cloud Text-to-Speech endpoint.
 pub const DEFAULT_BASE_URL: &str = "https://texttospeech.googleapis.com/v1";
@@ -42,9 +45,10 @@ pub const PROVIDER_NAME: &str = "gcp.tts";
 
 /// Wire for Google Cloud Text-to-Speech (`POST {base_url}/text:synthesize`).
 ///
-/// Credentials are not stored on the wire: attach an
-/// [`HttpCredentialSource`](crate::driver::HttpCredentialSource) through
-/// [`Signed`](crate::driver::Signed) (or `rig_vertexai::VertexAi::google_tts`).
+/// Credentials are not stored on the wire: bind through
+/// [`VertexAi::google_tts`] or attach an
+/// [`HttpCredentialSource`](rig_core::driver::HttpCredentialSource) through
+/// [`Signed`](rig_core::driver::Signed).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoogleTts {
     /// Base API URL (default [`DEFAULT_BASE_URL`]).
@@ -83,28 +87,18 @@ impl GoogleTts {
     /// or `"eu"`).
     ///
     /// # Errors
-    /// Returns [`EncodeError`] when `region` is empty or contains invalid
-    /// hostname characters.
+    /// Returns [`EncodeError`] when `region` is not a valid single DNS label.
     pub fn regional(region: &str) -> Result<Self, EncodeError> {
-        let valid = !region.is_empty()
-            && region
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            && !region.starts_with('-')
-            && !region.ends_with('-');
-        if !valid {
-            return Err(EncodeError::request(format!(
-                "invalid Google Cloud TTS region `{region}`"
-            )));
-        }
+        validate_location(region)
+            .map_err(|_| EncodeError::request("invalid Google Cloud TTS region"))?;
         Ok(Self {
             base_url: format!("https://{region}-texttospeech.googleapis.com/v1"),
             ..Self::global()
         })
     }
 
-    /// Override the base URL explicitly (for regional endpoints, proxies, or
-    /// local test servers).
+    /// Override the base URL explicitly (must be `https://` or a loopback
+    /// `http://` URL, validated on encode).
     #[must_use]
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into();
@@ -133,24 +127,25 @@ impl GoogleTts {
     }
 }
 
-/// JSON reply from `POST /text:synthesize`.
+/// JSON reply returned by `POST /v1/text:synthesize`.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct SynthesizeResponse {
-    /// Base64-encoded synthesized audio bytes.
+    /// Base64-encoded audio bytes.
+    #[serde(rename = "audioContent")]
     pub audio_content: String,
 }
 
-fn cloud_tts_encoding(format: Option<&AudioEncoding>) -> &str {
+fn cloud_tts_encoding(format: Option<&AudioEncoding>) -> Result<&str, EncodeError> {
     match format {
-        // Default LINEAR16 returns a RIFF/WAVE container.
-        None | Some(AudioEncoding::Wav) => "LINEAR16",
-        Some(AudioEncoding::Pcm) => "PCM",
-        Some(AudioEncoding::Mp3) => "MP3",
-        Some(AudioEncoding::Opus) => "OGG_OPUS",
-        Some(AudioEncoding::Aac) => "AAC",
-        Some(AudioEncoding::Flac) => "FLAC",
-        Some(AudioEncoding::Other(other)) => other.as_str(),
+        None | Some(AudioEncoding::Wav) => Ok("LINEAR16"),
+        Some(AudioEncoding::Pcm) => Ok("PCM"),
+        Some(AudioEncoding::Mp3) => Ok("MP3"),
+        Some(AudioEncoding::Opus) => Ok("OGG_OPUS"),
+        Some(AudioEncoding::Aac) => Ok("M4A"),
+        Some(AudioEncoding::Flac) => Err(EncodeError::request(
+            "Google Cloud TTS does not support FLAC audio encoding",
+        )),
+        Some(AudioEncoding::Other(other)) => Ok(other.as_str()),
     }
 }
 
@@ -169,25 +164,13 @@ fn infer_language_from_voice(voice: &str) -> Option<String> {
     }
 }
 
-fn validate_base_url(base_url: &str) -> Result<String, EncodeError> {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    let parsed = url::Url::parse(trimmed)
-        .map_err(|err| EncodeError::request(format!("invalid Google Cloud TTS base_url: {err}")))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(EncodeError::request(
-            "Google Cloud TTS base_url must use http or https",
-        ));
-    }
-    Ok(format!("{trimmed}/text:synthesize"))
-}
-
 impl Wire for GoogleTts {
     type Op = AudioGeneration;
     type Payload = Encoded;
     type Frame = WireFrame;
     type Event = SynthesizeResponse;
     type Decoder = DocumentDecoder<AudioGeneration, SynthesizeResponse>;
-    type Reassembler = crate::wire::document::Unreassembled;
+    type Reassembler = rig_core::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         let desc = Descriptor::new(PROVIDER_NAME);
@@ -198,12 +181,18 @@ impl Wire for GoogleTts {
     }
 
     fn encode(&self, request: AudioGenerationRequest, _mode: Mode) -> Result<Encoded, EncodeError> {
-        let uri = validate_base_url(&self.base_url)?;
+        let origin = validate_https_or_loopback_origin(&self.base_url).map_err(|_| {
+            EncodeError::request(
+                "Google Cloud TTS base_url must be a valid https:// or loopback http:// URL without query parameters",
+            )
+        })?;
+        let uri = format!("{origin}/text:synthesize");
         if request.text.trim().is_empty() {
             return Err(EncodeError::request(
                 "Google Cloud TTS input text must not be empty",
             ));
         }
+
         let mut input = Map::new();
         input.insert("text".to_owned(), Value::String(request.text));
         if let Some(instructions) = request.instructions {
@@ -225,10 +214,11 @@ impl Wire for GoogleTts {
             voice.insert("modelName".to_owned(), Value::String(model.clone()));
         }
 
+        let encoding = cloud_tts_encoding(request.format.as_ref())?;
         let mut audio_config = Map::new();
         audio_config.insert(
             "audioEncoding".to_owned(),
-            Value::String(cloud_tts_encoding(request.format.as_ref()).to_owned()),
+            Value::String(encoding.to_owned()),
         );
         if (request.speed - 1.0).abs() > f32::EPSILON {
             audio_config.insert(
@@ -240,21 +230,21 @@ impl Wire for GoogleTts {
             audio_config.insert("sampleRateHertz".to_owned(), Value::from(hz));
         }
 
-        let mut body = Value::Object(Map::from_iter([
+        let mut body = Map::from_iter([
             ("input".to_owned(), Value::Object(input)),
             ("voice".to_owned(), Value::Object(voice)),
             ("audioConfig".to_owned(), Value::Object(audio_config)),
-        ]));
+        ]);
         if let Some(additional_params) = request.additional_params {
-            if !additional_params.is_object() {
+            let Value::Object(extra_map) = additional_params else {
                 return Err(EncodeError::request(
                     "Google Cloud TTS additional_params must be a JSON object",
                 ));
-            }
-            body = crate::json_utils::merge(body, additional_params);
+            };
+            rig_core::json_utils::deep_merge(&mut body, extra_map);
         }
 
-        let bytes = serde_json::to_vec(&body)?;
+        let bytes = serde_json::to_vec(&Value::Object(body))?;
         let http_request = http::Request::post(uri)
             .header(http::header::CONTENT_TYPE, "application/json")
             .body(Body::Bytes(bytes))?;
@@ -275,8 +265,19 @@ impl Wire for GoogleTts {
                             "invalid base64 audioContent in Google Cloud TTS response: {err}"
                         ))
                     })?;
+                if bytes.is_empty() {
+                    return Err(ProviderError::Response(
+                        "Google Cloud TTS returned empty audioContent".to_owned(),
+                    ));
+                }
                 Ok(AudioGenerationResponse::new(bytes))
             },
         )
+    }
+}
+
+impl Transport<GoogleTts> for VertexAi {
+    fn send(&self, payload: Encoded, exchange: Exchange) -> Opening<WireFrame> {
+        self.send_signed_http::<GoogleTts>(payload, exchange)
     }
 }

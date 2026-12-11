@@ -706,7 +706,7 @@ impl Transcriptions {
             let parsed: mime::Mime = mime_str.parse().map_err(|err| {
                 EncodeError::request(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    format!("invalid transcription content_type `{mime_str}`: {err}"),
+                    format!("invalid transcription content_type: {err}"),
                 ))
             })?;
             file_part = file_part.content_type(parsed);
@@ -1222,6 +1222,20 @@ impl Wire for Speech {
         mode: Mode,
     ) -> Result<Encoded, EncodeError> {
         let mut additional_params = request.additional_params;
+        if !matches!(self.provider.dialect.quirks.speech_body, SpeechBody::OpenAi) {
+            if request.format.is_some() {
+                return Err(EncodeError::request(format!(
+                    "{} audio generation does not support typed `format`; pass provider-specific options via `additional_params`",
+                    self.provider.dialect.name
+                )));
+            }
+            if request.instructions.is_some() {
+                return Err(EncodeError::request(format!(
+                    "{} audio generation does not support `instructions`",
+                    self.provider.dialect.name
+                )));
+            }
+        }
         let mut body = match self.provider.dialect.quirks.speech_body {
             SpeechBody::OpenAi => {
                 let mut obj = serde_json::Map::new();

@@ -35,7 +35,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::VertexAi;
-use crate::client::host_for_location;
+use crate::client::{
+    host_for_location, validate_https_or_loopback_origin, validate_location,
+    validate_resource_segment,
+};
 use crate::types::completion_response::PROVIDER_NAME;
 
 /// Default Gemini text embedding model on Vertex AI.
@@ -44,8 +47,11 @@ pub const GEMINI_EMBEDDING_001: &str = "gemini-embedding-001";
 /// Maximum output dimensionality supported by Vertex AI Gemini embeddings.
 pub const MAX_EMBEDDING_DIMENSIONS: usize = 3072;
 
-/// Default maximum documents per `:predict` batch.
+/// Default maximum documents per `:predict` batch for `text-embedding-*` models.
 pub const MAX_DOCUMENTS_PER_CALL: usize = 250;
+
+/// Maximum documents per `:predict` call for `gemini-embedding-*` models.
+pub const GEMINI_EMBEDDING_MAX_DOCUMENTS: usize = 1;
 
 /// Task type hint sent per instance to Vertex AI `:predict` embeddings.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -114,6 +120,8 @@ pub struct PredictEmbedding {
     pub task_type: Option<VertexEmbeddingTaskType>,
     /// Optional `parameters.autoTruncate` flag.
     pub auto_truncate: Option<bool>,
+    /// Optional explicit override for maximum documents per `:predict` call.
+    pub max_documents: Option<usize>,
 }
 
 impl PredictEmbedding {
@@ -132,6 +140,36 @@ impl PredictEmbedding {
             dimensions: None,
             task_type: None,
             auto_truncate: None,
+            max_documents: None,
+        }
+    }
+
+    /// Override the maximum documents per `:predict` batch.
+    #[must_use]
+    pub fn with_max_documents(mut self, max_documents: usize) -> Self {
+        self.max_documents = Some(max_documents.max(1));
+        self
+    }
+
+    /// Effective maximum documents per `:predict` request (`1` for
+    /// `gemini-embedding-*`, [`MAX_DOCUMENTS_PER_CALL`] otherwise unless
+    /// overridden via [`Self::with_max_documents`]).
+    #[must_use]
+    pub fn max_documents(&self) -> usize {
+        self.max_documents.unwrap_or_else(|| {
+            if self.model.starts_with("gemini-embedding-") {
+                GEMINI_EMBEDDING_MAX_DOCUMENTS
+            } else {
+                MAX_DOCUMENTS_PER_CALL
+            }
+        })
+    }
+
+    fn default_dimensions(&self) -> usize {
+        if self.model.starts_with("gemini-embedding-") {
+            MAX_EMBEDDING_DIMENSIONS
+        } else {
+            768
         }
     }
 
@@ -163,18 +201,27 @@ impl PredictEmbedding {
         self
     }
 
-    /// Resolved regional `:predict` endpoint URL.
-    #[must_use]
-    pub fn endpoint_url(&self) -> String {
-        let origin = self
-            .base_url
-            .as_deref()
-            .map(|s| s.trim_end_matches('/').to_owned())
-            .unwrap_or_else(|| format!("https://{}", host_for_location(&self.location)));
-        format!(
+    /// Resolved regional `:predict` endpoint URL, validating `project`,
+    /// `location`, `model`, and any custom `base_url`.
+    pub fn endpoint_url(&self) -> Result<String, EncodeError> {
+        validate_resource_segment("project", &self.project)
+            .map_err(|err| EncodeError::request(err.to_string()))?;
+        validate_location(&self.location).map_err(|err| EncodeError::request(err.to_string()))?;
+        validate_resource_segment("model", &self.model)
+            .map_err(|err| EncodeError::request(err.to_string()))?;
+        let origin = match self.base_url.as_deref() {
+            Some(raw) => validate_https_or_loopback_origin(raw)
+                .map_err(|err| EncodeError::request(err.to_string()))?,
+            None => format!(
+                "https://{}",
+                host_for_location(&self.location)
+                    .map_err(|err| EncodeError::request(err.to_string()))?
+            ),
+        };
+        Ok(format!(
             "{origin}/v1/projects/{}/locations/{}/publishers/google/models/{}:predict",
             self.project, self.location, self.model
-        )
+        ))
     }
 }
 
@@ -199,7 +246,24 @@ struct PredictionEmbedding {
 #[derive(Debug, Clone, Deserialize)]
 struct PredictionStatistics {
     #[serde(default)]
-    token_count: Option<u64>,
+    token_count: Option<Value>,
+}
+
+impl PredictionStatistics {
+    fn parsed_token_count(&self) -> Option<u64> {
+        match self.token_count.as_ref()? {
+            Value::Number(n) => n.as_u64().or_else(|| {
+                let f = n.as_f64()?;
+                if f.is_finite() && f >= 0.0 && f.fract() == 0.0 {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    Some(f as u64)
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        }
+    }
 }
 
 impl Wire for PredictEmbedding {
@@ -212,8 +276,8 @@ impl Wire for PredictEmbedding {
 
     fn describe(&self) -> Descriptor<'_> {
         let caps = Capabilities::embedding(
-            MAX_DOCUMENTS_PER_CALL,
-            self.dimensions.unwrap_or(MAX_EMBEDDING_DIMENSIONS),
+            self.max_documents(),
+            self.dimensions.unwrap_or_else(|| self.default_dimensions()),
         )
         .declaring(self.dimensions);
         Descriptor::new(PROVIDER_NAME)
@@ -222,21 +286,7 @@ impl Wire for PredictEmbedding {
     }
 
     fn encode(&self, texts: Vec<String>, _mode: Mode) -> Result<Encoded, EncodeError> {
-        if self.project.trim().is_empty() {
-            return Err(EncodeError::request(
-                "Vertex AI embedding project must not be empty",
-            ));
-        }
-        if self.location.trim().is_empty() {
-            return Err(EncodeError::request(
-                "Vertex AI embedding location must not be empty",
-            ));
-        }
-        if self.model.trim().is_empty() {
-            return Err(EncodeError::request(
-                "Vertex AI embedding model must not be empty",
-            ));
-        }
+        let endpoint = self.endpoint_url()?;
         if let Some(dim) = self.dimensions
             && (dim == 0 || dim > MAX_EMBEDDING_DIMENSIONS)
         {
@@ -248,6 +298,14 @@ impl Wire for PredictEmbedding {
             return Err(EncodeError::request(
                 "Vertex AI embedding request must contain at least one document",
             ));
+        }
+        let max_docs = self.max_documents();
+        if texts.len() > max_docs {
+            return Err(EncodeError::request(format!(
+                "Vertex AI embedding model `{}` accepts at most {max_docs} document(s) per request, got {}",
+                self.model,
+                texts.len()
+            )));
         }
 
         let instances: Vec<Value> = texts
@@ -280,7 +338,7 @@ impl Wire for PredictEmbedding {
         }
 
         let bytes = serde_json::to_vec(&Value::Object(root))?;
-        let request = http::Request::post(self.endpoint_url())
+        let request = http::Request::post(endpoint)
             .header(http::header::CONTENT_TYPE, "application/json")
             .body(Body::Bytes(bytes))?;
         Ok(Encoded::new(request, Framing::Whole))
@@ -296,7 +354,11 @@ impl Wire for PredictEmbedding {
                 let mut total_tokens: Option<u64> = None;
                 let mut vectors = Vec::with_capacity(reply.predictions.len());
                 for entry in reply.predictions {
-                    if let Some(count) = entry.embeddings.statistics.and_then(|s| s.token_count) {
+                    if let Some(count) = entry
+                        .embeddings
+                        .statistics
+                        .and_then(|s| s.parsed_token_count())
+                    {
                         total_tokens = Some(total_tokens.unwrap_or(0).saturating_add(count));
                     }
                     vectors.push(Vector {

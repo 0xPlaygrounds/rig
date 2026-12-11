@@ -46,8 +46,9 @@ impl StaticBearer {
 impl HttpCredentialSource for StaticBearer {
     async fn auth_headers(&self) -> Result<HeaderMap, ProviderError> {
         let mut headers = HeaderMap::new();
-        let value = http::HeaderValue::from_str(&format!("Bearer {}", self.0.expose()))
-            .map_err(|err| ProviderError::request(format!("invalid bearer token header: {err}")))?;
+        let mut value = http::HeaderValue::from_str(&format!("Bearer {}", self.0.expose()))
+            .map_err(|_| ProviderError::request("invalid bearer token header"))?;
+        value.set_sensitive(true);
         headers.insert(http::header::AUTHORIZATION, value);
         Ok(headers)
     }

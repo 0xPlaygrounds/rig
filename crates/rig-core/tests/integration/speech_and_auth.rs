@@ -7,20 +7,18 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, ensure};
-use base64::Engine as _;
-use base64::prelude::BASE64_STANDARD;
 use bytes::Bytes;
 use futures::StreamExt;
 use rig_core::audio_generation::{AudioEncoding, AudioGenerationRequestBuilder};
-use rig_core::driver::{Limits, Model, Signed, StaticBearer};
+use rig_core::driver::{Limits, Signed, StaticBearer};
 use rig_core::error::ProviderError;
 use rig_core::http_client::{
     BoxedStream, DynHttpClient, HeaderMap, HeaderValue, HttpClientExt, Request, RequestBody,
     Response, StatusCode,
 };
-use rig_core::providers::google_tts::GoogleTts;
 use rig_core::providers::groq;
 use rig_core::providers::openai::{GPT_4O_MINI_TTS, OpenAIConfig};
+use rig_core::providers::xai;
 use rig_core::streaming::Item;
 use rig_core::transcription::{TranscriptionRequestBuilder, WhisperLanguage};
 use rig_http::observer::{Observation, Observed, Observer, observing};
@@ -310,19 +308,24 @@ impl Observer for RecordingObserver {
     }
 }
 
-/// Google Cloud TTS (`GoogleTts`) signs requests through `Signed` +
-/// `HttpCredentialSource`, honors configurable regional/global endpoints,
-/// supports Chirp 3 HD and Gemini TTS (`modelName` + `prompt`), decodes WAV
-/// bytes, and never leaks credentials into `Observed` telemetry.
+/// `Signed` applies fresh `HttpCredentialSource` headers after extra headers
+/// (replacing any colliding `Authorization` header with a single sensitive
+/// value) while `Observed` remains completely credential-blind. Also verifies
+/// empty speech responses fail closed and non-OpenAI speech dialects reject
+/// unsupported `format`/`instructions`.
 #[tokio::test]
-async fn google_tts_regional_chirp_gemini_signed_and_credential_blind_observer() -> Result<()> {
-    let wav_header = b"RIFF\x24\x00\x00\x00WAVEfmt ";
-    let encoded_wav = BASE64_STANDARD.encode(wav_header);
-    let http = ScriptedHttp::new(move |_req| ok_json(&json!({"audioContent": encoded_wav})));
+async fn signed_transport_replaces_auth_keeps_observer_blind_and_speech_fails_closed() -> Result<()>
+{
+    let secret_token = "ya29.super-secret-bearer-token";
+    let decoy_token = "decoy-static-authorization";
+    let http = ScriptedHttp::new(|_req| ok_json(&json!({"text": "ok"})));
 
-    let secret_token = "ya29.super-secret-google-adc-token";
     let mut extra = HeaderMap::new();
-    extra.insert("x-test-client", HeaderValue::from_static("rig-tts"));
+    extra.insert("x-test-client", HeaderValue::from_static("rig-signed"));
+    extra.insert(
+        http::header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {decoy_token}"))?,
+    );
 
     let observed_http = Observed::new(
         Signed::new(http.clone(), StaticBearer::new(secret_token)).with_headers(extra),
@@ -332,60 +335,39 @@ async fn google_tts_regional_chirp_gemini_signed_and_credential_blind_observer()
     });
     let observer_dyn: Arc<dyn Observer> = Arc::clone(&observer) as Arc<dyn Observer>;
 
-    // 1. Regional endpoint + Chirp 3 HD voice.
-    let regional_wire = GoogleTts::regional("us")?.with_language("en-US");
-    ensure!(regional_wire.base_url == "https://us-texttospeech.googleapis.com/v1");
-    let regional_model = Model::new(regional_wire, observed_http.clone());
-    let chirp_reply = observing(Arc::clone(&observer_dyn), async {
-        regional_model
-            .call(AudioGenerationRequestBuilder::new("Hello.", "en-US-Chirp3-HD-Aoede").build())
-            .await
-    })
-    .await?;
-    ensure!(chirp_reply.audio.starts_with(b"RIFF"));
-    ensure!(chirp_reply.audio.get(8..12) == Some(&b"WAVE"[..]));
-
-    // 2. Global endpoint + Gemini TTS model field + prompt instructions.
-    let gemini_wire = GoogleTts::global()
-        .with_language("es-US")
-        .with_model("gemini-2.5-flash-tts");
-    let gemini_model = Model::new(gemini_wire, observed_http);
-    let gemini_reply = observing(Arc::clone(&observer_dyn), async {
-        gemini_model
-            .call(
-                AudioGenerationRequestBuilder::new("Hola.", "Aoede")
-                    .instructions("Speak slowly.")
-                    .build(),
-            )
-            .await
-    })
-    .await?;
-    ensure!(gemini_reply.audio.starts_with(b"RIFF"));
+    let req = Request::builder()
+        .method(http::Method::POST)
+        .uri("https://api.example.com/v1/test")
+        .body(RequestBody::Bytes(Bytes::new()))?;
+    let _ = observing(Arc::clone(&observer_dyn), observed_http.send(req)).await?;
 
     let sent = http.captured();
-    ensure!(sent.len() == 2);
+    ensure!(sent.len() == 1);
     if let Some(first) = sent.first() {
-        ensure!(first.uri == "https://us-texttospeech.googleapis.com/v1/text:synthesize");
+        ensure!(first.uri == "https://api.example.com/v1/test");
+        let auth_values: Vec<&HeaderValue> = first
+            .headers
+            .get_all(http::header::AUTHORIZATION)
+            .iter()
+            .collect();
         ensure!(
-            first.headers.get(http::header::AUTHORIZATION)
-                == Some(&HeaderValue::from_str(&format!("Bearer {secret_token}"))?)
+            auth_values.len() == 1,
+            "expected exactly 1 Authorization header, got {}",
+            auth_values.len()
         );
-        ensure!(first.headers.get("x-test-client") == Some(&HeaderValue::from_static("rig-tts")));
-        let body: Value = serde_json::from_slice(&first.body_bytes)?;
-        ensure!(body.pointer("/voice/name") == Some(&json!("en-US-Chirp3-HD-Aoede")));
-        ensure!(body.pointer("/voice/languageCode") == Some(&json!("en-US")));
-        ensure!(body.pointer("/voice/modelName").is_none());
-        ensure!(body.pointer("/audioConfig/audioEncoding") == Some(&json!("LINEAR16")));
-    }
-    if let Some(second) = sent.get(1) {
-        ensure!(second.uri == "https://texttospeech.googleapis.com/v1/text:synthesize");
-        let body: Value = serde_json::from_slice(&second.body_bytes)?;
-        ensure!(body.pointer("/voice/modelName") == Some(&json!("gemini-2.5-flash-tts")));
-        ensure!(body.pointer("/voice/name") == Some(&json!("Aoede")));
-        ensure!(body.pointer("/input/prompt") == Some(&json!("Speak slowly.")));
+        let auth = auth_values
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("missing Authorization"))?;
+        ensure!(auth.to_str()? == format!("Bearer {secret_token}"));
+        ensure!(
+            auth.is_sensitive(),
+            "StaticBearer Authorization header must be marked sensitive"
+        );
+        ensure!(
+            first.headers.get("x-test-client") == Some(&HeaderValue::from_static("rig-signed"))
+        );
     }
 
-    // Observer MUST NEVER record the bearer credential header.
     let recorded = observer
         .seen
         .lock()
@@ -393,9 +375,54 @@ async fn google_tts_regional_chirp_gemini_signed_and_credential_blind_observer()
         .unwrap_or_default();
     ensure!(!recorded.is_empty(), "observer should have seen HTTP calls");
     ensure!(
-        !recorded.contains(secret_token),
+        !recorded.contains(secret_token) && !recorded.contains(decoy_token),
         "observer leaked credential token: {recorded}"
     );
+
+    // Empty HTTP 200 speech response must fail rather than returning empty audio.
+    let empty_http = ScriptedHttp::new(|_req| {
+        let stream: BoxedStream = Box::pin(futures::stream::iter([Ok(Bytes::new())]));
+        Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(http::header::CONTENT_TYPE, "application/octet-stream")
+            .body(stream)?)
+    });
+    let empty_model = OpenAIConfig::new("sk-test")
+        .with_base_url("https://api.openai.example/v1")
+        .connect(DynHttpClient::new(empty_http))
+        .audio_generation(GPT_4O_MINI_TTS);
+    let empty_err = empty_model
+        .call(AudioGenerationRequestBuilder::new("Hello", "marin").build())
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("expected error on empty audio body"))?;
+    ensure!(matches!(empty_err, ProviderError::Response(_)));
+
+    // xAI speech dialect must fail closed on explicit `format` or `instructions`.
+    let xai_model = OpenAIConfig::with_key(&xai::DIALECT, "xai-test")
+        .with_base_url("https://api.x.example/v1")
+        .connect(DynHttpClient::new(http.clone()))
+        .audio_generation(xai::GROK_4);
+    let fmt_err = xai_model
+        .call(
+            AudioGenerationRequestBuilder::new("Hello", "eve")
+                .format(AudioEncoding::Pcm)
+                .build(),
+        )
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("expected encode error for xAI format"))?;
+    ensure!(matches!(fmt_err, ProviderError::Request(_)));
+    let instr_err = xai_model
+        .call(
+            AudioGenerationRequestBuilder::new("Hello", "eve")
+                .instructions("Speak softly.")
+                .build(),
+        )
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("expected encode error for xAI instructions"))?;
+    ensure!(matches!(instr_err, ProviderError::Request(_)));
 
     Ok(())
 }

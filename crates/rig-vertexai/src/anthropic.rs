@@ -30,7 +30,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
 use crate::VertexAi;
-use crate::client::host_for_location;
+use crate::client::{
+    host_for_location, validate_https_or_loopback_origin, validate_resource_segment,
+};
 
 /// The `anthropic_version` Vertex AI takes in the request body.
 pub const ANTHROPIC_VERSION_VERTEX: &str = "vertex-2023-10-16";
@@ -56,10 +58,15 @@ impl RawPredict {
         let mut provider = AnthropicConfig::with_key(&ANTHROPIC, Secret::default())
             .with_version(ANTHROPIC_VERSION_VERTEX);
         provider.addressing = Addressing::Url;
-        provider.base_url = format!(
-            "https://{}/v1/projects/{project}/locations/{location}/publishers/anthropic/models",
-            host_for_location(location)
-        );
+        provider.base_url = match (
+            validate_resource_segment("project", project),
+            host_for_location(location),
+        ) {
+            (Ok(()), Ok(host)) => format!(
+                "https://{host}/v1/projects/{project}/locations/{location}/publishers/anthropic/models"
+            ),
+            _ => String::new(),
+        };
         let model = model.into();
         let messages = provider.completion(model.as_str());
         let messages = match ProviderId::catalog(ANTHROPIC.name) {
@@ -115,17 +122,20 @@ impl Wire for RawPredict {
 
     fn encode(&self, request: CompletionRequest, mode: Mode) -> Result<Encoded, EncodeError> {
         let provider = &self.messages.provider;
+        let base_url = validate_https_or_loopback_origin(&provider.base_url)
+            .map_err(|err| EncodeError::request(err.to_string()))?;
         self.messages.encode_with(request, mode, |prepared| {
             let Prepared {
                 model, body, betas, ..
             } = prepared;
+            validate_resource_segment("model", &model)
+                .map_err(|err| EncodeError::request(err.to_string()))?;
             let method = match mode {
                 Mode::Unary => "rawPredict",
                 Mode::Streaming => "streamRawPredict",
             };
-            let mut builder =
-                http::Request::post(format!("{}/{model}:{method}", provider.base_url))
-                    .header(http::header::CONTENT_TYPE, "application/json");
+            let mut builder = http::Request::post(format!("{base_url}/{model}:{method}"))
+                .header(http::header::CONTENT_TYPE, "application/json");
             if !betas.is_empty() {
                 builder = builder.header("anthropic-beta", betas.join(","));
             }
