@@ -389,6 +389,7 @@ fn a_transcription_request_is_multipart() {
     let request = crate::transcription::TranscriptionRequest {
         data: b"RIFF".to_vec(),
         filename: "clip.wav".to_owned(),
+        content_type: None,
         language: Some("en".to_owned()),
         prompt: None,
         temperature: None,
@@ -511,6 +512,8 @@ fn the_xai_speech_body_differs_from_openais() {
         text: "hello".to_owned(),
         voice: voice.to_owned(),
         speed: 1.0,
+        format: None,
+        instructions: None,
         additional_params: None,
     };
     let encoded = OpenAIConfig::with_key(&XAI, "k")
@@ -558,6 +561,8 @@ fn azure_speech_carries_its_own_api_version() {
                 text: "hi".to_owned(),
                 voice: "alloy".to_owned(),
                 speed: 1.0,
+                format: None,
+                instructions: None,
                 additional_params: None,
             },
             Mode::Unary,
@@ -803,6 +808,8 @@ async fn the_hyperbolic_speech_body_and_reply_differ_from_openais() {
         text: "hello".to_owned(),
         voice: "EN-US".to_owned(),
         speed: 1.0,
+        format: None,
+        instructions: None,
         additional_params: None,
     };
     let encoded = OpenAIConfig::with_key(&HYPERBOLIC, "hb")

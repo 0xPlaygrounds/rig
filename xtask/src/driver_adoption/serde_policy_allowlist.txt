@@ -56,6 +56,7 @@ rig-bedrock/src/image.rs | serde_json::from_str::<TextToImageResponse>(&body) | 
 rig-bedrock/src/streaming.rs | let input = serde_json::from_str::<Value>(input) | Reads a tool use's accumulated input text, already delivered by its classified events, as the object its provider item holds; text that is not an object keeps a client call's item off and gives a hosted use `{}`, nothing is skipped.
 
 # --- vertexai: SDK reply restated as the REST chunk ------------------------
+rig-vertexai/src/client.rs | let map: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(frame.as_bytes()) | Parses one Vertex REST or SSE JSON object frame into GenerateContentChunk before handing it to GenerateContentDecoder; malformed JSON is returned as ProviderError::Response, never skipped.
 
 # --- item-shaped decoders: typed views of classified frames ----------------
 # Each decoder keeps a classified frame as JSON so the provider's item survives

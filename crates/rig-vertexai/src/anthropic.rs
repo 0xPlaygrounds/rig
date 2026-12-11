@@ -17,21 +17,22 @@
 //! # }
 //! ```
 
-use google_cloud_auth::credentials::CacheableResource;
 use rig_core::catalog::Catalog;
 use rig_core::completion::CompletionRequest;
 use rig_core::driver::{Exchange, Opening, Transport};
-use rig_core::error::{EncodeError, ProviderError};
+use rig_core::error::EncodeError;
 use rig_core::operation::Completion;
 use rig_core::providers::anthropic::streaming::{MessagesDecoder, MessagesDocument, MessagesEvent};
 use rig_core::providers::anthropic::{ANTHROPIC, Addressing, AnthropicConfig, Messages, Prepared};
 use rig_core::providers::registry::ProviderId;
 use rig_core::wire::{Descriptor, Encoded, Mode, Secret, Wire, WireFrame};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use crate::VertexAi;
-use crate::client::VertexAiClientError;
+use crate::client::{
+    host_for_location, validate_https_or_loopback_origin, validate_resource_segment,
+};
 
 /// The `anthropic_version` Vertex AI takes in the request body.
 pub const ANTHROPIC_VERSION_VERTEX: &str = "vertex-2023-10-16";
@@ -57,10 +58,15 @@ impl RawPredict {
         let mut provider = AnthropicConfig::with_key(&ANTHROPIC, Secret::default())
             .with_version(ANTHROPIC_VERSION_VERTEX);
         provider.addressing = Addressing::Url;
-        provider.base_url = format!(
-            "https://{}/v1/projects/{project}/locations/{location}/publishers/anthropic/models",
-            host(location)
-        );
+        provider.base_url = match (
+            validate_resource_segment("project", project),
+            host_for_location(location),
+        ) {
+            (Ok(()), Ok(host)) => format!(
+                "https://{host}/v1/projects/{project}/locations/{location}/publishers/anthropic/models"
+            ),
+            _ => String::new(),
+        };
         let model = model.into();
         let messages = provider.completion(model.as_str());
         let messages = match ProviderId::catalog(ANTHROPIC.name) {
@@ -102,15 +108,6 @@ fn catalog() -> &'static Catalog {
     })
 }
 
-/// The API host serving `location`.
-fn host(location: &str) -> String {
-    match location {
-        "global" => "aiplatform.googleapis.com".to_owned(),
-        "us" | "eu" => format!("aiplatform.{location}.rep.googleapis.com"),
-        region => format!("{region}-aiplatform.googleapis.com"),
-    }
-}
-
 impl Wire for RawPredict {
     type Op = Completion;
     type Payload = Encoded;
@@ -125,17 +122,20 @@ impl Wire for RawPredict {
 
     fn encode(&self, request: CompletionRequest, mode: Mode) -> Result<Encoded, EncodeError> {
         let provider = &self.messages.provider;
+        let base_url = validate_https_or_loopback_origin(&provider.base_url)
+            .map_err(|err| EncodeError::request(err.to_string()))?;
         self.messages.encode_with(request, mode, |prepared| {
             let Prepared {
                 model, body, betas, ..
             } = prepared;
+            validate_resource_segment("model", &model)
+                .map_err(|err| EncodeError::request(err.to_string()))?;
             let method = match mode {
                 Mode::Unary => "rawPredict",
                 Mode::Streaming => "streamRawPredict",
             };
-            let mut builder =
-                http::Request::post(format!("{}/{model}:{method}", provider.base_url))
-                    .header(http::header::CONTENT_TYPE, "application/json");
+            let mut builder = http::Request::post(format!("{base_url}/{model}:{method}"))
+                .header(http::header::CONTENT_TYPE, "application/json");
             if !betas.is_empty() {
                 builder = builder.header("anthropic-beta", betas.join(","));
             }
@@ -152,29 +152,12 @@ impl Wire for RawPredict {
     }
 }
 
-/// Sends through the client's HTTP transport with the client's Google
+/// Sends through the client's HTTP transport with extra headers and Google
 /// credentials. A client built on a supplied prediction service holds no
 /// credentials and fails every request.
 impl Transport<RawPredict> for VertexAi {
-    fn send(&self, mut payload: Encoded, exchange: Exchange) -> Opening<WireFrame> {
-        let client = self.clone();
-        Opening::new(async move {
-            let credentials = client
-                .credentials()
-                .ok_or_else(|| ProviderError::request(VertexAiClientError::NoCredentials))?;
-            let headers = match credentials.headers(http::Extensions::new()).await {
-                Ok(CacheableResource::New { data, .. }) => data,
-                // Only a request that names a cached entity tag gets this.
-                Ok(CacheableResource::NotModified) => http::HeaderMap::new(),
-                Err(error) => {
-                    return Err(ProviderError::request(VertexAiClientError::Credentials(
-                        Arc::new(error),
-                    )));
-                }
-            };
-            payload.request.headers_mut().extend(headers);
-            <_ as Transport<RawPredict>>::send(client.http(), payload, exchange).await
-        })
+    fn send(&self, payload: Encoded, exchange: Exchange) -> Opening<WireFrame> {
+        self.send_signed_http::<RawPredict>(payload, exchange)
     }
 }
 

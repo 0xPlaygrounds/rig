@@ -34,12 +34,13 @@ pub struct RerankRequest {
     pub documents: Vec<String>,
 }
 
-/// Declare one unary modality operation.
+/// Declare one modality operation.
 macro_rules! modality_operation {
     (
         $(#[$doc:meta])*
         $op:ident {
             request: $request:ty,
+            $(event: $event:ty,)?
             response: $response:ty,
             telemetry: $telemetry:ident,
             fold: $fold:ty,
@@ -52,7 +53,7 @@ macro_rules! modality_operation {
 
         impl Operation for $op {
             type Request = $request;
-            type Event = Infallible;
+            type Event = modality_operation!(@event $($event)?);
             type End = $response;
             type Response = $response;
             type Fold = Traced<Self, $fold>;
@@ -97,6 +98,8 @@ macro_rules! modality_operation {
             fold: Whole<Self>, seed: |_: &_, _: &Call<'_>| Whole::stamping(stamp_fn!($response)),
         });
     };
+    (@event $event:ty) => { $event };
+    (@event) => { Infallible };
 }
 
 /// A fold whose response is recorded on the call's telemetry span.
@@ -178,8 +181,53 @@ modality_operation!(
 
 modality_operation!(
     /// Generating speech.
-    AudioGeneration(AudioGenerationRequest => AudioGenerationResponse, AudioGeneration)
+    ///
+    /// Unary calls return the complete [`AudioGenerationResponse`]. Streaming
+    /// calls on raw-audio wires yield [`bytes::Bytes`] chunks incrementally as
+    /// they arrive while `AudioFold` accumulates the full audio in memory;
+    /// pair streaming calls with
+    /// [`Limits::max_response_bytes`](crate::driver::Limits::max_response_bytes)
+    /// to bound memory use.
+    AudioGeneration {
+        request: AudioGenerationRequest,
+        event: bytes::Bytes,
+        response: AudioGenerationResponse,
+        telemetry: AudioGeneration,
+        fold: AudioFold,
+        seed: |_: &_, _: &Call<'_>| AudioFold { audio: Vec::new() },
+    }
 );
+
+/// Folds streamed [`bytes::Bytes`] audio chunks into an
+/// [`AudioGenerationResponse`] while preserving whole-document replies from
+/// JSON-envelope speech providers. Rejects empty responses.
+pub struct AudioFold {
+    audio: Vec<u8>,
+}
+
+impl Fold<AudioGeneration> for AudioFold {
+    fn absorb(&mut self, chunk: &bytes::Bytes) -> Result<(), ProviderError> {
+        self.audio.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        mut response: AudioGenerationResponse,
+        reply: Reply,
+    ) -> Result<AudioGenerationResponse, ProviderError> {
+        if response.audio.is_empty() && !self.audio.is_empty() {
+            response.audio = self.audio;
+        }
+        if response.audio.is_empty() {
+            return Err(ProviderError::Response(
+                "audio generation returned empty audio".to_owned(),
+            ));
+        }
+        stamp_fn!(AudioGenerationResponse)(&mut response, &reply);
+        Ok(response)
+    }
+}
 
 /// Pairs a reply's vectors positionally with the request's documents.
 /// Finishing rejects unequal vector and document counts, and widths that
