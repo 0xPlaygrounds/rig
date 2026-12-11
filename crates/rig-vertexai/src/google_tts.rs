@@ -28,9 +28,7 @@ use rig_core::audio_generation::{AudioEncoding, AudioGenerationRequest, AudioGen
 use rig_core::driver::{Exchange, Opening, Transport};
 use rig_core::error::{EncodeError, ProviderError};
 use rig_core::operation::AudioGeneration;
-use rig_core::wire::{
-    Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire, WireEvent, WireFrame,
-};
+use rig_core::wire::{Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire, WireFrame};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -252,27 +250,21 @@ impl Wire for GoogleTts {
     }
 
     fn decoder(&self) -> Self::Decoder {
-        DocumentDecoder::new(
-            |body| match serde_json::from_str::<SynthesizeResponse>(body) {
-                Ok(parsed) => WireEvent::Known(parsed),
-                Err(err) => WireEvent::Corrupt(err),
-            },
-            |reply| {
-                let bytes = BASE64_STANDARD
-                    .decode(reply.audio_content.trim())
-                    .map_err(|err| {
-                        ProviderError::Response(format!(
-                            "invalid base64 audioContent in Google Cloud TTS response: {err}"
-                        ))
-                    })?;
-                if bytes.is_empty() {
-                    return Err(ProviderError::Response(
-                        "Google Cloud TTS returned empty audioContent".to_owned(),
-                    ));
-                }
-                Ok(AudioGenerationResponse::new(bytes))
-            },
-        )
+        DocumentDecoder::json(|reply| {
+            let bytes = BASE64_STANDARD
+                .decode(reply.audio_content.trim())
+                .map_err(|err| {
+                    ProviderError::Response(format!(
+                        "invalid base64 audioContent in Google Cloud TTS response: {err}"
+                    ))
+                })?;
+            if bytes.is_empty() {
+                return Err(ProviderError::Response(
+                    "Google Cloud TTS returned empty audioContent".to_owned(),
+                ));
+            }
+            Ok(AudioGenerationResponse::new(bytes))
+        })
     }
 }
 

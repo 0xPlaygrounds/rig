@@ -970,6 +970,22 @@ impl<Op: Operation, Event> DocumentDecoder<Op, Event> {
     ) -> Self {
         Self { classify, end }
     }
+
+    /// The decoder that deserializes a whole JSON document into `Event` (routing
+    /// syntax or schema errors through [`WireEvent::Corrupt`]) and ends it with
+    /// `end`.
+    pub fn json(end: fn(Event) -> Result<Op::End, ProviderError>) -> Self
+    where
+        Event: serde::de::DeserializeOwned,
+    {
+        Self {
+            classify: |body| match serde_json::from_str::<Event>(body) {
+                Ok(parsed) => WireEvent::Known(parsed),
+                Err(err) => WireEvent::Corrupt(err),
+            },
+            end,
+        }
+    }
 }
 
 impl<Op: Operation, Event> Decoder<Op> for DocumentDecoder<Op, Event> {

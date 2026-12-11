@@ -28,8 +28,7 @@ use rig_core::embeddings::{Embedding as Vector, EmbeddingResponse};
 use rig_core::error::EncodeError;
 use rig_core::operation::Embedding;
 use rig_core::wire::{
-    Body, Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire, WireEvent,
-    WireFrame,
+    Body, Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire, WireFrame,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -54,35 +53,55 @@ pub const MAX_DOCUMENTS_PER_CALL: usize = 250;
 pub const GEMINI_EMBEDDING_MAX_DOCUMENTS: usize = 1;
 
 /// Task type hint sent per instance to Vertex AI `:predict` embeddings.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum VertexEmbeddingTaskType {
     /// Query text used for retrieval search.
-    #[serde(rename = "RETRIEVAL_QUERY")]
     RetrievalQuery,
     /// Document text indexed for retrieval search.
-    #[serde(rename = "RETRIEVAL_DOCUMENT")]
     RetrievalDocument,
     /// Semantic similarity scoring.
-    #[serde(rename = "SEMANTIC_SIMILARITY")]
     SemanticSimilarity,
     /// Classification tasks.
-    #[serde(rename = "CLASSIFICATION")]
     Classification,
     /// Clustering tasks.
-    #[serde(rename = "CLUSTERING")]
     Clustering,
     /// Question answering.
-    #[serde(rename = "QUESTION_ANSWERING")]
     QuestionAnswering,
     /// Fact verification.
-    #[serde(rename = "FACT_VERIFICATION")]
     FactVerification,
     /// Code retrieval query.
-    #[serde(rename = "CODE_RETRIEVAL_QUERY")]
     CodeRetrievalQuery,
     /// Any other task type string accepted by Vertex AI.
-    #[serde(untagged)]
     Other(String),
+}
+
+impl Serialize for VertexEmbeddingTaskType {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for VertexEmbeddingTaskType {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        Ok(match s.as_str() {
+            "RETRIEVAL_QUERY" => Self::RetrievalQuery,
+            "RETRIEVAL_DOCUMENT" => Self::RetrievalDocument,
+            "SEMANTIC_SIMILARITY" => Self::SemanticSimilarity,
+            "CLASSIFICATION" => Self::Classification,
+            "CLUSTERING" => Self::Clustering,
+            "QUESTION_ANSWERING" => Self::QuestionAnswering,
+            "FACT_VERIFICATION" => Self::FactVerification,
+            "CODE_RETRIEVAL_QUERY" => Self::CodeRetrievalQuery,
+            _ => Self::Other(s),
+        })
+    }
 }
 
 impl VertexEmbeddingTaskType {
@@ -345,36 +364,30 @@ impl Wire for PredictEmbedding {
     }
 
     fn decoder(&self) -> Self::Decoder {
-        DocumentDecoder::new(
-            |body| match serde_json::from_str::<PredictResponse>(body) {
-                Ok(parsed) => WireEvent::Known(parsed),
-                Err(err) => WireEvent::Corrupt(err),
-            },
-            |reply| {
-                let mut total_tokens: Option<u64> = None;
-                let mut vectors = Vec::with_capacity(reply.predictions.len());
-                for entry in reply.predictions {
-                    if let Some(count) = entry
-                        .embeddings
-                        .statistics
-                        .and_then(|s| s.parsed_token_count())
-                    {
-                        total_tokens = Some(total_tokens.unwrap_or(0).saturating_add(count));
-                    }
-                    vectors.push(Vector {
-                        document: String::new(),
-                        vec: entry.embeddings.values,
-                    });
+        DocumentDecoder::json(|reply| {
+            let mut total_tokens: Option<u64> = None;
+            let mut vectors = Vec::with_capacity(reply.predictions.len());
+            for entry in reply.predictions {
+                if let Some(count) = entry
+                    .embeddings
+                    .statistics
+                    .and_then(|s| s.parsed_token_count())
+                {
+                    total_tokens = Some(total_tokens.unwrap_or(0).saturating_add(count));
                 }
-                let mut response = EmbeddingResponse::new(vectors);
-                if let Some(tokens) = total_tokens {
-                    response.usage = Usage::new()
-                        .input_tokens(Some(tokens))
-                        .total_tokens(Some(tokens));
-                }
-                Ok(response)
-            },
-        )
+                vectors.push(Vector {
+                    document: String::new(),
+                    vec: entry.embeddings.values,
+                });
+            }
+            let mut response = EmbeddingResponse::new(vectors);
+            if let Some(tokens) = total_tokens {
+                response.usage = Usage::new()
+                    .input_tokens(Some(tokens))
+                    .total_tokens(Some(tokens));
+            }
+            Ok(response)
+        })
     }
 }
 
