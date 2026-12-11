@@ -18,7 +18,10 @@ use rig::completion::ToolDefinition;
 use rig::http_client::{NoBody, Request};
 use rig::link::socket::Sockets;
 use rig::link::{Ordered, Protocol};
-use rig::live::{LiveEvent, LiveLane, LiveRequest, LiveSetup, ReplyStatus, Voice};
+use rig::live::{
+    LiveControl, LiveEvent, LiveLane, LiveMachine, LiveMedia, LiveSetup, LiveWire, ReplyStatus,
+    Voice,
+};
 use rig::session::{Clock, LinkSession};
 use rig::ws_client::{ConnectOptions, Frame, WebSocket, WebSocketClientExt};
 use rig_cassette::http::link::{Like, LinkRules, Links};
@@ -216,7 +219,7 @@ where
             Some(Err(_)) => panic!("the session failed"),
             None => {
                 let audio = microphone.pop_front().unwrap_or_else(|| vec![0; frame]);
-                let sent = session.command(clock.now(), LiveRequest::Audio(audio.into()));
+                let sent = session.media(clock.now(), LiveMedia::Audio(audio.into()));
                 assert!(sent.is_ok(), "a microphone frame was refused");
                 next_frame = next_frame.map(|at| at + FRAME);
                 false
@@ -225,8 +228,8 @@ where
         // What the last turn told is read before the session is left.
         while let Some(event) = session.event() {
             let now = clock.now();
-            let mut ask = |request: LiveRequest| {
-                let asked = session.command(now, request);
+            let mut ask = |cmd: LiveControl| {
+                let asked = session.control(now, cmd);
                 assert!(asked.is_ok(), "a request was refused");
             };
             match event {
@@ -250,7 +253,7 @@ where
                     if chunk.reply == 1 && end >= BARGE && !std::mem::replace(&mut barged, true) {
                         microphone = frames("paris_weather");
                         if cut_at_barge && !std::mem::replace(&mut cut, true) {
-                            ask(LiveRequest::Cut {
+                            ask(LiveControl::Cut {
                                 reply: 1,
                                 played: HEARD,
                             });
@@ -260,7 +263,7 @@ where
                 LiveEvent::PersonStarted => {
                     told.person_started += 1;
                     if barged && !std::mem::replace(&mut cut, true) {
-                        ask(LiveRequest::Cut {
+                        ask(LiveControl::Cut {
                             reply: 1,
                             played: HEARD,
                         });
@@ -274,7 +277,7 @@ where
                 } => {
                     told.tool_calls.push((name, arguments));
                     let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                    ask(LiveRequest::ToolResult { call, output });
+                    ask(LiveControl::ToolResult { call, output });
                     answered = true;
                 }
                 LiveEvent::ReplyEnded { reply, status } => {
@@ -283,7 +286,7 @@ where
                     told.live.retain(|live| *live != reply);
                     if answered && said && !std::mem::replace(&mut closing, true) {
                         next_frame = None;
-                        ask(LiveRequest::Close);
+                        ask(LiveControl::Close);
                     }
                 }
                 LiveEvent::Heard(text) => told.heard.push_str(&text),
@@ -291,10 +294,15 @@ where
                 LiveEvent::Truncated { played, reply } => {
                     (told.truncated, told.truncated_of) = (Some(played), Some(reply));
                 }
-                LiveEvent::Error(error) => told.errors.push(error.to_string()),
+                LiveEvent::Error(error)
+                | LiveEvent::Refused { error, .. }
+                | LiveEvent::DecisionFailed { error, .. } => told.errors.push(error.to_string()),
                 LiveEvent::ReplyStarted { reply } => told.began(reply),
                 LiveEvent::Ended(reason) => told.ended = Some(reason),
-                LiveEvent::PersonStopped | LiveEvent::NotTruncated { .. } => {}
+                LiveEvent::PersonStopped
+                | LiveEvent::NotTruncated { .. }
+                | LiveEvent::Accepted { .. }
+                | LiveEvent::Raw(_) => {}
             }
         }
         if over {
@@ -599,12 +607,9 @@ pub async fn two_turns_a_cut_and_a_tool_on_a_call<M, S>(
     held: fn(&M) -> u64,
 ) -> Told
 where
-    M: rig::session::Machine<
-            Link = rig::live::LiveChannel,
-            Command = LiveRequest,
-            Event = LiveEvent,
-        >,
-    S: rig::session::Machine<Command = LiveRequest, Event = LiveEvent>,
+    M: LiveMachine<Link = rig::live::LiveChannel>,
+    S: LiveMachine,
+    S::Link: LiveWire,
 {
     use rig::rig_webrtc::g711::Law;
     use rig::rig_webrtc::{Audio, Codec, Microphone, Speaker};
@@ -704,21 +709,21 @@ where
                 .into_iter()
                 .flat_map(i16::to_le_bytes)
                 .collect();
-            let asked = control.command(now, LiveRequest::Track(pcm.into()));
+            let asked = control.media(now, LiveMedia::Track(pcm.into()));
             assert!(asked.is_ok(), "a track frame was refused");
             told.handed += 1;
         }
         // The attached session ends first, where there is one.
         if closing && side.is_none() && !std::mem::replace(&mut closed, true) {
-            let asked = control.command(now, LiveRequest::Close);
+            let asked = control.control(now, LiveControl::Close);
             assert!(asked.is_ok(), "the close was refused");
         }
         let placed_now: Vec<_> = std::iter::from_fn(|| control.event())
             .map(|event| (false, event))
             .collect();
         for (attached, event) in events.into_iter().chain(placed_now) {
-            let mut ask = |request: LiveRequest| {
-                let asked = control.command(now, request);
+            let mut ask = |cmd: LiveControl| {
+                let asked = control.control(now, cmd);
                 assert!(asked.is_ok(), "a request was refused");
             };
             match event {
@@ -736,11 +741,11 @@ where
                     ..
                 } => {
                     let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                    let result = LiveRequest::ToolResult { call, output };
+                    let result = LiveControl::ToolResult { call, output };
                     // One owner answers: the attached session when there is one.
                     match (&mut side, attached) {
                         (Some(side), true) => {
-                            let asked = side.command(now, result);
+                            let asked = side.control(now, result);
                             assert!(asked.is_ok(), "the attached session refused the result");
                         }
                         (None, false) => ask(result),
@@ -749,7 +754,9 @@ where
                     told.tool_calls.push((name, arguments));
                     answered = true;
                 }
-                LiveEvent::Error(error) => told.errors.push(error.to_string()),
+                LiveEvent::Error(error)
+                | LiveEvent::Refused { error, .. }
+                | LiveEvent::DecisionFailed { error, .. } => told.errors.push(error.to_string()),
                 // The attached session is told what the call's is: it is counted once.
                 _ if attached => {}
                 LiveEvent::Audio(chunk) => {
@@ -767,7 +774,7 @@ where
                     if chunk.reply == 1 && end >= BARGE && !std::mem::replace(&mut barged, true) {
                         microphone = frames("paris_weather");
                         if cut_at_barge && !std::mem::replace(&mut cut, true) {
-                            ask(LiveRequest::Cut {
+                            ask(LiveControl::Cut {
                                 reply: 1,
                                 played: HEARD,
                             });
@@ -777,7 +784,7 @@ where
                 LiveEvent::PersonStarted => {
                     told.person_started += 1;
                     if barged && !std::mem::replace(&mut cut, true) {
-                        ask(LiveRequest::Cut {
+                        ask(LiveControl::Cut {
                             reply: 1,
                             played: HEARD,
                         });
@@ -790,7 +797,7 @@ where
                     if answered && said && !std::mem::replace(&mut closing, true) {
                         next_frame = None;
                         if let Some(side) = &mut side {
-                            let asked = side.command(now, LiveRequest::Close);
+                            let asked = side.control(now, LiveControl::Close);
                             assert!(asked.is_ok(), "the attached session refused its close");
                         }
                     }
@@ -802,7 +809,10 @@ where
                 }
                 LiveEvent::ReplyStarted { reply } => told.began(reply),
                 LiveEvent::Ended(reason) => told.ended = Some(reason),
-                LiveEvent::PersonStopped | LiveEvent::NotTruncated { .. } => {}
+                LiveEvent::PersonStopped
+                | LiveEvent::NotTruncated { .. }
+                | LiveEvent::Accepted { .. }
+                | LiveEvent::Raw(_) => {}
             }
         }
     }

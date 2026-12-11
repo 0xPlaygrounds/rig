@@ -12,7 +12,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use divan::{AllocProfiler, Bencher, black_box};
-use rig_core::live::{LiveEvent, LiveLane, LiveRequest, LiveSetup, LiveSocket};
+use rig_core::live::{LiveEvent, LiveInput, LiveLane, LiveMedia, LiveSetup, LiveSocket};
 use rig_core::providers::gemini::live::GeminiLive;
 use rig_core::providers::openai::gpt_live::GptLive;
 use rig_core::providers::openai::realtime::Realtime;
@@ -95,7 +95,7 @@ fn gpt_live_outbound_mic_20ms(bencher: Bencher) {
         now += Duration::from_millis(20);
         let _ = machine.step(
             now,
-            Input::Command(LiveRequest::Audio(samples.clone())),
+            Input::Command(LiveInput::Media(LiveMedia::Audio(samples.clone()))),
             &mut tx,
         );
         let dropped = tx.clear(LiveLane::Audio);
@@ -159,7 +159,7 @@ fn realtime_outbound_mic_20ms(bencher: Bencher) {
         now += Duration::from_millis(20);
         let _ = machine.step(
             now,
-            Input::Command(LiveRequest::Audio(samples.clone())),
+            Input::Command(LiveInput::Media(LiveMedia::Audio(samples.clone()))),
             &mut tx,
         );
         let dropped = tx.clear(LiveLane::Audio);
@@ -230,7 +230,7 @@ fn gemini_live_outbound_mic_20ms(bencher: Bencher) {
         now += Duration::from_millis(20);
         let _ = machine.step(
             now,
-            Input::Command(LiveRequest::Audio(samples.clone())),
+            Input::Command(LiveInput::Media(LiveMedia::Audio(samples.clone()))),
             &mut tx,
         );
         let dropped = tx.clear(LiveLane::Audio);

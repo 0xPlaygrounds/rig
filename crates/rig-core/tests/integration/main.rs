@@ -5,7 +5,13 @@
 mod custom_token_store;
 mod decisions_http;
 #[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
+mod live_error_policy;
+#[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
 mod live_fake_smoke;
+#[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
+mod live_observer;
+#[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
+mod live_receipts;
 mod macro_hygiene;
 mod model_listing_warnings;
 #[cfg(feature = "kit")]

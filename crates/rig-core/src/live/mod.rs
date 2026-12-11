@@ -1,16 +1,18 @@
-//! The vocabulary of a live voice session: what an app asks ([`LiveRequest`])
-//! and is told ([`LiveEvent`]), audio as chunks placed in the reply they
-//! belong to, and the setup every provider's machine reads. A provider's
-//! machine on a wire that carries audio in its events is a [`Voice`]: an app
-//! written against these types runs on any of them. This module names no provider.
+//! The vocabulary of a live voice session: what an app asks ([`LiveInput`],
+//! split into high-frequency [`LiveMedia`] and receipt-correlated
+//! [`LiveControl`]) and is told ([`LiveEvent`]), audio as chunks placed in the
+//! reply they belong to, and the setup every provider's machine reads. A
+//! provider's machine on a wire that carries audio in its events is a [`Voice`]:
+//! an app written against these types runs on any of them. This module names no
+//! provider.
 //!
-//! A machine is a pure [`Machine`]: a [`LinkSession`](crate::session::LinkSession)
+//! A machine is a pure [`Machine`]: a [`LinkSession`]
 //! runs it on a link. A [`LiveWire`] says where the audio travels:
 //! [`LiveSocket`] is one WebSocket with audio inside the events,
 //! [`LiveChannel`] a channel of events beside media tracks, and
 //! [`LiveSideband`] a second socket attached to a session whose audio is on
 //! another connection. On a channel the app reads the track itself and
-//! hands each decoded frame to the machine as [`LiveRequest::Track`]. A
+//! hands each decoded frame to the machine as [`LiveMedia::Track`]. A
 //! track names no reply, so a machine places a frame by a rule of its own,
 //! which its documentation states: by what the events said before the
 //! frame was handed over, or by the frame's sound. A frame it places in no
@@ -20,22 +22,23 @@
 //!
 //! A request made before [`LiveEvent::Ready`] is refused with
 //! [`LiveError::NotReady`], so that the setup is the first frame a machine
-//! sends. Two are not refused then: [`LiveRequest::Close`] is carried out,
+//! sends. Two are not refused then: [`LiveControl::Close`] is carried out,
 //! on the link, and on a wire whose audio is on a track a
-//! [`LiveRequest::Track`] frame is taken and placed in no reply. On any
+//! [`LiveMedia::Track`] frame is taken and placed in no reply. On any
 //! other wire that frame is refused like the rest.
 //!
 //! ```
-//! use rig_core::live::{AudioFormat, LiveRequest};
+//! use rig_core::live::{AudioFormat, LiveControl};
 //!
 //! let format = AudioFormat::pcm16(24_000);
 //! let played = format.duration(4_800);
 //! assert_eq!(played.as_millis(), 100);
-//! let cut = LiveRequest::Cut { reply: 1, played };
+//! let cut = LiveControl::Cut { reply: 1, played };
 //! # drop(cut);
 //! ```
 
 use std::ops::ControlFlow;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
@@ -48,7 +51,7 @@ use crate::completion::ToolDefinition;
 use crate::error::ProviderError;
 use crate::http_client::{self, HttpClientExt, MultipartForm, NoBody, Request, RequestBody};
 use crate::link::{Close, Lane, Ordered, Protocol};
-use crate::session::{Machine, Turn, Tx};
+use crate::session::{LinkSession, Machine, Turn, Tx};
 
 /// The lanes of a live session. Frames of one lane keep their order. A
 /// frame of [`Control`](Self::Control) that is ready goes before queued
@@ -275,9 +278,12 @@ pub struct LiveSetup {
     pub extra: Option<Value>,
 }
 
-/// What an app asks of a live session.
+/// Identifier of a provider delegation or tool call within a live session.
+pub type DelegationId = String;
+
+/// High-frequency media input handed to a live session without a [`CommandId`].
 #[derive(Clone, Debug, PartialEq)]
-pub enum LiveRequest {
+pub enum LiveMedia {
     /// Microphone samples in the machine's [`Voice::INPUT`] format. They may
     /// be dropped if still queued when [`MIC_STALE`] has elapsed.
     Audio(Bytes),
@@ -288,8 +294,13 @@ pub enum LiveRequest {
     /// The microphone's audio ended for now. A machine whose provider
     /// decides the turns alone sends nothing for it.
     EndOfSpeech,
+}
+
+/// Control command sent to a live session and correlated by [`CommandId`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum LiveControl {
     /// Text from the person. A provider that takes none answers it with
-    /// [`LiveEvent::Error`].
+    /// [`LiveEvent::Error`] or [`LiveEvent::Refused`].
     Text(String),
     /// Stop the reply: no more of its audio is emitted and no new tool call
     /// of it is announced. The calls it made wait for no result if it has
@@ -321,13 +332,29 @@ pub enum LiveRequest {
     Close,
 }
 
+/// What an app asks of a live session: either unnumbered media or a
+/// [`CommandId`]-tagged control command.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LiveInput {
+    /// High-frequency microphone, track, or turn-end media input.
+    Media(LiveMedia),
+    /// Control command correlated by [`CommandId`].
+    Control(CommandId, LiveControl),
+}
+
+impl From<LiveMedia> for LiveInput {
+    fn from(media: LiveMedia) -> Self {
+        Self::Media(media)
+    }
+}
+
 /// How a reply ended.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ReplyStatus {
     /// It ended and was not cut before that. Where the provider marks no
     /// end, the machine takes its silence for one.
     Completed,
-    /// It was cut before its end: by a [`LiveRequest::Cut`], or by the
+    /// It was cut before its end: by a [`LiveControl::Cut`], or by the
     /// provider, as when the person spoke.
     Cut,
     /// Any other end, in the provider's word.
@@ -367,7 +394,7 @@ pub enum LiveEvent {
         /// The text.
         text: String,
     },
-    /// The model calls a tool. Answer with [`LiveRequest::ToolResult`]. A
+    /// The model calls a tool. Answer with [`LiveControl::ToolResult`]. A
     /// call is announced once, and none for a reply that was cut or ended.
     ToolCall {
         /// The reply that made the call: one that began before this event.
@@ -401,9 +428,34 @@ pub enum LiveEvent {
         /// The reply.
         reply: u64,
     },
+    /// The provider acknowledged a control command correlated by `command`.
+    Accepted {
+        /// The command that was accepted.
+        command: CommandId,
+        /// Provider event id and optional audio offsets.
+        receipt: Receipt,
+    },
+    /// The provider or local admission refused a specific control command.
+    Refused {
+        /// The command that was refused.
+        command: CommandId,
+        /// Why it was refused.
+        error: LiveError,
+    },
+    /// A pending delegation or native decision failed.
+    DecisionFailed {
+        /// The delegation id, when known.
+        delegation: Option<DelegationId>,
+        /// Why it failed.
+        error: LiveError,
+    },
+    /// An unrecognized JSON object frame received on the wire (emitted only
+    /// when [`LiveOptions::raw_events`] is enabled).
+    Raw(RawFrame),
     /// The provider ended the session in order, for this reason.
     Ended(String),
-    /// Something was refused. The session goes on unless the link ends.
+    /// Something was refused. The session goes on unless the error ends it or
+    /// the link ends.
     Error(LiveError),
 }
 
@@ -417,6 +469,12 @@ pub enum LiveError {
         code: Option<String>,
         /// Its message.
         message: String,
+        /// The parameter named by the provider, when it gave one.
+        param: Option<String>,
+        /// The correlated command id, when the error named one.
+        command: Option<CommandId>,
+        /// Whether the session survives this refusal or ends.
+        class: ErrorClass,
     },
     /// The provider closed the link with a status other than a normal end.
     #[error("the provider closed the session: {code} {reason}")]
@@ -441,21 +499,93 @@ pub enum LiveError {
     /// The request cannot be made on this wire or of this provider.
     #[error("{0}")]
     Unsupported(&'static str),
+    /// A receipted command received no acknowledgment before [`LiveOptions::receipt_deadline`].
+    #[error("command {command} timed out waiting for a receipt")]
+    ReceiptTimedOut {
+        /// The command whose receipt did not arrive in time.
+        command: CommandId,
+    },
+    /// Too many unacknowledged commands are already in flight.
+    #[error("too many pending commands waiting for receipts (limit {limit})")]
+    TooManyPendingCommands {
+        /// Maximum number of pending receipted commands allowed at once.
+        limit: usize,
+    },
+}
+
+/// Common contract of every live voice machine across all wire topologies
+/// ([`LiveSocket`], [`LiveChannel`], [`LiveSideband`]).
+pub trait LiveMachine: Machine<Command = LiveInput, Event = LiveEvent, Link: LiveWire> {
+    /// Allocate the next monotonic [`CommandId`] for a control command.
+    fn next_command_id(&self) -> CommandId;
+
+    /// Wire `client_event_id` prefix used by this machine to prevent collisions
+    /// across connections attached to one session.
+    fn command_id_prefix(&self) -> &'static str;
 }
 
 /// A provider's live machine on a wire with audio in its events: any of
-/// them runs an app written against [`LiveRequest`] and [`LiveEvent`].
-pub trait Voice: Machine<Command = LiveRequest, Event = LiveEvent> {
+/// them runs an app written against [`LiveInput`] and [`LiveEvent`].
+pub trait Voice: LiveMachine {
     /// The format of the microphone audio it takes.
     const INPUT: AudioFormat;
     /// The format of the reply audio it emits.
     const OUTPUT: AudioFormat;
 }
 
+impl<M: LiveMachine> LinkSession<M> {
+    /// Step the live machine with a control command, assigning a fresh
+    /// [`CommandId`] and returning it when the session remains open.
+    pub fn control(
+        &mut self,
+        now: Duration,
+        control: LiveControl,
+    ) -> Result<ControlFlow<(), CommandId>, ProviderError> {
+        let id = self.machine.next_command_id();
+        match self.command(now, LiveInput::Control(id, control))? {
+            ControlFlow::Continue(()) => Ok(ControlFlow::Continue(id)),
+            ControlFlow::Break(()) => Ok(ControlFlow::Break(())),
+        }
+    }
+
+    /// Step the live machine with high-frequency media input (no [`CommandId`]).
+    pub fn media(&mut self, now: Duration, media: LiveMedia) -> Turn {
+        self.command(now, LiveInput::Media(media))
+    }
+
+    /// Install a [`LinkObserver`] with default [`ObserverOptions`] (`observe_audio: false`).
+    /// Handshake headers and credentials never reach the observer.
+    #[must_use]
+    pub fn with_observer(self, observer: Arc<dyn LinkObserver>) -> Self {
+        self.with_observer_options(observer, ObserverOptions::default())
+    }
+
+    /// Install a [`LinkObserver`] with explicit [`ObserverOptions`].
+    #[must_use]
+    pub fn with_observer_options(
+        self,
+        observer: Arc<dyn LinkObserver>,
+        options: ObserverOptions,
+    ) -> Self {
+        let prefix = self.machine.command_id_prefix();
+        self.with_tap(Box::new(LiveTap::new(observer, options, prefix)))
+    }
+}
+
+mod control;
 mod json;
+mod observer;
 mod replies;
 
+pub use control::{
+    CommandId, ErrorClass, ErrorMatch, ErrorPolicy, LiveOptions, MAX_PENDING_RECEIPTS, RawFrame,
+    Receipt,
+};
+pub use observer::{LinkObservation, LinkObserver, ObserverOptions, StartupOutcome, StartupPhase};
+
+pub(crate) use control::{CommandIds, Receipts};
 pub(crate) use json::{InlineList, OptBool, OptObj, OptStr, OptU64, parse_object};
+use observer::LiveTap;
 pub(crate) use replies::Replies;
 #[cfg(test)]
 use replies::{CALLS, KEPT};
@@ -507,26 +637,30 @@ pub(crate) fn text<'a>(event: &'a Value, pointer: &str) -> &'a str {
         .unwrap_or_default()
 }
 
-/// Whether a session whose audio is on `route` takes `request` now. The
+/// Whether a session whose audio is on `route` takes `input` now. The
 /// setup is the first frame, so before the session is `ready` only a close
 /// and a frame of the wire's own track are taken.
-pub(crate) fn admit(
-    route: AudioRoute,
-    ready: bool,
-    request: &LiveRequest,
-) -> Result<(), LiveError> {
+pub(crate) fn admit(route: AudioRoute, ready: bool, input: &LiveInput) -> Result<(), LiveError> {
     use AudioRoute::{Elsewhere, Events, Track};
-    use LiveRequest::{Audio, Close, Cut, EndOfSpeech, Text, ToolResult};
-    let why = match (ready, route, request) {
-        (_, _, Close) | (_, Track, LiveRequest::Track(_)) => return Ok(()),
-        (false, _, Audio(_) | EndOfSpeech | Text(_) | Cut { .. } | ToolResult { .. })
-        | (false, Events | Elsewhere, LiveRequest::Track(_)) => return Err(LiveError::NotReady),
-        (true, _, Text(_) | ToolResult { .. })
-        | (true, Events, Audio(_))
-        | (true, Events | Track, EndOfSpeech | Cut { .. }) => return Ok(()),
-        (true, Events | Elsewhere, LiveRequest::Track(_)) => "this wire has no media track",
-        (true, Track, Audio(_)) => "this wire carries the microphone on its media track",
-        (true, Elsewhere, Audio(_) | EndOfSpeech | Cut { .. }) => {
+    use LiveControl::{Close, Cut, Text, ToolResult};
+    use LiveInput::{Control, Media};
+    use LiveMedia::{Audio, EndOfSpeech};
+    let why = match (ready, route, input) {
+        (_, _, Control(_, Close)) | (_, Track, Media(LiveMedia::Track(_))) => return Ok(()),
+        (
+            false,
+            _,
+            Media(Audio(_) | EndOfSpeech) | Control(_, Text(_) | Cut { .. } | ToolResult { .. }),
+        )
+        | (false, Events | Elsewhere, Media(LiveMedia::Track(_))) => {
+            return Err(LiveError::NotReady);
+        }
+        (true, _, Control(_, Text(_) | ToolResult { .. }))
+        | (true, Events, Media(Audio(_)))
+        | (true, Events | Track, Media(EndOfSpeech) | Control(_, Cut { .. })) => return Ok(()),
+        (true, Events | Elsewhere, Media(LiveMedia::Track(_))) => "this wire has no media track",
+        (true, Track, Media(Audio(_))) => "this wire carries the microphone on its media track",
+        (true, Elsewhere, Media(Audio(_) | EndOfSpeech) | Control(_, Cut { .. })) => {
             "a sideband hears and plays nothing: audio, turns and cuts are the call's"
         }
     };

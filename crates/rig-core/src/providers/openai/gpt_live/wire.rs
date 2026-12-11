@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 
 use super::FORMAT;
-use crate::live::{AudioRoute, LiveSetup, LiveWire, OptObj, OptStr, merged};
+use crate::live::{AudioRoute, LiveSetup, LiveWire, OptObj, OptStr, OptU64, merged};
 
 /// The session `setup` starts on the wire `W`.
 pub(super) fn start<W: LiveWire>(setup: LiveSetup) -> Value {
@@ -25,9 +25,17 @@ pub(super) struct GptLiveFrame<'a> {
     #[serde(rename = "type", default, borrow)]
     pub(super) kind: OptStr<'a>,
     #[serde(default, borrow)]
+    pub(super) event_id: OptStr<'a>,
+    #[serde(default, borrow)]
+    pub(super) client_event_id: OptStr<'a>,
+    #[serde(default, borrow)]
     pub(super) delta: OptStr<'a>,
     #[serde(default, borrow)]
     pub(super) reason: OptStr<'a>,
+    #[serde(default)]
+    pub(super) start_ms: OptU64,
+    #[serde(default)]
+    pub(super) end_ms: OptU64,
     #[serde(default, borrow)]
     pub(super) session: OptObj<GptLiveSession<'a>>,
     #[serde(default, borrow)]
@@ -56,6 +64,7 @@ pub(super) struct GptLiveDelegation<'a> {
 pub(super) struct TextItemCreate<'a> {
     #[serde(rename = "type")]
     pub(super) kind: &'static str,
+    pub(super) client_event_id: &'a str,
     pub(super) item: TextItem<'a>,
 }
 
@@ -78,6 +87,7 @@ pub(super) struct TextPart<'a> {
 pub(super) struct CommentaryAppend<'a> {
     #[serde(rename = "type")]
     pub(super) kind: &'static str,
+    pub(super) client_event_id: &'a str,
     pub(super) delegation_id: &'a str,
     pub(super) content: &'a str,
 }

@@ -62,15 +62,21 @@ fn the_setup_is_the_first_frame_with_each_field_where_the_provider_reads_it() {
     }
     // A request before the link opened is refused, and a close then is the link's.
     let mut early = Bench::unopened(GptLive::new(setup(true)));
-    early.ask(LiveRequest::Text("too soon".into()));
-    assert_eq!(early.told(), [LiveEvent::Error(LiveError::NotReady)]);
+    let early_cmd = early.control(LiveControl::Text("too soon".into()));
+    assert_eq!(
+        early.told(),
+        [LiveEvent::Refused {
+            command: early_cmd,
+            error: LiveError::NotReady,
+        }]
+    );
     let sent = early.sent();
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(
         sent.first().map(|first| text(first, "/type")),
         Some("session.start")
     );
-    early.ask(LiveRequest::Close);
+    early.control(LiveControl::Close);
     assert_eq!(
         (early.sent().len(), early.link.script().closed.clone()),
         (1, Some(None))
@@ -149,11 +155,11 @@ fn a_cut_holds_back_the_rest_of_the_reply_until_the_provider_falls_silent() {
     let mut bench = ready();
     bench.read(stream(2, true));
     let sent = bench.sent().len();
-    bench.ask(LiveRequest::Cut {
+    bench.control(LiveControl::Cut {
         reply: 1,
         played: Duration::from_millis(100),
     });
-    bench.ask(LiveRequest::EndOfSpeech);
+    bench.media(LiveMedia::EndOfSpeech);
     assert_eq!(
         bench.sent().len(),
         sent,
@@ -187,7 +193,7 @@ fn a_cut_reply_also_ends_when_the_provider_speaks_after_it_heard_the_person() {
     for words_first in [true, false] {
         let mut bench = ready();
         bench.read([stream(2, true), vec![said(" Once")]].concat());
-        bench.ask(LiveRequest::Cut {
+        bench.control(LiveControl::Cut {
             reply: 1,
             played: Duration::ZERO,
         });
@@ -240,7 +246,7 @@ fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
         name: String::new(),
         arguments: String::new(),
     };
-    let result = |call: &str| LiveRequest::ToolResult {
+    let result = |call: &str| LiveControl::ToolResult {
         call: call.into(),
         output: "18 degrees".into(),
     };
@@ -274,7 +280,7 @@ fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
     );
     assert_eq!(audio(&told), [(2, 0, 4_800), (2, 100, 4_800)]);
     // A cut reply delegates nothing: it ends, and the next reply made the call.
-    bench.ask(LiveRequest::Cut {
+    bench.control(LiveControl::Cut {
         reply: 2,
         played: Duration::ZERO,
     });
@@ -290,12 +296,19 @@ fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
         Some(&[cut, LiveEvent::ReplyStarted { reply: 3 }, call(3, "d3")][..])
     );
     let before = bench.sent().len();
+    let mut d2_cmd = None;
     for id in ["d1", "d2", "d3"] {
-        bench.ask(result(id));
+        let cmd = bench.control(result(id));
+        if id == "d2" {
+            d2_cmd = Some(cmd);
+        }
     }
     assert_eq!(
         bench.told(),
-        [LiveEvent::Error(LiveError::UnknownCall("d2".into()))]
+        [LiveEvent::Refused {
+            command: d2_cmd.expect("d2 command"),
+            error: LiveError::UnknownCall("d2".into()),
+        }]
     );
     assert_eq!(
         bench.sent().len(),
@@ -314,16 +327,19 @@ fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
 #[test]
 fn a_delegation_is_a_tool_call_answered_once_as_commentary() {
     let mut bench = ready();
-    let result = |call: &str| LiveRequest::ToolResult {
+    let result = |call: &str| LiveControl::ToolResult {
         call: call.into(),
         output: "18 degrees".into(),
     };
     let sent = bench.sent().len();
     // A result for a delegation the provider has not made is not sent.
-    bench.ask(result("d1"));
+    let first_cmd = bench.control(result("d1"));
     assert_eq!(
         bench.told(),
-        [LiveEvent::Error(LiveError::UnknownCall("d1".into()))]
+        [LiveEvent::Refused {
+            command: first_cmd,
+            error: LiveError::UnknownCall("d1".into()),
+        }]
     );
     let created = json!({"type": "session.delegation.created", "delegation": {"id": "d1", "target": "client"}});
     bench.read([created]);
@@ -334,10 +350,10 @@ fn a_delegation_is_a_tool_call_answered_once_as_commentary() {
         arguments: String::new(),
     };
     assert_eq!(bench.told(), [LiveEvent::ReplyStarted { reply: 1 }, call]);
-    bench.ask(result("d1"));
-    bench.ask(result("d1"));
+    let sent_cmd = bench.control(result("d1"));
+    let dup_cmd = bench.control(result("d1"));
     let frames = bench.sent();
-    // One frame went: the commentary, with the delegation it answers and the result.
+    // One frame went: the commentary, with its client_event_id, delegation, and result.
     let answer = match frames.get(sent..) {
         Some([one]) => one.as_object().expect("an object"),
         other => panic!("{other:?}"),
@@ -345,33 +361,40 @@ fn a_delegation_is_a_tool_call_answered_once_as_commentary() {
     let values: Vec<_> = answer.values().cloned().collect();
     let expected = [
         json!("session.commentary.append"),
+        json!(format!("c-{}", sent_cmd.get())),
         json!("d1"),
         json!("18 degrees"),
     ];
     assert!(
-        answer.len() == 3 && expected.iter().all(|value| values.contains(value)),
+        answer.len() == 4 && expected.iter().all(|value| values.contains(value)),
         "{answer:?}"
     );
     assert_eq!(
         bench.told(),
-        [LiveEvent::Error(LiveError::UnknownCall("d1".into()))]
+        [LiveEvent::Refused {
+            command: dup_cmd,
+            error: LiveError::UnknownCall("d1".into()),
+        }]
     );
 }
 
 #[test]
 fn the_session_ends_by_its_own_event_and_then_this_side_closes_the_link() {
     let mut bench = ready();
-    bench.ask(LiveRequest::Close);
+    bench.control(LiveControl::Close);
     assert_eq!(bench.sent().last(), Some(&json!({"type": "session.close"})));
     assert!(
         bench.link.script().closed.is_none(),
         "the link stays open for the final event"
     );
-    let error = json!({"type": "error", "error": {"code": null, "message": "response.item.create requires Responses delegation."}});
+    let error = json!({"type": "error", "error": {"code": "input_audio_rate_limit_exceeded", "message": "too fast"}});
     bench.read([error]);
     let refused = LiveError::Provider {
-        code: None,
-        message: "response.item.create requires Responses delegation.".into(),
+        code: Some("input_audio_rate_limit_exceeded".into()),
+        message: "too fast".into(),
+        param: None,
+        command: None,
+        class: ErrorClass::Survivable,
     };
     assert_eq!(bench.told(), [LiveEvent::Error(refused)]);
     let closed = json!({"type": "session.closed", "reason": "asked"});
@@ -404,7 +427,7 @@ fn the_session_ends_by_its_own_event_and_then_this_side_closes_the_link() {
 #[test]
 fn a_close_the_provider_does_not_confirm_ends_the_session_as_timed_out() {
     let mut bench = ready();
-    bench.ask(LiveRequest::Close);
+    bench.control(LiveControl::Close);
     assert_eq!(bench.sent().last(), Some(&json!({"type": "session.close"})));
     // The peer took the frame, keeps the link open and says nothing.
     bench.clock.advance(CLOSE_WAIT - Duration::from_millis(1));
@@ -417,12 +440,12 @@ fn a_close_the_provider_does_not_confirm_ends_the_session_as_timed_out() {
 }
 
 /// `frames` frames of a session's track, 20 ms each, every sample at `level`.
-fn track(frames: usize, level: i16) -> Vec<LiveRequest> {
+fn track(frames: usize, level: i16) -> Vec<LiveMedia> {
     let frame: Vec<u8> = [level; 160]
         .into_iter()
         .flat_map(i16::to_le_bytes)
         .collect();
-    vec![LiveRequest::Track(frame.into()); frames]
+    vec![LiveMedia::Track(frame.into()); frames]
 }
 
 #[test]
@@ -437,17 +460,23 @@ fn a_session_begun_with_an_offer_sends_no_start_and_its_replies_are_the_tracks_s
     assert_eq!(session, expected, "the track's codec is the offer's");
     // Until the provider started the session a frame is nobody's and a request is refused.
     let mut bench = Bench::open(machine);
-    let hear = |bench: &mut Bench<_>, frames: Vec<LiveRequest>| {
-        frames.into_iter().for_each(|frame| bench.ask(frame));
+    let hear = |bench: &mut Bench<_>, frames: Vec<LiveMedia>| {
+        frames.into_iter().for_each(|frame| bench.media(frame));
     };
     hear(&mut bench, [track(1, 900), track(1, 0)].concat());
-    bench.ask(LiveRequest::Text("hello".into()));
-    assert_eq!(bench.told(), [LiveEvent::Error(LiveError::NotReady)]);
+    let early_cmd = bench.control(LiveControl::Text("hello".into()));
+    assert_eq!(
+        bench.told(),
+        [LiveEvent::Refused {
+            command: early_cmd,
+            error: LiveError::NotReady,
+        }]
+    );
     bench.read([json!({"type": "session.started", "session": {"id": "live_1"}})]);
     assert!(matches!(bench.told().as_slice(), [LiveEvent::Ready { .. }]));
 
     // The microphone is the track's, and audio in an event is not this wire's.
-    bench.ask(LiveRequest::Audio(vec![2; 480].into()));
+    bench.media(LiveMedia::Audio(vec![2; 480].into()));
     bench.read(stream(1, true));
     let refused = LiveEvent::Error(LiveError::Unsupported(
         "this wire carries the microphone on its media track",
@@ -469,7 +498,7 @@ fn a_session_begun_with_an_offer_sends_no_start_and_its_replies_are_the_tracks_s
     assert_eq!(audio(&told).get(1), Some(&(1, 20, 320)));
     assert_eq!((told.len(), audio(&told).len()), (52, 51));
     hear(&mut bench, [track(1, 40), track(2, 900)].concat());
-    bench.ask(LiveRequest::Cut {
+    bench.control(LiveControl::Cut {
         reply: 2,
         played: Duration::from_millis(20),
     });
@@ -536,7 +565,7 @@ fn the_offer_is_posted_as_the_sessions_transport_and_a_reply_without_an_answer_i
 fn silence_after_a_cut_of_a_reply_that_never_sounded_is_not_counted_as_held_back() {
     let mut bench = ready();
     bench.read([json!({"type": "session.output_transcript.delta", "delta": "hi"})]);
-    bench.ask(LiveRequest::Cut {
+    bench.control(LiveControl::Cut {
         reply: 1,
         played: Duration::ZERO,
     });
@@ -558,7 +587,7 @@ fn a_second_start_a_format_of_no_rate_and_a_frame_of_no_bytes_change_nothing() {
     assert_eq!(bench.told(), []);
     // A frame of no bytes is no silence: it does not end a reply that was cut.
     bench.read(stream(1, true));
-    bench.ask(LiveRequest::Cut {
+    bench.control(LiveControl::Cut {
         reply: 1,
         played: Duration::ZERO,
     });
@@ -570,7 +599,9 @@ fn a_second_start_a_format_of_no_rate_and_a_frame_of_no_bytes_change_nothing() {
     let (machine, _) = GptLive::for_call(setup(true), AudioFormat::pcm16(0));
     let mut bench = Bench::open(machine);
     bench.read([started]);
-    track(3, 900).into_iter().for_each(|frame| bench.ask(frame));
+    track(3, 900)
+        .into_iter()
+        .for_each(|frame| bench.media(frame));
     let told = bench.told();
     assert_eq!((audio(&told).len(), told.iter().any(ends)), (3, false));
 }
