@@ -11,6 +11,8 @@ mod live_api_http;
 #[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
 mod live_backend_and_sideband;
 #[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
+mod live_capstone;
+#[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
 mod live_close;
 #[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
 mod live_controls;
