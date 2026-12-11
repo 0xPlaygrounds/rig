@@ -49,14 +49,14 @@ use crate::http_client::{NoBody, Request};
 #[cfg(test)]
 use crate::live::encode;
 use crate::live::{
-    Answer, AudioFormat, AudioRoute, CommandId, CommandIds, ContextChannel, CutSupport,
-    DelegationKind, ErrorClass, ErrorPolicy, InputTrack, InputTrackState, LiveCapabilities,
-    LiveChannel, LiveControl, LiveError, LiveEvent, LiveInput, LiveLane, LiveLimits, LiveMachine,
-    LiveMedia, LiveOptions, LiveSetup, LiveSocket, LiveWire, Offer, OutputTokens, RawFrame,
-    Receipt, Receipts, Replies, ReplyBoundary, ReplyEndReason, ReplyStatus, SetupError,
-    SilenceLevel, TrackAt, TranscriptFilter, UtteranceTracker, Utterances, Voice, admit, closed,
-    decode, encode_audio_frame, filter_fragment, parse_object, send, send_mic_frame_until,
-    send_typed, text,
+    Answer, AudioFormat, AudioRoute, CommandId, CommandIds, CutSupport, DelegationKind, ErrorClass,
+    ErrorPolicy, InputTrack, InputTrackState, LiveCapabilities, LiveChannel, LiveControl,
+    LiveError, LiveEvent, LiveInput, LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions,
+    LiveSetup, LiveSocket, LiveWire, Offer, OutputTokens, RawFrame, Receipt, Receipts, Replies,
+    ReplyBoundary, ReplyEndReason, ReplyStatus, SetupError, SilenceLevel, TrackAt,
+    TranscriptFilter, UtteranceTracker, Utterances, Voice, admit, closed, decode,
+    encode_audio_frame, filter_fragment, parse_object, send, send_mic_frame_until, send_typed,
+    text,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -145,27 +145,28 @@ impl GptLive {
         AudioFormat::G711A,
     ];
 
-    /// Validate `setup` against OpenAI GPT Live's pre-connect rules (`L26`).
+    /// Validate `setup` against OpenAI GPT Live's pre-connect rules.
     ///
     /// # Errors
-    /// Returns [`SetupError`] naming the offending field and value.
+    /// Returns [`SetupError`] naming the offending field and a scrubbed value.
     pub fn validate(setup: &LiveSetup) -> Result<(), SetupError> {
         validate_setup(setup)
     }
 
     /// Build the prepared startup `session` payload for `setup` on wire `W`
-    /// without opening a connection or including conversation history (`L27`).
+    /// without opening a connection or including conversation history.
     ///
     /// This uses the exact same producer as [`GptLive::new`] (`session.start.session`)
     /// and [`GptLive::for_call`].
     ///
     /// # Errors
-    /// Returns [`SetupError`] when `setup` fails pre-connect validation.
+    /// Returns [`SetupError`] when `setup` or `input_format` fails pre-connect
+    /// validation for wire `W`.
     pub fn startup<W: LiveWire>(
         setup: &LiveSetup,
         input_format: AudioFormat,
     ) -> Result<Value, SetupError> {
-        validate_setup(setup)?;
+        validate_setup_for_wire::<W>(setup, input_format)?;
         startup_session::<W>(setup, input_format)
     }
 
@@ -176,40 +177,28 @@ impl GptLive {
         Self::on_wire(Some(setup), model, Vec::new(), DEFAULT_FORMAT, "c")
     }
 
-    /// Validate `setup` and construct a WebSocket [`GptLive`] machine (`L26`).
+    /// Validate `setup` and construct a WebSocket [`GptLive`] machine.
     ///
     /// # Errors
-    /// Returns [`SetupError`] when `setup` fails pre-connect validation.
+    /// Returns [`SetupError`] when `setup` fails pre-connect validation for a
+    /// WebSocket session.
     pub fn try_new(setup: LiveSetup) -> Result<Self, SetupError> {
-        validate_setup(&setup)?;
+        validate_setup_for_wire::<LiveSocket>(&setup, DEFAULT_FORMAT)?;
         Ok(Self::new(setup))
-    }
-
-    /// A machine for the data channel of a session begun with an offer,
-    /// and the session that offer carries: give it to
-    /// [`live_offer`](OpenAIConfig::live_offer). The machine sends no start.
-    /// `heard` is the format the app decodes the session's track to.
-    #[must_use]
-    pub fn for_call(setup: LiveSetup, heard: AudioFormat) -> (GptLive<LiveChannel>, Value) {
-        let model = setup.model.clone();
-        let (session, backend_history) = start_with_history::<LiveChannel>(&setup, DEFAULT_FORMAT)
-            .unwrap_or_else(|_| (json!({}), Vec::new()));
-        (
-            GptLive::on_wire(None, model, backend_history, heard, "c"),
-            session,
-        )
     }
 
     /// Validate `setup` and construct a WebRTC data-channel [`GptLive`] machine
     /// together with the session object for [`OpenAIConfig::live_offer`].
+    /// The machine sends no `session.start`. `heard` is the format the app
+    /// decodes the session's track to.
     ///
     /// # Errors
     /// Returns [`SetupError`] when `setup` fails pre-connect validation.
-    pub fn try_for_call(
+    pub fn for_call(
         setup: LiveSetup,
         heard: AudioFormat,
     ) -> Result<(GptLive<LiveChannel>, Value), SetupError> {
-        validate_setup(&setup)?;
+        validate_setup_for_wire::<LiveChannel>(&setup, DEFAULT_FORMAT)?;
         let model = setup.model.clone();
         let (session, backend_history) = start_with_history::<LiveChannel>(&setup, DEFAULT_FORMAT)?;
         Ok((
@@ -360,6 +349,7 @@ mod wire;
 use wire::{
     CommentaryAppend, GptLiveFrame, MAX_APPEND_TOKENS, MAX_HISTORY_ITEMS, MAX_INSTRUCTION_TOKENS,
     TextItem, TextItemCreate, TextPart, start_with_history, startup_session, validate_setup,
+    validate_setup_for_wire,
 };
 
 impl<W: LiveWire> LiveMachine for GptLive<W> {
@@ -372,22 +362,35 @@ impl<W: LiveWire> LiveMachine for GptLive<W> {
     }
 
     fn capabilities(&self) -> LiveCapabilities {
+        let (cut, input_formats, output_formats) = match W::AUDIO {
+            AudioRoute::Events => (
+                CutSupport::LocalOnly,
+                GptLive::SUPPORTED_INPUT_FORMATS.to_vec(),
+                vec![self.replies.format],
+            ),
+            AudioRoute::Track => (
+                CutSupport::LocalOnly,
+                vec![self.replies.format],
+                vec![self.replies.format],
+            ),
+            AudioRoute::Elsewhere => (CutSupport::None, Vec::new(), Vec::new()),
+        };
         LiveCapabilities {
             delegation: vec![
                 DelegationKind::Client,
                 DelegationKind::Decisions,
                 DelegationKind::Responses,
             ],
-            context_channels: vec![ContextChannel::Commentary],
+            context_channels: Vec::new(),
             decision_items: false,
             history_at_start: true,
             history_mid_session: false,
             text_input: true,
-            cut: CutSupport::LocalOnly,
+            cut,
             language_in_place: false,
             mute: false,
-            input_formats: GptLive::SUPPORTED_INPUT_FORMATS.to_vec(),
-            output_formats: GptLive::SUPPORTED_INPUT_FORMATS.to_vec(),
+            input_formats,
+            output_formats,
             limits: LiveLimits {
                 max_instruction_tokens: Some(MAX_INSTRUCTION_TOKENS),
                 max_append_tokens: Some(MAX_APPEND_TOKENS),
@@ -399,7 +402,7 @@ impl<W: LiveWire> LiveMachine for GptLive<W> {
 
     fn validate_setup(&self) -> Result<(), SetupError> {
         if let Some(setup) = &self.setup {
-            validate_setup(setup)?;
+            validate_setup_for_wire::<W>(setup, self.input_track.format())?;
         }
         Ok(())
     }
@@ -436,7 +439,7 @@ impl<W: LiveWire> Machine for GptLive<W> {
                 // The setup is the first frame, unless an offer carried it. A
                 // request before the session started is refused.
                 if let Some(setup) = self.setup.take() {
-                    validate_setup(&setup)
+                    validate_setup_for_wire::<W>(&setup, self.input_track.format())
                         .map_err(|err| ProviderError::request(err.to_string()))?;
                     let (session, backend_history) =
                         start_with_history::<W>(&setup, self.input_track.format())

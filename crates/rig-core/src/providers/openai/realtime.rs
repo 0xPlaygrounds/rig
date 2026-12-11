@@ -67,7 +67,8 @@ use crate::live::{
     LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket,
     LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Replies, ReplyEndReason, ReplyStatus,
     SetupError, Voice, VoiceId, admit, closed, decode, encode_audio_frame, merged, parse_object,
-    send, send_mic_frame, send_typed, text, validate_named_voice, validate_tool_object_schema,
+    send, send_mic_frame, send_typed, text, validate_extra_object, validate_named_voice,
+    validate_tool_object_schema,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -164,16 +165,22 @@ impl Realtime {
         self
     }
 
-    /// A machine for the data channel of a call, and the session the
-    /// call's offer carries: give it to
+    /// Validate `setup` and build a machine for the data channel of a call,
+    /// together with the session the call's offer carries: give it to
     /// [`realtime_offer`](OpenAIConfig::realtime_offer). The machine sends no
     /// setup. `heard` is the format the app decodes the call's track to.
-    #[must_use]
-    pub fn for_call(setup: LiveSetup, heard: AudioFormat) -> (Realtime<LiveChannel>, Value) {
+    ///
+    /// # Errors
+    /// Returns [`SetupError`] when `setup` fails pre-connect validation.
+    pub fn for_call(
+        setup: LiveSetup,
+        heard: AudioFormat,
+    ) -> Result<(Realtime<LiveChannel>, Value), SetupError> {
+        validate_realtime_setup_for_wire::<LiveChannel>(&setup)?;
         let mut machine = Realtime::on_wire(None, heard, "rt");
         let session = machine.session(setup);
         machine.detects(&session);
-        (machine, session)
+        Ok((machine, session))
     }
 
     /// A machine for a socket attached to a call. When it opens it sends
@@ -283,6 +290,8 @@ impl<W: LiveWire> Realtime<W> {
         let Some(setup) = self.setup.take() else {
             return Ok(());
         };
+        validate_realtime_setup_for_wire::<W>(&setup)
+            .map_err(|err| ProviderError::request(err.to_string()))?;
         let session = self.session(setup);
         // A sideband's setup says nothing of the turns: they are the call's.
         if W::AUDIO != AudioRoute::Elsewhere {
@@ -497,6 +506,14 @@ impl<W: LiveWire> LiveMachine for Realtime<W> {
     }
 
     fn capabilities(&self) -> LiveCapabilities {
+        let (cut, input_formats, output_formats) = match W::AUDIO {
+            AudioRoute::Elsewhere => (CutSupport::None, Vec::new(), Vec::new()),
+            AudioRoute::Events | AudioRoute::Track => (
+                CutSupport::Provider,
+                vec![self.replies.format],
+                vec![self.replies.format],
+            ),
+        };
         LiveCapabilities {
             delegation: vec![DelegationKind::Client],
             context_channels: Vec::new(),
@@ -504,21 +521,32 @@ impl<W: LiveWire> LiveMachine for Realtime<W> {
             history_at_start: false,
             history_mid_session: false,
             text_input: true,
-            cut: CutSupport::Provider,
+            cut,
             language_in_place: false,
             mute: false,
-            input_formats: vec![FORMAT],
-            output_formats: vec![FORMAT],
+            input_formats,
+            output_formats,
             limits: LiveLimits::default(),
         }
     }
 
     fn validate_setup(&self) -> Result<(), SetupError> {
         if let Some(setup) = &self.setup {
-            validate_realtime_setup(setup)?;
+            validate_realtime_setup_for_wire::<W>(setup)?;
         }
         Ok(())
     }
+}
+
+fn validate_realtime_setup_for_wire<W: LiveWire>(setup: &LiveSetup) -> Result<(), SetupError> {
+    if W::AUDIO == AudioRoute::Track && setup.model.trim().is_empty() {
+        return Err(SetupError::new(
+            "model",
+            &setup.model,
+            "model must not be empty for a Realtime WebRTC offer",
+        ));
+    }
+    validate_realtime_setup(setup)
 }
 
 fn validate_realtime_setup(setup: &LiveSetup) -> Result<(), SetupError> {
@@ -534,11 +562,17 @@ fn validate_realtime_setup(setup: &LiveSetup) -> Result<(), SetupError> {
             }
         }
     }
-    for tool in &setup.tools {
-        validate_tool_object_schema(tool, "tools", false)?;
-    }
     match &setup.delegation {
-        Delegation::Auto | Delegation::None | Delegation::Client => {}
+        Delegation::Auto | Delegation::Client => {}
+        Delegation::None => {
+            if !setup.tools.is_empty() {
+                return Err(SetupError::new(
+                    "tools",
+                    setup.tools.len().to_string(),
+                    "Delegation::None cannot be combined with a non-empty tool list",
+                ));
+            }
+        }
         Delegation::Decisions { .. } => {
             return Err(SetupError::new(
                 "delegation",
@@ -554,6 +588,9 @@ fn validate_realtime_setup(setup: &LiveSetup) -> Result<(), SetupError> {
             ));
         }
     }
+    for tool in &setup.tools {
+        validate_tool_object_schema(tool, "tools", false)?;
+    }
     if !setup.history.is_empty() {
         return Err(SetupError::new(
             "history",
@@ -568,6 +605,14 @@ fn validate_realtime_setup(setup: &LiveSetup) -> Result<(), SetupError> {
             "OpenAI Realtime does not support GPT Live client data-channel permissions",
         ));
     }
+    if setup.store.is_some() {
+        return Err(SetupError::new(
+            "store",
+            "unsupported",
+            "OpenAI Realtime does not support LiveSetup::store",
+        ));
+    }
+    let _ = validate_extra_object(&setup.extra, "extra")?;
     Ok(())
 }
 

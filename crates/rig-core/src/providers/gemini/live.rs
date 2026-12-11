@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 
 use super::GeminiConfig;
-use crate::error::EncodeError;
+use crate::error::{EncodeError, ProviderError};
 use crate::http_client::{NoBody, Request};
 #[cfg(test)]
 use crate::live::encode;
@@ -39,7 +39,7 @@ use crate::live::{
     LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool, OptObj,
     OptStr, RawFrame, Replies, ReplyEndReason, ReplyStatus, SetupError, Voice, VoiceId, admit,
     closed, decode, encode_audio_frame, merged, parse_object, send, send_mic_frame, send_typed,
-    text, validate_named_voice, validate_tool_object_schema,
+    text, validate_extra_object, validate_named_voice, validate_tool_object_schema,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -316,7 +316,9 @@ impl LiveMachine for GeminiLive {
 }
 
 fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
-    if setup.model.trim().is_empty() {
+    let trimmed = setup.model.trim();
+    let bare = trimmed.strip_prefix("models/").unwrap_or(trimmed);
+    if bare.is_empty() {
         return Err(SetupError::new(
             "model",
             &setup.model,
@@ -335,11 +337,17 @@ fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
             }
         }
     }
-    for tool in &setup.tools {
-        validate_tool_object_schema(tool, "tools", true)?;
-    }
     match &setup.delegation {
-        Delegation::Auto | Delegation::None | Delegation::Client => {}
+        Delegation::Auto | Delegation::Client => {}
+        Delegation::None => {
+            if !setup.tools.is_empty() {
+                return Err(SetupError::new(
+                    "tools",
+                    setup.tools.len().to_string(),
+                    "Delegation::None cannot be combined with a non-empty tool list",
+                ));
+            }
+        }
         Delegation::Decisions { .. } => {
             return Err(SetupError::new(
                 "delegation",
@@ -355,6 +363,9 @@ fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
             ));
         }
     }
+    for tool in &setup.tools {
+        validate_tool_object_schema(tool, "tools", true)?;
+    }
     if !setup.history.is_empty() {
         return Err(SetupError::new(
             "history",
@@ -369,6 +380,14 @@ fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
             "Gemini Live does not support client data-channel permissions",
         ));
     }
+    if setup.store.is_some() {
+        return Err(SetupError::new(
+            "store",
+            "unsupported",
+            "Gemini Live does not support LiveSetup::store",
+        ));
+    }
+    let _ = validate_extra_object(&setup.extra, "extra")?;
     Ok(())
 }
 
@@ -402,6 +421,8 @@ impl Machine for GeminiLive {
             Input::Opened(_) => {
                 // The setup is the first message: a request before it is complete is refused.
                 if let Some(setup) = self.setup.take() {
+                    validate_gemini_live_setup(&setup)
+                        .map_err(|err| ProviderError::request(err.to_string()))?;
                     let message = setup_message(setup);
                     text(&message, "/setup/model").clone_into(&mut self.model);
                     send(out, message)?;

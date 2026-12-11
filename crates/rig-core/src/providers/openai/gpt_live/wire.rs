@@ -1,6 +1,8 @@
 //! Wire payload builders, pre-connect validation, and borrowed frame types for
 //! OpenAI GPT Live.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json, value::RawValue};
 
@@ -9,18 +11,19 @@ use crate::decision::validate_question;
 use crate::live::{
     AudioFormat, AudioRoute, ClientPermissions, Delegation, HistoryItem, LiveSetup, LiveWire,
     OptObj, OptStr, OptU64, Permissions, ResponsesBackend, SetupError, VoiceId, merged,
-    validate_named_voice, validate_tool_object_schema,
+    validate_extra_object, validate_named_voice, validate_tool_object_schema,
 };
+use crate::message::ToolChoice;
 use crate::providers::openai::decisions::encode_question;
 use crate::providers::openai::responses_api::{ResponsesToolDefinition, tool_choice};
 
-/// Maximum frontend history items allowed in one GPT Live `session.start` payload.
+/// Maximum startup history items allowed in one GPT Live setup.
 pub(super) const MAX_HISTORY_ITEMS: usize = 128;
 
-/// Documented GPT Live instruction token budget (exposed on `LiveLimits`).
+/// GPT Live instruction token budget exposed on `LiveLimits`.
 pub(super) const MAX_INSTRUCTION_TOKENS: u32 = 16_384;
 
-/// Documented GPT Live single context-append token budget (exposed on `LiveLimits`).
+/// GPT Live single context-append token budget exposed on `LiveLimits`.
 pub(super) const MAX_APPEND_TOKENS: u32 = 4_096;
 
 fn audio_format_json(format: AudioFormat) -> Value {
@@ -77,7 +80,7 @@ fn validate_custom_voice(id: &str) -> Result<(), SetupError> {
     Ok(())
 }
 
-/// Validate `setup` against OpenAI GPT Live's pre-connect rules (`L26`).
+/// Validate `setup` against OpenAI GPT Live's pre-connect rules.
 pub(super) fn validate_setup(setup: &LiveSetup) -> Result<(), SetupError> {
     if setup.model.trim().is_empty() {
         return Err(SetupError::new(
@@ -92,33 +95,47 @@ pub(super) fn validate_setup(setup: &LiveSetup) -> Result<(), SetupError> {
             VoiceId::Custom { id } => validate_custom_voice(id)?,
         }
     }
+    if !setup.tools.is_empty() && !matches!(setup.delegation, Delegation::Auto | Delegation::Client)
+    {
+        return Err(SetupError::new(
+            "tools",
+            setup.tools.len().to_string(),
+            "top-level tools require Delegation::Auto or Delegation::Client; place backend tools on ResponsesBackend",
+        ));
+    }
     for tool in &setup.tools {
         validate_tool_object_schema(tool, "tools", false)?;
     }
 
-    let mut frontend_history = 0usize;
-    let mut has_backend_history = false;
-    for item in &setup.history {
-        match item {
-            HistoryItem::Person(_) | HistoryItem::Assistant(_) => {
-                frontend_history = frontend_history.saturating_add(1);
-            }
-            HistoryItem::Backend(_) => has_backend_history = true,
-        }
-    }
-    if frontend_history > MAX_HISTORY_ITEMS {
+    if setup.history.len() > MAX_HISTORY_ITEMS {
         return Err(SetupError::new(
             "history",
-            frontend_history.to_string(),
+            setup.history.len().to_string(),
             format!("at most {MAX_HISTORY_ITEMS} startup history items are supported"),
         ));
     }
-    if has_backend_history && !matches!(setup.delegation, Delegation::Responses(_)) {
-        return Err(SetupError::new(
-            "history",
-            "backend",
-            "backend history items require Delegation::Responses",
-        ));
+    for item in &setup.history {
+        if let HistoryItem::Backend(value) = item {
+            if !matches!(setup.delegation, Delegation::Responses(_)) {
+                return Err(SetupError::new(
+                    "history",
+                    "backend",
+                    "backend history items require Delegation::Responses",
+                ));
+            }
+            let valid_item = value
+                .as_object()
+                .and_then(|obj| obj.get("type"))
+                .and_then(Value::as_str)
+                .is_some_and(|kind| !kind.trim().is_empty());
+            if !valid_item {
+                return Err(SetupError::new(
+                    "history",
+                    "backend",
+                    "backend history item must be a JSON object with a non-empty string `type`",
+                ));
+            }
+        }
     }
 
     match &setup.delegation {
@@ -138,12 +155,23 @@ pub(super) fn validate_setup(setup: &LiveSetup) -> Result<(), SetupError> {
                     "Decisions delegation requires at least one question",
                 ));
             }
+            let mut seen_ids = HashSet::with_capacity(questions.len());
             for question in questions {
+                if let Some(name) = question.name()
+                    && !seen_ids.insert(name)
+                {
+                    return Err(SetupError::new(
+                        "delegation.questions",
+                        name,
+                        "duplicate Decisions question id",
+                    ));
+                }
+                let q_label = question.name().unwrap_or("unnamed");
                 validate_question(question).map_err(|err| {
-                    SetupError::new("delegation.questions", "invalid", err.to_string())
+                    SetupError::new("delegation.questions", q_label, err.to_string())
                 })?;
                 encode_question(question.clone()).map_err(|err| {
-                    SetupError::new("delegation.questions", "invalid", err.to_string())
+                    SetupError::new("delegation.questions", q_label, err.to_string())
                 })?;
             }
         }
@@ -155,6 +183,78 @@ pub(super) fn validate_setup(setup: &LiveSetup) -> Result<(), SetupError> {
         validate_permissions("client.receive", receive)?;
     }
 
+    if let Some(extra) = validate_extra_object(&setup.extra, "extra")? {
+        for protected in ["store", "input", "client", "model"] {
+            if extra.contains_key(protected) {
+                return Err(SetupError::new(
+                    "extra",
+                    protected,
+                    format!(
+                        "`{protected}` must be set through the typed LiveSetup field, not `extra`"
+                    ),
+                ));
+            }
+        }
+        if !matches!(setup.delegation, Delegation::Auto) && extra.contains_key("delegation") {
+            return Err(SetupError::new(
+                "extra",
+                "delegation",
+                "`delegation` in `extra` cannot override an explicit LiveSetup::delegation",
+            ));
+        }
+        if setup.voice.is_some()
+            && extra
+                .get("audio")
+                .and_then(|a| a.pointer("/output/voice"))
+                .is_some()
+        {
+            return Err(SetupError::new(
+                "extra",
+                "audio.output.voice",
+                "`audio.output.voice` in `extra` cannot override LiveSetup::voice",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Validate `setup` together with wire-specific transport constraints (`W` and
+/// `input_format`).
+pub(super) fn validate_setup_for_wire<W: LiveWire>(
+    setup: &LiveSetup,
+    input_format: AudioFormat,
+) -> Result<(), SetupError> {
+    validate_setup(setup)?;
+    if W::AUDIO == AudioRoute::Events
+        && !super::GptLive::SUPPORTED_INPUT_FORMATS.contains(&input_format)
+    {
+        return Err(SetupError::new(
+            "audio.format",
+            format!("{input_format:?}"),
+            "GPT Live socket supports PCM 24 kHz, PCM 16 kHz, G.711 mu-law, and G.711 A-law",
+        ));
+    }
+    if setup.client.is_some() && W::AUDIO != AudioRoute::Track {
+        return Err(SetupError::new(
+            "client",
+            "data_channel",
+            "client data-channel permissions require a WebRTC session",
+        ));
+    }
+    if W::AUDIO == AudioRoute::Events
+        && setup
+            .extra
+            .as_ref()
+            .and_then(|v| v.pointer("/audio/format"))
+            .is_some()
+    {
+        return Err(SetupError::new(
+            "extra",
+            "audio.format",
+            "`audio.format` must be configured through InputTrack, not `extra`",
+        ));
+    }
     Ok(())
 }
 
@@ -170,6 +270,17 @@ fn validate_responses_backend(backend: &ResponsesBackend) -> Result<(), SetupErr
         validate_tool_object_schema(tool, "delegation.tools", false)?;
     }
     if let Some(choice) = &backend.tool_choice {
+        if let ToolChoice::Specific { function_names } = choice {
+            for name in function_names {
+                if !backend.tools.iter().any(|t| t.name == *name) {
+                    return Err(SetupError::new(
+                        "delegation.tool_choice",
+                        name.as_str(),
+                        "specific tool_choice names a tool not present in delegation.tools",
+                    ));
+                }
+            }
+        }
         tool_choice(choice.clone())
             .map_err(|err| SetupError::new("delegation.tool_choice", "invalid", err.to_string()))?;
     }
@@ -179,6 +290,35 @@ fn validate_responses_backend(backend: &ResponsesBackend) -> Result<(), SetupErr
             "budget",
             "Responses backend takes a reasoning effort level, not a token budget",
         ));
+    }
+    if let Some(summary) = &backend.reasoning_summary
+        && !matches!(summary.as_str(), "auto" | "concise" | "detailed")
+    {
+        return Err(SetupError::new(
+            "delegation.reasoning_summary",
+            summary,
+            "reasoning summary must be `auto`, `concise`, or `detailed`",
+        ));
+    }
+    if let Some(extra) = validate_extra_object(&backend.extra, "delegation.extra")? {
+        for protected in [
+            "type",
+            "model",
+            "tools",
+            "tool_choice",
+            "max_output_tokens",
+            "reasoning",
+        ] {
+            if extra.contains_key(protected) {
+                return Err(SetupError::new(
+                    "delegation.extra",
+                    protected,
+                    format!(
+                        "`{protected}` must be set through the typed ResponsesBackend field, not `extra`"
+                    ),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -194,13 +334,14 @@ fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupEr
         );
     }
     if !backend.tools.is_empty() {
-        let tools: Vec<Value> = backend
-            .tools
-            .iter()
-            .cloned()
-            .map(ResponsesToolDefinition::from)
-            .map(|tool| serde_json::to_value(tool).unwrap_or(Value::Null))
-            .collect();
+        let mut tools = Vec::with_capacity(backend.tools.len());
+        for tool in &backend.tools {
+            let encoded = serde_json::to_value(ResponsesToolDefinition::from(tool.clone()))
+                .map_err(|err| {
+                    SetupError::new("delegation.tools", tool.name.as_str(), err.to_string())
+                })?;
+            tools.push(encoded);
+        }
         obj.insert("tools".to_owned(), Value::Array(tools));
     }
     if let Some(choice) = &backend.tool_choice {
@@ -283,7 +424,7 @@ fn encode_delegation(setup: &LiveSetup) -> Result<Option<Value>, SetupError> {
 }
 
 /// Build the pure startup `session` payload for `setup` on wire `W` without
-/// conversation history (`L27`).
+/// conversation history.
 ///
 /// Used identically by [`super::GptLive::startup`], [`super::GptLive::for_call`],
 /// and [`start_with_history`].
@@ -325,7 +466,7 @@ pub(super) fn startup_session<W: LiveWire>(
 }
 
 /// Build the startup `session` payload with frontend `history` placed in
-/// `session.input` (`L9`), plus any backend history items to queue via
+/// `session.input`, plus any backend history items to queue via
 /// `response.item.create` once the session starts.
 pub(super) fn start_with_history<W: LiveWire>(
     setup: &LiveSetup,

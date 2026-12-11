@@ -247,15 +247,15 @@ pub struct LiveSetup {
     /// The tools the model may call. A provider that takes no tool list is
     /// told only that there are tools, and its call names none.
     pub tools: Vec<ToolDefinition>,
-    /// Where the model sends work it does not answer directly (`L1`).
+    /// Where the model sends work it does not answer directly.
     pub delegation: Delegation,
-    /// Retained conversation the session starts with, asking for no reply (`L9`).
+    /// Retained conversation the session starts with, asking for no reply.
     pub history: Vec<HistoryItem>,
     /// Client data-channel event permissions for a browser-direct WebRTC
-    /// session (`L19`).
+    /// session.
     pub client: Option<ClientPermissions>,
-    /// Whether the provider may store/record the session (`L20`). GPT Live
-    /// writes `false` when `None`, so recording is always opt-in.
+    /// Whether the provider may store/record the session. GPT Live writes
+    /// `false` when `None`, so recording is always opt-in.
     pub store: Option<bool>,
     /// A JSON object of provider fields merged over the setup the machine
     /// builds, such as a setting this type has no field for.
@@ -556,7 +556,7 @@ pub trait Voice: LiveMachine {
 }
 
 impl<M: LiveMachine> LinkSession<M> {
-    /// Validate `machine`'s setup before opening a transport connection (`L26`).
+    /// Validate `machine`'s setup before opening a transport connection.
     ///
     /// Unlike [`LinkSession::open`], this refuses an invalid setup before
     /// touching `edge`, so no socket or HTTP request is dialed.
@@ -644,7 +644,7 @@ use observer::LiveTap;
 pub(crate) use replies::Replies;
 #[cfg(test)]
 use replies::{CALLS, KEPT};
-pub(crate) use setup::{validate_named_voice, validate_tool_object_schema};
+pub(crate) use setup::{validate_extra_object, validate_named_voice, validate_tool_object_schema};
 pub(crate) use track::InputTrackState;
 pub(crate) use utterance::UtteranceTracker;
 
@@ -704,18 +704,17 @@ pub(crate) fn admit(route: AudioRoute, ready: bool, input: &LiveInput) -> Result
     use LiveInput::{Control, Media};
     use LiveMedia::{Audio, EndOfSpeech};
     let why = match (ready, route, input) {
-        (_, _, Control(_, Close) | Media(LiveMedia::Activity(_)))
+        (_, _, Control(_, Close | AppendHistory(_)) | Media(LiveMedia::Activity(_)))
         | (_, Track, Media(LiveMedia::Track(_))) => return Ok(()),
         (
             false,
             _,
-            Media(Audio(_) | EndOfSpeech)
-            | Control(_, Text(_) | Cut { .. } | ToolResult { .. } | AppendHistory(_)),
+            Media(Audio(_) | EndOfSpeech) | Control(_, Text(_) | Cut { .. } | ToolResult { .. }),
         )
         | (false, Events | Elsewhere, Media(LiveMedia::Track(_))) => {
             return Err(LiveError::NotReady);
         }
-        (true, _, Control(_, Text(_) | ToolResult { .. } | AppendHistory(_)))
+        (true, _, Control(_, Text(_) | ToolResult { .. }))
         | (true, Events, Media(Audio(_)))
         | (true, Events | Track, Media(EndOfSpeech) | Control(_, Cut { .. })) => return Ok(()),
         (true, Events | Elsewhere, Media(LiveMedia::Track(_))) => "this wire has no media track",

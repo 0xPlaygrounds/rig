@@ -35,7 +35,8 @@ fn bare() -> LiveSetup {
 
 const EXCHANGE: Exchange = |config, http, offer| {
     Box::pin(async move {
-        let (_, session) = Realtime::for_call(bare(), HEARD);
+        let (_, session) = Realtime::for_call(bare(), HEARD)
+            .map_err(|err| rig::error::ProviderError::request(err.to_string()))?;
         config.realtime_offer(&session, offer)?.post(&http).await
     })
 };
@@ -44,7 +45,7 @@ async fn session(config: OpenAIConfig, links: Links, backend: impl WebSocketClie
     let offer = config.realtime_calls().expect("the offer's request");
     let call = crate::peer::dial(&backend, offer).await;
     let call = call.unwrap_or_else(|_| panic!("the call was not dialled"));
-    let (machine, _) = Realtime::for_call(bare(), HEARD);
+    let (machine, _) = Realtime::for_call(bare(), HEARD).expect("valid setup");
     let attach = |call: Option<&str>| {
         let dial = config.realtime_sideband(call.expect("the answer's id"));
         let sockets = Sockets::new(backend);

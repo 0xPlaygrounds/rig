@@ -1,7 +1,7 @@
 //! Live session setup types, pre-connect validation errors, and declared
-//! provider capabilities (`L1`, `L9`, `L19`, `L20`, `L24`, `L26`, `L28`).
+//! provider capabilities.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::completion::{Reasoning, ServiceTier, ToolDefinition, Verbosity};
 use crate::decision::Question;
@@ -9,7 +9,7 @@ use crate::message::ToolChoice;
 
 use super::AudioFormat;
 
-/// Speaker voice identity for a live session (`L24`).
+/// Speaker voice identity for a live session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum VoiceId {
     /// A built-in named voice (for example `"marin"` or `"Kore"`).
@@ -57,13 +57,13 @@ impl From<String> for VoiceId {
 }
 
 /// Failure discovered while validating a [`LiveSetup`](super::LiveSetup)
-/// before opening a transport connection (`L26`).
+/// before opening a transport connection.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[error("invalid live setup field `{field}` ({value}): {reason}")]
 pub struct SetupError {
     /// Setup field that failed validation.
     pub field: &'static str,
-    /// Offending value (scrubbed / non-secret summary).
+    /// Offending value (scrubbed, single-line, bounded non-secret summary).
     pub value: String,
     /// Why the value is invalid.
     pub reason: String,
@@ -71,17 +71,40 @@ pub struct SetupError {
 
 impl SetupError {
     /// Construct a new pre-connect setup validation error.
+    ///
+    /// `value` is scrubbed for secrets and truncated to a bounded single-line
+    /// summary so accidental credentials cannot leak into logs.
     #[must_use]
     pub fn new(field: &'static str, value: impl Into<String>, reason: impl Into<String>) -> Self {
         Self {
             field,
-            value: value.into(),
+            value: scrub_setup_value(&value.into()),
             reason: reason.into(),
         }
     }
 }
 
-/// Validated positive output token cap for a live backend model (`L26`).
+fn scrub_setup_value(raw: &str) -> String {
+    const MAX_CHARS: usize = 64;
+    let scrubbed = crate::redact::text(raw);
+    let mut out = String::new();
+    let mut count = 0usize;
+    for ch in scrubbed.chars() {
+        if count == MAX_CHARS {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+        count = count.saturating_add(1);
+    }
+    out
+}
+
+/// Validated positive output token cap for a live backend model.
 ///
 /// Refuses values below [`Self::MIN`] (`16`) at construction so an invalid
 /// token limit cannot enter a setup payload.
@@ -115,10 +138,10 @@ impl OutputTokens {
 }
 
 /// Configuration of a backend Responses model delegated to from a live voice
-/// session (`L1`).
+/// session.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ResponsesBackend {
-    /// Backend Responses model identifier (for example `"gpt-6.2-sol"`).
+    /// Backend Responses model identifier (for example `"gpt-5"`).
     pub model: String,
     /// Optional backend system instructions.
     pub instructions: Option<String>,
@@ -153,7 +176,7 @@ impl ResponsesBackend {
     }
 }
 
-/// Where a live voice model delegates work it does not answer directly (`L1`).
+/// Where a live voice model delegates work it does not answer directly.
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub enum Delegation {
@@ -168,7 +191,7 @@ pub enum Delegation {
     /// Delegate routing questions to a Decisions model; the application runs
     /// any resulting work.
     Decisions {
-        /// Decisions model identifier (for example `"gpt-6-luna"`).
+        /// Decisions model identifier.
         model: String,
         /// Typed questions shared with [`crate::decision::Decide`].
         questions: Vec<Question>,
@@ -186,7 +209,7 @@ impl Delegation {
 }
 
 /// One retained conversation turn supplied at session start or appended to a
-/// provider that accepts mid-session history (`L9`).
+/// provider that accepts mid-session history.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HistoryItem {
     /// Spoken or typed person message.
@@ -198,7 +221,7 @@ pub enum HistoryItem {
     Backend(Value),
 }
 
-/// Event allowlist policy for one direction of a WebRTC client data channel (`L19`).
+/// Event allowlist policy for one direction of a WebRTC client data channel.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum Permissions {
     /// Allow all events in this direction.
@@ -208,7 +231,7 @@ pub enum Permissions {
     Only(Vec<String>),
 }
 
-/// Client data-channel event permissions for a browser-direct WebRTC session (`L19`).
+/// Client data-channel event permissions for a browser-direct WebRTC session.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ClientPermissions {
     /// Events the browser client may send (`allowed_client_events`).
@@ -217,7 +240,7 @@ pub struct ClientPermissions {
     pub receive: Permissions,
 }
 
-/// Delegation mode supported by a live machine (`L28`).
+/// Delegation mode supported by a live machine.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum DelegationKind {
     /// Client-handled delegation.
@@ -228,7 +251,7 @@ pub enum DelegationKind {
     Responses,
 }
 
-/// Context append channel supported by a live machine (`L4`, `L28`).
+/// Context append channel supported by a live machine.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ContextChannel {
     /// Instruction updates / session instructions channel.
@@ -239,9 +262,11 @@ pub enum ContextChannel {
     Commentary,
 }
 
-/// How a live provider supports cutting an in-progress reply (`L28`).
+/// How a live provider supports cutting an in-progress reply.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum CutSupport {
+    /// Wire carries no audio playback and refuses cuts.
+    None,
     /// Provider accepts an explicit truncate/cut command.
     Provider,
     /// Provider takes no cut; the machine suppresses remaining audio locally.
@@ -249,7 +274,7 @@ pub enum CutSupport {
     LocalOnly,
 }
 
-/// Protocol limits published alongside [`LiveCapabilities`] (`L26`, `L28`).
+/// Protocol limits published alongside [`LiveCapabilities`].
 ///
 /// Rig does not count tokens; token limits are exposed as data so applications
 /// can run their own pre-flight checks.
@@ -265,7 +290,7 @@ pub struct LiveLimits {
     pub min_output_tokens: Option<u32>,
 }
 
-/// Capabilities declared by a live machine (`L28`).
+/// Capabilities declared by a live machine.
 ///
 /// Every `false` capability corresponds to a request or setup option the
 /// machine refuses with [`LiveError::Unsupported`](super::LiveError::Unsupported)
@@ -298,7 +323,36 @@ pub struct LiveCapabilities {
     pub limits: LiveLimits,
 }
 
-/// Validate that a tool definition's `parameters` is a JSON object schema.
+/// Validate that an optional `extra` payload is a JSON object.
+pub(crate) fn validate_extra_object<'a>(
+    extra: &'a Option<Value>,
+    field: &'static str,
+) -> Result<Option<&'a Map<String, Value>>, SetupError> {
+    let Some(value) = extra else {
+        return Ok(None);
+    };
+    value.as_object().map(Some).ok_or_else(|| {
+        SetupError::new(
+            field,
+            json_kind(value),
+            "extra overrides must be a JSON object",
+        )
+    })
+}
+
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Validate that a tool definition's `parameters` is a JSON object schema with
+/// `"type": "object"`.
 pub(crate) fn validate_tool_object_schema(
     tool: &ToolDefinition,
     field: &'static str,
@@ -311,21 +365,30 @@ pub(crate) fn validate_tool_object_schema(
             "tool parameters must be a JSON object schema",
         ));
     };
-    if let Some(kind) = obj.get("type") {
-        let ok = kind.as_str().is_some_and(|s| {
-            if case_insensitive_type {
-                s.eq_ignore_ascii_case("object")
-            } else {
-                s == "object"
-            }
-        });
-        if !ok {
-            return Err(SetupError::new(
-                field,
-                tool.name.as_str(),
-                format!("tool parameters `type` must be `object`, got {kind}"),
-            ));
+    let Some(kind) = obj.get("type") else {
+        return Err(SetupError::new(
+            field,
+            tool.name.as_str(),
+            "tool parameters must declare `type: \"object\"`",
+        ));
+    };
+    let ok = kind.as_str().is_some_and(|s| {
+        if case_insensitive_type {
+            s.eq_ignore_ascii_case("object")
+        } else {
+            s == "object"
         }
+    });
+    if !ok {
+        let got = kind
+            .as_str()
+            .map(scrub_setup_value)
+            .unwrap_or_else(|| json_kind(kind).to_owned());
+        return Err(SetupError::new(
+            field,
+            tool.name.as_str(),
+            format!("tool parameters `type` must be `object`, got `{got}`"),
+        ));
     }
     Ok(())
 }

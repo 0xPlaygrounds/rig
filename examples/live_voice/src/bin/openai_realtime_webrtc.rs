@@ -22,7 +22,7 @@ async fn main() -> Result<()> {
         rig::rig_reqwest::ReqwestClient::default(),
     );
     // The call's track is G.711: 8 kHz once decoded.
-    let (machine, session) = Realtime::for_call(live_voice::setup(&model)?, AudioFormat::PCM_8K);
+    let (machine, session) = Realtime::for_call(live_voice::setup(&model)?, AudioFormat::PCM_8K)?;
     let exchange = async |offer| config.realtime_offer(&session, offer)?.post(&http).await;
     let machine = call(machine, "oai-events", exchange, alone, (&files.0, &files.1)).await?;
     println!(
