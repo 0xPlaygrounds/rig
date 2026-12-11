@@ -62,8 +62,9 @@ use crate::http_client::{MultipartForm, NoBody, Request};
 #[cfg(test)]
 use crate::live::encode;
 use crate::live::{
-    Answer, AudioFormat, AudioRoute, LiveChannel, LiveError, LiveEvent, LiveLane, LiveRequest,
-    LiveSetup, LiveSideband, LiveSocket, LiveWire, Offer, OptObj, OptStr, OptU64, Replies,
+    Answer, AudioFormat, AudioRoute, CommandId, CommandIds, ErrorClass, LiveChannel, LiveControl,
+    LiveError, LiveEvent, LiveInput, LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup,
+    LiveSideband, LiveSocket, LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Replies,
     ReplyStatus, Voice, admit, closed, decode, encode_audio_frame, merged, parse_object, send,
     send_mic_frame, send_typed, text,
 };
@@ -129,6 +130,8 @@ impl OpenAIConfig {
 /// The OpenAI Realtime machine.
 pub struct Realtime<W = LiveSocket> {
     setup: Option<LiveSetup>,
+    options: LiveOptions,
+    ids: CommandIds,
     manual: bool,
     ready: bool,
     /// The provider cancels a reply the person speaks over, by the setup as sent.
@@ -147,10 +150,10 @@ impl Realtime {
     /// once it is created.
     #[must_use]
     pub fn new(setup: LiveSetup) -> Self {
-        Self::on_wire(Some(setup), FORMAT)
+        Self::on_wire(Some(setup), FORMAT, "rt")
     }
 
-    /// The app ends the person's turns with [`LiveRequest::EndOfSpeech`]:
+    /// The app ends the person's turns with [`LiveMedia::EndOfSpeech`]:
     /// the setup asks for no turn detection. On a call the setup's extra
     /// fields say so. A sideband may set the call's turn detection through
     /// them, and can end no turn itself.
@@ -166,7 +169,7 @@ impl Realtime {
     /// setup. `heard` is the format the app decodes the call's track to.
     #[must_use]
     pub fn for_call(setup: LiveSetup, heard: AudioFormat) -> (Realtime<LiveChannel>, Value) {
-        let mut machine = Realtime::on_wire(None, heard);
+        let mut machine = Realtime::on_wire(None, heard, "rt");
         let session = machine.session(setup);
         machine.detects(&session);
         (machine, session)
@@ -179,14 +182,16 @@ impl Realtime {
     /// extra fields is.
     #[must_use]
     pub fn sideband(setup: LiveSetup) -> Realtime<LiveSideband> {
-        Realtime::on_wire(Some(setup), FORMAT)
+        Realtime::on_wire(Some(setup), FORMAT, "rtsb")
     }
 }
 
 impl<W: LiveWire> Realtime<W> {
-    fn on_wire(setup: Option<LiveSetup>, format: AudioFormat) -> Self {
+    fn on_wire(setup: Option<LiveSetup>, format: AudioFormat, prefix: &'static str) -> Self {
         Self {
             setup,
+            options: LiveOptions::default(),
+            ids: CommandIds::new(prefix),
             manual: false,
             ready: false,
             interrupts: false,
@@ -195,6 +200,20 @@ impl<W: LiveWire> Realtime<W> {
             playing: None,
             wire: PhantomData,
         }
+    }
+
+    /// Replace per-session [`LiveOptions`].
+    #[must_use]
+    pub fn with_options(mut self, options: LiveOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// Enable or disable emitting unrecognized JSON frames as [`LiveEvent::Raw`].
+    #[must_use]
+    pub fn with_raw_events(mut self, enabled: bool) -> Self {
+        self.options.raw_events = enabled;
+        self
     }
 
     /// How many chunks of audio were held back: those that came for a
@@ -337,12 +356,41 @@ impl<W: LiveWire> Realtime<W> {
 }
 
 /// The provider's `error` object as an event, parsed lazily from its raw slice.
-pub(super) fn refused_raw(error: Option<&RawValue>) -> LiveEvent {
+pub(super) struct ParsedProviderError {
+    pub(super) code: Option<String>,
+    pub(super) message: String,
+    pub(super) param: Option<String>,
+    pub(super) client_event_id: Option<String>,
+    pub(super) event_id: Option<String>,
+}
+
+pub(super) fn parse_provider_error(error: Option<&RawValue>) -> ParsedProviderError {
     let parsed: Option<Value> = error.and_then(|raw| serde_json::from_str(raw.get()).ok());
-    let field = |name: &str| parsed.as_ref().and_then(|error| error.get(name)?.as_str());
-    let code = field("code").map(str::to_owned);
-    let message = field("message").unwrap_or_default().to_owned();
-    LiveEvent::Error(LiveError::Provider { code, message })
+    let field = |name: &str| {
+        parsed
+            .as_ref()
+            .and_then(|error| error.get(name)?.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    ParsedProviderError {
+        code: field("code"),
+        message: field("message").unwrap_or_default(),
+        param: field("param"),
+        client_event_id: field("client_event_id"),
+        event_id: field("event_id"),
+    }
+}
+
+fn refused_raw(error: Option<&RawValue>, class: ErrorClass) -> LiveEvent {
+    let parsed = parse_provider_error(error);
+    LiveEvent::Error(LiveError::Provider {
+        code: parsed.code,
+        message: parsed.message,
+        param: parsed.param,
+        command: None,
+        class,
+    })
 }
 
 #[derive(Deserialize)]
@@ -440,6 +488,16 @@ struct ItemTruncate<'a> {
     audio_end_ms: u64,
 }
 
+impl<W: LiveWire> LiveMachine for Realtime<W> {
+    fn next_command_id(&self) -> CommandId {
+        self.ids.next()
+    }
+
+    fn command_id_prefix(&self) -> &'static str {
+        self.ids.prefix()
+    }
+}
+
 impl Voice for Realtime {
     const INPUT: AudioFormat = FORMAT;
     const OUTPUT: AudioFormat = FORMAT;
@@ -447,13 +505,13 @@ impl Voice for Realtime {
 
 impl<W: LiveWire> Machine for Realtime<W> {
     type Link = W;
-    type Command = LiveRequest;
+    type Command = LiveInput;
     type Event = LiveEvent;
 
     fn step(
         &mut self,
         now: Duration,
-        input: Input<LiveRequest, W>,
+        input: Input<LiveInput, W>,
         out: &mut Tx<W, LiveEvent>,
     ) -> Turn {
         let frame = match input {
@@ -605,21 +663,47 @@ impl<W: LiveWire> Machine for Realtime<W> {
                     out.emit(LiveEvent::Truncated { reply, played })?;
                 }
             }
-            "error" => out.emit(refused_raw(event.error))?,
-            _ => {}
+            "error" => {
+                let parsed = parse_provider_error(event.error);
+                let class = self.options.error_policy.classify(
+                    parsed.code.as_deref(),
+                    parsed.param.as_deref(),
+                    &parsed.message,
+                );
+                out.emit(refused_raw(event.error, class))?;
+                if class == ErrorClass::EndsSession {
+                    out.close(None);
+                }
+            }
+            _ => {
+                if self.options.raw_events {
+                    out.emit(LiveEvent::Raw(RawFrame {
+                        kind: event.kind.into_owned(),
+                        body: frame,
+                    }))?;
+                }
+            }
         }
         Ok(ControlFlow::Continue(()))
     }
 }
 
 impl<W: LiveWire> Realtime<W> {
-    fn ask(&mut self, now: Duration, command: LiveRequest, out: &mut Tx<W, LiveEvent>) -> Turn {
-        if let Err(refused) = admit(W::AUDIO, self.ready, &command) {
-            out.emit(LiveEvent::Error(refused))?;
+    fn ask(&mut self, now: Duration, input: LiveInput, out: &mut Tx<W, LiveEvent>) -> Turn {
+        if let Err(refused) = admit(W::AUDIO, self.ready, &input) {
+            match input {
+                LiveInput::Control(command, _) => {
+                    out.emit(LiveEvent::Refused {
+                        command,
+                        error: refused,
+                    })?;
+                }
+                LiveInput::Media(_) => out.emit(LiveEvent::Error(refused))?,
+            }
             return Ok(ControlFlow::Continue(()));
         }
-        match command {
-            LiveRequest::Track(data) => {
+        match input {
+            LiveInput::Media(LiveMedia::Track(data)) => {
                 // A frame is of the reply the provider said it plays: one handed over
                 // outside any reply, or before the session is ready, is held back.
                 let playing = self.playing.as_ref().filter(|_| self.ready);
@@ -628,7 +712,7 @@ impl<W: LiveWire> Realtime<W> {
                     out.emit(LiveEvent::Audio(chunk))?;
                 }
             }
-            LiveRequest::Audio(samples) => {
+            LiveInput::Media(LiveMedia::Audio(samples)) => {
                 let append = encode_audio_frame(
                     r#"{"audio":""#,
                     &samples,
@@ -637,8 +721,8 @@ impl<W: LiveWire> Realtime<W> {
                 send_mic_frame(out, now, append)?;
             }
             // The provider ends the turn itself unless turns are manual.
-            LiveRequest::EndOfSpeech if !self.manual => {}
-            LiveRequest::EndOfSpeech => {
+            LiveInput::Media(LiveMedia::EndOfSpeech) if !self.manual => {}
+            LiveInput::Media(LiveMedia::EndOfSpeech) => {
                 // After the appends before it, where they share a wire with it.
                 let lane = match W::AUDIO {
                     AudioRoute::Events => LiveLane::Audio,
@@ -647,7 +731,7 @@ impl<W: LiveWire> Realtime<W> {
                 out.send(lane, r#"{"type":"input_audio_buffer.commit"}"#.to_owned())?;
                 out.send(lane, r#"{"type":"response.create"}"#.to_owned())?;
             }
-            LiveRequest::Text(said) => {
+            LiveInput::Control(_, LiveControl::Text(said)) => {
                 send_typed(
                     out,
                     &ItemCreate {
@@ -667,7 +751,7 @@ impl<W: LiveWire> Realtime<W> {
                     r#"{"type":"response.create"}"#.to_owned(),
                 )?;
             }
-            LiveRequest::Cut { reply, played } => {
+            LiveInput::Control(command, LiveControl::Cut { reply, played }) => {
                 let playing = self.playing.as_ref().filter(|playing| playing.0 == reply);
                 // The provider generates a reply until its `response.done`.
                 let generating = self.replies.open() == Some(reply)
@@ -679,7 +763,10 @@ impl<W: LiveWire> Realtime<W> {
                     Ok(Some(unheard)) => unheard,
                     Ok(None) => return Ok(ControlFlow::Continue(())),
                     Err(unknown) => {
-                        out.emit(LiveEvent::Error(unknown))?;
+                        out.emit(LiveEvent::Refused {
+                            command,
+                            error: unknown,
+                        })?;
                         return Ok(ControlFlow::Continue(()));
                     }
                 };
@@ -713,13 +800,16 @@ impl<W: LiveWire> Realtime<W> {
                     )?;
                 }
             }
-            LiveRequest::ToolResult { call, output } => {
+            LiveInput::Control(command, LiveControl::ToolResult { call, output }) => {
                 if let Err(unknown) = self.replies.answer(&call, output) {
-                    out.emit(LiveEvent::Error(unknown))?;
+                    out.emit(LiveEvent::Refused {
+                        command,
+                        error: unknown,
+                    })?;
                 }
                 self.answer(out)?;
             }
-            LiveRequest::Close => out.close(None),
+            LiveInput::Control(_, LiveControl::Close) => out.close(None),
         }
         Ok(ControlFlow::Continue(()))
     }

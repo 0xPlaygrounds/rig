@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use rig_core::link::socket::Sockets;
-use rig_core::live::{LiveEvent, LiveRequest, LiveSetup};
+use rig_core::live::{LiveControl, LiveEvent, LiveSetup};
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::gpt_live::GptLive;
 use rig_core::session::{Clock as SessionClock, LinkSession};
@@ -76,9 +76,9 @@ async fn gpt_live_round_trips_against_fake_on_shared_clock_without_leaking_key()
             );
             if matches!(event, LiveEvent::Said { .. }) && !sent_close {
                 sent_close = true;
-                let flow = session.command(session_clock.now(), LiveRequest::Close)?;
+                let flow = session.control(session_clock.now(), LiveControl::Close)?;
                 ensure!(
-                    matches!(flow, ControlFlow::Continue(())),
+                    matches!(flow, ControlFlow::Continue(_)),
                     "close command should keep session open until peer confirms: {flow:?}"
                 );
             }

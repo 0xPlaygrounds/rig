@@ -401,6 +401,42 @@ impl Replies {
         })
     }
 
+    /// Retire every call still waiting for a result and return their ids in
+    /// order so a fatal session error can fail pending delegations first.
+    pub(crate) fn drain_waiting_calls(&mut self) -> Vec<String> {
+        let mut waiting = Vec::new();
+        for reply in &mut self.kept {
+            for call in &mut reply.calls {
+                if matches!(call.answer, Owed::Waiting) {
+                    call.answer = Owed::Done;
+                    waiting.push(call.id.clone());
+                }
+            }
+        }
+        waiting
+    }
+
+    /// Retire the first waiting call whose id appears in `text`, returning its
+    /// id (used when a `decision_failed` error names a delegation in its
+    /// message or parameter).
+    pub(crate) fn fail_waiting_call_named_in(&mut self, text: &str) -> Option<String> {
+        if text.is_empty() {
+            return None;
+        }
+        for reply in &mut self.kept {
+            for call in &mut reply.calls {
+                if matches!(call.answer, Owed::Waiting)
+                    && !call.id.is_empty()
+                    && text.contains(&call.id)
+                {
+                    call.answer = Owed::Done;
+                    return Some(call.id.clone());
+                }
+            }
+        }
+        None
+    }
+
     /// How many chunks of audio were held back.
     pub(crate) fn held(&self) -> u64 {
         self.held

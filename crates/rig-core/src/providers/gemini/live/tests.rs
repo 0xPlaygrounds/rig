@@ -79,8 +79,14 @@ fn the_setup_is_the_first_message_with_each_field_where_the_provider_reads_it() 
 
     // A request before the link opened is refused: the setup is the first message.
     let mut early = Bench::unopened(GeminiLive::new(setup()));
-    early.ask(LiveRequest::Text("too soon".into()));
-    assert_eq!(early.told(), [LiveEvent::Error(LiveError::NotReady)]);
+    let cmd = early.control(LiveControl::Text("too soon".into()));
+    assert_eq!(
+        early.told(),
+        [LiveEvent::Refused {
+            command: cmd,
+            error: LiveError::NotReady,
+        }]
+    );
     let sent = early.sent();
     assert!(sent.len() == 1 && sent.iter().all(|sent| sent.get("setup").is_some()));
     let request = GeminiConfig::new("key").live_socket().expect("a request");
@@ -157,7 +163,7 @@ fn a_cut_holds_back_the_rest_of_the_reply_and_sends_the_provider_nothing() {
     let mut bench = ready();
     bench.read([sound(4_800)]);
     let sent = bench.sent().len();
-    bench.ask(LiveRequest::Cut {
+    bench.control(LiveControl::Cut {
         reply: 1,
         played: Duration::from_millis(40),
     });
@@ -190,7 +196,7 @@ fn a_cut_holds_back_the_rest_of_the_reply_and_sends_the_provider_nothing() {
 #[test]
 fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio() {
     let mut bench = ready();
-    let result = |call: &str, output: &str| LiveRequest::ToolResult {
+    let result = |call: &str, output: &str| LiveControl::ToolResult {
         call: call.into(),
         output: output.into(),
     };
@@ -213,10 +219,10 @@ fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio()
 
     let before = bench.sent().len();
     bench.link.script().blocked.push(LiveLane::Control);
-    (0..4).for_each(|_| bench.ask(LiveRequest::Audio(vec![2; 320].into())));
-    bench.ask(LiveRequest::EndOfSpeech);
-    bench.ask(result("c1", r#"{"celsius": 18}"#));
-    bench.ask(result("c2", "late"));
+    (0..4).for_each(|_| bench.media(LiveMedia::Audio(vec![2; 320].into())));
+    bench.media(LiveMedia::EndOfSpeech);
+    bench.control(result("c1", r#"{"celsius": 18}"#));
+    let c2_cmd = bench.control(result("c2", "late"));
     bench.link.script().blocked.clear();
     bench.drain();
     let sent = bench.sent();
@@ -261,9 +267,12 @@ fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio()
     // A call the provider took back waits for no result.
     assert_eq!(
         bench.told(),
-        [LiveEvent::Error(LiveError::UnknownCall("c2".into()))]
+        [LiveEvent::Refused {
+            command: c2_cmd,
+            error: LiveError::UnknownCall("c2".into()),
+        }]
     );
-    bench.ask(LiveRequest::Text("hi".into()));
+    bench.control(LiveControl::Text("hi".into()));
     assert_eq!(
         bench
             .sent()
@@ -273,7 +282,7 @@ fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio()
     );
     // Microphone audio still queued when it is stale is dropped, and not before.
     bench.link.script().blocked.push(LiveLane::Control);
-    bench.ask(LiveRequest::Audio(vec![2; 320].into()));
+    bench.media(LiveMedia::Audio(vec![2; 320].into()));
     let expired = |bench: &mut Bench<GeminiLive>, after| {
         bench.clock.advance(after);
         let _waits = bench.turn();
@@ -290,7 +299,7 @@ fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio()
 #[test]
 fn a_call_takes_no_result_once_its_turn_was_interrupted_or_complete() {
     let calls = |id: &str| json!({"toolCall": {"functionCalls": [{"id": id, "name": "get_weather", "args": {}}]}});
-    let result = |call: &str| LiveRequest::ToolResult {
+    let result = |call: &str| LiveControl::ToolResult {
         call: call.into(),
         output: "{}".into(),
     };
@@ -302,15 +311,15 @@ fn a_call_takes_no_result_once_its_turn_was_interrupted_or_complete() {
         calls("c1"),
         content(json!({"interrupted": true})),
     ]);
-    bench.ask(result("c1"));
+    bench.control(result("c1"));
     // The next turn's call is answered once, though the provider names it again after.
     bench.read([calls("c2")]);
-    bench.ask(result("c2"));
+    bench.control(result("c2"));
     bench.read([calls("c2")]);
-    bench.ask(result("c2"));
+    bench.control(result("c2"));
     // A turn that completed with its call unanswered takes no result either.
     bench.read([calls("c3"), content(json!({"turnComplete": true}))]);
-    bench.ask(result("c3"));
+    bench.control(result("c3"));
     // A call named again after its turn begins no reply.
     bench.read([calls("c3")]);
     let told = bench.told();
@@ -319,7 +328,10 @@ fn a_call_takes_no_result_once_its_turn_was_interrupted_or_complete() {
     let began = |event: &&LiveEvent| matches!(event, LiveEvent::ReplyStarted { .. });
     assert_eq!(told.iter().filter(began).count(), 2, "{told:?}");
     let unknown = |event: &LiveEvent| match event {
-        LiveEvent::Error(LiveError::UnknownCall(call)) => Some(call.clone()),
+        LiveEvent::Refused {
+            error: LiveError::UnknownCall(call),
+            ..
+        } => Some(call.clone()),
         _ => None,
     };
     let unknown: Vec<_> = told.iter().filter_map(unknown).collect();

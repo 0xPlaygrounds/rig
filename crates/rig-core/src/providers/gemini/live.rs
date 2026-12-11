@@ -34,9 +34,10 @@ use crate::http_client::{NoBody, Request};
 #[cfg(test)]
 use crate::live::encode;
 use crate::live::{
-    AudioFormat, AudioRoute, InlineList, LiveEvent, LiveLane, LiveRequest, LiveSetup, LiveSocket,
-    OptBool, OptObj, OptStr, Replies, ReplyStatus, Voice, admit, closed, decode,
-    encode_audio_frame, merged, parse_object, send, send_mic_frame, send_typed, text,
+    AudioFormat, AudioRoute, CommandId, CommandIds, InlineList, LiveControl, LiveEvent, LiveInput,
+    LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool, OptObj, OptStr,
+    RawFrame, Replies, ReplyStatus, Voice, admit, closed, decode, encode_audio_frame, merged,
+    parse_object, send, send_mic_frame, send_typed, text,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -60,6 +61,8 @@ impl GeminiConfig {
 /// The Gemini Live machine.
 pub struct GeminiLive {
     setup: Option<LiveSetup>,
+    options: LiveOptions,
+    ids: CommandIds,
     /// The model the setup named on the wire, once it was sent.
     model: String,
     ready: bool,
@@ -73,9 +76,25 @@ impl GeminiLive {
         Self {
             model: String::new(),
             setup: Some(setup),
+            options: LiveOptions::default(),
+            ids: CommandIds::new("gm"),
             ready: false,
             replies: Replies::new(Self::OUTPUT),
         }
+    }
+
+    /// Replace per-session [`LiveOptions`].
+    #[must_use]
+    pub fn with_options(mut self, options: LiveOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// Enable or disable emitting unrecognized JSON frames as [`LiveEvent::Raw`].
+    #[must_use]
+    pub fn with_raw_events(mut self, enabled: bool) -> Self {
+        self.options.raw_events = enabled;
+        self
     }
 
     /// How many chunks of audio came for a reply after it was cut.
@@ -260,6 +279,16 @@ struct OutputObject<'a> {
     output: &'a str,
 }
 
+impl LiveMachine for GeminiLive {
+    fn next_command_id(&self) -> CommandId {
+        self.ids.next()
+    }
+
+    fn command_id_prefix(&self) -> &'static str {
+        self.ids.prefix()
+    }
+}
+
 impl Voice for GeminiLive {
     const INPUT: AudioFormat = AudioFormat::pcm16(16_000);
     const OUTPUT: AudioFormat = AudioFormat::pcm16(24_000);
@@ -267,13 +296,13 @@ impl Voice for GeminiLive {
 
 impl Machine for GeminiLive {
     type Link = LiveSocket;
-    type Command = LiveRequest;
+    type Command = LiveInput;
     type Event = LiveEvent;
 
     fn step(
         &mut self,
         now: Duration,
-        input: Input<LiveRequest, LiveSocket>,
+        input: Input<LiveInput, LiveSocket>,
         out: &mut Tx<LiveSocket, LiveEvent>,
     ) -> Turn {
         let frame = match input {
@@ -297,13 +326,18 @@ impl Machine for GeminiLive {
         let Some(event) = parse_object::<GeminiFrame<'_>>(&frame)? else {
             return Ok(ControlFlow::Continue(()));
         };
-        if event.setup_complete.is_some() && !std::mem::replace(&mut self.ready, true) {
-            out.emit(LiveEvent::Ready {
-                session: None,
-                model: self.model.clone(),
-            })?;
+        let mut recognized = false;
+        if event.setup_complete.is_some() {
+            recognized = true;
+            if !std::mem::replace(&mut self.ready, true) {
+                out.emit(LiveEvent::Ready {
+                    session: None,
+                    model: self.model.clone(),
+                })?;
+            }
         }
         if let Some(tool_call) = event.tool_call.0 {
+            recognized = true;
             for call in tool_call.function_calls.as_slice() {
                 let (id, name) = (call.id.as_str(), call.name.as_str());
                 // No arguments are told as none.
@@ -323,6 +357,7 @@ impl Machine for GeminiLive {
         }
         // A call the provider took back waits for no result.
         if let Some(cancel) = event.tool_call_cancellation.0 {
+            recognized = true;
             for id in cancel.ids.as_slice() {
                 if let Some(id) = id.as_option() {
                     self.replies.cancel(id);
@@ -330,6 +365,12 @@ impl Machine for GeminiLive {
             }
         }
         let Some(content) = event.server_content.0 else {
+            if !recognized && self.options.raw_events {
+                out.emit(LiveEvent::Raw(RawFrame {
+                    kind: String::new(),
+                    body: frame,
+                }))?;
+            }
             return Ok(ControlFlow::Continue(()));
         };
         if let Some(heard) = content.input_transcription.0.and_then(|t| t.text.0) {
@@ -374,15 +415,23 @@ impl GeminiLive {
     fn ask(
         &mut self,
         now: Duration,
-        command: LiveRequest,
+        input: LiveInput,
         out: &mut Tx<LiveSocket, LiveEvent>,
     ) -> Turn {
-        if let Err(refused) = admit(AudioRoute::Events, self.ready, &command) {
-            out.emit(LiveEvent::Error(refused))?;
+        if let Err(refused) = admit(AudioRoute::Events, self.ready, &input) {
+            match input {
+                LiveInput::Control(command, _) => {
+                    out.emit(LiveEvent::Refused {
+                        command,
+                        error: refused,
+                    })?;
+                }
+                LiveInput::Media(_) => out.emit(LiveEvent::Error(refused))?,
+            }
             return Ok(ControlFlow::Continue(()));
         }
-        match command {
-            LiveRequest::Audio(samples) => {
+        match input {
+            LiveInput::Media(LiveMedia::Audio(samples)) => {
                 // `Self::INPUT` is compile-time constant 16 kHz PCM16.
                 const { assert!(Self::INPUT.rate == 16_000) };
                 let frame = encode_audio_frame(
@@ -393,15 +442,15 @@ impl GeminiLive {
                 send_mic_frame(out, now, frame)?;
             }
             // A socket has no track: the frame was refused.
-            LiveRequest::Track(_) => {}
+            LiveInput::Media(LiveMedia::Track(_)) => {}
             // After the audio before it, on its lane.
-            LiveRequest::EndOfSpeech => {
+            LiveInput::Media(LiveMedia::EndOfSpeech) => {
                 out.send(
                     LiveLane::Audio,
                     r#"{"realtimeInput":{"audioStreamEnd":true}}"#.to_owned(),
                 )?;
             }
-            LiveRequest::Text(said) => {
+            LiveInput::Control(_, LiveControl::Text(said)) => {
                 send_typed(
                     out,
                     &ClientContentFrame {
@@ -416,49 +465,59 @@ impl GeminiLive {
                 )?;
             }
             // The provider takes no cut: the rest of the reply is held back here.
-            LiveRequest::Cut { reply, played } => match self.replies.cut(reply, played) {
-                Ok(Some(_)) => out.emit(LiveEvent::NotTruncated { reply })?,
-                Ok(None) => {}
-                Err(unknown) => out.emit(LiveEvent::Error(unknown))?,
-            },
-            LiveRequest::ToolResult { call, output } => match self.replies.take(&call) {
-                Ok(name) => {
-                    // The provider takes an object: pass valid JSON objects through
-                    // directly as raw JSON without DOM parsing; wrap anything else.
-                    let trimmed = output.trim();
-                    if trimmed.starts_with('{')
-                        && let Ok(raw) = serde_json::from_str::<&RawValue>(trimmed)
-                    {
-                        send_typed(
-                            out,
-                            &ToolResponseFrame {
-                                tool_response: ToolResponseBody {
-                                    function_responses: [FunctionResponse {
-                                        id: &call,
-                                        name,
-                                        response: raw,
-                                    }],
-                                },
-                            },
-                        )?;
-                    } else {
-                        send_typed(
-                            out,
-                            &ToolResponseFrame {
-                                tool_response: ToolResponseBody {
-                                    function_responses: [FunctionResponse {
-                                        id: &call,
-                                        name,
-                                        response: OutputObject { output: &output },
-                                    }],
-                                },
-                            },
-                        )?;
-                    }
+            LiveInput::Control(command, LiveControl::Cut { reply, played }) => {
+                match self.replies.cut(reply, played) {
+                    Ok(Some(_)) => out.emit(LiveEvent::NotTruncated { reply })?,
+                    Ok(None) => {}
+                    Err(unknown) => out.emit(LiveEvent::Refused {
+                        command,
+                        error: unknown,
+                    })?,
                 }
-                Err(unknown) => out.emit(LiveEvent::Error(unknown))?,
-            },
-            LiveRequest::Close => out.close(None),
+            }
+            LiveInput::Control(command, LiveControl::ToolResult { call, output }) => {
+                match self.replies.take(&call) {
+                    Ok(name) => {
+                        // The provider takes an object: pass valid JSON objects through
+                        // directly as raw JSON without DOM parsing; wrap anything else.
+                        let trimmed = output.trim();
+                        if trimmed.starts_with('{')
+                            && let Ok(raw) = serde_json::from_str::<&RawValue>(trimmed)
+                        {
+                            send_typed(
+                                out,
+                                &ToolResponseFrame {
+                                    tool_response: ToolResponseBody {
+                                        function_responses: [FunctionResponse {
+                                            id: &call,
+                                            name,
+                                            response: raw,
+                                        }],
+                                    },
+                                },
+                            )?;
+                        } else {
+                            send_typed(
+                                out,
+                                &ToolResponseFrame {
+                                    tool_response: ToolResponseBody {
+                                        function_responses: [FunctionResponse {
+                                            id: &call,
+                                            name,
+                                            response: OutputObject { output: &output },
+                                        }],
+                                    },
+                                },
+                            )?;
+                        }
+                    }
+                    Err(unknown) => out.emit(LiveEvent::Refused {
+                        command,
+                        error: unknown,
+                    })?,
+                }
+            }
+            LiveInput::Control(_, LiveControl::Close) => out.close(None),
         }
         Ok(ControlFlow::Continue(()))
     }

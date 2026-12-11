@@ -12,9 +12,9 @@ pub(crate) struct Bench<M: Machine> {
     pub(crate) clock: Manual,
 }
 
-impl<M: Machine<Command = LiveRequest, Event = LiveEvent>> Bench<M>
+impl<M: LiveMachine> Bench<M>
 where
-    M::Link: Protocol<Up = String, Down = String, Lane = LiveLane, Mode = Ordered>,
+    M::Link: LiveWire,
 {
     /// A session whose link opened, before its first turn.
     pub(crate) fn unopened(machine: M) -> Self {
@@ -55,11 +55,21 @@ where
         }
     }
 
-    /// Ask at the clock's time, then turn so that what was queued is handed over.
-    pub(crate) fn ask(&mut self, request: LiveRequest) {
-        let asked = self.session.command(self.clock.now(), request);
+    /// Send a media input at the clock's time, then turn so queued frames go.
+    pub(crate) fn media(&mut self, media: LiveMedia) {
+        let asked = self.session.media(self.clock.now(), media);
         assert!(matches!(asked, Ok(ControlFlow::Continue(()))), "{asked:?}");
         let _handed_over = self.turn();
+    }
+
+    /// Send a control command at the clock's time, then turn so queued frames go.
+    pub(crate) fn control(&mut self, control: LiveControl) -> CommandId {
+        let asked = self.session.control(self.clock.now(), control);
+        let Ok(ControlFlow::Continue(id)) = asked else {
+            panic!("expected control command to continue: {asked:?}");
+        };
+        let _handed_over = self.turn();
+        id
     }
 
     /// Turn until nothing is queued for the link.
@@ -80,13 +90,23 @@ where
     /// call is unknown. Reply 1 is cut before `end` if `cuts` has 1, after if 2.
     pub(crate) fn owed(&mut self, call: &str, end: Vec<Value>, cuts: u8) -> bool {
         let (played, output) = (Duration::ZERO, "{}".to_owned());
-        let cut = |bit| (cuts & bit != 0).then_some(LiveRequest::Cut { reply: 1, played });
-        cut(1).into_iter().for_each(|cut| self.ask(cut));
+        let cut = |bit| (cuts & bit != 0).then_some(LiveControl::Cut { reply: 1, played });
+        cut(1).into_iter().for_each(|cut| {
+            let _ = self.control(cut);
+        });
         self.read(end);
-        cut(2).into_iter().for_each(|cut| self.ask(cut));
+        cut(2).into_iter().for_each(|cut| {
+            let _ = self.control(cut);
+        });
         let (sent, call) = (self.sent().len(), call.to_owned());
-        let unknown = LiveEvent::Error(LiveError::UnknownCall(call.clone()));
-        self.ask(LiveRequest::ToolResult { call, output });
+        let id = self.control(LiveControl::ToolResult {
+            call: call.clone(),
+            output,
+        });
+        let unknown = LiveEvent::Refused {
+            command: id,
+            error: LiveError::UnknownCall(call),
+        };
         assert_eq!(self.told().contains(&unknown), self.sent().len() == sent);
         self.sent().len() > sent
     }

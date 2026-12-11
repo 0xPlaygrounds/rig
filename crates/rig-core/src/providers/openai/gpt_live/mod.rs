@@ -43,15 +43,17 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::OpenAIConfig;
-use super::realtime::refused_raw;
+use super::realtime::parse_provider_error;
 use crate::error::{EncodeError, LinkError, ProviderError};
 use crate::http_client::{NoBody, Request};
 #[cfg(test)]
 use crate::live::encode;
 use crate::live::{
-    Answer, AudioFormat, AudioRoute, LiveChannel, LiveEvent, LiveLane, LiveRequest, LiveSetup,
-    LiveSocket, LiveWire, Offer, Replies, ReplyStatus, Voice, admit, closed, decode,
-    encode_audio_frame, parse_object, send, send_mic_frame, send_typed, text,
+    Answer, AudioFormat, AudioRoute, CommandId, CommandIds, ErrorClass, ErrorPolicy, LiveChannel,
+    LiveControl, LiveError, LiveEvent, LiveInput, LiveLane, LiveMachine, LiveMedia, LiveOptions,
+    LiveSetup, LiveSocket, LiveWire, Offer, RawFrame, Receipt, Receipts, Replies, ReplyStatus,
+    Voice, admit, closed, decode, encode_audio_frame, parse_object, send, send_mic_frame,
+    send_typed, text,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -104,6 +106,9 @@ impl OpenAIConfig {
 /// The GPT Live machine.
 pub struct GptLive<W = LiveSocket> {
     setup: Option<LiveSetup>,
+    options: LiveOptions,
+    ids: CommandIds,
+    receipts: Receipts,
     ready: bool,
     replies: Replies,
     /// Bytes of silence since the reply in progress last sounded, or since
@@ -121,7 +126,7 @@ impl GptLive {
     /// A machine for a WebSocket that starts its session with `setup`.
     #[must_use]
     pub fn new(setup: LiveSetup) -> Self {
-        Self::on_wire(Some(setup), FORMAT)
+        Self::on_wire(Some(setup), FORMAT, "c")
     }
 
     /// A machine for the data channel of a session begun with an offer,
@@ -131,14 +136,17 @@ impl GptLive {
     #[must_use]
     pub fn for_call(setup: LiveSetup, heard: AudioFormat) -> (GptLive<LiveChannel>, Value) {
         let session = start::<LiveChannel>(setup);
-        (GptLive::on_wire(None, heard), session)
+        (GptLive::on_wire(None, heard, "c"), session)
     }
 }
 
 impl<W: LiveWire> GptLive<W> {
-    fn on_wire(setup: Option<LiveSetup>, format: AudioFormat) -> Self {
+    fn on_wire(setup: Option<LiveSetup>, format: AudioFormat, prefix: &'static str) -> Self {
         Self {
             setup,
+            options: LiveOptions::gpt_live(),
+            ids: CommandIds::new(prefix),
+            receipts: Receipts::default(),
             ready: false,
             replies: Replies::new(format),
             quiet: 0,
@@ -147,6 +155,43 @@ impl<W: LiveWire> GptLive<W> {
             closing: None,
             wire: PhantomData,
         }
+    }
+
+    /// Replace all per-session [`LiveOptions`].
+    #[must_use]
+    pub fn with_options(mut self, options: LiveOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// Override the [`ErrorPolicy`] classifying provider error events.
+    #[must_use]
+    pub fn with_error_policy(mut self, policy: ErrorPolicy) -> Self {
+        self.options.error_policy = policy;
+        self
+    }
+
+    /// Set the deadline for command receipts before emitting
+    /// [`LiveError::ReceiptTimedOut`]. `None` disables receipt timeouts.
+    #[must_use]
+    pub fn with_receipt_deadline(mut self, deadline: Option<Duration>) -> Self {
+        self.options.receipt_deadline = deadline;
+        self
+    }
+
+    /// Enable or disable emitting unrecognized JSON frames as [`LiveEvent::Raw`].
+    #[must_use]
+    pub fn with_raw_events(mut self, enabled: bool) -> Self {
+        self.options.raw_events = enabled;
+        self
+    }
+
+    /// Override the `client_event_id` prefix for this machine so primary and
+    /// sideband connections on one session never collide.
+    #[must_use]
+    pub fn with_command_prefix(mut self, prefix: &'static str) -> Self {
+        self.ids = CommandIds::new(prefix);
+        self
     }
 
     /// How many chunks of audio came for a reply after it was cut.
@@ -160,6 +205,16 @@ mod wire;
 
 use wire::{CommentaryAppend, GptLiveFrame, TextItem, TextItemCreate, TextPart, start};
 
+impl<W: LiveWire> LiveMachine for GptLive<W> {
+    fn next_command_id(&self) -> CommandId {
+        self.ids.next()
+    }
+
+    fn command_id_prefix(&self) -> &'static str {
+        self.ids.prefix()
+    }
+}
+
 impl Voice for GptLive {
     const INPUT: AudioFormat = FORMAT;
     const OUTPUT: AudioFormat = FORMAT;
@@ -167,13 +222,13 @@ impl Voice for GptLive {
 
 impl<W: LiveWire> Machine for GptLive<W> {
     type Link = W;
-    type Command = LiveRequest;
+    type Command = LiveInput;
     type Event = LiveEvent;
 
     fn step(
         &mut self,
         now: Duration,
-        input: Input<LiveRequest, W>,
+        input: Input<LiveInput, W>,
         out: &mut Tx<W, LiveEvent>,
     ) -> Turn {
         let frame = match input {
@@ -190,10 +245,16 @@ impl<W: LiveWire> Machine for GptLive<W> {
             Input::Command(command) => return self.ask(now, command, out),
             Input::Closed(close) => return closed(close, out),
             Input::Failed(error) => return Err(error),
-            Input::Tick if self.closing.is_some_and(|due| now >= due) => {
-                return Err(LinkError::CloseTimedOut(CLOSE_WAIT).into());
+            Input::Tick => {
+                for command in self.receipts.drain_expired(now) {
+                    out.emit(LiveEvent::Error(LiveError::ReceiptTimedOut { command }))?;
+                }
+                if self.closing.is_some_and(|due| now >= due) {
+                    return Err(LinkError::CloseTimedOut(CLOSE_WAIT).into());
+                }
+                return Ok(ControlFlow::Continue(()));
             }
-            Input::Lane(..) | Input::Datagram(_) | Input::Tick => {
+            Input::Lane(..) | Input::Datagram(_) => {
                 return Ok(ControlFlow::Continue(()));
             }
         };
@@ -246,20 +307,57 @@ impl<W: LiveWire> Machine for GptLive<W> {
                     out.emit(called)?;
                 }
             }
+            "session.commentary.appended"
+            | "session.thinking.appended"
+            | "session.instructions.appended"
+            | "session.muted"
+            | "session.unmuted"
+            | "session.updated"
+            | "session.decision_item.created"
+            | "session.decision_item.deleted"
+            | "response.item.created" => {
+                if let Some(command) = event
+                    .client_event_id
+                    .as_option()
+                    .and_then(|wire| self.ids.parse_wire_id(wire))
+                    && self.receipts.take(command)
+                {
+                    let receipt = Receipt {
+                        event_id: event
+                            .event_id
+                            .as_option()
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned),
+                        start_ms: event.start_ms.0,
+                        end_ms: event.end_ms.0,
+                    };
+                    out.emit(LiveEvent::Accepted { command, receipt })?;
+                }
+            }
             "session.closed" => {
                 // The provider sends no close frame: this side's close ends the link.
                 out.emit(LiveEvent::Ended(event.reason.into_owned()))?;
                 self.closing = None;
                 out.close(None);
             }
-            "error" => out.emit(refused_raw(event.error))?,
-            _ => {}
+            "error" => self.handle_error(event.client_event_id.as_option(), event.error, out)?,
+            _ => {
+                if self.options.raw_events {
+                    out.emit(LiveEvent::Raw(RawFrame {
+                        kind: event.kind.into_owned(),
+                        body: frame,
+                    }))?;
+                }
+            }
         }
         Ok(ControlFlow::Continue(()))
     }
 
     fn deadline(&self) -> Option<Duration> {
-        self.closing
+        match (self.closing, self.receipts.next_deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 }
 
@@ -338,14 +436,93 @@ impl<W: LiveWire> GptLive<W> {
         Ok(())
     }
 
-    fn ask(&mut self, now: Duration, command: LiveRequest, out: &mut Tx<W, LiveEvent>) -> Turn {
-        if let Err(refused) = admit(W::AUDIO, self.ready, &command) {
-            out.emit(LiveEvent::Error(refused))?;
+    fn handle_error(
+        &mut self,
+        top_client_event_id: Option<&str>,
+        raw_error: Option<&serde_json::value::RawValue>,
+        out: &mut Tx<W, LiveEvent>,
+    ) -> Result<(), ProviderError> {
+        let parsed = parse_provider_error(raw_error);
+        let wire_id = top_client_event_id
+            .or(parsed.client_event_id.as_deref())
+            .or(parsed.event_id.as_deref());
+        let command = wire_id.and_then(|id| self.ids.parse_wire_id(id));
+        if let Some(cmd) = command {
+            self.receipts.take(cmd);
+        }
+        let class = self.options.error_policy.classify(
+            parsed.code.as_deref(),
+            parsed.param.as_deref(),
+            &parsed.message,
+        );
+        let is_decision_failed = parsed.code.as_deref() == Some("decision_failed");
+        let error = LiveError::Provider {
+            code: parsed.code,
+            message: parsed.message,
+            param: parsed.param,
+            command,
+            class,
+        };
+        match class {
+            ErrorClass::EndsSession => {
+                for delegation in self.replies.drain_waiting_calls() {
+                    out.emit(LiveEvent::DecisionFailed {
+                        delegation: Some(delegation),
+                        error: error.clone(),
+                    })?;
+                }
+                match command {
+                    Some(cmd) => out.emit(LiveEvent::Refused {
+                        command: cmd,
+                        error,
+                    })?,
+                    None => out.emit(LiveEvent::Error(error))?,
+                }
+                self.closing = None;
+                out.close(None);
+            }
+            ErrorClass::Survivable => {
+                if is_decision_failed {
+                    let matched = match &error {
+                        LiveError::Provider { param, message, .. } => param
+                            .as_deref()
+                            .and_then(|p| self.replies.fail_waiting_call_named_in(p))
+                            .or_else(|| self.replies.fail_waiting_call_named_in(message)),
+                        _ => None,
+                    };
+                    out.emit(LiveEvent::DecisionFailed {
+                        delegation: matched,
+                        error: error.clone(),
+                    })?;
+                }
+                match command {
+                    Some(cmd) => out.emit(LiveEvent::Refused {
+                        command: cmd,
+                        error,
+                    })?,
+                    None => out.emit(LiveEvent::Error(error))?,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ask(&mut self, now: Duration, input: LiveInput, out: &mut Tx<W, LiveEvent>) -> Turn {
+        if let Err(refused) = admit(W::AUDIO, self.ready, &input) {
+            match input {
+                LiveInput::Control(command, _) => {
+                    out.emit(LiveEvent::Refused {
+                        command,
+                        error: refused,
+                    })?;
+                }
+                LiveInput::Media(_) => out.emit(LiveEvent::Error(refused))?,
+            }
             return Ok(ControlFlow::Continue(()));
         }
-        match command {
-            LiveRequest::Track(data) if self.ready => self.hear(data, out)?,
-            LiveRequest::Audio(samples) => {
+        match input {
+            LiveInput::Media(LiveMedia::Track(data)) if self.ready => self.hear(data, out)?,
+            LiveInput::Media(LiveMedia::Audio(samples)) => {
                 let append = encode_audio_frame(
                     r#"{"audio":""#,
                     &samples,
@@ -356,12 +533,24 @@ impl<W: LiveWire> GptLive<W> {
             // A track sounds from the connection's start: what is read before the
             // session is ready is no reply's, and is not counted. The provider
             // decides when the person stopped.
-            LiveRequest::Track(_) | LiveRequest::EndOfSpeech => {}
-            LiveRequest::Text(said) => {
+            LiveInput::Media(LiveMedia::Track(_) | LiveMedia::EndOfSpeech) => {}
+            LiveInput::Control(command, LiveControl::Text(said)) => {
+                if let Err(limit_err) =
+                    self.receipts
+                        .register(command, now, self.options.receipt_deadline)
+                {
+                    out.emit(LiveEvent::Refused {
+                        command,
+                        error: limit_err,
+                    })?;
+                    return Ok(ControlFlow::Continue(()));
+                }
+                let wire_id = self.ids.wire_id(command);
                 send_typed(
                     out,
                     &TextItemCreate {
                         kind: "response.item.create",
+                        client_event_id: &wire_id,
                         item: TextItem {
                             kind: "message",
                             role: "user",
@@ -374,28 +563,55 @@ impl<W: LiveWire> GptLive<W> {
                 )?;
             }
             // The provider takes no cut: the rest of the reply is held back here.
-            LiveRequest::Cut { reply, played } => match self.replies.cut(reply, played) {
-                Ok(Some(_)) => out.emit(LiveEvent::NotTruncated { reply })?,
-                Ok(None) => {}
-                Err(unknown) => out.emit(LiveEvent::Error(unknown))?,
-            },
-            LiveRequest::ToolResult { call, output } => match self.replies.take(&call) {
-                Ok(_) => send_typed(
-                    out,
-                    &CommentaryAppend {
-                        kind: "session.commentary.append",
-                        delegation_id: &call,
-                        content: &output,
-                    },
-                )?,
-                Err(unknown) => out.emit(LiveEvent::Error(unknown))?,
-            },
-            LiveRequest::Close if self.ready => {
+            LiveInput::Control(command, LiveControl::Cut { reply, played }) => {
+                match self.replies.cut(reply, played) {
+                    Ok(Some(_)) => out.emit(LiveEvent::NotTruncated { reply })?,
+                    Ok(None) => {}
+                    Err(unknown) => out.emit(LiveEvent::Refused {
+                        command,
+                        error: unknown,
+                    })?,
+                }
+            }
+            LiveInput::Control(command, LiveControl::ToolResult { call, output }) => {
+                if let Err(limit_err) =
+                    self.receipts
+                        .register(command, now, self.options.receipt_deadline)
+                {
+                    out.emit(LiveEvent::Refused {
+                        command,
+                        error: limit_err,
+                    })?;
+                    return Ok(ControlFlow::Continue(()));
+                }
+                match self.replies.take(&call) {
+                    Ok(_) => {
+                        let wire_id = self.ids.wire_id(command);
+                        send_typed(
+                            out,
+                            &CommentaryAppend {
+                                kind: "session.commentary.append",
+                                client_event_id: &wire_id,
+                                delegation_id: &call,
+                                content: &output,
+                            },
+                        )?;
+                    }
+                    Err(unknown) => {
+                        self.receipts.take(command);
+                        out.emit(LiveEvent::Refused {
+                            command,
+                            error: unknown,
+                        })?;
+                    }
+                }
+            }
+            LiveInput::Control(_, LiveControl::Close) if self.ready => {
                 out.send(LiveLane::Control, r#"{"type":"session.close"}"#.to_owned())?;
                 self.closing.get_or_insert(now.saturating_add(CLOSE_WAIT));
             }
             // Before the session started there is none to close: the link is closed.
-            LiveRequest::Close => out.close(None),
+            LiveInput::Control(_, LiveControl::Close) => out.close(None),
         }
         Ok(ControlFlow::Continue(()))
     }

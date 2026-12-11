@@ -36,7 +36,7 @@ use std::time::Duration;
 
 use crate::driver::{Exchange, Frames, LinkMeta, Opened, Opening, Transport};
 use crate::error::{LinkError, ProviderError};
-use crate::link::{Boxed, Close, Datagrams, End, LaneEvent, Protocol};
+use crate::link::{Boxed, Close, Datagrams, End, LaneEvent, Protocol, Recv};
 
 mod close;
 mod core;
@@ -206,6 +206,27 @@ pub struct LinkStats {
     pub lanes: usize,
 }
 
+/// Edge-side observation hook installed on a [`LinkSession`]. Pure
+/// [`Machine`]s never hold observers; the session invokes this trait at its
+/// I/O boundary.
+pub(crate) trait SessionTap<P: Protocol, E>: WasmCompatSend {
+    fn on_opened(&mut self);
+    fn on_dial_failed(&mut self, error: &ProviderError);
+    fn prepare_send(&mut self, lane: P::Lane, frame: &P::Up);
+    fn commit_send(&mut self, ok: bool);
+    fn on_received(&mut self, frame: &P::Down);
+    fn on_event(&mut self, event: &E);
+    fn on_note(&mut self, kind: &'static str, detail: &serde_json::Value);
+    fn on_session_ended(&mut self, error: Option<&ProviderError>);
+}
+
+/// Thin-pointer wrapper around a boxed [`SessionTap`] so `Option<Box<TapCell>>`
+/// occupies a single pointer word on [`LinkSession`].
+struct TapCell<P: Protocol, E>(Box<dyn SessionTap<P, E>>);
+
+/// Heap-allocated decision notes buffer so unobserved `Tx` pays only 1 pointer.
+struct TapNotes(Vec<(&'static str, serde_json::Value)>);
+
 /// What a step writes: its events for the owner, in order, and what it
 /// sends, per lane.
 pub struct Tx<P: Protocol, E> {
@@ -213,6 +234,8 @@ pub struct Tx<P: Protocol, E> {
     lanes: Lanes<P>,
     datagrams: VecDeque<P::Up>,
     close: Closing,
+    /// Present only when an observer is installed on the owning session.
+    notes: Option<Box<TapNotes>>,
 }
 
 impl<P: Protocol, E> Default for Tx<P, E> {
@@ -222,6 +245,7 @@ impl<P: Protocol, E> Default for Tx<P, E> {
             lanes: Lanes::default(),
             datagrams: VecDeque::new(),
             close: Closing::No,
+            notes: None,
         }
     }
 }
@@ -231,6 +255,21 @@ impl<P: Protocol, E> Tx<P, E> {
     pub fn emit(&mut self, event: E) -> Result<(), ProviderError> {
         self.events.push_back(event);
         Ok(())
+    }
+
+    /// Record a pure machine-local decision note for an installed observer.
+    /// Does nothing when no observer is installed.
+    #[allow(dead_code)]
+    pub(crate) fn note(&mut self, kind: &'static str, detail: serde_json::Value) {
+        if let Some(notes) = self.notes.as_deref_mut() {
+            notes.0.push((kind, detail));
+        }
+    }
+
+    /// Whether an observer is installed on the owning session.
+    #[allow(dead_code)]
+    pub(crate) fn is_observed(&self) -> bool {
+        self.notes.is_some()
     }
 
     /// The oldest event not taken yet.
@@ -517,6 +556,7 @@ pub struct LinkSession<M: Machine> {
     /// is waited for on the timer already made, until that one fires.
     timer: Timer<Real<M>>,
     ticks: Ticks,
+    tap: Option<Box<TapCell<M::Link, M::Event>>>,
 }
 
 /// The handles of a real session: what a transport opens, and a clock's timer.
@@ -550,7 +590,15 @@ impl<M: Machine> LinkSession<M> {
             phase: Phase::Live(Stage::Running, Wire::Opening(opening)),
             timer: None,
             ticks: Ticks::default(),
+            tap: None,
         }
+    }
+
+    /// Install an internal edge observation tap.
+    pub(crate) fn with_tap(mut self, tap: Box<dyn SessionTap<M::Link, M::Event>>) -> Self {
+        self.tx.notes = Some(Box::new(TapNotes(Vec::new())));
+        self.tap = Some(Box::new(TapCell(tap)));
+        self
     }
 
     /// Over a link that is already open: an accepted socket, an accepted
@@ -700,16 +748,63 @@ impl<M: Machine> LinkSession<M> {
         clock: &impl Clock,
         mut resume: Resume<M, Real<M>>,
     ) -> Done {
+        let Self {
+            machine,
+            tx,
+            phase,
+            timer,
+            ticks,
+            tap,
+        } = self;
+        let mut events_before = tx.events.len();
         loop {
             let now = At::of(clock.now());
-            resume = match self.core().advance(now, resume) {
-                Act::Return(turn) => return Done::Turn(turn),
-                Act::Closed(closed) => return Done::Closed(closed),
+            let core = Core {
+                machine,
+                tx,
+                phase,
+                timer,
+                ticks,
+            };
+            let act = core.advance(now, resume);
+            resume = match act {
+                Act::Return(turn) => {
+                    flush_tap_parts(tx, tap.as_deref_mut(), events_before);
+                    if let Some(cell) = tap.as_deref_mut() {
+                        match &turn {
+                            Poll::Ready(Ok(ControlFlow::Break(()))) => {
+                                cell.0.on_session_ended(None)
+                            }
+                            Poll::Ready(Err(err)) => cell.0.on_session_ended(Some(err)),
+                            Poll::Pending | Poll::Ready(Ok(ControlFlow::Continue(()))) => {}
+                        }
+                    }
+                    return Done::Turn(turn);
+                }
+                Act::Closed(closed) => {
+                    flush_tap_parts(tx, tap.as_deref_mut(), events_before);
+                    if let Some(cell) = tap.as_deref_mut() {
+                        match &closed {
+                            Poll::Ready(Ok(_)) => cell.0.on_session_ended(None),
+                            Poll::Ready(Err(err)) => cell.0.on_session_ended(Some(err)),
+                            Poll::Pending => {}
+                        }
+                    }
+                    return Done::Closed(closed);
+                }
                 Act::Dial(mut dial, then) => {
                     let dialed = match Pin::new(&mut dial).poll(cx) {
                         Poll::Pending => Dialed::Pending(dial),
-                        Poll::Ready(Err(error)) => Dialed::Failed(error),
+                        Poll::Ready(Err(error)) => {
+                            if let Some(cell) = tap.as_deref_mut() {
+                                cell.0.on_dial_failed(&error);
+                            }
+                            Dialed::Failed(error)
+                        }
                         Poll::Ready(Ok(Opened { frames, meta, .. })) => {
+                            if let Some(cell) = tap.as_deref_mut() {
+                                cell.0.on_opened();
+                            }
                             let open = match frames {
                                 Frames::Link(link) => Open::Full(link),
                                 plain @ (Frames::Once(_) | Frames::Stream(_)) => Open::Plain(plain),
@@ -719,9 +814,23 @@ impl<M: Machine> LinkSession<M> {
                     };
                     Resume::Dialed(then, dialed)
                 }
-                Act::Read(Reader::Plain(frames), then) => Resume::Read(then, frames.poll_recv(cx)),
+                Act::Read(Reader::Plain(frames), then) => {
+                    let read = frames.poll_recv(cx);
+                    if let (Some(cell), Poll::Ready(Ok(Recv::Frame(_, frame)))) =
+                        (tap.as_deref_mut(), &read)
+                    {
+                        cell.0.on_received(frame);
+                    }
+                    Resume::Read(then, read)
+                }
                 Act::Read(Reader::Full(link), then) => {
-                    Resume::Read(then, link.link().poll_recv(cx))
+                    let read = link.link().poll_recv(cx);
+                    if let (Some(cell), Poll::Ready(Ok(Recv::Frame(_, frame)))) =
+                        (tap.as_deref_mut(), &read)
+                    {
+                        cell.0.on_received(frame);
+                    }
+                    Resume::Read(then, read)
                 }
                 Act::Ready(link, lane, then) => {
                     let ready = link.link().poll_ready(cx, lane);
@@ -729,7 +838,15 @@ impl<M: Machine> LinkSession<M> {
                     Resume::Ready(then, ready, held)
                 }
                 Act::Send(link, lane, frame, then) => {
-                    Resume::Sent(then, link.link().start_send(lane, frame.taken()))
+                    let frame = frame.taken();
+                    if let Some(cell) = tap.as_deref_mut() {
+                        cell.0.prepare_send(lane, &frame);
+                    }
+                    let sent = link.link().start_send(lane, frame);
+                    if let Some(cell) = tap.as_deref_mut() {
+                        cell.0.commit_send(sent.is_ok());
+                    }
+                    Resume::Sent(then, sent)
                 }
                 Act::Datagram(link, frame, then) => Resume::Posted(then, link.datagram(frame)),
                 Act::End(link, lane, how, then) => Resume::Ended(then, link.link().end(lane, how)),
@@ -748,6 +865,10 @@ impl<M: Machine> LinkSession<M> {
                     Resume::Woken(then)
                 }
             };
+            if tap.is_some() {
+                flush_tap_parts(tx, tap.as_deref_mut(), events_before);
+                events_before = tx.events.len();
+            }
         }
     }
 
@@ -800,7 +921,17 @@ impl<M: Machine> LinkSession<M> {
     /// abandoned with the link. A step that fails drops the link. On a
     /// session that ended the machine is not stepped, and the result is `Break`.
     pub fn command(&mut self, now: Duration, command: M::Command) -> Turn {
-        self.core().command(At::of(now), command)
+        let events_before = self.tx.events.len();
+        let turn = self.core().command(At::of(now), command);
+        flush_tap_parts(&mut self.tx, self.tap.as_deref_mut(), events_before);
+        if let Some(cell) = self.tap.as_deref_mut() {
+            match &turn {
+                Ok(ControlFlow::Break(())) => cell.0.on_session_ended(None),
+                Err(err) => cell.0.on_session_ended(Some(err)),
+                Ok(ControlFlow::Continue(())) => {}
+            }
+        }
+        turn
     }
 
     /// Abort: nothing more is read or sent. Dropping the session does the
@@ -920,6 +1051,24 @@ impl<M: Machine> LinkSession<M> {
     /// Abort and give the machine back.
     pub fn into_machine(self) -> M {
         self.machine
+    }
+}
+
+fn flush_tap_parts<P: Protocol, E>(
+    tx: &mut Tx<P, E>,
+    tap: Option<&mut TapCell<P, E>>,
+    events_before: usize,
+) {
+    let Some(cell) = tap else {
+        return;
+    };
+    for event in tx.events.iter().skip(events_before) {
+        cell.0.on_event(event);
+    }
+    if let Some(notes) = tx.notes.as_deref_mut() {
+        for (kind, detail) in notes.0.drain(..) {
+            cell.0.on_note(kind, &detail);
+        }
     }
 }
 
