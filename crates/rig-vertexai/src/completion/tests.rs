@@ -260,3 +260,197 @@ fn vertex_names_its_api_and_takes_image_urls_in_function_responses() {
     assert!(vertex.encodes(GEMINI_2_5_FLASH, in_user));
     assert!(rest.encodes(GEMINI_2_5_FLASH, in_user));
 }
+
+#[derive(Debug, Default)]
+struct StubState {
+    unary_models: Vec<String>,
+    stream_models: Vec<String>,
+    unary_reply: Option<
+        google_cloud_gax::Result<
+            google_cloud_gax::response::Response<vertexai::model::GenerateContentResponse>,
+        >,
+    >,
+    stream_reply: Option<
+        google_cloud_gax::Result<
+            google_cloud_gax::streaming::ResponseStream<vertexai::model::GenerateContentResponse>,
+        >,
+    >,
+}
+
+#[derive(Debug)]
+struct StubPredictionService {
+    state: std::sync::Mutex<StubState>,
+}
+
+impl StubPredictionService {
+    fn new(state: StubState) -> Self {
+        Self {
+            state: std::sync::Mutex::new(state),
+        }
+    }
+}
+
+impl vertexai::stub::PredictionService for StubPredictionService {
+    async fn generate_content(
+        &self,
+        req: vertexai::model::GenerateContentRequest,
+        _options: google_cloud_gax::options::RequestOptions,
+    ) -> vertexai::Result<
+        google_cloud_gax::response::Response<vertexai::model::GenerateContentResponse>,
+    > {
+        let mut guard = self.state.lock().expect("stub lock");
+        guard.unary_models.push(req.model);
+        guard.unary_reply.take().expect("scripted unary reply")
+    }
+
+    async fn stream_generate_content(
+        &self,
+        req: vertexai::model::GenerateContentRequest,
+        _options: google_cloud_gax::options::RequestOptions,
+    ) -> vertexai::Result<
+        google_cloud_gax::streaming::ResponseStream<vertexai::model::GenerateContentResponse>,
+    > {
+        let mut guard = self.state.lock().expect("stub lock");
+        guard.stream_models.push(req.model);
+        guard.stream_reply.take().expect("scripted stream reply")
+    }
+}
+
+fn sdk_text_response(
+    text: &str,
+    finish: Option<vertexai::model::candidate::FinishReason>,
+    usage: Option<(i32, i32, i32)>,
+) -> vertexai::model::GenerateContentResponse {
+    let mut candidate = vertexai::model::Candidate::new().set_content(
+        vertexai::model::Content::new()
+            .set_role("model")
+            .set_parts([vertexai::model::Part::new().set_text(text)]),
+    );
+    if let Some(reason) = finish {
+        candidate = candidate.set_finish_reason(reason);
+    }
+    let mut resp = vertexai::model::GenerateContentResponse::new()
+        .set_candidates([candidate])
+        .set_model_version(GEMINI_2_5_FLASH)
+        .set_response_id("resp_sdk_1");
+    if let Some((prompt, cand, total)) = usage {
+        resp = resp.set_usage_metadata(
+            vertexai::model::generate_content_response::UsageMetadata::new()
+                .set_prompt_token_count(prompt)
+                .set_candidates_token_count(cand)
+                .set_total_token_count(total),
+        );
+    }
+    resp
+}
+
+#[tokio::test]
+async fn sdk_prediction_service_streams_chunks_incrementally_and_propagates_errors() {
+    use futures::StreamExt as _;
+    use rig_core::streaming::{Item, StreamEvent};
+
+    // 1. Multi-chunk streaming through PredictionService::stream_generate_content,
+    // verifying incremental delivery before the second chunk is sent.
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.send(Ok(sdk_text_response("Hello ", None, None)))
+        .await
+        .expect("send chunk 1");
+
+    let stub = std::sync::Arc::new(StubPredictionService::new(StubState {
+        stream_reply: Some(Ok(google_cloud_gax::streaming::ResponseStream::from(rx))),
+        ..StubState::default()
+    }));
+    let service = vertexai::client::PredictionService::from_stub::<StubPredictionService>(
+        std::sync::Arc::clone(&stub),
+    );
+    let client = VertexAi::builder()
+        .with_project("proj-1")
+        .with_location("us-central1")
+        .with_prediction_service(service)
+        .build()
+        .expect("vertex client");
+
+    let mut stream = client
+        .completion(GEMINI_2_5_FLASH)
+        .stream(CompletionRequest::new("hi"))
+        .expect("stream starts");
+    let mut texts = Vec::new();
+    while let Some(item) = stream.next().await {
+        if let Item::Event(StreamEvent::Text { text, .. }) = item.expect("stream item ok") {
+            texts.push(text);
+            break;
+        }
+    }
+    assert_eq!(texts, ["Hello "]);
+
+    tx.send(Ok(sdk_text_response(
+        "Vertex!",
+        Some(vertexai::model::candidate::FinishReason::Stop),
+        Some((4, 3, 7)),
+    )))
+    .await
+    .expect("send chunk 2");
+    drop(tx);
+
+    while let Some(item) = stream.next().await {
+        if let Item::Event(StreamEvent::Text { text, .. }) = item.expect("stream item ok") {
+            texts.push(text);
+        }
+    }
+    let response = stream.finish().await.expect("final response");
+    assert_eq!(texts, ["Hello ", "Vertex!"]);
+    assert_eq!(response.usage.total_tokens, Some(7));
+    {
+        let guard = stub.state.lock().expect("stub lock");
+        assert!(guard.unary_models.is_empty());
+        assert_eq!(
+            guard.stream_models,
+            ["projects/proj-1/locations/us-central1/publishers/google/models/gemini-2.5-flash"]
+        );
+    }
+
+    // 2. Mid-stream SDK error terminates the stream with ProviderError.
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.send(Ok(sdk_text_response("partial", None, None)))
+        .await
+        .expect("send chunk");
+    tx.send(Err(google_cloud_gax::error::Error::io(
+        std::io::Error::other("mid-stream boom"),
+    )))
+    .await
+    .expect("send error");
+    drop(tx);
+
+    let err_stub = std::sync::Arc::new(StubPredictionService::new(StubState {
+        stream_reply: Some(Ok(google_cloud_gax::streaming::ResponseStream::from(rx))),
+        ..StubState::default()
+    }));
+    let err_service =
+        vertexai::client::PredictionService::from_stub::<StubPredictionService>(err_stub);
+    let err_client = VertexAi::builder()
+        .with_project("proj-1")
+        .with_location("us-central1")
+        .with_prediction_service(err_service)
+        .build()
+        .expect("vertex client");
+
+    let mut err_stream = err_client
+        .completion(GEMINI_2_5_FLASH)
+        .stream(CompletionRequest::new("hi"))
+        .expect("stream starts");
+    let mut saw_text = false;
+    let mut saw_err = false;
+    while let Some(item) = err_stream.next().await {
+        match item {
+            Ok(Item::Event(StreamEvent::Text { text, .. })) if text == "partial" => {
+                saw_text = true;
+            }
+            Err(_) => {
+                saw_err = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_text && saw_err, "expected partial chunk then SDK error");
+}

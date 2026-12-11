@@ -85,20 +85,15 @@ impl HistoryFixture for VertexHistory {
     }
 
     fn reply_frames(&self, spec: &replies::Spec) -> Option<replies::Frames<GenerateContentChunk>> {
-        // Vertex re-emits its unary reply when streamed: one frame, no cut.
-        let (whole, _) = replies::gemini_build(MODEL, spec, false);
+        let (whole, streamed) = replies::gemini_build(MODEL, spec, false);
         Some(replies::Frames {
-            whole: whole.clone().into_iter().map(frame).collect(),
-            streamed: whole.into_iter().map(frame).collect(),
+            whole: whole.into_iter().map(frame).collect(),
+            streamed: streamed.into_iter().map(frame).collect(),
         })
     }
 
     fn model(&self) -> &'static str {
         MODEL
-    }
-
-    fn no_cuts(&self) -> Option<&'static str> {
-        Some("Vertex re-emits its unary reply when streamed: one frame, no cut")
     }
 
     fn other_model(&self) -> &'static str {
@@ -114,10 +109,27 @@ impl HistoryFixture for VertexHistory {
         Ok(serde_json::to_value(wire.encode(request, mode)?)?)
     }
 
-    /// Vertex AI has no streaming RPC here: a streamed call re-emits the
-    /// unary reply, so both modes read the same whole reply.
-    fn reply(&self, shape: Shape, _mode: Mode) -> Option<Vec<GenerateContentChunk>> {
-        Some(vec![frame(reply_document(parts(shape), "STOP"))])
+    fn reply(&self, shape: Shape, mode: Mode) -> Option<Vec<GenerateContentChunk>> {
+        let raw_parts = parts(shape);
+        if matches!(mode, Mode::Unary) {
+            return Some(vec![frame(reply_document(raw_parts, "STOP"))]);
+        }
+        let arr = raw_parts.as_array()?;
+        let mut chunks: Vec<GenerateContentChunk> = arr
+            .iter()
+            .map(|part| {
+                frame(json!({
+                    "candidates": [{
+                        "content": { "role": "model", "parts": [part] },
+                        "index": 0,
+                    }],
+                    "modelVersion": MODEL,
+                    "responseId": "resp_1",
+                }))
+            })
+            .collect();
+        chunks.push(frame(reply_document(json!([]), "STOP")));
+        Some(chunks)
     }
 
     /// `args` is a `google.protobuf.Struct`: only an object, or no

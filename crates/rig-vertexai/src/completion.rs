@@ -1,11 +1,13 @@
-//! The Vertex AI `GenerateContent` completion wire and model identifiers.
+//! The Vertex AI `GenerateContent` completion wire and model identifiers:
+//! `GenerateContent` for unary calls and `StreamGenerateContent` for streamed
+//! calls.
 //!
-//! Streamed calls (`Mode::Streaming`) and credentialed clients configured with
-//! HTTP options (`with_headers`, `with_http_client`, `with_base_url`) travel
-//! over Vertex AI REST (`:generateContent` and `:streamGenerateContent?alt=sse`)
-//! with fresh ADC credentials. Unconfigured unary calls and clients built
-//! around a host-supplied SDK `PredictionService` (`with_prediction_service`)
-//! call the SDK service directly (which replays unary responses when streamed).
+//! Credentialed clients stream over Vertex AI REST
+//! (`:streamGenerateContent?alt=sse`) and use REST when HTTP options
+//! (`with_headers`, `with_http_client`, `with_base_url`) are configured.
+//! Unconfigured unary calls and clients built around a host-supplied SDK
+//! `PredictionService` (`with_prediction_service`) call the SDK service
+//! directly (`generate_content` / `stream_generate_content`).
 //!
 //! ```no_run
 //! use rig_core::Model;
@@ -206,6 +208,7 @@ impl Transport<GenerateContent> for VertexAi {
             return self.send_generate_content_rest(request, exchange);
         }
 
+        let mode = exchange.mode;
         let model_id = request.model.clone();
         request.model = format!(
             "projects/{}/locations/{}/publishers/google/models/{model_id}",
@@ -218,18 +221,40 @@ impl Transport<GenerateContent> for VertexAi {
                 Ok(service) => service,
                 Err(error) => return Err(ProviderError::request(error)),
             };
-            match service
-                .generate_content()
-                .with_request(request)
-                .send()
-                .await
-            {
-                Ok(response) => {
-                    let chunk = rest_chunk(&response)?;
-                    let document = serde_json::Value::Object(chunk.0.clone());
-                    Ok(Opened::new(futures::stream::iter([Ok(chunk)])).with_document(document))
-                }
-                Err(error) => Ok(Opened::failed(rpc_error(&error))),
+            match mode {
+                Mode::Unary => match service
+                    .generate_content()
+                    .with_request(request)
+                    .send()
+                    .await
+                {
+                    Ok(response) => {
+                        let chunk = rest_chunk(&response)?;
+                        let document = serde_json::Value::Object(chunk.0.clone());
+                        Ok(Opened::new(futures::stream::iter([Ok(chunk)])).with_document(document))
+                    }
+                    Err(error) => Ok(Opened::failed(rpc_error(&error))),
+                },
+                Mode::Streaming => match service
+                    .stream_generate_content()
+                    .with_request(request)
+                    .send()
+                    .await
+                {
+                    Ok(stream) => Ok(Opened::new(futures::stream::unfold(
+                        Some(stream),
+                        |chunks| async move {
+                            let mut chunks = chunks?;
+                            let chunk = match chunks.next().await? {
+                                Ok(response) => rest_chunk(&response),
+                                Err(error) => Err(rpc_error(&error)),
+                            };
+                            let rest = chunk.is_ok().then_some(chunks);
+                            Some((chunk, rest))
+                        },
+                    ))),
+                    Err(error) => Ok(Opened::failed(rpc_error(&error))),
+                },
             }
         })
     }

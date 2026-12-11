@@ -207,7 +207,7 @@ appended during settlement do not enter the finished run. Context-bound handles
 use delegation rather than `Deref` so hooks cannot clone an owned dispatch
 capability out of their borrowed view.
 
-Retries of tool-free turns consume the ordinary model-call budget. Hooks may
+Retries of tool-free and output-tool turns consume the ordinary model-call budget. Hooks may
 impose narrower limits in run-local state. `ModelTurnFinished` exposes the
 attempt's terminal reason and effective output cap for portable truncation
 policies; the credential-free `retry_on_truncation` example demonstrates cap
