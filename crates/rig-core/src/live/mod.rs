@@ -48,6 +48,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::completion::ToolDefinition;
+use crate::decision::DecisionResponse;
 use crate::driver::Transport;
 use crate::error::ProviderError;
 use crate::http_client::{self, HttpClientExt, MultipartForm, NoBody, Request, RequestBody};
@@ -313,10 +314,32 @@ pub enum LiveControl {
         /// The result.
         output: String,
     },
-    /// Append retained conversation history mid-session (`L9`). Refused with
+    /// Append retained conversation history mid-session. Refused with
     /// [`LiveError::Unsupported`] on providers whose
     /// [`LiveCapabilities::history_mid_session`] is `false` (such as GPT Live).
     AppendHistory(Vec<HistoryItem>),
+    /// Append text to one of the voice's context channels (standing
+    /// instructions, private thinking facts, or delegation commentary).
+    Context {
+        /// Target context channel.
+        channel: ContextChannel,
+        /// Text to append.
+        text: String,
+        /// Optional delegation id this append responds to (`None` sends
+        /// explicit `null` for commentary on GPT Live).
+        about: Option<DelegationId>,
+    },
+    /// Add a typed context item for future native decisions without starting a
+    /// decision or asking the voice to speak.
+    AddDecisionItem(DecisionItem),
+    /// Remove a previously added decision context item by id.
+    RemoveDecisionItem(DecisionItemId),
+    /// Mute (`true`) or unmute (`false`) provider processing of incoming audio.
+    Mute(bool),
+    /// Patch resolved session or backend settings in place.
+    Update(SessionPatch),
+    /// Request a resolved [`SessionSnapshot`] via [`LiveEvent::Described`].
+    Describe,
     /// End the session in order.
     Close,
 }
@@ -446,6 +469,30 @@ pub enum LiveEvent {
         /// Why it was refused.
         error: LiveError,
     },
+    /// The provider delegated work to a client, Decisions model, or Responses
+    /// backend.
+    Delegated {
+        /// Provider delegation identifier.
+        delegation: DelegationId,
+        /// Delegation target mode.
+        target: DelegationTarget,
+        /// Reply in progress when the delegation was created, if any.
+        reply: Option<u64>,
+        /// Associated backend response identifier, when reported.
+        response: Option<String>,
+    },
+    /// A native Decisions evaluation completed inside the live session.
+    Decided {
+        /// Delegation that started this decision, or `None` when triggered
+        /// automatically by the provider.
+        delegation: Option<DelegationId>,
+        /// Trigger identifier when provider-initiated.
+        trigger: Option<String>,
+        /// Transcript source when provider-initiated.
+        source: Option<DecisionSource>,
+        /// Decoded decision response (shared with [`crate::decision::Decide`]).
+        decision: DecisionResponse,
+    },
     /// A pending delegation or native decision failed.
     DecisionFailed {
         /// The delegation id, when known.
@@ -453,6 +500,32 @@ pub enum LiveEvent {
         /// Why it failed.
         error: LiveError,
     },
+    /// A decision context item was added by [`LiveControl::AddDecisionItem`].
+    DecisionItemAdded {
+        /// Correlated command id.
+        command: CommandId,
+        /// Provider-assigned item id, when included in the receipt.
+        item: Option<DecisionItemId>,
+    },
+    /// A decision context item was removed by [`LiveControl::RemoveDecisionItem`].
+    DecisionItemRemoved {
+        /// Correlated command id.
+        command: CommandId,
+        /// Removed item id.
+        item: DecisionItemId,
+    },
+    /// Cumulative live session token usage and optional context-window fill.
+    Usage {
+        /// Cumulative token counters (`None` when omitted by the provider).
+        usage: LiveUsage,
+        /// Context window fill ratio, when reported.
+        context: Option<ContextFill>,
+    },
+    /// Input audio mute state changed after [`LiveControl::Mute`].
+    Muted(bool),
+    /// Resolved session configuration snapshot (from [`LiveControl::Describe`],
+    /// [`LiveControl::Update`], or a final close receipt).
+    Described(SessionSnapshot),
     /// An unrecognized JSON object frame received on the wire (emitted only
     /// when [`LiveOptions::raw_events`] is enabled).
     Raw(RawFrame),
@@ -515,6 +588,14 @@ pub enum LiveError {
         /// Maximum number of pending receipted commands allowed at once.
         limit: usize,
     },
+    /// A context append exceeded the provider's size or token limit.
+    #[error("command {command} exceeded provider size limit")]
+    TooLong {
+        /// Correlated command id of the refused append.
+        command: CommandId,
+        /// Provider limit parsed from the refusal, when available.
+        limit: Option<u32>,
+    },
 }
 
 /// Common contract of every live voice machine across all wire topologies
@@ -527,11 +608,11 @@ pub trait LiveMachine: Machine<Command = LiveInput, Event = LiveEvent, Link: Liv
     /// across connections attached to one session.
     fn command_id_prefix(&self) -> &'static str;
 
-    /// Capabilities declared by this machine (`L28`).
+    /// Capabilities declared by this machine.
     fn capabilities(&self) -> LiveCapabilities;
 
     /// Validate this machine's initial setup before opening a transport
-    /// connection (`L26`).
+    /// connection.
     ///
     /// # Errors
     /// Returns [`SetupError`] naming the offending field when the setup cannot
@@ -544,7 +625,7 @@ pub trait LiveMachine: Machine<Command = LiveInput, Event = LiveEvent, Link: Liv
 /// A provider's live machine on a wire with audio in its events: any of
 /// them runs an app written against [`LiveInput`] and [`LiveEvent`].
 pub trait Voice: LiveMachine {
-    /// Validate `setup` for this provider before dialing (`L26`).
+    /// Validate `setup` for this provider before dialing.
     ///
     /// # Errors
     /// Returns [`SetupError`] naming the offending field and value.
@@ -623,8 +704,10 @@ mod utterance;
 
 pub use audio::{AudioFormat, SilenceLevel};
 pub use control::{
-    CommandId, ErrorClass, ErrorMatch, ErrorPolicy, LiveOptions, MAX_PENDING_RECEIPTS, RawFrame,
-    Receipt,
+    CommandId, ContextFill, DEFAULT_CLOSE_WAIT, DecisionItem, DecisionItemId, DecisionItemPart,
+    DecisionItemRole, DecisionSource, DelegationTarget, ErrorClass, ErrorMatch, ErrorPolicy,
+    LiveOptions, LiveUsage, MAX_PENDING_RECEIPTS, Patch, RawFrame, Receipt, SessionPatch,
+    SessionSnapshot, split_at_lines,
 };
 pub use observer::{LinkObservation, LinkObserver, ObserverOptions, StartupOutcome, StartupPhase};
 pub use replies::{ReplyBoundary, ReplyEndReason};
@@ -641,9 +724,9 @@ pub use utterance::{
 pub(crate) use control::{CommandIds, Receipts};
 pub(crate) use json::{InlineList, OptBool, OptObj, OptStr, OptU64, parse_object};
 use observer::LiveTap;
-pub(crate) use replies::Replies;
 #[cfg(test)]
 use replies::{CALLS, KEPT};
+pub(crate) use replies::{Replies, contains_token};
 pub(crate) use setup::{validate_extra_object, validate_named_voice, validate_tool_object_schema};
 pub(crate) use track::InputTrackState;
 pub(crate) use utterance::UtteranceTracker;
@@ -700,7 +783,10 @@ pub(crate) fn text<'a>(event: &'a Value, pointer: &str) -> &'a str {
 /// and a frame of the wire's own track are taken.
 pub(crate) fn admit(route: AudioRoute, ready: bool, input: &LiveInput) -> Result<(), LiveError> {
     use AudioRoute::{Elsewhere, Events, Track};
-    use LiveControl::{AppendHistory, Close, Cut, Text, ToolResult};
+    use LiveControl::{
+        AddDecisionItem, AppendHistory, Close, Context, Cut, Describe, Mute, RemoveDecisionItem,
+        Text, ToolResult, Update,
+    };
     use LiveInput::{Control, Media};
     use LiveMedia::{Audio, EndOfSpeech};
     let why = match (ready, route, input) {
@@ -709,12 +795,38 @@ pub(crate) fn admit(route: AudioRoute, ready: bool, input: &LiveInput) -> Result
         (
             false,
             _,
-            Media(Audio(_) | EndOfSpeech) | Control(_, Text(_) | Cut { .. } | ToolResult { .. }),
+            Media(Audio(_) | EndOfSpeech)
+            | Control(
+                _,
+                Text(_)
+                | Cut { .. }
+                | ToolResult { .. }
+                | Context { .. }
+                | AddDecisionItem(_)
+                | RemoveDecisionItem(_)
+                | Mute(_)
+                | Update(_)
+                | Describe,
+            ),
         )
         | (false, Events | Elsewhere, Media(LiveMedia::Track(_))) => {
             return Err(LiveError::NotReady);
         }
-        (true, _, Control(_, Text(_) | ToolResult { .. }))
+        (
+            true,
+            _,
+            Control(
+                _,
+                Text(_)
+                | ToolResult { .. }
+                | Context { .. }
+                | AddDecisionItem(_)
+                | RemoveDecisionItem(_)
+                | Mute(_)
+                | Update(_)
+                | Describe,
+            ),
+        )
         | (true, Events, Media(Audio(_)))
         | (true, Events | Track, Media(EndOfSpeech) | Control(_, Cut { .. })) => return Ok(()),
         (true, Events | Elsewhere, Media(LiveMedia::Track(_))) => "this wire has no media track",

@@ -1,13 +1,22 @@
 //! Command identities, receipt tracking, error classification, and raw-frame
 //! options for live voice sessions.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use super::LiveError;
+use serde_json::Value;
+
+use crate::completion::{Reasoning, ServiceTier, ToolDefinition, Verbosity};
+use crate::message::{ImageDetail, ToolChoice};
+
+use super::{LiveError, OutputTokens};
+
+/// Default timeout waiting for the provider's close acknowledgment after
+/// sending a session close request.
+pub const DEFAULT_CLOSE_WAIT: Duration = Duration::from_secs(10);
 
 /// Maximum number of unacknowledged receipted commands kept in flight at once.
 pub const MAX_PENDING_RECEIPTS: usize = 256;
@@ -102,26 +111,28 @@ pub struct Receipt {
 }
 
 #[derive(Debug)]
-struct PendingReceipt {
+struct PendingReceipt<M> {
     command: CommandId,
     due: Option<Duration>,
+    meta: M,
 }
 
 /// Bounded table of in-flight receipted commands, matched by [`CommandId`]
-/// rather than arrival order.
+/// rather than arrival order, carrying optional per-command metadata `M` that
+/// is evicted and drained together with the receipt entry.
 #[derive(Debug)]
-pub(crate) struct Receipts {
+pub(crate) struct Receipts<M = ()> {
     limit: usize,
-    pending: VecDeque<PendingReceipt>,
+    pending: VecDeque<PendingReceipt<M>>,
 }
 
-impl Default for Receipts {
+impl<M> Default for Receipts<M> {
     fn default() -> Self {
         Self::with_limit(MAX_PENDING_RECEIPTS)
     }
 }
 
-impl Receipts {
+impl<M> Receipts<M> {
     pub(crate) fn with_limit(limit: usize) -> Self {
         Self {
             limit: limit.max(1),
@@ -146,18 +157,19 @@ impl Receipts {
         Ok(())
     }
 
-    /// Record a command waiting for a provider receipt.
+    /// Record a command and its metadata waiting for a provider receipt.
     ///
     /// Rejects duplicate in-flight command ids. When a finite `deadline` is
     /// set and the table is full, fails with [`LiveError::TooManyPendingCommands`].
     /// When `deadline` is `None` and the table is full, evicts the oldest
-    /// untimed entry so long sessions whose peer omits an acknowledgment cannot
-    /// wedge permanently while memory stays bounded.
-    pub(crate) fn register(
+    /// untimed entry (and its metadata) so long sessions whose peer omits an
+    /// acknowledgment cannot wedge permanently while memory stays bounded.
+    pub(crate) fn register_with(
         &mut self,
         command: CommandId,
         now: Duration,
         deadline: Option<Duration>,
+        meta: M,
     ) -> Result<(), LiveError> {
         self.check_register(command, deadline)?;
         if self.pending.len() >= self.limit
@@ -167,21 +179,40 @@ impl Receipts {
             self.pending.remove(pos);
         }
         let due = deadline.map(|timeout| now.saturating_add(timeout));
-        self.pending.push_back(PendingReceipt { command, due });
+        self.pending
+            .push_back(PendingReceipt { command, due, meta });
         Ok(())
     }
 
-    /// Remove and confirm a pending command by id, regardless of order.
-    pub(crate) fn take(&mut self, command: CommandId) -> bool {
-        let Some(pos) = self
+    /// Remove and return the metadata of a pending command by id, regardless
+    /// of order.
+    pub(crate) fn take_meta(&mut self, command: CommandId) -> Option<M> {
+        let pos = self
             .pending
             .iter()
-            .position(|entry| entry.command == command)
-        else {
-            return false;
-        };
-        self.pending.remove(pos);
-        true
+            .position(|entry| entry.command == command)?;
+        self.pending.remove(pos).map(|entry| entry.meta)
+    }
+
+    /// Remove and return the metadata of a pending command only when `matches`
+    /// accepts its metadata.
+    pub(crate) fn take_if(
+        &mut self,
+        command: CommandId,
+        matches: impl FnOnce(&M) -> bool,
+    ) -> Option<M> {
+        let pos = self
+            .pending
+            .iter()
+            .position(|entry| entry.command == command)?;
+        if !self
+            .pending
+            .get(pos)
+            .is_some_and(|entry| matches(&entry.meta))
+        {
+            return None;
+        }
+        self.pending.remove(pos).map(|entry| entry.meta)
     }
 
     /// Drain all remaining pending command ids in FIFO order (used on fatal
@@ -214,6 +245,23 @@ impl Receipts {
             }
         }
         expired
+    }
+}
+
+impl Receipts<()> {
+    #[allow(dead_code)]
+    pub(crate) fn register(
+        &mut self,
+        command: CommandId,
+        now: Duration,
+        deadline: Option<Duration>,
+    ) -> Result<(), LiveError> {
+        self.register_with(command, now, deadline, ())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn take(&mut self, command: CommandId) -> bool {
+        self.take_meta(command).is_some()
     }
 }
 
@@ -380,13 +428,284 @@ pub struct RawFrame {
     pub body: String,
 }
 
+/// Provider-level target of a live session delegation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DelegationTarget {
+    /// Delegated directly to the client application.
+    Client,
+    /// Delegated to a native Decisions model.
+    Decisions,
+    /// Delegated to a backend Responses model.
+    Responses,
+    /// Any other provider-reported delegation target.
+    Other(String),
+}
+
+impl DelegationTarget {
+    /// Parse a wire delegation target string.
+    #[must_use]
+    pub fn from_wire(raw: &str) -> Self {
+        match raw {
+            "client" => Self::Client,
+            "decisions" => Self::Decisions,
+            "responses" => Self::Responses,
+            other => Self::Other(other.to_owned()),
+        }
+    }
+}
+
+/// Source event that triggered a provider-initiated native decision when no
+/// explicit delegation started it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DecisionSource {
+    /// Triggered from an input (person) transcript event.
+    InputTranscript {
+        /// Provider event type or id that triggered the decision.
+        event: String,
+    },
+    /// Triggered from an output (assistant) transcript event.
+    OutputTranscript {
+        /// Provider event type or id that triggered the decision.
+        event: String,
+    },
+}
+
+/// Identifier of a decision context item managed by the provider.
+pub type DecisionItemId = String;
+
+/// Role of a [`DecisionItem`] added to decision context.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DecisionItemRole {
+    /// System context or instructions for subsequent decisions.
+    System,
+    /// User / caller context for subsequent decisions.
+    User,
+    /// Assistant context for subsequent decisions.
+    Assistant,
+}
+
+impl DecisionItemRole {
+    /// Wire role name expected by OpenAI GPT Live (`"system"`, `"user"`, `"assistant"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+        }
+    }
+}
+
+/// One content part inside a [`DecisionItem`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DecisionItemPart {
+    /// Plain text content.
+    Text(String),
+    /// Image content by URL or data URI with optional detail level.
+    Image {
+        /// Image URL or data URI.
+        url: String,
+        /// Optional vision detail level.
+        detail: Option<ImageDetail>,
+    },
+}
+
+/// A typed context item added to a live session's decision context without
+/// triggering a decision or speech.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DecisionItem {
+    /// Message role for the context item.
+    pub role: DecisionItemRole,
+    /// Ordered text or image parts.
+    pub content: Vec<DecisionItemPart>,
+}
+
+impl DecisionItem {
+    /// Construct a single-text user decision context item.
+    #[must_use]
+    pub fn user(text: impl Into<String>) -> Self {
+        Self {
+            role: DecisionItemRole::User,
+            content: vec![DecisionItemPart::Text(text.into())],
+        }
+    }
+
+    /// Construct a single-text system decision context item.
+    #[must_use]
+    pub fn system(text: impl Into<String>) -> Self {
+        Self {
+            role: DecisionItemRole::System,
+            content: vec![DecisionItemPart::Text(text.into())],
+        }
+    }
+
+    /// Construct a single-text assistant decision context item.
+    #[must_use]
+    pub fn assistant(text: impl Into<String>) -> Self {
+        Self {
+            role: DecisionItemRole::Assistant,
+            content: vec![DecisionItemPart::Text(text.into())],
+        }
+    }
+}
+
+/// Cumulative token usage reported by a live session.
+///
+/// Every counter is optional so an omitted field remains `None` and is never
+/// conflated with a reported `Some(0)`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LiveUsage {
+    /// Total input tokens consumed so far, when reported.
+    pub input_tokens: Option<u64>,
+    /// Total output tokens produced so far, when reported.
+    pub output_tokens: Option<u64>,
+    /// Input text tokens consumed so far, when reported.
+    pub input_text_tokens: Option<u64>,
+    /// Input audio tokens consumed so far, when reported.
+    pub input_audio_tokens: Option<u64>,
+    /// Cached input tokens consumed so far, when reported.
+    pub input_cached_tokens: Option<u64>,
+    /// Output text tokens produced so far, when reported.
+    pub output_text_tokens: Option<u64>,
+    /// Output audio tokens produced so far, when reported.
+    pub output_audio_tokens: Option<u64>,
+}
+
+/// Context-window fill ratio reported alongside [`LiveUsage`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContextFill {
+    /// Fraction of the live session's context window currently filled (`0.0..=1.0`).
+    pub ratio: f64,
+}
+
+/// Tri-state patch for nullable session configuration fields in [`SessionPatch`].
+///
+/// Distinct from `Option<Option<T>>`: [`Patch::Keep`] omits the field from the
+/// update payload, [`Patch::Clear`] writes JSON `null`, and [`Patch::Set`]
+/// writes the encoded value.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum Patch<T> {
+    /// Leave the provider's current value untouched (omitted on wire).
+    #[default]
+    Keep,
+    /// Explicitly clear the field (`null` on wire).
+    Clear,
+    /// Replace the field with a new value.
+    Set(T),
+}
+
+/// Mid-session patch sent via [`super::LiveControl::Update`].
+///
+/// On OpenAI GPT Live, updates the backend Responses delegation settings (and
+/// optional extra fields).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionPatch {
+    /// Backend instructions patch.
+    pub instructions: Patch<String>,
+    /// Backend tool list patch.
+    pub tools: Patch<Vec<ToolDefinition>>,
+    /// Backend tool choice policy patch.
+    pub tool_choice: Patch<ToolChoice>,
+    /// Backend parallel tool calls patch.
+    pub parallel_tool_calls: Patch<bool>,
+    /// Backend output token cap patch.
+    pub max_output_tokens: Patch<OutputTokens>,
+    /// Backend service tier patch.
+    pub service_tier: Patch<ServiceTier>,
+    /// Backend reasoning patch.
+    pub reasoning: Patch<Reasoning>,
+    /// Backend reasoning summary patch.
+    pub reasoning_summary: Patch<String>,
+    /// Backend verbosity patch.
+    pub verbosity: Patch<Verbosity>,
+    /// Additional JSON object merged into the `session` update payload.
+    pub extra: Option<Value>,
+}
+
+/// Snapshot of a live session's resolved configuration reported by
+/// [`super::LiveEvent::Described`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionSnapshot {
+    /// Provider session id, when reported.
+    pub id: Option<String>,
+    /// Resolved session model id, when reported.
+    pub model: Option<String>,
+    /// Resolved session instructions, when reported.
+    pub instructions: Option<String>,
+    /// Provider session status string (for example `"active"` or `"closed"`).
+    pub status: Option<String>,
+    /// Whether input audio is currently muted, when reported.
+    pub muted: Option<bool>,
+    /// Any additional provider fields not mapped to typed fields above.
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// Split `text` into ordered chunks of at most `max_bytes` UTF-8 bytes each,
+/// preferring newline boundaries.
+///
+/// - Never splits inside a multi-byte UTF-8 character.
+/// - When a single line exceeds `max_bytes`, splits that line on the largest
+///   UTF-8 character boundary `<= max_bytes` (or advances by one character if a
+///   single character is wider than `max_bytes`).
+/// - Returns an empty `Vec` when `text` is empty or `max_bytes == 0`.
+#[must_use]
+pub fn split_at_lines(text: &str, max_bytes: usize) -> Vec<String> {
+    if text.is_empty() || max_bytes == 0 {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    let mut current = String::new();
+
+    for line in text.split_inclusive('\n') {
+        if !current.is_empty() && current.len().saturating_add(line.len()) > max_bytes {
+            parts.push(std::mem::take(&mut current));
+        }
+        if line.len() <= max_bytes {
+            current.push_str(line);
+        } else {
+            if !current.is_empty() {
+                parts.push(std::mem::take(&mut current));
+            }
+            let mut rest = line;
+            while !rest.is_empty() {
+                if rest.len() <= max_bytes {
+                    current.push_str(rest);
+                    break;
+                }
+                let mut cut = 0usize;
+                for (idx, ch) in rest.char_indices() {
+                    let end = idx.saturating_add(ch.len_utf8());
+                    if end > max_bytes {
+                        if cut == 0 {
+                            cut = end;
+                        }
+                        break;
+                    }
+                    cut = end;
+                }
+                if let Some((head, tail)) = rest.split_at_checked(cut) {
+                    parts.push(head.to_owned());
+                    rest = tail;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts
+}
+
 /// Per-session options shared across live voice machines.
 ///
 /// Providers apply the options supported by their wire protocol: `raw_events`
 /// applies to all JSON live wires; `error_policy` applies to OpenAI GPT Live
-/// and Realtime; `receipt_deadline` applies to wires that correlate commands
-/// with `client_event_id` receipts (currently OpenAI GPT Live). A deadline of
-/// `Some(Duration::ZERO)` becomes due immediately on the next eligible tick.
+/// and Realtime; `receipt_deadline` and `close_wait` apply to wires that wait
+/// for provider receipts and orderly close acknowledgments (OpenAI GPT Live).
+/// A deadline of `Some(Duration::ZERO)` becomes due immediately on the next
+/// eligible tick.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LiveOptions {
     /// Emit unrecognized provider JSON frames as [`super::LiveEvent::Raw`].
@@ -396,6 +715,9 @@ pub struct LiveOptions {
     pub receipt_deadline: Option<Duration>,
     /// Policy deciding which provider errors the session survives.
     pub error_policy: ErrorPolicy,
+    /// Timeout waiting for the provider's close confirmation after sending
+    /// [`super::LiveControl::Close`] (default 10 s).
+    pub close_wait: Duration,
 }
 
 impl Default for LiveOptions {
@@ -404,19 +726,21 @@ impl Default for LiveOptions {
             raw_events: false,
             receipt_deadline: None,
             error_policy: ErrorPolicy::survive_all(),
+            close_wait: DEFAULT_CLOSE_WAIT,
         }
     }
 }
 
 impl LiveOptions {
     /// Default options for OpenAI GPT Live (`raw_events: false`,
-    /// `receipt_deadline: None`, [`ErrorPolicy::gpt_live`]).
+    /// `receipt_deadline: None`, [`ErrorPolicy::gpt_live`], `close_wait: 10 s`).
     #[must_use]
     pub fn gpt_live() -> Self {
         Self {
             raw_events: false,
             receipt_deadline: None,
             error_policy: ErrorPolicy::gpt_live(),
+            close_wait: DEFAULT_CLOSE_WAIT,
         }
     }
 }

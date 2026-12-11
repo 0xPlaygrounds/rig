@@ -306,6 +306,13 @@ where
                 | LiveEvent::InputBacklog { .. }
                 | LiveEvent::NotTruncated { .. }
                 | LiveEvent::Accepted { .. }
+                | LiveEvent::Delegated { .. }
+                | LiveEvent::Decided { .. }
+                | LiveEvent::DecisionItemAdded { .. }
+                | LiveEvent::DecisionItemRemoved { .. }
+                | LiveEvent::Usage { .. }
+                | LiveEvent::Muted(_)
+                | LiveEvent::Described(_)
                 | LiveEvent::Raw(_) => {}
             }
         }
@@ -818,6 +825,13 @@ where
                 | LiveEvent::InputBacklog { .. }
                 | LiveEvent::NotTruncated { .. }
                 | LiveEvent::Accepted { .. }
+                | LiveEvent::Delegated { .. }
+                | LiveEvent::Decided { .. }
+                | LiveEvent::DecisionItemAdded { .. }
+                | LiveEvent::DecisionItemRemoved { .. }
+                | LiveEvent::Usage { .. }
+                | LiveEvent::Muted(_)
+                | LiveEvent::Described(_)
                 | LiveEvent::Raw(_) => {}
             }
         }

@@ -960,6 +960,22 @@ impl<W: LiveWire> Realtime<W> {
                     ),
                 })?;
             }
+            LiveInput::Control(
+                command,
+                LiveControl::Context { .. }
+                | LiveControl::AddDecisionItem(_)
+                | LiveControl::RemoveDecisionItem(_)
+                | LiveControl::Mute(_)
+                | LiveControl::Update(_)
+                | LiveControl::Describe,
+            ) => {
+                out.emit(LiveEvent::Refused {
+                    command,
+                    error: LiveError::Unsupported(
+                        "OpenAI Realtime does not support this live control",
+                    ),
+                })?;
+            }
             LiveInput::Control(_, LiveControl::Close) => out.close(None),
         }
         Ok(ControlFlow::Continue(()))

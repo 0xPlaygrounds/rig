@@ -467,6 +467,19 @@ impl Replies {
         })
     }
 
+    /// Ids of all currently waiting calls across kept replies (read-only).
+    pub(crate) fn waiting_call_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        for reply in &self.kept {
+            for call in &reply.calls {
+                if matches!(call.answer, Owed::Waiting) {
+                    ids.push(call.id.clone());
+                }
+            }
+        }
+        ids
+    }
+
     /// Retire every call that has not yet been sent (`Waiting` or `Given`) and
     /// return their ids in order so a fatal session error can fail every
     /// unsettled delegation before closing.
@@ -483,48 +496,6 @@ impl Replies {
         unsettled
     }
 
-    /// Retire the waiting call named by a `decision_failed` error: first by
-    /// exact equality against `param`, else by an unambiguous token-bounded
-    /// match inside `message`. Returns `None` if no call matches or if
-    /// multiple distinct calls match in free text.
-    pub(crate) fn fail_waiting_call_named(
-        &mut self,
-        param: Option<&str>,
-        message: &str,
-    ) -> Option<String> {
-        if let Some(param) = param.filter(|p| !p.is_empty()) {
-            for reply in &mut self.kept {
-                for call in &mut reply.calls {
-                    if matches!(call.answer, Owed::Waiting) && call.id == param {
-                        call.answer = Owed::Done;
-                        return Some(call.id.clone());
-                    }
-                }
-            }
-        }
-        if message.is_empty() {
-            return None;
-        }
-        let mut matched: Option<(usize, usize)> = None;
-        for (r_idx, reply) in self.kept.iter().enumerate() {
-            for (c_idx, call) in reply.calls.iter().enumerate() {
-                if matches!(call.answer, Owed::Waiting)
-                    && !call.id.is_empty()
-                    && contains_token(message, &call.id)
-                {
-                    if matched.is_some() {
-                        return None;
-                    }
-                    matched = Some((r_idx, c_idx));
-                }
-            }
-        }
-        let (r_idx, c_idx) = matched?;
-        let call = self.kept.get_mut(r_idx)?.calls.get_mut(c_idx)?;
-        call.answer = Owed::Done;
-        Some(call.id.clone())
-    }
-
     /// How many chunks of audio were held back.
     pub(crate) fn held(&self) -> u64 {
         self.held
@@ -535,7 +506,7 @@ fn is_id_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
 }
 
-fn contains_token(haystack: &str, needle: &str) -> bool {
+pub(crate) fn contains_token(haystack: &str, needle: &str) -> bool {
     let bytes = haystack.as_bytes();
     let nlen = needle.len();
     let mut start = 0;

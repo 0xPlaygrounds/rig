@@ -7,6 +7,12 @@ mod decisions_http;
 mod fallback;
 mod layers;
 #[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
+mod live_close;
+#[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
+mod live_controls;
+#[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
+mod live_decision_failures;
+#[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
 mod live_error_policy;
 #[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
 mod live_fake_smoke;
