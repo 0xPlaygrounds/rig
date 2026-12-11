@@ -11,9 +11,15 @@ mod live_error_policy;
 #[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
 mod live_fake_smoke;
 #[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
+mod live_input_track;
+#[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
 mod live_observer;
 #[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
 mod live_receipts;
+#[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
+mod live_reply_boundary;
+#[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
+mod live_utterances;
 mod macro_hygiene;
 mod model_listing_warnings;
 mod observer_scope;

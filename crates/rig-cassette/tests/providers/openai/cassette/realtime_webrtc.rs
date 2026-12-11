@@ -24,7 +24,7 @@ const MODEL: &str = "gpt-realtime-mini";
 const CELL: &str = "realtime_webrtc/two_voice_turns_a_cut_and_a_tool_call";
 
 /// The call's track is G.711: 8 kHz once decoded.
-const HEARD: AudioFormat = AudioFormat::pcm16(8_000);
+const HEARD: AudioFormat = AudioFormat::PCM_8K;
 
 const EXCHANGE: Exchange = |config, http, offer| {
     Box::pin(async move {

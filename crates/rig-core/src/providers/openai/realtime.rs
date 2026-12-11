@@ -65,13 +65,13 @@ use crate::live::{
     Answer, AudioFormat, AudioRoute, CommandId, CommandIds, ErrorClass, LiveChannel, LiveControl,
     LiveError, LiveEvent, LiveInput, LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup,
     LiveSideband, LiveSocket, LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Replies,
-    ReplyStatus, Voice, admit, closed, decode, encode_audio_frame, merged, parse_object, send,
-    send_mic_frame, send_typed, text,
+    ReplyEndReason, ReplyStatus, Voice, admit, closed, decode, encode_audio_frame, merged,
+    parse_object, send, send_mic_frame, send_typed, text,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
 /// The Realtime API's audio: PCM at 24 kHz, both ways.
-const FORMAT: AudioFormat = AudioFormat::pcm16(24_000);
+const FORMAT: AudioFormat = AudioFormat::PCM_24K;
 
 impl OpenAIConfig {
     /// The handshake request of a Realtime WebSocket whose query names `value` as `name`.
@@ -246,7 +246,7 @@ impl<W: LiveWire> Realtime<W> {
         let transcription = json!({"model": "gpt-4o-mini-transcribe"});
         let audio = json!({"input": {"turn_detection": detection, "transcription": transcription}, "output": {}});
         // A track's codec is its offer's: the format is named only where audio is in the events.
-        let format = json!({"type": "audio/pcm", "rate": FORMAT.rate});
+        let format = json!({"type": "audio/pcm", "rate": FORMAT.rate()});
         let formats = (W::AUDIO == AudioRoute::Events)
             .then(|| json!({"input": {"format": format}, "output": {"format": format}}));
         let audio = merged(merged(audio, formats), voice);
@@ -323,7 +323,12 @@ impl<W: LiveWire> Realtime<W> {
         self.playing.take_if(|playing| playing.0 == reply);
         // A reply the provider cancelled takes no result for its calls.
         let retire = status == ReplyStatus::Cut;
-        if let Some(ended) = self.replies.end(reply, status, retire) {
+        let why = if status == ReplyStatus::Cut {
+            ReplyEndReason::Cut
+        } else {
+            ReplyEndReason::Provider
+        };
+        if let Some(ended) = self.replies.end(reply, status, why, retire) {
             out.emit(ended)?;
         }
         self.answer(out)
@@ -488,8 +493,13 @@ impl<W: LiveWire> LiveMachine for Realtime<W> {
 }
 
 impl Voice for Realtime {
-    const INPUT: AudioFormat = FORMAT;
-    const OUTPUT: AudioFormat = FORMAT;
+    fn input_format(&self) -> AudioFormat {
+        FORMAT
+    }
+
+    fn output_format(&self) -> AudioFormat {
+        FORMAT
+    }
 }
 
 impl<W: LiveWire> Machine for Realtime<W> {
@@ -724,6 +734,7 @@ impl<W: LiveWire> Realtime<W> {
                 );
                 send_mic_frame(out, now, append)?;
             }
+            LiveInput::Media(LiveMedia::Activity(_)) => {}
             // The provider ends the turn itself unless turns are manual.
             LiveInput::Media(LiveMedia::EndOfSpeech) if !self.manual => {}
             LiveInput::Media(LiveMedia::EndOfSpeech) => {

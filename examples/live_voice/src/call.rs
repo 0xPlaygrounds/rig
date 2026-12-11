@@ -231,7 +231,7 @@ where
                     }
                     quiet_since = None;
                 }
-                LiveEvent::ReplyEnded { reply, status } => {
+                LiveEvent::ReplyEnded { reply, status, .. } => {
                     println!("reply {reply} ended: {status:?}");
                     quiet_since = (spoke && status == ReplyStatus::Completed).then_some(now);
                 }

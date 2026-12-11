@@ -368,7 +368,7 @@ let machine = Realtime::new(setup);
 let session = LinkSession::open(machine, &sockets, config.realtime_socket(model)?);
 
 // After: a call. The offer carries the setup, and the tracks carry the audio.
-let (machine, offered) = Realtime::for_call(setup, AudioFormat::pcm16(8_000));
+let (machine, offered) = Realtime::for_call(setup, AudioFormat::PCM_8K);
 let exchange = async |offer| config.realtime_offer(&offered, offer)?.post(&http).await;
 let connection = rig_webrtc::WebRtc::new(socket, clock).label("oai-events").dial(exchange).await?;
 let session = LinkSession::new(machine, connection.channel.opening());
