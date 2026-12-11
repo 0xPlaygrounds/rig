@@ -54,7 +54,7 @@ use std::marker::PhantomData;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
 use super::OpenAIConfig;
@@ -68,8 +68,8 @@ use crate::live::{
     LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket,
     LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies, ReplyEndReason,
     ReplyStatus, SetupError, Voice, VoiceId, admit, close_live_error, closed, decode,
-    encode_audio_frame, merged, parse_object, send, send_mic_frame, send_typed, text,
-    validate_extra_object, validate_named_voice, validate_tool_object_schema,
+    encode_audio_frame, merged, parse_object, send, send_mic_frame, text, validate_extra_object,
+    validate_named_voice, validate_tool_object_schema,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -343,37 +343,19 @@ impl<W: LiveWire> Realtime<W> {
 
     fn session(&self, setup: LiveSetup) -> Value {
         let voice_name = setup.voice.as_ref().and_then(VoiceId::as_named);
-        let tools = setup.tools.iter().map(|tool| {
-            json!({"type": "function", "name": &*tool.name, "description": tool.description, "parameters": tool.parameters})
-        });
-        let tools: Vec<_> = tools.collect();
-        if self.dialect == RealtimeDialect::Xai {
-            let detection = match self.manual {
-                true => Value::Null,
-                false => json!({"type": "server_vad"}),
-            };
-            let audio = json!({
-                "audio": {
-                    "input": {"format": encode_audio_format(self.input_format)},
-                    "output": {"format": encode_audio_format(self.replies.format)},
-                }
-            });
-            let voice = voice_name.map(|voice| json!({"voice": voice}));
-            let session = json!({
-                "instructions": setup.instructions,
-                "turn_detection": detection,
-                "tools": tools,
-            });
-            return merged(merged(merged(session, voice), Some(audio)), setup.extra);
-        }
-
-        let voice = voice_name.map(|voice| json!({"output": {"voice": voice}}));
+        let tools: Vec<_> = setup
+            .tools
+            .iter()
+            .map(|tool| {
+                json!({"type": "function", "name": &*tool.name, "description": tool.description, "parameters": tool.parameters})
+            })
+            .collect();
         // A sideband changes only what its setup holds: the call keeps the rest.
         if W::AUDIO == AudioRoute::Elsewhere {
-            let instructions = Some(json!({"instructions": setup.instructions}));
-            let instructions = instructions.filter(|_| !setup.instructions.is_empty());
+            let instructions = (!setup.instructions.is_empty())
+                .then(|| json!({"instructions": setup.instructions}));
             let tools = (!tools.is_empty()).then(|| json!({"tools": tools}));
-            let voice = voice.map(|voice| json!({"audio": voice}));
+            let voice = voice_name.map(|voice| json!({"audio": {"output": {"voice": voice}}}));
             let session = merged(json!({"type": "realtime"}), instructions);
             return merged(merged(merged(session, tools), voice), setup.extra);
         }
@@ -381,26 +363,46 @@ impl<W: LiveWire> Realtime<W> {
             true => Value::Null,
             false => json!({"type": "server_vad"}),
         };
-        let transcription = json!({"model": "gpt-4o-mini-transcribe"});
-        let audio = json!({"input": {"turn_detection": detection, "transcription": transcription}, "output": {}});
-        // A track's codec is its offer's: the format is named only where audio is in the events.
         let formats = (W::AUDIO == AudioRoute::Events).then(|| {
             json!({
                 "input": {"format": encode_audio_format(self.input_format)},
                 "output": {"format": encode_audio_format(self.replies.format)},
             })
         });
-        let audio = merged(merged(audio, formats), voice);
-        let session = json!({
-            "type": "realtime",
-            "output_modalities": ["audio"],
-            "instructions": setup.instructions,
-            "audio": audio,
-            "tools": tools,
-        });
-        // A call's offer names the model: a socket's dial does.
-        let model = (W::AUDIO == AudioRoute::Track).then(|| json!({"model": setup.model}));
-        merged(merged(session, model), setup.extra)
+        let session = match self.dialect {
+            RealtimeDialect::Xai => {
+                let voice = voice_name.map(|voice| json!({"voice": voice}));
+                let audio = formats.map(|formats| json!({"audio": formats}));
+                let base = json!({
+                    "instructions": setup.instructions,
+                    "turn_detection": detection,
+                    "tools": tools,
+                });
+                merged(merged(base, voice), audio)
+            }
+            RealtimeDialect::OpenAi => {
+                let voice = voice_name.map(|voice| json!({"output": {"voice": voice}}));
+                let audio = json!({
+                    "input": {
+                        "turn_detection": detection,
+                        "transcription": {"model": "gpt-4o-mini-transcribe"},
+                    },
+                    "output": {},
+                });
+                let audio = merged(merged(audio, formats), voice);
+                let base = json!({
+                    "type": "realtime",
+                    "output_modalities": ["audio"],
+                    "instructions": setup.instructions,
+                    "audio": audio,
+                    "tools": tools,
+                });
+                // A call's offer names the model: a socket's dial does.
+                let model = (W::AUDIO == AudioRoute::Track).then(|| json!({"model": setup.model}));
+                merged(base, model)
+            }
+        };
+        merged(session, setup.extra)
     }
 
     fn turn_detection_pointer(&self) -> &'static str {
@@ -539,16 +541,16 @@ impl<W: LiveWire> Realtime<W> {
     /// reply is asked to go on once none of that reply's calls is left.
     fn answer(&mut self, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
         while let Some(due) = self.replies.due() {
-            send_typed(
+            send(
                 out,
-                &ItemCreate {
-                    kind: "conversation.item.create",
-                    item: OutputItem {
-                        kind: "function_call_output",
-                        call_id: &due.call,
-                        output: &due.output,
-                    },
-                },
+                json!({
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "function_call_output",
+                        "call_id": due.call,
+                        "output": due.output,
+                    }
+                }),
             )?;
             if due.last {
                 out.send(
@@ -644,45 +646,6 @@ struct RealtimeItem<'a> {
     kind: OptStr<'a>,
     #[serde(default, borrow)]
     call_id: OptStr<'a>,
-}
-
-#[derive(Serialize)]
-struct ItemCreate<T: Serialize> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    item: T,
-}
-
-#[derive(Serialize)]
-struct OutputItem<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    call_id: &'a str,
-    output: &'a str,
-}
-
-#[derive(Serialize)]
-struct UserTextItem<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    role: &'static str,
-    content: [InputTextPart<'a>; 1],
-}
-
-#[derive(Serialize)]
-struct InputTextPart<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    text: &'a str,
-}
-
-#[derive(Serialize)]
-struct ItemTruncate<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    item_id: &'a str,
-    content_index: u64,
-    audio_end_ms: u64,
 }
 
 impl<W: LiveWire> LiveExtension for Realtime<W> {
@@ -1139,19 +1102,16 @@ impl<W: LiveWire> Realtime<W> {
                 out.send(lane, r#"{"type":"response.create"}"#.to_owned())?;
             }
             LiveInput::Control(_, LiveControl::Text(said)) => {
-                send_typed(
+                send(
                     out,
-                    &ItemCreate {
-                        kind: "conversation.item.create",
-                        item: UserTextItem {
-                            kind: "message",
-                            role: "user",
-                            content: [InputTextPart {
-                                kind: "input_text",
-                                text: &said,
-                            }],
-                        },
-                    },
+                    json!({
+                        "type": "conversation.item.create",
+                        "item": {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": said}],
+                        }
+                    }),
                 )?;
                 out.send(
                     LiveLane::Control,
@@ -1196,14 +1156,14 @@ impl<W: LiveWire> Realtime<W> {
                 }
                 for (item, index, heard) in unheard.into_iter().filter(|_| in_events) {
                     let end = u64::try_from(heard.as_millis()).unwrap_or(u64::MAX);
-                    send_typed(
+                    send(
                         out,
-                        &ItemTruncate {
-                            kind: "conversation.item.truncate",
-                            item_id: &item,
-                            content_index: index,
-                            audio_end_ms: end,
-                        },
+                        json!({
+                            "type": "conversation.item.truncate",
+                            "item_id": item,
+                            "content_index": index,
+                            "audio_end_ms": end,
+                        }),
                     )?;
                 }
             }

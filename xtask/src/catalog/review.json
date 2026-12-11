@@ -4782,6 +4782,38 @@
           ]
         }
       },
+      "grok-voice-3.0": {
+        "source": "https://docs.x.ai/docs/guides/voice/agent",
+        "name": "Grok Voice 3.0",
+        "reasoning": false,
+        "tool_call": true,
+        "modalities": {
+          "input": [
+            "text",
+            "audio"
+          ],
+          "output": [
+            "text",
+            "audio"
+          ]
+        }
+      },
+      "grok-voice-latest": {
+        "source": "https://docs.x.ai/docs/guides/voice/agent",
+        "name": "Grok Voice Latest",
+        "reasoning": false,
+        "tool_call": true,
+        "modalities": {
+          "input": [
+            "text",
+            "audio"
+          ],
+          "output": [
+            "text",
+            "audio"
+          ]
+        }
+      },
       "tts-1": {
         "name": "xAI TTS",
         "modalities": {
