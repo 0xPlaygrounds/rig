@@ -57,7 +57,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::providers::registry::{Format, ProviderId};
-use row::{EntryRow, Row};
+use row::Row;
 
 pub use connector::{Connector, ModelStatus, Provide, SignIn, Transport};
 pub use details::{
@@ -82,11 +82,11 @@ pub struct Catalog {
     entries: Arc<Vec<Entry>>,
 }
 
-/// One model: its spec, and the row state it was built from, which
+/// One model: its spec, and the row it was built from, which
 /// [`Catalog::with_overrides`] lays an override on.
 #[derive(Clone, Debug)]
 struct Entry {
-    row: EntryRow,
+    row: Arc<Row>,
     spec: Arc<ModelSpec>,
 }
 
@@ -215,7 +215,7 @@ impl Catalog {
             catalog.put(
                 entry.spec.provider,
                 &entry.spec.id,
-                entry.row.to_row(&entry.spec),
+                Row::clone(&entry.row),
                 Row::overlay,
             );
         }
@@ -234,10 +234,10 @@ impl Catalog {
         let mut catalog = self.clone();
         for entry in fetched.entries.iter() {
             let (provider, id) = (entry.spec.provider, entry.spec.id.as_str());
-            let row = entry.row.to_row(&entry.spec);
+            let row = Row::clone(&entry.row);
             let row = match catalog.position(provider.vendor(), id) {
                 Ok(index) => match catalog.entries.get(index) {
-                    Some(base) => row.without(base.row.pinned_set()),
+                    Some(base) => row.without(base.row.pinned()),
                     None => row,
                 },
                 Err(_) => row,
@@ -253,7 +253,7 @@ impl Catalog {
     pub fn insert(&mut self, spec: ModelSpec) {
         let position = self.position(spec.provider.vendor(), &spec.id);
         let entry = Entry {
-            row: EntryRow::Full(Arc::new(Row::from_spec(&spec))),
+            row: Arc::new(Row::from_spec(&spec)),
             spec: Arc::new(spec),
         };
         let entries = Arc::make_mut(&mut self.entries);
@@ -309,57 +309,21 @@ impl Catalog {
         match position {
             Ok(index) => {
                 if let Some(entry) = entries.get_mut(index) {
-                    let merged = merge(entry.row.to_row(&entry.spec), row);
-                    let (spec, entry_row) = merged.into_entry(entry.spec.provider, id.to_owned());
-                    entry.spec = Arc::new(spec);
-                    entry.row = entry_row;
+                    let row = merge(Row::clone(&entry.row), row);
+                    entry.spec = Arc::new(row.spec(entry.spec.provider, id));
+                    entry.row = Arc::new(row);
                 }
             }
             Err(index) => {
-                let (spec, entry_row) = row.into_entry(provider, id.to_owned());
+                let spec = Arc::new(row.spec(provider, id));
                 entries.insert(
                     index,
                     Entry {
-                        row: entry_row,
-                        spec: Arc::new(spec),
+                        row: Arc::new(row),
+                        spec,
                     },
                 );
             }
-        }
-    }
-
-    /// Build a sorted catalog from a batch of entries in file order, merging
-    /// duplicate `(vendor, id)` keys with `Row::overlay` in O(N log N) time.
-    fn from_entries(mut entries: Vec<Entry>) -> Self {
-        entries.sort_by(|left, right| {
-            (left.spec.provider.vendor(), left.spec.id.as_str())
-                .cmp(&(right.spec.provider.vendor(), right.spec.id.as_str()))
-        });
-        let has_dups = entries.windows(2).any(|pair| {
-            let [a, b] = pair else { return false };
-            a.spec.provider.vendor() == b.spec.provider.vendor() && a.spec.id == b.spec.id
-        });
-        if has_dups {
-            let mut merged: Vec<Entry> = Vec::with_capacity(entries.len());
-            for next in entries {
-                let same_key = merged.last().is_some_and(|prev| {
-                    prev.spec.provider.vendor() == next.spec.provider.vendor()
-                        && prev.spec.id == next.spec.id
-                });
-                if same_key && let Some(prev) = merged.last_mut() {
-                    let combined =
-                        Row::overlay(prev.row.to_row(&prev.spec), next.row.to_row(&next.spec));
-                    let (spec, row) = combined.into_entry(prev.spec.provider, prev.spec.id.clone());
-                    prev.spec = Arc::new(spec);
-                    prev.row = row;
-                } else {
-                    merged.push(next);
-                }
-            }
-            entries = merged;
-        }
-        Self {
-            entries: Arc::new(entries),
         }
     }
 }
