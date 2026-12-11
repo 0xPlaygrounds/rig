@@ -35,6 +35,8 @@ fn build(system: bool, tools: bool, tool_choice: bool) -> Map<String, Value> {
                     description: "probe".to_owned(),
                     parameters: serde_json::json!({"type": "object", "properties": {}}),
                     annotations: Default::default(),
+                    strict: None,
+                    provenance: None,
                 }]
             } else {
                 vec![]

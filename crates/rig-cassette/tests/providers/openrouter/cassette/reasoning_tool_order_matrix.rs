@@ -99,6 +99,8 @@ fn tool(name: &str) -> rig::completion::ToolDefinition {
             "additionalProperties": false
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 

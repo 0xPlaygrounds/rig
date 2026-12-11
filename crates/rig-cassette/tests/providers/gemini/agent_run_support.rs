@@ -98,6 +98,8 @@ pub(crate) fn operation_definition(name: &str, description: &str) -> ToolDefinit
             "required": ["x", "y"]
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 

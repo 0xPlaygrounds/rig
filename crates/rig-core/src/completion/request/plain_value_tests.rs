@@ -47,6 +47,8 @@ fn tool(name: &str) -> ToolDefinition {
         description: format!("the {name} tool"),
         parameters: serde_json::json!({"type": "object"}),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 
@@ -247,12 +249,29 @@ fn output_schema_sets_and_none_clears() {
     let schema = schemars::json_schema!({"type": "object", "title": "Answer"});
     let request = CompletionRequest::new("p").output_schema(schema.clone());
     let mut expected = bare(vec![Message::user("p")]);
-    expected.output_schema = Some(schema);
+    expected.output_schema = Some(schema.into());
     assert_same(&request, &expected);
     assert_same(
-        &request.output_schema(None),
+        &request.output_schema(None::<OutputSchema>),
         &bare(vec![Message::user("p")]),
     );
+}
+
+#[test]
+fn output_schema_round_trips_envelope_collision_schemas_losslessly() {
+    for raw in [
+        serde_json::json!({"$rig_output_schema": 42}),
+        serde_json::json!({"$rig_output_schema": {"schema": false}}),
+    ] {
+        let schema: schemars::Schema =
+            serde_json::from_value(raw).unwrap_or_else(|e| panic!("schema: {e}"));
+        let wrapped = OutputSchema::new(schema);
+        let serialized =
+            serde_json::to_string(&wrapped).unwrap_or_else(|e| panic!("serialize: {e}"));
+        let round_tripped: OutputSchema =
+            serde_json::from_str(&serialized).unwrap_or_else(|e| panic!("deserialize: {e}"));
+        assert_eq!(round_tripped, wrapped);
+    }
 }
 
 #[test]

@@ -401,6 +401,42 @@ impl PublishedContext {
     }
 }
 
+/// Durable host-only provenance describing the declared input or origin that
+/// produced a tool result. Published via [`ToolContext::insert_result`] and
+/// read by outcome hooks; never sent to the model.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Produced(pub serde_json::Value);
+
+impl Produced {
+    /// Wrap `value` as a [`Produced`] context entry.
+    pub fn new(value: impl Into<serde_json::Value>) -> Self {
+        Self(value.into())
+    }
+}
+
+impl ContextValue for Produced {
+    const KEY: &'static str = "rig.produced";
+}
+
+/// Durable host-only identities of effects caused by a tool call. Published
+/// via [`ToolContext::insert_result`] and read by outcome hooks; never sent to
+/// the model.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Caused(pub Vec<String>);
+
+impl Caused {
+    /// Wrap `ids` as a [`Caused`] context entry.
+    pub fn new(ids: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self(ids.into_iter().map(Into::into).collect())
+    }
+}
+
+impl ContextValue for Caused {
+    const KEY: &'static str = "rig.caused";
+}
+
 /// A [`ToolContext`] slot could not be read or written.
 #[derive(Debug, thiserror::Error)]
 pub enum ToolContextError {

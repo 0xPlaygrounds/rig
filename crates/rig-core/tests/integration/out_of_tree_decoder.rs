@@ -107,6 +107,7 @@ impl ReplayTarget for Vendor {
         let OptionFields {
             reasoning,
             cache,
+            cache_mode,
             service_tier,
             verbosity,
             parallel_tool_calls,
@@ -122,6 +123,7 @@ impl ReplayTarget for Vendor {
         OptionMap {
             reasoning: refused(reasoning.is_some()),
             cache: refused(cache.is_some()),
+            cache_mode: refused(cache_mode.is_some()),
             service_tier: refused(service_tier.is_some()),
             verbosity: refused(verbosity.is_some()),
             parallel_tool_calls: refused(parallel_tool_calls.is_some()),

@@ -384,6 +384,7 @@ fn context_fingerprint_ignores_host_annotations_and_matches_value_encoding() {
             OptionMap {
                 reasoning: Mapping::Omit("test"),
                 cache: Mapping::Omit("test"),
+                cache_mode: Mapping::Omit("test"),
                 service_tier: Mapping::Omit("test"),
                 verbosity: Mapping::Omit("test"),
                 parallel_tool_calls: Mapping::Omit("test"),

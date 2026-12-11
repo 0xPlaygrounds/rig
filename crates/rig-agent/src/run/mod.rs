@@ -333,6 +333,11 @@ pub struct AgentRun {
     /// stored verbatim and excluded from provider requests. The driver
     /// reconstructs hook state from them on resume.
     entries: Vec<Aside>,
+    /// Monotonic latch set once a tool body has run or answer text has been
+    /// forwarded to the caller. Prevents whole-turn provider-failure retries
+    /// from repeating side effects or duplicating output.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    effect_committed: bool,
     state: RunState,
 }
 
@@ -389,8 +394,40 @@ impl AgentRun {
             previous_model: None,
             turn_tools: None,
             entries: Vec::new(),
+            effect_committed: false,
             state: RunState::READY,
         }
+    }
+
+    /// Whether this run has committed an external effect (a tool body ran or
+    /// answer text was forwarded to the caller). Once `true`, this latch never
+    /// clears.
+    pub fn effect_committed(&self) -> bool {
+        self.effect_committed
+    }
+
+    /// Whether a failed provider call for the current turn may be retried
+    /// without repeating an effect (`!self.effect_committed()`).
+    pub fn can_retry_turn(&self) -> bool {
+        !self.effect_committed
+    }
+
+    /// Record that a tool body has started running in this run, latching
+    /// [`Self::effect_committed`] to `true`.
+    pub fn record_tool_executed(&mut self) {
+        self.effect_committed = true;
+    }
+
+    /// Record that answer text has been forwarded to the caller, latching
+    /// [`Self::effect_committed`] to `true`.
+    pub fn record_answer_forwarded(&mut self) {
+        self.effect_committed = true;
+    }
+
+    /// Whether the machine is awaiting a model response whose attempt has not
+    /// yet been recorded (so re-calling `next_step()` re-issues the same turn).
+    pub(crate) fn is_awaiting_unrecorded_model(&self) -> bool {
+        matches!(self.state, RunState::AwaitingModel { recorded: false })
     }
 
     /// The prompt this run will send on its first model call, while the run
@@ -677,10 +714,13 @@ impl AgentRun {
     /// are omitted from history, matching normal turn advancement. Both modes
     /// preserve completion-call and usage accounting, and the next call consumes
     /// the existing total model-call budget.
+    /// Retry the accepted model turn instead of advancing it.
     ///
-    /// Tool-bearing turns cannot be retried through this operation because
-    /// preserving them without matching tool results would create invalid
-    /// provider-visible history. Use tool-call hooks to steer those turns.
+    /// Text-only turns and turns finalizing through the synthetic output tool
+    /// may be retried. Turns carrying executable tool calls cannot be retried
+    /// through this operation because preserving them without matching tool
+    /// results would create invalid provider-visible history; use tool-call
+    /// hooks to steer those turns.
     pub fn retry_model_turn(&mut self, request: RetryRequest) -> Result<(), PromptError> {
         let turn = match std::mem::replace(&mut self.state, RunState::Failed) {
             RunState::AwaitingAdvance(turn) => turn,
@@ -693,9 +733,42 @@ impl AgentRun {
         };
 
         if has_tool_calls(&turn.items) {
-            return Err(self.fail(
-                "model-turn retry does not support tool-bearing model turns; use tool-call hooks instead",
-            ));
+            let output_position = turn.policy.output_tool().and_then(|output_tool_name| {
+                turn.items.iter().position(|item| {
+                    matches!(
+                        item,
+                        AssistantContent::ToolCall(tc) if tc.function.name == output_tool_name
+                    )
+                })
+            });
+            let Some(position) = output_position else {
+                return Err(self.fail(
+                    "model-turn retry does not support tool-bearing model turns; use tool-call hooks instead",
+                ));
+            };
+            match request {
+                RetryRequest::Repeat => {}
+                RetryRequest::Feedback(feedback) => {
+                    // A failed or aborted assistant turn is dropped (with its
+                    // paired results) on replay, which would lose the feedback.
+                    // Commit user feedback directly in that case so the model
+                    // still receives the correction with valid history.
+                    let non_replayable = turn.head.stop.as_ref().is_some_and(|stop| {
+                        stop.is_failure()
+                            || matches!(stop, rig_core::message::StopReason::Aborted(_))
+                    });
+                    if non_replayable {
+                        self.history.commit([Message::user(feedback)]);
+                    } else {
+                        self.history
+                            .commit(assistant_message(turn.head, turn.items.clone()));
+                        let content = invalid_call_feedback(&turn.items, position, &feedback);
+                        self.history.commit([Message::User { content }]);
+                    }
+                }
+            }
+            self.state = RunState::READY;
+            return Ok(());
         }
 
         match request {
@@ -1373,6 +1446,7 @@ impl AgentRun {
         // A run-ending answer leaves its slot open for the closure, so it is
         // held by call index until every answer has been checked.
         let mut ends = BTreeMap::new();
+        let mut any_executed = false;
         for ToolAnswer {
             turn: issued,
             index,
@@ -1394,6 +1468,9 @@ impl AgentRun {
                 (Some(ToolSlot::Execute(tool_call)), AnswerKind::Executed(result))
                     if tool_call.id == call =>
                 {
+                    if !result.is_skipped() {
+                        any_executed = true;
+                    }
                     UserContent::ToolResult(tool_call.answer(&result))
                 }
                 (Some(ToolSlot::Malformed(tool_call)), AnswerKind::Malformed(action))
@@ -1421,6 +1498,9 @@ impl AgentRun {
             if let Some(slot) = batch.slots.get_mut(index) {
                 *slot = ToolSlot::Answered(content);
             }
+        }
+        if any_executed {
+            self.effect_committed = true;
         }
         if let Some((_, end)) = ends.pop_first() {
             // The run ends with the other answers kept and the rest of its
@@ -1717,7 +1797,7 @@ impl AgentRun {
                 spec.output_schema
                     .as_ref()
                     .map(|schema| schema.as_value().clone()),
-                RunSpec::DEFAULT_OUTPUT_RETRIES,
+                spec.max_output_retries,
             );
         run.max_consecutive_malformed_tool_calls = spec.max_consecutive_malformed_tool_calls;
         if let Some(history) = history {

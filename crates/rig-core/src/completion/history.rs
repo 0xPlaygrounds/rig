@@ -29,6 +29,7 @@
 //!         let OptionFields {
 //!             reasoning,
 //!             cache,
+//!             cache_mode,
 //!             service_tier,
 //!             verbosity,
 //!             parallel_tool_calls,
@@ -44,6 +45,7 @@
 //!         OptionMap {
 //!             reasoning: none(reasoning.is_some()),
 //!             cache: none(cache.is_some()),
+//!             cache_mode: none(cache_mode.is_some()),
 //!             service_tier: none(service_tier.is_some()),
 //!             verbosity: none(verbosity.is_some()),
 //!             parallel_tool_calls: none(parallel_tool_calls.is_some()),
@@ -645,11 +647,17 @@ struct CanonicalTool<'a>(&'a crate::completion::ToolDefinition);
 impl serde::Serialize for CanonicalTool<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap as _;
-        // `annotations` stay with the host and are never sent to the model.
-        let mut map = serializer.serialize_map(Some(3))?;
+        // `annotations` and `provenance` stay with the host and are never sent
+        // to the model. Explicit `strict` changes wire schemas so it enters the
+        // fingerprint only when set (preserving existing hashes for `None`).
+        let len = 3 + usize::from(self.0.strict.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
         map.serialize_entry("description", &self.0.description)?;
         map.serialize_entry("name", &self.0.name)?;
         map.serialize_entry("parameters", &crate::message::Canonical(&self.0.parameters))?;
+        if let Some(strict) = self.0.strict {
+            map.serialize_entry("strict", &strict)?;
+        }
         map.end()
     }
 }
@@ -984,7 +992,10 @@ pub(crate) fn cache_points(
     let mut deferred: Vec<(usize, usize, Option<usize>)> = Vec::new();
     for (slot, point) in points.iter().enumerate() {
         match *point {
-            CachePoint::Tools | CachePoint::System | CachePoint::Messages(0) => {
+            CachePoint::Tools
+            | CachePoint::System
+            | CachePoint::SystemPrefix(_)
+            | CachePoint::Messages(0) => {
                 if let Some(out) = resolved.get_mut(slot) {
                     *out = Some(*point);
                 }

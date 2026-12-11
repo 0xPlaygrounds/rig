@@ -970,6 +970,8 @@ fn encoded_input(
                 description: "A tool".to_owned(),
                 parameters: json!({"type": "object"}),
                 annotations: Default::default(),
+                strict: None,
+                provenance: None,
             });
         }
     }

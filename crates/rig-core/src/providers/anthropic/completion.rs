@@ -231,10 +231,17 @@ fn base(
     input: &mut BaseInput<'_>,
 ) -> Result<Map<String, Value>, EncodeError> {
     let top = top_level_cache_control(input.param("cache_control"))?;
-    let strict = wire.strict_tools && wire.provider.dialect.quirks.strict_tool_schemas;
+    let supports_strict = wire.provider.dialect.quirks.strict_tool_schemas;
+    let default_strict = wire.strict_tools && supports_strict;
     let eager = wire.tool_input_streaming == super::wire::ToolInputStreaming::Eager;
-    let mut tools = tools(&request.tools, input.raw_tools()?, strict, eager);
-    let (mut system, history) = split_system(
+    let mut tools = tools(
+        &request.tools,
+        input.raw_tools()?,
+        supports_strict,
+        default_strict,
+        eager,
+    );
+    let (mut system, leading_system_blocks, history) = split_system(
         &request.chat_history,
         takes_mid_conversation_system(&wire.facts, model),
     );
@@ -263,6 +270,9 @@ fn base(
         let spot = match *point {
             completion::CachePoint::Tools => Some(Spot::Tools),
             completion::CachePoint::System => Some(Spot::System),
+            completion::CachePoint::SystemPrefix(count) => {
+                (count >= 1 && count <= leading_system_blocks).then_some(Spot::SystemBlock(count))
+            }
             completion::CachePoint::Messages(turns) => ending(turns),
             completion::CachePoint::Within { message, items } => {
                 let Some(&(at, turn)) = turns.get(message) else {
@@ -316,11 +326,13 @@ fn base(
     }
     let output_config = request
         .output_schema
-        .clone()
+        .as_ref()
         .filter(|_| output_format)
-        .map(|schema| {
-            let mut schema = schema.to_value();
-            sanitize_schema(&mut schema);
+        .map(|output| {
+            let mut schema = output.to_value();
+            if output.sanitize {
+                sanitize_schema(&mut schema);
+            }
             json!({ "format": { "type": "json_schema", "schema": schema } })
         });
     let container = input
@@ -605,12 +617,23 @@ fn tool_choice(choice: message::ToolChoice) -> Result<Value, EncodeError> {
 fn tools(
     tools: &[Arc<completion::ToolDefinition>],
     extra: Vec<Value>,
-    strict: bool,
+    supports_strict: bool,
+    default_strict: bool,
     eager: bool,
 ) -> Vec<Value> {
     let rig = tools.iter().map(|tool| {
+        let strict_wire = if supports_strict {
+            match tool.strict {
+                Some(completion::Strictness::ProviderDefault) => None,
+                Some(completion::Strictness::Off) => Some(false),
+                Some(completion::Strictness::On) => Some(true),
+                None => default_strict.then_some(true),
+            }
+        } else {
+            None
+        };
         let mut schema = tool.parameters.clone();
-        if strict {
+        if strict_wire == Some(true) {
             sanitize_strict_tool_schema(&mut schema);
         } else {
             nest_root_combinators(&mut schema);
@@ -619,7 +642,7 @@ fn tools(
             ("name", Some(Value::from(tool.name.as_str()))),
             ("description", Some(Value::from(tool.description.as_str()))),
             ("input_schema", Some(schema)),
-            ("strict", strict.then_some(Value::Bool(true))),
+            ("strict", strict_wire.map(Value::Bool)),
             ("eager_input_streaming", eager.then_some(Value::Bool(true))),
         ]))
     });
@@ -768,8 +791,9 @@ fn repoint_moved_references(schema: &mut Map<String, Value>, moved: &[String]) {
 pub(super) fn split_system(
     history: &[Arc<Message>],
     mid: bool,
-) -> (Vec<Value>, Vec<Cow<'_, Message>>) {
+) -> (Vec<Value>, usize, Vec<Cow<'_, Message>>) {
     let mut system = Vec::new();
+    let mut leading_system_blocks = 0usize;
     let mut remaining = Vec::new();
     let mut deferred: Vec<&str> = Vec::new();
     let lead = history
@@ -780,7 +804,10 @@ pub(super) fn split_system(
         match &**message {
             Message::System { content } if content.is_empty() => {}
             // The system messages that lead the history are the prompt.
-            Message::System { content } if index < lead => system.push(text(content)),
+            Message::System { content } if index < lead => {
+                system.push(text(content));
+                leading_system_blocks += 1;
+            }
             Message::System { .. } if mid && valid_system_message(history, index) => {
                 remaining.push(Cow::Borrowed(&**message));
             }
@@ -803,7 +830,7 @@ pub(super) fn split_system(
             }
         }
     }
-    (system, remaining)
+    (system, leading_system_blocks, remaining)
 }
 
 /// Whether a system message may sit right after `history[index]`: it is a
@@ -963,6 +990,8 @@ struct Markers<'a> {
 enum Spot {
     /// The final non-deferred tool.
     Tools,
+    /// The last block of the first `n` system blocks (1-based).
+    SystemBlock(usize),
     /// The last system block.
     System,
     /// The last markable block among the first blocks, as many as the
@@ -988,6 +1017,7 @@ fn spot_block<'a>(
         Spot::Tools => tools
             .iter_mut()
             .rfind(|tool| tool.get("defer_loading") != Some(&Value::Bool(true))),
+        Spot::SystemBlock(count) => count.checked_sub(1).and_then(|idx| system.get_mut(idx)),
         Spot::System => system.last_mut(),
         Spot::Message(at, blocks) => messages
             .get_mut(at)?

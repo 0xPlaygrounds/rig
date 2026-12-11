@@ -80,6 +80,8 @@ async fn assert_model_streaming_tool_call_with(
             description: "Record the requested values in a streaming strict tool call.".to_string(),
             parameters,
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         })
         .output_schema(output_schema);
 

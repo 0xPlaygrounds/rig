@@ -258,8 +258,17 @@ impl Chat {
             for tool in &request.tools {
                 let mut parameters = tool.parameters.clone();
                 let mut function = json!({"name": tool.name, "description": tool.description});
-                let mut strict = self.strict_tools;
-                if strict {
+                let desired = tool.strict.unwrap_or(if self.strict_tools {
+                    crate::completion::Strictness::On
+                } else {
+                    crate::completion::Strictness::ProviderDefault
+                });
+                let mut strict_value = match desired {
+                    crate::completion::Strictness::ProviderDefault => None,
+                    crate::completion::Strictness::Off => Some(false),
+                    crate::completion::Strictness::On => Some(true),
+                };
+                if strict_value == Some(true) {
                     let mut sanitized = parameters.clone();
                     match crate::providers::openai::sanitize_tool_schema(&mut sanitized, quirks) {
                         Ok(()) => parameters = sanitized,
@@ -269,14 +278,14 @@ impl Chat {
                                 "sending the tool without strict mode: its schema holds {reason}, \
                                  which this provider's strict mode cannot express"
                             );
-                            strict = false;
+                            strict_value = None;
                         }
                     }
                 }
                 if let Some(function) = function.as_object_mut() {
                     function.insert("parameters".to_owned(), parameters);
-                    if strict {
-                        function.insert("strict".to_owned(), Value::Bool(true));
+                    if let Some(strict) = strict_value {
+                        function.insert("strict".to_owned(), Value::Bool(strict));
                     }
                 }
                 tools.push(object! {"type": "function", "function": function});
@@ -311,7 +320,7 @@ impl Chat {
         let answered = messages
             .iter()
             .any(|message| message.str("role") == Some("tool"));
-        let response_format = match request.output_schema.clone() {
+        let response_format = match request.output_schema.as_ref() {
             Some(schema)
                 if quirks.supports_response_format
                     && (quirks.response_format_with_tools || tools.is_empty() || answered) =>

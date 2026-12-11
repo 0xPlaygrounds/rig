@@ -221,7 +221,7 @@ fn no_field_writes_a_reserved_leaf() {
             )
             .into(),
         ];
-        request.output_schema = Some(schemars::json_schema!({"type": "object"}));
+        request.output_schema = Some(schemars::json_schema!({"type": "object"}).into());
         for body in [native(request.clone()), v1(request)] {
             let mut owned = BTreeSet::new();
             leaves(&body, "", &mut owned);

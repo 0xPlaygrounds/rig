@@ -1957,6 +1957,8 @@ where
             "required": ["value"]
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     };
     let tools = vec![
         definition(tool_name("alpha")?),

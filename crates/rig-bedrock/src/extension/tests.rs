@@ -201,7 +201,7 @@ fn no_field_writes_a_reserved_leaf() {
                 .into(),
             ];
             request.tool_choice = Some(ToolChoice::Auto);
-            request.output_schema = Some(schemars::json_schema!({"type": "object"}));
+            request.output_schema = Some(schemars::json_schema!({"type": "object"}).into());
             let mut owned = BTreeSet::new();
             leaves(&encoded(model, request, Mode::Unary), "", &mut owned);
             for leaf in &provider {

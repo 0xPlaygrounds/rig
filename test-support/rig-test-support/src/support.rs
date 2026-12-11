@@ -309,6 +309,8 @@ pub fn zero_arg_tool_definition(name: &str) -> ToolDefinition {
             "required": [],
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 

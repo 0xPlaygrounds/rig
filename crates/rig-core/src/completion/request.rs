@@ -13,7 +13,7 @@ use super::message::{
     AssistantContent, AssistantMessage, CallId, DocumentMediaType, Origin, StopReason, ToolCall,
 };
 use super::options::{
-    CacheRetention, GenerationOptions, OnUnsupported, Reasoning, ServiceTier, Verbosity,
+    CacheMode, CacheRetention, GenerationOptions, OnUnsupported, Reasoning, ServiceTier, Verbosity,
 };
 use super::provider_options::{
     ExtraKey, IntoOpt, MapOptionKey, OptionKey, ProviderOptions, read_extra,
@@ -65,6 +65,21 @@ impl std::fmt::Display for Document {
     }
 }
 
+/// Whether a function tool asks the provider for strict JSON Schema
+/// validation.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Strictness {
+    /// Omit the `strict` field so the provider applies its own schema policy.
+    #[default]
+    ProviderDefault,
+    /// Explicitly send `strict: false`.
+    Off,
+    /// Sanitize the schema for strict mode and send `strict: true`.
+    On,
+}
+
 /// A tool the model may call: its name, description and argument schema,
 /// sent to the model, and what the tool does to the world
 /// ([`ToolAnnotations`]), which stays with the host.
@@ -81,11 +96,20 @@ pub struct ToolDefinition {
     /// the model; written only when something is stated.
     #[serde(default, skip_serializing_if = "ToolAnnotations::is_empty")]
     pub annotations: ToolAnnotations,
+    /// Optional per-tool strictness override for providers with a `strict`
+    /// function flag. `None` defers to the wire's default strictness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<Strictness>,
+    /// Host-only provenance metadata describing where this tool definition
+    /// came from. Never sent to any model provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<serde_json::Value>,
 }
 
 impl ToolDefinition {
     /// A tool the model may call by `name`, with arguments matching the
-    /// JSON Schema `parameters`, and no annotations.
+    /// JSON Schema `parameters`, and no annotations, strictness override, or
+    /// provenance metadata.
     pub fn new(
         name: ToolName,
         description: impl Into<String>,
@@ -96,12 +120,27 @@ impl ToolDefinition {
             description: description.into(),
             parameters,
             annotations: ToolAnnotations::default(),
+            strict: None,
+            provenance: None,
         }
     }
 
     /// The same definition with `annotations`.
     pub fn with_annotations(mut self, annotations: ToolAnnotations) -> Self {
         self.annotations = annotations;
+        self
+    }
+
+    /// The same definition with per-tool strictness `strict`.
+    pub fn with_strict(mut self, strict: Strictness) -> Self {
+        self.strict = Some(strict);
+        self
+    }
+
+    /// The same definition with host-only `provenance` metadata (never sent to
+    /// the model).
+    pub fn with_provenance(mut self, provenance: impl Into<serde_json::Value>) -> Self {
+        self.provenance = Some(provenance.into());
         self
     }
 }
@@ -1270,7 +1309,7 @@ pub struct CompletionRequest {
     pub additional_params: Option<serde_json::Value>,
     /// Optional JSON Schema for structured output. When set, providers that support
     /// native structured outputs will constrain the model's response to match this schema.
-    pub output_schema: Option<schemars::Schema>,
+    pub output_schema: Option<OutputSchema>,
     /// Opt-in for sensitive request, response, and tool-content telemetry.
     /// Defaults to `false` and is excluded from serialization. Enabling it can
     /// expose prompts, context, tool results, and model output in span attributes
@@ -1315,6 +1354,184 @@ pub struct CompletionRequest {
     pub cache_points: Vec<CachePoint>,
 }
 
+/// Structured output schema for a completion request, carrying an optional
+/// explicit wire name and a sanitization switch.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputSchema {
+    /// Explicit wire name for the schema. When `None` (or empty), providers
+    /// fall back to `schema["title"]` and then `"response_schema"`.
+    pub name: Option<String>,
+    /// The JSON Schema constraining the model's answer.
+    pub schema: schemars::Schema,
+    /// Whether providers normalize `schema` for strict mode before sending.
+    /// Defaults to `true`; set to `false` to send `schema` verbatim.
+    pub sanitize: bool,
+}
+
+impl OutputSchema {
+    /// Wrap `schema` with default naming (`title` or `"response_schema"`) and
+    /// sanitization enabled.
+    pub fn new(schema: schemars::Schema) -> Self {
+        Self {
+            name: None,
+            schema,
+            sanitize: true,
+        }
+    }
+
+    /// Wrap `schema` with explicit wire `name` and sanitization enabled.
+    pub fn named(name: impl Into<String>, schema: schemars::Schema) -> Self {
+        Self {
+            name: Some(name.into()),
+            schema,
+            sanitize: true,
+        }
+    }
+
+    /// Set the explicit wire name for this schema.
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Control whether providers sanitize `schema` before sending.
+    pub fn with_sanitize(mut self, sanitize: bool) -> Self {
+        self.sanitize = sanitize;
+        self
+    }
+
+    /// Borrow the underlying JSON Schema value.
+    pub fn as_value(&self) -> &serde_json::Value {
+        self.schema.as_value()
+    }
+
+    /// Clone the underlying JSON Schema as a [`serde_json::Value`].
+    pub fn to_value(&self) -> serde_json::Value {
+        self.schema.as_value().clone()
+    }
+
+    /// The wire name for this schema: [`Self::name`] if non-empty, else
+    /// `schema["title"]`, else `"response_schema"`.
+    pub fn resolved_name(&self) -> String {
+        self.name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                self.schema
+                    .as_object()
+                    .and_then(|object| object.get("title"))
+                    .and_then(|title| title.as_str())
+                    .filter(|title| !title.is_empty())
+            })
+            .unwrap_or("response_schema")
+            .to_owned()
+    }
+}
+
+impl From<schemars::Schema> for OutputSchema {
+    fn from(schema: schemars::Schema) -> Self {
+        Self::new(schema)
+    }
+}
+
+/// Conversion into `Option<OutputSchema>` for [`CompletionRequest::output_schema`].
+pub trait IntoOutputSchema {
+    /// Convert into an optional [`OutputSchema`].
+    fn into_output_schema(self) -> Option<OutputSchema>;
+}
+
+impl IntoOutputSchema for OutputSchema {
+    fn into_output_schema(self) -> Option<OutputSchema> {
+        Some(self)
+    }
+}
+
+impl IntoOutputSchema for schemars::Schema {
+    fn into_output_schema(self) -> Option<OutputSchema> {
+        Some(OutputSchema::new(self))
+    }
+}
+
+impl IntoOutputSchema for Option<OutputSchema> {
+    fn into_output_schema(self) -> Option<OutputSchema> {
+        self
+    }
+}
+
+impl IntoOutputSchema for Option<schemars::Schema> {
+    fn into_output_schema(self) -> Option<OutputSchema> {
+        self.map(OutputSchema::new)
+    }
+}
+
+const OUTPUT_SCHEMA_ENVELOPE: &str = "$rig_output_schema";
+
+#[derive(Serialize, Deserialize)]
+struct OutputSchemaEnvelope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    schema: schemars::Schema,
+    #[serde(default = "default_sanitize_true")]
+    sanitize: bool,
+}
+
+fn default_sanitize_true() -> bool {
+    true
+}
+
+fn is_envelope_collision(schema: &schemars::Schema) -> bool {
+    schema
+        .as_object()
+        .is_some_and(|map| map.len() == 1 && map.contains_key(OUTPUT_SCHEMA_ENVELOPE))
+}
+
+impl Serialize for OutputSchema {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        if self.name.is_none() && self.sanitize && !is_envelope_collision(&self.schema) {
+            return self.schema.serialize(serializer);
+        }
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry(
+            OUTPUT_SCHEMA_ENVELOPE,
+            &OutputSchemaEnvelope {
+                name: self.name.clone(),
+                schema: self.schema.clone(),
+                sanitize: self.sanitize,
+            },
+        )?;
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for OutputSchema {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if let serde_json::Value::Object(ref map) = value
+            && map.len() == 1
+            && let Some(inner) = map.get(OUTPUT_SCHEMA_ENVELOPE)
+        {
+            let env: OutputSchemaEnvelope =
+                serde_json::from_value(inner.clone()).map_err(serde::de::Error::custom)?;
+            return Ok(Self {
+                name: env.name,
+                schema: env.schema,
+                sanitize: env.sanitize,
+            });
+        }
+        let schema: schemars::Schema =
+            serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        Ok(Self::new(schema))
+    }
+}
+
 /// A point in a [`CompletionRequest`] that ends a stable prefix, for
 /// [`CompletionRequest::cache_points`]. Prefixes run in the order a request
 /// is sent: tools, then the system prompt, then the messages.
@@ -1325,6 +1542,10 @@ pub enum CachePoint {
     Tools,
     /// After the system prompt.
     System,
+    /// After the first `n` leading system messages (1-based: `SystemPrefix(1)`
+    /// marks the end of the first system message, before a second changing
+    /// system message).
+    SystemPrefix(usize),
     /// After the first `n` user and assistant messages. System messages
     /// are not counted, wherever they sit; `Messages(0)` is [`Self::System`].
     /// The point names the request's messages as written: adapting them
@@ -1399,17 +1620,11 @@ impl CompletionRequest {
         Ok(())
     }
 
-    /// The output schema's `"title"`, else `"response_schema"`: a name for
-    /// providers that need one beside the JSON Schema (such as OpenAI).
+    /// The output schema's explicit name, else its `"title"`, else
+    /// `"response_schema"`: a name for providers that need one beside the JSON
+    /// Schema (such as OpenAI).
     pub fn output_schema_name(&self) -> Option<String> {
-        self.output_schema.as_ref().map(|schema| {
-            schema
-                .as_object()
-                .and_then(|o| o.get("title"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("response_schema")
-                .to_string()
-        })
+        self.output_schema.as_ref().map(OutputSchema::resolved_name)
     }
 
     /// Returns documents normalized into a message (if any).
@@ -1659,10 +1874,11 @@ impl CompletionRequest {
     }
 
     /// Set, or with `None` clear, a native structured-output schema for
-    /// providers that support one. The returned content is not
+    /// providers that support one. Accepts a [`schemars::Schema`], an
+    /// [`OutputSchema`], or an `Option` of either. The returned content is not
     /// deserialized.
-    pub fn output_schema(mut self, schema: impl Into<Option<schemars::Schema>>) -> Self {
-        self.output_schema = schema.into();
+    pub fn output_schema(mut self, schema: impl IntoOutputSchema) -> Self {
+        self.output_schema = schema.into_output_schema();
         self.warn_if_shadowed("response_format", self.output_schema.is_some());
         self
     }
@@ -1716,6 +1932,15 @@ impl CompletionRequest {
     /// [`Self::options`](method@Self::options) for the order of calls.
     pub fn cache(mut self, cache: CacheRetention) -> Self {
         self.options = std::mem::take(&mut self.options).cache(cache);
+        self
+    }
+
+    /// Set the prompt-cache mode in [`Self::options`](field@Self::options), as
+    /// [`GenerationOptions::cache_mode`](GenerationOptions::cache_mode) does,
+    /// keeping its other fields. See
+    /// [`Self::options`](method@Self::options) for the order of calls.
+    pub fn cache_mode(mut self, mode: CacheMode) -> Self {
+        self.options = std::mem::take(&mut self.options).cache_mode(mode);
         self
     }
 

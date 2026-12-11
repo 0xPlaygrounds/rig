@@ -66,6 +66,12 @@ pub trait Tool: Sized + WasmCompatSend + WasmCompatSync {
         ToolAnnotations::default()
     }
 
+    /// Host-only provenance metadata attached to this tool's definition.
+    /// Never serialized onto model provider requests.
+    fn provenance(&self) -> Option<serde_json::Value> {
+        None
+    }
+
     /// What a call with `args` may read and change, so a host runs the
     /// calls of one reply that touch different things side by side. The
     /// default reads it from the [annotations](Self::annotations): a
@@ -216,6 +222,13 @@ impl DynamicTool {
     /// The same tool, stating what calling it does to the world.
     pub fn with_annotations(mut self, annotations: ToolAnnotations) -> Self {
         self.definition.annotations = annotations;
+        self
+    }
+
+    /// Attach host-only provenance metadata to the tool's definition.
+    /// Never serialized onto model provider requests.
+    pub fn with_provenance(mut self, provenance: serde_json::Value) -> Self {
+        self.definition.provenance = Some(provenance);
         self
     }
 
@@ -401,8 +414,13 @@ pub fn tool_name<T: Tool>() -> ToolName {
     ToolName::new_unchecked(T::NAME)
 }
 
-/// A tool's [`ToolDefinition`] from a typed tool, with its annotations.
+/// A tool's [`ToolDefinition`] from a typed tool, with its annotations and
+/// host-only provenance.
 pub fn tool_definition<T: Tool>(tool: &T) -> ToolDefinition {
-    ToolDefinition::new(tool_name::<T>(), tool.description(), tool.parameters())
-        .with_annotations(tool.annotations())
+    let mut def = ToolDefinition::new(tool_name::<T>(), tool.description(), tool.parameters())
+        .with_annotations(tool.annotations());
+    if let Some(provenance) = tool.provenance() {
+        def = def.with_provenance(provenance);
+    }
+    def
 }

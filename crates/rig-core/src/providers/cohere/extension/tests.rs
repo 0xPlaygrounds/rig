@@ -169,7 +169,7 @@ fn no_field_writes_a_reserved_leaf() {
                 .into(),
             ];
             request.tool_choice = Some(ToolChoice::Required);
-            request.output_schema = Some(schemars::json_schema!({"type": "object"}));
+            request.output_schema = Some(schemars::json_schema!({"type": "object"}).into());
             let (_, body) = if native_api {
                 sent(&native_wire(), request)
             } else {

@@ -706,6 +706,8 @@ fn determinism_probe_request() -> CompletionRequest {
             "required": [first, second],
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     };
 
     // Several metadata keys, because `Document::additional_props` is a

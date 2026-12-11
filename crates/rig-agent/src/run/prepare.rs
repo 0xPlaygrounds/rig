@@ -225,6 +225,8 @@ pub fn prepare_request(
                 .to_string(),
             parameters: schema.as_value().clone(),
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         }));
     }
 

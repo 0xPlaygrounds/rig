@@ -26,8 +26,8 @@ pub use handle::ModelRef;
 pub use history::{Accepts, LaterSystem, Media, Pairing, Place, Replay, ReplayTarget, adapt};
 pub use message::{AssistantContent, AssistantMessage, Message};
 pub use options::{
-    CacheRetention, CheckError, Effort, GenerationOptions, OnUnsupported, Reasoning, ServiceTier,
-    UnsupportedOption, Verbosity,
+    CacheMode, CacheRetention, CheckError, Effort, GenerationOptions, OnUnsupported, Reasoning,
+    ServiceTier, UnsupportedOption, Verbosity,
 };
 pub use prompt::{Section, SystemPrompt};
 pub use provider_options::{

@@ -408,6 +408,8 @@ fn on_responses(
             description: "A tool.".to_owned(),
             parameters: serde_json::json!({"type": "object"}),
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         };
         app.world_mut().spawn(ToolDef(definition.into()));
     }

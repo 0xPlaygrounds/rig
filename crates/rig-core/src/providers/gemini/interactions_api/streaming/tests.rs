@@ -52,6 +52,8 @@ fn replayed(response: &crate::completion::CompletionResponse) -> Vec<serde_json:
                 description: "A tool.".to_owned(),
                 parameters: json!({"type": "object", "properties": {}}),
                 annotations: Default::default(),
+                strict: None,
+                provenance: None,
             })
             .map(Into::into)
             .collect(),

@@ -729,6 +729,9 @@ pub struct OutcomeEvent<'a> {
     pub call_id: Option<&'a CallId>,
     /// Published tool context, carried separately from the outcome.
     pub context: Option<&'a ToolContext>,
+    /// The advertised tool definition, for a tool-call effect served from the
+    /// agent's tool catalog.
+    pub definition: Option<&'a crate::completion::ToolDefinition>,
 }
 
 /// Outcome-boundary action.
@@ -790,6 +793,17 @@ impl<'a> OutcomeEvent<'a> {
     /// The dispatch context the tool answered with, for a tool-call effect.
     pub fn tool_context(&self) -> Option<&'a ToolContext> {
         self.context
+    }
+
+    /// The advertised tool definition, for a tool-call effect.
+    pub fn tool_definition(&self) -> Option<&'a crate::completion::ToolDefinition> {
+        self.definition
+    }
+
+    /// The host-only provenance metadata attached to the tool's definition,
+    /// when present.
+    pub fn tool_provenance(&self) -> Option<&'a serde_json::Value> {
+        self.definition.and_then(|def| def.provenance.as_ref())
     }
 
     /// The completion this outcome carries, for a completion effect.

@@ -545,6 +545,7 @@ fn each_set(
     OptionMap {
         reasoning: each(OptionName::Reasoning),
         cache: each(OptionName::Cache),
+        cache_mode: each(OptionName::CacheMode),
         service_tier: each(OptionName::ServiceTier),
         verbosity: each(OptionName::Verbosity),
         parallel_tool_calls: each(OptionName::ParallelToolCalls),

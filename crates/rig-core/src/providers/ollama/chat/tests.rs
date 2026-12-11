@@ -173,11 +173,11 @@ fn the_output_schema_is_format_once_tools_are_answered() {
     let schema: schemars::Schema =
         serde_json::from_value(json!({"type": "object"})).expect("a schema");
     let mut plain = CompletionRequest::new("hi");
-    plain.output_schema = Some(schema.clone());
+    plain.output_schema = Some(schema.clone().into());
     assert_eq!(body(plain).get("format"), Some(&json!({"type": "object"})));
 
     let mut calling = CompletionRequest::new("hi");
-    calling.output_schema = Some(schema.clone());
+    calling.output_schema = Some(schema.clone().into());
     calling.tools = vec![tool("lookup").into()];
     assert!(body(calling.clone()).get("format").is_none());
 

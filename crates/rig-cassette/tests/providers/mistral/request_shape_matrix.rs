@@ -86,6 +86,8 @@ fn tool_definition() -> rig::completion::ToolDefinition {
             "required": ["x", "y"]
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 

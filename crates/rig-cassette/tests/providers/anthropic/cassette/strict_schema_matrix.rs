@@ -28,6 +28,8 @@ async fn assert_strict_schema_rejected(
             description: "Exercise a schema the strict compiler rejects.".to_string(),
             parameters,
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         });
     let error = model
         .call(request)

@@ -25,6 +25,8 @@ fn tool(tool: &str) -> ToolDefinition {
         description: format!("The {tool} tool"),
         parameters: json!({ "type": "object", "properties": {} }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 
@@ -152,7 +154,8 @@ fn request_fields_have_their_converse_form() {
     request.temperature = Some(0.7);
     request.max_tokens = Some(64);
     request.additional_params = Some(json!({ "top_k": 5 }));
-    request.output_schema = Some(schemars::json_schema!({ "title": "answer", "type": "object" }));
+    request.output_schema =
+        Some(schemars::json_schema!({ "title": "answer", "type": "object" }).into());
     let body = encoded(&Converse::new(NOVA), request, Mode::Unary);
     assert_eq!(
         body["inferenceConfig"],

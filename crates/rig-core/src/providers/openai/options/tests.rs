@@ -1715,3 +1715,97 @@ fn empty_model_override_falls_back_to_wire_model() {
         resp_map.reasoning
     );
 }
+
+/// T4: `CacheRetention::For(Duration)` and `CacheMode` encode
+/// `prompt_cache_options` on GPT-5.6+ Responses and are refused cleanly on
+/// pre-5.6 models.
+#[test]
+fn cache_retention_for_duration_and_cache_mode_on_responses() {
+    use crate::completion::CacheMode;
+    use std::time::Duration;
+
+    let options = GenerationOptions::default;
+    let request = |opts| CompletionRequest::new("hi").max_tokens(16).options(opts);
+
+    let body = on_prepared_responses(
+        "gpt-5.6-luna",
+        request(
+            options()
+                .cache(CacheRetention::For(Duration::from_secs(1800)))
+                .cache_mode(CacheMode::Implicit),
+        ),
+    )
+    .unwrap_or_else(|e| panic!("gpt-5.6-luna 30m implicit: {e}"));
+    assert_eq!(
+        body.get("prompt_cache_options"),
+        Some(&json!({"mode": "implicit", "ttl": "30m"}))
+    );
+
+    let body_secs = on_prepared_responses(
+        "gpt-5.6-luna",
+        request(options().cache(CacheRetention::For(Duration::from_secs(90)))),
+    )
+    .unwrap_or_else(|e| panic!("gpt-5.6-luna 90s: {e}"));
+    assert_eq!(
+        body_secs.get("prompt_cache_options"),
+        Some(&json!({"ttl": "90s"}))
+    );
+
+    let body_hours = on_prepared_responses(
+        "gpt-5.6-luna",
+        request(options().cache(CacheRetention::For(Duration::from_secs(7200)))),
+    )
+    .unwrap_or_else(|e| panic!("gpt-5.6-luna 2h: {e}"));
+    assert_eq!(
+        body_hours.get("prompt_cache_options"),
+        Some(&json!({"ttl": "2h"}))
+    );
+
+    // Explicit conflict: CacheRetention::None with CacheMode::Implicit is refused.
+    assert_eq!(
+        refused(on_prepared_responses(
+            "gpt-5.6-luna",
+            request(
+                options()
+                    .cache(CacheRetention::None)
+                    .cache_mode(CacheMode::Implicit),
+            ),
+        )),
+        Some("cache_mode")
+    );
+
+    let body_explicit = on_prepared_responses(
+        "gpt-5.6-luna",
+        request(options().cache_mode(CacheMode::Explicit)),
+    )
+    .unwrap_or_else(|e| panic!("gpt-5.6-luna explicit: {e}"));
+    assert_eq!(
+        body_explicit.get("prompt_cache_options"),
+        Some(&json!({"mode": "explicit"}))
+    );
+
+    // Zero duration is refused.
+    assert_eq!(
+        refused(on_prepared_responses(
+            "gpt-5.6-luna",
+            request(options().cache(CacheRetention::For(Duration::ZERO))),
+        )),
+        Some("cache")
+    );
+
+    // Pre-5.6 models refuse both custom duration and explicit cache_mode.
+    assert_eq!(
+        refused(on_prepared_responses(
+            "gpt-5.4",
+            request(options().cache(CacheRetention::For(Duration::from_secs(1800)))),
+        )),
+        Some("cache")
+    );
+    assert_eq!(
+        refused(on_prepared_responses(
+            "gpt-5.4",
+            request(options().cache_mode(CacheMode::Implicit)),
+        )),
+        Some("cache_mode")
+    );
+}

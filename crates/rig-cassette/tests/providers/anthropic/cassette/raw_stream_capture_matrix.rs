@@ -81,6 +81,8 @@ fn weather_tool() -> ToolDefinition {
             "required": ["city"]
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 

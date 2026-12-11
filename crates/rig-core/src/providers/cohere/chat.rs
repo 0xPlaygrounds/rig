@@ -473,10 +473,11 @@ impl crate::completion::ReplayTarget for NativeChat {
             }),
             cache: Mapping::of(fields.cache, |cache| match cache {
                 CacheRetention::None => Mapping::Omit("Cohere does not cache prompts"),
-                CacheRetention::Short | CacheRetention::Long => {
+                CacheRetention::Short | CacheRetention::Long | CacheRetention::For(_) => {
                     Mapping::unsupported("Cohere has no prompt cache")
                 }
             }),
+            cache_mode: Mapping::no_cache_mode(fields.cache_mode),
             service_tier: Mapping::of(fields.service_tier, |_| {
                 Mapping::unsupported("Cohere's `priority` is a queue position, not a tier")
             }),

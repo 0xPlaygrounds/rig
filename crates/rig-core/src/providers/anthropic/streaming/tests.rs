@@ -123,6 +123,8 @@ fn test_streaming_tool_build_marks_final_combined_tool() {
             description: "Rig tool".to_string(),
             parameters: json!({"type": "object", "properties": {}}),
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         }])
         .additional_params(json!({
             "tools": [{
@@ -1109,6 +1111,8 @@ fn progress_update_blocks_survive_decoding_and_replay_under_every_display() {
                     description: "Edit a file.".to_owned(),
                     parameters: json!({"type": "object", "properties": {}}),
                     annotations: Default::default(),
+                    strict: None,
+                    provenance: None,
                 }
                 .into(),
             ];

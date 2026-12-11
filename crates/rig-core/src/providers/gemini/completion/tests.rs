@@ -1106,6 +1106,8 @@ fn tool_result_images_reach_gemini_2_in_a_following_user_message() {
                 description: "Take a screenshot".to_owned(),
                 parameters: json!({ "type": "object", "properties": {} }),
                 annotations: Default::default(),
+                strict: None,
+                provenance: None,
             }]);
         request.chat_history = history.into_iter().map(Into::into).collect();
         request
