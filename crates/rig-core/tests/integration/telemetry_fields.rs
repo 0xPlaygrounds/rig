@@ -285,7 +285,8 @@ async fn provider_request_span_records_tiers_tokens_question_count_and_zero_cont
 #[tokio::test]
 async fn retried_attempt_records_response_on_call_span_and_rejects_untrusted_served_tier()
 -> Result<()> {
-    let err_body = Bytes::from_static(br#"{"error":{"message":"overloaded","type":"server_error"}}"#);
+    let err_body =
+        Bytes::from_static(br#"{"error":{"message":"overloaded","type":"server_error"}}"#);
     let ok_body = Bytes::from(
         serde_json::json!({
             "id": "chatcmpl-retry-win",
@@ -319,13 +320,19 @@ async fn retried_attempt_records_response_on_call_span_and_rejects_untrusted_ser
     let subscriber = tracing_subscriber::registry().with(collector.clone());
     let _guard = tracing::subscriber::set_default(subscriber);
 
-    let resp = model.call(CompletionRequest::new("retry span test")).await?;
+    let resp = model
+        .call(CompletionRequest::new("retry span test"))
+        .await?;
     ensure!(resp.text() == "won-on-retry");
 
     let req_spans = collector.spans_named("provider_request");
     ensure!(req_spans.len() == 2, "expected 2 attempts: {req_spans:?}");
-    let first = req_spans.first().ok_or_else(|| anyhow::anyhow!("missing 1"))?;
-    let second = req_spans.get(1).ok_or_else(|| anyhow::anyhow!("missing 2"))?;
+    let first = req_spans
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("missing 1"))?;
+    let second = req_spans
+        .get(1)
+        .ok_or_else(|| anyhow::anyhow!("missing 2"))?;
     ensure!(first.fields.get("attempt").map(String::as_str) == Some("1"));
     ensure!(first.fields.get("outcome").map(String::as_str) == Some("overloaded"));
     ensure!(second.fields.get("attempt").map(String::as_str) == Some("2"));

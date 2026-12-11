@@ -93,7 +93,9 @@ impl CompactRetryAfter {
         match raw {
             0 => None,
             Self::SENTINEL => Some(crate::driver::LONGEST_TIMER),
-            v => Some(std::time::Duration::from_millis(u64::from(v.saturating_sub(1)))),
+            v => Some(std::time::Duration::from_millis(u64::from(
+                v.saturating_sub(1),
+            ))),
         }
     }
 }

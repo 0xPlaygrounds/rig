@@ -1221,10 +1221,7 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
             }
             // Spurious or sliced timer wake before `deadline_at`: re-arm.
             self.deadline_timer = Some(self.clock.0.sleep_until(deadline_at));
-            let _ = self
-                .deadline_timer
-                .as_mut()
-                .map(|t| t.as_mut().poll(cx));
+            let _ = self.deadline_timer.as_mut().map(|t| t.as_mut().poll(cx));
         }
         None
     }

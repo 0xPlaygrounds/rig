@@ -421,7 +421,11 @@ async fn observed_websocket_tracks_frames_clean_close_and_unexpected_eof() {
             .iter()
             .any(|e| matches!(e, Event::Interrupted { .. }))
     );
-    assert!(!abnormal.iter().any(|e| matches!(e, Event::Completed { .. })));
+    assert!(
+        !abnormal
+            .iter()
+            .any(|e| matches!(e, Event::Completed { .. }))
+    );
 
     // Unexpected EOF without Close frame records Interrupted.
     let obs_eof = Arc::new(MemoryObserver::default());

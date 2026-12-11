@@ -251,8 +251,9 @@ async fn unary_and_streamed_replies_enforce_max_response_bytes_incrementally() -
         fn send(
             &self,
             _req: Request<RequestBody>,
-        ) -> impl std::future::Future<Output = rig_core::http_client::Result<Response<BoxedStream>>>
-        + Send
+        ) -> impl std::future::Future<
+            Output = rig_core::http_client::Result<Response<BoxedStream>>,
+        > + Send
         + 'static {
             async move {
                 let payload = Bytes::from(vec![b'e'; 4096]);

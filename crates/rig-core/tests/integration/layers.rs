@@ -653,8 +653,9 @@ async fn unary_fold_failure_lets_hedge_win_and_retry_after_survives_scrubbing() 
         fn send(
             &self,
             _req: Request<RequestBody>,
-        ) -> impl std::future::Future<Output = rig_core::http_client::Result<Response<BoxedStream>>>
-        + Send
+        ) -> impl std::future::Future<
+            Output = rig_core::http_client::Result<Response<BoxedStream>>,
+        > + Send
         + 'static {
             let retry_after = self.retry_after;
             let seen_at = Arc::clone(&self.seen_at);
@@ -760,8 +761,9 @@ async fn post_commit_deadline_preserves_delivered_partial_state() -> Result<()> 
         fn send(
             &self,
             _req: Request<RequestBody>,
-        ) -> impl std::future::Future<Output = rig_core::http_client::Result<Response<BoxedStream>>>
-        + Send
+        ) -> impl std::future::Future<
+            Output = rig_core::http_client::Result<Response<BoxedStream>>,
+        > + Send
         + 'static {
             async move {
                 let first = Bytes::from(format!(

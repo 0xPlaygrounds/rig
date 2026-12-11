@@ -137,11 +137,8 @@ impl HttpExchange {
                     out
                 }
             };
-            let error = http_client::Error::non_success_with_details(
-                parts.status,
-                parts.headers,
-                text,
-            );
+            let error =
+                http_client::Error::non_success_with_details(parts.status, parts.headers, text);
             let error = self.classify_http_error(error, request_id);
             return self.failed(error, None);
         } else {
