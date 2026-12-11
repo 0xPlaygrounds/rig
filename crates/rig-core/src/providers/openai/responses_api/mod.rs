@@ -22,16 +22,12 @@ use crate::message::{
     AssistantContent, DocumentContent, DocumentData, DocumentMediaType, DocumentSourceKind,
     Message, MimeType, ToolResultContent, UserContent,
 };
-use crate::providers::internal::json_stream::{
-    DataUrl, JsonArrayWriter, MediaUrl, estimate_history_json_bytes,
-};
 use crate::providers::internal::object;
 use crate::providers::internal::wire_ids::WireIds;
 use crate::wire::Mode;
 use crate::{completion, message};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, json};
-use std::borrow::Cow;
 use std::sync::Arc;
 
 pub mod streaming;
@@ -128,525 +124,6 @@ struct Custom {
     tools: std::collections::HashSet<String>,
     /// Whether each call id the request sends is a custom call.
     calls: std::collections::HashMap<String, bool>,
-}
-
-/// Zero-copy streaming version of [`input`] combined with system-instruction
-/// lifting, used whenever no per-item cache breakpoints need post-hoc mutation.
-fn input_json(
-    history: &[Arc<Message>],
-    target: &wire::Responses,
-    model: &str,
-    custom: &mut Custom,
-    stateless: bool,
-    caller: &[Value],
-) -> Result<(Vec<u8>, Vec<String>), EncodeError> {
-    #[derive(Serialize)]
-    struct InputText<'a> {
-        text: Cow<'a, str>,
-        #[serde(rename = "type")]
-        kind: &'static str,
-    }
-    #[derive(Serialize)]
-    #[serde(untagged)]
-    enum InputImage<'a> {
-        Url {
-            detail: message::ImageDetail,
-            image_url: MediaUrl<'a>,
-            #[serde(rename = "type")]
-            kind: &'static str,
-        },
-        FileId {
-            detail: message::ImageDetail,
-            file_id: &'a str,
-            #[serde(rename = "type")]
-            kind: &'static str,
-        },
-    }
-    #[derive(Serialize)]
-    #[serde(untagged)]
-    enum InputFile<'a> {
-        FileId {
-            file_id: &'a str,
-            #[serde(rename = "type")]
-            kind: &'static str,
-        },
-        Url {
-            file_url: &'a str,
-            #[serde(rename = "type")]
-            kind: &'static str,
-        },
-        Base64Pdf {
-            file_data: DataUrl<'a>,
-            filename: &'static str,
-            #[serde(rename = "type")]
-            kind: &'static str,
-        },
-    }
-    #[derive(Serialize)]
-    #[serde(untagged)]
-    enum UserPartItem<'a> {
-        Text(InputText<'a>),
-        File(InputFile<'a>),
-    }
-    #[derive(Serialize)]
-    struct SinglePartMsg<P: Serialize> {
-        content: [P; 1],
-        role: &'static str,
-        #[serde(rename = "type")]
-        kind: &'static str,
-    }
-    #[derive(Serialize)]
-    #[serde(untagged)]
-    enum OutputPart<'a> {
-        Text(InputText<'a>),
-        Image(InputImage<'a>),
-    }
-    #[derive(Serialize)]
-    #[serde(untagged)]
-    enum OutputPayload<'a> {
-        Text(Cow<'a, str>),
-        Parts(Vec<OutputPart<'a>>),
-    }
-    #[derive(Serialize)]
-    struct FunctionCallOutput<'a> {
-        call_id: Cow<'a, str>,
-        output: OutputPayload<'a>,
-        status: &'static str,
-        #[serde(rename = "type")]
-        kind: &'static str,
-    }
-    #[derive(Serialize)]
-    struct CustomCallOutput<'a> {
-        call_id: Cow<'a, str>,
-        output: OutputPayload<'a>,
-        #[serde(rename = "type")]
-        kind: &'static str,
-    }
-    #[derive(Serialize)]
-    struct OutputText<'a> {
-        annotations: [(); 0],
-        text: &'a str,
-        #[serde(rename = "type")]
-        kind: &'static str,
-    }
-    #[derive(Serialize)]
-    struct AssistantTextItem<'a> {
-        content: [OutputText<'a>; 1],
-        id: Cow<'a, str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        phase: Option<&'a str>,
-        role: &'static str,
-        status: &'static str,
-        #[serde(rename = "type")]
-        kind: &'static str,
-    }
-    #[derive(Serialize)]
-    struct FunctionCallItem<'a> {
-        arguments: String,
-        call_id: Cow<'a, str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        id: Option<&'a str>,
-        name: &'a str,
-        #[serde(rename = "type")]
-        kind: &'static str,
-    }
-    #[derive(Serialize)]
-    struct CustomCallItem<'a> {
-        call_id: Cow<'a, str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        id: Option<&'a str>,
-        input: Cow<'a, str>,
-        name: &'a str,
-        #[serde(rename = "type")]
-        kind: &'static str,
-    }
-    #[derive(Serialize)]
-    struct SummaryText<'a> {
-        text: &'a str,
-        #[serde(rename = "type")]
-        kind: &'static str,
-    }
-    #[derive(Serialize)]
-    struct ReasoningItem<'a> {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        encrypted_content: Option<&'a Value>,
-        id: &'a str,
-        summary: &'a [SummaryText<'a>],
-        #[serde(rename = "type")]
-        kind: &'static str,
-    }
-
-    fn borrowed_image(image: &message::Image) -> Option<InputImage<'_>> {
-        let detail = image.detail.clone().unwrap_or_default();
-        match &image.data {
-            DocumentSourceKind::Base64(data) => Some(InputImage::Url {
-                kind: "input_image",
-                detail,
-                image_url: MediaUrl::Data {
-                    mime: image.media_type.as_ref()?.to_mime_type(),
-                    data: data.as_str(),
-                },
-            }),
-            DocumentSourceKind::Url(url) => Some(InputImage::Url {
-                kind: "input_image",
-                detail,
-                image_url: MediaUrl::Url(url.as_str()),
-            }),
-            DocumentSourceKind::FileId(file_id) => Some(InputImage::FileId {
-                kind: "input_image",
-                detail,
-                file_id: file_id.as_str(),
-            }),
-            _ => None,
-        }
-    }
-
-    fn borrowed_document(document: &DocumentContent) -> Option<UserPartItem<'_>> {
-        let source = match &document.data {
-            DocumentData::Text(text) => {
-                return Some(UserPartItem::Text(InputText {
-                    kind: "input_text",
-                    text: Cow::Borrowed(text.as_str()),
-                }));
-            }
-            DocumentData::File(source) => source,
-        };
-        Some(UserPartItem::File(match source {
-            DocumentSourceKind::FileId(file_id) => InputFile::FileId {
-                kind: "input_file",
-                file_id: file_id.as_str(),
-            },
-            DocumentSourceKind::Url(url) => InputFile::Url {
-                kind: "input_file",
-                file_url: url.as_str(),
-            },
-            DocumentSourceKind::Base64(data)
-                if document.media_type == Some(DocumentMediaType::PDF) =>
-            {
-                InputFile::Base64Pdf {
-                    kind: "input_file",
-                    file_data: DataUrl {
-                        mime: "application/pdf",
-                        data: data.as_str(),
-                    },
-                    filename: "document.pdf",
-                }
-            }
-            _ => return None,
-        }))
-    }
-
-    let ids = WireIds::for_target(history, target, model);
-    let system_role = target.provider.dialect.quirks.responses.system_role;
-    let leading_sys = match target.system_instructions {
-        SystemInstructionsPlacement::Instructions => history
-            .iter()
-            .take_while(|message| matches!(&***message, Message::System { .. }))
-            .count(),
-        _ => 0,
-    };
-
-    let mut out = JsonArrayWriter::with_capacity(estimate_history_json_bytes(history));
-    for item in caller {
-        out.push(item)?;
-    }
-
-    let mut lifted: Vec<String> = Vec::new();
-    let skip_leading = leading_sys > 0
-        && matches!(
-            target.system_instructions,
-            SystemInstructionsPlacement::Instructions
-        );
-    for (position, message) in history.iter().enumerate() {
-        if skip_leading && position < leading_sys {
-            if let Message::System { content } = &**message {
-                lifted.push(content.clone());
-            }
-            continue;
-        }
-        match &**message {
-            Message::System { content } => {
-                if matches!(
-                    target.system_instructions,
-                    SystemInstructionsPlacement::AllInstructions
-                ) {
-                    lifted.push(content.clone());
-                } else {
-                    out.push(&SinglePartMsg {
-                        kind: "message",
-                        role: system_role,
-                        content: [InputText {
-                            kind: "input_text",
-                            text: Cow::Borrowed(content.as_str()),
-                        }],
-                    })?;
-                }
-            }
-            Message::User { content } => {
-                for part in content {
-                    match part {
-                        UserContent::Text(text) if text.text.trim().is_empty() => continue,
-                        UserContent::Text(text) => {
-                            out.push(&SinglePartMsg {
-                                kind: "message",
-                                role: "user",
-                                content: [InputText {
-                                    kind: "input_text",
-                                    text: Cow::Borrowed(text.text.as_str()),
-                                }],
-                            })?;
-                        }
-                        UserContent::ToolResult(result) => {
-                            let call_id = ids.spell_cow(&result.call);
-                            let output = match result.content.as_slice() {
-                                [ToolResultContent::Text(text)] => {
-                                    OutputPayload::Text(Cow::Borrowed(text.text.as_str()))
-                                }
-                                [ToolResultContent::Json { value }] => {
-                                    OutputPayload::Text(Cow::Owned(value.to_string()))
-                                }
-                                _ => {
-                                    let mut parts = Vec::with_capacity(result.content.len());
-                                    for item in &result.content {
-                                        parts.push(match item {
-                                            ToolResultContent::Text(text) => {
-                                                OutputPart::Text(InputText {
-                                                    kind: "input_text",
-                                                    text: Cow::Borrowed(text.text.as_str()),
-                                                })
-                                            }
-                                            ToolResultContent::Json { value } => {
-                                                OutputPart::Text(InputText {
-                                                    kind: "input_text",
-                                                    text: Cow::Owned(value.to_string()),
-                                                })
-                                            }
-                                            ToolResultContent::Image(image) => OutputPart::Image(
-                                                borrowed_image(image).ok_or_else(|| {
-                                                    unsendable("tool-result image")
-                                                })?,
-                                            ),
-                                        });
-                                    }
-                                    OutputPayload::Parts(parts)
-                                }
-                            };
-                            let is_custom = custom
-                                .calls
-                                .get(call_id.as_ref())
-                                .copied()
-                                .unwrap_or_else(|| custom.tools.contains(result.name.as_str()));
-                            if is_custom {
-                                out.push(&CustomCallOutput {
-                                    kind: "custom_tool_call_output",
-                                    call_id,
-                                    output,
-                                })?;
-                            } else {
-                                out.push(&FunctionCallOutput {
-                                    kind: "function_call_output",
-                                    call_id,
-                                    output,
-                                    status: "completed",
-                                })?;
-                            }
-                        }
-                        UserContent::Image(image) => {
-                            let part = borrowed_image(image).ok_or_else(|| unsendable("image"))?;
-                            out.push(&SinglePartMsg {
-                                kind: "message",
-                                role: "user",
-                                content: [part],
-                            })?;
-                        }
-                        UserContent::Document(document) => {
-                            let part = borrowed_document(document)
-                                .ok_or_else(|| unsendable("document"))?;
-                            out.push(&SinglePartMsg {
-                                kind: "message",
-                                role: "user",
-                                content: [part],
-                            })?;
-                        }
-                        UserContent::Audio(_) => return Err(unsendable("audio")),
-                        UserContent::Video(_) => return Err(unsendable("video")),
-                    }
-                }
-            }
-            Message::Assistant(turn) => {
-                let mut texts = 0usize;
-                let mut unpaired = false;
-                for block in &turn.content {
-                    let mut replay = block.replay(target, &ids);
-                    if unpaired && !matches!(block, AssistantContent::Reasoning(_)) {
-                        unpaired = false;
-                        replay = Replay::Rebuild;
-                    }
-                    let ciphertext = |item: &Map<String, Value>| {
-                        item.get("encrypted_content")
-                            .and_then(Value::as_str)
-                            .is_some_and(|cipher| !cipher.is_empty())
-                    };
-                    let unresolvable = stateless
-                        && target
-                            .provider
-                            .dialect
-                            .quirks
-                            .responses
-                            .reasoning_ciphertext
-                        && matches!(block, AssistantContent::Reasoning(_))
-                        && match &replay {
-                            Replay::Item(item) => !item.as_object().is_some_and(ciphertext),
-                            Replay::Identity(identity) => !ciphertext(identity),
-                            Replay::Rebuild => false,
-                        };
-                    if unresolvable {
-                        unpaired = true;
-                        continue;
-                    }
-                    let identity = match replay {
-                        Replay::Item(item) => {
-                            if let Some(call_id) = item.str("call_id") {
-                                let kind = item.str("type");
-                                if matches!(kind, Some("custom_tool_call" | "function_call")) {
-                                    let is_custom = kind == Some("custom_tool_call");
-                                    if is_custom || !custom.tools.is_empty() {
-                                        custom.calls.insert(call_id.to_owned(), is_custom);
-                                    }
-                                }
-                            }
-                            out.push(item.as_ref())?;
-                            continue;
-                        }
-                        Replay::Identity(identity) => identity,
-                        Replay::Rebuild => Map::new(),
-                    };
-                    let id = |prefix: &str| {
-                        identity
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .filter(|id| !id.is_empty() && id.starts_with(prefix) && id.len() <= 64)
-                    };
-                    match block {
-                        AssistantContent::Text(text) => {
-                            let item_id = match id("") {
-                                Some(existing) => Cow::Borrowed(existing),
-                                None => Cow::Owned(match texts {
-                                    0 => format!("msg_rig_{position}"),
-                                    n => format!("msg_rig_{position}_{n}"),
-                                }),
-                            };
-                            texts += 1;
-                            out.push(&AssistantTextItem {
-                                kind: "message",
-                                role: "assistant",
-                                content: [OutputText {
-                                    kind: "output_text",
-                                    text: text.text.as_str(),
-                                    annotations: [],
-                                }],
-                                status: "completed",
-                                id: item_id,
-                                phase: identity.get("phase").and_then(Value::as_str),
-                            })?;
-                        }
-                        AssistantContent::ToolCall(call) => {
-                            let call_id = ids.spell_cow(&call.id);
-                            let name = call.function.name.as_str();
-                            let kind = identity.get("type").and_then(Value::as_str);
-                            let arguments = || {
-                                serde_json::to_string(&call.function.arguments).unwrap_or_default()
-                            };
-                            if kind == Some("custom_tool_call")
-                                || (kind.is_none() && custom.tools.contains(name))
-                            {
-                                custom.calls.insert(call_id.to_string(), true);
-                                let input = match call
-                                    .function
-                                    .arguments
-                                    .get("input")
-                                    .and_then(Value::as_str)
-                                {
-                                    Some(s) => Cow::Borrowed(s),
-                                    None => Cow::Owned(arguments()),
-                                };
-                                out.push(&CustomCallItem {
-                                    kind: "custom_tool_call",
-                                    call_id,
-                                    name,
-                                    input,
-                                    id: id("ctc_"),
-                                })?;
-                            } else {
-                                if !custom.tools.is_empty() {
-                                    custom.calls.insert(call_id.to_string(), false);
-                                }
-                                out.push(&FunctionCallItem {
-                                    kind: "function_call",
-                                    call_id,
-                                    name,
-                                    arguments: arguments(),
-                                    id: id("fc_"),
-                                })?;
-                            }
-                        }
-                        AssistantContent::Reasoning(reasoning) => {
-                            let Some(rs) = id("") else {
-                                continue;
-                            };
-                            let single;
-                            let summary: &[SummaryText<'_>] = if reasoning.text.is_empty() {
-                                &[]
-                            } else {
-                                single = [SummaryText {
-                                    kind: "summary_text",
-                                    text: reasoning.text.as_str(),
-                                }];
-                                &single
-                            };
-                            out.push(&ReasoningItem {
-                                kind: "reasoning",
-                                id: rs,
-                                summary,
-                                encrypted_content: identity.get("encrypted_content"),
-                            })?;
-                        }
-                        AssistantContent::Opaque(opaque) if opaque.replay => {
-                            out.push(&opaque.item)?;
-                        }
-                        AssistantContent::Opaque(_) => {}
-                        AssistantContent::Image(_) => return Err(unsendable("assistant image")),
-                    }
-                }
-            }
-        }
-    }
-
-    // In `Instructions` mode, if lifting the leading system messages left no
-    // items at all, keep them in `input` instead of lifting them.
-    if out.is_empty() && skip_leading {
-        for content in lifted.drain(..) {
-            out.push(&SinglePartMsg {
-                kind: "message",
-                role: system_role,
-                content: [InputText {
-                    kind: "input_text",
-                    text: Cow::Borrowed(content.as_str()),
-                }],
-            })?;
-        }
-    }
-
-    if out.is_empty() {
-        return Err(EncodeError::request(if lifted.is_empty() {
-            "OpenAI Responses request input must contain at least one item"
-        } else {
-            "OpenAI Responses request input must contain at least one non-system item \
-             (system messages were lifted into the top-level `instructions` field)"
-        }));
-    }
-
-    Ok((out.finish(), lifted))
 }
 
 /// The input items of `history` for `target`, which addresses `model`. A
@@ -1046,72 +523,57 @@ impl wire::Responses {
                     .insert(call_id.to_owned(), kind == "custom_tool_call");
             }
         }
-        let marks_points = self.marks_cache_points(&model)
-            && layers.cache() != Some(CacheRetention::None)
-            && !request.cache_points.is_empty();
-        let (input_value, lifted) = if !marks_points {
-            let (bytes, lifted) = input_json(
-                &request.chat_history,
-                self,
-                &model,
-                &mut custom,
-                stateless,
-                &caller,
-            )?;
-            layers.set_raw("input", bytes);
-            (None, lifted)
-        } else {
-            let (items, layout) =
-                input(&request.chat_history, self, &model, &mut custom, stateless)?;
+        let (items, layout) = input(&request.chat_history, self, &model, &mut custom, stateless)?;
 
-            let system = |item: &Value| {
-                (item.str("role") == Some(self.provider.dialect.quirks.responses.system_role)).then(
-                    || {
-                        item.at("/content/0/text")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned()
-                    },
-                )
-            };
-            let lift: Vec<bool> = match self.system_instructions {
-                // The leading run of system messages, unless it is the whole
-                // request, which then keeps them in `input` so it is not empty.
-                SystemInstructionsPlacement::Instructions => {
-                    let leading = items
-                        .iter()
-                        .take_while(|item| system(item).is_some())
-                        .count();
-                    let leading = if leading < items.len() || !caller.is_empty() {
-                        leading
-                    } else {
-                        0
-                    };
-                    (0..items.len()).map(|at| at < leading).collect()
-                }
-                SystemInstructionsPlacement::AllInstructions => {
-                    items.iter().map(|item| system(item).is_some()).collect()
-                }
-                SystemInstructionsPlacement::InputSystemMessages => vec![false; items.len()],
-            };
-            let mut lifted = Vec::new();
-            let mut sent = caller;
-            let offset = sent.len();
-            for (item, lift) in items.into_iter().zip(&lift) {
-                if *lift {
-                    lifted.extend(system(&item));
+        let system = |item: &Value| {
+            (item.str("role") == Some(self.provider.dialect.quirks.responses.system_role)).then(
+                || {
+                    item.at("/content/0/text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned()
+                },
+            )
+        };
+        let lift: Vec<bool> = match self.system_instructions {
+            // The leading run of system messages, unless it is the whole
+            // request, which then keeps them in `input` so it is not empty.
+            SystemInstructionsPlacement::Instructions => {
+                let leading = items
+                    .iter()
+                    .take_while(|item| system(item).is_some())
+                    .count();
+                let leading = if leading < items.len() || !caller.is_empty() {
+                    leading
                 } else {
-                    sent.push(item);
-                }
+                    0
+                };
+                (0..items.len()).map(|at| at < leading).collect()
             }
-            if sent.is_empty() {
-                return Err(EncodeError::request(if lifted.is_empty() {
-                    "OpenAI Responses request input must contain at least one item"
-                } else {
-                    "OpenAI Responses request input must contain at least one non-system item \
+            SystemInstructionsPlacement::AllInstructions => {
+                items.iter().map(|item| system(item).is_some()).collect()
+            }
+            SystemInstructionsPlacement::InputSystemMessages => vec![false; items.len()],
+        };
+        let mut lifted = Vec::new();
+        let mut sent = caller;
+        let offset = sent.len();
+        for (item, lift) in items.into_iter().zip(&lift) {
+            if *lift {
+                lifted.extend(system(&item));
+            } else {
+                sent.push(item);
+            }
+        }
+        if sent.is_empty() {
+            return Err(EncodeError::request(if lifted.is_empty() {
+                "OpenAI Responses request input must contain at least one item"
+            } else {
+                "OpenAI Responses request input must contain at least one non-system item \
              (system messages were lifted into the top-level `instructions` field)"
-                }));
-            }
+            }));
+        }
+        if self.marks_cache_points(&model) && layers.cache() != Some(CacheRetention::None) {
             // An item count of the request's own encoding, as one of `sent`.
             let at =
                 |count: usize| offset + lift.iter().take(count).filter(|lifted| !**lifted).count();
@@ -1121,8 +583,7 @@ impl wire::Responses {
                 .filter_map(|point| layout.boundary(*point))
                 .map(at);
             mark_cache_points(&mut sent, offset, points);
-            (Some(Value::Array(sent)), lifted)
-        };
+        }
         let lifted: Vec<&str> = lifted
             .iter()
             .map(|text| text.trim())
@@ -1149,7 +610,7 @@ impl wire::Responses {
         Ok(crate::providers::internal::set_fields([
             ("model", Some(Value::String(model))),
             ("store", store),
-            ("input", input_value),
+            ("input", Some(Value::Array(sent))),
             ("instructions", instructions.map(Value::from)),
             (
                 "max_output_tokens",

@@ -5,7 +5,6 @@
 //! [`check`] reports every refused option before a wire encodes.
 
 use std::borrow::Cow;
-use std::sync::OnceLock;
 
 use serde::de::DeserializeOwned;
 use serde::ser::SerializeMap;
@@ -21,108 +20,26 @@ use crate::json_utils::{deep_merge, remove_preserving_order};
 use crate::providers::openai::wire::BodyRewrite;
 use crate::wire::Body;
 
-/// A pre-serialized top-level JSON field whose bytes are spliced verbatim into
-/// [`FinalBody::into_body`] and parsed into a [`Value`] only on demand (e.g.
-/// when a caller inspects it through [`FinalBody::get`]).
-struct RawSlot {
-    key: &'static str,
-    bytes: Vec<u8>,
-    parsed: OnceLock<Value>,
-}
-
-impl RawSlot {
-    fn new(key: &'static str, bytes: Vec<u8>) -> Self {
-        Self {
-            key,
-            bytes,
-            parsed: OnceLock::new(),
-        }
-    }
-
-    fn value(&self) -> &Value {
-        self.parsed
-            .get_or_init(|| serde_json::from_slice(&self.bytes).unwrap_or(Value::Null))
-    }
-}
-
-impl Clone for RawSlot {
-    fn clone(&self) -> Self {
-        let parsed = OnceLock::new();
-        if let Some(value) = self.parsed.get() {
-            let _ = parsed.set(value.clone());
-        }
-        Self {
-            key: self.key,
-            bytes: self.bytes.clone(),
-            parsed,
-        }
-    }
-}
-
-impl std::fmt::Debug for RawSlot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RawSlot")
-            .field("key", &self.key)
-            .field("value", self.value())
-            .finish()
-    }
-}
-
 /// The merged request body. Only [`request_params`] builds one.
 /// Serialization writes fields named by [`Rewrite::MoveLast`] after the
 /// other fields, in rewrite order.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FinalBody {
     fields: Map<String, Value>,
-    raw: Vec<RawSlot>,
     last: Vec<&'static str>,
-}
-
-impl PartialEq for FinalBody {
-    fn eq(&self, other: &Self) -> bool {
-        if self.last != other.last
-            || self.fields.len() + self.raw.len() != other.fields.len() + other.raw.len()
-        {
-            return false;
-        }
-        for (key, value) in &self.fields {
-            if other.get(key) != Some(value) {
-                return false;
-            }
-        }
-        for entry in &self.raw {
-            if let Some(other_raw) = other.raw.iter().find(|item| item.key == entry.key) {
-                if entry.bytes == other_raw.bytes || entry.value() == other_raw.value() {
-                    continue;
-                }
-                return false;
-            }
-            if other.fields.get(entry.key) != Some(entry.value()) {
-                return false;
-            }
-        }
-        true
-    }
 }
 
 impl Serialize for FinalBody {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(self.fields.len() + self.raw.len()))?;
+        let mut map = serializer.serialize_map(Some(self.fields.len()))?;
         for (key, value) in &self.fields {
             if !self.last.contains(&key.as_str()) {
                 map.serialize_entry(key, value)?;
             }
         }
-        for entry in &self.raw {
-            if !self.last.contains(&entry.key) {
-                map.serialize_entry(entry.key, entry.value())?;
-            }
-        }
         for key in &self.last {
             if let Some(value) = self.fields.get(*key) {
                 map.serialize_entry(key, value)?;
-            } else if let Some(entry) = self.raw.iter().find(|entry| entry.key == *key) {
-                map.serialize_entry(entry.key, entry.value())?;
             }
         }
         map.end()
@@ -132,31 +49,21 @@ impl Serialize for FinalBody {
 impl FinalBody {
     /// Whether the body has no key.
     pub fn is_empty(&self) -> bool {
-        self.fields.is_empty() && self.raw.is_empty()
+        self.fields.is_empty()
     }
 
     /// The top-level value of `key`.
     pub fn get(&self, key: &str) -> Option<&Value> {
-        if let Some(value) = self.fields.get(key) {
-            return Some(value);
-        }
-        self.raw
-            .iter()
-            .find(|entry| entry.key == key)
-            .map(RawSlot::value)
-    }
-
-    /// Whether `key` is stored as a pre-serialized raw JSON field.
-    pub(crate) fn has_raw(&self, key: &str) -> bool {
-        self.raw.iter().any(|entry| entry.key == key)
+        self.fields.get(key)
     }
 
     /// The value at the JSON pointer `pointer`.
     pub fn pointer(&self, pointer: &str) -> Option<&Value> {
         let path = pointer.strip_prefix('/')?;
         let (head, rest) = path.split_once('/').unwrap_or((path, ""));
-        let key = head.replace("~1", "/").replace("~0", "~");
-        let value = self.get(&key)?;
+        let value = self
+            .fields
+            .get(&head.replace("~1", "/").replace("~0", "~"))?;
         if rest.is_empty() {
             Some(value)
         } else {
@@ -166,139 +73,11 @@ impl FinalBody {
 
     /// The request bytes of an HTTP completion wire: the body as compact
     /// JSON.
-    pub fn into_body(mut self) -> Body {
-        if self.raw.is_empty() {
-            let mut bytes = Vec::with_capacity(512);
-            // JSON values and string keys serialize infallibly into a byte vector.
-            let _ = serde_json::to_writer(&mut bytes, &self);
-            return Body::Bytes(bytes);
-        }
-        let write_field = |out: &mut Vec<u8>, first: &mut bool, key: &str, value: &Value| {
-            if !*first {
-                out.push(b',');
-            }
-            *first = false;
-            let _ = serde_json::to_writer(&mut *out, key);
-            out.push(b':');
-            let _ = serde_json::to_writer(&mut *out, value);
-        };
-        // Fast path for the common single pre-serialized field (messages,
-        // contents, or input): splice the small JSON envelope directly around
-        // the already-allocated byte buffer to avoid a second multi-MB
-        // allocation and copy.
-        if self.raw.len() == 1
-            && let Some(mut entry) = self.raw.pop()
-        {
-            let is_last = self.last.contains(&entry.key);
-            let mut prefix = Vec::with_capacity(4096);
-            let mut suffix = Vec::with_capacity(1024);
-            prefix.push(b'{');
-            let mut first = true;
-            let mut saw_raw = false;
-            for (key, value) in &self.fields {
-                if self.last.contains(&key.as_str()) {
-                    continue;
-                }
-                if !is_last && !saw_raw && entry.key < key.as_str() {
-                    if !first {
-                        prefix.push(b',');
-                    }
-                    first = false;
-                    let _ = serde_json::to_writer(&mut prefix, entry.key);
-                    prefix.push(b':');
-                    saw_raw = true;
-                }
-                let target = if saw_raw { &mut suffix } else { &mut prefix };
-                write_field(target, &mut first, key, value);
-            }
-            if !is_last && !saw_raw {
-                if !first {
-                    prefix.push(b',');
-                }
-                first = false;
-                let _ = serde_json::to_writer(&mut prefix, entry.key);
-                prefix.push(b':');
-                saw_raw = true;
-            }
-            for key in &self.last {
-                if *key == entry.key {
-                    if !first {
-                        prefix.push(b',');
-                    }
-                    first = false;
-                    let _ = serde_json::to_writer(&mut prefix, entry.key);
-                    prefix.push(b':');
-                    saw_raw = true;
-                } else if let Some(value) = self.fields.get(*key) {
-                    let target = if saw_raw { &mut suffix } else { &mut prefix };
-                    write_field(target, &mut first, key, value);
-                }
-            }
-            suffix.push(b'}');
-            let raw_len = entry.bytes.len();
-            let prefix_len = prefix.len();
-            entry.bytes.reserve(prefix_len + suffix.len());
-            entry.bytes.resize(raw_len + prefix_len, 0);
-            entry.bytes.copy_within(0..raw_len, prefix_len);
-            if let Some(head) = entry.bytes.get_mut(..prefix_len) {
-                head.copy_from_slice(&prefix);
-            }
-            entry.bytes.extend_from_slice(&suffix);
-            return Body::Bytes(entry.bytes);
-        }
-        let raw_bytes: usize = self
-            .raw
-            .iter()
-            .map(|entry| entry.bytes.len() + entry.key.len() + 4)
-            .sum();
-        let mut out = Vec::with_capacity(raw_bytes.saturating_add(4096));
-        out.push(b'{');
-        let mut first = true;
-        let write_raw = |out: &mut Vec<u8>, first: &mut bool, entry: &RawSlot| {
-            if !*first {
-                out.push(b',');
-            }
-            *first = false;
-            let _ = serde_json::to_writer(&mut *out, entry.key);
-            out.push(b':');
-            out.extend_from_slice(&entry.bytes);
-        };
-        // Emit non-`last` entries from `fields` and `raw` merged in key order
-        // so the output matches `BTreeMap` serialization byte-for-byte.
-        let mut raw_pending: Vec<&RawSlot> = self
-            .raw
-            .iter()
-            .filter(|entry| !self.last.contains(&entry.key))
-            .collect();
-        raw_pending.sort_unstable_by_key(|entry| entry.key);
-        let mut raw_idx = 0usize;
-        for (key, value) in &self.fields {
-            if self.last.contains(&key.as_str()) {
-                continue;
-            }
-            while let Some(&entry) = raw_pending.get(raw_idx) {
-                if entry.key < key.as_str() {
-                    write_raw(&mut out, &mut first, entry);
-                    raw_idx += 1;
-                } else {
-                    break;
-                }
-            }
-            write_field(&mut out, &mut first, key, value);
-        }
-        while let Some(&entry) = raw_pending.get(raw_idx) {
-            write_raw(&mut out, &mut first, entry);
-            raw_idx += 1;
-        }
-        for key in &self.last {
-            if let Some(value) = self.fields.get(*key) {
-                write_field(&mut out, &mut first, key, value);
-            } else if let Some(entry) = self.raw.iter().find(|entry| entry.key == *key) {
-                write_raw(&mut out, &mut first, entry);
-            }
-        }
-        out.push(b'}');
-        Body::Bytes(out)
+    pub fn into_body(self) -> Body {
+        let mut bytes = Vec::new();
+        // JSON values and string keys serialize infallibly into a byte vector.
+        let _ = serde_json::to_writer(&mut bytes, &self);
+        Body::Bytes(bytes)
     }
 
     /// The body read as `T`: an SDK-backed wire's request type, or a local
@@ -314,20 +93,11 @@ impl FinalBody {
         if self
             .fields
             .values()
-            .chain(self.raw.iter().map(RawSlot::value))
             .any(crate::json_utils::holds_wide_integer)
         {
-            let mut fields = self.fields.clone();
-            for entry in &self.raw {
-                fields.insert(entry.key.to_owned(), entry.value().clone());
-            }
-            return crate::json_utils::from_value(&Value::Object(fields));
+            return crate::json_utils::from_value(&Value::Object(self.fields.clone()));
         }
-        let fields = self
-            .fields
-            .iter()
-            .map(|(key, value)| (key.as_str(), value))
-            .chain(self.raw.iter().map(|entry| (entry.key, entry.value())));
+        let fields = self.fields.iter().map(|(key, value)| (key.as_str(), value));
         T::deserialize(serde::de::value::MapDeserializer::new(fields))
     }
 }
@@ -449,15 +219,9 @@ pub struct BaseInput<'a> {
     provider: &'a Map<String, Value>,
     claimed: Vec<&'static str>,
     raw_tools: Option<Value>,
-    raw_fields: Vec<RawSlot>,
 }
 
 impl BaseInput<'_> {
-    /// Register a pre-serialized top-level JSON field that no upper layer or
-    /// rewrite modifies.
-    pub(crate) fn set_raw(&mut self, key: &'static str, bytes: Vec<u8>) {
-        self.raw_fields.push(RawSlot::new(key, bytes));
-    }
     /// The cache retention the mapping honoured through `Send` or `Place`,
     /// for markers inside the body's arrays.
     pub fn cache(&self) -> Option<CacheRetention> {
@@ -1086,12 +850,9 @@ pub fn request_params(
         provider: &provider,
         claimed: Vec::new(),
         raw_tools,
-        raw_fields: Vec::new(),
     };
     let mut body = base(&mut input)?;
-    let claimed = input.claimed;
-    let mut raw_fields = input.raw_fields;
-    for key in claimed {
+    for key in input.claimed {
         remove_preserving_order(&mut provider, key);
     }
     for send in settled.sends {
@@ -1101,10 +862,8 @@ pub fn request_params(
     }
     deep_merge(&mut body, provider);
     deep_merge(&mut body, raw);
-    raw_fields.retain(|entry| !body.contains_key(entry.key));
     let mut body = FinalBody {
         fields: body,
-        raw: raw_fields,
         last: Vec::new(),
     };
     for rewrite in rewrites {
@@ -1120,11 +879,7 @@ fn apply(
     body: &mut FinalBody,
     handles: &[String],
 ) -> Result<(), EncodeError> {
-    let FinalBody {
-        fields: body,
-        raw,
-        last,
-    } = body;
+    let FinalBody { fields: body, last } = body;
     match rewrite {
         Rewrite::OutputCapRename => {
             // Read on the full id: a `vendor/model` id (a LiteLLM-style
@@ -1208,7 +963,7 @@ fn apply(
             }
         }
         Rewrite::MoveLast(key) => {
-            if body.contains_key(*key) || raw.iter().any(|entry| entry.key == *key) {
+            if body.contains_key(*key) {
                 last.retain(|previous| previous != key);
                 last.push(*key);
             }
