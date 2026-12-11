@@ -832,7 +832,7 @@ pub(super) fn encode_decision_item(wire_id: &str, item: &DecisionItem) -> Result
                 if url.trim().is_empty() {
                     return Err(LiveError::Invalid(SetupError::new(
                         "decision_item.image_url",
-                        url,
+                        "<empty>",
                         "decision item image url must not be empty",
                     )));
                 }
@@ -871,6 +871,17 @@ const TYPED_PATCH_DELEGATION_KEYS: &[&str] = &[
     "text",
 ];
 
+fn json_value_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
 /// Encode a [`SessionPatch`] into the `session` object of a `session.update`
 /// frame, preserving the tri-state distinction between `Patch::Keep` (omitted),
 /// `Patch::Clear` (`null`), and `Patch::Set` (encoded value).
@@ -879,7 +890,7 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
         let Some(extra_obj) = extra.as_object() else {
             return Err(LiveError::Invalid(SetupError::new(
                 "session_update.extra",
-                extra.to_string(),
+                json_value_kind(extra),
                 "session update extra must be a JSON object",
             )));
         };
@@ -887,7 +898,7 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
             let Some(del_obj) = extra_delegation.as_object() else {
                 return Err(LiveError::Invalid(SetupError::new(
                     "session_update.extra.delegation",
-                    extra_delegation.to_string(),
+                    json_value_kind(extra_delegation),
                     "session update extra.delegation must be a JSON object",
                 )));
             };

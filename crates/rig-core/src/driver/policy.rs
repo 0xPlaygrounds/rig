@@ -1235,6 +1235,8 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         if self.clock.0.now() >= deadline_at {
             return Some(ProviderError::TimedOut(total));
         }
+        const MAX_REARMS_PER_POLL: usize = 4;
+        let mut rearms = 0usize;
         let mut prev_now = None;
         loop {
             let timer = self
@@ -1248,10 +1250,11 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
                 return Some(ProviderError::TimedOut(total));
             }
             // Spurious or sliced timer wake before `deadline_at`: re-arm and
-            // re-poll so a waker is always registered; yield if time did not
-            // advance across consecutive ready polls.
+            // re-poll so a waker is always registered; yield after a bounded
+            // number of re-arms or if time did not advance.
             self.deadline_timer = None;
-            if prev_now == Some(now) {
+            rearms = rearms.saturating_add(1);
+            if prev_now == Some(now) || rearms >= MAX_REARMS_PER_POLL {
                 cx.waker().wake_by_ref();
                 return None;
             }
@@ -1449,7 +1452,9 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
                         && primary.is_some()
                         && let Some(due) = hedge_due
                     {
+                        const MAX_REARMS_PER_POLL: usize = 4;
                         let mut timer_fired = self.clock.0.now() >= due;
+                        let mut rearms = 0usize;
                         let mut prev_now = None;
                         while !timer_fired {
                             let Some(timer) = hedge_timer.as_mut() else {
@@ -1463,7 +1468,8 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
                                 timer_fired = true;
                             } else {
                                 hedge_timer = Some(self.clock.0.sleep_until(due));
-                                if prev_now == Some(now) {
+                                rearms = rearms.saturating_add(1);
+                                if prev_now == Some(now) || rearms >= MAX_REARMS_PER_POLL {
                                     cx.waker().wake_by_ref();
                                     break;
                                 }

@@ -590,14 +590,19 @@ impl<W: LiveWire> LiveMachine for Realtime<W> {
     }
 
     fn is_audio_wire_frame(obj: &serde_json::Map<String, Value>) -> bool {
-        matches!(
-            obj.get("type").and_then(Value::as_str),
+        let kind = obj.get("type").and_then(Value::as_str);
+        if matches!(
+            kind,
             Some(
                 "input_audio_buffer.append"
                     | "response.output_audio.delta"
                     | "response.audio.delta"
             )
-        )
+        ) {
+            return true;
+        }
+        kind.is_some_and(|k| k.starts_with("conversation.item."))
+            && super::gpt_live::item_envelope_has_audio(obj)
     }
 
     fn is_startup_wire_frame(obj: &serde_json::Map<String, Value>) -> bool {

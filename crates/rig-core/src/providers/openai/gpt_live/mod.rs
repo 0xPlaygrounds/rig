@@ -541,10 +541,15 @@ impl<W: LiveWire> LiveMachine for GptLive<W> {
     }
 
     fn is_audio_wire_frame(obj: &serde_json::Map<String, Value>) -> bool {
-        matches!(
-            obj.get("type").and_then(Value::as_str),
+        let kind = obj.get("type").and_then(Value::as_str);
+        if matches!(
+            kind,
             Some("session.input_audio.append" | "session.output_audio.delta")
-        )
+        ) {
+            return true;
+        }
+        // Withhold audio payloads embedded inside backend item envelopes.
+        kind == Some("response.item.create") && item_envelope_has_audio(obj)
     }
 
     fn is_startup_wire_frame(obj: &serde_json::Map<String, Value>) -> bool {
@@ -1978,11 +1983,19 @@ impl<W: LiveWire> GptLive<W> {
                     .and_then(Value::as_str)
                     .is_some_and(|kind| !kind.trim().is_empty());
                 if !valid_item {
+                    let kind = match &item {
+                        Value::Object(_) => "object missing non-empty `type`",
+                        Value::Null => "null",
+                        Value::Bool(_) => "bool",
+                        Value::Number(_) => "number",
+                        Value::String(_) => "string",
+                        Value::Array(_) => "array",
+                    };
                     out.emit(LiveEvent::Refused {
                         command,
                         error: LiveError::Invalid(SetupError::new(
                             "backend_item",
-                            item.to_string(),
+                            kind,
                             "backend item must be a JSON object with a non-empty string `type`",
                         )),
                     })?;
@@ -2064,3 +2077,22 @@ impl<W: LiveWire> GptLive<W> {
 
 #[cfg(test)]
 mod tests;
+
+pub(super) fn item_envelope_has_audio(obj: &serde_json::Map<String, Value>) -> bool {
+    obj.get("item")
+        .and_then(|item| item.get("content"))
+        .and_then(Value::as_array)
+        .is_some_and(|parts| {
+            parts.iter().any(|part| {
+                part.as_object().is_some_and(|p| {
+                    p.get("audio")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                        || matches!(
+                            p.get("type").and_then(Value::as_str),
+                            Some("input_audio" | "audio" | "output_audio")
+                        )
+                })
+            })
+        })
+}

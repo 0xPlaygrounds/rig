@@ -215,26 +215,6 @@ impl AudioPricing {
             output: rates.output_audio,
         }
     }
-
-    fn scale(self, factor: f64) -> Option<Self> {
-        let scale_opt = |rate: Option<f64>| -> Option<Option<f64>> {
-            match rate {
-                None => Some(None),
-                Some(rate) => {
-                    if !valid_rate(rate) {
-                        return None;
-                    }
-                    let scaled = rate * factor;
-                    valid_rate(scaled).then_some(Some(scaled))
-                }
-            }
-        };
-        Some(Self {
-            input: scale_opt(self.input)?,
-            cache_read: scale_opt(self.cache_read)?,
-            output: scale_opt(self.output)?,
-        })
-    }
 }
 
 /// Audio token counts priced by [`Pricing::audio_cost`].
@@ -631,20 +611,22 @@ impl Pricing {
         flat.tiers = self
             .tiers
             .iter()
-            .filter_map(|entry| match entry.rate {
-                TierRate::Factor(_) => Some(TierPricing {
+            .map(|entry| match entry.rate {
+                TierRate::Factor(_) => TierPricing {
                     tier: entry.tier.clone(),
                     rate: entry.rate,
                     long_context: None,
-                }),
+                },
                 TierRate::Rates(rates) => {
                     if let Some(schedule) = &entry.long_context {
                         let resolved = schedule.rates_for(input_tokens).unwrap_or(rates);
-                        Some(TierPricing::rates(entry.tier.clone(), resolved))
+                        TierPricing::rates(entry.tier.clone(), resolved)
                     } else if base_lc.is_some() {
-                        None
+                        // Preserve explicit tier as unpriced so it continues to
+                        // shadow standard-tier fallback and later duplicates.
+                        TierPricing::rates(entry.tier.clone(), Rates::default())
                     } else {
-                        Some(TierPricing::rates(entry.tier.clone(), rates))
+                        TierPricing::rates(entry.tier.clone(), rates)
                     }
                 }
             })
@@ -711,12 +693,15 @@ impl Pricing {
         resolved.price_tokens(input, output, usage, write_cost)
     }
 
-    /// What audio token `usage` costs at [`Self::audio`] rates, or `None` when
-    /// audio prices are unlisted or any non-zero audio token component has no
-    /// listed rate.
+    /// What audio token `usage` costs at standard-tier audio rates (applying
+    /// [`Self::long_context`] when audio input exceeds its threshold), or
+    /// `None` when audio prices are unlisted or any non-zero audio token
+    /// component has no listed rate.
     ///
-    /// When combining with [`Self::cost`], ensure the text [`Usage`] excludes
-    /// the audio tokens billed here so they are not counted twice.
+    /// For mixed text-and-audio requests whose total prompt token count
+    /// crosses [`Self::long_context`], flatten first with
+    /// [`Self::for_input_tokens`] using the combined prompt input count and
+    /// exclude audio tokens from the text [`Usage`] passed to [`Self::cost`].
     pub fn audio_cost(&self, usage: &AudioUsage) -> Option<Cost> {
         self.audio_cost_for(usage, None)
     }
@@ -725,27 +710,36 @@ impl Pricing {
     /// [`Self::long_context`] and [`Self::tiers`], or `None` when audio prices
     /// are unlisted, the tier is unknown, or any non-zero audio token
     /// component has no listed rate.
+    ///
+    /// Uses the audio input tokens in `usage` to select a long-context bracket;
+    /// for mixed text-and-audio prompts, flatten first with
+    /// [`Self::for_input_tokens`] using the request's total input tokens.
     pub fn audio_cost_for(&self, usage: &AudioUsage, served_tier: Option<&str>) -> Option<Cost> {
         let total_input = usage.input_tokens.saturating_add(usage.cached_input_tokens);
-        let audio = match self.resolve_tier_schedule(total_input, served_tier)? {
+        let (audio, factor) = match self.resolve_tier_schedule(total_input, served_tier)? {
             ResolvedSchedule::Base {
                 long_context: Some(rates),
                 factor,
-            } => AudioPricing::from_rates(rates).scale(factor)?,
+            } => (AudioPricing::from_rates(rates), factor),
             ResolvedSchedule::Base {
                 long_context: None,
                 factor,
-            } => self.audio?.scale(factor)?,
-            ResolvedSchedule::Override(rates) => AudioPricing::from_rates(rates),
+            } => (self.audio?, factor),
+            ResolvedSchedule::Override(rates) => (AudioPricing::from_rates(rates), 1.0),
         };
-        if audio.is_empty() {
+        if audio.is_empty() || !valid_rate(factor) {
             return None;
         }
         let part = |tokens: u64, rate: Option<f64>| -> Option<f64> {
             if tokens == 0 {
                 return Some(0.0);
             }
-            price_tokens_usd(tokens, rate?)
+            let rate = rate?;
+            if !valid_rate(rate) {
+                return None;
+            }
+            let effective = if factor == 1.0 { rate } else { rate * factor };
+            price_tokens_usd(tokens, effective)
         };
         let input_usd = part(usage.input_tokens, audio.input)?;
         let cache_read_usd = part(usage.cached_input_tokens, audio.cache_read)?;

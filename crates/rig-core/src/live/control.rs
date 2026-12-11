@@ -638,7 +638,7 @@ impl LanguageTag {
         } else {
             Err(LiveError::Invalid(SetupError::new(
                 "language",
-                raw,
+                format!("<invalid {} bytes>", raw.len()),
                 "invalid BCP-47 language tag",
             )))
         }

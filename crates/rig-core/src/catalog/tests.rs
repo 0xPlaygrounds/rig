@@ -2390,4 +2390,45 @@ fn audio_cost_for_applies_long_context_and_matches_for_input_tokens() {
     assert!(over_prio.is_some_and(|c| {
         (c.total - 2.0 * (150_000.0 * 30.0 + 10_000.0 * 60.0) / 1e6).abs() < 1e-12
     }));
+
+    // Unused invalid audio rate (output = NaN with 0 output tokens) still prices input.
+    let sparse_bad_output =
+        Pricing::audio_only(AudioPricing::new().with_input(10.0).with_output(f64::NAN));
+    let input_only = AudioUsage::new().input_tokens(1_000_000);
+    assert!(
+        sparse_bad_output
+            .audio_cost(&input_only)
+            .is_some_and(|c| (c.total - 10.0).abs() < 1e-12)
+    );
+
+    // Flattening an explicit "default" tier without its own long_context schedule
+    // preserves its unavailability instead of falling back to the base bracket.
+    let shadowed = Pricing::new(1.0, 4.0)
+        .with_audio(AudioPricing::new().with_input(10.0))
+        .with_long_context(LongContext::new(100_000, lc_rates))
+        .with_tier(TierPricing::rates(
+            "default",
+            Rates {
+                input: Some(1.5),
+                output: Some(5.0),
+                input_audio: Some(12.0),
+                ..Rates::default()
+            },
+        ));
+    assert_eq!(shadowed.audio_cost_for(&over, Some("default")), None);
+    assert_eq!(
+        shadowed
+            .for_input_tokens(150_000)
+            .audio_cost_for(&over, Some("default")),
+        None
+    );
+
+    // Mixed text + audio prompt exceeding threshold uses for_input_tokens(total_prompt).
+    let mixed_audio = AudioUsage::new().input_tokens(20_000);
+    let mixed_flat = pricing.for_input_tokens(110_000);
+    assert!(
+        mixed_flat
+            .audio_cost(&mixed_audio)
+            .is_some_and(|c| (c.total - (20_000.0 * 30.0) / 1e6).abs() < 1e-12)
+    );
 }
