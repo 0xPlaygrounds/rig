@@ -645,39 +645,11 @@ struct CanonicalTool<'a>(&'a crate::completion::ToolDefinition);
 impl serde::Serialize for CanonicalTool<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap as _;
-        let has_annotations = !self.0.annotations.is_empty();
-        let mut map = serializer.serialize_map(Some(if has_annotations { 4 } else { 3 }))?;
-        if has_annotations {
-            map.serialize_entry("annotations", &CanonicalAnnotations(&self.0.annotations))?;
-        }
+        // `annotations` stay with the host and are never sent to the model.
+        let mut map = serializer.serialize_map(Some(3))?;
         map.serialize_entry("description", &self.0.description)?;
         map.serialize_entry("name", &self.0.name)?;
         map.serialize_entry("parameters", &crate::message::Canonical(&self.0.parameters))?;
-        map.end()
-    }
-}
-
-struct CanonicalAnnotations<'a>(&'a crate::completion::ToolAnnotations);
-
-impl serde::Serialize for CanonicalAnnotations<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap as _;
-        let mut map = serializer.serialize_map(None)?;
-        if let Some(v) = self.0.destructive_hint {
-            map.serialize_entry("destructiveHint", &v)?;
-        }
-        if let Some(v) = self.0.idempotent_hint {
-            map.serialize_entry("idempotentHint", &v)?;
-        }
-        if let Some(v) = self.0.open_world_hint {
-            map.serialize_entry("openWorldHint", &v)?;
-        }
-        if let Some(v) = self.0.read_only_hint {
-            map.serialize_entry("readOnlyHint", &v)?;
-        }
-        if let Some(ref v) = self.0.title {
-            map.serialize_entry("title", v)?;
-        }
         map.end()
     }
 }

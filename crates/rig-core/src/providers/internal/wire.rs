@@ -9,117 +9,12 @@
 //! assert!(matches!(event, WireEvent::Known(_)));
 //! ```
 
-use std::marker::PhantomData;
-
-use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize as _;
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde_json::value::RawValue;
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Value};
 
 use crate::wire::WireEvent;
-
-/// Deserializes any JSON value into [`serde_json::Value`], pre-sizing small
-/// objects and arrays to avoid repeated `IndexMap`/`Vec` growth during stream
-/// decoding.
-struct PreSizedValue;
-
-impl<'de> DeserializeSeed<'de> for PreSizedValue {
-    type Value = Value;
-
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for PreSizedValue {
-    type Value = Value;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("any valid JSON value")
-    }
-
-    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
-        Ok(Value::Bool(v))
-    }
-
-    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
-        Ok(Value::Number(v.into()))
-    }
-
-    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
-        Ok(Value::Number(v.into()))
-    }
-
-    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
-        Ok(Number::from_f64(v).map_or(Value::Null, Value::Number))
-    }
-
-    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
-        Ok(Value::String(v.to_owned()))
-    }
-
-    fn visit_string<E>(self, v: String) -> Result<Value, E> {
-        Ok(Value::String(v))
-    }
-
-    fn visit_none<E>(self) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-
-    fn visit_some<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
-        deserializer.deserialize_any(self)
-    }
-
-    fn visit_unit<E>(self) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        let Some(first) = seq.next_element_seed(PreSizedValue)? else {
-            return Ok(Value::Array(Vec::new()));
-        };
-        let Some(second) = seq.next_element_seed(PreSizedValue)? else {
-            return Ok(Value::Array(vec![first]));
-        };
-        let mut vec = Vec::with_capacity(4);
-        vec.push(first);
-        vec.push(second);
-        while let Some(elem) = seq.next_element_seed(PreSizedValue)? {
-            vec.push(elem);
-        }
-        Ok(Value::Array(vec))
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Value, A::Error> {
-        let Some(first_key) = access.next_key::<String>()? else {
-            return Ok(Value::Object(Map::new()));
-        };
-        let first_val = access.next_value_seed(PreSizedValue)?;
-        if first_key == "$serde_json::private::Number"
-            && let Value::String(ref raw) = first_val
-            && let Ok(num) = serde_json::from_str::<Number>(raw)
-        {
-            return Ok(Value::Number(num));
-        }
-        let Some(second_key) = access.next_key::<String>()? else {
-            let mut map = Map::with_capacity(1);
-            map.insert(first_key, first_val);
-            return Ok(Value::Object(map));
-        };
-        let second_val = access.next_value_seed(PreSizedValue)?;
-        let mut map = Map::with_capacity(4);
-        map.insert(first_key, first_val);
-        map.insert(second_key, second_val);
-        while let Some((key, value)) =
-            access.next_entry_seed(PhantomData::<String>, PreSizedValue)?
-        {
-            map.insert(key, value);
-        }
-        Ok(Value::Object(map))
-    }
-}
 
 enum ParsedFrame {
     Other(Value),
@@ -143,9 +38,7 @@ impl<'de, 'k> Visitor<'de> for FrameMapVisitor<'k> {
         let mut map = Map::with_capacity(self.initial_cap);
         let mut seen: u32 = 0;
         let mut duplicate = None;
-        while let Some((key, value)) =
-            access.next_entry_seed(PhantomData::<String>, PreSizedValue)?
-        {
+        while let Some((key, value)) = access.next_entry::<String, Value>()? {
             if let Some(index) = self.keys.iter().position(|candidate| *candidate == key) {
                 let bit = 1u32 << index;
                 if self.unique && (seen & bit) != 0 {
@@ -186,11 +79,28 @@ fn parse_frame_value(
         }
         ParsedFrame::Object { map, seen }
     } else {
-        let value = serde::Deserializer::deserialize_any(&mut json, PreSizedValue)?;
+        let value = Value::deserialize(&mut json)?;
         json.end()?;
         ParsedFrame::Other(value)
     };
     Ok(parsed)
+}
+
+fn classify_object<T>(
+    data: &str,
+    keys: &[&str],
+    unique: bool,
+    initial_cap: usize,
+    classify: impl FnOnce(Map<String, Value>, u32) -> WireEvent<T>,
+) -> WireEvent<T> {
+    match parse_frame_value(data, keys, unique, initial_cap) {
+        Err(error) => WireEvent::Corrupt(error),
+        Ok(ParsedFrame::Other(value)) => WireEvent::Unknown {
+            event_type: String::new(),
+            value: value.into(),
+        },
+        Ok(ParsedFrame::Object { map, seen }) => classify(map, seen),
+    }
 }
 
 /// Single-pass [`classify_tagged_frame`] into a [`Value`].
@@ -200,49 +110,35 @@ pub(crate) fn classify_tagged_value(
     is_known_event_type: impl Fn(&str) -> bool,
     initial_cap: usize,
 ) -> WireEvent<Value> {
-    match parse_frame_value(data, &[tag], true, initial_cap) {
-        Err(error) => WireEvent::Corrupt(error),
-        Ok(ParsedFrame::Other(value)) => WireEvent::Unknown {
-            event_type: String::new(),
-            value: value.into(),
-        },
-        Ok(ParsedFrame::Object { map, .. }) => {
-            if let Some(event_type) = map.get(tag).and_then(Value::as_str)
-                && !is_known_event_type(event_type)
-            {
-                let event_type = event_type.to_owned();
-                return WireEvent::Unknown {
-                    event_type,
-                    value: Value::Object(map).into(),
-                };
-            }
-            WireEvent::Known(Value::Object(map))
+    classify_object(data, &[tag], true, initial_cap, |map, _| {
+        if let Some(event_type) = map.get(tag).and_then(Value::as_str)
+            && !is_known_event_type(event_type)
+        {
+            let event_type = event_type.to_owned();
+            return WireEvent::Unknown {
+                event_type,
+                value: Value::Object(map).into(),
+            };
         }
-    }
+        WireEvent::Known(Value::Object(map))
+    })
 }
 
 /// Single-pass [`classify_chat_completions_frame`] into a [`Value`].
 pub(crate) fn classify_chat_completions_value(data: &str) -> WireEvent<Value> {
-    match parse_frame_value(data, &["object", "choices"], true, 8) {
-        Err(error) => WireEvent::Corrupt(error),
-        Ok(ParsedFrame::Other(value)) => WireEvent::Unknown {
-            event_type: String::new(),
-            value: value.into(),
-        },
-        Ok(ParsedFrame::Object { map, seen }) => {
-            let object = map.get("object").and_then(Value::as_str);
-            let has_choices = (seen & 2) != 0;
-            if object == Some("chat.completion.chunk") || has_choices {
-                WireEvent::Known(Value::Object(map))
-            } else {
-                let event_type = object.unwrap_or_default().to_owned();
-                WireEvent::Unknown {
-                    event_type,
-                    value: Value::Object(map).into(),
-                }
+    classify_object(data, &["object", "choices"], true, 8, |map, seen| {
+        let object = map.get("object").and_then(Value::as_str);
+        let has_choices = (seen & 2) != 0;
+        if object == Some("chat.completion.chunk") || has_choices {
+            WireEvent::Known(Value::Object(map))
+        } else {
+            let event_type = object.unwrap_or_default().to_owned();
+            WireEvent::Unknown {
+                event_type,
+                value: Value::Object(map).into(),
             }
         }
-    }
+    })
 }
 
 /// Single-pass [`classify_marker_keyed_frame`] into a JSON object map.
@@ -251,24 +147,17 @@ pub(crate) fn classify_marker_keyed_map(
     marker_keys: &[&str],
     initial_cap: usize,
 ) -> WireEvent<Map<String, Value>> {
-    match parse_frame_value(data, marker_keys, false, initial_cap) {
-        Err(error) => WireEvent::Corrupt(error),
-        Ok(ParsedFrame::Other(value)) => WireEvent::Unknown {
-            event_type: String::new(),
-            value: value.into(),
-        },
-        Ok(ParsedFrame::Object { map, seen }) => {
-            if seen != 0 {
-                WireEvent::Known(map)
-            } else {
-                let event_type = map.keys().cloned().collect::<Vec<_>>().join(",");
-                WireEvent::Unknown {
-                    event_type,
-                    value: Value::Object(map).into(),
-                }
+    classify_object(data, marker_keys, false, initial_cap, |map, seen| {
+        if seen != 0 {
+            WireEvent::Known(map)
+        } else {
+            let event_type = map.keys().cloned().collect::<Vec<_>>().join(",");
+            WireEvent::Unknown {
+                event_type,
+                value: Value::Object(map).into(),
             }
         }
-    }
+    })
 }
 
 /// Single-pass [`classify_or_untagged`] into a [`Value`]: tagged frames check
@@ -281,38 +170,29 @@ pub(crate) fn classify_tagged_or_markers_value(
     require_string_tag: bool,
     initial_cap: usize,
 ) -> WireEvent<Value> {
-    match parse_frame_value(data, &[tag], true, initial_cap) {
-        Err(error) => WireEvent::Corrupt(error),
-        Ok(ParsedFrame::Other(value)) => WireEvent::Unknown {
-            event_type: String::new(),
-            value: value.into(),
-        },
-        Ok(ParsedFrame::Object { map, seen }) => {
-            let has_tag = (seen & 1) != 0;
-            if has_tag {
-                match map.get(tag).and_then(Value::as_str) {
-                    Some(event_type) if !is_known_event_type(event_type) => {
-                        let event_type = event_type.to_owned();
-                        WireEvent::Unknown {
-                            event_type,
-                            value: Value::Object(map).into(),
-                        }
+    classify_object(data, &[tag], true, initial_cap, |map, seen| {
+        let has_tag = (seen & 1) != 0;
+        if has_tag {
+            match map.get(tag).and_then(Value::as_str) {
+                Some(event_type) if !is_known_event_type(event_type) => {
+                    let event_type = event_type.to_owned();
+                    WireEvent::Unknown {
+                        event_type,
+                        value: Value::Object(map).into(),
                     }
-                    Some(_) => WireEvent::Known(Value::Object(map)),
-                    None if require_string_tag => {
-                        WireEvent::Corrupt(serde::de::Error::custom("the payload names no `type`"))
-                    }
-                    None => WireEvent::Known(Value::Object(map)),
                 }
-            } else if fallback_markers.iter().any(|key| map.contains_key(*key))
-                || !require_string_tag
-            {
-                WireEvent::Known(Value::Object(map))
-            } else {
-                WireEvent::Corrupt(serde::de::Error::custom("the payload names no `type`"))
+                Some(_) => WireEvent::Known(Value::Object(map)),
+                None if require_string_tag => {
+                    WireEvent::Corrupt(serde::de::Error::custom("the payload names no `type`"))
+                }
+                None => WireEvent::Known(Value::Object(map)),
             }
+        } else if fallback_markers.iter().any(|key| map.contains_key(*key)) || !require_string_tag {
+            WireEvent::Known(Value::Object(map))
+        } else {
+            WireEvent::Corrupt(serde::de::Error::custom("the payload names no `type`"))
         }
-    }
+    })
 }
 
 /// Classify JSON by its top-level `tag` string.

@@ -355,7 +355,7 @@ fn canonical_whole_floats_match_integer_fingerprints() {
 }
 
 #[test]
-fn context_fingerprint_matches_value_encoding_with_annotations_and_raw_tools() {
+fn context_fingerprint_ignores_host_annotations_and_matches_value_encoding() {
     use crate::completion::{
         CompletionRequest, LaterSystem, ReplayTarget, ToolAnnotations, ToolDefinition,
     };
@@ -403,12 +403,12 @@ fn context_fingerprint_matches_value_encoding_with_annotations_and_raw_tools() {
         "Beta tool",
         json!({"z": 20.0, "a": [1, 2.5]}),
     );
-    let annotated = ToolDefinition::new(
+    let alpha = ToolDefinition::new(
         ToolName::new("alpha").expect("name"),
         "Alpha tool",
         json!({"type": "object"}),
-    )
-    .with_annotations(
+    );
+    let annotated = alpha.clone().with_annotations(
         ToolAnnotations::default()
             .with_read_only(true)
             .with_destructive(false)
@@ -416,15 +416,23 @@ fn context_fingerprint_matches_value_encoding_with_annotations_and_raw_tools() {
             .with_open_world(false)
             .with_title("Alpha"),
     );
-    let mut request = CompletionRequest::new("hello")
+    let raw_tools = json!({"tools": [{"type": "web_search", "z": 1, "a": 2.0}]});
+    let mut without_annotations = CompletionRequest::new("hello")
+        .preamble("sys one")
+        .tools([plain.clone(), alpha]);
+    without_annotations.additional_params = Some(raw_tools.clone());
+    let mut with_annotations = CompletionRequest::new("hello")
         .preamble("sys one")
         .tools([plain, annotated]);
-    request.additional_params = Some(json!({"tools": [{"type": "web_search", "z": 1, "a": 2.0}]}));
+    with_annotations.additional_params = Some(raw_tools);
 
-    let direct = crate::completion::history::context_of(&request, &Target, "m");
-    let mut sorted_tools: Vec<_> = request.tools.iter().collect();
+    let direct_plain = crate::completion::history::context_of(&without_annotations, &Target, "m");
+    let direct_annotated = crate::completion::history::context_of(&with_annotations, &Target, "m");
+    assert_eq!(direct_annotated, direct_plain);
+
+    let mut sorted_tools: Vec<_> = without_annotations.tools.iter().collect();
     sorted_tools.sort_by(|left, right| left.name.cmp(&right.name));
-    let raw = request
+    let raw = without_annotations
         .additional_params
         .as_ref()
         .and_then(|p| p.get("tools"))
@@ -432,5 +440,5 @@ fn context_fingerprint_matches_value_encoding_with_annotations_and_raw_tools() {
         .cloned()
         .unwrap_or_default();
     let expected = Fingerprint::of(&json!(["context", sorted_tools, ["sys one"], raw]));
-    assert_eq!(direct, expected);
+    assert_eq!(direct_plain, expected);
 }

@@ -522,6 +522,10 @@ pub struct Turn {
     /// keep it open but are never committed as tool results.
     #[reflect(ignore)]
     pub reply: Option<EffectId>,
+    /// Whether a stop has claimed this turn while its stop command waits to
+    /// run and commit the conversation.
+    #[reflect(ignore)]
+    pub(crate) stopping: bool,
 }
 
 /// The agent's running turn. An agent with it is busy.
