@@ -357,11 +357,13 @@ pub struct ModelTurnFinished<'a> {
 ///
 /// Every retry consumes the run's existing total model-call budget. Rig does
 /// not impose a separate response-retry limit; hooks that need one should keep
-/// run-scoped state in [`HookContext::scratchpad`]. Retrying a turn containing
-/// executable tool calls is rejected so provider-visible history never contains
-/// unanswered calls; use tool-call hooks to steer those turns instead. Turns
-/// finalizing through the synthetic output tool may be retried, and feedback
-/// retries pair the feedback as a tool result for that call.
+/// run-scoped state in [`HookContext::scratchpad`]. A turn whose tool calls
+/// include no synthetic output-tool call cannot be retried so provider-visible
+/// history never contains unanswered calls; use tool-call hooks to steer those
+/// turns instead. Turns carrying the synthetic output tool may be retried: on
+/// feedback retry, the output call receives the feedback as an error tool
+/// result and any sibling tool calls are closed unexecuted (failed or aborted
+/// turns commit plain user feedback instead).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelTurnAction {
     /// Accept the turn and continue the run.
@@ -976,9 +978,9 @@ pub trait AgentHook: WasmCompatSend + WasmCompatSync {
 
     /// Observes or rejects the content produced at the end of a model turn.
     ///
-    /// A retry is valid for a tool-free turn or a turn finalizing through the
-    /// synthetic output tool, and consumes the existing total model-call
-    /// budget. The default action accepts the turn.
+    /// A retry is valid for a tool-free turn or a turn carrying the synthetic
+    /// output tool, and consumes the existing total model-call budget. The
+    /// default action accepts the turn.
     fn on_model_turn_finished(
         &self,
         _ctx: &HookContext,

@@ -299,6 +299,8 @@ google-cloud-gax = "1.15"
 # 1.7: `ThinkingLevel`, `ImageConfig`, `FunctionResponse{Blob,FileData}`.
 # 1.8: `generate_content_response::UsageMetadata::tool_use_prompt_tokens_details`.
 # 1.17: `PredictionService::stream_generate_content`.
+# `default-rustls-provider`: required with `default-features = false` in 1.17+
+# so the SDK installs a rustls crypto provider for TLS calls.
 google-cloud-aiplatform-v1 = { version = "1.17", default-features = false, features = [
     "default-rustls-provider",
     "prediction-service",

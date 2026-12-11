@@ -265,11 +265,6 @@ fn vertex_names_its_api_and_takes_image_urls_in_function_responses() {
 struct StubState {
     unary_models: Vec<String>,
     stream_models: Vec<String>,
-    unary_reply: Option<
-        google_cloud_gax::Result<
-            google_cloud_gax::response::Response<vertexai::model::GenerateContentResponse>,
-        >,
-    >,
     stream_reply: Option<
         google_cloud_gax::Result<
             google_cloud_gax::streaming::ResponseStream<vertexai::model::GenerateContentResponse>,
@@ -300,7 +295,11 @@ impl vertexai::stub::PredictionService for StubPredictionService {
     > {
         let mut guard = self.state.lock().expect("stub lock");
         guard.unary_models.push(req.model);
-        guard.unary_reply.take().expect("scripted unary reply")
+        Err(google_cloud_gax::error::Error::service(
+            Status::default()
+                .set_code(Code::Unimplemented)
+                .set_message("unexpected unary call on streaming test stub"),
+        ))
     }
 
     async fn stream_generate_content(
@@ -375,12 +374,16 @@ async fn sdk_prediction_service_streams_chunks_incrementally_and_propagates_erro
         .stream(CompletionRequest::new("hi"))
         .expect("stream starts");
     let mut texts = Vec::new();
-    while let Some(item) = stream.next().await {
-        if let Item::Event(StreamEvent::Text { text, .. }) = item.expect("stream item ok") {
-            texts.push(text);
-            break;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(item) = stream.next().await {
+            if let Item::Event(StreamEvent::Text { text, .. }) = item.expect("stream item ok") {
+                texts.push(text);
+                break;
+            }
         }
-    }
+    })
+    .await
+    .expect("first chunk arrives before second is sent");
     assert_eq!(texts, ["Hello "]);
 
     tx.send(Ok(sdk_text_response(
@@ -409,7 +412,8 @@ async fn sdk_prediction_service_streams_chunks_incrementally_and_propagates_erro
         );
     }
 
-    // 2. Mid-stream SDK error terminates the stream with ProviderError.
+    // 2. Mid-stream SDK error surfaces with retryability and terminates the
+    // stream without yielding any trailing chunk.
     let (tx, rx) = tokio::sync::mpsc::channel(4);
     tx.send(Ok(sdk_text_response("partial", None, None)))
         .await
@@ -419,6 +423,9 @@ async fn sdk_prediction_service_streams_chunks_incrementally_and_propagates_erro
     )))
     .await
     .expect("send error");
+    tx.send(Ok(sdk_text_response("after-error", None, None)))
+        .await
+        .expect("send trailing chunk");
     drop(tx);
 
     let err_stub = std::sync::Arc::new(StubPredictionService::new(StubState {
@@ -439,18 +446,68 @@ async fn sdk_prediction_service_streams_chunks_incrementally_and_propagates_erro
         .stream(CompletionRequest::new("hi"))
         .expect("stream starts");
     let mut saw_text = false;
-    let mut saw_err = false;
+    let mut surfaced = None;
     while let Some(item) = err_stream.next().await {
         match item {
-            Ok(Item::Event(StreamEvent::Text { text, .. })) if text == "partial" => {
-                saw_text = true;
+            Ok(Item::Event(StreamEvent::Text { text, .. })) => {
+                assert_ne!(text, "after-error", "trailing chunk must be dropped");
+                if text == "partial" {
+                    saw_text = true;
+                }
             }
-            Err(_) => {
-                saw_err = true;
+            Err(error) => {
+                surfaced = Some(error);
                 break;
             }
             _ => {}
         }
     }
-    assert!(saw_text && saw_err, "expected partial chunk then SDK error");
+    assert!(saw_text, "expected partial chunk before SDK error");
+    let surfaced = surfaced.expect("expected mid-stream SDK error");
+    assert!(
+        surfaced.is_retryable(),
+        "I/O failure must classify as retryable: {surfaced:?}"
+    );
+    assert!(
+        surfaced.to_string().contains("mid-stream boom"),
+        "injected error text must survive: {surfaced}"
+    );
+    assert!(
+        err_stream.next().await.is_none(),
+        "stream must terminate after error"
+    );
+
+    // 3. Initial open RPC failure surfaces with its RPC code and retryability.
+    let open_err_stub = std::sync::Arc::new(StubPredictionService::new(StubState {
+        stream_reply: Some(Err(google_cloud_gax::error::Error::service(
+            Status::default()
+                .set_code(Code::Unavailable)
+                .set_message("vertex stream unavailable"),
+        ))),
+        ..StubState::default()
+    }));
+    let open_err_service =
+        vertexai::client::PredictionService::from_stub::<StubPredictionService>(open_err_stub);
+    let open_err_client = VertexAi::builder()
+        .with_project("proj-1")
+        .with_location("us-central1")
+        .with_prediction_service(open_err_service)
+        .build()
+        .expect("vertex client");
+
+    let open_err = open_err_client
+        .completion(GEMINI_2_5_FLASH)
+        .stream(CompletionRequest::new("hi"))
+        .expect("stream builds")
+        .finish()
+        .await
+        .expect_err("open RPC failure surfaces");
+    assert!(open_err.is_retryable());
+    assert_eq!(open_err.report().code.as_deref(), Some("UNAVAILABLE"));
+    assert!(
+        open_err
+            .provider_response_body()
+            .is_some_and(|body| body.contains("vertex stream unavailable")),
+        "RPC error message must survive: {open_err:?}"
+    );
 }

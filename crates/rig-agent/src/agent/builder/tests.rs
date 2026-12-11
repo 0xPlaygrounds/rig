@@ -134,6 +134,8 @@ async fn default_output_retry_budget_reprompts_once_then_fails() {
 
 #[tokio::test]
 async fn max_output_retries_builder_configures_schema_reprompt_budget() {
+    use rig_core::test_utils::MockTurn;
+
     let model = two_malformed_then_valid_output_turns();
     let response = AgentBuilder::new(model.clone())
         .output_schema::<StructuredAnswer>()
@@ -151,4 +153,34 @@ async fn max_output_retries_builder_configures_schema_reprompt_budget() {
         serde_json::from_str::<serde_json::Value>(&response.output()).ok(),
         Some(serde_json::json!({ "answer": "ok" }))
     );
+
+    // Three malformed attempts exhaust max_output_retries(2) after 3 requests.
+    let exhausted = MockCompletionModel::from_turns([
+        MockTurn::tool_call("bad-1", "final_result", serde_json::json!({ "answer": 1 })),
+        MockTurn::tool_call("bad-2", "final_result", serde_json::json!({ "answer": 2 })),
+        MockTurn::tool_call("bad-3", "final_result", serde_json::json!({ "answer": 3 })),
+        MockTurn::tool_call(
+            "good",
+            "final_result",
+            serde_json::json!({ "answer": "ok" }),
+        ),
+    ]);
+    let error = AgentBuilder::new(exhausted.clone())
+        .output_schema::<StructuredAnswer>()
+        .output_mode(crate::run::OutputMode::Tool)
+        .max_output_retries(2)
+        .build()
+        .prompt("answer")
+        .max_turns(6)
+        .run()
+        .await
+        .expect_err("third schema miss exhausts budget=2");
+    assert!(
+        matches!(
+            error,
+            crate::completion::PromptError::OutputSchemaMismatch { .. }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(exhausted.request_count(), 3);
 }

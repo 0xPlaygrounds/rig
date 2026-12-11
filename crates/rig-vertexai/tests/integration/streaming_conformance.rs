@@ -167,7 +167,8 @@ fn fixture() -> ProviderWireFixture {
             None,
         ))],
         expected_tool_name: "get_weather",
-        // Vertex AI delivers function calls whole; arguments never stream.
+        // Rig does not enable Vertex's opt-in `streamFunctionCallArguments`,
+        // so function calls arrive whole.
         partial_tool_call_frames: None,
         terminal_frames: vec![terminal(Some(usage(5, 2, 7)))],
         expected_usage_total: 7,
