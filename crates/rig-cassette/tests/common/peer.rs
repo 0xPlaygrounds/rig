@@ -218,6 +218,7 @@ pub async fn dial(backend: &impl WebSocketClientExt, offer: Request<NoBody>) -> 
     let silent = silent.with(|out: Outgoing<Infallible>| async move {
         match out {
             Outgoing::Frame(never) => match never {},
+            Outgoing::Ping(bytes) => Ok(Frame::Ping(bytes)),
             Outgoing::Close(_) => Ok(Frame::Close(None)),
         }
     });

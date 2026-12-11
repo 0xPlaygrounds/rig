@@ -7,6 +7,7 @@ use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::completion::{Reasoning, ServiceTier, ToolDefinition, Verbosity};
@@ -620,6 +621,141 @@ pub struct SessionPatch {
     pub verbosity: Patch<Verbosity>,
     /// Additional JSON object merged into the `session` update payload.
     pub extra: Option<Value>,
+}
+
+/// Validated BCP-47 language tag (for example `"en"`, `"es"`, `"en-US"`) used
+/// by [`super::LiveControl::SetLanguage`].
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct LanguageTag(String);
+
+impl LanguageTag {
+    /// Validate and construct a BCP-47 language tag.
+    ///
+    /// # Errors
+    /// Returns [`LiveError::Unsupported`] when `tag` is empty, longer than 35
+    /// characters, contains characters outside ASCII `[A-Za-z0-9-]`, starts or
+    /// ends with `'-'`, or contains empty subtags (`"--"`).
+    pub fn new(tag: impl Into<String>) -> Result<Self, LiveError> {
+        let raw = tag.into();
+        let valid = !raw.is_empty()
+            && raw.len() <= 35
+            && !raw.starts_with('-')
+            && !raw.ends_with('-')
+            && !raw.contains("--")
+            && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        if valid {
+            Ok(Self(raw))
+        } else {
+            Err(LiveError::Unsupported("invalid BCP-47 language tag"))
+        }
+    }
+
+    /// Underlying language tag string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl AsRef<str> for LanguageTag {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for LanguageTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<LanguageTag> for String {
+    fn from(tag: LanguageTag) -> Self {
+        tag.0
+    }
+}
+
+impl TryFrom<String> for LanguageTag {
+    type Error = LiveError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+/// Decoded telephony/transport event received on a live session
+/// ([`super::LiveEvent::Transport`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TransportEvent {
+    /// Outbound or inbound call is ringing (`transport.ringing`).
+    Ringing {
+        /// Provider call identifier, when reported.
+        call_id: Option<String>,
+    },
+    /// Call was answered (`transport.answered`).
+    Answered {
+        /// Provider call identifier, when reported.
+        call_id: Option<String>,
+    },
+    /// DTMF tone received from the remote caller (`transport.dtmf.received`).
+    DtmfReceived {
+        /// DTMF digit (`"0"`–`"9"`, `"*"`, `"#"`, `"A"`–`"D"`).
+        digit: String,
+        /// Tone duration in milliseconds, when reported.
+        duration_ms: Option<u64>,
+    },
+    /// DTMF tone sent toward the remote peer (`transport.dtmf.send`).
+    DtmfSend {
+        /// DTMF digit.
+        digit: String,
+        /// Tone duration in milliseconds, when reported.
+        duration_ms: Option<u64>,
+    },
+    /// Transport-level failure reported by the provider (`transport.failed`).
+    Failed {
+        /// Provider error code, when reported.
+        code: Option<String>,
+        /// Human-readable failure description.
+        message: String,
+    },
+}
+
+/// Decoded Responses backend stream event received inside a live session
+/// (`response.event` -> [`super::LiveEvent::Backend`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum BackendEvent {
+    /// Backend response lifecycle event (`response.created`,
+    /// `response.in_progress`, `response.completed`, `response.failed`,
+    /// `response.incomplete`).
+    Lifecycle {
+        /// Responses event type (for example `"response.completed"`).
+        kind: String,
+        /// Resolved response status string, when reported.
+        status: Option<String>,
+        /// Error description on failure, when reported.
+        error: Option<String>,
+    },
+    /// Incremental text output delta from the backend response.
+    TextDelta(String),
+    /// Incremental reasoning text or summary delta from the backend response.
+    ReasoningDelta(String),
+    /// Completed backend tool call (also emitted as [`super::LiveEvent::ToolCall`]).
+    ToolCall {
+        /// Tool call identifier (`call_id`).
+        call: String,
+        /// Tool name.
+        name: String,
+        /// JSON arguments string.
+        arguments: String,
+    },
+    /// Any other recognized Responses stream event (`kind` + payload).
+    Other {
+        /// Responses event type.
+        kind: String,
+        /// Event payload JSON.
+        payload: Value,
+    },
 }
 
 /// Snapshot of a live session's resolved configuration reported by

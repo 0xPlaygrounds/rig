@@ -20,8 +20,8 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use super::Limits;
 use super::units::{At, Bytes, Count, Owed, tally};
-use super::{Limits, LinkStats};
 use crate::error::{EndedBy, LinkError, ProviderError};
 use crate::link::{Dir, End, Lane, LaneEvent, Protocol, Sent};
 
@@ -89,7 +89,21 @@ enum Dropped {
     Refused,
 }
 
-impl LinkStats {
+/// Compact lane-level counters kept inside [`Lanes`], avoiding duplicating
+/// derived queue/edge fields in every session's [`Tx`](super::Tx).
+#[derive(Clone, Copy, Default)]
+pub(super) struct LaneStats {
+    pub(super) taken: u64,
+    pub(super) taken_expirable: u64,
+    pub(super) datagrams_taken: u64,
+    pub(super) expired: u64,
+    pub(super) evicted: u64,
+    pub(super) cleared: u64,
+    pub(super) refused: u64,
+    pub(super) dropped_bytes: u64,
+}
+
+impl LaneStats {
     /// Count `frames` dropped frames of `bytes` in all: the one place a
     /// drop is counted, so no cause has a frame without its bytes.
     fn record_drop(&mut self, why: Dropped, frames: Count, bytes: u64) {
@@ -233,7 +247,7 @@ pub(super) struct Lanes<P: Protocol> {
     /// it is asked for again at each hand-over, with or without a frame.
     pub(super) refused: Option<P::Lane>,
     /// What was taken and dropped. What is queued now is counted from the queues.
-    pub(super) stats: LinkStats,
+    pub(super) stats: LaneStats,
     /// The time of the step or turn in progress.
     pub(super) now: At,
 }
@@ -246,7 +260,7 @@ impl<P: Protocol> Default for Lanes<P> {
             ends: VecDeque::new(),
             limits: Limits::default(),
             refused: None,
-            stats: LinkStats::default(),
+            stats: LaneStats::default(),
             now: At::default(),
         }
     }
@@ -262,6 +276,10 @@ impl<P: Protocol> Lanes<P> {
 
     fn find(&self, lane: P::Lane) -> Option<&Held<P::Lane, P::Up>> {
         self.all().find(|out| out.lane == lane)
+    }
+
+    pub(super) fn hears(&self, lane: P::Lane) -> bool {
+        self.find(lane).is_some_and(|out| out.hears)
     }
 
     fn all(&self) -> impl Iterator<Item = &Held<P::Lane, P::Up>> {

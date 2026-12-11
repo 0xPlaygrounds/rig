@@ -11,7 +11,7 @@ use serde_json::Value;
 use super::control::{CommandId, parse_prefixed_wire_id};
 use super::{LiveEvent, LiveLane, LiveWire};
 use crate::error::ProviderError;
-use crate::session::SessionTap;
+use crate::session::{LinkHealth, SessionTap};
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 
 /// Last startup phase reached by a live session.
@@ -78,6 +78,9 @@ pub enum LinkObservation<'a> {
         /// Structured decision details.
         detail: &'a Value,
     },
+    /// Periodic content-free transport health snapshot emitted by
+    /// [`LinkSession::with_heartbeat`](crate::session::LinkSession::with_heartbeat).
+    Health(LinkHealth),
 }
 
 /// Sink installed on a [`LinkSession`](crate::session::LinkSession) to observe
@@ -334,6 +337,10 @@ impl<W: LiveWire> SessionTap<W, LiveEvent> for LiveTap {
     fn on_note(&mut self, kind: &'static str, detail: &Value) {
         self.observer
             .observe(LinkObservation::Decision { kind, detail });
+    }
+
+    fn on_health(&mut self, health: LinkHealth) {
+        self.observer.observe(LinkObservation::Health(health));
     }
 
     fn on_session_ended(&mut self, error: Option<&ProviderError>) {

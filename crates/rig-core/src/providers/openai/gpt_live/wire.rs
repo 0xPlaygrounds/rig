@@ -13,8 +13,8 @@ use crate::live::{
     AudioFormat, AudioRoute, ClientPermissions, ContextChannel, ContextFill, DecisionItem,
     DecisionItemPart, DecisionItemRole, DecisionSource, Delegation, HistoryItem, LiveError,
     LiveSetup, LiveUsage, LiveWire, OptObj, OptStr, OptU64, Patch, Permissions, ResponsesBackend,
-    SessionPatch, SessionSnapshot, SetupError, VoiceId, merged, validate_extra_object,
-    validate_named_voice, validate_tool_object_schema,
+    SessionPatch, SessionSnapshot, SetupError, TransportEvent, VoiceId, merged,
+    validate_extra_object, validate_named_voice, validate_tool_object_schema,
 };
 use crate::message::ToolChoice;
 use crate::providers::openai::decisions::{decode_response, encode_question};
@@ -515,6 +515,20 @@ pub(super) struct GptLiveFrame<'a> {
     pub(super) item_id: OptStr<'a>,
     #[serde(default, borrow)]
     pub(super) response_id: OptStr<'a>,
+    #[serde(default, borrow)]
+    pub(super) delegation_id: OptStr<'a>,
+    #[serde(default, borrow)]
+    pub(super) call_id: OptStr<'a>,
+    #[serde(default, borrow)]
+    pub(super) digit: OptStr<'a>,
+    #[serde(default, borrow)]
+    pub(super) digits: OptStr<'a>,
+    #[serde(default)]
+    pub(super) duration_ms: OptU64,
+    #[serde(default, borrow)]
+    pub(super) code: OptStr<'a>,
+    #[serde(default, borrow)]
+    pub(super) message: OptStr<'a>,
     #[serde(default)]
     pub(super) start_ms: OptU64,
     #[serde(default)]
@@ -525,6 +539,8 @@ pub(super) struct GptLiveFrame<'a> {
     pub(super) delegation: OptObj<GptLiveDelegation<'a>>,
     #[serde(default, borrow)]
     pub(super) item: OptObj<GptLiveItem<'a>>,
+    #[serde(default, borrow)]
+    pub(super) event: Option<&'a RawValue>,
     #[serde(default, borrow)]
     pub(super) usage: Option<&'a RawValue>,
     #[serde(default, borrow)]
@@ -605,6 +621,92 @@ pub(super) struct DecisionItemDelete<'a> {
     pub(super) kind: &'static str,
     pub(super) client_event_id: &'a str,
     pub(super) item_id: &'a str,
+}
+
+#[derive(Serialize)]
+pub(super) struct FunctionCallOutputCreate<'a> {
+    #[serde(rename = "type")]
+    pub(super) kind: &'static str,
+    pub(super) client_event_id: &'a str,
+    pub(super) item: FunctionCallOutputItem<'a>,
+}
+
+#[derive(Serialize)]
+pub(super) struct FunctionCallOutputItem<'a> {
+    #[serde(rename = "type")]
+    pub(super) kind: &'static str,
+    pub(super) call_id: &'a str,
+    pub(super) output: &'a str,
+}
+
+#[derive(Serialize)]
+pub(super) struct RawItemCreate<'a> {
+    #[serde(rename = "type")]
+    pub(super) kind: &'static str,
+    pub(super) client_event_id: &'a str,
+    pub(super) item: &'a Value,
+}
+
+/// Decode a `transport.*` event from a [`GptLiveFrame`].
+pub(super) fn decode_transport_event(event: &GptLiveFrame<'_>) -> Option<TransportEvent> {
+    let call_id = event
+        .call_id
+        .as_option()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let digit = event
+        .digit
+        .as_option()
+        .or_else(|| event.digits.as_option())
+        .unwrap_or_default()
+        .to_owned();
+    match event.kind.as_str() {
+        "transport.ringing" => Some(TransportEvent::Ringing { call_id }),
+        "transport.answered" => Some(TransportEvent::Answered { call_id }),
+        "transport.dtmf.received" => Some(TransportEvent::DtmfReceived {
+            digit,
+            duration_ms: event.duration_ms.0,
+        }),
+        "transport.dtmf.send" => Some(TransportEvent::DtmfSend {
+            digit,
+            duration_ms: event.duration_ms.0,
+        }),
+        "transport.failed" => {
+            let (code, message) = if let Some(raw_err) = event.error {
+                let parsed: Value = serde_json::from_str(raw_err.get()).unwrap_or(Value::Null);
+                let code = parsed
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        event
+                            .code
+                            .as_option()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    });
+                let msg = parsed
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| event.message.as_str().to_owned());
+                (code, msg)
+            } else {
+                (
+                    event
+                        .code
+                        .as_option()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    event.message.as_str().to_owned(),
+                )
+            };
+            Some(TransportEvent::Failed { code, message })
+        }
+        _ => None,
+    }
 }
 
 #[derive(Serialize)]

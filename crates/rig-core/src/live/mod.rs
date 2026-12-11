@@ -201,6 +201,43 @@ impl Offer {
     }
 }
 
+/// Send one `Request<Bytes>` at most once through `http` without retrying and
+/// return its raw HTTP status and body bytes.
+///
+/// Control-plane operations (such as SIP call creation or transfer) are not
+/// safe to retry automatically, so this helper executes a single transport
+/// attempt and leaves status decoding to the provider's pure decoders.
+pub async fn send_bytes_once<H: HttpClientExt>(
+    http: &H,
+    request: Request<Bytes>,
+) -> Result<(http::StatusCode, Bytes), ProviderError> {
+    execute_once(http, request.map(RequestBody::Bytes)).await
+}
+
+/// Send one `Request<NoBody>` at most once through `http` without retrying and
+/// return its raw HTTP status and body bytes.
+pub async fn send_empty_once<H: HttpClientExt>(
+    http: &H,
+    request: Request<NoBody>,
+) -> Result<(http::StatusCode, Bytes), ProviderError> {
+    execute_once(http, request.map(|NoBody| RequestBody::Bytes(Bytes::new()))).await
+}
+
+async fn execute_once<H: HttpClientExt>(
+    http: &H,
+    request: Request<RequestBody>,
+) -> Result<(http::StatusCode, Bytes), ProviderError> {
+    let response = http
+        .send(request)
+        .await
+        .map_err(ProviderError::from_transport_error)?;
+    let (parts, body) = response.into_parts();
+    let bytes = http_client::read_all(body)
+        .await
+        .map_err(ProviderError::from_transport_error)?;
+    Ok((parts.status, bytes))
+}
+
 /// The events on one WebSocket, with audio inside them. Its dial is the
 /// handshake request.
 pub struct LiveSocket;
@@ -340,6 +377,16 @@ pub enum LiveControl {
     Update(SessionPatch),
     /// Request a resolved [`SessionSnapshot`] via [`LiveEvent::Described`].
     Describe,
+    /// Append an input item directly to the Responses backend
+    /// (`response.item.create`, without `delegation_id`).
+    BackendItem(Value),
+    /// Trigger a Responses backend turn (`response.create`) without holding the
+    /// voice's speech.
+    RunBackend,
+    /// Request an in-place language change. Refused with
+    /// [`LiveError::Unsupported`] on providers whose
+    /// [`LiveCapabilities::language_in_place`] is `false` (such as GPT Live).
+    SetLanguage(LanguageTag),
     /// End the session in order.
     Close,
 }
@@ -526,6 +573,25 @@ pub enum LiveEvent {
     /// Resolved session configuration snapshot (from [`LiveControl::Describe`],
     /// [`LiveControl::Update`], or a final close receipt).
     Described(SessionSnapshot),
+    /// A Responses backend event received inside a live session
+    /// (`response.event`).
+    Backend {
+        /// Associated delegation id, when reported.
+        delegation: Option<DelegationId>,
+        /// Associated backend response id, when reported.
+        response: Option<String>,
+        /// Decoded Responses stream event.
+        event: BackendEvent,
+    },
+    /// Decoded telephony/transport event (`transport.*`).
+    Transport(TransportEvent),
+    /// Informational notification from the provider (`info`).
+    Info {
+        /// Provider info code, when reported.
+        code: Option<String>,
+        /// Informational message.
+        message: String,
+    },
     /// An unrecognized JSON object frame received on the wire (emitted only
     /// when [`LiveOptions::raw_events`] is enabled).
     Raw(RawFrame),
@@ -702,12 +768,13 @@ mod track;
 mod transcript;
 mod utterance;
 
+pub use crate::session::LinkHealth;
 pub use audio::{AudioFormat, SilenceLevel};
 pub use control::{
-    CommandId, ContextFill, DEFAULT_CLOSE_WAIT, DecisionItem, DecisionItemId, DecisionItemPart,
-    DecisionItemRole, DecisionSource, DelegationTarget, ErrorClass, ErrorMatch, ErrorPolicy,
-    LiveOptions, LiveUsage, MAX_PENDING_RECEIPTS, Patch, RawFrame, Receipt, SessionPatch,
-    SessionSnapshot, split_at_lines,
+    BackendEvent, CommandId, ContextFill, DEFAULT_CLOSE_WAIT, DecisionItem, DecisionItemId,
+    DecisionItemPart, DecisionItemRole, DecisionSource, DelegationTarget, ErrorClass, ErrorMatch,
+    ErrorPolicy, LanguageTag, LiveOptions, LiveUsage, MAX_PENDING_RECEIPTS, Patch, RawFrame,
+    Receipt, SessionPatch, SessionSnapshot, TransportEvent, split_at_lines,
 };
 pub use observer::{LinkObservation, LinkObserver, ObserverOptions, StartupOutcome, StartupPhase};
 pub use replies::{ReplyBoundary, ReplyEndReason};
@@ -784,8 +851,8 @@ pub(crate) fn text<'a>(event: &'a Value, pointer: &str) -> &'a str {
 pub(crate) fn admit(route: AudioRoute, ready: bool, input: &LiveInput) -> Result<(), LiveError> {
     use AudioRoute::{Elsewhere, Events, Track};
     use LiveControl::{
-        AddDecisionItem, AppendHistory, Close, Context, Cut, Describe, Mute, RemoveDecisionItem,
-        Text, ToolResult, Update,
+        AddDecisionItem, AppendHistory, BackendItem, Close, Context, Cut, Describe, Mute,
+        RemoveDecisionItem, RunBackend, SetLanguage, Text, ToolResult, Update,
     };
     use LiveInput::{Control, Media};
     use LiveMedia::{Audio, EndOfSpeech};
@@ -806,7 +873,10 @@ pub(crate) fn admit(route: AudioRoute, ready: bool, input: &LiveInput) -> Result
                 | RemoveDecisionItem(_)
                 | Mute(_)
                 | Update(_)
-                | Describe,
+                | Describe
+                | BackendItem(_)
+                | RunBackend
+                | SetLanguage(_),
             ),
         )
         | (false, Events | Elsewhere, Media(LiveMedia::Track(_))) => {
@@ -824,7 +894,10 @@ pub(crate) fn admit(route: AudioRoute, ready: bool, input: &LiveInput) -> Result
                 | RemoveDecisionItem(_)
                 | Mute(_)
                 | Update(_)
-                | Describe,
+                | Describe
+                | BackendItem(_)
+                | RunBackend
+                | SetLanguage(_),
             ),
         )
         | (true, Events, Media(Audio(_)))
