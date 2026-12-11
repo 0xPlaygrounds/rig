@@ -26,6 +26,7 @@ where
             framing,
             request_id_header,
             relaxed_content_type,
+            scrub_error_body,
         } = payload;
         let Exchange { mode, extensions } = exchange;
         request.extensions_mut().extend(extensions);
@@ -49,6 +50,7 @@ where
             framing,
             request_id_header,
             relaxed_content_type,
+            scrub_error_body,
             path: request.uri().path().to_owned(),
         };
         let http = self.clone();
@@ -61,6 +63,7 @@ struct HttpExchange {
     framing: Framing,
     request_id_header: Option<&'static str>,
     relaxed_content_type: bool,
+    scrub_error_body: bool,
     path: String,
 }
 
@@ -96,8 +99,7 @@ impl HttpExchange {
             Ok(response) => response,
             // The error carries the id, so the reply does not report it twice.
             Err(error) => {
-                let error =
-                    ProviderError::from_transport_error(error).with_provider_request_id(request_id);
+                let error = self.classify_http_error(error, request_id);
                 return self.failed(error, None);
             }
         };
@@ -132,6 +134,28 @@ impl HttpExchange {
             .with_request_id(request_id)
             .with_http(parts.status, parts.headers)
             .with_route(self.path)
+    }
+
+    fn classify_http_error(
+        &self,
+        error: http_client::Error,
+        request_id: Option<String>,
+    ) -> ProviderError {
+        let mut classified = ProviderError::from_transport_error(error);
+        if self.scrub_error_body {
+            let class = classified.failure_class();
+            let status = classified.provider_response_status();
+            if let ProviderError::ProviderResponse(ref mut response) = classified {
+                response.scrubbed_class = Some(class);
+                response.transient = Some(class.is_transient());
+                response.refusal = matches!(class, crate::error::FailureClass::Refusal);
+                response.body = match status {
+                    Some(code) => format!("HTTP {} ({class})", code.as_u16()),
+                    None => format!("provider error ({class})"),
+                };
+            }
+        }
+        classified.with_provider_request_id(request_id)
     }
 
     fn failed(&self, error: ProviderError, request_id: Option<String>) -> Opened<WireFrame> {

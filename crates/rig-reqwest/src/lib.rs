@@ -349,7 +349,12 @@ impl Execute for ReqwestClient {
             Built::Failed(error) => return Err(unbuilt(error)),
         };
         #[cfg(not(target_family = "wasm"))]
-        let follow = matches!(self.0, Built::Shared(_)).then(|| match &payload {
+        let follow = (matches!(self.0, Built::Shared(_))
+            && parts
+                .extensions
+                .get::<rig_http::http_client::NoRedirects>()
+                .is_none())
+        .then(|| match &payload {
             Ok(Payload::Bytes(bytes)) => Some(bytes.clone()),
             _ => None,
         });

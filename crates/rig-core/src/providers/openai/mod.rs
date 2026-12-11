@@ -24,6 +24,7 @@
 pub const PROVIDER_NAME: &str = "openai";
 
 pub mod completion;
+pub mod decisions;
 pub mod embedding;
 pub mod extension;
 pub mod gpt_live;
