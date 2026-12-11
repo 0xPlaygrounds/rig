@@ -155,7 +155,6 @@ default-members = [
     "crates/rig-bedrock",
     "crates/rig-candle",
     "crates/rig-gemini-grpc",
-    "crates/rig-vad",
     "test-support/service-tests",
     "test-support/rig-test-support",
     "test-support/rig-history-conformance",
@@ -327,7 +326,7 @@ opentelemetry = "0.32"
 opentelemetry-otlp = "0.32"
 opentelemetry_sdk = "0.32"
 ordered-float = "5"
-ort = { version = "2.0.0-rc.9", default-features = false }
+ort = { version = "=2.0.0-rc.9", default-features = false }
 # 0.4.2: the first release whose `sqlx` feature accepts sqlx 0.9.
 pgvector = "0.4.2"
 proc-macro2 = "1"

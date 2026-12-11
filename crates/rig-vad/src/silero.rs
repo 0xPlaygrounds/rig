@@ -1,12 +1,13 @@
 //! ONNX Runtime Silero v5 voice activity detector implementing
 //! [`rig_core::live::SpeechDetector`].
 
+use std::io::Read as _;
 use std::path::Path;
 use std::time::Duration;
 
 use ort::session::Session;
 use ort::value::Tensor;
-use rig_core::live::{ActivityBatch, SpeechDetector, TrackAt};
+use rig_core::live::{Activity, ActivityBatch, SpeechDetector, TrackAt};
 use sha2::{Digest, Sha256};
 
 use crate::config::{SampleRate, SileroConfig};
@@ -23,6 +24,9 @@ pub const SILERO_V5_SHA256: &str =
 
 /// Recurrent state tensor element count for Silero VAD v5 (`[2, 1, 128]`).
 const STATE_LEN: usize = 2 * 128;
+
+/// Upper bound on ONNX model file size read from disk (64 MiB).
+const MAX_MODEL_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Compute the lowercase hexadecimal SHA-256 digest of `bytes`.
 #[must_use]
@@ -51,6 +55,19 @@ pub fn verify_model_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), VadEr
     Ok(())
 }
 
+fn read_bounded_model(path: &Path) -> Result<Vec<u8>, VadError> {
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    let limit = MAX_MODEL_FILE_BYTES.saturating_add(1);
+    file.take(limit).read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_MODEL_FILE_BYTES {
+        return Err(VadError::ModelLoad(format!(
+            "model file exceeds {MAX_MODEL_FILE_BYTES}-byte limit"
+        )));
+    }
+    Ok(bytes)
+}
+
 struct OnnxScorer {
     session: Session,
     context: Vec<f32>,
@@ -70,10 +87,12 @@ impl OnnxScorer {
         }
     }
 
-    fn build_session(bytes: &[u8], intra_threads: usize) -> Result<Session, VadError> {
+    fn build_session(bytes: &[u8]) -> Result<Session, VadError> {
+        // Always run single-threaded on the caller's thread with independent
+        // per-session execution and no spinning worker pool.
         let builder = Session::builder()
             .map_err(|err| VadError::ModelLoad(err.to_string()))?
-            .with_intra_threads(intra_threads)
+            .with_intra_threads(1)
             .map_err(|err| VadError::ModelLoad(err.to_string()))?
             .with_inter_threads(1)
             .map_err(|err| VadError::ModelLoad(err.to_string()))?
@@ -112,7 +131,7 @@ impl ProbScorer for OnnxScorer {
         let state_tensor = Tensor::from_array(([2usize, 1, 128], self.state.as_slice()))
             .map_err(|err| VadError::Inference(err.to_string()))?;
         let sr = [i64::from(rate.hz())];
-        let sr_tensor = Tensor::from_array(([1usize], sr.as_slice()))
+        let sr_tensor = Tensor::from_array(([] as [usize; 0], sr.as_slice()))
             .map_err(|err| VadError::Inference(err.to_string()))?;
 
         let outputs = self
@@ -130,9 +149,14 @@ impl ProbScorer for OnnxScorer {
         let Some(output_val) = outputs.get("output") else {
             return Err(VadError::Inference("missing `output` tensor".into()));
         };
-        let (_, prob_slice) = output_val
+        let (out_shape, prob_slice) = output_val
             .try_extract_raw_tensor::<f32>()
             .map_err(|err| VadError::Inference(err.to_string()))?;
+        if out_shape != [1, 1] && out_shape != [1] {
+            return Err(VadError::Inference(format!(
+                "unexpected `output` tensor shape {out_shape:?}, expected [1, 1]"
+            )));
+        }
         let Some(&prob) = prob_slice.first() else {
             return Err(VadError::Inference("empty `output` tensor".into()));
         };
@@ -140,13 +164,12 @@ impl ProbScorer for OnnxScorer {
         let Some(next_state_val) = outputs.get("stateN") else {
             return Err(VadError::Inference("missing `stateN` tensor".into()));
         };
-        let (_, next_state_slice) = next_state_val
+        let (state_shape, next_state_slice) = next_state_val
             .try_extract_raw_tensor::<f32>()
             .map_err(|err| VadError::Inference(err.to_string()))?;
-        if next_state_slice.len() != STATE_LEN {
+        if state_shape != [2, 1, 128] || next_state_slice.len() != STATE_LEN {
             return Err(VadError::Inference(format!(
-                "unexpected `stateN` length {}, expected {STATE_LEN}",
-                next_state_slice.len()
+                "unexpected `stateN` tensor shape {state_shape:?}, expected [2, 1, 128]"
             )));
         }
         self.state.copy_from_slice(next_state_slice);
@@ -181,7 +204,7 @@ impl Silero {
     /// [`VadError::ModelLoad`].
     pub fn from_file(path: impl AsRef<Path>, config: SileroConfig) -> Result<Self, VadError> {
         config.validate()?;
-        let bytes = std::fs::read(path)?;
+        let bytes = read_bounded_model(path.as_ref())?;
         Self::from_bytes(&bytes, config)
     }
 
@@ -197,7 +220,7 @@ impl Silero {
         config: SileroConfig,
     ) -> Result<Self, VadError> {
         config.validate()?;
-        let bytes = std::fs::read(path)?;
+        let bytes = read_bounded_model(path.as_ref())?;
         verify_model_sha256(&bytes, expected_sha256)?;
         Self::from_bytes(&bytes, config)
     }
@@ -208,7 +231,7 @@ impl Silero {
     /// Returns [`VadError::InvalidConfig`] or [`VadError::ModelLoad`].
     pub fn from_bytes(bytes: &[u8], config: SileroConfig) -> Result<Self, VadError> {
         config.validate()?;
-        let session = OnnxScorer::build_session(bytes, config.intra_threads)?;
+        let session = OnnxScorer::build_session(bytes)?;
         let scorer = OnnxScorer::from_session(session, config.sample_rate);
         let inner = VadDetector::new(scorer, config)?;
         Ok(Self { inner })
@@ -238,10 +261,42 @@ impl Silero {
         self.inner.is_stopped()
     }
 
+    /// Inspect the terminal inference error that stopped this detector, if any.
+    #[must_use]
+    pub const fn last_error(&self) -> Option<&VadError> {
+        self.inner.last_error()
+    }
+
+    /// Take the terminal inference error that stopped this detector, if any.
+    pub fn take_error(&mut self) -> Option<VadError> {
+        self.inner.take_error()
+    }
+
+    /// Re-anchor real-time lag tracking on the next non-empty audio push.
+    pub fn reanchor_lag(&mut self) {
+        self.inner.reanchor_lag();
+    }
+
+    /// Feed one mono 16-bit PCM slice with an explicit monotonic clock reading
+    /// `now`, returning all emitted marks losslessly.
+    pub fn push_all_with_clock(
+        &mut self,
+        pcm: &[i16],
+        at: TrackAt,
+        now: Duration,
+    ) -> Vec<Activity> {
+        self.inner.push_all_with_clock(pcm, at, now)
+    }
+
     /// Push one mono 16-bit PCM frame with an explicit monotonic clock reading
     /// `now` (for deterministic lag testing).
     pub fn push_with_clock(&mut self, pcm: &[i16], at: TrackAt, now: Duration) -> ActivityBatch {
         self.inner.push_with_clock(pcm, at, now)
+    }
+
+    /// Close the input stream cleanly, returning all remaining marks.
+    pub fn close_all(&mut self) -> Vec<Activity> {
+        self.inner.close_all()
     }
 
     /// Close the input stream cleanly, flushing any active speech end and
@@ -250,7 +305,8 @@ impl Silero {
         self.inner.close()
     }
 
-    /// Reset internal audio buffers, tier state, and Silero LSTM state.
+    /// Reset internal audio buffers, tier state, lag state, errors, and Silero
+    /// LSTM state.
     pub fn reset(&mut self) {
         self.inner.reset();
     }

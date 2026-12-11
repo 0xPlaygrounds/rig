@@ -151,7 +151,7 @@ impl LagPolicy {
     ///
     /// # Errors
     /// Returns [`VadError::InvalidConfig`] when `warn_after` is zero or
-    /// `recover_below > warn_after`.
+    /// `recover_below >= warn_after`.
     pub fn validate(&self) -> Result<(), VadError> {
         if self.warn_after.is_zero() {
             return Err(VadError::InvalidConfig {
@@ -159,10 +159,10 @@ impl LagPolicy {
                 reason: "warn_after must be greater than zero".into(),
             });
         }
-        if self.recover_below > self.warn_after {
+        if self.recover_below >= self.warn_after {
             return Err(VadError::InvalidConfig {
                 field: "lag.recover_below",
-                reason: "recover_below must not exceed warn_after".into(),
+                reason: "recover_below must be strictly less than warn_after".into(),
             });
         }
         Ok(())
@@ -174,7 +174,8 @@ impl LagPolicy {
 /// Supports one primary [`VadTier`] plus an optional secondary confirmation
 /// tier (when set, either tier can sustain active speech until both tiers
 /// observe `min_silence`, and either tier meeting its `min_speech` can trigger
-/// speech onset).
+/// speech onset). ONNX inference always runs single-threaded on the caller's
+/// thread without spawning background worker threads.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SileroConfig {
     /// Audio sample rate (`8 kHz` or `16 kHz`).
@@ -185,8 +186,6 @@ pub struct SileroConfig {
     pub secondary: Option<VadTier>,
     /// Optional real-time lag detection and recovery policy.
     pub lag: Option<LagPolicy>,
-    /// Intra-op ONNX Runtime thread count (defaults to `1`, spawning no extra threads).
-    pub intra_threads: usize,
 }
 
 impl Default for SileroConfig {
@@ -196,7 +195,6 @@ impl Default for SileroConfig {
             primary: VadTier::default(),
             secondary: None,
             lag: Some(LagPolicy::default()),
-            intra_threads: 1,
         }
     }
 }
@@ -205,8 +203,8 @@ impl SileroConfig {
     /// Validate all fields of this configuration.
     ///
     /// # Errors
-    /// Returns [`VadError::InvalidConfig`] if any threshold, lag policy, or
-    /// thread count is invalid.
+    /// Returns [`VadError::InvalidConfig`] if any threshold or lag policy is
+    /// invalid.
     pub fn validate(&self) -> Result<(), VadError> {
         self.primary.validate("primary")?;
         if let Some(secondary) = &self.secondary {
@@ -214,12 +212,6 @@ impl SileroConfig {
         }
         if let Some(lag) = &self.lag {
             lag.validate()?;
-        }
-        if self.intra_threads == 0 {
-            return Err(VadError::InvalidConfig {
-                field: "intra_threads",
-                reason: "intra_threads must be at least 1".into(),
-            });
         }
         Ok(())
     }

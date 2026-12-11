@@ -24,4 +24,3 @@ for mark in marks {
 ## Features
 
 - `download-binaries` (default): downloads prebuilt ONNX Runtime libraries at build time.
-- `load-dynamic`: dynamically loads `libonnxruntime` at runtime (disable default features and enable `load-dynamic`).

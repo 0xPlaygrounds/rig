@@ -32,5 +32,3 @@ tempfile = "3"
 default = ["download-binaries"]
 # Download prebuilt ONNX Runtime binaries at build time.
 download-binaries = ["ort/download-binaries", "ort/copy-dylibs"]
-# Load libonnxruntime dynamically at runtime (set ORT_DYLIB_PATH).
-load-dynamic = ["ort/load-dynamic"]
