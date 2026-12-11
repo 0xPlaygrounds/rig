@@ -14067,6 +14067,7 @@ dependencies = [
  "rig-test-support",
  "rig-tungstenite",
  "rig-typesafeai",
+ "rig-vad",
  "rig-vectorize",
  "rig-vertexai",
  "rig-webrtc",
@@ -15131,6 +15132,20 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "rig-vad"
+version = "0.47.2"
+dependencies = [
+ "futures",
+ "ort",
+ "rig-core",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -19382,6 +19397,15 @@ dependencies = [
  "aligned-vec",
  "num-traits",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "vad_marks"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "rig-core",
+ "rig-vad",
 ]
 
 [[package]]

@@ -97,6 +97,7 @@ features = [
     "sqlite",
     "test-utils",
     "typesafeai",
+    "vad",
     "vectorize",
     "vertexai",
     "webrtc",
@@ -325,6 +326,7 @@ opentelemetry = "0.32"
 opentelemetry-otlp = "0.32"
 opentelemetry_sdk = "0.32"
 ordered-float = "5"
+ort = { version = "=2.0.0-rc.9", default-features = false }
 # 0.4.2: the first release whose `sqlx` feature accepts sqlx 0.9.
 pgvector = "0.4.2"
 proc-macro2 = "1"
@@ -465,6 +467,8 @@ rig-tungstenite = { path = "crates/rig-tungstenite", version = "0.47.2", optiona
 # The WebRTC edge is native-only too: its stack needs sockets and builds a C
 # crypto library, both confined to that crate.
 rig-webrtc = { path = "crates/rig-webrtc", version = "0.47.2", optional = true }
+# Local Silero ONNX voice activity detection is native-only too.
+rig-vad = { path = "crates/rig-vad", version = "0.47.2", optional = true }
 # The launcher starts and signals processes, so it is native-only too.
 rig-cli = { path = "crates/rig-cli", version = "0.47.2", optional = true }
 
@@ -566,6 +570,9 @@ websocket-native-tls = ["websocket", "native-tls"]
 # A WebRTC peer connection as links (`rig-webrtc`): a data channel and an
 # audio track each way. Native-only; on wasm it adds nothing.
 webrtc = ["dep:rig-webrtc"]
+# Local Silero ONNX voice activity detection (`rig-vad`). Native-only; on wasm
+# it adds nothing.
+vad = ["dep:rig-vad"]
 rustls = [
   "rig-core/rustls",
   "rig-reqwest?/rustls",
