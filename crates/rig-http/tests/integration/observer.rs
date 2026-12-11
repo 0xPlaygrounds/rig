@@ -114,7 +114,7 @@ impl HttpClientExt for StubHttp {
 
 #[derive(Clone)]
 struct StubWs {
-    clean_close: bool,
+    close_code: Option<u16>,
 }
 
 impl WebSocketClientExt for StubWs {
@@ -123,13 +123,13 @@ impl WebSocketClientExt for StubWs {
         _request: Request<NoBody>,
         _options: ConnectOptions,
     ) -> impl std::future::Future<Output = Result<WebSocket>> + Send {
-        let clean_close = self.clean_close;
+        let close_code = self.close_code;
         async move {
             let up = futures::sink::drain().sink_map_err(|never| match never {});
             let mut frames = vec![Ok(Frame::Text("hello".into()))];
-            if clean_close {
+            if let Some(code) = close_code {
                 frames.push(Ok(Frame::Close(Some(CloseFrame {
-                    code: 1000,
+                    code,
                     reason: String::new(),
                 }))));
             }
@@ -215,13 +215,100 @@ async fn observed_http_tracks_lifecycle_isolation_interruption_and_hides_headers
     let outer = obs_outer.snapshot();
     let spawned = obs_spawned.snapshot();
 
-    // Zero header/query/key leaks anywhere.
+    // Zero header/query/key leaks anywhere (inspect raw UTF-8/byte payloads directly).
     for ev in outer.iter().chain(spawned.iter()) {
-        let rendered = format!("{ev:?}");
-        assert!(!rendered.contains("sk-observer-canary"));
-        assert!(!rendered.contains("QUERY_CANARY"));
-        assert!(!rendered.contains("RESP_SECRET_CANARY"));
+        let bytes = match ev {
+            Event::Request { body, .. } => body.as_slice(),
+            Event::Chunk { bytes, .. } => bytes.as_slice(),
+            Event::Status { .. } | Event::Completed { .. } | Event::Interrupted { .. } => &[],
+        };
+        let as_str = String::from_utf8_lossy(bytes);
+        assert!(!as_str.contains("sk-observer-canary"));
+        assert!(!as_str.contains("QUERY_CANARY"));
+        assert!(!as_str.contains("RESP_SECRET_CANARY"));
     }
+
+    // Exactly one terminal event for each observed call.
+    let terminal_count = |events: &[Event], target: CallId| {
+        events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    Event::Completed { call, .. } | Event::Interrupted { call, .. } if *call == target
+                )
+            })
+            .count()
+    };
+    assert_eq!(terminal_count(&outer, call_meta.call), 1);
+
+    // Pre-poll dropped send emits nothing.
+    let obs_prepoll = Arc::new(MemoryObserver::default());
+    let client_prepoll = Observed::new(StubHttp {
+        status: StatusCode::OK,
+        chunks: vec![Bytes::from_static(b"never")],
+    });
+    if let Some(req) = build_req(b"never-sent", None) {
+        let fut = observing(
+            Arc::clone(&obs_prepoll) as Arc<dyn Observer>,
+            client_prepoll.send(req),
+        );
+        drop(fut);
+    }
+    assert!(obs_prepoll.snapshot().is_empty());
+
+    // Interleaved single-thread `observing` scopes stay isolated across yield points.
+    let obs_a = Arc::new(MemoryObserver::default());
+    let obs_b = Arc::new(MemoryObserver::default());
+    let client_a = Observed::new(StubHttp {
+        status: StatusCode::OK,
+        chunks: vec![Bytes::from_static(b"a-chunk")],
+    });
+    let client_b = Observed::new(StubHttp {
+        status: StatusCode::OK,
+        chunks: vec![Bytes::from_static(b"b-chunk")],
+    });
+    let fut_a = observing(Arc::clone(&obs_a) as Arc<dyn Observer>, async move {
+        tokio::task::yield_now().await;
+        if let Some(req) = build_req(b"body-a", None)
+            && let Ok(resp) = client_a.send(req).await
+        {
+            let _ = rig_http::http_client::read_all(resp.into_body()).await;
+        }
+    });
+    let fut_b = observing(Arc::clone(&obs_b) as Arc<dyn Observer>, async move {
+        tokio::task::yield_now().await;
+        if let Some(req) = build_req(b"body-b", None)
+            && let Ok(resp) = client_b.send(req).await
+        {
+            let _ = rig_http::http_client::read_all(resp.into_body()).await;
+        }
+    });
+    let _ = futures::future::join(fut_a, fut_b).await;
+    assert!(
+        obs_a
+            .snapshot()
+            .iter()
+            .any(|e| matches!(e, Event::Request { body, .. } if body == b"body-a"))
+    );
+    assert!(
+        !obs_a
+            .snapshot()
+            .iter()
+            .any(|e| matches!(e, Event::Request { body, .. } if body == b"body-b"))
+    );
+    assert!(
+        obs_b
+            .snapshot()
+            .iter()
+            .any(|e| matches!(e, Event::Request { body, .. } if body == b"body-b"))
+    );
+    assert!(
+        !obs_b
+            .snapshot()
+            .iter()
+            .any(|e| matches!(e, Event::Request { body, .. } if body == b"body-a"))
+    );
 
     // Spawned observer saw ONLY spawned-body and completed cleanly.
     assert!(
@@ -260,7 +347,9 @@ async fn observed_http_tracks_lifecycle_isolation_interruption_and_hides_headers
 #[tokio::test]
 async fn observed_websocket_tracks_frames_clean_close_and_unexpected_eof() {
     let obs_clean = Arc::new(MemoryObserver::default());
-    let ws_clean = Observed::new(StubWs { clean_close: true });
+    let ws_clean = Observed::new(StubWs {
+        close_code: Some(1000),
+    });
     observing(Arc::clone(&obs_clean) as Arc<dyn Observer>, async move {
         if let Ok(req) = Request::get("wss://example.com/v1/live")
             .header("authorization", "Bearer WS_SECRET")
@@ -269,15 +358,21 @@ async fn observed_websocket_tracks_frames_clean_close_and_unexpected_eof() {
         {
             let _ = ws.sink.send(Frame::Text("ping-text".into())).await;
             while ws.stream.next().await.is_some() {}
+            // Sending on the sink after the stream terminated must NOT emit
+            // post-terminal Request events.
+            let _ = ws.sink.send(Frame::Text("after-close".into())).await;
         }
     })
     .await;
     let events = obs_clean.snapshot();
-    assert!(
-        !events
-            .iter()
-            .any(|e| format!("{e:?}").contains("WS_SECRET"))
-    );
+    for ev in &events {
+        let bytes = match ev {
+            Event::Request { body, .. } => body.as_slice(),
+            Event::Chunk { bytes, .. } => bytes.as_slice(),
+            _ => &[],
+        };
+        assert!(!String::from_utf8_lossy(bytes).contains("WS_SECRET"));
+    }
     assert!(
         events
             .iter()
@@ -289,15 +384,48 @@ async fn observed_websocket_tracks_frames_clean_close_and_unexpected_eof() {
             .any(|e| matches!(e, Event::Request { body, .. } if body == b"ping-text"))
     );
     assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::Request { body, .. } if body == b"after-close"))
+    );
+    assert!(
         events
             .iter()
             .any(|e| matches!(e, Event::Chunk { bytes, .. } if bytes == b"hello"))
     );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::Completed { .. } | Event::Interrupted { .. }))
+            .count(),
+        1
+    );
     assert!(events.iter().any(|e| matches!(e, Event::Completed { .. })));
+
+    // Abnormal Close frame (1011) records Interrupted, not Completed.
+    let obs_abnormal = Arc::new(MemoryObserver::default());
+    let ws_abnormal = Observed::new(StubWs {
+        close_code: Some(1011),
+    });
+    observing(Arc::clone(&obs_abnormal) as Arc<dyn Observer>, async move {
+        if let Ok(req) = Request::get("wss://example.com/v1/live").body(NoBody)
+            && let Ok(mut ws) = ws_abnormal.connect(req, ConnectOptions::new()).await
+        {
+            while ws.stream.next().await.is_some() {}
+        }
+    })
+    .await;
+    let abnormal = obs_abnormal.snapshot();
+    assert!(
+        abnormal
+            .iter()
+            .any(|e| matches!(e, Event::Interrupted { .. }))
+    );
+    assert!(!abnormal.iter().any(|e| matches!(e, Event::Completed { .. })));
 
     // Unexpected EOF without Close frame records Interrupted.
     let obs_eof = Arc::new(MemoryObserver::default());
-    let ws_eof = Observed::new(StubWs { clean_close: false });
+    let ws_eof = Observed::new(StubWs { close_code: None });
     observing(Arc::clone(&obs_eof) as Arc<dyn Observer>, async move {
         if let Ok(req) = Request::get("wss://example.com/v1/live").body(NoBody)
             && let Ok(mut ws) = ws_eof.connect(req, ConnectOptions::new()).await

@@ -281,3 +281,101 @@ async fn provider_request_span_records_tiers_tokens_question_count_and_zero_cont
 
     Ok(())
 }
+
+#[tokio::test]
+async fn retried_attempt_records_response_on_call_span_and_rejects_untrusted_served_tier()
+-> Result<()> {
+    let err_body = Bytes::from_static(br#"{"error":{"message":"overloaded","type":"server_error"}}"#);
+    let ok_body = Bytes::from(
+        serde_json::json!({
+            "id": "chatcmpl-retry-win",
+            "object": "chat.completion",
+            "created": 1_700_000_000,
+            "model": "gpt-4o-mini",
+            "service_tier": "untrusted tier with spaces and secret",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "won-on-retry"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 11, "completion_tokens": 3, "total_tokens": 14}
+        })
+        .to_string(),
+    );
+    let http = TelemetryHttp::new(vec![
+        (StatusCode::SERVICE_UNAVAILABLE, err_body),
+        (StatusCode::OK, ok_body),
+    ]);
+    let model = OpenAIConfig::new("sk-test")
+        .with_base_url("https://example.test/v1")
+        .connect(DynHttpClient::new(http))
+        .chat("gpt-4o-mini")
+        .layer(rig_core::driver::Retry::policy(
+            rig_core::driver::RetryPolicy::new(2)
+                .with_backoff(rig_core::driver::Backoff::fixed(std::time::Duration::ZERO)),
+        ));
+
+    let collector = SpanCollector::default();
+    let subscriber = tracing_subscriber::registry().with(collector.clone());
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let resp = model.call(CompletionRequest::new("retry span test")).await?;
+    ensure!(resp.text() == "won-on-retry");
+
+    let req_spans = collector.spans_named("provider_request");
+    ensure!(req_spans.len() == 2, "expected 2 attempts: {req_spans:?}");
+    let first = req_spans.first().ok_or_else(|| anyhow::anyhow!("missing 1"))?;
+    let second = req_spans.get(1).ok_or_else(|| anyhow::anyhow!("missing 2"))?;
+    ensure!(first.fields.get("attempt").map(String::as_str) == Some("1"));
+    ensure!(first.fields.get("outcome").map(String::as_str) == Some("overloaded"));
+    ensure!(second.fields.get("attempt").map(String::as_str) == Some("2"));
+    ensure!(second.fields.get("outcome").map(String::as_str) == Some("ok"));
+    ensure!(
+        !second.fields.contains_key("served_tier"),
+        "invalid served_tier string must be dropped: {:?}",
+        second.fields
+    );
+    ensure!(
+        !collector
+            .all_rendered()
+            .contains("untrusted tier with spaces"),
+        "untrusted served_tier leaked into tracing"
+    );
+
+    // Exactly ONE GenAI completion span must exist, and it MUST carry the
+    // winning retry's response id and token usage!
+    let genai_spans: Vec<_> = collector
+        .spans
+        .lock()
+        .map(|g| {
+            g.iter()
+                .filter(|s| s.fields.contains_key("gen_ai.operation.name"))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    ensure!(
+        genai_spans.len() == 1,
+        "expected exactly 1 GenAI span across retries, got {}",
+        genai_spans.len()
+    );
+    let genai = genai_spans
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("missing genai span"))?;
+    ensure!(
+        genai.fields.get("gen_ai.response.id").map(String::as_str) == Some("chatcmpl-retry-win"),
+        "winning retry must record response_id on GenAI span: {:?}",
+        genai.fields
+    );
+    ensure!(
+        genai
+            .fields
+            .get("gen_ai.usage.input_tokens")
+            .map(String::as_str)
+            == Some("11"),
+        "winning retry must record usage on GenAI span: {:?}",
+        genai.fields
+    );
+
+    Ok(())
+}

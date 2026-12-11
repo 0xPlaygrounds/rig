@@ -68,10 +68,17 @@ impl PolicyClock for WallClock {
     }
 
     fn sleep_until(&self, at: Duration) -> WasmBoxedFuture<'static, ()> {
-        let remaining = at.saturating_sub(self.now());
+        let clock = self.clone();
         Box::pin(async move {
-            if !remaining.is_zero() {
-                crate::wasm_compat::sleep(remaining).await;
+            loop {
+                let remaining = at.saturating_sub(clock.now());
+                if remaining.is_zero() {
+                    break;
+                }
+                // Cap each native/WASM timer slice to `LONGEST_TIMER` so huge
+                // deadlines or server-supplied `Retry-After` values never
+                // overflow `Instant + dur` on native or fire early on WASM.
+                crate::wasm_compat::sleep(remaining.min(LONGEST_TIMER)).await;
             }
         })
     }
@@ -142,6 +149,9 @@ impl PartialEq for PermitPool {
 
 impl PermitPool {
     /// Create a pool holding `capacity` concurrent permits.
+    ///
+    /// A pool with `capacity == 0` never issues permits, so [`Self::acquire`]
+    /// waits until cancelled or timed out by a [`Deadline`].
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         Self {
@@ -220,39 +230,64 @@ impl Future for AcquirePermit {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let mut state = crate::lock(&this.pool.inner);
-        let at_front = match this.waiter_id {
-            None => state.waiters.is_empty(),
-            Some(id) => state.waiters.front().is_none_or(|(front, _)| *front == id),
-        };
-        if state.available > 0 && at_front {
-            state.available = state.available.saturating_sub(1);
-            if let Some(id) = this.waiter_id.take()
-                && let Some(pos) = state.waiters.iter().position(|(w, _)| *w == id)
-            {
-                state.waiters.remove(pos);
-            }
-            this.acquired = true;
-            return Poll::Ready(Permit {
-                pool: this.pool.clone(),
-            });
-        }
-        match this.waiter_id {
-            Some(id) => {
-                if let Some((_, slot)) = state.waiters.iter_mut().find(|(w, _)| *w == id) {
-                    slot.clone_from(cx.waker());
+        let (outcome, wake_next, dropped_waker) = {
+            let mut state = crate::lock(&this.pool.inner);
+            let at_front = match this.waiter_id {
+                None => state.waiters.is_empty(),
+                Some(id) => state.waiters.front().is_none_or(|(front, _)| *front == id),
+            };
+            if state.available > 0 && at_front {
+                state.available = state.available.saturating_sub(1);
+                let removed = this.waiter_id.take().and_then(|id| {
+                    state
+                        .waiters
+                        .iter()
+                        .position(|(w, _)| *w == id)
+                        .and_then(|pos| state.waiters.remove(pos))
+                        .map(|(_, waker)| waker)
+                });
+                this.acquired = true;
+                // Pass wakeups along when multiple permits were released before
+                // the front waiter polled, preventing lost wakeups for waiters
+                // behind it.
+                let next = if state.available > 0 {
+                    state.waiters.front().map(|(_, waker)| waker.clone())
                 } else {
-                    state.waiters.push_back((id, cx.waker().clone()));
-                }
+                    None
+                };
+                (
+                    Poll::Ready(Permit {
+                        pool: this.pool.clone(),
+                    }),
+                    next,
+                    removed,
+                )
+            } else {
+                let replaced = match this.waiter_id {
+                    Some(id) => {
+                        if let Some((_, slot)) = state.waiters.iter_mut().find(|(w, _)| *w == id) {
+                            Some(std::mem::replace(slot, cx.waker().clone()))
+                        } else {
+                            state.waiters.push_back((id, cx.waker().clone()));
+                            None
+                        }
+                    }
+                    None => {
+                        let id = state.next_waiter;
+                        state.next_waiter = state.next_waiter.saturating_add(1);
+                        this.waiter_id = Some(id);
+                        state.waiters.push_back((id, cx.waker().clone()));
+                        None
+                    }
+                };
+                (Poll::Pending, None, replaced)
             }
-            None => {
-                let id = state.next_waiter;
-                state.next_waiter = state.next_waiter.saturating_add(1);
-                this.waiter_id = Some(id);
-                state.waiters.push_back((id, cx.waker().clone()));
-            }
+        };
+        drop(dropped_waker);
+        if let Some(waker) = wake_next {
+            waker.wake();
         }
-        Poll::Pending
+        outcome
     }
 }
 
@@ -264,17 +299,22 @@ impl Drop for AcquirePermit {
         let Some(id) = self.waiter_id.take() else {
             return;
         };
-        let next = {
+        let (next, removed) = {
             let mut state = crate::lock(&self.pool.inner);
-            if let Some(pos) = state.waiters.iter().position(|(w, _)| *w == id) {
-                state.waiters.remove(pos);
-            }
-            if state.available > 0 {
+            let removed = state
+                .waiters
+                .iter()
+                .position(|(w, _)| *w == id)
+                .and_then(|pos| state.waiters.remove(pos))
+                .map(|(_, waker)| waker);
+            let next = if state.available > 0 {
                 state.waiters.front().map(|(_, waker)| waker.clone())
             } else {
                 None
-            }
+            };
+            (next, removed)
         };
+        drop(removed);
         if let Some(waker) = next {
             waker.wake();
         }
@@ -354,6 +394,9 @@ impl Backoff {
     /// the initial attempt failed).
     #[must_use]
     pub fn delay(&self, retry_index: u32) -> Duration {
+        if self.initial.is_zero() || self.max.is_zero() {
+            return Duration::ZERO;
+        }
         let base = self.initial.as_secs_f64();
         let factor = if self.multiplier.is_finite() && self.multiplier > 0.0 {
             self.multiplier
@@ -492,7 +535,8 @@ impl Hedge {
         Self { after, total: None }
     }
 
-    /// Cap the total hedged wait at `total`.
+    /// Cap total operation wall time at `total` (tightened by any outer
+    /// [`Deadline`]).
     #[must_use]
     pub const fn with_total(mut self, total: Duration) -> Self {
         self.total = Some(total);
@@ -598,6 +642,13 @@ impl RequestPlan {
             (Some(a), None) | (None, Some(a)) => Some(a),
             (None, None) => None,
         }
+    }
+
+    pub(crate) fn needs_request_clone(&self) -> bool {
+        self.retry.as_ref().is_some_and(|r| r.retries > 0)
+            || self.hedge.is_some()
+            || self.fallback.is_some()
+            || self.stall.is_some_and(|s| s.resend_before_output > 0)
     }
 }
 
@@ -782,9 +833,11 @@ pub(crate) struct PlanLaunch<W: Wire, T> {
     pub(crate) idle_timeout: Option<Duration>,
     pub(crate) clock: SharedClock,
     pub(crate) prepared: crate::wire::Prepared,
+    pub(crate) call_span: tracing::Span,
     pub(crate) first_payload: Option<W::Payload>,
     pub(crate) first_state: Option<State<W::Op>>,
     pub(crate) placeholder_state: State<W::Op>,
+    pub(crate) raw_request: Option<Request<W>>,
     pub(crate) prepared_request: Option<Request<W>>,
     pub(crate) request_telemetry: RequestTelemetry,
     pub(crate) provider: String,
@@ -802,10 +855,12 @@ pub(crate) struct PlannedReading<W: Wire, T: Transport<W>> {
     idle_timeout: Option<Duration>,
     clock: SharedClock,
     prepared: crate::wire::Prepared,
+    call_span: tracing::Span,
     call_id: CallId,
     next_attempt: u32,
     first_payload: Option<W::Payload>,
     first_state: Option<State<W::Op>>,
+    raw_request: Option<Request<W>>,
     prepared_request: Option<Request<W>>,
     request_telemetry: RequestTelemetry,
     provider: String,
@@ -834,10 +889,12 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
             idle_timeout: launch.idle_timeout,
             clock: launch.clock,
             prepared: launch.prepared,
+            call_span: launch.call_span,
             call_id: CallId::next(),
             next_attempt: 1,
             first_payload: launch.first_payload,
             first_state: launch.first_state,
+            raw_request: launch.raw_request,
             prepared_request: launch.prepared_request,
             request_telemetry: launch.request_telemetry,
             provider: launch.provider,
@@ -868,6 +925,14 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         }
     }
 
+    fn can_fallback_to(&self, model: &str) -> bool {
+        let Some(base) = self.raw_request.as_ref().or(self.prepared_request.as_ref()) else {
+            return false;
+        };
+        <W::Op as Operation>::with_model_override(base, model).is_some()
+            || self.wire.with_model(model).is_some()
+    }
+
     fn effective_idle(&self) -> Option<Duration> {
         let raw = self
             .plan
@@ -878,8 +943,6 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
     }
 
     fn build_attempt(&mut self, now: Duration) -> Result<ActiveAttempt<W>, ProviderError> {
-        let attempt_num = self.next_attempt;
-        self.next_attempt = self.next_attempt.saturating_add(1);
         let model_name = self.current_model_name();
 
         let (wire, payload, state) = if self.model_index == 0
@@ -888,39 +951,63 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         {
             (self.wire.clone(), payload, state)
         } else {
-            let Some(base_request) = self.prepared_request.as_ref() else {
-                return Err(ProviderError::request(
-                    "this operation does not support cloning requests for retry, hedge, or fallback",
-                ));
-            };
             let (wire, request) = if self.model_index == 0 {
+                let Some(base_request) = self.prepared_request.as_ref() else {
+                    return Err(ProviderError::request(
+                        "this operation does not support cloning requests for retry, hedge, or fallback",
+                    ));
+                };
                 let req = <W::Op as Operation>::clone_request(base_request).ok_or_else(|| {
                     ProviderError::request("request cannot be cloned for retry or hedge")
                 })?;
                 (self.wire.clone(), req)
-            } else if let Some(overridden) =
-                <W::Op as Operation>::with_model_override(base_request, &model_name)
-            {
-                (self.wire.clone(), overridden)
-            } else if let Some(retargeted) = self.wire.with_model(&model_name) {
-                let req = <W::Op as Operation>::clone_request(base_request).ok_or_else(|| {
-                    ProviderError::request("request cannot be cloned for fallback")
-                })?;
-                (retargeted, req)
             } else {
-                return Err(ProviderError::request(format!(
-                    "model fallback to `{model_name}` is not supported by this operation or wire"
-                )));
+                let source = self
+                    .raw_request
+                    .as_ref()
+                    .or(self.prepared_request.as_ref())
+                    .ok_or_else(|| {
+                        ProviderError::request(
+                            "this operation does not support cloning requests for fallback",
+                        )
+                    })?;
+                let (wire, req) = if let Some(overridden) =
+                    <W::Op as Operation>::with_model_override(source, &model_name)
+                {
+                    (self.wire.clone(), overridden)
+                } else if let Some(retargeted) = self.wire.with_model(&model_name) {
+                    let req = <W::Op as Operation>::clone_request(source).ok_or_else(|| {
+                        ProviderError::request("request cannot be cloned for fallback")
+                    })?;
+                    (retargeted, req)
+                } else {
+                    return Err(ProviderError::request(format!(
+                        "model fallback to `{model_name}` is not supported by this operation or wire"
+                    )));
+                };
+                let describe = Descriptor {
+                    prepared: Some(&self.prepared),
+                    ..wire.describe()
+                };
+                let prepared_req = if self.raw_request.is_some() {
+                    <W::Op as Operation>::prepare(req, &describe)?
+                } else {
+                    req
+                };
+                (wire, prepared_req)
             };
             let describe = Descriptor {
                 prepared: Some(&self.prepared),
                 ..wire.describe()
             };
-            let mut call = Call::silent(&describe, self.mode);
+            let mut call = Call::with_span(&describe, self.mode, self.call_span.clone());
             let fold = <W::Op as Operation>::fold(&request, &mut call);
             let payload = wire.encode(request, self.mode)?;
             (wire, payload, State::new(fold))
         };
+
+        let attempt_num = self.next_attempt;
+        self.next_attempt = self.next_attempt.saturating_add(1);
 
         let mut extensions = self.base_extensions.clone();
         extensions.insert(AttemptMeta {
@@ -971,12 +1058,12 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
     fn start_racing(&mut self, now: Duration) -> Result<(), ProviderError> {
         let primary = self.build_attempt(now)?;
         let (hedge_due, hedge_timer) = match self.plan.hedge {
-            Some(hedge) => {
+            Some(hedge) if self.prepared_request.is_some() => {
                 let due = now.saturating_add(hedge.after);
                 let timer = self.clock.0.sleep_until(due);
                 (Some(due), Some(timer))
             }
-            None => (None, None),
+            _ => (None, None),
         };
         self.stage = Stage::Racing {
             primary: Some(primary),
@@ -993,6 +1080,11 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         cx: &mut Context<'_>,
         clock: &SharedClock,
     ) -> AttemptOutcome {
+        /// Maximum consecutive synchronous non-emitting turns before yielding
+        /// so total deadlines and sibling hedged attempts stay responsive.
+        const MAX_EMPTY_TURNS: usize = 64;
+
+        let mut empty_turns = 0usize;
         loop {
             let poll = {
                 let _entered = attempt.guard.telemetry.span().enter();
@@ -1017,8 +1109,11 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
                             Err(err) => AttemptOutcome::Failed(err.clone()),
                         };
                     }
-                    // `Input::Opened` or a non-emitting frame produced no items yet;
-                    // continue polling until an item arrives, an error occurs, or Pending.
+                    empty_turns = empty_turns.saturating_add(1);
+                    if empty_turns >= MAX_EMPTY_TURNS {
+                        cx.waker().wake_by_ref();
+                        return AttemptOutcome::Pending;
+                    }
                 }
                 Poll::Ready(Ok(ControlFlow::Break(()))) => {
                     if let Some(Err(err)) = attempt.session.tx.events.iter().find(|i| i.is_err()) {
@@ -1030,6 +1125,87 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         }
     }
 
+    /// Commit a winning attempt from `Stage::Racing`.
+    ///
+    /// For unary operations that emit no stream items (`Event = Infallible` or
+    /// empty items on `Break(())`), validates `State::conclude` *before*
+    /// cancelling the sibling attempt or settling telemetry as `"ok"`. If
+    /// `conclude` fails (for example mismatched Decisions answer count), this
+    /// returns `Err(err)` so a pending hedge can still win and retry/fallback
+    /// sees the real error.
+    fn commit_racing_winner(
+        &mut self,
+        mut attempt: ActiveAttempt<W>,
+        flow: ControlFlow<()>,
+        mut loser: Option<ActiveAttempt<W>>,
+        now: Duration,
+    ) -> Result<ControlFlow<()>, (ProviderError, Option<ActiveAttempt<W>>)> {
+        if self.mode == Mode::Unary
+            && matches!(flow, ControlFlow::Break(()))
+            && attempt.session.tx.events.is_empty()
+        {
+            let ActiveAttempt { session, mut guard } = attempt;
+            let state = session.into_machine().state;
+            let status = state.status;
+            let route = state.route.clone();
+            let request_id = state.request_id.clone();
+            let document = state.document.clone();
+            let raw = state.raw.clone();
+            let resp_telemetry = <W::Op as Operation>::response_telemetry(&state);
+            match state.conclude(&self.provider) {
+                Ok(response) => {
+                    if let Some(mut loser) = loser.take() {
+                        loser.finish_cancelled(now);
+                    }
+                    guard.telemetry.finish(
+                        now.saturating_sub(guard.started_at),
+                        status,
+                        &resp_telemetry,
+                        "ok",
+                    );
+                    self.placeholder_state.response = Some(response);
+                    self.placeholder_state.status = status;
+                    self.placeholder_state.route = route;
+                    self.placeholder_state.request_id = request_id;
+                    self.placeholder_state.document = document;
+                    self.placeholder_state.raw = raw;
+                    self.stage = Stage::Done;
+                    self.permit = None;
+                    return Ok(ControlFlow::Break(()));
+                }
+                Err(err) => {
+                    let err_status =
+                        status.or_else(|| err.provider_response_status().map(|s| s.as_u16()));
+                    guard.telemetry.finish(
+                        now.saturating_sub(guard.started_at),
+                        err_status,
+                        &resp_telemetry,
+                        err.failure_class().as_str(),
+                    );
+                    self.placeholder_state.status = status;
+                    self.placeholder_state.route = route;
+                    self.placeholder_state.request_id = request_id;
+                    return Err((err, loser));
+                }
+            }
+        }
+        if let Some(mut loser) = loser.take() {
+            loser.finish_cancelled(now);
+        }
+        if matches!(flow, ControlFlow::Break(())) {
+            if attempt.session.machine.state.end.is_none()
+                && attempt.session.machine.state.response.is_none()
+            {
+                attempt.finish_err(now, &ProviderError::Truncated);
+            } else {
+                attempt.finish_ok(now);
+            }
+            self.permit = None;
+        }
+        self.stage = Stage::Committed(attempt);
+        Ok(flow)
+    }
+
     fn check_total_deadline(&mut self, cx: &mut Context<'_>) -> Option<ProviderError> {
         let total = self.plan.effective_deadline()?;
         let deadline_at = self.total_deadline_at?;
@@ -1039,8 +1215,16 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         let timer = self
             .deadline_timer
             .get_or_insert_with(|| self.clock.0.sleep_until(deadline_at));
-        if timer.as_mut().poll(cx).is_ready() || self.clock.0.now() >= deadline_at {
-            return Some(ProviderError::TimedOut(total));
+        if timer.as_mut().poll(cx).is_ready() {
+            if self.clock.0.now() >= deadline_at {
+                return Some(ProviderError::TimedOut(total));
+            }
+            // Spurious or sliced timer wake before `deadline_at`: re-arm.
+            self.deadline_timer = Some(self.clock.0.sleep_until(deadline_at));
+            let _ = self
+                .deadline_timer
+                .as_mut()
+                .map(|t| t.as_mut().poll(cx));
         }
         None
     }
@@ -1061,8 +1245,12 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
     }
 
     fn fail_all(&mut self, now: Duration, error: ProviderError) -> Poll<Turn> {
-        match &mut self.stage {
-            Stage::Racing { primary, hedge, .. } => {
+        match std::mem::replace(&mut self.stage, Stage::Done) {
+            Stage::Racing {
+                mut primary,
+                mut hedge,
+                ..
+            } => {
                 if let Some(a) = primary.as_mut() {
                     a.finish_err(now, &error);
                 }
@@ -1070,10 +1258,15 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
                     a.finish_err(now, &error);
                 }
             }
-            Stage::Committed(a) => a.finish_err(now, &error),
+            Stage::Committed(mut attempt) => {
+                attempt.finish_err(now, &error);
+                // Preserve already-delivered items, request_id, status, and
+                // route so `Streamed::partial()` and metadata remain intact
+                // after a post-commit deadline timeout.
+                self.placeholder_state = attempt.session.into_machine().state;
+            }
             Stage::Init | Stage::WaitingPermit(_) | Stage::Backoff { .. } | Stage::Done => {}
         }
-        self.stage = Stage::Done;
         self.permit = None;
         Poll::Ready(Err(error))
     }
@@ -1086,7 +1279,8 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         error: ProviderError,
     ) -> Result<(), ProviderError> {
         // 1. Pre-output stall resend (`T3`).
-        if matches!(error, ProviderError::Stalled(_))
+        if self.prepared_request.is_some()
+            && matches!(error, ProviderError::Stalled(_))
             && let Some(stall) = self.plan.stall
             && self.stall_resends_used < stall.resend_before_output
         {
@@ -1095,7 +1289,8 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         }
 
         // 2. Typed retry policy (`X2`).
-        if let Some(retry) = &self.plan.retry
+        if self.prepared_request.is_some()
+            && let Some(retry) = &self.plan.retry
             && self.retries_used < retry.retries
             && retry.allows(error.failure_class())
         {
@@ -1104,7 +1299,16 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
             let wait = error
                 .report()
                 .retry_after(self.clock.0.system_time())
+                .map(|hint| hint.min(LONGEST_TIMER))
                 .unwrap_or_else(|| retry.backoff.delay(retry_idx));
+            if let Some(deadline_at) = self.total_deadline_at
+                && now.saturating_add(wait) >= deadline_at
+            {
+                // Waiting would exceed the remaining total deadline; return the
+                // original provider failure immediately rather than sleeping
+                // only to time out.
+                return Err(error);
+            }
             if wait.is_zero() {
                 return self.start_racing(now);
             }
@@ -1116,8 +1320,9 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
 
         // 3. Fallback model (`T8`).
         if let Some(fallback) = &self.plan.fallback
-            && self.model_index < fallback.models.len()
+            && let Some(next_model) = fallback.models.get(self.model_index)
             && fallback.matches(&error)
+            && self.can_fallback_to(next_model)
         {
             self.model_index = self.model_index.saturating_add(1);
             self.retries_used = 0;
@@ -1165,6 +1370,11 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
                 Stage::Backoff { due, timer } => {
                     if now < *due {
                         ready!(timer.as_mut().poll(cx));
+                        let after = self.clock.0.now();
+                        if after < *due {
+                            *timer = self.clock.0.sleep_until(*due);
+                            continue;
+                        }
                     }
                     let now = self.clock.0.now();
                     if let Err(err) = self.start_racing(now) {
@@ -1191,15 +1401,13 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
                             AttemptOutcome::Pending => primary = Some(attempt),
                             AttemptOutcome::Committed(flow) => {
                                 let now = self.clock.0.now();
-                                if let Some(mut loser) = hedge.take() {
-                                    loser.finish_cancelled(now);
+                                match self.commit_racing_winner(attempt, flow, hedge.take(), now) {
+                                    Ok(flow) => return Poll::Ready(Ok(flow)),
+                                    Err((err, kept_hedge)) => {
+                                        hedge = kept_hedge;
+                                        last_error = Some(err);
+                                    }
                                 }
-                                if matches!(flow, ControlFlow::Break(())) {
-                                    attempt.finish_ok(now);
-                                    self.permit = None;
-                                }
-                                self.stage = Stage::Committed(attempt);
-                                return Poll::Ready(Ok(flow));
                             }
                             AttemptOutcome::Failed(err) => {
                                 let now = self.clock.0.now();
@@ -1215,10 +1423,19 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
                         && primary.is_some()
                         && let Some(due) = hedge_due
                     {
-                        let timer_fired = self.clock.0.now() >= due
-                            || hedge_timer
-                                .as_mut()
-                                .is_some_and(|t| t.as_mut().poll(cx).is_ready());
+                        let mut timer_fired = self.clock.0.now() >= due;
+                        if !timer_fired
+                            && let Some(timer) = hedge_timer.as_mut()
+                            && timer.as_mut().poll(cx).is_ready()
+                        {
+                            if self.clock.0.now() >= due {
+                                timer_fired = true;
+                            } else {
+                                let mut rearmed = self.clock.0.sleep_until(due);
+                                let _ = rearmed.as_mut().poll(cx);
+                                hedge_timer = Some(rearmed);
+                            }
+                        }
                         if timer_fired {
                             hedge_due = None;
                             hedge_timer = None;
@@ -1236,15 +1453,14 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
                             AttemptOutcome::Pending => hedge = Some(attempt),
                             AttemptOutcome::Committed(flow) => {
                                 let now = self.clock.0.now();
-                                if let Some(mut loser) = primary.take() {
-                                    loser.finish_cancelled(now);
+                                match self.commit_racing_winner(attempt, flow, primary.take(), now)
+                                {
+                                    Ok(flow) => return Poll::Ready(Ok(flow)),
+                                    Err((err, kept_primary)) => {
+                                        primary = kept_primary;
+                                        last_error = Some(err);
+                                    }
                                 }
-                                if matches!(flow, ControlFlow::Break(())) {
-                                    attempt.finish_ok(now);
-                                    self.permit = None;
-                                }
-                                self.stage = Stage::Committed(attempt);
-                                return Poll::Ready(Ok(flow));
                             }
                             AttemptOutcome::Failed(err) => {
                                 let now = self.clock.0.now();
@@ -1293,13 +1509,32 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
                             now.saturating_sub(attempt.guard.started_at),
                         );
                     }
+                    let in_band_error = attempt
+                        .session
+                        .tx
+                        .events
+                        .iter()
+                        .find_map(|item| item.as_ref().err())
+                        .cloned();
                     match poll {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Ok(ControlFlow::Continue(()))) => {
+                            if let Some(err) = in_band_error {
+                                attempt.finish_err(now, &err);
+                                self.permit = None;
+                            }
                             return Poll::Ready(Ok(ControlFlow::Continue(())));
                         }
                         Poll::Ready(Ok(ControlFlow::Break(()))) => {
-                            attempt.finish_ok(now);
+                            if let Some(err) = in_band_error {
+                                attempt.finish_err(now, &err);
+                            } else if attempt.session.machine.state.end.is_none()
+                                && attempt.session.machine.state.response.is_none()
+                            {
+                                attempt.finish_err(now, &ProviderError::Truncated);
+                            } else {
+                                attempt.finish_ok(now);
+                            }
                             self.permit = None;
                             return Poll::Ready(Ok(ControlFlow::Break(())));
                         }

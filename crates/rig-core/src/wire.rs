@@ -201,6 +201,13 @@ pub trait Operation: Sized + 'static {
         crate::telemetry::RequestTelemetry::default()
     }
 
+    /// Resolved model identifier carried by `request`, when the request itself
+    /// can override the wire's default model.
+    fn request_model(request: &Self::Request) -> Option<&str> {
+        let _ = request;
+        None
+    }
+
     /// Content-free structural telemetry metadata extracted from `state` once
     /// an attempt settles.
     fn response_telemetry(state: &State<Self>) -> crate::telemetry::ResponseTelemetry {
@@ -247,7 +254,7 @@ pub struct Call<'a> {
     /// How the reply arrives.
     pub mode: Mode,
     pub(crate) span: tracing::Span,
-    pub(crate) silent: bool,
+    reuse_span: Option<tracing::Span>,
 }
 
 impl<'a> Call<'a> {
@@ -257,24 +264,27 @@ impl<'a> Call<'a> {
             wire,
             mode,
             span: tracing::Span::none(),
-            silent: false,
+            reuse_span: None,
         }
     }
 
-    /// A silent fold build (no GenAI tracing span emitted), used for secondary
-    /// attempts and pre-commit placeholder state.
-    pub(crate) fn silent(wire: &'a Descriptor<'a>, mode: Mode) -> Self {
+    /// A fold build reusing an existing call span (no duplicate GenAI tracing
+    /// span emitted), used for retries, hedges, fallbacks, and placeholder
+    /// state so whichever attempt commits still records response fields on the
+    /// one caller-visible span.
+    pub(crate) fn with_span(wire: &'a Descriptor<'a>, mode: Mode, span: tracing::Span) -> Self {
         Self {
             wire,
             mode,
-            span: tracing::Span::none(),
-            silent: true,
+            span: span.clone(),
+            reuse_span: Some(span),
         }
     }
 
-    /// Whether this call suppresses GenAI span creation.
-    pub(crate) fn is_silent(&self) -> bool {
-        self.silent
+    /// Existing call span to reuse instead of creating a new GenAI span, when
+    /// building a secondary attempt or placeholder fold.
+    pub(crate) fn reused_span(&self) -> Option<tracing::Span> {
+        self.reuse_span.clone()
     }
 
     /// Run the call under `span`: a unary call sends under it and a stream

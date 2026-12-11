@@ -769,7 +769,7 @@ impl SpanCombinator for tracing::Span {
 }
 
 mod request;
-pub(crate) use request::ProviderRequestSpan;
+pub(crate) use request::{ProviderRequestSpan, sanitize_served_tier};
 pub use request::{RequestTelemetry, ResponseTelemetry};
 
 #[cfg(test)]

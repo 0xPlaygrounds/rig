@@ -64,8 +64,8 @@ macro_rules! modality_operation {
                     .telemetry
                     .map_or(GenAiOperation::$telemetry, |telemetry| telemetry(call.mode));
                 debug_assert!(!telemetry.is_completion());
-                let span = if call.is_silent() {
-                    tracing::Span::none()
+                let span = if let Some(existing) = call.reused_span() {
+                    existing
                 } else {
                     SpanBuilder::new(
                         call.wire.name,

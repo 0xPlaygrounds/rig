@@ -544,3 +544,291 @@ async fn shared_permit_wait_counts_against_deadline_and_stream_drop_releases_per
 
     Ok(())
 }
+
+#[tokio::test]
+async fn permit_pool_double_release_wakes_both_queued_waiters() -> Result<()> {
+    let pool = PermitPool::new(2);
+    let p1 = pool.try_acquire().ok_or_else(|| anyhow::anyhow!("p1"))?;
+    let p2 = pool.try_acquire().ok_or_else(|| anyhow::anyhow!("p2"))?;
+
+    let mut w1 = pool.acquire();
+    let mut w2 = pool.acquire();
+    let wake_count_1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wake_count_2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    struct CountWake(Arc<std::sync::atomic::AtomicUsize>);
+    impl std::task::Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    let waker1 = Waker::from(Arc::new(CountWake(Arc::clone(&wake_count_1))));
+    let waker2 = Waker::from(Arc::new(CountWake(Arc::clone(&wake_count_2))));
+    let mut cx1 = std::task::Context::from_waker(&waker1);
+    let mut cx2 = std::task::Context::from_waker(&waker2);
+
+    ensure!(std::pin::Pin::new(&mut w1).poll(&mut cx1).is_pending());
+    ensure!(std::pin::Pin::new(&mut w2).poll(&mut cx2).is_pending());
+
+    // Release BOTH permits before either waiter polls.
+    drop(p1);
+    drop(p2);
+
+    // Waiter 1 takes its permit and MUST wake Waiter 2 for the remaining permit.
+    let got1 = std::pin::Pin::new(&mut w1).poll(&mut cx1);
+    ensure!(got1.is_ready(), "first waiter must acquire");
+    ensure!(
+        wake_count_2.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "second waiter must be woken when remaining permits are available"
+    );
+    let got2 = std::pin::Pin::new(&mut w2).poll(&mut cx2);
+    ensure!(got2.is_ready(), "second waiter must acquire");
+    drop((got1, got2));
+    ensure!(pool.available() == 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unary_fold_failure_lets_hedge_win_and_retry_after_survives_scrubbing() -> Result<()> {
+    // 1. Primary returns 200 OK with empty answers (fails DecideFold::finish),
+    //    hedge returns valid 200 OK -> hedge wins!
+    let clock = ManualClock::default();
+    let bad_empty_answers = Bytes::from(
+        serde_json::json!({
+            "id": "dec-bad",
+            "model": "gpt-6-luna",
+            "answers": []
+        })
+        .to_string(),
+    );
+    let http = ClockedHttp::new(
+        clock.clone(),
+        vec![
+            ScriptStep::Delayed {
+                delay: Duration::from_millis(600),
+                status: StatusCode::OK,
+                body: bad_empty_answers,
+            },
+            ScriptStep::Delayed {
+                delay: Duration::from_millis(200),
+                status: StatusCode::OK,
+                body: decide_ok(0.88),
+            },
+        ],
+    );
+    let model = OpenAIConfig::new("sk-test")
+        .with_base_url("https://example.test/v1")
+        .connect(DynHttpClient::new(http))
+        .decisions("gpt-6-luna")
+        .with_clock(Arc::new(clock.clone()))
+        .layer(Hedge::after(Duration::from_millis(500)));
+    let fut = model.call(DecisionRequest::new(
+        "unary fold hedge",
+        vec![Question::predicate(Some("ok".into()), "ok?")],
+    ));
+    tokio::pin!(fut);
+    let _ = tokio::time::timeout(Duration::from_millis(20), &mut fut).await;
+    // Launch hedge at 500ms.
+    clock.advance(Duration::from_millis(500));
+    let _ = tokio::time::timeout(Duration::from_millis(20), &mut fut).await;
+    // Primary finishes at 600ms with mismatched answers -> fails pre-commit; hedge still alive!
+    clock.advance(Duration::from_millis(100));
+    let _ = tokio::time::timeout(Duration::from_millis(20), &mut fut).await;
+    // Hedge finishes at 700ms with valid answer -> wins!
+    clock.advance(Duration::from_millis(100));
+    let resp = fut.await?;
+    ensure!(resp.answers.len() == 1);
+
+    // 2. Decisions 429 with `Retry-After: 2` honors the 2s wait even after scrubbing,
+    //    and a huge `Retry-After: 1e19` exceeding Deadline returns the 429 without panicking.
+    #[derive(Clone)]
+    struct RetryAfterHttp {
+        retry_after: &'static str,
+        seen_at: Arc<Mutex<Vec<Duration>>>,
+        clock: ManualClock,
+        fail_first_only: bool,
+    }
+    impl HttpClientExt for RetryAfterHttp {
+        fn send(
+            &self,
+            _req: Request<RequestBody>,
+        ) -> impl std::future::Future<Output = rig_core::http_client::Result<Response<BoxedStream>>>
+        + Send
+        + 'static {
+            let retry_after = self.retry_after;
+            let seen_at = Arc::clone(&self.seen_at);
+            let clock = self.clock.clone();
+            let fail_first_only = self.fail_first_only;
+            async move {
+                let count = {
+                    let mut g = seen_at.lock().ok();
+                    if let Some(v) = g.as_deref_mut() {
+                        v.push(clock.now());
+                        v.len()
+                    } else {
+                        1
+                    }
+                };
+                if count == 1 || !fail_first_only {
+                    let stream: BoxedStream = Box::pin(futures::stream::iter([Ok(
+                        Bytes::from_static(br#"{"error":{"message":"slow down secret"}}"#),
+                    )]));
+                    Ok(Response::builder()
+                        .status(StatusCode::TOO_MANY_REQUESTS)
+                        .header("retry-after", retry_after)
+                        .header("content-type", "application/json")
+                        .body(stream)?)
+                } else {
+                    let stream: BoxedStream = Box::pin(futures::stream::iter([Ok(decide_ok(0.9))]));
+                    Ok(Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(stream)?)
+                }
+            }
+        }
+    }
+
+    let clock_ra = ManualClock::default();
+    let seen_ra = Arc::new(Mutex::new(Vec::new()));
+    let ra_http = RetryAfterHttp {
+        retry_after: "2",
+        seen_at: Arc::clone(&seen_ra),
+        clock: clock_ra.clone(),
+        fail_first_only: true,
+    };
+    let ra_model = OpenAIConfig::new("sk-test")
+        .with_base_url("https://example.test/v1")
+        .connect(DynHttpClient::new(ra_http))
+        .decisions("gpt-6-luna")
+        .with_clock(Arc::new(clock_ra.clone()))
+        .layer(Retry::policy(
+            RetryPolicy::new(2).with_backoff(Backoff::fixed(Duration::from_millis(50))),
+        ));
+    let fut_ra = ra_model.call(DecisionRequest::new(
+        "retry-after",
+        vec![Question::predicate(Some("ok".into()), "ok?")],
+    ));
+    tokio::pin!(fut_ra);
+    let _ = tokio::time::timeout(Duration::from_millis(20), &mut fut_ra).await;
+    // At 1s (well past 50ms backoff, before 2s Retry-After): still only 1 send!
+    clock_ra.advance(Duration::from_secs(1));
+    let _ = tokio::time::timeout(Duration::from_millis(20), &mut fut_ra).await;
+    ensure!(seen_ra.lock().map(|g| g.len()).unwrap_or(0) == 1);
+    // At 2s: retry fires and succeeds!
+    clock_ra.advance(Duration::from_secs(1));
+    let resp_ra = fut_ra.await?;
+    ensure!(resp_ra.answers.len() == 1);
+
+    // Huge Retry-After (1e19) with a 5s deadline fails immediately with the scrubbed 429 (no panic!).
+    let clock_huge = ManualClock::default();
+    let huge_http = RetryAfterHttp {
+        retry_after: "1e19",
+        seen_at: Arc::new(Mutex::new(Vec::new())),
+        clock: clock_huge.clone(),
+        fail_first_only: false,
+    };
+    let huge_model = OpenAIConfig::new("sk-test")
+        .with_base_url("https://example.test/v1")
+        .connect(DynHttpClient::new(huge_http))
+        .decisions("gpt-6-luna")
+        .with_clock(Arc::new(clock_huge))
+        .layer(Deadline::total(Duration::from_secs(5)))
+        .layer(Retry::policy(RetryPolicy::new(2)));
+    let huge_err = huge_model
+        .call(DecisionRequest::new(
+            "huge retry-after",
+            vec![Question::predicate(Some("ok".into()), "ok?")],
+        ))
+        .await;
+    let Err(err) = huge_err else {
+        anyhow::bail!("expected 429 error");
+    };
+    ensure!(err.failure_class() == FailureClass::RateLimited);
+    ensure!(!err.to_string().contains("slow down secret"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn post_commit_deadline_preserves_delivered_partial_state() -> Result<()> {
+    #[derive(Clone)]
+    struct OneChunkThenHang;
+    impl HttpClientExt for OneChunkThenHang {
+        #[allow(clippy::manual_async_fn)]
+        fn send(
+            &self,
+            _req: Request<RequestBody>,
+        ) -> impl std::future::Future<Output = rig_core::http_client::Result<Response<BoxedStream>>>
+        + Send
+        + 'static {
+            async move {
+                let first = Bytes::from(format!(
+                    "data: {}\n\n",
+                    serde_json::json!({
+                        "id": "chatcmpl-partial",
+                        "object": "chat.completion.chunk",
+                        "created": 1_700_000_000,
+                        "model": "gpt-4o-mini",
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "already-delivered"}, "finish_reason": null}]
+                    })
+                ));
+                let stream: BoxedStream = Box::pin(async_stream::stream! {
+                    yield Ok(first);
+                    std::future::pending::<()>().await;
+                });
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .header("x-request-id", "req-keep-me")
+                    .body(stream)?)
+            }
+        }
+    }
+
+    let clock = ManualClock::default();
+    let model = OpenAIConfig::new("sk-test")
+        .with_base_url("https://example.test/v1")
+        .connect(DynHttpClient::new(OneChunkThenHang))
+        .chat("gpt-4o-mini")
+        .with_clock(Arc::new(clock.clone()))
+        .layer(Deadline::total(Duration::from_secs(2)));
+
+    let mut stream = model.stream(CompletionRequest::new("partial"))?;
+    let mut saw_text = false;
+    for _ in 0..4 {
+        let item = stream
+            .next()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("expected event"))??;
+        if matches!(
+            item,
+            rig_core::streaming::Item::Event(rig_core::streaming::StreamEvent::Text { ref text, .. })
+                if text == "already-delivered"
+        ) {
+            saw_text = true;
+            break;
+        }
+    }
+    ensure!(saw_text, "expected delivered text event before timeout");
+
+    // Advance past total deadline while stream is committed and waiting.
+    let next_fut = stream.next();
+    tokio::pin!(next_fut);
+    let _ = tokio::time::timeout(Duration::from_millis(20), &mut next_fut).await;
+    clock.advance(Duration::from_secs(2));
+    let timeout_item = next_fut
+        .await
+        .ok_or_else(|| anyhow::anyhow!("expected timeout item"))?;
+    ensure!(matches!(timeout_item, Err(ProviderError::TimedOut(d)) if d == Duration::from_secs(2)));
+
+    // Delivered content MUST still be present in `partial()`!
+    let partial = stream.partial();
+    ensure!(
+        partial.text() == "already-delivered",
+        "post-commit deadline must preserve delivered partial content, got {:?}",
+        partial.text()
+    );
+    Ok(())
+}

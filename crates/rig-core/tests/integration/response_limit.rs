@@ -195,5 +195,86 @@ async fn unary_and_streamed_replies_enforce_max_response_bytes_incrementally() -
         .await?;
     ensure!(ok_sse.text().len() >= TWO_MB / 2);
 
+    // 5. Exact boundary: `len == limit` succeeds and `len == limit + 1` fails,
+    //    and a non-success 503 response exceeding `limit` fails with `TooLarge`.
+    let exact_body = Bytes::from(
+        serde_json::json!({
+            "id": "chatcmpl-exact",
+            "object": "chat.completion",
+            "created": 1_700_000_000,
+            "model": "gpt-4o-mini",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "ok"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        })
+        .to_string(),
+    );
+    let exact_len = exact_body.len();
+    let exact_http = CountingLargeHttp {
+        chunks: vec![exact_body.clone()],
+        content_type: "application/json",
+        bytes_yielded: Arc::new(AtomicUsize::new(0)),
+    };
+    let ok_exact = OpenAIConfig::new("sk-test")
+        .with_base_url("https://example.test/v1")
+        .connect(DynHttpClient::new(exact_http))
+        .chat("gpt-4o-mini")
+        .with_limits(Limits::max_response_bytes(exact_len))
+        .call(CompletionRequest::new("exact"))
+        .await?;
+    ensure!(ok_exact.text() == "ok");
+
+    let over_http = CountingLargeHttp {
+        chunks: vec![exact_body],
+        content_type: "application/json",
+        bytes_yielded: Arc::new(AtomicUsize::new(0)),
+    };
+    let over_err = OpenAIConfig::new("sk-test")
+        .with_base_url("https://example.test/v1")
+        .connect(DynHttpClient::new(over_http))
+        .chat("gpt-4o-mini")
+        .with_limits(Limits::max_response_bytes(exact_len.saturating_sub(1)))
+        .call(CompletionRequest::new("over by 1"))
+        .await;
+    ensure!(matches!(
+        over_err,
+        Err(ProviderError::TooLarge { limit }) if limit == exact_len.saturating_sub(1)
+    ));
+
+    #[derive(Clone)]
+    struct BigErrorHttp;
+    impl HttpClientExt for BigErrorHttp {
+        #[allow(clippy::manual_async_fn)]
+        fn send(
+            &self,
+            _req: Request<RequestBody>,
+        ) -> impl std::future::Future<Output = rig_core::http_client::Result<Response<BoxedStream>>>
+        + Send
+        + 'static {
+            async move {
+                let payload = Bytes::from(vec![b'e'; 4096]);
+                let stream: BoxedStream = Box::pin(futures::stream::iter([Ok(payload)]));
+                Ok(Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .header("content-type", "application/json")
+                    .body(stream)?)
+            }
+        }
+    }
+    let err_too_large = OpenAIConfig::new("sk-test")
+        .with_base_url("https://example.test/v1")
+        .connect(DynHttpClient::new(BigErrorHttp))
+        .chat("gpt-4o-mini")
+        .with_limits(Limits::max_response_bytes(512))
+        .call(CompletionRequest::new("big 503"))
+        .await;
+    ensure!(matches!(
+        err_too_large,
+        Err(ProviderError::TooLarge { limit: 512 })
+    ));
+
     Ok(())
 }

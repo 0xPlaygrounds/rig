@@ -36,6 +36,21 @@ pub struct ResponseTelemetry {
     pub cache_write_tokens: Option<u64>,
 }
 
+/// Accept only short ASCII token identifiers (`<= 32` bytes of `[A-Za-z0-9_-]`)
+/// for `served_tier` so untrusted provider strings cannot carry free-form text
+/// into content-free telemetry spans.
+pub(crate) fn sanitize_served_tier(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.len() > 32
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
 /// Handle to one per-attempt content-free `provider_request` tracing span.
 pub(crate) struct ProviderRequestSpan {
     span: tracing::Span,
@@ -122,8 +137,12 @@ impl ProviderRequestSpan {
         }
         let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         self.span.record("duration_ms", ms);
-        if let Some(tier) = response.served_tier.as_deref() {
-            self.span.record("served_tier", tier);
+        if let Some(tier) = response
+            .served_tier
+            .as_deref()
+            .and_then(sanitize_served_tier)
+        {
+            self.span.record("served_tier", tier.as_str());
         }
         if let Some(v) = response.input_tokens {
             self.span.record("input_tokens", v);

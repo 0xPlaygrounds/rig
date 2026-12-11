@@ -677,16 +677,28 @@ where
             prepared: Some(&self.prepared),
             ..self.wire.describe()
         };
+        let raw_request = if self.plan.fallback.is_some() {
+            <W::Op as Operation>::clone_request(&request)
+        } else {
+            None
+        };
         let request = <W::Op as Operation>::prepare(request, &describe)?;
         let provider = describe.name.to_owned();
-        let primary_model = describe.model.unwrap_or_default().to_owned();
+        let primary_model = <W::Op as Operation>::request_model(&request)
+            .or(describe.model)
+            .unwrap_or_default()
+            .to_owned();
         let request_telemetry = <W::Op as Operation>::request_telemetry(&request);
-        let prepared_request = <W::Op as Operation>::clone_request(&request);
+        let prepared_request = if self.plan.needs_request_clone() {
+            <W::Op as Operation>::clone_request(&request)
+        } else {
+            None
+        };
         let mut call = Call::new(&describe, mode);
         let fold = <W::Op as Operation>::fold(&request, &mut call);
         let span = call.span;
-        let mut silent_call = Call::silent(&describe, mode);
-        let placeholder_fold = <W::Op as Operation>::fold(&request, &mut silent_call);
+        let mut placeholder_call = Call::with_span(&describe, mode, span.clone());
+        let placeholder_fold = <W::Op as Operation>::fold(&request, &mut placeholder_call);
         let payload = self.wire.encode(request, mode)?;
         let reading = Box::new(policy::PlannedReading::new(policy::PlanLaunch {
             wire: self.wire.clone(),
@@ -697,9 +709,11 @@ where
             idle_timeout: self.idle_timeout,
             clock: self.clock.clone(),
             prepared: self.prepared.clone(),
+            call_span: span.clone(),
             first_payload: Some(payload),
             first_state: Some(State::new(fold)),
             placeholder_state: State::new(placeholder_fold),
+            raw_request,
             prepared_request,
             request_telemetry,
             provider: provider.clone(),

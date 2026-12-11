@@ -188,8 +188,7 @@ impl Operation for Decide {
             .as_ref()
             .and_then(|end| end.extra.get("service_tier"))
             .and_then(Value::as_str)
-            .filter(|tier| !tier.is_empty())
-            .map(str::to_owned);
+            .and_then(crate::telemetry::sanitize_served_tier);
         let usage = state.end.as_ref().and_then(|end| end.usage.as_ref());
         crate::telemetry::ResponseTelemetry {
             served_tier,

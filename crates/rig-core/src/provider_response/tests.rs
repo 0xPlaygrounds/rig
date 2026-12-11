@@ -1013,4 +1013,21 @@ fn http_content_declines_classify_as_refusal_and_are_never_retried() {
     );
     assert_eq!(plain_invalid.failure_class(), FailureClass::Final);
     assert!(!plain_invalid.report().refusal);
+
+    // Explicit `code` carrying a refusal code is classified as Refusal.
+    let explicit_refusal =
+        ProviderResponseError::without_status("blocked").with_code(Some("content_filter".into()));
+    assert!(explicit_refusal.is_refusal());
+    assert_eq!(explicit_refusal.failure_class(), FailureClass::Refusal);
+
+    // Structured non-refusal code (`context_length_exceeded`) is NOT overridden by message wording.
+    let structured_overflow = crate::error::ProviderError::from_http_response(
+        StatusCode::BAD_REQUEST,
+        r#"{"error":{"code":"context_length_exceeded","message":"output blocked by content filtering policy"}}"#,
+    );
+    assert_eq!(
+        structured_overflow.failure_class(),
+        FailureClass::ContextOverflow
+    );
+    assert!(!structured_overflow.report().refusal);
 }

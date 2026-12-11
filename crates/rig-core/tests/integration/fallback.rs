@@ -221,5 +221,53 @@ async fn fallback_triggers_on_503_429_transport_drop_and_404_but_never_on_corrup
         both_fail_http.bodies().len()
     );
 
+    // 4. Decisions fallback uses `wire.with_model` path and changes only `model`.
+    let dec_ok = Bytes::from(
+        serde_json::json!({
+            "id": "dec-fb",
+            "model": "secondary-dec",
+            "answers": [{"type": "predicate", "name": "ok", "probability": 0.9}]
+        })
+        .to_string(),
+    );
+    let dec_http = FallbackHttp::new(vec![
+        ReplyAction::Response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Bytes::from_static(br#"{"error":{"message":"down"}}"#),
+        ),
+        ReplyAction::Response(StatusCode::OK, dec_ok),
+    ]);
+    let dec_model = OpenAIConfig::new("sk-test")
+        .with_base_url("https://example.test/v1")
+        .connect(DynHttpClient::new(dec_http.clone()))
+        .decisions("primary-dec")
+        .layer(Fallback::to(["secondary-dec"]));
+    let dec_resp = dec_model
+        .call(rig_core::decision::DecisionRequest::new(
+            "fallback decide",
+            vec![rig_core::decision::Question::predicate(
+                Some("ok".into()),
+                "ok?",
+            )],
+        ))
+        .await?;
+    ensure!(dec_resp.answers.len() == 1);
+    let dec_bodies = dec_http.bodies();
+    ensure!(dec_bodies.len() == 2);
+    ensure!(
+        dec_bodies
+            .first()
+            .and_then(|v| v.get("model"))
+            .and_then(Value::as_str)
+            == Some("primary-dec")
+    );
+    ensure!(
+        dec_bodies
+            .get(1)
+            .and_then(|v| v.get("model"))
+            .and_then(Value::as_str)
+            == Some("secondary-dec")
+    );
+
     Ok(())
 }

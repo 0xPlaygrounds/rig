@@ -60,8 +60,8 @@ impl Operation for Completion {
             .or(call.wire.model)
             .or_else(|| replay.map(|target| target.model()))
             .unwrap_or_default();
-        let span = if call.is_silent() {
-            tracing::Span::none()
+        let span = if let Some(existing) = call.reused_span() {
+            existing
         } else {
             SpanBuilder::new(call.wire.name, model, telemetry)
                 .streaming(matches!(call.mode, Mode::Streaming))
@@ -197,6 +197,10 @@ impl Operation for Completion {
         Some(next)
     }
 
+    fn request_model(request: &Self::Request) -> Option<&str> {
+        request.model.as_deref().filter(|m| !m.is_empty())
+    }
+
     fn request_telemetry(request: &Self::Request) -> crate::telemetry::RequestTelemetry {
         crate::telemetry::RequestTelemetry {
             operation: "chat",
@@ -215,8 +219,7 @@ impl Operation for Completion {
                     .or_else(|| value.pointer("/usage/service_tier"))
                     .and_then(serde_json::Value::as_str)
             })
-            .filter(|tier| !tier.is_empty())
-            .map(str::to_owned);
+            .and_then(crate::telemetry::sanitize_served_tier);
         let usage = state
             .end
             .as_ref()
