@@ -63,10 +63,10 @@ use crate::session::{Input, Machine, Turn, Tx};
 
 mod types;
 pub use types::{
-    BackendEvent, ClientPermissions, ContextChannel, DecisionItem, DecisionItemId,
-    DecisionItemPart, DecisionItemRole, DecisionSource, Delegation, DelegationTarget,
-    GptLiveControl, GptLiveEvent, OutputTokens, Patch, Permissions, ResponsesBackend, SessionPatch,
-    SessionSnapshot, TransportEvent,
+    BackendEvent, ClientPermissions, ContextChannel, DecisionItem, DecisionItemPart,
+    DecisionItemRole, DecisionSource, Delegation, DelegationTarget, GptLiveControl, GptLiveEvent,
+    OutputTokens, Patch, Permissions, ResponsesBackend, SessionPatch, SessionSnapshot,
+    TransportEvent,
 };
 
 /// Default audio format of a GPT Live WebSocket session: PCM at 24 kHz.

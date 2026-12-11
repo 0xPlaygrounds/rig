@@ -404,6 +404,19 @@ fn encode_reasoning_effort(reasoning: &Reasoning) -> Result<&'static str, &'stat
     }
 }
 
+fn encode_backend_tools(
+    tools: &[crate::completion::ToolDefinition],
+    field: &'static str,
+) -> Result<Vec<Value>, SetupError> {
+    tools
+        .iter()
+        .map(|tool| {
+            serde_json::to_value(ResponsesToolDefinition::from(tool.clone()))
+                .map_err(|err| SetupError::new(field, tool.name.as_str(), err.to_string()))
+        })
+        .collect()
+}
+
 fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupError> {
     let mut obj = Map::new();
     obj.insert("type".to_owned(), Value::String("responses".to_owned()));
@@ -415,15 +428,10 @@ fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupEr
         );
     }
     if !backend.tools.is_empty() {
-        let mut tools = Vec::with_capacity(backend.tools.len());
-        for tool in &backend.tools {
-            let encoded = serde_json::to_value(ResponsesToolDefinition::from(tool.clone()))
-                .map_err(|err| {
-                    SetupError::new("delegation.tools", tool.name.as_str(), err.to_string())
-                })?;
-            tools.push(encoded);
-        }
-        obj.insert("tools".to_owned(), Value::Array(tools));
+        obj.insert(
+            "tools".to_owned(),
+            Value::Array(encode_backend_tools(&backend.tools, "delegation.tools")?),
+        );
     }
     if let Some(choice) = &backend.tool_choice {
         let encoded = tool_choice(choice.clone())
@@ -891,6 +899,24 @@ fn json_value_kind(value: &Value) -> &'static str {
     }
 }
 
+fn apply_patch<T>(
+    obj: &mut Map<String, Value>,
+    key: &str,
+    patch: &Patch<T>,
+    encode: impl FnOnce(&T) -> Result<Value, LiveError>,
+) -> Result<(), LiveError> {
+    match patch {
+        Patch::Keep => {}
+        Patch::Clear => {
+            obj.insert(key.to_owned(), Value::Null);
+        }
+        Patch::Set(value) => {
+            obj.insert(key.to_owned(), encode(value)?);
+        }
+    }
+    Ok(())
+}
+
 /// Encode a [`SessionPatch`] into the `session` object of a `session.update`
 /// frame, preserving the tri-state distinction between `Patch::Keep` (omitted),
 /// `Patch::Clear` (`null`), and `Patch::Set` (encoded value).
@@ -924,43 +950,23 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
     }
 
     let mut delegation = Map::new();
-    match &patch.instructions {
-        Patch::Keep => {}
-        Patch::Clear => {
-            delegation.insert("instructions".to_owned(), Value::Null);
+    apply_patch(&mut delegation, "instructions", &patch.instructions, |s| {
+        Ok(Value::String(s.clone()))
+    })?;
+    apply_patch(&mut delegation, "tools", &patch.tools, |tools| {
+        for tool in tools {
+            validate_tool_object_schema(tool, "tools", false)?;
         }
-        Patch::Set(text) => {
-            delegation.insert("instructions".to_owned(), Value::String(text.clone()));
-        }
-    }
-    match &patch.tools {
-        Patch::Keep => {}
-        Patch::Clear => {
-            delegation.insert("tools".to_owned(), Value::Null);
-        }
-        Patch::Set(tools) => {
-            let mut encoded = Vec::with_capacity(tools.len());
-            for tool in tools {
-                validate_tool_object_schema(tool, "tools", false)?;
-                let value = serde_json::to_value(ResponsesToolDefinition::from(tool.clone()))
-                    .map_err(|err| {
-                        LiveError::Invalid(SetupError::new(
-                            "session_update.tools",
-                            tool.name.as_str(),
-                            format!("failed to encode tool definition: {err}"),
-                        ))
-                    })?;
-                encoded.push(value);
-            }
-            delegation.insert("tools".to_owned(), Value::Array(encoded));
-        }
-    }
-    match &patch.tool_choice {
-        Patch::Keep => {}
-        Patch::Clear => {
-            delegation.insert("tool_choice".to_owned(), Value::Null);
-        }
-        Patch::Set(choice) => {
+        Ok(Value::Array(encode_backend_tools(
+            tools,
+            "session_update.tools",
+        )?))
+    })?;
+    apply_patch(
+        &mut delegation,
+        "tool_choice",
+        &patch.tool_choice,
+        |choice| {
             if let ToolChoice::Specific { function_names } = choice {
                 match &patch.tools {
                     Patch::Clear => {
@@ -984,46 +990,33 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
                     Patch::Keep => {}
                 }
             }
-            let encoded = tool_choice(choice.clone()).map_err(|err| {
+            tool_choice(choice.clone()).map_err(|err| {
                 LiveError::Invalid(SetupError::new(
                     "session_update.tool_choice",
                     format!("{choice:?}"),
                     err.to_string(),
                 ))
-            })?;
-            delegation.insert("tool_choice".to_owned(), encoded);
-        }
-    }
-    match patch.parallel_tool_calls {
-        Patch::Keep => {}
-        Patch::Clear => {
-            delegation.insert("parallel_tool_calls".to_owned(), Value::Null);
-        }
-        Patch::Set(parallel) => {
-            delegation.insert("parallel_tool_calls".to_owned(), Value::Bool(parallel));
-        }
-    }
-    match patch.max_output_tokens {
-        Patch::Keep => {}
-        Patch::Clear => {
-            delegation.insert("max_output_tokens".to_owned(), Value::Null);
-        }
-        Patch::Set(tokens) => {
-            delegation.insert("max_output_tokens".to_owned(), json!(tokens.get()));
-        }
-    }
-    match patch.service_tier {
-        Patch::Keep => {}
-        Patch::Clear => {
-            delegation.insert("service_tier".to_owned(), Value::Null);
-        }
-        Patch::Set(tier) => {
-            delegation.insert(
-                "service_tier".to_owned(),
-                Value::String(service_tier_str(tier).to_owned()),
-            );
-        }
-    }
+            })
+        },
+    )?;
+    apply_patch(
+        &mut delegation,
+        "parallel_tool_calls",
+        &patch.parallel_tool_calls,
+        |&parallel| Ok(Value::Bool(parallel)),
+    )?;
+    apply_patch(
+        &mut delegation,
+        "max_output_tokens",
+        &patch.max_output_tokens,
+        |tokens| Ok(json!(tokens.get())),
+    )?;
+    apply_patch(
+        &mut delegation,
+        "service_tier",
+        &patch.service_tier,
+        |&tier| Ok(Value::String(service_tier_str(tier).to_owned())),
+    )?;
     match (&patch.reasoning, &patch.reasoning_summary) {
         (Patch::Keep, Patch::Keep) => {}
         (Patch::Clear, Patch::Clear) => {
@@ -1031,32 +1024,21 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
         }
         (reasoning_patch, summary_patch) => {
             let mut obj = Map::new();
-            match reasoning_patch {
-                Patch::Keep => {}
-                Patch::Clear => {
-                    obj.insert("effort".to_owned(), Value::Null);
+            apply_patch(&mut obj, "effort", reasoning_patch, |r| {
+                encode_reasoning_effort(r)
+                    .map(|effort| Value::String(effort.to_owned()))
+                    .map_err(LiveError::Unsupported)
+            })?;
+            apply_patch(&mut obj, "summary", summary_patch, |summary| {
+                if !matches!(summary.as_str(), "auto" | "concise" | "detailed") {
+                    return Err(LiveError::Invalid(SetupError::new(
+                        "session_update.reasoning_summary",
+                        summary,
+                        "reasoning summary must be `auto`, `concise`, or `detailed`",
+                    )));
                 }
-                Patch::Set(r) => {
-                    let effort = encode_reasoning_effort(r).map_err(LiveError::Unsupported)?;
-                    obj.insert("effort".to_owned(), Value::String(effort.to_owned()));
-                }
-            }
-            match summary_patch {
-                Patch::Keep => {}
-                Patch::Clear => {
-                    obj.insert("summary".to_owned(), Value::Null);
-                }
-                Patch::Set(summary) => {
-                    if !matches!(summary.as_str(), "auto" | "concise" | "detailed") {
-                        return Err(LiveError::Invalid(SetupError::new(
-                            "session_update.reasoning_summary",
-                            summary,
-                            "reasoning summary must be `auto`, `concise`, or `detailed`",
-                        )));
-                    }
-                    obj.insert("summary".to_owned(), Value::String(summary.clone()));
-                }
-            }
+                Ok(Value::String(summary.clone()))
+            })?;
             delegation.insert("reasoning".to_owned(), Value::Object(obj));
         }
     }
