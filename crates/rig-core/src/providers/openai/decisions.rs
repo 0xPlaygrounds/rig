@@ -242,7 +242,7 @@ fn encode_score_level(level: ScoreLevel) -> Value {
     }
 }
 
-fn encode_question(question: Question) -> Result<Value, EncodeError> {
+pub(crate) fn encode_question(question: Question) -> Result<Value, EncodeError> {
     let mut obj = Map::new();
     match question {
         Question::Predicate {

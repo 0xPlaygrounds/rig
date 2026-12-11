@@ -78,6 +78,7 @@ pub fn setup(model: &str) -> LiveSetup {
             city,
         )],
         extra: None,
+        ..LiveSetup::default()
     }
 }
 

@@ -12,6 +12,7 @@ fn setup() -> LiveSetup {
         voice: Some("Kore".into()),
         tools: vec![weather],
         extra: Some(json!({"generationConfig": {"thinkingConfig": {"thinkingBudget": 0}}})),
+        ..LiveSetup::default()
     }
 }
 

@@ -27,7 +27,7 @@ async fn main() -> Result<()> {
         delegate to the client, and say what it answers."
         .to_owned();
     // The session's track is G.711: 8 kHz once decoded.
-    let (machine, session) = GptLive::for_call(setup, AudioFormat::PCM_8K);
+    let (machine, session) = GptLive::for_call(setup, AudioFormat::PCM_8K)?;
     let exchange = async |offer| config.live_offer(&session, offer)?.post(&http).await;
     let machine = call(machine, "oai-events", exchange, alone, (&files.0, &files.1)).await?;
     println!(

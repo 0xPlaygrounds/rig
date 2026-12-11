@@ -68,6 +68,7 @@ pub fn setup(model: &str) -> Result<LiveSetup> {
         voice: None,
         tools: vec![weather],
         extra: None,
+        ..LiveSetup::default()
     })
 }
 

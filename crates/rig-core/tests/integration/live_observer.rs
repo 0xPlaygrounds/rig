@@ -446,6 +446,9 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
         fn command_id_prefix(&self) -> &'static str {
             "c"
         }
+        fn capabilities(&self) -> rig_core::live::LiveCapabilities {
+            rig_core::live::LiveCapabilities::default()
+        }
     }
 
     let escaped_gemini_audio = r#"{"serverContent":{"modelTurn":{"parts":[{"\u0069nlineData":{"mimeType":"audio/pcm","data":"AAAA"}}]}}}"#;
@@ -556,6 +559,9 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
         }
         fn command_id_prefix(&self) -> &'static str {
             "c"
+        }
+        fn capabilities(&self) -> rig_core::live::LiveCapabilities {
+            rig_core::live::LiveCapabilities::default()
         }
     }
 

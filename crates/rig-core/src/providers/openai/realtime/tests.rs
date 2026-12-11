@@ -14,6 +14,7 @@ fn setup() -> LiveSetup {
         voice: Some("marin".into()),
         tools: vec![weather],
         extra: Some(json!({"audio": {"output": {"speed": 1.1}}})),
+        ..LiveSetup::default()
     }
 }
 
@@ -498,7 +499,8 @@ fn buffer(kind: &str, id: &str) -> Value {
 
 /// A call whose channel opened and whose session the provider described.
 fn call() -> Bench<Realtime<LiveChannel>> {
-    let (machine, _) = Realtime::for_call(setup(), AudioFormat::PCM_8K);
+    let (machine, _) = Realtime::for_call(setup(), AudioFormat::PCM_8K)
+        .unwrap_or_else(|e| panic!("valid setup: {e}"));
     let mut bench = Bench::open(machine);
     bench.read([
         json!({"type": "session.created", "session": {"id": "sess_1"}}),
@@ -524,7 +526,8 @@ fn unsupported(told: &[LiveEvent]) -> usize {
 
 #[test]
 fn a_calls_offer_carries_the_setup_and_its_channel_sends_none() {
-    let (machine, session) = Realtime::for_call(setup(), AudioFormat::PCM_8K);
+    let (machine, session) = Realtime::for_call(setup(), AudioFormat::PCM_8K)
+        .unwrap_or_else(|e| panic!("valid setup: {e}"));
     // The whole of it: the track's codec is the offer's, so no format is named.
     let input = json!({"turn_detection": {"type": "server_vad"}, "transcription": {"model": "gpt-4o-mini-transcribe"}});
     let tool = json!({"type": "function", "name": "get_weather", "description": "The weather.", "parameters": {"type": "object"}});
@@ -537,7 +540,8 @@ fn a_calls_offer_carries_the_setup_and_its_channel_sends_none() {
     // What the extra fields name is theirs, the model too.
     let mut other = setup();
     other.extra = Some(json!({"model": "another"}));
-    let (_, session) = Realtime::for_call(other, AudioFormat::PCM_8K);
+    let (_, session) = Realtime::for_call(other, AudioFormat::PCM_8K)
+        .unwrap_or_else(|e| panic!("valid setup: {e}"));
     assert_eq!(session.get("model"), Some(&json!("another")));
     // Until the provider describes the session a frame is nobody's and a request is refused.
     let mut bench = Bench::open(machine);
@@ -556,7 +560,8 @@ fn a_calls_offer_carries_the_setup_and_its_channel_sends_none() {
     ]);
     assert!(matches!(bench.told().as_slice(), [LiveEvent::Ready { .. }]));
     // Before the session is ready a frame is nobody's, whatever the provider says it plays.
-    let (early, _) = Realtime::for_call(setup(), AudioFormat::PCM_8K);
+    let (early, _) = Realtime::for_call(setup(), AudioFormat::PCM_8K)
+        .unwrap_or_else(|e| panic!("valid setup: {e}"));
     let mut early = Bench::open(early);
     early.read([created("a"), buffer("started", "a")]);
     early.media(frame());
@@ -565,7 +570,8 @@ fn a_calls_offer_carries_the_setup_and_its_channel_sends_none() {
         (vec![], 1)
     );
     // On a channel that never opens a frame is nobody's and a request is refused too, and nothing waits.
-    let (unopened, _) = Realtime::for_call(setup(), AudioFormat::PCM_8K);
+    let (unopened, _) = Realtime::for_call(setup(), AudioFormat::PCM_8K)
+        .unwrap_or_else(|e| panic!("valid setup: {e}"));
     let never = crate::driver::Opening::new(std::future::pending());
     let mut never = crate::session::LinkSession::new(unopened, never);
     assert!(never.media(Duration::ZERO, frame()).is_ok());
