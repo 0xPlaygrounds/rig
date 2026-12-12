@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0-rc.1](https://github.com/0xPlaygrounds/rig/compare/rig-steel-v0.47.2...rig-steel-v0.48.0-rc.1) - 2026-12-12
+
+### Added
+
+- *(rig-ecs, rig-harness, rig-js)* move WASM-clean Harness into rig-ecs, feature-gate rig-harness, and add browser JS code mode ([#3638](https://github.com/0xPlaygrounds/rig/pull/3638)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core, rig-ecs)* cooperative cancel tokens, opt-in draining cleanup, and recursive child cancellation ([#3637](https://github.com/0xPlaygrounds/rig/pull/3637)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Other
+
+- release v0.48.0-rc.1 ([#3710](https://github.com/0xPlaygrounds/rig/pull/3710)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3710
+- *(rig-ecs, rig-harness)* [**breaking**] rename Harness to AgentCaller, move commands to rig-ecs, drop native feature ([#3650](https://github.com/0xPlaygrounds/rig/pull/3650)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(xtask, plugins, rig-cli)* functional simplification and watch, linear, describe, promote, and xtask fixes ([#3610](https://github.com/0xPlaygrounds/rig/pull/3610)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- corrections to the agent guide and help-agents from an audit against the code ([#3576](https://github.com/0xPlaygrounds/rig/pull/3576)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3576
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 ## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/rig-steel-v0.47.0...rig-steel-v0.47.1) - 2026-11-25
 
 ### Other

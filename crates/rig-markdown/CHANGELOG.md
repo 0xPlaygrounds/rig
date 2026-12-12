@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0-rc.1](https://github.com/0xPlaygrounds/rig/compare/rig-markdown-v0.47.2...rig-markdown-v0.48.0-rc.1) - 2026-12-12
+
+### Other
+
+- remove over-engineered perf fast paths and duplicate visitors ([#3684](https://github.com/0xPlaygrounds/rig/pull/3684)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3684
+- *(rig-markdown)* add printable-ASCII wrap fast path and cut render allocations ([#3669](https://github.com/0xPlaygrounds/rig/pull/3669)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(stores, rig-markdown, rig-core)* functional simplification and sqlite, markdown, neo4j, mongodb, and OAuth auth fixes ([#3608](https://github.com/0xPlaygrounds/rig/pull/3608)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 ## [0.47.0](https://github.com/0xPlaygrounds/rig/compare/rig-markdown-v0.46.0...rig-markdown-v0.47.0) - 2026-11-20
 
 ### Added

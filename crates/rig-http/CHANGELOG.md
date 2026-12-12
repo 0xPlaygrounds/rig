@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0-rc.1](https://github.com/0xPlaygrounds/rig/compare/rig-http-v0.47.2...rig-http-v0.48.0-rc.1) - 2026-12-12
+
+### Added
+
+- *(speech,vertexai)* add HTTP credential signing, streaming TTS, STT MIME/language, Google TTS, and Vertex headers/streaming/embeddings ([#3697](https://github.com/0xPlaygrounds/rig/pull/3697)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-http,rig-core)* scoped Observer, canonical RequestPlan layers, response limits, telemetry, and HTTP refusal classification ([#3689](https://github.com/0xPlaygrounds/rig/pull/3689)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core,rig-typesafeai)* add shared Decide operation and OpenAI Decisions wire ([#3687](https://github.com/0xPlaygrounds/rig/pull/3687)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] one machine-to-link contract, Responses over WebSocket, and live voice over a WebSocket and WebRTC ([#3582](https://github.com/0xPlaygrounds/rig/pull/3582)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Fixed
+
+- *(rig-http)* SSE recording mode is chosen per push, so later pushes keep the size limit ([#3543](https://github.com/0xPlaygrounds/rig/pull/3543)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Other
+
+- *(rig-http, rig-core)* SIMD SSE/NDJSON framing and single-pass stream classification ([#3657](https://github.com/0xPlaygrounds/rig/pull/3657)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-http, rig-reqwest, rig-core)* [**breaking**] unify HttpClientExt to one status-as-data send method ([#3616](https://github.com/0xPlaygrounds/rig/pull/3616)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(providers, net, harness, cli)* functional simplification and bedrock, reqwest, webrtc, and RunStart fixes ([#3604](https://github.com/0xPlaygrounds/rig/pull/3604)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-http)* [**breaking**] inline RecordedSseEvent into SseBatch ([#3529](https://github.com/0xPlaygrounds/rig/pull/3529)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 ## [0.47.0](https://github.com/0xPlaygrounds/rig/compare/rig-http-v0.46.0...rig-http-v0.47.0) - 2026-11-20
 
 ### Fixed

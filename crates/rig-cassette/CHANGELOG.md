@@ -6,6 +6,57 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0-rc.1](https://github.com/0xPlaygrounds/rig/compare/rig-cassette-v0.47.2...rig-cassette-v0.48.0-rc.1) - 2026-12-12
+
+### Added
+
+- *(catalog)* refresh from models.dev (GPT-6.3 Astra), retire rows models.dev dropped ([#3708](https://github.com/0xPlaygrounds/rig/pull/3708)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(gemini-live)* credential-sourced dial, SetupRecovery, resumption/goAway, grouped history, tool-call batching, compression, pre-roll, and silent timeout ([#3699](https://github.com/0xPlaygrounds/rig/pull/3699)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(live)* GPT Live Responses backend, sideband attach, live HTTP API, transport events, health telemetry, and language control ([#3698](https://github.com/0xPlaygrounds/rig/pull/3698)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(speech,vertexai)* add HTTP credential signing, streaming TTS, STT MIME/language, Google TTS, and Vertex headers/streaming/embeddings ([#3697](https://github.com/0xPlaygrounds/rig/pull/3697)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(live)* add GPT Live controls, native decisions, context channels, usage, splitting, and close wait ([#3696](https://github.com/0xPlaygrounds/rig/pull/3696)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(live)* add GPT Live delegation modes, startup history, client permissions, store default, voice identities, validation, startup producer, and capabilities ([#3693](https://github.com/0xPlaygrounds/rig/pull/3693)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(core,agent)* completions surface — tool strictness, optional-arg schemas, cache TTL/mode, OutputSchema, turn-retry latch & tool provenance ([#3692](https://github.com/0xPlaygrounds/rig/pull/3692)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* live audio formats, paced input track, reply boundaries, utterances, and sound-tag filter ([#3690](https://github.com/0xPlaygrounds/rig/pull/3690)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* add live command receipts, error policy, raw events, and LinkObserver ([#3688](https://github.com/0xPlaygrounds/rig/pull/3688)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core,rig-typesafeai)* add shared Decide operation and OpenAI Decisions wire ([#3687](https://github.com/0xPlaygrounds/rig/pull/3687)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] one machine-to-link contract, Responses over WebSocket, and live voice over a WebSocket and WebRTC ([#3582](https://github.com/0xPlaygrounds/rig/pull/3582)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Fixed
+
+- *(effect, rig-agent, rig-ecs)* check custom effect kind at bind, dispatch, and ECS ([#3536](https://github.com/0xPlaygrounds/rig/pull/3536)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Other
+
+- release v0.48.0-rc.1 ([#3710](https://github.com/0xPlaygrounds/rig/pull/3710)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3710
+- *(live)* split provider-specific live controls, events, and setup into typed extensions ([#3705](https://github.com/0xPlaygrounds/rig/pull/3705)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(cassette)* add six fictional 8 kHz synthetic speech clips for live voice cells ([#3695](https://github.com/0xPlaygrounds/rig/pull/3695)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- freeze stopped turn answers once and finish perf cleanup ([#3685](https://github.com/0xPlaygrounds/rig/pull/3685)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3685
+- *(rig-core)* linear-time citation span resolution and in-place citation attachment ([#3678](https://github.com/0xPlaygrounds/rig/pull/3678)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* zero-clone pairing::validate and allocation-free fast path in pairing::pair ([#3676](https://github.com/0xPlaygrounds/rig/pull/3676)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* zero-alloc JSON pointers, streaming canonical JSON, and fast partial argument parsing ([#3675](https://github.com/0xPlaygrounds/rig/pull/3675)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* zero-allocation JSON schema validation and zero-clone argument checks ([#3671](https://github.com/0xPlaygrounds/rig/pull/3671)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* eliminate allocations and redundant scans in secret redaction ([#3670](https://github.com/0xPlaygrounds/rig/pull/3670)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-cassette)* eliminate quadratic local-id canonicalization and replay value allocations ([#3661](https://github.com/0xPlaygrounds/rig/pull/3661)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] rename rig_core::session::Session to LinkSession ([#3648](https://github.com/0xPlaygrounds/rig/pull/3648)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-cassette)* typed recording fixture, shared replay verdict, exhaustive scrub, and JSONL tail safety ([#3629](https://github.com/0xPlaygrounds/rig/pull/3629)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-http, rig-reqwest, rig-core)* [**breaking**] unify HttpClientExt to one status-as-data send method ([#3616](https://github.com/0xPlaygrounds/rig/pull/3616)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core, providers)* [**breaking**] replace ReplyExtras with lazy typed reply keys (Extra<S, V>) ([#3613](https://github.com/0xPlaygrounds/rig/pull/3613)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core, rig-agent, providers)* [**breaking**] typed option keys (Opt<S, V>) over RFC 6901 pointer ProviderOptions and wire-owned refusals ([#3607](https://github.com/0xPlaygrounds/rig/pull/3607)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-cassette)* simplify state machines, lift http lint allow, and fix 6 bugs ([#3609](https://github.com/0xPlaygrounds/rig/pull/3609)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core, rig-vertexai)* [**breaking**] one spelling per provider option, shared NoOptions<E>, and drop ceremonial wrappers ([#3599](https://github.com/0xPlaygrounds/rig/pull/3599)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* functional simplification and transcription fix in Gemini, Anthropic, Cohere and Ollama providers ([#3594](https://github.com/0xPlaygrounds/rig/pull/3594)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(effect)* [**breaking**] implement Family on request types and remove family markers ([#3555](https://github.com/0xPlaygrounds/rig/pull/3555)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-cassette)* the corpus replay imports the producer's hooks and handlers instead of a copy ([#3547](https://github.com/0xPlaygrounds/rig/pull/3547)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-cassette)* parse replay interactions once at load ([#3539](https://github.com/0xPlaygrounds/rig/pull/3539)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] collapse RowGap into RowDiff ([#3530](https://github.com/0xPlaygrounds/rig/pull/3530)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-http)* [**breaking**] inline RecordedSseEvent into SseBatch ([#3529](https://github.com/0xPlaygrounds/rig/pull/3529)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] delete the unread Serve::Family, Served and family::Dynamic ([#3512](https://github.com/0xPlaygrounds/rig/pull/3512)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3512
+- *(rig-core)* [**breaking**] read a handler key's parts from the key itself (drop KeyParts) ([#3511](https://github.com/0xPlaygrounds/rig/pull/3511)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 ## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/rig-cassette-v0.47.0...rig-cassette-v0.47.1) - 2026-11-25
 
 ### Other

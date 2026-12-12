@@ -6,6 +6,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0-rc.1](https://github.com/0xPlaygrounds/rig/compare/rig-harness-v0.47.2...rig-harness-v0.48.0-rc.1) - 2026-12-12
+
+### Added
+
+- *(rig-devlog)* add git-ref devlog plugin with out-of-band WIP commits ([#3606](https://github.com/0xPlaygrounds/rig/pull/3606)) (by [mateobelanger](https://github.com/mateobelanger))
+- rig-db-sessions plugin, scoped destroy_async, and rig replay ([#3643](https://github.com/0xPlaygrounds/rig/pull/3643)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3643
+- *(rig-tui)* plugins can append keys to the hints row ([#3525](https://github.com/0xPlaygrounds/rig/pull/3525)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-basics, rig-memory, rig-tui)* /tree branch navigation, labels, LCA branch summarization, and /fork session extraction ([#3635](https://github.com/0xPlaygrounds/rig/pull/3635)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-ecs, rig-harness, rig-js)* move WASM-clean Harness into rig-ecs, feature-gate rig-harness, and add browser JS code mode ([#3638](https://github.com/0xPlaygrounds/rig/pull/3638)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Fixed
+
+- *(session, cli, mcp, acp)* harden lock ownership, fail-closed persistence, and ACP lifecycle ([#3625](https://github.com/0xPlaygrounds/rig/pull/3625)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Other
+
+- release v0.48.0-rc.1 ([#3710](https://github.com/0xPlaygrounds/rig/pull/3710)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3710
+- *(rig-ecs, rig-harness)* [**breaking**] rename Harness to AgentCaller, move commands to rig-ecs, drop native feature ([#3650](https://github.com/0xPlaygrounds/rig/pull/3650)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-ecs)* add AppPluginExt::ensure_plugin and clarify Conversation vs Session docs ([#3633](https://github.com/0xPlaygrounds/rig/pull/3633)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(providers, net, harness, cli)* functional simplification and bedrock, reqwest, webrtc, and RunStart fixes ([#3604](https://github.com/0xPlaygrounds/rig/pull/3604)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-harness, rig-cli, plugins)* functional simplification and stamp, legacy, reload, history, keys, and bridge fixes ([#3602](https://github.com/0xPlaygrounds/rig/pull/3602)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-harness)* plugin guide: a task table, commands and tools before stages, and what to do when a build fails ([#3574](https://github.com/0xPlaygrounds/rig/pull/3574)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
+* [mateobelanger](https://github.com/mateobelanger)
 ## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/rig-harness-v0.47.0...rig-harness-v0.47.1) - 2026-11-24
 
 ### Added

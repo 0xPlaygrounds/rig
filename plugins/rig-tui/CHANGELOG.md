@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0-rc.1](https://github.com/0xPlaygrounds/rig/compare/rig-tui-v0.47.2...rig-tui-v0.48.0-rc.1) - 2026-12-12
+
+### Added
+
+- *(rig-tui)* plugins can append keys to the hints row ([#3525](https://github.com/0xPlaygrounds/rig/pull/3525)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-basics, rig-memory, rig-tui)* /tree branch navigation, labels, LCA branch summarization, and /fork session extraction ([#3635](https://github.com/0xPlaygrounds/rig/pull/3635)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- typed provider failure classification end to end ([#3632](https://github.com/0xPlaygrounds/rig/pull/3632)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3632
+- *(rig-tui)* add multi-click and unit-wise text selection ([#3631](https://github.com/0xPlaygrounds/rig/pull/3631)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Fixed
+
+- *(rig-tui)* enforce completion, scroll, pane layout, picker, and editor invariants ([#3623](https://github.com/0xPlaygrounds/rig/pull/3623)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-basics, rig-tui)* a first start with no model names /login, and a refused command promises no model that is not connected ([#3575](https://github.com/0xPlaygrounds/rig/pull/3575)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Other
+
+- release v0.48.0-rc.1 ([#3710](https://github.com/0xPlaygrounds/rig/pull/3710)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3710
+- *(rig-ecs, rig-harness)* [**breaking**] rename Harness to AgentCaller, move commands to rig-ecs, drop native feature ([#3650](https://github.com/0xPlaygrounds/rig/pull/3650)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-ecs)* add AppPluginExt::ensure_plugin and clarify Conversation vs Session docs ([#3633](https://github.com/0xPlaygrounds/rig/pull/3633)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-tui, rig-basics)* simplify state machines and fix completion, title, picker, selection, budget, helper, and model bugs ([#3605](https://github.com/0xPlaygrounds/rig/pull/3605)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-harness, rig-cli, plugins)* functional simplification and stamp, legacy, reload, history, keys, and bridge fixes ([#3602](https://github.com/0xPlaygrounds/rig/pull/3602)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 ## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/rig-tui-v0.47.0...rig-tui-v0.47.1) - 2026-11-24
 
 ### Added

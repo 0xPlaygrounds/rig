@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0-rc.1](https://github.com/0xPlaygrounds/rig/compare/rig-tools-v0.47.2...rig-tools-v0.48.0-rc.1) - 2026-12-12
+
+### Fixed
+
+- *(rig-tools)* generation-guarded process groups, fail-closed batch read, and guarded edit fallback ([#3627](https://github.com/0xPlaygrounds/rig/pull/3627)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-tools)* [**breaking**] decide whether a capped read was cut from its bytes (drop fs::Prefix) ([#3521](https://github.com/0xPlaygrounds/rig/pull/3521)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Other
+
+- release v0.48.0-rc.1 ([#3710](https://github.com/0xPlaygrounds/rig/pull/3710)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3710
+- remove over-engineered perf fast paths and duplicate visitors ([#3684](https://github.com/0xPlaygrounds/rig/pull/3684)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3684
+- *(rig-tools, rig-core)* SIMD search/diff/edit, single-stat reads, and single-alloc content_hash ([#3660](https://github.com/0xPlaygrounds/rig/pull/3660)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-ecs, rig-tools)* functional simplification and stopped-call, overlay, ledger, and reference fixes ([#3601](https://github.com/0xPlaygrounds/rig/pull/3601)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- wait for conditions, not timeouts, in the slowest timing tests ([#3504](https://github.com/0xPlaygrounds/rig/pull/3504)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3504
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 ## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/rig-tools-v0.47.0...rig-tools-v0.47.1) - 2026-11-24
 
 ### Other

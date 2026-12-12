@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0-rc.1](https://github.com/0xPlaygrounds/rig/compare/rig-derive-v0.47.2...rig-derive-v0.48.0-rc.1) - 2026-12-12
+
+### Added
+
+- *(core,agent)* completions surface — tool strictness, optional-arg schemas, cache TTL/mode, OutputSchema, turn-retry latch & tool provenance ([#3692](https://github.com/0xPlaygrounds/rig/pull/3692)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Other
+
+- *(rig-vectorize, rig-qdrant, rig-milvus, rig-derive)* functional simplification and cursor, clause, limit, and envelope fixes ([#3603](https://github.com/0xPlaygrounds/rig/pull/3603)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] make Layer private and delete StreamTap ([#3531](https://github.com/0xPlaygrounds/rig/pull/3531)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] delete the unread Serve::Family, Served and family::Dynamic ([#3512](https://github.com/0xPlaygrounds/rig/pull/3512)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3512
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 ## [0.47.0](https://github.com/0xPlaygrounds/rig/compare/rig-derive-v0.46.0...rig-derive-v0.47.0) - 2026-11-20
 
 ### Other

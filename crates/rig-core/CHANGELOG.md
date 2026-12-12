@@ -6,6 +6,95 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0-rc.1](https://github.com/0xPlaygrounds/rig/compare/rig-core-v0.47.2...rig-core-v0.48.0-rc.1) - 2026-12-12
+
+### Added
+
+- *(catalog)* refresh from models.dev (GPT-6.3 Astra), retire rows models.dev dropped ([#3708](https://github.com/0xPlaygrounds/rig/pull/3708)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(vertexai,agent)* wire SDK streaming and finish output-tool retry coverage ([#3709](https://github.com/0xPlaygrounds/rig/pull/3709)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(xai)* add Grok Voice Agent live session support over Realtime dialect ([#3706](https://github.com/0xPlaygrounds/rig/pull/3706)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(live)* add GPT Live delegated-work and sideband examples with capstone proof ([#3701](https://github.com/0xPlaygrounds/rig/pull/3701)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(gemini-live)* credential-sourced dial, SetupRecovery, resumption/goAway, grouped history, tool-call batching, compression, pre-roll, and silent timeout ([#3699](https://github.com/0xPlaygrounds/rig/pull/3699)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(live)* GPT Live Responses backend, sideband attach, live HTTP API, transport events, health telemetry, and language control ([#3698](https://github.com/0xPlaygrounds/rig/pull/3698)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(speech,vertexai)* add HTTP credential signing, streaming TTS, STT MIME/language, Google TTS, and Vertex headers/streaming/embeddings ([#3697](https://github.com/0xPlaygrounds/rig/pull/3697)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(live)* add GPT Live controls, native decisions, context channels, usage, splitting, and close wait ([#3696](https://github.com/0xPlaygrounds/rig/pull/3696)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(live)* add GPT Live delegation modes, startup history, client permissions, store default, voice identities, validation, startup producer, and capabilities ([#3693](https://github.com/0xPlaygrounds/rig/pull/3693)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(core,agent)* completions surface — tool strictness, optional-arg schemas, cache TTL/mode, OutputSchema, turn-retry latch & tool provenance ([#3692](https://github.com/0xPlaygrounds/rig/pull/3692)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(catalog)* extended pricing (tiers, long-context, audio, live sessions, Decisions) ([#3691](https://github.com/0xPlaygrounds/rig/pull/3691)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* live audio formats, paced input track, reply boundaries, utterances, and sound-tag filter ([#3690](https://github.com/0xPlaygrounds/rig/pull/3690)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-http,rig-core)* scoped Observer, canonical RequestPlan layers, response limits, telemetry, and HTTP refusal classification ([#3689](https://github.com/0xPlaygrounds/rig/pull/3689)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* add live command receipts, error policy, raw events, and LinkObserver ([#3688](https://github.com/0xPlaygrounds/rig/pull/3688)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core,rig-typesafeai)* add shared Decide operation and OpenAI Decisions wire ([#3687](https://github.com/0xPlaygrounds/rig/pull/3687)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core, rig-ecs)* cooperative cancel tokens, opt-in draining cleanup, and recursive child cancellation ([#3637](https://github.com/0xPlaygrounds/rig/pull/3637)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- typed provider failure classification end to end ([#3632](https://github.com/0xPlaygrounds/rig/pull/3632)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3632
+- *(rig-core)* [**breaking**] one machine-to-link contract, Responses over WebSocket, and live voice over a WebSocket and WebRTC ([#3582](https://github.com/0xPlaygrounds/rig/pull/3582)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Fixed
+
+- *(rig-core, rig-basics, rig-agent)* fail-closed redaction, shared JSON redactor, and input/tool-name guards ([#3624](https://github.com/0xPlaygrounds/rig/pull/3624)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core, rig-vertexai)* embedding permutation integrity, Gemini cache lease/deadline safety, and usage parsing ([#3621](https://github.com/0xPlaygrounds/rig/pull/3621)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* preserve partial-reply failures, transport error causes, Responses failures/WS telemetry, and Gemini cache prefixes ([#3615](https://github.com/0xPlaygrounds/rig/pull/3615)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core, rig-agent)* fix stream decoder usage/sentinel edge cases and deduplicate delta hooks ([#3611](https://github.com/0xPlaygrounds/rig/pull/3611)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* OpenAI fragment/terminal, Copilot deadline, MiniMax image error fixes and DeepSeek keyword table ([#3597](https://github.com/0xPlaygrounds/rig/pull/3597)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(effect, rig-agent, rig-ecs)* check custom effect kind at bind, dispatch, and ECS ([#3536](https://github.com/0xPlaygrounds/rig/pull/3536)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Other
+
+- release v0.48.0-rc.1 ([#3710](https://github.com/0xPlaygrounds/rig/pull/3710)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3710
+- *(gpt-live)* drop bare String aliases and deduplicate SessionPatch encoding ([#3707](https://github.com/0xPlaygrounds/rig/pull/3707)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(live)* split provider-specific live controls, events, and setup into typed extensions ([#3705](https://github.com/0xPlaygrounds/rig/pull/3705)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* fix timer/delegation/pricing bugs and trim redundant live & driver primitives ([#3703](https://github.com/0xPlaygrounds/rig/pull/3703)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(live-fakes)* cover every GPT Live command/event, Decisions HTTP, and dual-base-URL routing ([#3700](https://github.com/0xPlaygrounds/rig/pull/3700)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* split live and gpt_live modules and wire rig-live-fakes ([#3686](https://github.com/0xPlaygrounds/rig/pull/3686)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- freeze stopped turn answers once and finish perf cleanup ([#3685](https://github.com/0xPlaygrounds/rig/pull/3685)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3685
+- remove over-engineered perf fast paths and duplicate visitors ([#3684](https://github.com/0xPlaygrounds/rig/pull/3684)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3684
+- *(rig-core)* remove parallel streamed request encoders ([#3683](https://github.com/0xPlaygrounds/rig/pull/3683)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* linear-time citation span resolution and in-place citation attachment ([#3678](https://github.com/0xPlaygrounds/rig/pull/3678)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* zero-clone pairing::validate and allocation-free fast path in pairing::pair ([#3676](https://github.com/0xPlaygrounds/rig/pull/3676)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* zero-alloc JSON pointers, streaming canonical JSON, and fast partial argument parsing ([#3675](https://github.com/0xPlaygrounds/rig/pull/3675)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* zero-allocation JSON schema validation and zero-clone argument checks ([#3671](https://github.com/0xPlaygrounds/rig/pull/3671)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* single-pass stream frame classification and in-place reassembly ([#3668](https://github.com/0xPlaygrounds/rig/pull/3668)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core, rig-tungstenite, rig-webrtc)* eliminate DOM allocations and copies on live voice hot paths ([#3656](https://github.com/0xPlaygrounds/rig/pull/3656)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* eliminate redundant prefix adaptation and deep message scans in cache_points ([#3677](https://github.com/0xPlaygrounds/rig/pull/3677)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* stream FNV-1a fingerprinting and cut per-dispatch allocations ([#3667](https://github.com/0xPlaygrounds/rig/pull/3667)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* stream completion request messages directly to JSON across providers ([#3665](https://github.com/0xPlaygrounds/rig/pull/3665)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* eliminate streaming pointer, document, and tool-call fold allocations ([#3662](https://github.com/0xPlaygrounds/rig/pull/3662)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* eliminate allocations and redundant scans in secret redaction ([#3670](https://github.com/0xPlaygrounds/rig/pull/3670)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core,rig-agent)* collapse nested async_stream and relay layers in streaming pipeline ([#3666](https://github.com/0xPlaygrounds/rig/pull/3666)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* cut allocations in history adaptation, pairing validation, and wire IDs ([#3664](https://github.com/0xPlaygrounds/rig/pull/3664)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* stream-parse builtin catalog with compact row metadata and stream-hash Gemini cache digests ([#3663](https://github.com/0xPlaygrounds/rig/pull/3663)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-tools, rig-core)* SIMD search/diff/edit, single-stat reads, and single-alloc content_hash ([#3660](https://github.com/0xPlaygrounds/rig/pull/3660)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* 2.7x-3.5x faster bit-exact cosine distance, exact search, and LSH ([#3658](https://github.com/0xPlaygrounds/rig/pull/3658)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-http, rig-core)* SIMD SSE/NDJSON framing and single-pass stream classification ([#3657](https://github.com/0xPlaygrounds/rig/pull/3657)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* simplify OpenAI dialect option mapping and fix model fallback bugs ([#3654](https://github.com/0xPlaygrounds/rig/pull/3654)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] rename rig_core::session::Session to LinkSession ([#3648](https://github.com/0xPlaygrounds/rig/pull/3648)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] quotient CancelReason over StopCause and clarify FailureClass vs ErrorKind docs ([#3646](https://github.com/0xPlaygrounds/rig/pull/3646)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-ecs)* add AppPluginExt::ensure_plugin and clarify Conversation vs Session docs ([#3633](https://github.com/0xPlaygrounds/rig/pull/3633)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-http, rig-reqwest, rig-core)* [**breaking**] unify HttpClientExt to one status-as-data send method ([#3616](https://github.com/0xPlaygrounds/rig/pull/3616)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core, providers)* [**breaking**] replace ReplyExtras with lazy typed reply keys (Extra<S, V>) ([#3613](https://github.com/0xPlaygrounds/rig/pull/3613)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core, rig-agent, providers)* [**breaking**] typed option keys (Opt<S, V>) over RFC 6901 pointer ProviderOptions and wire-owned refusals ([#3607](https://github.com/0xPlaygrounds/rig/pull/3607)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(stores, rig-markdown, rig-core)* functional simplification and sqlite, markdown, neo4j, mongodb, and OAuth auth fixes ([#3608](https://github.com/0xPlaygrounds/rig/pull/3608)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core, rig-vertexai)* [**breaking**] one spelling per provider option, shared NoOptions<E>, and drop ceremonial wrappers ([#3599](https://github.com/0xPlaygrounds/rig/pull/3599)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* functional simplification in completion, conversation and provider_response, and provider_tool params fix ([#3596](https://github.com/0xPlaygrounds/rig/pull/3596)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* functional simplification and bug fixes in Gemini caching, loaders, vector store and completion settlement ([#3595](https://github.com/0xPlaygrounds/rig/pull/3595)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* functional simplification and transcription fix in Gemini, Anthropic, Cohere and Ollama providers ([#3594](https://github.com/0xPlaygrounds/rig/pull/3594)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* functional simplification and bug fixes in catalog, serve, effect, tool, telemetry, redact and json_utils ([#3593](https://github.com/0xPlaygrounds/rig/pull/3593)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(effect)* [**breaking**] implement Family on request types and remove family markers ([#3555](https://github.com/0xPlaygrounds/rig/pull/3555)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] every dialect states its option policy (no name-based fallback) ([#3546](https://github.com/0xPlaygrounds/rig/pull/3546)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] inline HandlerFuture and StreamEvents type aliases ([#3535](https://github.com/0xPlaygrounds/rig/pull/3535)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] inline ToolCallback into DynamicTool ([#3534](https://github.com/0xPlaygrounds/rig/pull/3534)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] fold ModelPage into ModelList ([#3532](https://github.com/0xPlaygrounds/rig/pull/3532)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] collapse RowGap into RowDiff ([#3530](https://github.com/0xPlaygrounds/rig/pull/3530)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] make Layer private and delete StreamTap ([#3531](https://github.com/0xPlaygrounds/rig/pull/3531)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* replace Stamp trait with stamping functions ([#3528](https://github.com/0xPlaygrounds/rig/pull/3528)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] delete the unread Serve::Family, Served and family::Dynamic ([#3512](https://github.com/0xPlaygrounds/rig/pull/3512)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3512
+- *(rig-core)* [**breaking**] read a handler key's parts from the key itself (drop KeyParts) ([#3511](https://github.com/0xPlaygrounds/rig/pull/3511)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* make ThinkTool infallible ([#3514](https://github.com/0xPlaygrounds/rig/pull/3514)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- wait for conditions, not timeouts, in the slowest timing tests ([#3504](https://github.com/0xPlaygrounds/rig/pull/3504)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3504
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 ## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/rig-core-v0.47.0...rig-core-v0.47.1) - 2026-11-24
 
 ### Added
