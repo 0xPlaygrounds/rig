@@ -559,7 +559,10 @@ async fn usage_mute_patch_tristate_and_describe_snapshot() -> Result<()> {
                         stage = 3;
                     }
                 }
-                LiveEvent::Native(GptLiveEvent::Described(snap)) => {
+                LiveEvent::Native(GptLiveEvent::Described {
+                    snapshot: Some(snap),
+                    ..
+                }) => {
                     snapshots.push(snap);
                     if stage == 3 {
                         let _ = session.native(session_clock.now(), GptLiveControl::Describe)?;

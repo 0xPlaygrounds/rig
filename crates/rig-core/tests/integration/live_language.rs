@@ -158,7 +158,9 @@ async fn realtime_updates_transcription_language_in_place_and_receives_receipt()
         while let Some(ev) = session.event() {
             match ev {
                 LiveEvent::Accepted { command, .. } if command == cmd => saw_accepted = true,
-                LiveEvent::Heard(text) => heard.push(text),
+                LiveEvent::Heard {
+                    text, done: true, ..
+                } => heard.push(text),
                 _ => {}
             }
         }
@@ -166,7 +168,9 @@ async fn realtime_updates_transcription_language_in_place_and_receives_receipt()
     while let Some(ev) = session.event() {
         match ev {
             LiveEvent::Accepted { command, .. } if command == cmd => saw_accepted = true,
-            LiveEvent::Heard(text) => heard.push(text),
+            LiveEvent::Heard {
+                text, done: true, ..
+            } => heard.push(text),
             _ => {}
         }
     }

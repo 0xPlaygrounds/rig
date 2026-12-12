@@ -185,9 +185,14 @@ pub struct LiveCapabilities {
     /// provider's native control extension (for example,
     /// `RealtimeControl::SetLanguage`).
     pub language_in_place: bool,
-    /// Microphone input audio formats accepted by this machine.
+    /// The microphone formats this machine on its wire can be configured
+    /// with. Together with [`output_formats`](Self::output_formats) it does
+    /// not promise that every pair is valid. The format a session uses is
+    /// [`Voice::input_format`](super::Voice::input_format) or the app's own
+    /// track setup.
     pub input_formats: Vec<AudioFormat>,
-    /// Output audio formats emitted by this machine.
+    /// The reply audio formats this machine on its wire can be configured
+    /// with, on the same terms.
     pub output_formats: Vec<AudioFormat>,
     /// Protocol limits for application-side pre-flight checks.
     pub limits: LiveLimits,
@@ -208,6 +213,23 @@ pub(crate) fn validate_extra_object<'a>(
             "extra overrides must be a JSON object",
         )
     })
+}
+
+/// Whether merging `extra` over a payload would set the field at `path` or
+/// replace an object on the way to it with something that is not one.
+pub(crate) fn extra_overrides(extra: &Map<String, Value>, path: &[&str]) -> bool {
+    let Some((last, ancestors)) = path.split_last() else {
+        return false;
+    };
+    let mut level = extra;
+    for key in ancestors {
+        match level.get(*key) {
+            None => return false,
+            Some(Value::Object(next)) => level = next,
+            Some(_) => return true,
+        }
+    }
+    level.contains_key(*last)
 }
 
 fn json_kind(value: &Value) -> &'static str {

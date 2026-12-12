@@ -16,11 +16,12 @@ use crate::decision::{DecisionResponse, validate_question};
 use crate::json_utils::remove_preserving_order;
 use crate::live::{
     AudioFormat, AudioRoute, ContextFill, HistoryItem, LiveError, LiveSetup, LiveUsage, LiveWire,
-    OptObj, OptStr, OptU64, SetupError, VoiceId, merged, validate_extra_object,
+    OptObj, OptStr, OptU64, SetupError, VoiceId, extra_overrides, merged, validate_extra_object,
     validate_named_voice, validate_tool_object_schema,
 };
 use crate::message::ToolChoice;
 use crate::providers::openai::decisions::{decode_response, encode_question};
+use crate::providers::openai::encode_audio_format;
 use crate::providers::openai::responses_api::{ResponsesToolDefinition, tool_choice};
 
 /// Internal GPT Live–specific session configuration attached to [`super::GptLive`].
@@ -40,11 +41,10 @@ pub(super) const MAX_INSTRUCTION_TOKENS: u32 = 16_384;
 /// GPT Live single context-append token budget exposed on `LiveLimits`.
 pub(super) const MAX_APPEND_TOKENS: u32 = 500;
 
-fn audio_format_json(format: AudioFormat) -> Value {
-    match format {
-        AudioFormat::Pcm16 { rate } => json!({"type": "audio/pcm", "rate": rate.get()}),
-        AudioFormat::G711Mu => json!({"type": "audio/pcmu"}),
-        AudioFormat::G711A => json!({"type": "audio/pcma"}),
+fn validate_voice(voice: &VoiceId) -> Result<(), SetupError> {
+    match voice {
+        VoiceId::Named(name) => validate_named_voice(name),
+        VoiceId::Custom { id } => validate_custom_voice(id),
     }
 }
 
@@ -104,10 +104,14 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
         ));
     }
     if let Some(voice) = &setup.voice {
-        match voice {
-            VoiceId::Named(name) => validate_named_voice(name)?,
-            VoiceId::Custom { id } => validate_custom_voice(id)?,
-        }
+        validate_voice(voice)?;
+    }
+    if let Some(language) = &setup.input_language {
+        return Err(SetupError::new(
+            "input_language",
+            language.as_str(),
+            "GPT Live sets no input transcription language at startup",
+        ));
     }
     if !setup.tools.is_empty()
         && !matches!(config.delegation, Delegation::Auto | Delegation::Client)
@@ -502,7 +506,7 @@ pub(super) fn startup_session<W: LiveWire>(
     input_format: AudioFormat,
 ) -> Result<Value, SetupError> {
     // A track's codec is its offer's: the format is named only where audio is in the events.
-    let format = json!({"format": audio_format_json(input_format)});
+    let format = json!({"format": encode_audio_format(input_format)});
     let audio = (W::AUDIO == AudioRoute::Events).then_some(format);
     let voice = setup
         .voice
@@ -921,6 +925,9 @@ fn apply_patch<T>(
 /// frame, preserving the tri-state distinction between `Patch::Keep` (omitted),
 /// `Patch::Clear` (`null`), and `Patch::Set` (encoded value).
 pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveError> {
+    if let Some(voice) = &patch.voice {
+        validate_voice(voice)?;
+    }
     if let Some(extra) = &patch.extra {
         let Some(extra_obj) = extra.as_object() else {
             return Err(LiveError::Invalid(SetupError::new(
@@ -929,6 +936,19 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
                 "session update extra must be a JSON object",
             )));
         };
+        let typed = [
+            (patch.session_instructions.is_some(), &["instructions"][..]),
+            (patch.voice.is_some(), &["audio", "output", "voice"][..]),
+        ];
+        for (_, path) in typed.iter().filter(|(set, _)| *set) {
+            if extra_overrides(extra_obj, path) {
+                return Err(LiveError::Invalid(SetupError::new(
+                    "session_update.extra",
+                    path.join("."),
+                    "session update extra cannot set or replace a typed session patch field",
+                )));
+            }
+        }
         if let Some(extra_delegation) = extra_obj.get("delegation") {
             let Some(del_obj) = extra_delegation.as_object() else {
                 return Err(LiveError::Invalid(SetupError::new(
@@ -1056,6 +1076,18 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
     if !delegation.is_empty() {
         session.insert("delegation".to_owned(), Value::Object(delegation));
     }
+    if let Some(instructions) = &patch.session_instructions {
+        session.insert(
+            "instructions".to_owned(),
+            Value::String(instructions.clone()),
+        );
+    }
+    if let Some(voice) = &patch.voice {
+        session.insert(
+            "audio".to_owned(),
+            json!({"output": {"voice": voice_json(voice)}}),
+        );
+    }
     Ok(merged(Value::Object(session), patch.extra.clone()))
 }
 
@@ -1080,6 +1112,18 @@ pub(super) fn decode_session_snapshot(raw: &RawValue) -> Option<SessionSnapshot>
     let id = take_str(&mut obj, "id");
     let model = take_str(&mut obj, "model");
     let instructions = take_str(&mut obj, "instructions");
+    let voice = obj
+        .get("audio")
+        .and_then(|audio| audio.pointer("/output/voice"))
+        .and_then(|voice| match voice {
+            Value::String(name) => Some(VoiceId::Named(name.clone())),
+            Value::Object(custom) => custom
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(VoiceId::custom),
+            _ => None,
+        });
     let status = take_str(&mut obj, "status");
     let muted = take_bool(&mut obj, "muted").or_else(|| take_bool(&mut obj, "input_audio_muted"));
     let extra: BTreeMap<String, Value> = obj.into_iter().collect();
@@ -1088,6 +1132,7 @@ pub(super) fn decode_session_snapshot(raw: &RawValue) -> Option<SessionSnapshot>
         id,
         model,
         instructions,
+        voice,
         status,
         muted,
         extra,

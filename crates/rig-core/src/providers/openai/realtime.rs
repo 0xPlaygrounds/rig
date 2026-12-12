@@ -49,15 +49,17 @@
 //! # }
 //! ```
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::marker::PhantomData;
+use std::num::NonZeroU32;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
-use super::OpenAIConfig;
+use super::{OpenAIConfig, encode_audio_format};
 use crate::error::{EncodeError, ProviderError};
 use crate::http_client::{MultipartForm, NoBody, Request};
 #[cfg(test)]
@@ -67,8 +69,8 @@ use crate::live::{
     LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveExtension, LiveInput,
     LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket,
     LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies, ReplyEndReason,
-    ReplyStatus, SetupError, Voice, VoiceId, admit, close_live_error, closed, decode,
-    encode_audio_frame, merged, parse_object, send, send_mic_frame, text, validate_extra_object,
+    ReplyStatus, SetupError, Voice, VoiceId, admitted, closed, decode, encode_audio_frame,
+    extra_overrides, merged, parse_object, send, send_mic_frame, text, validate_extra_object,
     validate_named_voice, validate_tool_object_schema,
 };
 use crate::session::{Input, Machine, Turn, Tx};
@@ -99,21 +101,56 @@ pub(crate) enum RealtimeDialect {
 /// The Realtime API's default audio: PCM at 24 kHz, both ways.
 const FORMAT: AudioFormat = AudioFormat::PCM_24K;
 
-fn is_xai_audio_format(format: AudioFormat) -> bool {
-    match format {
-        AudioFormat::G711Mu | AudioFormat::G711A => true,
-        AudioFormat::Pcm16 { rate } => matches!(
-            rate.get(),
-            8_000 | 16_000 | 22_050 | 24_000 | 32_000 | 44_100 | 48_000
-        ),
+/// PCM16 at `rate` Hz, which must not be zero.
+const fn pcm(rate: u32) -> AudioFormat {
+    AudioFormat::pcm16(NonZeroU32::MIN.saturating_add(rate.saturating_sub(1)))
+}
+
+/// The formats xAI Grok Voice takes in its events, each way.
+const XAI_FORMATS: [AudioFormat; 9] = [
+    pcm(8_000),
+    pcm(16_000),
+    pcm(22_050),
+    pcm(24_000),
+    pcm(32_000),
+    pcm(44_100),
+    pcm(48_000),
+    AudioFormat::G711Mu,
+    AudioFormat::G711A,
+];
+
+/// How many of the latest speech-start items a machine remembers, to drop a repeat.
+const STARTS_KEPT: usize = 64;
+
+impl RealtimeDialect {
+    /// The formats a session on a WebSocket of this dialect can be set up
+    /// with, each way.
+    const fn formats(self) -> &'static [AudioFormat] {
+        match self {
+            Self::OpenAi => &[FORMAT],
+            Self::Xai => &XAI_FORMATS,
+        }
     }
 }
 
-fn encode_audio_format(format: AudioFormat) -> Value {
-    match format {
-        AudioFormat::Pcm16 { rate } => json!({"type": "audio/pcm", "rate": rate.get()}),
-        AudioFormat::G711Mu => json!({"type": "audio/pcmu"}),
-        AudioFormat::G711A => json!({"type": "audio/pcma"}),
+/// The input transcription object that sets `tag`, at startup or in place.
+fn transcription_json(dialect: RealtimeDialect, model: &str, tag: &LanguageTag) -> Value {
+    match dialect {
+        RealtimeDialect::OpenAi => json!({"model": model, "language": tag.as_str()}),
+        RealtimeDialect::Xai => json!({"language_hint": tag.as_str()}),
+    }
+}
+
+/// The format a session description names, where it is one this side
+/// represents. G.711 is at 8 kHz: a format naming another rate is none.
+fn decode_audio_format(value: &Value) -> Option<AudioFormat> {
+    let rate = value.get("rate").filter(|rate| !rate.is_null());
+    let g711 = rate.is_none_or(|rate| rate.as_u64() == Some(8_000));
+    match value.get("type")?.as_str()? {
+        "audio/pcm" => AudioFormat::try_pcm16(u32::try_from(rate?.as_u64()?).ok()?),
+        "audio/pcmu" if g711 => Some(AudioFormat::G711Mu),
+        "audio/pcma" if g711 => Some(AudioFormat::G711A),
+        _ => None,
     }
 }
 
@@ -190,6 +227,15 @@ impl OpenAIConfig {
 }
 
 /// The OpenAI Realtime (and OpenAI-Realtime-compatible) live voice machine.
+///
+/// [`LiveSetup::input_language`] goes in the startup transcription settings
+/// of a socket or a call's offer; a sideband refuses it. On a socket
+/// [`LiveEvent::Ready`] reports the formats the provider's first
+/// `session.updated` names, and the machine takes each one it reads as its
+/// own: [`Voice::input_format`] and [`Voice::output_format`] say which it
+/// uses. No reply audio is taken before then. Transcripts carry the
+/// provider's item and part, and the speech start of an item among the
+/// latest 64 that started is not told again.
 pub struct Realtime<W = LiveSocket> {
     dialect: RealtimeDialect,
     input_format: AudioFormat,
@@ -209,6 +255,8 @@ pub struct Realtime<W = LiveSocket> {
     replies: Replies,
     /// The provider heard the person over the reply in progress, and cancels it itself.
     interrupting: bool,
+    /// The items of the latest speech starts, oldest first.
+    starts: VecDeque<String>,
     /// The reply the provider plays on its track, and the status its
     /// generation ended with, once it has.
     playing: Option<(u64, Option<ReplyStatus>)>,
@@ -305,6 +353,7 @@ impl<W: LiveWire> Realtime<W> {
             interrupts: false,
             replies: Replies::new(format),
             interrupting: false,
+            starts: VecDeque::new(),
             playing: None,
             wire: PhantomData,
         }
@@ -369,23 +418,31 @@ impl<W: LiveWire> Realtime<W> {
                 "output": {"format": encode_audio_format(self.replies.format)},
             })
         });
+        let transcription = |model: &str| match &setup.input_language {
+            Some(tag) => transcription_json(self.dialect, model, tag),
+            None => json!({"model": model}),
+        };
         let session = match self.dialect {
             RealtimeDialect::Xai => {
                 let voice = voice_name.map(|voice| json!({"voice": voice}));
                 let audio = formats.map(|formats| json!({"audio": formats}));
+                let language = setup
+                    .input_language
+                    .as_ref()
+                    .map(|_| json!({"audio": {"input": {"transcription": transcription("")}}}));
                 let base = json!({
                     "instructions": setup.instructions,
                     "turn_detection": detection,
                     "tools": tools,
                 });
-                merged(merged(base, voice), audio)
+                merged(merged(merged(base, voice), audio), language)
             }
             RealtimeDialect::OpenAi => {
                 let voice = voice_name.map(|voice| json!({"output": {"voice": voice}}));
                 let audio = json!({
                     "input": {
                         "turn_detection": detection,
-                        "transcription": {"model": "gpt-4o-mini-transcribe"},
+                        "transcription": transcription("gpt-4o-mini-transcribe"),
                     },
                     "output": {},
                 });
@@ -512,7 +569,26 @@ impl<W: LiveWire> Realtime<W> {
             .as_ref()
             .map(|s| text(s, "/model").to_owned())
             .unwrap_or_default();
-        out.emit(LiveEvent::Ready { session, model })
+        // A track's codec and a sideband's call are set up elsewhere: only a socket's echo is read.
+        let echo = |pointer: &str| {
+            let echoed = parsed.as_ref().and_then(|s| s.pointer(pointer));
+            echoed
+                .filter(|_| W::AUDIO == AudioRoute::Events)
+                .and_then(decode_audio_format)
+        };
+        let (input, output) = (echo("/audio/input/format"), echo("/audio/output/format"));
+        if let Some(format) = input {
+            self.input_format = format;
+        }
+        if let Some(format) = output {
+            self.replies.format = format;
+        }
+        out.emit(LiveEvent::Ready {
+            session,
+            model,
+            input,
+            output,
+        })
     }
 
     /// End `reply` with the provider's `status`, or as cut when it was: it is
@@ -665,7 +741,12 @@ impl<W: LiveWire> LiveMachine for Realtime<W> {
     fn capabilities(&self) -> LiveCapabilities {
         let (cut, input_formats, output_formats) = match W::AUDIO {
             AudioRoute::Elsewhere => (CutSupport::None, Vec::new(), Vec::new()),
-            AudioRoute::Events | AudioRoute::Track => (
+            AudioRoute::Events => {
+                let formats = self.dialect.formats().to_vec();
+                (CutSupport::Provider, formats.clone(), formats)
+            }
+            // A track's audio is decoded to the format the app chose.
+            AudioRoute::Track => (
                 CutSupport::Provider,
                 vec![self.input_format],
                 vec![self.replies.format],
@@ -728,16 +809,21 @@ fn validate_realtime_setup_for_wire<W: LiveWire>(
             "model must not be empty for a Realtime WebRTC offer",
         ));
     }
+    if W::AUDIO == AudioRoute::Elsewhere
+        && let Some(language) = &setup.input_language
+    {
+        return Err(SetupError::new(
+            "input_language",
+            language.as_str(),
+            "a sideband sets no input transcription language: set it on the call",
+        ));
+    }
     if W::AUDIO == AudioRoute::Events {
         for (field, format) in [
             ("input_format", input_format),
             ("output_format", output_format),
         ] {
-            let ok = match dialect {
-                RealtimeDialect::OpenAi => format == FORMAT,
-                RealtimeDialect::Xai => is_xai_audio_format(format),
-            };
-            if !ok {
+            if !dialect.formats().contains(&format) {
                 let reason = match dialect {
                     RealtimeDialect::OpenAi => {
                         "OpenAI Realtime WebSocket audio requires 24 kHz PCM16"
@@ -786,7 +872,21 @@ fn validate_realtime_setup(setup: &LiveSetup) -> Result<(), SetupError> {
             "Realtime does not support startup history in LiveSetup",
         ));
     }
-    let _ = validate_extra_object(&setup.extra, "extra")?;
+    let extra = validate_extra_object(&setup.extra, "extra")?;
+    // Typed and raw transcription language would race in one merged setup.
+    if setup.input_language.is_some()
+        && let Some(extra) = extra
+    {
+        for leaf in ["language", "language_hint"] {
+            if extra_overrides(extra, &["audio", "input", "transcription", leaf]) {
+                return Err(SetupError::new(
+                    "extra",
+                    "audio.input.transcription",
+                    "extra cannot set or replace the transcription language LiveSetup::input_language sets",
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -819,7 +919,7 @@ impl<W: LiveWire> Machine for Realtime<W> {
             Input::Frame(_, frame) => frame,
             Input::Command(command) => return self.ask(now, command, out),
             Input::Closed(close) => {
-                let close_err = close_live_error(close.as_ref());
+                let close_err = LiveError::from_close(close.as_ref());
                 self.replies.fail_unsettled(&close_err, out)?;
                 return closed(close, out);
             }
@@ -856,6 +956,8 @@ impl<W: LiveWire> Machine for Realtime<W> {
         };
         let response_id = event.response_id.as_str();
         let reply = |replies: &Replies| replies.of(response_id);
+        // The item an event names, where it names one.
+        let item = event.item_id.as_option().filter(|item| !item.is_empty());
         // The part of a reply's audio an event names. No index is the first.
         let part = (
             event.item_id.as_str(),
@@ -870,12 +972,40 @@ impl<W: LiveWire> Machine for Realtime<W> {
                 self.set_up(event.event_id.as_option(), event.session, out)?
             }
             "input_audio_buffer.speech_started" => {
+                if let Some(item) = item {
+                    // A repeat of a start already told must not mark a newer reply as interrupted.
+                    if self.starts.iter().any(|seen| seen == item) {
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                    if self.starts.len() == STARTS_KEPT {
+                        self.starts.pop_front();
+                    }
+                    self.starts.push_back(item.to_owned());
+                }
                 self.interrupting = self.interrupts && self.replies.open().is_some();
-                out.emit(LiveEvent::PersonStarted)?;
+                let item = item.map(str::to_owned);
+                out.emit(LiveEvent::PersonStarted { item })?;
             }
             "input_audio_buffer.speech_stopped" => out.emit(LiveEvent::PersonStopped)?,
-            "conversation.item.input_audio_transcription.completed" => {
-                out.emit(LiveEvent::Heard(event.transcript.into_owned()))?;
+            kind @ ("conversation.item.input_audio_transcription.delta"
+            | "conversation.item.input_audio_transcription.completed") => {
+                let done = kind.ends_with(".completed");
+                let text = if done {
+                    &event.transcript
+                } else {
+                    &event.delta
+                };
+                if let Some(text) = text.as_option() {
+                    out.emit(LiveEvent::Heard {
+                        item: item.map(str::to_owned),
+                        content_index: event.content_index.0,
+                        text: text.to_owned(),
+                        done,
+                    })?;
+                }
+                if !done {
+                    self.mirror(event.kind.as_str(), &frame, out)?;
+                }
             }
             "response.created" => {
                 let id = event.response.0.as_ref().map_or("", |r| r.id.as_str());
@@ -888,6 +1018,10 @@ impl<W: LiveWire> Machine for Realtime<W> {
             "response.output_audio.delta" | "response.audio.delta"
                 if W::AUDIO == AudioRoute::Events =>
             {
+                // Its format may change at Ready: audio before it is not taken.
+                if !self.ready {
+                    return Ok(ControlFlow::Continue(()));
+                }
                 let data = decode(event.delta.as_str())?;
                 // Audio names its own reply: a late chunk is not the next
                 // reply's, and audio that names none is held back.
@@ -896,12 +1030,27 @@ impl<W: LiveWire> Machine for Realtime<W> {
                     out.emit(LiveEvent::Audio(chunk))?;
                 }
             }
-            "response.output_audio_transcript.delta" | "response.audio_transcript.delta" => {
-                if let Some(reply) = self.replies.saying(response_id) {
+            kind @ ("response.output_audio_transcript.delta"
+            | "response.audio_transcript.delta"
+            | "response.output_audio_transcript.done"
+            | "response.audio_transcript.done") => {
+                let done = kind.ends_with(".done");
+                // A piece is of a reply in progress; the whole text may correct one that ended.
+                let (reply, text) = match done {
+                    false => (self.replies.saying(response_id), &event.delta),
+                    true => (self.replies.of(response_id), &event.transcript),
+                };
+                if let (Some(reply), Some(text)) = (reply, text.as_option()) {
                     out.emit(LiveEvent::Said {
                         reply,
-                        text: event.delta.into_owned(),
+                        item: item.map(str::to_owned),
+                        content_index: event.content_index.0,
+                        text: text.to_owned(),
+                        done,
                     })?;
+                }
+                if done {
+                    self.mirror(event.kind.as_str(), &frame, out)?;
                 }
             }
             "response.function_call_arguments.done" => {
@@ -1053,22 +1202,30 @@ impl<W: LiveWire> Machine for Realtime<W> {
 }
 
 impl<W: LiveWire> Realtime<W> {
+    /// Tell a typed frame also as [`LiveEvent::Raw`] when raw events are on,
+    /// so an observer of raw frames keeps it.
+    fn mirror(
+        &self,
+        kind: &str,
+        frame: &str,
+        out: &mut Tx<W, LiveEvent>,
+    ) -> Result<(), ProviderError> {
+        if self.options.raw_events {
+            out.emit(LiveEvent::Raw(RawFrame {
+                kind: kind.to_owned(),
+                body: frame.to_owned(),
+            }))?;
+        }
+        Ok(())
+    }
+
     fn ask(
         &mut self,
         now: Duration,
         input: LiveInput<RealtimeControl>,
         out: &mut Tx<W, LiveEvent>,
     ) -> Turn {
-        if let Err(refused) = admit(W::AUDIO, self.ready, &input) {
-            match input {
-                LiveInput::Control(command, _) => {
-                    out.emit(LiveEvent::Refused {
-                        command,
-                        error: refused,
-                    })?;
-                }
-                LiveInput::Media(_) => out.emit(LiveEvent::Error(refused))?,
-            }
+        if !admitted(W::AUDIO, self.ready, &input, out)? {
             return Ok(ControlFlow::Continue(()));
         }
         match input {
@@ -1199,27 +1356,11 @@ impl<W: LiveWire> Realtime<W> {
                     return Ok(ControlFlow::Continue(()));
                 }
                 let wire_id = self.ids.wire_id(command);
+                let transcription = transcription_json(self.dialect, model, &tag);
+                let audio = json!({"audio": {"input": {"transcription": transcription}}});
                 let session = match self.dialect {
-                    RealtimeDialect::OpenAi => json!({
-                        "type": "realtime",
-                        "audio": {
-                            "input": {
-                                "transcription": {
-                                    "model": model,
-                                    "language": tag.as_str(),
-                                }
-                            }
-                        }
-                    }),
-                    RealtimeDialect::Xai => json!({
-                        "audio": {
-                            "input": {
-                                "transcription": {
-                                    "language_hint": tag.as_str(),
-                                }
-                            }
-                        }
-                    }),
+                    RealtimeDialect::OpenAi => merged(json!({"type": "realtime"}), Some(audio)),
+                    RealtimeDialect::Xai => audio,
                 };
                 send(
                     out,

@@ -459,6 +459,11 @@ pub struct LiveSetup {
     pub instructions: String,
     /// The voice, or the provider's default.
     pub voice: Option<VoiceId>,
+    /// The language the provider transcribes the person's speech in, or its
+    /// own choice. It names no language of the replies. A machine that
+    /// cannot set it at startup refuses `Some` with [`SetupError`]; one that
+    /// can rejects extra fields that set or replace the same setting.
+    pub input_language: Option<LanguageTag>,
     /// The tools the model may call. A provider that takes no tool list is
     /// told only that there are tools, and its call names none.
     pub tools: Vec<ToolDefinition>,
@@ -570,14 +575,34 @@ pub enum LiveEvent<E = Infallible> {
         /// The model: as the provider named it, or as the setup did where
         /// the provider names none.
         model: String,
+        /// The microphone format the provider reported it set up, where it
+        /// reported one this type represents. `None` confirms nothing: the
+        /// machine keeps its configured format.
+        input: Option<AudioFormat>,
+        /// The reply audio format the provider reported, on the same terms.
+        output: Option<AudioFormat>,
     },
     /// The provider reported the person speaking. Some providers report it
     /// only when it interrupts a reply, and some never.
-    PersonStarted,
+    PersonStarted {
+        /// The provider's id of the item the speech becomes, where it names one.
+        item: Option<String>,
+    },
     /// The provider heard the person stop.
     PersonStopped,
-    /// What the provider heard the person say, in pieces.
-    Heard(String),
+    /// What the provider heard the person say. A piece that is not `done`
+    /// adds to the text of its item and part. A `done` one is the whole
+    /// text of that item and part, and replaces what the pieces said.
+    Heard {
+        /// The provider's id of the item, where it names one.
+        item: Option<String>,
+        /// The part of the item, where the provider names one.
+        content_index: Option<u64>,
+        /// The text.
+        text: String,
+        /// Whether this is the whole text rather than a piece.
+        done: bool,
+    },
     /// A reply began.
     ReplyStarted {
         /// Its number in this session, from 1.
@@ -585,13 +610,22 @@ pub enum LiveEvent<E = Infallible> {
     },
     /// Audio of a reply. None is emitted for a reply after it was cut or ended.
     Audio(AudioChunk),
-    /// What a reply says, as text, in pieces. A cut does not stop them: a
-    /// piece that comes for a cut reply before its end is told.
+    /// What a reply says, as text. A cut does not stop it: a piece that
+    /// comes for a cut reply before its end is told. A piece that is not
+    /// `done` adds to the text of its reply, item and part. A `done` one is
+    /// the whole text of those, and replaces what the pieces said; it may
+    /// come after the reply ended.
     Said {
         /// The reply.
         reply: u64,
+        /// The provider's id of the item, where it names one.
+        item: Option<String>,
+        /// The part of the item, where the provider names one.
+        content_index: Option<u64>,
         /// The text.
         text: String,
+        /// Whether this is the whole text rather than a piece.
+        done: bool,
     },
     /// The model calls a tool. Answer with [`LiveControl::ToolResult`]. A
     /// call is announced once, and none for a reply that was cut or ended.
@@ -674,7 +708,8 @@ pub enum LiveEvent<E = Infallible> {
     /// Provider-specific live event.
     Native(E),
     /// An unrecognized JSON object frame received on the wire (emitted only
-    /// when [`LiveOptions::raw_events`] is enabled).
+    /// when [`LiveOptions::raw_events`] is enabled). A machine may also
+    /// mirror a frame it types, where its documentation names that frame.
     Raw(RawFrame),
     /// The provider ended the session in order, for this reason.
     Ended(String),
@@ -688,13 +723,45 @@ impl<E> LiveEvent<E> {
     #[must_use]
     pub fn map_provider<F>(self, f: impl FnOnce(E) -> F) -> LiveEvent<F> {
         match self {
-            Self::Ready { session, model } => LiveEvent::Ready { session, model },
-            Self::PersonStarted => LiveEvent::PersonStarted,
+            Self::Ready {
+                session,
+                model,
+                input,
+                output,
+            } => LiveEvent::Ready {
+                session,
+                model,
+                input,
+                output,
+            },
+            Self::PersonStarted { item } => LiveEvent::PersonStarted { item },
             Self::PersonStopped => LiveEvent::PersonStopped,
-            Self::Heard(text) => LiveEvent::Heard(text),
+            Self::Heard {
+                item,
+                content_index,
+                text,
+                done,
+            } => LiveEvent::Heard {
+                item,
+                content_index,
+                text,
+                done,
+            },
             Self::ReplyStarted { reply } => LiveEvent::ReplyStarted { reply },
             Self::Audio(chunk) => LiveEvent::Audio(chunk),
-            Self::Said { reply, text } => LiveEvent::Said { reply, text },
+            Self::Said {
+                reply,
+                item,
+                content_index,
+                text,
+                done,
+            } => LiveEvent::Said {
+                reply,
+                item,
+                content_index,
+                text,
+                done,
+            },
             Self::ToolCall {
                 reply,
                 call,
@@ -786,6 +853,25 @@ pub enum LiveError {
         /// Provider limit parsed from the refusal, when available.
         limit: Option<u32>,
     },
+}
+
+impl LiveError {
+    /// The error a link's close is to work it leaves unsettled: the close's
+    /// code and reason, or `1006` and `"connection closed"` where the link
+    /// ended with no close frame.
+    #[must_use]
+    pub fn from_close(close: Option<&Close>) -> Self {
+        match close {
+            Some(Close { code, reason }) => Self::Closed {
+                code: *code,
+                reason: reason.clone(),
+            },
+            None => Self::Closed {
+                code: 1006,
+                reason: "connection closed".to_owned(),
+            },
+        }
+    }
 }
 
 /// Provider-specific control and event extension types for a [`LiveMachine`].
@@ -956,7 +1042,9 @@ use observer::LiveTap;
 #[cfg(test)]
 use replies::{CALLS, KEPT};
 pub(crate) use replies::{Replies, contains_token};
-pub(crate) use setup::{validate_extra_object, validate_named_voice, validate_tool_object_schema};
+pub(crate) use setup::{
+    extra_overrides, validate_extra_object, validate_named_voice, validate_tool_object_schema,
+};
 pub(crate) use track::InputTrackState;
 pub(crate) use transcript::filter_fragment;
 pub(crate) use utterance::UtteranceTracker;
@@ -1008,14 +1096,35 @@ pub(crate) fn text<'a>(event: &'a Value, pointer: &str) -> &'a str {
         .unwrap_or_default()
 }
 
-/// Whether a session whose audio is on `route` takes `input` now. The
-/// setup is the first frame, so before the session is `ready` only a close
-/// and a frame of the wire's own track are taken.
-pub(crate) fn admit<C>(
+/// Whether a session whose audio is on `route` takes `input` now: `Ok(true)`
+/// when it does. The setup is the first frame, so before the session is
+/// `ready` only a close, an activity mark and a frame of the wire's own track
+/// are taken. Input it does not take is told on `out`, as
+/// [`LiveEvent::Refused`] for a control command and as [`LiveEvent::Error`]
+/// for media, and the answer is `Ok(false)`.
+///
+/// # Errors
+/// Returns the error of queueing that event.
+pub fn admitted<P: Protocol, C, E>(
     route: AudioRoute,
     ready: bool,
     input: &LiveInput<C>,
-) -> Result<(), LiveError> {
+    out: &mut Tx<P, LiveEvent<E>>,
+) -> Result<bool, ProviderError> {
+    let Err(error) = admit(route, ready, input) else {
+        return Ok(true);
+    };
+    match input {
+        LiveInput::Control(command, _) => out.emit(LiveEvent::Refused {
+            command: *command,
+            error,
+        })?,
+        LiveInput::Media(_) => out.emit(LiveEvent::Error(error))?,
+    }
+    Ok(false)
+}
+
+fn admit<C>(route: AudioRoute, ready: bool, input: &LiveInput<C>) -> Result<(), LiveError> {
     use AudioRoute::{Elsewhere, Events, Track};
     use LiveControl::{Close, Cut, Native, Text, ToolResult};
     use LiveInput::{Control, Media};
@@ -1086,23 +1195,13 @@ pub(crate) fn send_mic_frame<W: LiveWire, E>(
     send_mic_frame_until(out, Some(now.saturating_add(MIC_STALE)), frame)
 }
 
-/// Convert a link close frame (or abrupt close) into a [`LiveError::Closed`].
-pub(crate) fn close_live_error(close: Option<&Close>) -> LiveError {
-    match close {
-        Some(Close { code, reason }) => LiveError::Closed {
-            code: *code,
-            reason: reason.clone(),
-        },
-        None => LiveError::Closed {
-            code: 1006,
-            reason: "connection closed".to_owned(),
-        },
-    }
-}
-
-/// The link's close as the end of the session: a status other than a normal
-/// end is told as an error first.
-pub(crate) fn closed<P: Protocol, E>(close: Option<Close>, out: &mut Tx<P, LiveEvent<E>>) -> Turn {
+/// The link's close as the end of the session: a close frame with a status
+/// other than a normal end is told as [`LiveEvent::Error`] first. A close
+/// with no frame is told as no error.
+///
+/// # Errors
+/// Returns the error of queueing that event.
+pub fn closed<P: Protocol, E>(close: Option<Close>, out: &mut Tx<P, LiveEvent<E>>) -> Turn {
     if let Some(Close { code, reason }) = close.filter(|close| close.code != 1000) {
         out.emit(LiveEvent::Error(LiveError::Closed { code, reason }))?;
     }

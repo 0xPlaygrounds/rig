@@ -256,9 +256,9 @@ async fn grok_voice_round_trips_audio_tool_call_language_hint_and_scrubs_observe
         "expected Accepted receipt for xAI SetLanguage"
     );
     ensure!(
-        events
-            .iter()
-            .any(|ev| matches!(ev, LiveEvent::Heard(t) if t.contains("Austin"))),
+        events.iter().any(
+            |ev| matches!(ev, LiveEvent::Heard { text: t, done: true, .. } if t.contains("Austin"))
+        ),
         "expected person transcript: {events:?}"
     );
     ensure!(
@@ -269,7 +269,7 @@ async fn grok_voice_round_trips_audio_tool_call_language_hint_and_scrubs_observe
     );
     ensure!(
         events.iter().any(
-            |ev| matches!(ev, LiveEvent::Said { reply: 2, text } if text.contains("76 degrees"))
+            |ev| matches!(ev, LiveEvent::Said { reply: 2, text, .. } if text.contains("76 degrees"))
         ),
         "expected assistant transcript on reply 2: {events:?}"
     );

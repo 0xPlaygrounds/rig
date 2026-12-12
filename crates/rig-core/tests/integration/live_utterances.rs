@@ -157,7 +157,7 @@ async fn utterance_closes_on_quiet_tick_without_provider_frame_and_drops_late_ca
     while heard.len() < 2 {
         let _ = tokio::time::timeout(Duration::from_secs(5), session.turn(&sclock)).await??;
         while let Some(ev) = session.event() {
-            if let LiveEvent::Heard(text) = ev {
+            if let LiveEvent::Heard { text, .. } = ev {
                 heard.push(text);
             }
         }
@@ -210,7 +210,7 @@ async fn utterance_closes_on_quiet_tick_without_provider_frame_and_drops_late_ca
     ensure!(
         !events
             .iter()
-            .any(|e| matches!(e, LiveEvent::Heard(t) if t.contains("phantom"))),
+            .any(|e| matches!(e, LiveEvent::Heard { text: t, .. } if t.contains("phantom"))),
         "late fragment outside 4s grace must be dropped: {events:?}"
     );
     let decisions = observer.snapshot();
@@ -276,7 +276,7 @@ async fn utterance_closes_on_deadline_next_speech_substantive_reply_and_session(
     let mut dl_events = Vec::new();
     while !dl_events
         .iter()
-        .any(|e| matches!(e, LiveEvent::Heard(t) if t == "part one"))
+        .any(|e| matches!(e, LiveEvent::Heard { text: t, .. } if t == "part one"))
     {
         let _ = tokio::time::timeout(Duration::from_secs(5), sess_dl.turn(&sclock_dl)).await??;
         while let Some(ev) = sess_dl.event() {
@@ -289,7 +289,7 @@ async fn utterance_closes_on_deadline_next_speech_substantive_reply_and_session(
     clock_dl.advance(Duration::from_millis(500));
     while !dl_events
         .iter()
-        .any(|e| matches!(e, LiveEvent::Heard(t) if t == "part two"))
+        .any(|e| matches!(e, LiveEvent::Heard { text: t, .. } if t == "part two"))
     {
         let _ = tokio::time::timeout(Duration::from_secs(5), sess_dl.turn(&sclock_dl)).await??;
         while let Some(ev) = sess_dl.event() {
@@ -300,7 +300,7 @@ async fn utterance_closes_on_deadline_next_speech_substantive_reply_and_session(
     clock_dl.advance(Duration::from_millis(400));
     while !dl_events
         .iter()
-        .any(|e| matches!(e, LiveEvent::Heard(t) if t == "part three"))
+        .any(|e| matches!(e, LiveEvent::Heard { text: t, .. } if t == "part three"))
     {
         let _ = tokio::time::timeout(Duration::from_secs(5), sess_dl.turn(&sclock_dl)).await??;
         while let Some(ev) = sess_dl.event() {
@@ -352,7 +352,7 @@ async fn utterance_closes_on_deadline_next_speech_substantive_reply_and_session(
     let mut ns_events = Vec::new();
     while !ns_events
         .iter()
-        .any(|e| matches!(e, LiveEvent::Heard(t) if t == "first turn"))
+        .any(|e| matches!(e, LiveEvent::Heard { text: t, .. } if t == "first turn"))
     {
         let _ = tokio::time::timeout(Duration::from_secs(5), sess_ns.turn(&sclock_ns)).await??;
         while let Some(ev) = sess_ns.event() {
@@ -374,7 +374,7 @@ async fn utterance_closes_on_deadline_next_speech_substantive_reply_and_session(
     clock_ns.advance(Duration::from_millis(100));
     while !ns_events
         .iter()
-        .any(|e| matches!(e, LiveEvent::Heard(t) if t == "second turn"))
+        .any(|e| matches!(e, LiveEvent::Heard { text: t, .. } if t == "second turn"))
     {
         let _ = tokio::time::timeout(Duration::from_secs(5), sess_ns.turn(&sclock_ns)).await??;
         while let Some(ev) = sess_ns.event() {
@@ -462,7 +462,7 @@ async fn utterance_closes_on_deadline_next_speech_substantive_reply_and_session(
     let mut off_events = Vec::new();
     while !off_events
         .iter()
-        .any(|e| matches!(e, LiveEvent::Heard(t) if t == "plain heard"))
+        .any(|e| matches!(e, LiveEvent::Heard { text: t, .. } if t == "plain heard"))
     {
         let _ = tokio::time::timeout(Duration::from_secs(5), sess_off.turn(&sclock_off)).await??;
         while let Some(ev) = sess_off.event() {
@@ -532,7 +532,10 @@ async fn utterance_closes_on_deadline_next_speech_substantive_reply_and_session(
 
     // At t = 1000ms (still inside 4s grace since TrackAt == 0), late caption arrives -> re-arms Quiet!
     clock_edge.advance(Duration::from_millis(600));
-    while !edge_events.iter().any(|e| matches!(e, LiveEvent::Heard(_))) {
+    while !edge_events
+        .iter()
+        .any(|e| matches!(e, LiveEvent::Heard { .. }))
+    {
         let _ =
             tokio::time::timeout(Duration::from_secs(5), sess_edge.turn(&sclock_edge)).await??;
         while let Some(ev) = sess_edge.event() {

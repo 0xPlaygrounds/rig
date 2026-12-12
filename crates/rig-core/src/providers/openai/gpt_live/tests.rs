@@ -1,7 +1,7 @@
 use super::*;
 use crate::completion::ToolDefinition;
 use crate::live::tests::{Bench, audio};
-use crate::live::{LiveError, LiveLane};
+use crate::live::{CommandId, LiveError, LiveLane, VoiceId};
 
 fn setup(tools: bool) -> LiveSetup {
     let name = "lookup".try_into().expect("a name");
@@ -24,6 +24,8 @@ fn ready() -> Bench<GptLive> {
     let ready = LiveEvent::Ready {
         session: Some("live_1".into()),
         model: "gpt-live-1".into(),
+        input: None,
+        output: None,
     };
     assert_eq!(bench.told(), [ready]);
     bench
@@ -147,7 +149,10 @@ fn a_second_of_silence_ends_a_reply_that_never_sounded() {
     };
     let said = LiveEvent::Said {
         reply: 2,
+        item: None,
+        content_index: None,
         text: "two".into(),
+        done: false,
     };
     let next = LiveEvent::ReplyStarted { reply: 2 };
     assert_eq!(bench.told(), [ended, next, said]);
@@ -221,7 +226,7 @@ fn a_cut_reply_also_ends_when_the_provider_speaks_after_it_heard_the_person() {
             "{words_first}"
         );
         let words = |event: &LiveEvent<GptLiveEvent>| match event {
-            LiveEvent::Said { reply, text } => Some((*reply, text.clone())),
+            LiveEvent::Said { reply, text, .. } => Some((*reply, text.clone())),
             _ => None,
         };
         let words: Vec<_> = told.iter().filter_map(words).collect();
@@ -1004,6 +1009,8 @@ fn client_permissions_store_default_and_voice_identities() {
         [LiveEvent::Ready {
             session: Some("live_9".into()),
             model: GPT_LIVE_1_1.into(),
+            input: None,
+            output: None,
         }]
     );
 }
@@ -1373,7 +1380,7 @@ fn live_controls_monster_barring_regressions() {
         .expect("cli_1 failed on close");
     let desc_idx = close_events
         .iter()
-        .position(|ev| matches!(ev, LiveEvent::Native(GptLiveEvent::Described(s)) if s.id.as_deref() == Some("s_end")))
+        .position(|ev| matches!(ev, LiveEvent::Native(GptLiveEvent::Described { command: None, snapshot: Some(s) }) if s.id.as_deref() == Some("s_end")))
         .expect("Described emitted on close");
     let end_idx = close_events
         .iter()
@@ -1705,4 +1712,102 @@ fn into_call_preserves_command_prefix_and_counter_and_inbound_audio_is_filtered(
     assert!(!GptLive::<LiveSocket>::is_audio_wire_frame(
         nested_text_delta.as_object().expect("obj")
     ));
+}
+
+#[test]
+fn an_update_sets_the_voice_and_its_instructions_and_each_report_names_its_command() {
+    let mut bench = ready();
+    let wire = |command: CommandId| format!("c-{}", command.get());
+    let last = |bench: &Bench<GptLive>| bench.sent().last().cloned().unwrap_or_default();
+    let update = bench.native(GptLiveControl::Update(SessionPatch {
+        instructions: Patch::Set("Backend: be exact.".into()),
+        session_instructions: Some("Speak as the specialist.".into()),
+        voice: Some(VoiceId::custom("voice_specialist")),
+        extra: Some(json!({"audio": {"output": {"speed": 1.2}}})),
+        ..SessionPatch::default()
+    }));
+    let frame = last(&bench);
+    let output = json!({"voice": {"id": "voice_specialist"}, "speed": 1.2});
+    assert_eq!(frame.pointer("/session/audio/output"), Some(&output));
+    let at = |pointer| frame.pointer(pointer).and_then(Value::as_str);
+    assert_eq!(
+        at("/session/instructions"),
+        Some("Speak as the specialist.")
+    );
+    assert_eq!(
+        at("/session/delegation/instructions"),
+        Some("Backend: be exact.")
+    );
+    let named = bench.native(GptLiveControl::Update(SessionPatch {
+        voice: Some(VoiceId::named("cedar")),
+        ..SessionPatch::default()
+    }));
+    assert_eq!(
+        last(&bench).pointer("/session/audio/output/voice"),
+        Some(&json!("cedar"))
+    );
+    // A bad voice, or extra fields that would set or replace a typed one, are refused before any frame.
+    let sends = bench.sent().len();
+    let refused = [
+        (Some(VoiceId::custom("specialist")), None, None),
+        (
+            Some(VoiceId::named("cedar")),
+            None,
+            Some(json!({"audio": {"output": null}})),
+        ),
+        (
+            None,
+            Some("Hi.".to_owned()),
+            Some(json!({"instructions": "Bye."})),
+        ),
+    ];
+    for (voice, session_instructions, extra) in refused {
+        let patch = SessionPatch {
+            voice,
+            session_instructions,
+            extra,
+            ..SessionPatch::default()
+        };
+        let command = bench.native(GptLiveControl::Update(patch));
+        let told = bench.told();
+        assert!(
+            matches!(told.as_slice(), [LiveEvent::Refused { command: c, error: LiveError::Invalid(_) }] if *c == command)
+        );
+    }
+    assert_eq!(bench.sent().len(), sends);
+    // Reports come out of order; one holds no session; another answers no command.
+    let describe = bench.native(GptLiveControl::Describe);
+    let session = json!({"id": "s1", "audio": {"output": {"voice": {"id": "voice_specialist"}}}});
+    bench.read([
+        json!({"type": "session.updated", "client_event_id": wire(describe), "session": session}),
+        json!({"type": "session.updated", "client_event_id": wire(update), "session": "partial"}),
+        json!({"type": "session.updated", "session": {"audio": {"output": {"voice": "cedar"}}}}),
+        json!({"type": "session.updated", "client_event_id": wire(named)}),
+        json!({"type": "session.updated"}),
+    ]);
+    let compact = |event: &LiveEvent<GptLiveEvent>| match event {
+        LiveEvent::Accepted { command, .. } => Some(("accepted", Some(*command), None, false)),
+        LiveEvent::Native(GptLiveEvent::Described { command, snapshot }) => {
+            let voice = snapshot.as_ref().and_then(|s| s.voice.clone());
+            let audio = snapshot
+                .as_ref()
+                .is_some_and(|s| s.extra.contains_key("audio"));
+            Some(("described", *command, voice, audio))
+        }
+        _ => None,
+    };
+    let told: Vec<_> = bench.told().iter().filter_map(compact).collect();
+    let custom = Some(VoiceId::custom("voice_specialist"));
+    assert_eq!(
+        told,
+        [
+            ("accepted", Some(describe), None, false),
+            ("described", Some(describe), custom, true),
+            ("accepted", Some(update), None, false),
+            ("described", Some(update), None, false),
+            ("described", None, Some(VoiceId::named("cedar")), true),
+            ("accepted", Some(named), None, false),
+            ("described", Some(named), None, false),
+        ]
+    );
 }

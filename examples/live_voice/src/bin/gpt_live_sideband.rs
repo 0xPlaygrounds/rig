@@ -101,7 +101,13 @@ async fn main() -> Result<()> {
                         commentary_ack = true;
                     }
                 }
-                LiveEvent::Native(GptLiveEvent::Described(snapshot)) => {
+                // Only the report that answers this Describe counts.
+                LiveEvent::Native(GptLiveEvent::Described { command, snapshot })
+                    if command == Some(describe_cmd) =>
+                {
+                    let Some(snapshot) = snapshot else {
+                        bail!("the session answered Describe with no session object");
+                    };
                     described = true;
                     println!(
                         "attached session snapshot: has_id={} model={:?}",
