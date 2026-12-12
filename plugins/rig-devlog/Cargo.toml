@@ -15,10 +15,10 @@ workspace = true
 bevy_ecs = { workspace = true }
 bevy_log = { workspace = true }
 chrono = { workspace = true, features = ["clock"] }
-rig-basics = { path = "../rig-basics", version = "0.47.2", default-features = false }
+rig-basics = { path = "../rig-basics", version = "0.48.0-rc.1", default-features = false }
 rig-core = { workspace = true }
-rig-harness = { path = "../../crates/rig-harness", version = "0.47.2" }
-rig-tools = { path = "../../crates/rig-tools", version = "0.47.2" }
+rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.1" }
+rig-tools = { path = "../../crates/rig-tools", version = "0.48.0-rc.1" }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
