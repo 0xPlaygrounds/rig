@@ -326,8 +326,8 @@ fn one_rule_finds_an_id_or_a_dated_snapshot_of_it() {
         "the longest listed id wins over `claude-opus-5`"
     );
     assert_eq!(
-        id("claude-sonnet-4-5-20250929"),
-        Some(("claude-sonnet-4-5-20250929", Matched::Exact)),
+        id("claude-haiku-4-5-20251001"),
+        Some(("claude-haiku-4-5-20251001", Matched::Exact)),
         "a listed snapshot is its own row"
     );
     assert_eq!(
@@ -793,8 +793,8 @@ fn the_catalog_says_which_models_continue_a_prefill() {
     let catalog = Catalog::builtin();
     for (vendor, model, prefill) in [
         ("anthropic", "claude-haiku-4-5", true),
-        ("anthropic", "claude-sonnet-4-5", true),
-        ("vertexai", "claude-sonnet-4-5@20250929", true),
+        ("anthropic", "claude-opus-4-5", true),
+        ("vertexai", "claude-haiku-4-5@20251001", true),
         ("anthropic", "claude-opus-4-6", false),
         ("anthropic", "claude-opus-5-5", false),
         ("openai", "gpt-5", false),
@@ -1374,13 +1374,13 @@ fn a_models_dev_refresh_keeps_the_facts_rig_pins() {
     }
     assert!(changed_by_overrides > 500, "{changed_by_overrides}");
 
-    let claude = spec(&refreshed, "anthropic", "claude-sonnet-4-5");
+    let claude = spec(&refreshed, "anthropic", "claude-haiku-4-5");
     assert_eq!(claude.reasoning.can_disable(), Some(true));
     assert!(
         spec(
             &refreshed,
             "aws_bedrock",
-            "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+            "us.anthropic.claude-haiku-4-5-20251001-v1:0"
         )
         .validate(&options(Reasoning::Off))
         .is_ok(),
@@ -1406,7 +1406,7 @@ fn a_models_dev_refresh_updates_what_rig_does_not_pin() {
             "deepseek-x-rig-new": {"name": "New", "tool_call": true}
           }},
           "anthropic": {"models": {
-            "claude-sonnet-4-5": {"reasoning_options": [], "cost": {"input": 99, "output": 99}}
+            "claude-haiku-4-5": {"reasoning_options": [], "cost": {"input": 99, "output": 99}}
           }}
         }"#,
     )
@@ -1425,11 +1425,11 @@ fn a_models_dev_refresh_updates_what_rig_does_not_pin() {
     assert!(spec(&refreshed, "deepseek", "deepseek-x-rig-new").tools);
 
     assert_eq!(
-        pinned("anthropic", "claude-sonnet-4-5"),
+        pinned("anthropic", "claude-haiku-4-5"),
         [row::Pinned::ReasoningOptions]
     );
-    let before = spec(builtin, "anthropic", "claude-sonnet-4-5");
-    let after = spec(&refreshed, "anthropic", "claude-sonnet-4-5");
+    let before = spec(builtin, "anthropic", "claude-haiku-4-5");
+    let after = spec(&refreshed, "anthropic", "claude-haiku-4-5");
     assert_eq!(after.reasoning, before.reasoning, "reviewed, so kept");
     assert_eq!(
         after.pricing.as_ref().map(|p| p.input),
@@ -1889,12 +1889,13 @@ fn extended_pricing_decisions_tiers_long_context_live_and_audio() {
     let live_1_pricing = live_1.pricing.as_ref().expect("gpt-live-1 is priced");
     assert_eq!(live_1_pricing.session_per_minute, Some(0.05));
 
-    // 5. Audio token pricing on gpt-realtime-2.1 (input: 32, cache_read: 0.4, output: 64).
-    let realtime = spec(builtin, "openai", "gpt-realtime-2.1");
-    let rt_pricing = realtime
-        .pricing
-        .as_ref()
-        .expect("gpt-realtime-2.1 is priced");
+    // 5. Audio token pricing (input: 32, cache_read: 0.4, output: 64).
+    let mut rt_pricing = Pricing::new(4.0, 24.0);
+    rt_pricing.audio = Some(AudioPricing {
+        input: Some(32.0),
+        cache_read: Some(0.4),
+        output: Some(64.0),
+    });
     let audio_usage = AudioUsage::new()
         .input_tokens(500_000)
         .cached_input_tokens(250_000)

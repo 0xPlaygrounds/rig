@@ -993,14 +993,14 @@ fn sonnet(model: &MockCompletionModel) -> Models {
 }
 
 /// `[model]` naming Claude Sonnet 4.5.
-const SONNET: &str = "[model]\ndefault = \"anthropic/claude-sonnet-4-5\"\n";
+const HAIKU: &str = "[model]\ndefault = \"anthropic/claude-haiku-4-5\"\n";
 
 #[test]
 fn an_effort_level_in_settings_is_its_budget_on_a_model_that_takes_a_budget() {
     use rig_harness::rig_core::completion::Reasoning;
 
     let model = MockCompletionModel::from_stream_turns([reply("hi")]);
-    let saved = format!("{SONNET}effort = \"high\"\n");
+    let saved = format!("{HAIKU}effort = \"high\"\n");
     let (app, _, _, agent) = remembering(
         "defaults-budget-level",
         &model,
@@ -1010,7 +1010,7 @@ fn an_effort_level_in_settings_is_its_budget_on_a_model_that_takes_a_budget() {
             tell(app);
         },
     );
-    assert_eq!(model_of(&app, agent), Some("anthropic/claude-sonnet-4-5"));
+    assert_eq!(model_of(&app, agent), Some("anthropic/claude-haiku-4-5"));
     let high = ReasoningSetting(Some(Reasoning::Budget { tokens: 16384 }));
     assert_eq!(app.world().get::<ReasoningSetting>(agent), Some(&high));
     let told = &app.world().resource::<Told>().0;
@@ -1024,7 +1024,7 @@ fn an_effort_level_in_settings_is_its_budget_on_a_model_that_takes_a_budget() {
 /// whose notices are [`Told`].
 fn on_sonnet(name: &str, turns: usize) -> (App, Receiver<()>, Home, Entity) {
     let model = MockCompletionModel::from_stream_turns((0..turns).map(|_| reply("hi")));
-    remembering(name, &model, (None, Some(SONNET)), |app| {
+    remembering(name, &model, (None, Some(HAIKU)), |app| {
         app.insert_resource(sonnet(&model));
         tell(app);
     })
@@ -1033,7 +1033,7 @@ fn on_sonnet(name: &str, turns: usize) -> (App, Receiver<()>, Home, Entity) {
 #[test]
 fn an_effort_in_settings_the_model_does_not_take_is_reset_out_loud() {
     let model = MockCompletionModel::from_stream_turns([reply("hi")]);
-    let written = format!("{SONNET}effort = \"xhigh\"\n");
+    let written = format!("{HAIKU}effort = \"xhigh\"\n");
     let (app, _, home, agent) = remembering(
         "defaults-budget-xhigh",
         &model,
@@ -1061,7 +1061,7 @@ fn an_effort_level_picked_on_a_budget_model_is_saved_by_its_name() {
     let (mut app, wakes, home, agent) = on_sonnet("defaults-budget-picked", 1);
     run(&mut app, agent, "effort high");
     ask(&mut app, &wakes, agent, "Hello.");
-    assert_eq!(saved(&home), format!("{SONNET}effort = \"high\"\n"));
+    assert_eq!(saved(&home), format!("{HAIKU}effort = \"high\"\n"));
 }
 
 #[test]
@@ -1093,7 +1093,7 @@ fn an_effort_picked_is_kept_by_its_name_on_the_next_model() {
 fn an_effort_that_refuses_the_run_is_not_also_reset() {
     let model = MockCompletionModel::from_stream_turns([reply("hi")]);
     for typo in ["hihg", "HIGHH", "4096 token"] {
-        let written = format!("{SONNET}effort = \"{typo}\"\n");
+        let written = format!("{HAIKU}effort = \"{typo}\"\n");
         let (app, _, _, _) = remembering(
             "defaults-budget-typo",
             &model,
@@ -1122,7 +1122,7 @@ fn an_effort_in_tokens_is_taken_and_saved() {
     let budget = ReasoningSetting(Some(Reasoning::Budget { tokens: 4096 }));
     assert_eq!(app.world().get::<ReasoningSetting>(agent), Some(&budget));
     ask(&mut app, &wakes, agent, "Hello.");
-    assert_eq!(saved(&home), format!("{SONNET}effort = \"4096 tokens\"\n"));
+    assert_eq!(saved(&home), format!("{HAIKU}effort = \"4096 tokens\"\n"));
 }
 
 #[test]
@@ -1150,7 +1150,7 @@ fn an_effort_without_a_default_reaches_the_model_named_with_model() {
         "defaults-effort-no-default",
         &model,
         (
-            Some("anthropic/claude-sonnet-4-5"),
+            Some("anthropic/claude-haiku-4-5"),
             Some("[model]\neffort = \"high\"\n"),
         ),
         |app| {
@@ -1159,7 +1159,7 @@ fn an_effort_without_a_default_reaches_the_model_named_with_model() {
         },
     );
     ask(&mut app, &wakes, agent, "Hello.");
-    assert_eq!(model_of(&app, agent), Some("anthropic/claude-sonnet-4-5"));
+    assert_eq!(model_of(&app, agent), Some("anthropic/claude-haiku-4-5"));
     let high = ReasoningSetting(Some(Reasoning::Budget { tokens: 16384 }));
     assert_eq!(app.world().get::<ReasoningSetting>(agent), Some(&high));
 }

@@ -7,7 +7,7 @@
 //! [[feature.stage]]
 //! name = "plan"
 //! prompt = "Plan how to {{task}}."
-//! model = "anthropic/claude-sonnet-4-5"
+//! model = "anthropic/claude-sonnet-4-6"
 //! tools = ["read", "search"]
 //!
 //! [[feature.stage]]

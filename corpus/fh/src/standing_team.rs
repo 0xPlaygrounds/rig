@@ -5,7 +5,7 @@
 //! ```toml
 //! [member.backend]
 //! role = "Owns the server and the database schema."
-//! model = "anthropic/claude-sonnet-4-5"
+//! model = "anthropic/claude-sonnet-4-6"
 //! tools = ["read", "write", "edit", "shell"]
 //! scope = "server/**"
 //!

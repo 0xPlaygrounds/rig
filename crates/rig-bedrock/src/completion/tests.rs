@@ -173,7 +173,7 @@ fn an_unlisted_bedrock_claude_id_takes_its_base_models_row() {
             "{model}"
         );
     }
-    let sonnet = spec("jp.anthropic.claude-sonnet-5-5").expect("a Claude entry");
+    let sonnet = spec("in.anthropic.claude-sonnet-5-5").expect("a Claude entry");
     assert_eq!(sonnet.id, "anthropic.claude-sonnet-5-5");
     assert_eq!(sonnet.compat.thinking_off.as_deref(), Some("between_tools"));
     assert!(sonnet.compat.binds_context);

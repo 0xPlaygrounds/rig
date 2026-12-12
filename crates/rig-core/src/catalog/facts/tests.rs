@@ -111,7 +111,7 @@ fn facts_take_no_part_in_equality() {
 #[test]
 fn an_unlisted_model_reads_images_by_its_vendor_rule() {
     let facts = ModelFacts::default();
-    assert!(!facts.reads_images_or("openai", "gpt-3.5-turbo", |_| true));
+    assert!(!facts.reads_images_or("openai", "gpt-4-32k", |_| true));
     assert!(facts.reads_images_or("openai", "gpt-4o", |_| false));
     assert!(!facts.reads_images_or("minimax", "minimax-m2.5", |_| false));
     assert!(facts.reads_images_or("minimax", "minimax-m2.5", |_| true));
