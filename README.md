@@ -137,13 +137,13 @@ tools, RAG, extractors), MCP client wiring, and writing Bevy plugins for the
 ```
 
 Codex and Claude Code manifests are included for those agents
-(`.codex-plugin/`, `.claude-plugin/`) if you use them:
+(`.codex-plugin/`, `.claude-plugin/`). From the root of a checkout containing the marketplace files:
 
 ```sh
-codex plugin marketplace add GamerDubz/rig
+codex plugin marketplace add ./
 codex plugin add rig@rig-agent-marketplace
 
-claude plugin marketplace add GamerDubz/rig
+claude plugin marketplace add ./
 claude plugin install rig@rig-agent-marketplace
 ```
 
