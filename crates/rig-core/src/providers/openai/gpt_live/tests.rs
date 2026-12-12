@@ -1706,3 +1706,509 @@ fn into_call_preserves_command_prefix_and_counter_and_inbound_audio_is_filtered(
         nested_text_delta.as_object().expect("obj")
     ));
 }
+
+#[test]
+fn refusals_preserve_pending_receipts_and_answerable_calls() {
+    use crate::live::MAX_PENDING_RECEIPTS;
+    use GptLiveControl::*;
+    use LiveControl::Native;
+
+    let result = |id: &str| LiveControl::ToolResult {
+        call: id.into(),
+        output: "ok".into(),
+    };
+    let invalid = |field, value: &str, reason: &str| {
+        LiveError::Invalid(SetupError::new(field, value, reason))
+    };
+    let full = LiveError::TooManyPendingCommands {
+        limit: MAX_PENDING_RECEIPTS,
+    };
+    let duplicate = invalid("client_event_id", "1", "duplicate pending command id");
+    let timed = Some(Duration::from_secs(5));
+    for (deadline, reuse, preflight) in [
+        (timed, true, Some(duplicate)),
+        (timed, false, Some(full.clone())),
+        (None, false, None),
+    ] {
+        let mut bench = Bench::open(GptLive::new(setup(true)).with_receipt_deadline(deadline));
+        // The client delegation is itself a call. The backend delegation owns a distinct call.
+        bench.read([
+            json!({"type":"session.started","session":{"id":"s"}}),
+            json!({"type":"session.delegation.created","delegation":{"id":"client","target":"client"}}),
+            json!({"type":"session.delegation.created","delegation":{
+                "id":"owner","target":"responses","response_id":"r"
+            }}),
+            json!({"type":"response.event","delegation_id":"owner","event":{
+                "type":"response.output_item.done","response_id":"r","item":{
+                    "type":"function_call","call_id":"backend","name":"lookup","arguments":"{}"
+                }
+            }}),
+        ]);
+        let _ = bench.told();
+        let first = bench.native(Describe);
+        let mut pending = vec![first];
+        if !reuse {
+            pending.extend((1..MAX_PENDING_RECEIPTS).map(|_| bench.native(Describe)));
+        }
+        assert!(bench.told().is_empty());
+        let sent = bench.sent().len();
+        let checked_first = |error| preflight.clone().unwrap_or(error);
+        for (control, error) in [
+            (
+                result("unknown"),
+                checked_first(LiveError::UnknownCall("unknown".into())),
+            ),
+            // Local commentary is not a tool result for either call.
+            (
+                Native(Context {
+                    channel: ContextChannel::Commentary,
+                    text: "ok".into(),
+                    about: Some(String::new()),
+                }),
+                invalid("delegation_id", "", "delegation id must not be empty"),
+            ),
+            (
+                Native(AddDecisionItem(DecisionItem {
+                    role: DecisionItemRole::User,
+                    content: vec![],
+                })),
+                checked_first(invalid(
+                    "decision_item.content",
+                    "[]",
+                    "decision item must contain at least one content part",
+                )),
+            ),
+            (
+                Native(RemoveDecisionItem(String::new())),
+                invalid("decision_item_id", "", "decision item id must not be empty"),
+            ),
+            (
+                Native(Update(SessionPatch {
+                    extra: Some(Value::Null),
+                    ..SessionPatch::default()
+                })),
+                checked_first(invalid(
+                    "session_update.extra",
+                    "null",
+                    "session update extra must be a JSON object",
+                )),
+            ),
+            (
+                Native(BackendItem(Value::Null)),
+                invalid(
+                    "backend_item",
+                    "null",
+                    "backend item must be a JSON object with a non-empty string `type`",
+                ),
+            ),
+        ] {
+            let command = if reuse {
+                let turn = bench
+                    .session
+                    .command(Duration::ZERO, LiveInput::Control(first, control));
+                assert!(matches!(turn, Ok(ControlFlow::Continue(()))), "{turn:?}");
+                first
+            } else {
+                bench.control(control)
+            };
+            assert_eq!(bench.told(), [LiveEvent::Refused { command, error }]);
+        }
+        let at_capacity = !reuse && deadline.is_some();
+        if at_capacity {
+            for call in ["client", "backend"] {
+                let command = bench.control(result(call));
+                assert_eq!(
+                    bench.told(),
+                    [LiveEvent::Refused {
+                        command,
+                        error: full.clone()
+                    }]
+                );
+            }
+        }
+        assert_eq!(bench.sent().len(), sent);
+        for id in pending {
+            bench.read([json!({"type":"session.updated","client_event_id":format!("c-{id}")})]);
+            assert!(
+                matches!(bench.told().as_slice(), [LiveEvent::Accepted { command, .. }] if *command == id)
+            );
+        }
+        if at_capacity {
+            let client = bench.control(result("client"));
+            let backend = bench.control(result("backend"));
+            assert!(bench.told().is_empty());
+            let frames = bench.sent();
+            let Some([commentary, item]) = frames.get(sent..) else {
+                panic!("expected two answers")
+            };
+            assert_eq!(text(commentary, "/type"), "session.commentary.append");
+            assert_eq!(text(commentary, "/delegation_id"), "client");
+            assert_eq!(text(commentary, "/content"), "ok");
+            assert_eq!(text(item, "/type"), "response.item.create");
+            assert_eq!(text(item, "/item/type"), "function_call_output");
+            assert_eq!(text(item, "/item/call_id"), "backend");
+            assert_eq!(text(item, "/item/output"), "ok");
+            assert!(item.get("delegation_id").is_none());
+            for (id, kind) in [
+                (client, "session.commentary.appended"),
+                (backend, "response.item.created"),
+            ] {
+                bench.read([json!({"type":kind,"client_event_id":format!("c-{id}")})]);
+                assert!(
+                    matches!(bench.told().as_slice(), [LiveEvent::Accepted { command, .. }] if *command == id)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn only_emitted_sound_changes_the_last_substantive_reply() {
+    for threshold in [150, 100] {
+        let mut bench = Bench::open(
+            GptLive::new(setup(false))
+                .with_reply_boundary(ReplyBoundary {
+                    substantive_after: Some(Duration::from_millis(threshold)),
+                    ..ReplyBoundary::default()
+                })
+                .with_utterances(Utterances::default()),
+        );
+        let said = json!({"type":"session.output_transcript.delta","delta":"hello"});
+        let heard = |words: &str| json!({"type":"session.input_transcript.delta","delta":words});
+        bench.read([json!({"type":"session.started","session":{"id":"s"}})]);
+        bench.read(stream(2, true));
+        assert!(bench.session.machine().last_reply_substantive());
+        bench.read(stream(10, false));
+        assert!(bench.told().iter().any(|ev| matches!(
+            ev,
+            LiveEvent::ReplyEnded {
+                reply: 1,
+                why: ReplyEndReason::Silence,
+                ..
+            }
+        )));
+        assert!(bench.session.machine().last_reply_substantive());
+        bench.read([said.clone()]);
+        assert!(bench.told().contains(&LiveEvent::ReplyStarted { reply: 2 }));
+        assert!(
+            bench.session.machine().last_reply_substantive(),
+            "no new sound"
+        );
+        bench.read(stream(1, false));
+        assert!(bench.session.machine().last_reply_substantive());
+        bench.read([heard("first")]);
+        bench.read(stream(1, true));
+        if threshold > 100 {
+            assert!(!bench.session.machine().last_reply_substantive());
+            bench.read(stream(1, true));
+        }
+        assert!(bench.session.machine().last_reply_substantive());
+        bench.read([heard("next")]);
+        bench.read(stream(2, true));
+        let closed: Vec<_> = bench
+            .told()
+            .into_iter()
+            .filter(|ev| matches!(ev, LiveEvent::PersonSaid { .. }))
+            .collect();
+        assert_eq!(
+            closed,
+            [LiveEvent::PersonSaid {
+                text: "first".into(),
+                why: crate::live::UtteranceClose::Reply
+            }]
+        );
+
+        bench.read(stream(10, false));
+        bench.read([said]);
+        bench.control(LiveControl::Cut {
+            reply: 3,
+            played: Duration::ZERO,
+        });
+        bench.read(stream(1, true));
+        assert_eq!(bench.session.machine().held(), 1);
+        assert!(
+            bench.session.machine().last_reply_substantive(),
+            "sound held back"
+        );
+    }
+}
+
+fn holding_backend() -> Bench<GptLive> {
+    let mut bench = Bench::open(
+        GptLive::new(setup(false))
+            .with_delegation(Delegation::responses(ResponsesBackend::new("gpt-5")))
+            .with_reply_boundary(ReplyBoundary {
+                hold_for_backend: true,
+                ..ReplyBoundary::default()
+            }),
+    );
+    bench.read([json!({"type":"session.started","session":{"id":"s"}})]);
+    bench
+}
+
+fn backend_owner(id: &str, response: &str) -> Value {
+    json!({"type":"session.delegation.created","delegation":{
+        "id":id,"target":"responses","response_id":response
+    }})
+}
+
+fn backend_call() -> Value {
+    json!({"type":"response.event","delegation_id":"A","event":{
+        "type":"response.output_item.done","response_id":"a","item":{
+            "type":"function_call","call_id":"x","name":"lookup","arguments":"{}"
+        }
+    }})
+}
+
+fn backend_completion(response: &str) -> Value {
+    json!({"type":"response.event","event":{
+        "type":"response.completed","response":{"id":response,"status":"completed"}
+    }})
+}
+
+#[test]
+fn a_replayed_completion_cannot_release_another_delegations_reply() {
+    for waiting in [false, true] {
+        let mut bench = holding_backend();
+        bench.read([backend_owner("A", "a"), backend_owner("B", "b")]);
+        if waiting {
+            bench.read([backend_call()]);
+            assert!(
+                bench
+                    .told()
+                    .iter()
+                    .any(|ev| matches!(ev, LiveEvent::ToolCall { call, .. } if call == "x"))
+            );
+        }
+        bench.read(stream(1, true));
+        bench.read(stream(10, false));
+        bench.read(
+            [json!({"type":"response.event","delegation_id":"B","event":{
+                "type":"response.completed","response":{"id":"b","status":"completed"}
+            }})],
+        );
+        let held = |bench: &mut Bench<GptLive>| {
+            assert!(
+                !bench
+                    .told()
+                    .iter()
+                    .any(|ev| matches!(ev, LiveEvent::ReplyEnded { .. })),
+                "replay of b released A's reply"
+            );
+            assert!(bench.session.machine().held_for_backend);
+        };
+        held(&mut bench);
+        bench.read([backend_completion("b")]);
+        held(&mut bench);
+        if waiting {
+            bench.control(LiveControl::ToolResult {
+                call: "x".into(),
+                output: "ok".into(),
+            });
+            assert!(bench.told().is_empty());
+            // If the first replay attached b to A, the second can now release it.
+            bench.read([backend_completion("a"), backend_completion("b")]);
+            held(&mut bench);
+        }
+        // The resumed turn has a fresh response id and no delegation id.
+        bench.read([backend_completion(if waiting { "resumed" } else { "a" })]);
+        assert!(matches!(
+            bench.told().as_slice(),
+            [
+                LiveEvent::Native(GptLiveEvent::Backend { .. }),
+                LiveEvent::ReplyEnded {
+                    reply: 1,
+                    why: ReplyEndReason::Backend,
+                    ..
+                }
+            ]
+        ));
+    }
+}
+
+#[test]
+fn retired_response_ids_are_forgotten_oldest_first() {
+    let mut bench = holding_backend();
+    let pending =
+        |bench: &Bench<GptLive>| bench.session.machine().pending_backend_delegations.len();
+    // Evict owner 0, fail 1, then settle all but the last owner.
+    for i in 0..=MAX_PENDING_DECISIONS {
+        bench.read([backend_owner(&format!("d{i}"), &format!("r{i}"))]);
+        let _ = bench.told();
+    }
+    bench.read([
+        json!({"type":"response.event","event":{"type":"response.failed","response":{"id":"r1"}}}),
+    ]);
+    for i in 2..MAX_PENDING_DECISIONS {
+        bench.read([backend_completion(&format!("r{i}"))]);
+        let _ = bench.told();
+    }
+    assert_eq!(pending(&bench), 1);
+    bench.read([backend_completion("r0"), backend_completion("r1")]);
+    assert_eq!(pending(&bench), 1);
+    bench.read([backend_completion(&format!("r{MAX_PENDING_DECISIONS}"))]);
+    assert_eq!(pending(&bench), 0);
+    bench.read([backend_owner("new", "fresh"), backend_completion("r1")]);
+    assert_eq!(pending(&bench), 1);
+    bench.read([backend_completion("r0")]);
+    assert_eq!(
+        pending(&bench),
+        0,
+        "oldest id must fall back like an unseen id"
+    );
+}
+
+fn cut_call(bench: &mut Bench<GptLive>) {
+    assert!(bench.told().iter().any(|ev| matches!(ev,
+        LiveEvent::ToolCall { reply: 1, call, .. } if call == "x"
+    )));
+    bench.control(LiveControl::Cut {
+        reply: 1,
+        played: Duration::ZERO,
+    });
+    assert_eq!(bench.told(), [LiveEvent::NotTruncated { reply: 1 }]);
+}
+
+fn refused_result(bench: &mut Bench<GptLive>) {
+    let before = bench.sent().len();
+    let command = bench.control(LiveControl::ToolResult {
+        call: "x".into(),
+        output: "ok".into(),
+    });
+    assert_eq!(
+        bench.told(),
+        [LiveEvent::Refused {
+            command,
+            error: LiveError::UnknownCall("x".into())
+        }]
+    );
+    assert_eq!(bench.sent().len(), before);
+}
+
+#[test]
+fn cutting_an_open_reply_retires_its_client_delegation() {
+    let mut bench = ready();
+    bench.read([
+        json!({"type":"session.delegation.created","delegation":{"id":"x","target":"client"}}),
+    ]);
+    cut_call(&mut bench);
+    refused_result(&mut bench);
+}
+
+#[test]
+fn a_backend_call_outlives_a_cut_and_takes_one_result() {
+    let mut bench = holding_backend();
+    bench.read([backend_owner("A", "a"), backend_call()]);
+    cut_call(&mut bench);
+    // Silence ends the cut reply. The backend holds the next one.
+    bench.read(stream(1, false));
+    bench.read(stream(1, true));
+    bench.read(stream(10, false));
+    assert!(bench.told().contains(&LiveEvent::ReplyStarted { reply: 2 }));
+    assert!(bench.session.machine().held_for_backend);
+    let before = bench.sent().len();
+    let command = bench.control(LiveControl::ToolResult {
+        call: "x".into(),
+        output: "ok".into(),
+    });
+    assert!(bench.told().is_empty());
+    let frames = bench.sent();
+    let Some([frame]) = frames.get(before..) else {
+        panic!("expected one result")
+    };
+    assert_eq!(text(frame, "/type"), "response.item.create");
+    assert_eq!(text(frame, "/client_event_id"), format!("c-{command}"));
+    assert_eq!(text(frame, "/item/type"), "function_call_output");
+    assert_eq!(text(frame, "/item/call_id"), "x");
+    assert_eq!(text(frame, "/item/output"), "ok");
+    assert!(frame.get("delegation_id").is_none());
+    refused_result(&mut bench);
+    bench.read([
+        json!({"type":"error","client_event_id":format!("c-{command}"),
+        "error":{"code":"invalid_value","message":"too long"}}),
+    ]);
+    assert!(matches!(bench.told().as_slice(), [LiveEvent::Refused {
+        command: id, error: LiveError::Provider { class: ErrorClass::Survivable, .. }
+    }] if *id == command));
+    bench.read([backend_completion("a")]);
+    assert!(bench.session.machine().held_for_backend);
+    bench.read([backend_completion("resumed")]);
+    assert!(matches!(
+        bench.told().as_slice(),
+        [
+            LiveEvent::Native(GptLiveEvent::Backend { .. }),
+            LiveEvent::Native(GptLiveEvent::Backend { .. }),
+            LiveEvent::ReplyEnded {
+                reply: 2,
+                why: ReplyEndReason::Backend,
+                ..
+            }
+        ]
+    ));
+}
+
+#[test]
+fn a_retired_response_cannot_start_a_standalone_call() {
+    let mut bench = holding_backend();
+    bench.read([
+        backend_owner("A", "a"),
+        backend_owner("B", "b"),
+        json!({"type":"response.event","event":{"type":"response.failed","response":{"id":"a"}}}),
+    ]);
+    assert!(matches!(
+        bench.told().last(),
+        Some(LiveEvent::Native(GptLiveEvent::Backend { .. }))
+    ));
+    let mut late = backend_call();
+    if let Some(object) = late.as_object_mut() {
+        crate::json_utils::remove_preserving_order(object, "delegation_id");
+    }
+    bench.read([late, backend_call()]);
+    let events = bench.told();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                LiveEvent::Native(GptLiveEvent::Backend { .. }),
+                LiveEvent::Native(GptLiveEvent::Backend { .. })
+            ]
+        ),
+        "only the native events: {events:?}"
+    );
+    refused_result(&mut bench);
+}
+
+#[test]
+fn session_failure_reports_each_unanswered_backend_call_once_even_after_a_cut() {
+    for (delegated, collision) in [(false, false), (true, false), (false, true), (true, true)] {
+        for cut in [false, true] {
+            let mut bench = holding_backend();
+            if delegated {
+                bench.read([backend_owner("A", "a")]);
+            }
+            if collision {
+                bench.read([json!({"type":"session.delegation.created","delegation":{"id":"x","target":"decisions"}})]);
+            }
+            bench.read([backend_call()]);
+            if cut {
+                cut_call(&mut bench);
+            }
+            bench.read([json!({"type":"error","error":{"code":"fatal","message":"over"}})]);
+            let events = bench.told();
+            let decision_failed = events.iter().any(|e| matches!(e,
+                LiveEvent::Native(GptLiveEvent::DecisionFailed { delegation: Some(id), .. }) if id == "x"
+            ));
+            assert_eq!(decision_failed, collision);
+            let failures = events.iter().filter(|e| {
+                matches!(e,
+                    LiveEvent::ToolCallFailed { call, .. } if call == "x"
+                )
+            });
+            assert_eq!(
+                failures.count(),
+                1,
+                "delegated={delegated}, cut={cut}: {events:?}"
+            );
+        }
+    }
+}

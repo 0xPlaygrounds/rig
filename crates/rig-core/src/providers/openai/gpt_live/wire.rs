@@ -11,16 +11,17 @@ use super::types::{
     DecisionSource, Delegation, Patch, Permissions, ResponsesBackend, SessionPatch,
     SessionSnapshot, TransportEvent,
 };
-use crate::completion::{Reasoning, ServiceTier};
+use crate::completion::Reasoning;
 use crate::decision::{DecisionResponse, validate_question};
 use crate::json_utils::remove_preserving_order;
 use crate::live::{
     AudioFormat, AudioRoute, ContextFill, HistoryItem, LiveError, LiveSetup, LiveUsage, LiveWire,
-    OptObj, OptStr, OptU64, SetupError, VoiceId, merged, validate_extra_object,
-    validate_named_voice, validate_tool_object_schema,
+    OptObj, OptStr, OptU64, SetupError, VoiceId, contains_token, extra_overrides, merged,
+    validate_extra_object, validate_named_voice, validate_tool_object_schema,
 };
 use crate::message::ToolChoice;
 use crate::providers::openai::decisions::{decode_response, encode_question};
+use crate::providers::openai::realtime::parse_provider_error;
 use crate::providers::openai::responses_api::{ResponsesToolDefinition, tool_choice};
 
 /// Internal GPT Live–specific session configuration attached to [`super::GptLive`].
@@ -132,11 +133,7 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
     for item in &setup.history {
         match item {
             HistoryItem::Person(_) | HistoryItem::Assistant(_) => {}
-            HistoryItem::ToolCall {
-                id,
-                name,
-                arguments,
-            } => {
+            HistoryItem::ToolCall { id, name, .. } | HistoryItem::ToolResult { id, name, .. } => {
                 if !matches!(config.delegation, Delegation::Responses(_)) {
                     return Err(SetupError::new(
                         "history",
@@ -151,27 +148,13 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
                         "tool history items require non-empty id and name",
                     ));
                 }
-                if !arguments.is_object() {
+                if let HistoryItem::ToolCall { arguments, .. } = item
+                    && !arguments.is_object()
+                {
                     return Err(SetupError::new(
                         "history",
                         "tool_history",
                         "tool call history arguments must be a JSON object",
-                    ));
-                }
-            }
-            HistoryItem::ToolResult { id, name, .. } => {
-                if !matches!(config.delegation, Delegation::Responses(_)) {
-                    return Err(SetupError::new(
-                        "history",
-                        "tool_history",
-                        "tool call/result history items on GPT Live require Delegation::Responses",
-                    ));
-                }
-                if id.trim().is_empty() || name.trim().is_empty() {
-                    return Err(SetupError::new(
-                        "history",
-                        "tool_history",
-                        "tool history items require non-empty id and name",
                     ));
                 }
             }
@@ -243,40 +226,25 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
         validate_permissions("client.send", send)?;
         validate_permissions("client.receive", receive)?;
     }
-
-    if let Some(extra) = validate_extra_object(&setup.extra, "extra")? {
-        for protected in ["store", "input", "client", "model"] {
-            if extra.contains_key(protected) {
-                return Err(SetupError::new(
-                    "extra",
-                    protected,
-                    format!(
-                        "`{protected}` must be set through the typed GptLive / LiveSetup field, not `extra`"
-                    ),
-                ));
-            }
-        }
-        if !matches!(config.delegation, Delegation::Auto) && extra.contains_key("delegation") {
-            return Err(SetupError::new(
-                "extra",
-                "delegation",
-                "`delegation` in `extra` cannot override an explicit GptLive::with_delegation",
-            ));
-        }
-        if setup.voice.is_some()
-            && extra
-                .get("audio")
-                .and_then(|a| a.pointer("/output/voice"))
-                .is_some()
-        {
-            return Err(SetupError::new(
-                "extra",
-                "audio.output.voice",
-                "`audio.output.voice` in `extra` cannot override LiveSetup::voice",
-            ));
+    let Some(extra) = validate_extra_object(&setup.extra, "extra")? else {
+        return Ok(());
+    };
+    let why = "must be set through the typed GptLive / LiveSetup field, not `extra`";
+    let explicit = config.delegation != Delegation::Auto;
+    let rules: &[(&[&str], bool)] = &[
+        (&["store"], true),
+        (&["input"], true),
+        (&["client"], true),
+        (&["model"], true),
+        (&["delegation"], explicit),
+        (&["audio", "output", "voice"], setup.voice.is_some()),
+    ];
+    for &(path, protected) in rules {
+        if protected && extra_overrides(extra, path) {
+            let field = path.join(".");
+            return Err(SetupError::new("extra", &field, format!("`{field}` {why}")));
         }
     }
-
     Ok(())
 }
 
@@ -305,11 +273,8 @@ pub(super) fn validate_setup_for_wire<W: LiveWire>(
         ));
     }
     if W::AUDIO == AudioRoute::Events
-        && setup
-            .extra
-            .as_ref()
-            .and_then(|v| v.pointer("/audio/format"))
-            .is_some()
+        && let Some(Value::Object(extra)) = &setup.extra
+        && extra_overrides(extra, &["audio", "format"])
     {
         return Err(SetupError::new(
             "extra",
@@ -385,15 +350,6 @@ fn validate_responses_backend(backend: &ResponsesBackend) -> Result<(), SetupErr
     Ok(())
 }
 
-fn service_tier_str(tier: ServiceTier) -> &'static str {
-    match tier {
-        ServiceTier::Auto => "auto",
-        ServiceTier::Default => "default",
-        ServiceTier::Flex => "flex",
-        ServiceTier::Priority => "priority",
-    }
-}
-
 fn encode_reasoning_effort(reasoning: &Reasoning) -> Result<&'static str, &'static str> {
     match reasoning {
         Reasoning::Off => Ok("none"),
@@ -447,7 +403,7 @@ fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupEr
     if let Some(tier) = backend.service_tier {
         obj.insert(
             "service_tier".to_owned(),
-            Value::String(service_tier_str(tier).to_owned()),
+            Value::String(tier.as_str().to_owned()),
         );
     }
     if backend.reasoning.is_some() || backend.reasoning_summary.is_some() {
@@ -766,36 +722,15 @@ pub(super) fn decode_transport_event(event: &GptLiveFrame<'_>) -> Option<Transpo
             duration_ms: event.duration_ms.0,
         }),
         "transport.failed" => {
-            let (code, message) = if let Some(raw_err) = event.error {
-                let parsed: Value = serde_json::from_str(raw_err.get()).unwrap_or(Value::Null);
-                let code = parsed
-                    .get("code")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        event
-                            .code
-                            .as_option()
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    });
-                let msg = parsed
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| event.message.as_str().to_owned());
-                (code, msg)
+            let nested = parse_provider_error(event.error);
+            let code = nested.code.or_else(|| {
+                let outer = event.code.as_option().filter(|s| !s.is_empty());
+                outer.map(str::to_owned)
+            });
+            let message = if nested.message.is_empty() {
+                event.message.as_str().to_owned()
             } else {
-                (
-                    event
-                        .code
-                        .as_option()
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned),
-                    event.message.as_str().to_owned(),
-                )
+                nested.message
             };
             Some(TransportEvent::Failed { code, message })
         }
@@ -1015,7 +950,7 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
         &mut delegation,
         "service_tier",
         &patch.service_tier,
-        |&tier| Ok(Value::String(service_tier_str(tier).to_owned())),
+        |&tier| Ok(Value::String(tier.as_str().to_owned())),
     )?;
     match (&patch.reasoning, &patch.reasoning_summary) {
         (Patch::Keep, Patch::Keep) => {}
@@ -1101,46 +1036,34 @@ pub(super) fn decode_usage_event(
     raw_usage: Option<&RawValue>,
     raw_context: Option<&RawValue>,
 ) -> Option<(LiveUsage, Option<ContextFill>)> {
-    let mut has_usage_obj = false;
-    let usage = match raw_usage.and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok()) {
-        Some(Value::Object(obj)) => {
-            has_usage_obj = true;
-            let input_details = obj
-                .get("input_token_details")
-                .or_else(|| obj.get("input_tokens_details"))
-                .and_then(Value::as_object);
-            let output_details = obj
-                .get("output_token_details")
-                .or_else(|| obj.get("output_tokens_details"))
-                .and_then(Value::as_object);
-            LiveUsage {
-                input_tokens: obj.get("input_tokens").and_then(Value::as_u64),
-                output_tokens: obj.get("output_tokens").and_then(Value::as_u64),
-                input_text_tokens: input_details
-                    .and_then(|d| d.get("text_tokens"))
-                    .and_then(Value::as_u64)
-                    .or_else(|| obj.get("input_text_tokens").and_then(Value::as_u64)),
-                input_audio_tokens: input_details
-                    .and_then(|d| d.get("audio_tokens"))
-                    .and_then(Value::as_u64)
-                    .or_else(|| obj.get("input_audio_tokens").and_then(Value::as_u64)),
-                input_cached_tokens: input_details
-                    .and_then(|d| d.get("cached_tokens"))
-                    .and_then(Value::as_u64)
-                    .or_else(|| obj.get("cached_input_tokens").and_then(Value::as_u64))
-                    .or_else(|| obj.get("input_cached_tokens").and_then(Value::as_u64)),
-                output_text_tokens: output_details
-                    .and_then(|d| d.get("text_tokens"))
-                    .and_then(Value::as_u64)
-                    .or_else(|| obj.get("output_text_tokens").and_then(Value::as_u64)),
-                output_audio_tokens: output_details
-                    .and_then(|d| d.get("audio_tokens"))
-                    .and_then(Value::as_u64)
-                    .or_else(|| obj.get("output_audio_tokens").and_then(Value::as_u64)),
-            }
-        }
-        _ => LiveUsage::default(),
-    };
+    let usage = raw_usage.and_then(|raw| {
+        let Value::Object(obj) = serde_json::from_str::<Value>(raw.get()).ok()? else {
+            return None;
+        };
+        let flat = |key: &str| obj.get(key).and_then(Value::as_u64);
+        let count = |details: Option<&Map<String, Value>>, key: &str, fallback: &str| {
+            let detail = details.and_then(|d| d.get(key)).and_then(Value::as_u64);
+            detail.or_else(|| flat(fallback))
+        };
+        let input = obj
+            .get("input_token_details")
+            .or_else(|| obj.get("input_tokens_details"))
+            .and_then(Value::as_object);
+        let output = obj
+            .get("output_token_details")
+            .or_else(|| obj.get("output_tokens_details"))
+            .and_then(Value::as_object);
+        Some(LiveUsage {
+            input_tokens: flat("input_tokens"),
+            output_tokens: flat("output_tokens"),
+            input_text_tokens: count(input, "text_tokens", "input_text_tokens"),
+            input_audio_tokens: count(input, "audio_tokens", "input_audio_tokens"),
+            input_cached_tokens: count(input, "cached_tokens", "cached_input_tokens")
+                .or_else(|| flat("input_cached_tokens")),
+            output_text_tokens: count(output, "text_tokens", "output_text_tokens"),
+            output_audio_tokens: count(output, "audio_tokens", "output_audio_tokens"),
+        })
+    });
 
     let context = raw_context.and_then(|raw| {
         let Value::Object(obj) = serde_json::from_str::<Value>(raw.get()).ok()? else {
@@ -1154,10 +1077,10 @@ pub(super) fn decode_usage_event(
         Some(ContextFill { ratio })
     });
 
-    if !has_usage_obj && context.is_none() {
+    if usage.is_none() && context.is_none() {
         return None;
     }
-    Some((usage, context))
+    Some((usage.unwrap_or_default(), context))
 }
 
 /// Decoded outcome of a `decision.event` or `decision.completed` frame.
@@ -1286,8 +1209,7 @@ pub(super) fn decode_decision_frame(kind: &str, frame: &str) -> DecodedDecision 
         };
     };
 
-    let inner_obj = outer.get("event").and_then(Value::as_object).cloned();
-    let inner_ref = inner_obj.as_ref();
+    let inner_ref = outer.get("event").and_then(Value::as_object);
 
     let delegation = non_empty_str(&outer, "delegation_id")
         .or_else(|| inner_ref.and_then(|m| non_empty_str(m, "delegation_id")));
@@ -1301,53 +1223,35 @@ pub(super) fn decode_decision_frame(kind: &str, frame: &str) -> DecodedDecision 
         return decode_decision_failure(delegation, &outer);
     }
 
-    if let Some(mut inner) = inner_obj {
-        let inner_kind = inner
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        if inner_kind == "decision.failed" || inner_kind == "error" {
-            return decode_decision_failure(delegation, &inner);
-        }
-        // Explicitly typed non-terminal sub-events (e.g. `decision.created`,
-        // `decision.in_progress`) are ignored even if they carry placeholder fields.
-        if !inner_kind.is_empty() && inner_kind != "decision.completed" {
+    let (mut body, completed) = if inner_ref.is_some()
+        && let Some(Value::Object(inner)) = remove_preserving_order(&mut outer, "event")
+    {
+        let Some(kind) = inner.get("type").map_or(Some(""), Value::as_str) else {
             return DecodedDecision::Ignore;
+        };
+        match kind {
+            "decision.failed" | "error" => return decode_decision_failure(delegation, &inner),
+            "decision.completed" => (inner, true),
+            "" => (inner, false),
+            // Explicitly typed non-terminal sub-events (e.g. `decision.created`,
+            // `decision.in_progress`) are ignored even if they carry placeholder fields.
+            _ => return DecodedDecision::Ignore,
         }
-        let payload = if let Some(nested) = remove_preserving_order(&mut inner, "decision")
-            .or_else(|| remove_preserving_order(&mut inner, "response"))
-            .filter(Value::is_object)
-        {
-            Some(nested)
-        } else if inner.contains_key("answers") || inner_kind == "decision.completed" {
-            strip_decision_envelope(&mut inner);
-            Some(Value::Object(inner))
-        } else {
-            None
-        };
-        return match payload {
-            Some(value) => decode_terminal_decision(delegation, trigger, source, value),
-            None => DecodedDecision::Ignore,
-        };
-    }
-
-    let payload = if let Some(nested) = remove_preserving_order(&mut outer, "decision")
-        .or_else(|| remove_preserving_order(&mut outer, "response"))
+    } else {
+        (outer, kind == "decision.completed")
+    };
+    let value = match remove_preserving_order(&mut body, "decision")
+        .or_else(|| remove_preserving_order(&mut body, "response"))
         .filter(Value::is_object)
     {
-        Some(nested)
-    } else if outer.contains_key("answers") || kind == "decision.completed" {
-        strip_decision_envelope(&mut outer);
-        Some(Value::Object(outer))
-    } else {
-        None
+        Some(nested) => nested,
+        None if body.contains_key("answers") || completed => {
+            strip_decision_envelope(&mut body);
+            Value::Object(body)
+        }
+        None => return DecodedDecision::Ignore,
     };
-
-    match payload {
-        Some(value) => decode_terminal_decision(delegation, trigger, source, value),
-        None => DecodedDecision::Ignore,
-    }
+    decode_terminal_decision(delegation, trigger, source, value)
 }
 
 fn strip_decision_envelope(obj: &mut Map<String, Value>) {
@@ -1368,26 +1272,52 @@ fn strip_decision_envelope(obj: &mut Map<String, Value>) {
     }
 }
 
-/// Whether a GPT Live error event represents an append size refusal.
+pub(super) const SIZE_CODES: [&str; 2] = ["context_length_exceeded", "string_above_max_length"];
+
+/// Only explicit size evidence justifies replacing the provider's diagnostic.
 pub(super) fn is_size_refusal(code: Option<&str>, message: &str) -> bool {
-    match code {
-        Some("context_length_exceeded" | "string_above_max_length") => true,
-        Some("invalid_value") => {
-            let lower = message.to_ascii_lowercase();
-            lower.contains("too long")
-                || lower.contains("exceed")
-                || lower.contains("maximum")
-                || lower.contains("max length")
-                || lower.contains("max_length")
-                || lower.contains("token limit")
-                || lower.contains("length limit")
-                || lower.contains("character limit")
-                || lower.contains("byte limit")
-                || lower.contains("above max")
-                || (lower.contains("limit") && lower.contains("token"))
-        }
-        _ => false,
+    if code != Some("invalid_value") {
+        return code.is_some_and(|code| SIZE_CODES.contains(&code));
     }
+    let lower = message.to_ascii_lowercase();
+    let mentions = |phrase: &str| contains_token(&lower, phrase);
+    // Throughput and minimums can also name a token limit.
+    let other_limits = [
+        "rate limit",
+        "rate-limit",
+        "rate_limit",
+        "per second",
+        "per minute",
+        "per hour",
+        "per day",
+        "minimum length",
+    ];
+    if other_limits.into_iter().any(mentions) {
+        return false;
+    }
+    let phrases = [
+        "too long",
+        "max length",
+        "max_length",
+        "token limit",
+        "length limit",
+        "character limit",
+        "byte limit",
+    ];
+    if phrases.into_iter().any(mentions) {
+        return true;
+    }
+    let words: Vec<_> = lower.split_whitespace().collect();
+    words.windows(4).any(|words| {
+        let ["maximum" | "max" | "limit", "of" | "is", number, unit] = words else {
+            return false;
+        };
+        number.parse::<u32>().is_ok_and(|n| n > 0)
+            && matches!(
+                unit.trim_end_matches(['.', ',', ';', ':', ')']),
+                "token" | "tokens" | "character" | "characters" | "byte" | "bytes"
+            )
+    })
 }
 
 fn clean_alpha(word: &str) -> String {
@@ -1461,3 +1391,6 @@ pub(super) fn parse_size_limit(message: &str) -> Option<u32> {
 
     candidate
 }
+
+#[cfg(test)]
+mod tests;
