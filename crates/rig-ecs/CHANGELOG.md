@@ -6,6 +6,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0-rc.1](https://github.com/0xPlaygrounds/rig/compare/rig-ecs-v0.47.2...rig-ecs-v0.48.0-rc.1) - 2026-12-12
+
+### Added
+
+- *(rig-rust-codemode)* add sandboxed Rust code mode plugin ([#3639](https://github.com/0xPlaygrounds/rig/pull/3639)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- full AsyncStore session support, Replica DB persistence, scoped SQLite/Postgres stores, and World replay ([#3634](https://github.com/0xPlaygrounds/rig/pull/3634)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3634
+- *(rig-basics, rig-memory, rig-tui)* /tree branch navigation, labels, LCA branch summarization, and /fork session extraction ([#3635](https://github.com/0xPlaygrounds/rig/pull/3635)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-ecs, rig-harness, rig-js)* move WASM-clean Harness into rig-ecs, feature-gate rig-harness, and add browser JS code mode ([#3638](https://github.com/0xPlaygrounds/rig/pull/3638)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core, rig-ecs)* cooperative cancel tokens, opt-in draining cleanup, and recursive child cancellation ([#3637](https://github.com/0xPlaygrounds/rig/pull/3637)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- typed provider failure classification end to end ([#3632](https://github.com/0xPlaygrounds/rig/pull/3632)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3632
+
+### Fixed
+
+- *(rig-memory, rig-ecs)* single-scan torn-tail recovery on rewrite, entry error propagation, and stop-answer dedup ([#3628](https://github.com/0xPlaygrounds/rig/pull/3628)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-ecs)* fix six turn and stage runtime invariants ([#3614](https://github.com/0xPlaygrounds/rig/pull/3614)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(effect, rig-agent, rig-ecs)* check custom effect kind at bind, dispatch, and ECS ([#3536](https://github.com/0xPlaygrounds/rig/pull/3536)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Other
+
+- release v0.48.0-rc.1 ([#3710](https://github.com/0xPlaygrounds/rig/pull/3710)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3710
+- freeze stopped turn answers once and finish perf cleanup ([#3685](https://github.com/0xPlaygrounds/rig/pull/3685)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3685
+- *(rig-ecs, rig-harness)* [**breaking**] rename Harness to AgentCaller, move commands to rig-ecs, drop native feature ([#3650](https://github.com/0xPlaygrounds/rig/pull/3650)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] quotient CancelReason over StopCause and clarify FailureClass vs ErrorKind docs ([#3646](https://github.com/0xPlaygrounds/rig/pull/3646)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-ecs)* add AppPluginExt::ensure_plugin and clarify Conversation vs Session docs ([#3633](https://github.com/0xPlaygrounds/rig/pull/3633)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-ecs, rig-tools)* functional simplification and stopped-call, overlay, ledger, and reference fixes ([#3601](https://github.com/0xPlaygrounds/rig/pull/3601)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(effect)* [**breaking**] implement Family on request types and remove family markers ([#3555](https://github.com/0xPlaygrounds/rig/pull/3555)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] delete the unread Serve::Family, Served and family::Dynamic ([#3512](https://github.com/0xPlaygrounds/rig/pull/3512)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3512
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 ## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/rig-ecs-v0.47.0...rig-ecs-v0.47.1) - 2026-11-24
 
 ### Added
