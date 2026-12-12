@@ -380,6 +380,31 @@ async fn a_recorded_model_listing_decodes() {
     );
 }
 
+/// vLLM and llama.cpp name the window they run a model with in their own
+/// fields, and llama.cpp's trained length is not that window.
+#[test]
+fn a_self_hosted_servers_window_is_read() {
+    let reply: ModelsReply = serde_json::from_value(serde_json::json!({
+        "object": "list",
+        "data": [
+            { "id": "qwen", "object": "model", "owned_by": "vllm", "max_model_len": 32_768 },
+            {
+                "id": "gemma",
+                "object": "model",
+                "owned_by": "llamacpp",
+                "meta": { "n_ctx": 8_192, "n_ctx_train": 131_072 },
+            },
+        ],
+    }))
+    .expect("the reply decodes");
+    let windows: Vec<_> = reply
+        .data
+        .into_iter()
+        .map(|entry| ModelInfo::from(entry).context_length)
+        .collect();
+    assert_eq!(windows, [Some(32_768), Some(8_192)]);
+}
+
 /// The transcription body is multipart, with the model as a form field
 /// everywhere but Azure. Strings go bare and arrays go as one `name[]` field
 /// per item: OpenAI ignores a JSON-encoded list, Groq rejects an unbracketed

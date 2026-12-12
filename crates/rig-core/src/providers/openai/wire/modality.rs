@@ -1340,7 +1340,8 @@ impl Models {
 
 /// Model-list entry with required `id` and optional metadata.
 /// Context length prefers `context_window`, then `context_length`, then
-/// `max_context_length`. Top-level output limits take precedence over `top_provider`.
+/// `max_context_length`, then `max_model_len`, then `meta.n_ctx`. Top-level
+/// output limits take precedence over `top_provider`.
 #[derive(Debug, Deserialize)]
 pub struct ModelEntry {
     pub id: String,
@@ -1361,10 +1362,24 @@ pub struct ModelEntry {
     pub context_length: Option<u32>,
     #[serde(default)]
     pub max_context_length: Option<u32>,
+    /// vLLM's window, as `--max-model-len` sets it.
+    #[serde(default)]
+    pub max_model_len: Option<u32>,
+    #[serde(default)]
+    pub meta: Option<LlamaCppMeta>,
     #[serde(default)]
     pub max_completion_tokens: Option<u32>,
     #[serde(default)]
     pub top_provider: Option<TopProvider>,
+}
+
+/// llama.cpp's per-model block. Only `n_ctx`, the window one request gets,
+/// is read: `n_ctx_train` is the length the model was trained to, which the
+/// server may run shorter.
+#[derive(Debug, Deserialize)]
+pub struct LlamaCppMeta {
+    #[serde(default)]
+    pub n_ctx: Option<u32>,
 }
 
 /// OpenRouter's per-entry routing block. Only the output ceiling is read;
@@ -1386,7 +1401,9 @@ impl From<ModelEntry> for ModelInfo {
         model.context_length = entry
             .context_window
             .or(entry.context_length)
-            .or(entry.max_context_length);
+            .or(entry.max_context_length)
+            .or(entry.max_model_len)
+            .or(entry.meta.and_then(|meta| meta.n_ctx));
         model.max_output_tokens = entry.max_completion_tokens.or_else(|| {
             entry
                 .top_provider
