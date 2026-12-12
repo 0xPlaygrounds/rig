@@ -43,6 +43,7 @@ pub(crate) const OPENAI_DIALECTS: &[&openai::wire::Dialect] = &[
     &openai::wire::DEEPSEEK,
     &openai::wire::GROQ,
     &openai::wire::HYPERBOLIC,
+    &openai::wire::INFERENCE_NET,
     &openai::wire::MIRA,
     &openai::wire::PERPLEXITY,
     &openai::wire::TOGETHER,

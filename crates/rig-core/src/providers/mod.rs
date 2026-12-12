@@ -22,6 +22,7 @@ pub mod gemini;
 pub mod groq;
 pub mod huggingface;
 pub mod hyperbolic;
+pub mod inference_net;
 pub mod internal;
 pub mod llamacpp;
 pub mod minimax;
