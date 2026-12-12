@@ -9,12 +9,16 @@ This page gets you running. The pages it links to cover each part in full.
 ## Install and run
 
 ```bash
-cargo install rig
+curl -fsSL https://github.com/0xPlaygrounds/rig/releases/latest/download/install.sh | sh
 rig
 ```
 
-1. `rig` builds the agent and opens it. The first build takes several
-   minutes. Later starts rebuild only what changed.
+Or install with Cargo: `cargo install rig`.
+
+1. A prebuilt binary opens immediately with no Rust or build. Cargo builds
+   the agent on the first run (several minutes) only when installed with
+   `cargo install` or when third-party plugins or `rig-inspect` are on;
+   later starts rebuild only what changed.
 2. `/login` signs in with a ChatGPT plan or saves a provider's API key. Or
    export a key, such as `OPENAI_API_KEY`, before starting `rig`.
 3. `/model` picks a model.
@@ -23,14 +27,15 @@ rig
 `rig -p "fix the failing test"` answers one prompt without the terminal view
 and exits.
 
-The agent needs Rust 1.97.1 or newer and runs on Linux and macOS. Windows is
-not supported.
+The agent runs on Linux and macOS (Windows is not supported). Built-in
+plugins run without Rust; Rust 1.97.1 or newer is required for third-party
+plugins, `rig-inspect`, or building from a checkout.
 
 ### Which version this describes
 
-`cargo install rig` installs the latest release. This guide describes the
-branch or tag you read it on, and `main` can be ahead of the release. Each
-release's guide is on its tag, at
+The installer and `cargo install rig` install the latest release. This
+guide describes the branch or tag you read it on, and `main` can be ahead
+of the release. Each release's guide is on its tag, at
 `https://github.com/0xPlaygrounds/rig/blob/v<version>/docs/agent.md`.
 
 To install `main`, build the launcher from a checkout. `--force` replaces a
@@ -84,9 +89,11 @@ Optional plugins add more, such as `/fork` and `/agents`
 
 ## How it is put together
 
-The `rig` command, the `rig` crate's binary, is the launcher. It generates a
-small Cargo project for the agent with the plugins you turned on in
-`settings.toml`, builds it and runs it.
+The `rig` command, the `rig` crate's binary, is the launcher. For built-in
+plugins other than `rig-inspect`, it runs the prebuilt agent shipped
+alongside the launcher. For extra plugins, `rig-inspect`, or checkout
+installs, it generates a small Cargo project for the agent with the plugins
+you turned on in `settings.toml`, builds it and runs it.
 
 - The harness, the session and the launcher protocol, is
   [`rig-harness`](../crates/rig-harness).

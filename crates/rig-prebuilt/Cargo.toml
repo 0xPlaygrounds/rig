@@ -1,0 +1,33 @@
+[package]
+name = "rig-prebuilt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license = "MIT"
+description = "Prebuilt rig-harness agent binary carrying every built-in plugin except rig-inspect, selected at start from RIG_PLUGINS."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "rig-prebuilt"
+path = "src/main.rs"
+
+[dependencies]
+rig-acp = { path = "../../plugins/rig-acp" }
+rig-basics = { path = "../../plugins/rig-basics" }
+rig-fold = { path = "../../plugins/rig-fold" }
+rig-harness = { path = "../rig-harness" }
+rig-linear = { path = "../../plugins/rig-linear" }
+rig-mcp-client = { path = "../../plugins/rig-mcp-client" }
+rig-steel = { path = "../../plugins/rig-steel" }
+rig-traffic = { path = "../../plugins/rig-traffic" }
+rig-tui = { path = "../../plugins/rig-tui" }
+rig-watch = { path = "../../plugins/rig-watch" }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rig-bridge = { path = "../../plugins/rig-bridge" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rig-rust-codemode = { path = "../../plugins/rig-rust-codemode" }

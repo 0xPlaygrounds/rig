@@ -155,9 +155,10 @@ impl fmt::Display for Explained {
 impl std::error::Error for Explained {}
 
 /// Writes the agent project with the plugins `settings.toml` turns on,
-/// checks its Bevy version, builds it, and copies the binary to `staged` as
-/// `staging` says, after putting back lock files an older launcher's
-/// stopped safe build kept ([`recover_kept_locks`]). The build's output
+/// checks its Bevy version, builds it (or writes the prebuilt wrapper script),
+/// and copies the artifact to `staged` as `staging` says, after putting back
+/// lock files an older launcher's stopped safe build kept
+/// ([`recover_kept_locks`]). The build's output
 /// goes to [`Home::build_log`], and to stderr as `output` says.
 pub fn compile(
     launch: &Launch,
@@ -165,7 +166,19 @@ pub fn compile(
     staging: Staging,
     output: BuildOutput,
     header: Option<&str>,
-) -> std::result::Result<(), BuildFailure> {
+) -> std::result::Result<PathBuf, BuildFailure> {
+    compile_for(launch, staged, staging, output, header, None, COMMIT)
+}
+
+fn compile_for(
+    launch: &Launch,
+    staged: &Path,
+    staging: Staging,
+    output: BuildOutput,
+    header: Option<&str>,
+    source: Option<&RigSource>,
+    commit: &str,
+) -> std::result::Result<PathBuf, BuildFailure> {
     let home = &launch.home();
     let mut log = BuildLog::create(home.build_log(), output, Box::new(std::io::stderr()));
     log.headers.extend(header.map(str::to_owned));
@@ -187,40 +200,59 @@ pub fn compile(
     let wanted = (|| -> Result<_> {
         let plugins = config::chosen(home)?;
         local_crates(home, &plugins)?;
-        Ok((plugins, RigSource::detect(launch.source.as_deref())?))
+        let source = match source {
+            Some(RigSource::Local(path)) => RigSource::Local(path.clone()),
+            Some(RigSource::Registry) => RigSource::Registry,
+            None => RigSource::detect(launch.source.as_deref())?,
+        };
+        Ok((plugins, source))
     })();
     let (plugins, source) = match wanted {
         Ok(wanted) => wanted,
         Err(failure) => return Err(log.fail(FailedAt::Settings, &*failure)),
     };
-    let built = compile_logged(launch, &home.project(), &plugins, &source, &mut log)
-        .and_then(|()| stage(launch, staged, staging));
+    let built = compile_logged(
+        launch,
+        &home.project(),
+        &plugins,
+        &source,
+        &mut log,
+        &super::prebuilt::script(home),
+        commit,
+    )
+    .and_then(|artifact| {
+        stage(launch, &artifact, staged, staging)?;
+        Ok(artifact)
+    });
     recorded(log, built)
 }
 
 /// Records a build that succeeded, or fails `built` at [`FailedAt::Build`].
-fn recorded(mut log: BuildLog, built: Result<()>) -> std::result::Result<(), BuildFailure> {
+fn recorded<T>(mut log: BuildLog, built: Result<T>) -> std::result::Result<T, BuildFailure> {
     match built {
-        Ok(()) => {
+        Ok(value) => {
             log.record("build succeeded");
-            Ok(())
+            Ok(value)
         }
         Err(failure) => Err(log.fail(FailedAt::Build, &*failure)),
     }
 }
 
-/// Writes the agent project in `dir` with `plugins` from `source`,
-/// checks its Bevy version and builds it into [`artifact`], logging to `log`.
+/// Writes the agent project in `dir` with `plugins` from `source`, then
+/// either writes the prebuilt wrapper script at `prebuilt_script` or checks
+/// Bevy and builds with cargo into [`artifact`], logging to `log`.
 fn compile_logged(
     launch: &Launch,
     dir: &Path,
     plugins: &config::Plugins,
     source: &RigSource,
     log: &mut BuildLog,
-) -> Result<()> {
+    prebuilt_script: &Path,
+    commit: &str,
+) -> Result<PathBuf> {
     // A build that cannot be made, not a settings mistake: the previous
     // build still starts where a failed build lets it.
-    source.check(COMMIT)?;
+    source.check(commit)?;
     let home = &launch.home();
     check_distinct_projects(home)?;
     project::generate(home, dir, plugins, source, || {
@@ -228,25 +260,46 @@ fn compile_logged(
             log.say(&warning);
         }
     })?;
+    if let Some(installed) = super::prebuilt::applies(&launch.launcher, plugins, source) {
+        return super::prebuilt::write_script(home, &installed, plugins, prebuilt_script);
+    }
     let rig_crates = project::rig_crates(plugins, source)?;
-    check_bevy(
+    let checked = check_bevy(
         launch,
         dir,
         plugins,
         &rig_crates,
         &project::rig_version(source),
         log,
-    )?;
+    );
+    if let Err(failure) = checked {
+        if let Some(explained) =
+            super::prebuilt::explain_missing_cargo(&launch.launcher, plugins, source, &*failure)
+        {
+            return Err(Explained(explained).into());
+        }
+        return Err(failure);
+    }
     // `/reload` shows the latest of these lines and of cargo's.
     log.say("Compiling the agent…");
     let mut command = cargo(launch, dir);
     command.args(["build", "--package", PACKAGE]);
     log.show_progress(launch, &mut command);
-    let status = log.run(command)?;
+    let status = match log.run(command) {
+        Ok(status) => status,
+        Err(failure) => {
+            if let Some(explained) =
+                super::prebuilt::explain_missing_cargo(&launch.launcher, plugins, source, &*failure)
+            {
+                return Err(Explained(explained).into());
+            }
+            return Err(failure);
+        }
+    };
     if !status.success() {
         return Err(format!("cargo could not build the agent ({status})").into());
     }
-    Ok(())
+    Ok(artifact(home))
 }
 
 /// The build `rig --safe` starts: rig's default plugins alone.
@@ -310,14 +363,15 @@ pub fn compile_safe(launch: &Launch, output: BuildOutput) -> std::result::Result
     };
     log.say("Building rig's default plugins for safe mode…");
     let built = (|| -> Result<()> {
-        compile_logged(
+        let artifact = compile_logged(
             launch,
             &project::safe_project(home),
             &project::defaults(),
             &source,
             &mut log,
+            &super::prebuilt::safe_script(home),
+            COMMIT,
         )?;
-        let artifact = artifact(home);
         described(launch, &artifact)
             .map_err(|why| format!("the safe build does not start: {why}"))?;
         let temporary = home.bin().join("safe.tmp");
@@ -325,6 +379,7 @@ pub fn compile_safe(launch: &Launch, output: BuildOutput) -> std::result::Result
         copy(&artifact, &temporary)?;
         fs::rename(&temporary, safe(home))?;
         fs::write(safe_version(home), safe_stamp(&source))?;
+        super::prebuilt::prune_agents(home);
         Ok(())
     })();
     recorded(log, built)
@@ -430,15 +485,15 @@ pub fn build(launch: &Launch) -> Result<()> {
         Some(session) => home.staged_for(session),
         None => home.staged(),
     };
-    compile(launch, &staged, Staging::Always, BuildOutput::Live, None).map_err(|failure| {
-        match failure.explanation() {
+    compile(launch, &staged, Staging::Always, BuildOutput::Live, None)
+        .map(drop)
+        .map_err(|failure| match failure.explanation() {
             Some(line) => {
                 eprintln!("whole output: {}", failure.log.display());
                 line.into()
             }
             None => failure.told(BuildOutput::Live).into(),
-        }
-    })
+        })
 }
 
 /// `rig plugin check --build`, holding the root's build lock: builds the
@@ -446,19 +501,29 @@ pub fn build(launch: &Launch) -> Result<()> {
 /// as a start would refuse, when a table of the home's settings does not
 /// read as the plugin that reads it expects.
 pub fn check(launch: &Launch) -> Result<AgentDescription> {
+    check_for(launch, None, COMMIT)
+}
+
+pub(crate) fn check_for(
+    launch: &Launch,
+    source: Option<&RigSource>,
+    commit: &str,
+) -> Result<AgentDescription> {
     let home = &launch.home();
     let _lock = locks::hold_build_lock(home, BuildOutput::Live)?;
-    compile(
+    let binary = compile_for(
         launch,
         &home.staged(),
         Staging::Never,
         BuildOutput::Live,
         None,
+        source,
+        commit,
     )
     .map_err(|failure| failure.told(BuildOutput::Live))?;
-    let binary = artifact(home);
     let report = described(launch, &binary)?;
     describe(launch, &binary, Some(&home.settings()))?;
+    super::prebuilt::prune_agents(home);
     Ok(report)
 }
 
@@ -810,17 +875,16 @@ impl BuildLog {
     }
 }
 
-/// Copies the built binary to `staged`, keeping its modification time so
-/// the copy carries its [`stamp`], once it described itself: a build that
-/// does not is rejected, and the build fails. A build `rig build` staged
+/// Copies the built artifact `artifact` to `staged`, keeping its modification
+/// time so the copy carries its [`stamp`], once it described itself: a build
+/// that does not is rejected, and the build fails. A build `rig build` staged
 /// for any launcher that differs from this one is older, so it goes. A
 /// good or staged build whose stamp cannot be read fails the build; a
 /// rejected stamp that cannot be read is warned of and counts as none.
-pub fn stage(launch: &Launch, staged: &Path, staging: Staging) -> Result<()> {
+pub fn stage(launch: &Launch, artifact: &Path, staged: &Path, staging: Staging) -> Result<()> {
     let home = &launch.home();
-    let artifact = artifact(home);
-    let built = stamp(&artifact)?;
-    if let Err(why) = described(launch, &artifact) {
+    let built = stamp(artifact)?;
+    if let Err(why) = described(launch, artifact) {
         if staging != Staging::Never {
             fs::write(home.rejected(), &built)?;
         }
@@ -848,9 +912,10 @@ pub fn stage(launch: &Launch, staged: &Path, staging: Staging) -> Result<()> {
     }
     let temporary = home.bin().join("staged.tmp");
     fs::create_dir_all(home.bin())?;
-    copy(&artifact, &temporary)?;
+    copy(artifact, &temporary)?;
     fs::rename(&temporary, staged)?;
     prune_described(home);
+    super::prebuilt::prune_agents(home);
     Ok(())
 }
 
@@ -1052,15 +1117,15 @@ pub fn reject(home: &Home, trial: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Whether the last build is the one [`reject`] recorded, is not the good
+/// Whether `artifact` is the one [`reject`] recorded, is not the good
 /// build, and neither `staged` nor the build staged for any launcher
 /// replaces it, so a start runs the previous build instead.
 ///
 /// # Errors
 ///
 /// When one of those builds' stamps cannot be read, naming the file.
-pub fn passed_over(home: &Home, staged: &Path) -> std::io::Result<bool> {
-    let Some(built) = stamp_if_any(&artifact(home))? else {
+pub fn passed_over(home: &Home, artifact: &Path, staged: &Path) -> std::io::Result<bool> {
+    let Some(built) = stamp_if_any(artifact)? else {
         return Ok(false);
     };
     Ok(stamp_if_any(staged)?.is_none()

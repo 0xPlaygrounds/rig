@@ -117,7 +117,11 @@ pub mod env {
         RUN,
         START,
         LAUNCHER_STAMP,
+        PLUGINS,
     ];
+    /// Comma-separated plugin type paths the prebuilt agent adds, in order;
+    /// empty when every built-in plugin is off.
+    pub const PLUGINS: &str = "RIG_PLUGINS";
     /// On every process the agent starts for its tools: the path of the
     /// launcher's [`RunDir::groups`](super::RunDir::groups), which the
     /// launcher finds on a listed group's leader before it kills the

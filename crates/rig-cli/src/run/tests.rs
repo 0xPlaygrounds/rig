@@ -1664,6 +1664,7 @@ fn two_launchers_starting_after_rig_build_both_run_the_new_build() {
         script(&artifact, &describing("new"))?;
         build::stage(
             &at(&home, Path::new(NO_LAUNCHER))?,
+            &artifact,
             &home.staged(),
             Staging::Always,
         )?;
@@ -1674,6 +1675,7 @@ fn two_launchers_starting_after_rig_build_both_run_the_new_build() {
             let _lock = locks::hold_build_lock(&home, BuildOutput::LogOnly)?;
             build::stage(
                 &at(&home, Path::new(NO_LAUNCHER))?,
+                &artifact,
                 &home.staged_for(&session),
                 Staging::OnlyNew,
             )?;
@@ -3169,5 +3171,101 @@ fn a_refused_resume_after_a_newer_build_leaves_the_staged_build() {
     assert_eq!(
         (after_resume, after_safe_resume, after_note),
         (vec![id.clone()], vec![id.clone()], vec![id])
+    );
+}
+
+/// A prebuilt trial build that crashes before ready rolls back to the
+/// previous held `agent-*` build even after the old install prefix is gone.
+#[cfg(unix)]
+#[test]
+fn prebuilt_trial_rolls_back_after_old_install_is_removed() {
+    let dir =
+        std::env::temp_dir().join(format!("rig-prebuilt-run-rollback-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    let home = Home::at(dir.join("home"));
+    let prefix = dir.join("prefix");
+    let launcher = prefix.join("bin/rig");
+    let old_agent = dir.join("old-prefix/libexec/rig/agent-0.0.1-old");
+    let new_agent = prefix.join("libexec/rig").join(format!(
+        "agent-{}{}",
+        crate::VERSION,
+        std::env::consts::EXE_SUFFIX
+    ));
+    let ran = (|| -> Result<_> {
+        for path in [&launcher, &old_agent, &new_agent] {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        script(&launcher, "exit 0")?;
+        script(
+            &old_agent,
+            "if [ -n \"${RIG_DESCRIBE:-}\" ]; then\n\
+               printf 'rig-describe 1\\n' > \"$RIG_DESCRIBE\"\n\
+               exit 0\n\
+             fi\n\
+             touch \"$RIG_RUN/ready\"\n\
+             echo \"good:$RIG_PLUGINS\" > \"$RIG_HOME/ran.log\"\n\
+             exit 0",
+        )?;
+        let held_old = home.bin().join("agent-0.0.1-old");
+        fs::create_dir_all(home.bin())?;
+        build::hold(&old_agent, &held_old)?;
+        script(
+            &home.good(),
+            &format!(
+                "export RIG_PLUGINS='rig_basics::BasicCommandsPlugin'\nexec '{}' \"$@\"",
+                held_old.display()
+            ),
+        )?;
+        fs::remove_dir_all(dir.join("old-prefix"))?;
+
+        script(
+            &new_agent,
+            "if [ -n \"${RIG_DESCRIBE:-}\" ]; then\n\
+               printf 'rig-describe 1\\n' > \"$RIG_DESCRIBE\"\n\
+               exit 0\n\
+             fi\n\
+             exit 1",
+        )?;
+        let mut launch = at(&home, &launcher)?;
+        let artifact = crate::prebuilt::write_script(
+            &home,
+            &new_agent,
+            &crate::project::defaults(),
+            &crate::prebuilt::script(&home),
+        )?;
+        build::stage(&launch, &artifact, &home.staged(), Staging::Always)?;
+        fs::remove_file(&new_agent)?;
+
+        let run = locks::hold_run(&home)?;
+        let (claimed, _) = claim(&home, Start::New, None)?;
+        let running = select(&launch, &claimed.id, run.dir(), None)?;
+        let ended = run_agent(
+            &mut launch,
+            run.dir(),
+            &Invocation::default(),
+            false,
+            claimed,
+            running,
+        )?;
+        let ran = fs::read_to_string(home.root().join("ran.log"))?;
+        Ok((
+            ended.code,
+            ran,
+            home.rejected().is_file(),
+            held_old.is_file(),
+        ))
+    })();
+    fs::remove_dir_all(&dir).ok();
+    let ran = ran.map_err(|why| why.to_string());
+    assert_eq!(
+        ran,
+        Ok((
+            ExitCode::SUCCESS,
+            "good:rig_basics::BasicCommandsPlugin\n".to_owned(),
+            true,
+            true,
+        ))
     );
 }

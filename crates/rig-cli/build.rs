@@ -1,7 +1,8 @@
 //! Sets `RIG_COMMIT`, the short commit when the launcher is built in a rig
-//! checkout (else empty), and `RIG_LONG_VERSION`: the package version with
-//! that commit, as `0.46.0 (b1321662b)`. A crates.io package has no
-//! checkout, so it gets the version alone.
+//! checkout (else empty), `RIG_LONG_VERSION`: the package version with
+//! that commit, as `0.46.0 (b1321662b)`, and `RIG_CHECKOUT`: the checkout
+//! root when built in one (else empty, or when `RIG_RELEASE=1`). A
+//! crates.io package or release binary gets the version alone.
 
 #![allow(
     clippy::disallowed_methods,
@@ -31,10 +32,12 @@ fn main() {
     let root = git(&["rev-parse", "--show-toplevel"]).map(PathBuf::from);
     let own = checkout.join("crates/rig-harness/Cargo.toml").is_file()
         && root.is_some_and(|root| root.canonicalize().ok() == checkout.canonicalize().ok());
-    let commit = own
+    let release = std::env::var_os("RIG_RELEASE").is_some_and(|value| value == "1");
+    let commit = (!release && own)
         .then(|| git(&["rev-parse", "--short=9", "HEAD"]))
         .flatten();
     println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-env-changed=RIG_RELEASE");
     if commit.is_some() {
         // HEAD names the branch, or the commit when detached. A commit on a
         // branch rewrites its loose ref file, or creates one under
@@ -63,6 +66,12 @@ fn main() {
         Some(commit) => format!("{version} ({commit})"),
         None => version,
     };
+    let checkout_env = if release {
+        String::new()
+    } else {
+        checkout.display().to_string()
+    };
     println!("cargo::rustc-env=RIG_COMMIT={}", commit.unwrap_or_default());
     println!("cargo::rustc-env=RIG_LONG_VERSION={long}");
+    println!("cargo::rustc-env=RIG_CHECKOUT={checkout_env}");
 }

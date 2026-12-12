@@ -194,6 +194,9 @@ compiling anything; a missing tool is a failed run.
   generation of entries beside the old one, and GitHub evicts the least
   recently accessed entries, the old generation's, once the total passes
   10 GB.
+- `binaries.yaml` (`.github/workflows/binaries.yaml`): builds and publishes
+  installable release binaries. Called from `cd.yaml` when `rig` is
+  released, and also runs for PR dry-runs and manual `workflow_dispatch`.
 
 Each package links its integration tests into one binary, `integration`, with
 one module per suite (see [tests/README.md](tests/README.md)). Every

@@ -16,7 +16,7 @@ impl Plugin for UpdatePlugin {
     fn build(&self, app: &mut App) {
         app.add_command(
             "update",
-            "Reinstall rig with cargo (from crates.io, or the checkout it was installed from), \
+            "Reinstall rig (from GitHub releases, crates.io, or the checkout it was installed from), \
              build the agent with it and restart once no turn runs; `/update cancel` cancels",
             (|In(args): In<CommandArgs>| (args, Rebuild::Update)).pipe(super::queue),
         );

@@ -14905,6 +14905,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "rig-prebuilt"
+version = "0.47.2"
+dependencies = [
+ "rig-acp",
+ "rig-basics",
+ "rig-bridge",
+ "rig-fold",
+ "rig-harness",
+ "rig-linear",
+ "rig-mcp-client",
+ "rig-rust-codemode",
+ "rig-steel",
+ "rig-traffic",
+ "rig-tui",
+ "rig-watch",
+]
+
+[[package]]
 name = "rig-qdrant"
 version = "0.48.0-rc.1"
 dependencies = [
