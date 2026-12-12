@@ -98,6 +98,7 @@ async fn gpt_live_round_trips_against_fake_on_shared_clock_without_leaking_key()
             LiveEvent::Ready {
                 session: Some(id),
                 model,
+                ..
             } if id == "live_smoke_1" && model == "gpt-live-1"
         )),
         "expected Ready event from fake: {events:?}"

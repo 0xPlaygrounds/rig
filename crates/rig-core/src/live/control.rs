@@ -411,7 +411,8 @@ impl ErrorPolicy {
 }
 
 /// An unrecognized JSON object frame received on a live wire when
-/// [`LiveOptions::raw_events`] is enabled.
+/// [`LiveOptions::raw_events`] is enabled, or a typed frame a machine's
+/// documentation says it also mirrors.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RawFrame {
     /// The frame's `type` field, empty when absent or not a string.
@@ -696,6 +697,11 @@ pub fn split_at_lines(text: &str, max_bytes: usize) -> Vec<String> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LiveOptions {
     /// Emit unrecognized provider JSON frames as [`super::LiveEvent::Raw`].
+    /// Realtime also mirrors three transcript frames it types as
+    /// [`super::LiveEvent::Heard`] and [`super::LiveEvent::Said`]:
+    /// `conversation.item.input_audio_transcription.delta`,
+    /// `response.output_audio_transcript.done` and
+    /// `response.audio_transcript.done`. It mirrors no other typed frame.
     pub raw_events: bool,
     /// Timeout waiting for a command receipt before emitting
     /// [`LiveError::ReceiptTimedOut`]. `None` disables receipt timeouts.

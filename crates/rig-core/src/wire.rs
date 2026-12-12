@@ -660,8 +660,13 @@ impl<'a> Descriptor<'a> {
 /// One classified wire frame.
 #[derive(Debug)]
 pub enum WireEvent<T> {
-    /// The frame carries a discriminator this client models and its payload
-    /// decoded fully.
+    /// The frame carries a decoded protocol outcome modeled by this wire.
+    ///
+    /// A custom protocol whose framing delimits independent, self-contained
+    /// records (without partially mutating an in-flight item) may model a
+    /// rejected record as a variant of `T` inside `Known` when the framing
+    /// boundary is trusted. Built-in completion wires never demote malformed
+    /// provider JSON into `Known`.
     Known(T),
     /// Valid JSON not recognized by this classifier.
     /// Drivers log structural metadata only and skip interpretation.
@@ -672,7 +677,7 @@ pub enum WireEvent<T> {
         value: crate::streaming::UnknownPayload,
     },
     /// Invalid JSON or a recognized frame that failed typed decoding.
-    /// Must not be demoted to `Unknown`.
+    /// Ends the reply attempt; must not be demoted to `Unknown`.
     Corrupt(serde_json::Error),
 }
 
@@ -812,9 +817,12 @@ pub trait Decoder<Op: Operation, Frame = WireFrame> {
     /// The wire's typed event, produced by this decoder's classifier.
     type Event;
 
-    /// Decode and classify one frame. A JSON wire MUST delegate to a
+    /// Decode and classify one frame. Built-in JSON wires MUST delegate to a
     /// classifier in [`crate::providers::internal::wire`], so the
-    /// decode-then-validate policy is not re-derived per provider.
+    /// decode-then-validate policy is not re-derived per provider. Out-of-tree
+    /// decoders for independent record protocols may define their own frame
+    /// type and `Known` event enum (for example, `Event::Rejected(RecordError)`
+    /// for a bounded record rejected before installing partial state).
     fn classify(&self, frame: Frame) -> WireEvent<Self::Event>;
 
     /// Write one `Known` event into the reply. An error ends the reply with

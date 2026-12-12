@@ -37,6 +37,8 @@ fn ready(manual: bool) -> Bench<Realtime> {
     let ready = LiveEvent::Ready {
         session: Some("sess_1".into()),
         model: "gpt-realtime-mini".into(),
+        input: None,
+        output: None,
     };
     assert_eq!(bench.told(), [ready]);
     bench
@@ -232,7 +234,7 @@ fn a_reply_the_provider_is_cancelling_takes_no_cancel_and_one_with_no_audio_no_t
         ["conversation.item.truncate", "response.cancel"]
     );
     let told = bench.told();
-    assert!(told.contains(&LiveEvent::PersonStarted));
+    assert!(told.contains(&LiveEvent::PersonStarted { item: None }));
     assert!(told.contains(&LiveEvent::ReplyEnded {
         reply: 1,
         status: ReplyStatus::Cut,
@@ -1249,4 +1251,295 @@ fn a_reply_the_provider_does_not_name_is_not_begun_and_no_unnamed_event_is_its()
     ]);
     assert_eq!(bench.told(), []);
     assert_eq!(bench.session.machine().held(), 1);
+}
+
+#[test]
+fn a_startup_language_joins_the_transcription_settings_and_raw_ones_may_not_race_it() {
+    let tag = |tag: &str| LanguageTag::new(tag).expect("a tag");
+    let mut typed = setup();
+    typed.input_language = Some(tag("fr"));
+    let model =
+        json!({"audio": {"input": {"transcription": {"model": "whisper-1", "prompt": "names"}}}});
+    typed.extra = Some(model);
+    let at = |bench: &Bench<Realtime>, frame: usize| {
+        let sent = bench.sent().get(frame).cloned().unwrap_or_default();
+        sent.pointer("/session/audio/input/transcription").cloned()
+    };
+    // The caller's transcription model and its siblings stay; the native update writes the same object.
+    let mut bench = Bench::open(Realtime::new(typed.clone()));
+    bench.read([
+        json!({"type": "session.created"}),
+        json!({"type": "session.updated"}),
+    ]);
+    let fr = json!({"model": "whisper-1", "prompt": "names", "language": "fr"});
+    assert_eq!(at(&bench, 0), Some(fr));
+    bench.native(RealtimeControl::SetLanguage(tag("es")));
+    assert_eq!(
+        at(&bench, 1),
+        Some(json!({"model": "whisper-1", "language": "es"}))
+    );
+    // With no typed language the setup is as it was; xAI names its own field.
+    let untyped = ready(false);
+    assert_eq!(
+        at(&untyped, 0),
+        Some(json!({"model": "gpt-4o-mini-transcribe"}))
+    );
+    let mut hint = setup();
+    hint.input_language = Some(tag("fr"));
+    let mut xai = Bench::open(crate::providers::xai::live::new(hint));
+    xai.read([json!({"type": "conversation.created"})]);
+    assert_eq!(at(&xai, 0), Some(json!({"language_hint": "fr"})));
+    // A call's offer carries it; a sideband, GPT Live and Gemini (recovery too) refuse it.
+    let (_, offer) = Realtime::for_call(typed.clone(), AudioFormat::PCM_8K).expect("a call");
+    assert_eq!(
+        offer.pointer("/audio/input/transcription/language"),
+        Some(&json!("fr"))
+    );
+    let field = |result: Result<(), SetupError>| result.map_err(|error| error.field);
+    let sideband = Realtime::sideband(typed.clone());
+    assert_eq!(field(sideband.validate_setup()), Err("input_language"));
+    let gpt = crate::providers::openai::gpt_live::GptLive::validate(&typed);
+    assert_eq!(field(gpt), Err("input_language"));
+    let plain = LiveSetup {
+        model: "models/gemini-live".into(),
+        ..LiveSetup::default()
+    };
+    let mut french = plain.clone();
+    french.input_language = Some(tag("fr"));
+    use crate::providers::gemini::live::GeminiLive;
+    let gemini = GeminiLive::new(plain).with_setup_recovery(french);
+    assert_eq!(field(gemini.validate_setup()), Err("input_language"));
+    // Extra fields that set either leaf or replace an object above it are refused, whichever way it is checked.
+    let raced = [
+        json!({"audio": {"input": {"transcription": {"language": "de"}}}}),
+        json!({"audio": {"input": {"transcription": {"language_hint": "de"}}}}),
+        json!({"audio": {"input": {"transcription": null}}}),
+        json!({"audio": {"input": false}}),
+        json!({"audio": null}),
+    ];
+    for extra in raced {
+        let mut raw = setup();
+        raw.extra = Some(extra.clone());
+        assert!(Realtime::new(raw.clone()).validate_setup().is_ok());
+        raw.input_language = Some(tag("fr"));
+        assert_eq!(
+            field(Realtime::new(raw.clone()).validate_setup()),
+            Err("extra")
+        );
+        assert_eq!(field(Realtime::validate(&raw)), Err("extra"), "{extra}");
+    }
+}
+
+#[test]
+fn ready_reports_each_echoed_format_and_the_machine_takes_it_as_its_own() {
+    let pcm = |rate: u64| json!({"type": "audio/pcm", "rate": rate});
+    let (sixteen, pcmu) = (Some(AudioFormat::PCM_16K), json!({"type": "audio/pcmu"}));
+    let cases = [
+        (
+            json!({"input": {"format": pcm(16_000)}, "output": {"format": pcm(16_000)}}),
+            sixteen,
+            sixteen,
+        ),
+        (
+            json!({"input": {"format": pcmu}, "output": {"format": pcm(48_000)}}),
+            Some(AudioFormat::G711Mu),
+            Some(AudioFormat::PCM_48K),
+        ),
+        (
+            json!({"output": {"format": {"type": "audio/pcma", "rate": 8_000}}}),
+            None,
+            Some(AudioFormat::G711A),
+        ),
+        (
+            json!({"input": {"format": pcm(0)}, "output": {"format": {"type": "audio/pcm"}}}),
+            None,
+            None,
+        ),
+        (
+            json!({"input": {"format": {"type": "audio/pcmu", "rate": 16_000}}, "output": {"format": "pcm16"}}),
+            None,
+            None,
+        ),
+    ];
+    for (audio, input, output) in cases {
+        let machine = crate::providers::xai::live::new(setup());
+        let mut bench = Bench::open(machine.with_audio_format(AudioFormat::PCM_16K));
+        bench.read([json!({"type": "conversation.created"}), delta("early", 960)]);
+        bench.read([json!({"type": "session.updated", "session": {"audio": audio}})]);
+        let told = bench.told();
+        let ready = LiveEvent::Ready {
+            session: None,
+            model: String::new(),
+            input,
+            output,
+        };
+        // Audio before Ready is neither told nor counted: its format was not yet known.
+        assert_eq!(told, [ready], "{audio}");
+        let (input, output) = (input.or(sixteen), output.or(sixteen));
+        let machine = bench.session.machine();
+        assert_eq!((Some(machine.input_format()), machine.held()), (input, 0));
+        bench.read([created("a"), delta("a", 960)]);
+        let later = json!({"audio": {"output": {"format": pcm(8_000)}}});
+        bench.read([json!({"type": "session.updated", "session": later})]);
+        let chunk = bench.told().into_iter().find_map(|event| match event {
+            LiveEvent::Audio(chunk) => Some(chunk.format),
+            _ => None,
+        });
+        // A later description changes no format.
+        assert_eq!(
+            (chunk, Some(bench.session.machine().output_format())),
+            (output, output)
+        );
+    }
+}
+
+#[test]
+fn transcripts_carry_their_item_part_and_whether_they_are_whole() {
+    let mut bench = Bench::open(Realtime::new(setup()).with_raw_events(true));
+    bench.read([
+        json!({"type": "session.created"}),
+        json!({"type": "session.updated"}),
+    ]);
+    let _ready = bench.told();
+    let heard = |kind: &str, item: &str, text: Value| {
+        let kind = format!("conversation.item.input_audio_transcription.{kind}");
+        let field = if kind.ends_with("delta") {
+            "delta"
+        } else {
+            "transcript"
+        };
+        let mut frame = json!({"type": kind, "item_id": item, "content_index": 0});
+        if let Some(frame) = frame.as_object_mut() {
+            frame.insert(field.to_owned(), text);
+        }
+        frame
+    };
+    let said = |kind: &str, response: &str, field: &str, text: &str| json!({"type": kind, "response_id": response, "item_id": "out", field: text});
+    bench.read([
+        heard("delta", "one", json!("Same ")),
+        heard("delta", "two", json!("Same")),
+        heard("delta", "one", json!("words")),
+        heard("completed", "one", json!("Same words.")),
+        heard("completed", "one", json!("Same words.")),
+        heard("completed", "two", json!("")),
+        heard("completed", "three", Value::Null),
+        heard("delta", "", json!("?")),
+    ]);
+    bench.read([
+        created("r1"),
+        said(
+            "response.output_audio_transcript.delta",
+            "r1",
+            "delta",
+            "Hi",
+        ),
+        said("response.audio_transcript.delta", "r1", "delta", "!"),
+        done("r1", "completed"),
+        said(
+            "response.output_audio_transcript.delta",
+            "r1",
+            "delta",
+            "late",
+        ),
+        created("r2"),
+        said(
+            "response.output_audio_transcript.done",
+            "r1",
+            "transcript",
+            "Hi!",
+        ),
+        said(
+            "response.audio_transcript.done",
+            "gone",
+            "transcript",
+            "Lost.",
+        ),
+    ]);
+    let compact = |event: &LiveEvent| match event {
+        LiveEvent::Heard {
+            item,
+            content_index,
+            text,
+            done,
+        } => Some(format!("heard {item:?} {content_index:?} {text:?} {done}")),
+        LiveEvent::Said {
+            reply,
+            item,
+            content_index,
+            text,
+            done,
+        } => Some(format!(
+            "said {reply} {item:?} {content_index:?} {text:?} {done}"
+        )),
+        LiveEvent::Raw(raw) => Some(format!("raw {}", raw.kind)),
+        _ => None,
+    };
+    let told: Vec<_> = bench.told().iter().filter_map(compact).collect();
+    let mirror = "raw conversation.item.input_audio_transcription.delta";
+    assert_eq!(
+        told,
+        [
+            r#"heard Some("one") Some(0) "Same " false"#,
+            mirror,
+            r#"heard Some("two") Some(0) "Same" false"#,
+            mirror,
+            r#"heard Some("one") Some(0) "words" false"#,
+            mirror,
+            r#"heard Some("one") Some(0) "Same words." true"#,
+            r#"heard Some("one") Some(0) "Same words." true"#,
+            r#"heard Some("two") Some(0) "" true"#,
+            r#"heard None Some(0) "?" false"#,
+            mirror,
+            r#"said 1 Some("out") None "Hi" false"#,
+            r#"said 1 Some("out") None "!" false"#,
+            r#"said 1 Some("out") None "Hi!" true"#,
+            "raw response.output_audio_transcript.done",
+            "raw response.audio_transcript.done",
+        ]
+    );
+}
+
+#[test]
+fn a_repeated_speech_start_touches_no_newer_reply() {
+    let start = |item: &str| json!({"type": "input_audio_buffer.speech_started", "item_id": item});
+    let cut = |bench: &mut Bench<Realtime>, reply| {
+        let played = Duration::from_millis(50);
+        bench.control(LiveControl::Cut { reply, played });
+        let sent = bench.sent();
+        kinds(&sent)
+            .iter()
+            .filter(|kind| **kind == "response.cancel")
+            .count()
+    };
+    let starts = |bench: &mut Bench<Realtime>| -> Vec<Option<String>> {
+        let told = bench.told().into_iter();
+        let item = |event| match event {
+            LiveEvent::PersonStarted { item } => Some(item),
+            _ => None,
+        };
+        told.filter_map(item).collect()
+    };
+    let mut bench = ready(false);
+    bench.read([
+        created("a"),
+        delta("a", 9_600),
+        start("A"),
+        done("a", "cancelled"),
+    ]);
+    // A on the wire again, during a newer reply: not told, and that reply's cut still cancels it.
+    bench.read([created("b"), delta("b", 9_600), start("A")]);
+    assert_eq!(starts(&mut bench), [Some("A".to_owned())]);
+    assert_eq!(cut(&mut bench, 2), 1);
+    // A fresh start interrupts the reply in progress: the provider cancels it itself.
+    bench.read([created("c"), delta("c", 9_600), start("B")]);
+    assert_eq!(cut(&mut bench, 3), 1);
+    bench.read([
+        json!({"type": "input_audio_buffer.speech_started"}),
+        start(""),
+    ]);
+    assert_eq!(starts(&mut bench), [Some("B".to_owned()), None, None]);
+    // Only the latest 64 are remembered.
+    bench.read((0..64).map(|n| start(&format!("n{n}"))));
+    bench.read([start("A")]);
+    assert_eq!(starts(&mut bench).last(), Some(&Some("A".to_owned())));
 }

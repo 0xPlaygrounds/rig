@@ -97,6 +97,8 @@ pub struct Told {
     pub model: String,
     /// What the provider heard the person say.
     pub heard: String,
+    /// The same, by the item and part the provider named.
+    heard_parts: Vec<((Option<String>, Option<u64>), String)>,
     /// Each reply by its number: how it ended, the bytes of audio emitted
     /// for it, and what it said.
     pub replies: Vec<(u64, Option<ReplyStatus>, usize, String)>,
@@ -134,6 +136,20 @@ impl Told {
             .iter()
             .position(|(number, ..)| *number == reply);
         &mut self.replies[at.expect("just pushed")]
+    }
+
+    /// A piece adds to its item's words; a whole transcript replaces them.
+    fn hear(&mut self, key: (Option<String>, Option<u64>), text: &str, done: bool) {
+        match self.heard_parts.iter_mut().find(|(at, _)| *at == key) {
+            Some((_, words)) if done => text.clone_into(words),
+            Some((_, words)) => words.push_str(text),
+            None => self.heard_parts.push((key, text.to_owned())),
+        }
+        self.heard = self
+            .heard_parts
+            .iter()
+            .map(|(_, words)| words.as_str())
+            .collect();
     }
 
     /// A chunk of `reply`'s audio was emitted.
@@ -235,7 +251,7 @@ where
                 assert!(asked.is_ok(), "a request was refused");
             };
             match event {
-                LiveEvent::Ready { session, model } => {
+                LiveEvent::Ready { session, model, .. } => {
                     (told.session, told.model) = (session, model);
                     microphone = frames("sea_story");
                     next_frame = Some(now + FRAME);
@@ -262,7 +278,7 @@ where
                         }
                     }
                 }
-                LiveEvent::PersonStarted => {
+                LiveEvent::PersonStarted { .. } => {
                     told.person_started += 1;
                     if barged && !std::mem::replace(&mut cut, true) {
                         ask(LiveControl::Cut {
@@ -291,8 +307,18 @@ where
                         ask(LiveControl::Close);
                     }
                 }
-                LiveEvent::Heard(text) => told.heard.push_str(&text),
-                LiveEvent::Said { reply, text } => told.reply(reply).3.push_str(&text),
+                LiveEvent::Heard {
+                    item,
+                    content_index,
+                    text,
+                    done,
+                } => told.hear((item, content_index), &text, done),
+                LiveEvent::Said {
+                    reply,
+                    text,
+                    done: false,
+                    ..
+                } => told.reply(reply).3.push_str(&text),
                 LiveEvent::Truncated { played, reply } => {
                     (told.truncated, told.truncated_of) = (Some(played), Some(reply));
                 }
@@ -301,7 +327,9 @@ where
                 | LiveEvent::ToolCallFailed { error, .. } => told.errors.push(error.to_string()),
                 LiveEvent::ReplyStarted { reply } => told.began(reply),
                 LiveEvent::Ended(reason) => told.ended = Some(reason),
-                LiveEvent::PersonStopped
+                // The whole reply transcript repeats the pieces already kept.
+                LiveEvent::Said { .. }
+                | LiveEvent::PersonStopped
                 | LiveEvent::PersonSaid { .. }
                 | LiveEvent::InputBacklog { .. }
                 | LiveEvent::NotTruncated { .. }
@@ -740,7 +768,7 @@ where
             };
             match event {
                 LiveEvent::Ready { .. } if attached => {}
-                LiveEvent::Ready { session, model } => {
+                LiveEvent::Ready { session, model, .. } => {
                     (told.session, told.model) = (session, model);
                     microphone = frames("sea_story");
                     next_frame = Some(now + FRAME);
@@ -792,7 +820,7 @@ where
                         }
                     }
                 }
-                LiveEvent::PersonStarted => {
+                LiveEvent::PersonStarted { .. } => {
                     told.person_started += 1;
                     if barged && !std::mem::replace(&mut cut, true) {
                         ask(LiveControl::Cut {
@@ -813,14 +841,26 @@ where
                         }
                     }
                 }
-                LiveEvent::Heard(text) => told.heard.push_str(&text),
-                LiveEvent::Said { reply, text } => told.reply(reply).3.push_str(&text),
+                LiveEvent::Heard {
+                    item,
+                    content_index,
+                    text,
+                    done,
+                } => told.hear((item, content_index), &text, done),
+                LiveEvent::Said {
+                    reply,
+                    text,
+                    done: false,
+                    ..
+                } => told.reply(reply).3.push_str(&text),
                 LiveEvent::Truncated { played, reply } => {
                     (told.truncated, told.truncated_of) = (Some(played), Some(reply));
                 }
                 LiveEvent::ReplyStarted { reply } => told.began(reply),
                 LiveEvent::Ended(reason) => told.ended = Some(reason),
-                LiveEvent::PersonStopped
+                // The whole reply transcript repeats the pieces already kept.
+                LiveEvent::Said { .. }
+                | LiveEvent::PersonStopped
                 | LiveEvent::PersonSaid { .. }
                 | LiveEvent::InputBacklog { .. }
                 | LiveEvent::NotTruncated { .. }

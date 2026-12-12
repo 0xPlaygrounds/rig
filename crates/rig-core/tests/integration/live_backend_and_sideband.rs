@@ -417,9 +417,10 @@ async fn gpt_live_sideband_sends_no_startup_refuses_audio_steers_controls_and_dr
         while let Some(ev) = sideband.event() {
             match ev {
                 LiveEvent::Accepted { command, .. } => accepted.push(command),
-                LiveEvent::Native(GptLiveEvent::Described(snap))
-                    if snap.id.as_deref() == Some("live_42") =>
-                {
+                LiveEvent::Native(GptLiveEvent::Described {
+                    snapshot: Some(snap),
+                    ..
+                }) if snap.id.as_deref() == Some("live_42") => {
                     saw_described = true;
                 }
                 _ => {}

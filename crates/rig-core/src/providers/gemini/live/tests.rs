@@ -23,7 +23,9 @@ fn ready() -> Bench<GeminiLive> {
         bench.told(),
         [LiveEvent::Ready {
             session: None,
-            model: "models/gemini-live".into()
+            model: "models/gemini-live".into(),
+            input: None,
+            output: None,
         }]
     );
     bench
@@ -131,7 +133,10 @@ fn a_model_turn_is_one_reply_and_audio_after_its_end_is_the_next_replys() {
         .collect();
     let said = LiveEvent::Said {
         reply: 1,
+        item: None,
+        content_index: None,
         text: "Once".into(),
+        done: false,
     };
     let ended = LiveEvent::ReplyEnded {
         reply: 1,
@@ -158,7 +163,7 @@ fn a_model_turn_is_one_reply_and_audio_after_its_end_is_the_next_replys() {
         status: ReplyStatus::Cut,
         why: ReplyEndReason::Cut,
     };
-    assert_eq!(bench.told(), [LiveEvent::PersonStarted, cut]);
+    assert_eq!(bench.told(), [LiveEvent::PersonStarted { item: None }, cut]);
 }
 
 #[test]
@@ -182,7 +187,10 @@ fn a_cut_holds_back_the_rest_of_the_reply_and_sends_the_provider_nothing() {
     // Its words are not held back: they are the cut reply's until the turn ends.
     let said = LiveEvent::Said {
         reply: 1,
+        item: None,
+        content_index: None,
         text: "late".into(),
+        done: false,
     };
     assert!(told.contains(&said), "{told:?}");
     assert!(told.contains(&LiveEvent::NotTruncated { reply: 1 }));

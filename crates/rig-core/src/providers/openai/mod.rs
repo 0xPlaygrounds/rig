@@ -105,6 +105,18 @@ pub(crate) fn structured_output_schema(
     (name, value)
 }
 
+/// `format` as the OpenAI live wires name an audio format.
+pub(super) fn encode_audio_format(format: crate::live::AudioFormat) -> serde_json::Value {
+    use crate::live::AudioFormat;
+    match format {
+        AudioFormat::Pcm16 { rate } => {
+            serde_json::json!({"type": "audio/pcm", "rate": rate.get()})
+        }
+        AudioFormat::G711Mu => serde_json::json!({"type": "audio/pcmu"}),
+        AudioFormat::G711A => serde_json::json!({"type": "audio/pcma"}),
+    }
+}
+
 pub use audio_generation::{GPT_4O_MINI_TTS, TTS_1, TTS_1_HD};
 
 pub use transcription::*;

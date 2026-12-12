@@ -16,6 +16,8 @@ mod live_capstone;
 mod live_close;
 #[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
 mod live_controls;
+#[cfg(feature = "kit")]
+mod live_custom_provider;
 #[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
 mod live_decision_failures;
 #[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
