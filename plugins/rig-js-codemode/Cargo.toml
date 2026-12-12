@@ -17,9 +17,9 @@ bevy_ecs = { workspace = true }
 # The task pool a run's future is spawned on.
 bevy_tasks = { workspace = true }
 futures = { workspace = true }
-rig-core = { path = "../../crates/rig-core", version = "0.47.2", default-features = false }
+rig-core = { path = "../../crates/rig-core", version = "0.48.0-rc.1", default-features = false }
 # The kernel: the tool registry, tasks and the `Harness` tool calls go through.
-rig-ecs = { path = "../../crates/rig-ecs", version = "0.47.2" }
+rig-ecs = { path = "../../crates/rig-ecs", version = "0.48.0-rc.1" }
 # `run_js`'s parameters, derived from its arguments type.
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
