@@ -10,7 +10,8 @@
 //! tool call and its result, and summarizes the older ones with a separate call to the model the
 //! request goes to ([`Summarizing`]), in chunks that each leave room for the summary when they do
 //! not fit one request: the previous summary is updated with the new messages, and a turn the cut
-//! splits gets a second summary of its earlier part. rig-memory's
+//! splits gets a separate prefix summary when it fits. Larger prefixes update the history
+//! in chunks. Automatic compaction rejects a checkpoint that would not save space. rig-memory's
 //! [`prepare_compaction`] holds the cut, the prompts and the requests. A summary that failed, was
 //! cut short or is blank, or whose messages changed while it was written, replaces nothing and
 //! says why, and a model whose window leaves no room for any messages beside a summary's prompt
@@ -35,8 +36,8 @@ use rig_memory::{
     CompactionPreparation, CompactionSettings, SummaryFailure, SummaryState, already_compacted,
     apply_summary, clamp_max_tokens, estimate_tokens, find_cut_point, fit_prefix, merge_split_turn,
     no_history, prepare_compaction, prepare_compaction_at, request_tokens, serialize_bounded,
-    serialize_conversation, summary_budget, summary_request, summary_text, turn_prefix_budget,
-    turn_prefix_request,
+    serialize_conversation, serialize_turn_prefix, summary_budget, summary_request, summary_text,
+    turn_prefix_budget, turn_prefix_request,
 };
 pub use rig_memory::{summarized_prefix, summary_author, summary_in, summary_state};
 use serde::Deserialize;
@@ -269,11 +270,10 @@ impl Summarizing {
             modified_files: prepared.files.modified_files,
         };
         let (messages, turn_prefix, history) = match prepared.to_summarize.is_empty() {
-            true => (
-                prepared.turn_prefix,
-                None,
-                Some(no_history(previous.as_ref())),
-            ),
+            // Rewrite an existing checkpoint rather than appending another split-turn
+            // block verbatim each time a single long turn crosses the window.
+            true if previous.is_some() => (prepared.turn_prefix, None, None),
+            true => (prepared.turn_prefix, None, Some(no_history(None))),
             false => {
                 let prefix =
                     (!prepared.turn_prefix.is_empty()).then(|| prepared.turn_prefix.into());
@@ -311,6 +311,21 @@ impl Summarizing {
             shrink: 0,
             ceiling: None,
         }
+    }
+
+    /// The work left after this chunk is known in messages, not in model calls.
+    fn activity(&self) -> Name {
+        if self.history.is_some() {
+            return Name::new("compacting turn prefix");
+        }
+        if self.rest.is_empty() {
+            return Name::new("compacting history");
+        }
+        Name::new(format!(
+            "compacting history ({} messages, {} more)",
+            self.messages.len(),
+            self.rest.len()
+        ))
     }
 
     /// What this call's reply is called in a failure: the history summary or the turn prefix's.
@@ -377,12 +392,24 @@ impl Summarizing {
     }
 
     /// This call cut to the history that fits one request to `spec`, the rest of it left for the
-    /// next calls. A call for a split turn's earlier part is never cut: its request is shortened.
+    /// next calls. An oversized split turn updates the history in chunks too.
     fn fit(mut self, spec: &ModelSpec) -> Self {
-        let Some(budget) = self.budget(spec).filter(|_| self.history.is_none()) else {
+        let Some(budget) = self.budget(spec) else {
             return self;
         };
-        let take = fit_prefix(&self.messages, budget);
+        let mut take = fit_prefix(&self.messages, budget);
+        if take < self.messages.len()
+            && let Some(summary) = self.history.take()
+        {
+            // The update prompt includes the previous checkpoint, so fit it anew.
+            self.previous = Some(SummaryState {
+                summary,
+                ..Default::default()
+            });
+            take = self.budget(spec).map_or(self.messages.len(), |limit| {
+                fit_prefix(&self.messages, limit)
+            });
+        }
         if let Some((chunk, after)) = self.messages.split_at_checked(take)
             && !after.is_empty()
         {
@@ -421,9 +448,10 @@ impl Summarizing {
 
     /// The tokens of the messages this call's request to `spec` carries.
     fn sent(&self, spec: &ModelSpec) -> u64 {
-        let text = match self.budget(spec) {
-            Some(budget) => serialize_bounded(&self.messages, budget),
-            None => serialize_conversation(&self.messages),
+        let text = match (self.history.as_ref(), self.budget(spec)) {
+            (Some(_), budget) => serialize_turn_prefix(&self.messages, budget),
+            (None, Some(budget)) => serialize_bounded(&self.messages, budget),
+            (None, None) => serialize_conversation(&self.messages),
         };
         request_tokens((None, None), &[completion::Message::user(text)], None)
     }
@@ -482,7 +510,7 @@ fn start(
         ..ModelRequest::new(request)
     };
     let mut call = commands.spawn((
-        Name::new(SUMMARIZING),
+        summarizing.activity(),
         summarizing,
         model,
         Effect::default().with_purpose(PURPOSE),
@@ -494,9 +522,6 @@ fn start(
     }
     Some(call.id())
 }
-
-/// The name of a summary call, which the agent's status shows.
-const SUMMARIZING: &str = "summarizing older messages";
 
 /// How a running summary call is cancelled, as a notice says it.
 const CANCEL: &str = "stopping the turn (Esc) cancels it";
@@ -535,6 +560,16 @@ fn over_threshold(
     let messages = conversation.messages();
     let range = (summarized_prefix(conversation), messages.len());
     let first_kept = find_cut_point(messages, range, settings.keep_recent_tokens, false);
+    // A large first tool result can leave only the short opening request to
+    // summarize. Keep it verbatim until the exchange can be cut as a whole.
+    if first_kept == 1
+        && let [prompt, reply, ..] = messages
+        && matches!(&**prompt, completion::Message::User { .. })
+        && matches!(&**reply, completion::Message::Assistant(it) if it.tool_calls().next().is_some())
+        && rig_memory::estimate_message_tokens(prompt) <= settings.keep_recent_tokens
+    {
+        return None;
+    }
     Summarizing::plan_at(conversation, first_kept.min(end), CompactReason::Threshold)
 }
 
@@ -731,7 +766,7 @@ fn on_compact(
         Ok((summarizing, request)) => {
             let turn = commands.spawn(TurnOf(agent)).id();
             commands.spawn((
-                Name::new(SUMMARIZING),
+                summarizing.activity(),
                 summarizing,
                 ModelRequest::new(request),
                 Effect::default().with_purpose(PURPOSE),
@@ -1083,6 +1118,16 @@ fn take_summary(
             summary,
             ..summarizing.state.clone()
         };
+        // Automatic compaction must make room. A manual checkpoint can be useful
+        // even when it summarizes only a few words.
+        if !matches!(summarizing.reason, CompactReason::Asked { .. })
+            && let Some(text) = state.message()
+            && estimate_tokens(&[completion::Message::user(text)]) >= older.1
+        {
+            return Err(NotTaken::Failed(
+                "the checkpoint would not reduce context".to_owned(),
+            ));
+        }
         #[cfg(feature = "tui")]
         let taken = (0..end).filter_map(|at| conversation.entry(at)).collect();
         let spliced = apply_summary(&mut conversation, &summarizing.replaces, &state);

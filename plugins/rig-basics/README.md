@@ -80,6 +80,10 @@ before anything is admitted, as it keeps each within its parents.
 A turn's request asks for its own output limit, else the model's, fitted to
 the room its input leaves in the window, as pi asks; compaction keeps
 `[compaction] reserve_tokens` of the model's input limit free for the reply.
+A history checkpoint targets under 2,000 tokens and replaces earlier progress
+rather than listing every step. On non-reasoning models the requested output
+is capped at 4,096 tokens when a limit is known. A provider can ignore it.
+The activity line distinguishes compacting history and a split turn's prefix.
 
 `/usage` reports what the agent, the agents below it (despawned ones
 included) and the session spent: provider-supplied cost when available, otherwise API list-price
