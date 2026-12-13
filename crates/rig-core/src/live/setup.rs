@@ -210,6 +210,23 @@ pub(crate) fn validate_extra_object<'a>(
     })
 }
 
+/// Whether merging `extra` over a payload would set the field at `path` or
+/// replace an object on the way to it with something that is not one.
+pub(crate) fn extra_overrides(extra: &Map<String, Value>, path: &[&str]) -> bool {
+    let Some((last, ancestors)) = path.split_last() else {
+        return false;
+    };
+    let mut level = extra;
+    for key in ancestors {
+        match level.get(*key) {
+            None => return false,
+            Some(Value::Object(next)) => level = next,
+            Some(_) => return true,
+        }
+    }
+    level.contains_key(*last)
+}
+
 fn json_kind(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",

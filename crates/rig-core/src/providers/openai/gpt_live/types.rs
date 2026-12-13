@@ -101,6 +101,8 @@ pub enum Delegation {
         questions: Vec<Question>,
     },
     /// Delegate reasoning and tool execution to a backend Responses model.
+    /// A cut is local to playback. The backend still waits for the result of
+    /// a tool call even if the reply that announced it was cut.
     Responses(Box<ResponsesBackend>),
 }
 
