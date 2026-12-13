@@ -257,7 +257,7 @@ fn fable_5_2_thinks_adaptively_and_takes_no_sampling() {
 /// models, or one the table does not name, take every level they list.
 #[test]
 fn legacy_models_refuse_an_effort_newer_ones_take_it() {
-    for model in ["claude-sonnet-4-5", CLAUDE_HAIKU_4_5] {
+    for model in ["claude-sonnet-4-0", CLAUDE_HAIKU_4_5] {
         let result = sent(
             &wire(model),
             request(GenerationOptions::default().reasoning(Effort::Max)),

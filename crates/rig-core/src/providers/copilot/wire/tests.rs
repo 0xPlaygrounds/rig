@@ -191,7 +191,7 @@ async fn registry_copilot_preserves_explicit_configuration_after_reload() {
 }
 
 /// A model the catalogue lists on the Responses API routes there
-/// whatever its name, as `gpt-5.5` does, which Copilot serves only on
+/// whatever its name, as `gpt-6-luna` does, which Copilot serves only on
 /// `/responses`; the name check routes a Codex model the catalogue does
 /// not route, and everything else stays on Chat Completions.
 #[test]
@@ -199,7 +199,6 @@ fn completion_routes_by_the_catalogue_then_by_the_name() {
     use crate::providers::openai::wire::OpenAiWire;
     for (model, responses) in [
         ("gpt-6-luna", true),
-        (super::super::GPT_5_5, true),
         ("gpt-6.1-terra", true),
         (super::super::GPT_5_1_CODEX, true),
         (super::super::GPT_4O, false),

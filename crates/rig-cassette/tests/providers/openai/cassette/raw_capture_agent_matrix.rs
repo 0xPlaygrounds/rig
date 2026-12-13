@@ -27,14 +27,13 @@ use rig::agent::{
 };
 use rig::completion::ResponseIdentity;
 use rig::message::AssistantContent;
-use rig::providers::openai;
 use serde_json::Value;
 
 use super::super::support::{OpenAiCassette, sse_json_frames, with_openai_cassette};
 use crate::support::{Adder, TOOLS_PREAMBLE, assert_matches_recorded_token};
 
 const PROVIDER: &str = "openai";
-const MODEL: &str = openai::GPT_4_1_NANO;
+const MODEL: &str = "gpt-4.1-nano";
 const TEXT_PROMPT: &str = "Reply with exactly the single word: pong";
 const TOOL_PROMPT: &str = "What is 2 + 3? Use the tool, then state the result.";
 

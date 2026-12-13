@@ -21,8 +21,6 @@ pub const TEXT_EMBEDDING_3_SMALL: &str = "text-embedding-3-small";
 /// `text-embedding-ada-002` embedding model
 pub const TEXT_EMBEDDING_ADA_002: &str = "text-embedding-ada-002";
 
-/// `o1` completion model
-pub const O1: &str = "o1";
 /// `o1-preview` completion model
 pub const O1_PREVIEW: &str = "o1-preview";
 /// `o1-mini` completion model
@@ -33,8 +31,6 @@ pub const GPT_4O: &str = "gpt-4o";
 pub const GPT_4O_MINI: &str = "gpt-4o-mini";
 /// `gpt-4o-realtime-preview` completion model
 pub const GPT_4O_REALTIME_PREVIEW: &str = "gpt-4o-realtime-preview";
-/// `gpt-4` completion model
-pub const GPT_4: &str = "gpt-4";
 /// `gpt-4-32k` completion model
 pub const GPT_4_32K: &str = "gpt-4-32k";
 /// `gpt-3.5-turbo-16k` completion model

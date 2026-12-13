@@ -101,6 +101,8 @@ pub enum Delegation {
         questions: Vec<Question>,
     },
     /// Delegate reasoning and tool execution to a backend Responses model.
+    /// A cut is local to playback. The backend still waits for the result of
+    /// a tool call even if the reply that announced it was cut.
     Responses(Box<ResponsesBackend>),
 }
 
@@ -491,16 +493,16 @@ pub enum GptLiveEvent {
     },
     /// Input audio mute state changed after [`GptLiveControl::Mute`].
     Muted(bool),
-    /// A session configuration the provider reported. It shows what the
-    /// provider reported, which may be partial, and confirms no setting the
-    /// report omits.
+    /// A session configuration report confirms only the settings it includes.
+    /// The machine emits this event only when at least one of `command` and
+    /// `snapshot` is `Some`.
     Described {
         /// The [`GptLiveControl::Update`] or [`GptLiveControl::Describe`]
         /// the report answers, after its [`LiveEvent::Accepted`](crate::live::LiveEvent::Accepted).
         /// `None` for an unsolicited report or a final close receipt.
         command: Option<CommandId>,
         /// The session as reported, or `None` where a correlated report
-        /// held no session object. Never `None` together with `command`.
+        /// held no session object.
         snapshot: Option<SessionSnapshot>,
     },
     /// A Responses backend event received inside a live session

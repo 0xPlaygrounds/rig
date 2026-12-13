@@ -22,7 +22,6 @@ use rig::completion::{
     AssistantContent, CompletionRequest, CompletionResponse, FinishReason, ToolDefinition,
 };
 use rig::message::ToolChoice;
-use rig::providers::openai;
 use schemars::JsonSchema;
 use serde_json::{Value, json};
 
@@ -31,7 +30,7 @@ use crate::raw_capture::{assert_normalized_lacks, capture_completion, chat, resp
 use crate::support::{Observed, assert_matches_recorded_token, normalized_without_raw};
 
 const PROVIDER: &str = "openai";
-const MODEL: &str = openai::GPT_4_1_NANO;
+const MODEL: &str = "gpt-4.1-nano";
 const PROMPT: &str = "Reply with exactly the single word: pong";
 const TOOL_PROMPT: &str = "Call ping exactly once with no arguments.";
 const STRUCTURED_PROMPT: &str = "Put the single word pong in the `word` field.";

@@ -577,46 +577,6 @@
           "prefill": true
         }
       },
-      "claude-sonnet-4-5": {
-        "source": "https://platform.claude.com/docs/en/about-claude/models/overview https://platform.claude.com/docs/en/about-claude/pricing crates/rig-cassette/fixtures/cassettes/anthropic/models/list_models_smoke.yaml https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices#migrating-away-from-prefilled-responses",
-        "reasoning_options": [
-          {
-            "type": "budget_tokens",
-            "min": 1024
-          },
-          {
-            "type": "toggle"
-          }
-        ],
-        "rig": {
-          "cache": [
-            "none",
-            "short",
-            "long"
-          ],
-          "prefill": true
-        }
-      },
-      "claude-sonnet-4-5-20250929": {
-        "source": "https://platform.claude.com/docs/en/about-claude/models/overview https://platform.claude.com/docs/en/about-claude/pricing crates/rig-cassette/fixtures/cassettes/anthropic/models/list_models_smoke.yaml https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices#migrating-away-from-prefilled-responses",
-        "reasoning_options": [
-          {
-            "type": "budget_tokens",
-            "min": 1024
-          },
-          {
-            "type": "toggle"
-          }
-        ],
-        "rig": {
-          "cache": [
-            "none",
-            "short",
-            "long"
-          ],
-          "prefill": true
-        }
-      },
       "claude-sonnet-4-6": {
         "source": "https://platform.claude.com/docs/en/about-claude/models/overview https://platform.claude.com/docs/en/about-claude/pricing crates/rig-cassette/fixtures/cassettes/anthropic/models/list_models_smoke.yaml",
         "reasoning_options": [
@@ -743,6 +703,28 @@
           ]
         }
       },
+      "anthropic.claude-sonnet-4-5-20250929-v1:0": {
+        "rig": {
+          "cache": [
+            "none",
+            "short",
+            "long"
+          ],
+          "prefill": true
+        },
+        "source": "https://platform.claude.com/docs/en/about-claude/models/overview https://platform.claude.com/docs/en/about-claude/pricing crates/rig-cassette/fixtures/cassettes/anthropic/models/list_models_smoke.yaml https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices#migrating-away-from-prefilled-responses (carried over from the review row of anthropic/claude-sonnet-4-5, which this refresh retires)"
+      },
+      "au.anthropic.claude-sonnet-4-5-20250929-v1:0": {
+        "rig": {
+          "cache": [
+            "none",
+            "short",
+            "long"
+          ],
+          "prefill": true
+        },
+        "source": "https://platform.claude.com/docs/en/about-claude/models/overview https://platform.claude.com/docs/en/about-claude/pricing crates/rig-cassette/fixtures/cassettes/anthropic/models/list_models_smoke.yaml https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices#migrating-away-from-prefilled-responses (carried over from the review row of anthropic/claude-sonnet-4-5, which this refresh retires)"
+      },
       "cohere.embed-english-v3": {
         "name": "Cohere Embed English v3",
         "modalities": {
@@ -758,6 +740,28 @@
             "text"
           ]
         }
+      },
+      "eu.anthropic.claude-sonnet-4-5-20250929-v1:0": {
+        "rig": {
+          "cache": [
+            "none",
+            "short",
+            "long"
+          ],
+          "prefill": true
+        },
+        "source": "https://platform.claude.com/docs/en/about-claude/models/overview https://platform.claude.com/docs/en/about-claude/pricing crates/rig-cassette/fixtures/cassettes/anthropic/models/list_models_smoke.yaml https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices#migrating-away-from-prefilled-responses (carried over from the review row of anthropic/claude-sonnet-4-5, which this refresh retires)"
+      },
+      "global.anthropic.claude-sonnet-4-5-20250929-v1:0": {
+        "rig": {
+          "cache": [
+            "none",
+            "short",
+            "long"
+          ],
+          "prefill": true
+        },
+        "source": "https://platform.claude.com/docs/en/about-claude/models/overview https://platform.claude.com/docs/en/about-claude/pricing crates/rig-cassette/fixtures/cassettes/anthropic/models/list_models_smoke.yaml https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices#migrating-away-from-prefilled-responses (carried over from the review row of anthropic/claude-sonnet-4-5, which this refresh retires)"
       },
       "global.openai.gpt-5.6-luna": {
         "source": "unverified: models.dev set temperature on every GPT-5.5 and later row on 2026-11-17 with no other change, against OpenAI's guidance to omit sampling parameters while these models reason; main's value is kept, so rig's rule by the model's name still decides",
@@ -783,15 +787,46 @@
         "source": "unverified: models.dev set temperature on every GPT-5.5 and later row on 2026-11-17 with no other change, against OpenAI's guidance to omit sampling parameters while these models reason; main's value is kept, so rig's rule by the model's name still decides",
         "temperature": false
       },
+      "global.xai.grok-4.7": {
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "pdf"
+          ]
+        },
+        "source": "unverified: kept rig's catalog value from models.dev's 2026-11-23 data; models.dev's 2026-12-11 data drops it"
+      },
       "in.openai.gpt-5.6-luna": {
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-luna.md (Converse takes no document blocks); temperature: unverified: models.dev set temperature on every GPT-5.5 and later row on 2026-11-17 with no other change, against OpenAI's guidance to omit sampling parameters while these models reason; main's value is kept, so rig's rule by the model's name still decides",
         "temperature": false,
-        "modalities": {"input": ["text", "image"]}
+        "modalities": {
+          "input": [
+            "text",
+            "image"
+          ]
+        }
       },
       "in.openai.gpt-5.6-terra": {
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-terra.md (Converse takes no document blocks); temperature: unverified: models.dev set temperature on every GPT-5.5 and later row on 2026-11-17 with no other change, against OpenAI's guidance to omit sampling parameters while these models reason; main's value is kept, so rig's rule by the model's name still decides",
         "temperature": false,
-        "modalities": {"input": ["text", "image"]}
+        "modalities": {
+          "input": [
+            "text",
+            "image"
+          ]
+        }
+      },
+      "jp.anthropic.claude-sonnet-4-5-20250929-v1:0": {
+        "rig": {
+          "cache": [
+            "none",
+            "short",
+            "long"
+          ],
+          "prefill": true
+        },
+        "source": "https://platform.claude.com/docs/en/about-claude/models/overview https://platform.claude.com/docs/en/about-claude/pricing crates/rig-cassette/fixtures/cassettes/anthropic/models/list_models_smoke.yaml https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices#migrating-away-from-prefilled-responses (carried over from the review row of anthropic/claude-sonnet-4-5, which this refresh retires)"
       },
       "meta.llama3-70b-instruct-v1:0": {
         "name": "Llama 3 70B Instruct",
@@ -930,6 +965,17 @@
           ]
         }
       },
+      "us.anthropic.claude-sonnet-4-5-20250929-v1:0": {
+        "rig": {
+          "cache": [
+            "none",
+            "short",
+            "long"
+          ],
+          "prefill": true
+        },
+        "source": "https://platform.claude.com/docs/en/about-claude/models/overview https://platform.claude.com/docs/en/about-claude/pricing crates/rig-cassette/fixtures/cassettes/anthropic/models/list_models_smoke.yaml https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices#migrating-away-from-prefilled-responses (carried over from the review row of anthropic/claude-sonnet-4-5, which this refresh retires)"
+      },
       "us.openai.gpt-5.6-luna": {
         "source": "unverified: models.dev set temperature on every GPT-5.5 and later row on 2026-11-17 with no other change, against OpenAI's guidance to omit sampling parameters while these models reason; main's value is kept, so rig's rule by the model's name still decides",
         "temperature": false
@@ -953,14 +999,21 @@
       "us.openai.gpt-6.1-terra": {
         "source": "unverified: models.dev set temperature on every GPT-5.5 and later row on 2026-11-17 with no other change, against OpenAI's guidance to omit sampling parameters while these models reason; main's value is kept, so rig's rule by the model's name still decides",
         "temperature": false
+      },
+      "us.xai.grok-4.7": {
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "pdf"
+          ]
+        },
+        "source": "unverified: kept rig's catalog value from models.dev's 2026-11-23 data; models.dev's 2026-12-11 data drops it"
       }
     }
   },
   "azure.openai": {
     "models": {
-      "gpt-3.5-turbo": {
-        "from": "openai/gpt-3.5-turbo"
-      },
       "gpt-3.5-turbo-16k": {
         "name": "gpt-3.5-turbo-16k",
         "modalities": {
@@ -969,9 +1022,6 @@
           ]
         },
         "tool_call": true
-      },
-      "gpt-4": {
-        "from": "openai/gpt-4"
       },
       "gpt-4-32k": {
         "from": "openai/gpt-4-32k"
@@ -990,11 +1040,29 @@
         "source": "unverified: models.dev set temperature on every GPT-5.5 and later row on 2026-11-17 with no other change, against OpenAI's guidance to omit sampling parameters while these models reason; main's value is kept, so rig's rule by the model's name still decides",
         "temperature": false
       },
+      "grok-4.7": {
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "pdf"
+          ]
+        },
+        "source": "unverified: kept rig's catalog value from models.dev's 2026-11-23 data; models.dev's 2026-12-11 data drops it"
+      },
       "o1-mini": {
         "from": "openai/o1-mini"
       },
       "o1-preview": {
         "from": "openai/o1-preview"
+      },
+      "phi-4-mini": {
+        "tool_call": true,
+        "source": "unverified: kept rig's catalog value from models.dev's 2026-11-23 data; models.dev's 2026-12-11 data drops it"
+      },
+      "phi-4-mini-reasoning": {
+        "tool_call": true,
+        "source": "unverified: kept rig's catalog value from models.dev's 2026-11-23 data; models.dev's 2026-12-11 data drops it"
       }
     }
   },
@@ -1009,7 +1077,9 @@
           "cache_write": null
         },
         "rig": {
-          "cache": ["long"]
+          "cache": [
+            "long"
+          ]
         }
       },
       "gpt-5.6-sol": {
@@ -1021,7 +1091,9 @@
           "cache_write": null
         },
         "rig": {
-          "cache": ["long"]
+          "cache": [
+            "long"
+          ]
         }
       },
       "gpt-5.6-terra": {
@@ -1033,7 +1105,9 @@
           "cache_write": null
         },
         "rig": {
-          "cache": ["long"]
+          "cache": [
+            "long"
+          ]
         }
       },
       "gpt-6-astra": {
@@ -1045,7 +1119,9 @@
           "cache_write": null
         },
         "rig": {
-          "cache": ["long"]
+          "cache": [
+            "long"
+          ]
         }
       },
       "gpt-6-luna": {
@@ -1057,7 +1133,9 @@
           "cache_write": null
         },
         "rig": {
-          "cache": ["long"]
+          "cache": [
+            "long"
+          ]
         }
       },
       "gpt-6-sol": {
@@ -1069,7 +1147,9 @@
           "cache_write": null
         },
         "rig": {
-          "cache": ["long"]
+          "cache": [
+            "long"
+          ]
         }
       },
       "gpt-6.1-sol": {
@@ -1081,7 +1161,9 @@
           "cache_write": null
         },
         "rig": {
-          "cache": ["long"]
+          "cache": [
+            "long"
+          ]
         }
       },
       "gpt-6.1-terra": {
@@ -1093,7 +1175,9 @@
           "cache_write": null
         },
         "rig": {
-          "cache": ["long"]
+          "cache": [
+            "long"
+          ]
         }
       },
       "gpt-6.2-astra": {
@@ -1106,7 +1190,9 @@
           "cache_write": null
         },
         "rig": {
-          "cache": ["long"]
+          "cache": [
+            "long"
+          ]
         }
       },
       "gpt-6.2-sol": {
@@ -1119,7 +1205,25 @@
           "cache_write": null
         },
         "rig": {
-          "cache": ["long"]
+          "cache": [
+            "long"
+          ]
+        }
+      },
+      "gpt-6.3-astra": {
+        "from": "openai/gpt-6.3-astra",
+        "source": "live check 2026-12-11: rig -p --model chatgpt/gpt-6.3-astra answered with a shell tool call over ChatGPT OAuth; cache rule copied from chatgpt/gpt-6.2-astra",
+        "cost": {
+          "input": null,
+          "output": null,
+          "cache_read": null,
+          "cache_write": null,
+          "input_audio": null
+        },
+        "rig": {
+          "cache": [
+            "long"
+          ]
         }
       }
     }
@@ -1130,18 +1234,40 @@
         "source": "https://docs.cohere.com/docs/models",
         "note": "Cohere's model page says it does not reason; models.dev lists a toggle and budget. Effort `high` is the Compatibility API's switch for thinking (https://docs.cohere.com/docs/compatibility-api), as models.dev lists for north-mini-code-1-0",
         "reasoning_options": [
-          {"type": "effort", "values": ["none", "high"]},
-          {"type": "budget_tokens", "min": 1},
-          {"type": "toggle"}
+          {
+            "type": "effort",
+            "values": [
+              "none",
+              "high"
+            ]
+          },
+          {
+            "type": "budget_tokens",
+            "min": 1
+          },
+          {
+            "type": "toggle"
+          }
         ]
       },
       "command-a-reasoning-08-2025": {
         "source": "https://docs.cohere.com/docs/compatibility-api",
         "note": "effort `high` is the Compatibility API's switch for thinking, as models.dev lists for north-mini-code-1-0; the native API's `thinking.type: enabled` is the same switch",
         "reasoning_options": [
-          {"type": "effort", "values": ["none", "high"]},
-          {"type": "budget_tokens", "min": 1},
-          {"type": "toggle"}
+          {
+            "type": "effort",
+            "values": [
+              "none",
+              "high"
+            ]
+          },
+          {
+            "type": "budget_tokens",
+            "min": 1
+          },
+          {
+            "type": "toggle"
+          }
         ]
       },
       "embed-english-light-v3.0": {
@@ -1372,10 +1498,6 @@
             "image"
           ]
         }
-      },
-      "gpt-5.5": {
-        "source": "unverified: models.dev set temperature on every GPT-5.5 and later row on 2026-11-17 with no other change, against OpenAI's guidance to omit sampling parameters while these models reason; main's value is kept, so rig's rule by the model's name still decides",
-        "temperature": false
       },
       "o3-mini": {
         "name": "o3-mini",
@@ -1952,6 +2074,10 @@
           ]
         }
       },
+      "MiniMaxAI/MiniMax-M2.7": {
+        "structured_output": true,
+        "source": "unverified: kept rig's catalog value from models.dev's 2026-11-23 data; models.dev's 2026-12-11 data drops it"
+      },
       "PowerInfer/SmallThinker-3B-Preview": {
         "name": "SmallThinker 3B Preview",
         "reasoning": true,
@@ -2000,6 +2126,15 @@
           ]
         }
       },
+      "Qwen/Qwen2.5-Coder-32B-Instruct": {
+        "tool_call": true,
+        "structured_output": true,
+        "source": "unverified: kept rig's catalog value from models.dev's 2026-11-23 data; models.dev's 2026-12-11 data drops it"
+      },
+      "Qwen/Qwen3-Coder-30B-A3B-Instruct": {
+        "structured_output": true,
+        "source": "unverified: kept rig's catalog value from models.dev's 2026-11-23 data; models.dev's 2026-12-11 data drops it"
+      },
       "black-forest-labs/FLUX.1-dev": {
         "name": "FLUX.1 dev",
         "modalities": {
@@ -2007,6 +2142,30 @@
             "text"
           ]
         }
+      },
+      "deepseek-ai/DeepSeek-R1-0528": {
+        "tool_call": true,
+        "source": "unverified: kept rig's catalog value from models.dev's 2026-11-23 data; models.dev's 2026-12-11 data drops it"
+      },
+      "deepseek-ai/DeepSeek-V3-0324": {
+        "tool_call": true,
+        "structured_output": true,
+        "source": "unverified: kept rig's catalog value from models.dev's 2026-11-23 data; models.dev's 2026-12-11 data drops it"
+      },
+      "deepseek-ai/DeepSeek-V4.1-Flash": {
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "none",
+              "low",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          }
+        ],
+        "source": "unverified: kept rig's catalog value from models.dev's 2026-11-23 data; models.dev's 2026-12-11 data drops it"
       },
       "google/gemma-2-2b-it": {
         "name": "Gemma 2 2B",
@@ -2019,6 +2178,14 @@
           ]
         }
       },
+      "google/gemma-3-4b-it": {
+        "tool_call": true,
+        "source": "unverified: kept rig's catalog value from models.dev's 2026-11-23 data; models.dev's 2026-12-11 data drops it"
+      },
+      "meta-llama/Llama-3.2-3B-Instruct": {
+        "tool_call": true,
+        "source": "unverified: kept rig's catalog value from models.dev's 2026-11-23 data; models.dev's 2026-12-11 data drops it"
+      },
       "meta-llama/Meta-Llama-3.1-8B-Instruct": {
         "name": "Llama 3.1 8B Instruct",
         "reasoning": false,
@@ -2029,6 +2196,16 @@
             "text"
           ]
         }
+      },
+      "moonshotai/Kimi-K2.6": {
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video"
+          ]
+        },
+        "source": "unverified: kept rig's catalog value from models.dev's 2026-11-23 data; models.dev's 2026-12-11 data drops it"
       },
       "openai/whisper-large-v3": {
         "name": "Whisper large v3",
@@ -2061,6 +2238,26 @@
             "text"
           ]
         }
+      },
+      "thinkingmachines/Inkling": {
+        "structured_output": true,
+        "source": "unverified: kept rig's catalog value from models.dev's 2026-11-23 data; models.dev's 2026-12-11 data drops it"
+      },
+      "thinkingmachines/Inkling-2-Small": {
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "none",
+              "minimal",
+              "low",
+              "medium",
+              "high",
+              "max"
+            ]
+          }
+        ],
+        "source": "unverified: kept rig's catalog value from models.dev's 2026-11-23 data; models.dev's 2026-12-11 data drops it"
       }
     }
   },
@@ -2400,6 +2597,17 @@
             "short"
           ]
         }
+      },
+      "zai-glm-5-3-flash": {
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video",
+            "pdf"
+          ]
+        },
+        "source": "unverified: kept rig's catalog value from models.dev's 2026-11-23 data; models.dev's 2026-12-11 data drops it"
       }
     }
   },
@@ -2811,22 +3019,6 @@
           ]
         }
       },
-      "gpt-3.5-turbo": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "rig": {
-          "cache": [
-            "short"
-          ]
-        }
-      },
-      "gpt-4": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "rig": {
-          "cache": [
-            "short"
-          ]
-        }
-      },
       "gpt-4-0125-preview": {
         "name": "GPT-4 Turbo preview (gpt-4-0125-preview)",
         "reasoning": false,
@@ -2964,14 +3156,6 @@
           ]
         }
       },
-      "gpt-4-turbo": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "rig": {
-          "cache": [
-            "short"
-          ]
-        }
-      },
       "gpt-4-turbo-2024-04-09": {
         "name": "GPT-4 Turbo (2024-04-09)",
         "reasoning": false,
@@ -3066,15 +3250,6 @@
           ]
         }
       },
-      "gpt-4.1-nano": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "rig": {
-          "cache": [
-            "short",
-            "long"
-          ]
-        }
-      },
       "gpt-4.5-preview": {
         "name": "GPT-4.5 preview",
         "reasoning": false,
@@ -3122,14 +3297,6 @@
         }
       },
       "gpt-4o": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "rig": {
-          "cache": [
-            "short"
-          ]
-        }
-      },
-      "gpt-4o-2024-05-13": {
         "source": "https://developers.openai.com/api/docs/pricing",
         "rig": {
           "cache": [
@@ -3325,22 +3492,6 @@
           "sampling": "reasoning_off"
         }
       },
-      "gpt-5.3-codex-spark": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "rig": {
-          "cache": [
-            "short",
-            "long"
-          ],
-          "sampling": "reasoning_off"
-        },
-        "modalities": {
-          "input": [
-            "text"
-          ]
-        },
-        "note": "rig sends it text only; models.dev lists images"
-      },
       "gpt-5.4": {
         "source": "https://developers.openai.com/api/docs/pricing",
         "rig": {
@@ -3464,6 +3615,20 @@
           "reasoning_default": "medium"
         }
       },
+      "gpt-6-astra-healthcare": {
+        "source": "unverified: copied from openai/gpt-6-astra, the model this healthcare variant names",
+        "rig": {
+          "cache": [
+            "none",
+            "short",
+            "long"
+          ],
+          "chat_tools": "never",
+          "prompt_cache_options": true,
+          "reasoning_default": "medium",
+          "sampling": "reasoning_off"
+        }
+      },
       "gpt-6-luna": {
         "source": "https://developers.openai.com/api/docs/pricing https://developers.openai.com/api/docs/guides/latest-model",
         "rig": {
@@ -3506,6 +3671,20 @@
           "reasoning_default": "medium"
         }
       },
+      "gpt-6.1-sol-healthcare": {
+        "source": "unverified: copied from openai/gpt-6.1-sol, the model this healthcare variant names",
+        "rig": {
+          "cache": [
+            "none",
+            "short",
+            "long"
+          ],
+          "chat_tools": "never",
+          "prompt_cache_options": true,
+          "reasoning_default": "medium",
+          "sampling": "reasoning_off"
+        }
+      },
       "gpt-6.1-terra": {
         "source": "https://developers.openai.com/api/docs/pricing https://developers.openai.com/api/docs/guides/latest-model",
         "rig": {
@@ -3535,9 +3714,52 @@
           "reasoning_default": "medium"
         }
       },
+      "gpt-6.2-astra-healthcare": {
+        "source": "unverified: copied from openai/gpt-6.2-astra, the model this healthcare variant names",
+        "rig": {
+          "cache": [
+            "none",
+            "short",
+            "long"
+          ],
+          "chat_tools": "never",
+          "prompt_cache_options": true,
+          "reasoning_default": "medium",
+          "sampling": "reasoning_off"
+        }
+      },
       "gpt-6.2-sol": {
         "source": "https://developers.openai.com/api/docs/models/gpt-6.2-sol https://developers.openai.com/api/docs/guides/latest-model https://developers.openai.com/api/docs/guides/reasoning https://developers.openai.com/api/docs/guides/prompt-caching",
         "note": "OpenAI names no default effort for GPT-6.2; reasoning_default is unverified: copied from openai/gpt-6.1-sol, whose page documents medium, and the latest-model guide says to start with medium",
+        "rig": {
+          "cache": [
+            "none",
+            "short",
+            "long"
+          ],
+          "prompt_cache_options": true,
+          "sampling": "reasoning_off",
+          "chat_tools": "never",
+          "reasoning_default": "medium"
+        }
+      },
+      "gpt-6.2-sol-healthcare": {
+        "source": "unverified: copied from openai/gpt-6.2-sol, the model this healthcare variant names",
+        "rig": {
+          "cache": [
+            "none",
+            "short",
+            "long"
+          ],
+          "chat_tools": "never",
+          "prompt_cache_options": true,
+          "reasoning_default": "medium",
+          "sampling": "reasoning_off"
+        }
+      },
+      "gpt-6.3-astra": {
+        "source": "https://developers.openai.com/api/docs/models/gpt-6.3-astra (effort low to max with no off, 30-minute and 12-hour cache writes)",
+        "note": "chat_tools, sampling and reasoning_default are unverified: copied from openai/gpt-6.2-astra; the GPT-6.3 Astra page does not state them",
         "rig": {
           "cache": [
             "none",
@@ -3592,25 +3814,6 @@
         "cost": {
           "session_per_minute": 0.05
         }
-      },
-      "gpt-realtime-2.1": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "cost": {
-          "cache_read_audio": 0.4
-        }
-      },
-      "o1": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "rig": {
-          "cache": [
-            "short"
-          ],
-          "sampling": "never"
-        }
-      },
-      "o1-2024-12-17": {
-        "from": "openai/o1",
-        "source": "https://developers.openai.com/api/docs/pricing"
       },
       "o1-mini": {
         "name": "o1-mini",
@@ -3716,15 +3919,6 @@
         },
         "note": "o1-mini and o1-preview predate `reasoning_effort`; the API rejects the parameter on them"
       },
-      "o1-pro": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "rig": {
-          "cache": [
-            "short"
-          ],
-          "sampling": "never"
-        }
-      },
       "o3": {
         "source": "https://developers.openai.com/api/docs/pricing",
         "rig": {
@@ -3734,19 +3928,6 @@
           "sampling": "never"
         }
       },
-      "o3-mini": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "rig": {
-          "cache": [
-            "short"
-          ],
-          "sampling": "never"
-        }
-      },
-      "o3-mini-2025-01-31": {
-        "from": "openai/o3-mini",
-        "source": "https://developers.openai.com/api/docs/pricing"
-      },
       "o3-pro": {
         "source": "https://developers.openai.com/api/docs/pricing",
         "rig": {
@@ -3755,19 +3936,6 @@
           ],
           "sampling": "never"
         }
-      },
-      "o4-mini": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "rig": {
-          "cache": [
-            "short"
-          ],
-          "sampling": "never"
-        }
-      },
-      "o4-mini-2025-04-16": {
-        "from": "openai/o4-mini",
-        "source": "https://developers.openai.com/api/docs/pricing"
       },
       "tts-1": {
         "name": "TTS-1",
@@ -3797,9 +3965,50 @@
   },
   "opencode": {
     "models": {
+      "claude-sonnet-4-5": {
+        "rig": {
+          "cache": [
+            "none",
+            "short",
+            "long"
+          ],
+          "prefill": true
+        },
+        "source": "https://platform.claude.com/docs/en/about-claude/models/overview https://platform.claude.com/docs/en/about-claude/pricing crates/rig-cassette/fixtures/cassettes/anthropic/models/list_models_smoke.yaml https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices#migrating-away-from-prefilled-responses (carried over from the review row of anthropic/claude-sonnet-4-5, which this refresh retires)"
+      },
+      "gpt-5.3-codex-spark": {
+        "rig": {
+          "sampling": "reasoning_off"
+        },
+        "source": "https://developers.openai.com/api/docs/pricing (carried over from the review row of openai/gpt-5.3-codex-spark, which this refresh retires)"
+      },
       "gpt-5.5": {
         "source": "unverified: models.dev set temperature on every GPT-5.5 and later row on 2026-11-17 with no other change, against OpenAI's guidance to omit sampling parameters while these models reason; main's value is kept, so rig's rule by the model's name still decides",
         "temperature": false
+      },
+      "grok-4.7": {
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "pdf"
+          ]
+        },
+        "source": "unverified: kept rig's catalog value from models.dev's 2026-11-23 data; models.dev's 2026-12-11 data drops it"
+      }
+    }
+  },
+  "opencode-go": {
+    "models": {
+      "grok-4.7": {
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "pdf"
+          ]
+        },
+        "source": "unverified: kept rig's catalog value from models.dev's 2026-11-23 data; models.dev's 2026-12-11 data drops it"
       }
     }
   },
@@ -3817,6 +4026,17 @@
             "image"
           ]
         }
+      },
+      "anthropic/claude-sonnet-4.5": {
+        "rig": {
+          "cache": [
+            "none",
+            "short",
+            "long"
+          ],
+          "prefill": true
+        },
+        "source": "https://platform.claude.com/docs/en/about-claude/models/overview https://platform.claude.com/docs/en/about-claude/pricing crates/rig-cassette/fixtures/cassettes/anthropic/models/list_models_smoke.yaml https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices#migrating-away-from-prefilled-responses (carried over from the review row of anthropic/claude-sonnet-4-5, which this refresh retires)"
       },
       "google/chirp-3": {
         "name": "Chirp 3",
@@ -3857,7 +4077,13 @@
       "mistralai/mistral-large-4-0": {
         "source": "https://openrouter.ai/api/v1/models (read 2026-11-17: reasoning.supported_efforts is none and high, mandatory false)",
         "reasoning_options": [
-          {"type": "effort", "values": ["none", "high"]}
+          {
+            "type": "effort",
+            "values": [
+              "none",
+              "high"
+            ]
+          }
         ]
       },
       "mistralai/voxtral-mini-tts-2603": {
@@ -3936,6 +4162,10 @@
             "text"
           ]
         }
+      },
+      "ricursiveai/ripple-65b-preview": {
+        "tool_call": true,
+        "source": "unverified: kept rig's catalog value from models.dev's 2026-11-23 data; models.dev's 2026-12-11 data drops it"
       }
     }
   },
@@ -4232,6 +4462,16 @@
       "qwen-3-6-plus": {
         "source": "https://api.venice.ai/api/v1/models (read 2026-11-17: constraints.temperature has a default of 0.7)",
         "temperature": true
+      },
+      "qwen-4-max": {
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video"
+          ]
+        },
+        "source": "unverified: kept rig's catalog value from models.dev's 2026-11-23 data; models.dev's 2026-12-11 data drops it"
       },
       "qwen-image": {
         "name": "qwen-image",

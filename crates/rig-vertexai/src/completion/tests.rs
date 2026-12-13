@@ -240,10 +240,10 @@ fn vertex_names_its_api_and_takes_image_urls_in_function_responses() {
     use rig_core::completion::{Media, Place, ReplayTarget};
     use rig_core::message::{DocumentSourceKind, Image, ImageMediaType};
 
-    let vertex = GenerateContent::new(GEMINI_2_5_FLASH);
+    let vertex = GenerateContent::new(GEMINI_3_8_FLASH);
     let rest = rig_core::providers::gemini::completion::GenerateContent::new(
         rig_core::providers::gemini::GeminiConfig::new("key"),
-        GEMINI_2_5_FLASH,
+        GEMINI_3_8_FLASH,
     );
     assert_eq!(vertex.api().as_str(), "vertexai.generate_content");
     assert_eq!(rest.api().as_str(), "gemini.generate_content");
@@ -254,11 +254,11 @@ fn vertex_names_its_api_and_takes_image_urls_in_function_responses() {
         ..Image::default()
     };
     let in_response = Media::Image(&image, Place::ToolResult);
-    assert!(vertex.encodes(GEMINI_2_5_FLASH, in_response));
-    assert!(!rest.encodes(GEMINI_2_5_FLASH, in_response));
+    assert!(vertex.encodes(GEMINI_3_8_FLASH, in_response));
+    assert!(!rest.encodes(GEMINI_3_8_FLASH, in_response));
     let in_user = Media::Image(&image, Place::User);
-    assert!(vertex.encodes(GEMINI_2_5_FLASH, in_user));
-    assert!(rest.encodes(GEMINI_2_5_FLASH, in_user));
+    assert!(vertex.encodes(GEMINI_3_8_FLASH, in_user));
+    assert!(rest.encodes(GEMINI_3_8_FLASH, in_user));
 }
 
 #[derive(Debug, Default)]
@@ -330,7 +330,7 @@ fn sdk_text_response(
     }
     let mut resp = vertexai::model::GenerateContentResponse::new()
         .set_candidates([candidate])
-        .set_model_version(GEMINI_2_5_FLASH)
+        .set_model_version(GEMINI_3_8_FLASH)
         .set_response_id("resp_sdk_1");
     if let Some((prompt, cand, total)) = usage {
         resp = resp.set_usage_metadata(
@@ -370,7 +370,7 @@ async fn sdk_prediction_service_streams_chunks_incrementally_and_propagates_erro
         .expect("vertex client");
 
     let mut stream = client
-        .completion(GEMINI_2_5_FLASH)
+        .completion(GEMINI_3_8_FLASH)
         .stream(CompletionRequest::new("hi"))
         .expect("stream starts");
     let mut texts = Vec::new();
@@ -408,7 +408,7 @@ async fn sdk_prediction_service_streams_chunks_incrementally_and_propagates_erro
         assert!(guard.unary_models.is_empty());
         assert_eq!(
             guard.stream_models,
-            ["projects/proj-1/locations/us-central1/publishers/google/models/gemini-2.5-flash"]
+            ["projects/proj-1/locations/us-central1/publishers/google/models/gemini-3.8-flash"]
         );
     }
 
@@ -442,7 +442,7 @@ async fn sdk_prediction_service_streams_chunks_incrementally_and_propagates_erro
         .expect("vertex client");
 
     let mut err_stream = err_client
-        .completion(GEMINI_2_5_FLASH)
+        .completion(GEMINI_3_8_FLASH)
         .stream(CompletionRequest::new("hi"))
         .expect("stream starts");
     let mut saw_text = false;
@@ -496,7 +496,7 @@ async fn sdk_prediction_service_streams_chunks_incrementally_and_propagates_erro
         .expect("vertex client");
 
     let open_err = open_err_client
-        .completion(GEMINI_2_5_FLASH)
+        .completion(GEMINI_3_8_FLASH)
         .stream(CompletionRequest::new("hi"))
         .expect("stream builds")
         .finish()

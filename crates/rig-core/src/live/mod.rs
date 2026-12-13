@@ -501,11 +501,10 @@ pub enum LiveControl<C = Infallible> {
     /// [`LiveEvent::Error`] or [`LiveEvent::Refused`].
     Text(String),
     /// Stop the reply: no more of its audio is emitted and no new tool call
-    /// of it is announced. The calls it made wait for no result if it has
-    /// not ended. A cut after the reply's end changes none of its calls: one
-    /// that end left waiting still waits, and one it retired takes no result.
-    /// Each machine says which ends retire a reply's calls. A transcript
-    /// that comes for it before its end is still told. Where the
+    /// of it is announced. Each machine states which cuts and ends retire
+    /// a reply's calls. A cut after the reply's end changes none of its calls:
+    /// one that end left waiting still waits, and one it retired takes no result.
+    /// A transcript that comes for it before its end is still told. Where the
     /// audio is in the events and the provider keeps what was said, that is
     /// cut at `played`, or at the end of the audio that came if that is
     /// sooner. Where the audio is on a track `played` is not sent: a

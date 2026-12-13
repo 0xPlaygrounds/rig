@@ -1320,13 +1320,146 @@ fn a_startup_language_joins_the_transcription_settings_and_raw_ones_may_not_race
     for extra in raced {
         let mut raw = setup();
         raw.extra = Some(extra.clone());
-        assert!(Realtime::new(raw.clone()).validate_setup().is_ok());
+        assert!(Realtime::validate(&raw).is_ok());
+        if extra.pointer("/audio/input/transcription").is_some() {
+            assert!(Realtime::new(raw.clone()).validate_setup().is_ok());
+        }
         raw.input_language = Some(tag("fr"));
         assert_eq!(
             field(Realtime::new(raw.clone()).validate_setup()),
             Err("extra")
         );
         assert_eq!(field(Realtime::validate(&raw)), Err("extra"), "{extra}");
+    }
+}
+
+fn french() -> RealtimeControl {
+    RealtimeControl::SetLanguage(LanguageTag::new("fr").expect("a tag"))
+}
+
+fn french_echo(id: &str, model: &str) -> Value {
+    let transcription = json!({"language": "fr", "model": model});
+    json!({"type": "session.updated", "event_id": id,
+        "session": {"audio": {"input": {"transcription": transcription}}}})
+}
+
+fn accepted(command: CommandId, id: &str) -> LiveEvent {
+    LiveEvent::Accepted {
+        command,
+        receipt: Receipt {
+            event_id: Some(id.to_owned()),
+            ..Receipt::default()
+        },
+    }
+}
+
+#[test]
+fn a_replayed_session_update_cannot_accept_another_language_command() {
+    let mut setup = setup();
+    setup.input_language = Some(LanguageTag::new("fr").expect("a tag"));
+    let mut bench = Bench::open(Realtime::new(setup));
+    let startup = french_echo("startup", "gpt-4o-mini-transcribe");
+    bench.read([json!({"type": "session.created"}), startup.clone()]);
+    assert!(matches!(bench.told().as_slice(), [LiveEvent::Ready { .. }]));
+    let first = bench.native(french());
+    let second = bench.native(french());
+    let echo = |id| french_echo(id, "whisper-1");
+    bench.read([echo("e1"), echo("e1"), startup]);
+    assert_eq!(bench.told(), [accepted(first, "e1")]);
+    assert_eq!(
+        bench.session.machine().transcription_model.as_deref(),
+        Some("whisper-1")
+    );
+    bench.read([echo("e2")]);
+    assert_eq!(bench.told(), [accepted(second, "e2")]);
+}
+
+#[test]
+fn a_language_receipt_needs_its_own_control_frame_handed_over() {
+    use crate::kit::Memory;
+    use crate::session::LinkSession;
+
+    let link = Memory::<LiveSocket>::default();
+    let mut bench = Bench {
+        session: LinkSession::from_opened(Realtime::new(setup()).manual_turns(), link.ordered()),
+        link,
+        clock: Default::default(),
+    };
+    let _ = bench.turn();
+    bench.read([
+        json!({"type": "session.created"}),
+        json!({"type": "session.updated"}),
+    ]);
+    assert!(matches!(bench.told().as_slice(), [LiveEvent::Ready { .. }]));
+    let first = bench.native(french());
+    bench.link.script().blocked.push(LiveLane::Control);
+    let second = bench.native(french());
+    // Two reliable Audio frames pass the blocked Control head.
+    bench.media(LiveMedia::EndOfSpeech);
+    assert!(matches!(
+        bench.link.script().sent.as_slice(),
+        [.., (LiveLane::Audio, _), (LiveLane::Audio, _)]
+    ));
+    assert_eq!(bench.session.pending(LiveLane::Control), 1);
+    let echo = |id| french_echo(id, "whisper-1");
+    bench.read([echo("first"), echo("early")]);
+    assert_eq!(bench.told(), [accepted(first, "first")]);
+    bench.link.script().blocked.clear();
+    bench.read([echo("early"), echo("second")]);
+    assert_eq!(bench.told(), [accepted(second, "second")]);
+}
+
+#[test]
+fn a_queued_language_command_can_time_out_but_not_take_a_provider_error() {
+    let deadline = Duration::from_millis(100);
+    let mut bench = Bench::open(Realtime::new(setup()).with_options(LiveOptions {
+        receipt_deadline: Some(deadline),
+        ..LiveOptions::default()
+    }));
+    bench.read([
+        json!({"type": "session.created"}),
+        json!({"type": "session.updated"}),
+    ]);
+    let _ = bench.told();
+    let sent = bench.native(french());
+    bench.link.script().blocked.push(LiveLane::Control);
+    let queued = bench.native(french());
+    let error = |id| {
+        let error = json!({"client_event_id": format!("rt-{id}"), "message": "no"});
+        json!({"type": "error", "error": error})
+    };
+    bench.read([error(sent), error(queued)]);
+    assert!(matches!(bench.told().as_slice(), [
+        LiveEvent::Refused { command, error: LiveError::Provider { .. } },
+        LiveEvent::Error(LiveError::Provider { .. })
+    ] if *command == sent));
+    bench.clock.advance(deadline);
+    let _ = bench.turn();
+    assert_eq!(
+        bench.told(),
+        [LiveEvent::Refused {
+            command: queued,
+            error: LiveError::ReceiptTimedOut
+        }]
+    );
+    bench.link.script().blocked.clear();
+    bench.read([french_echo("late", "whisper-1")]);
+    assert!(bench.told().is_empty());
+}
+
+#[test]
+fn extra_cannot_erase_socket_formats_even_without_a_language() {
+    for extra in [
+        json!({"audio": null}),
+        json!({"audio": {"input": false}}),
+        json!({"audio": {"output": []}}),
+    ] {
+        let raw = LiveSetup {
+            extra: Some(extra.clone()),
+            ..LiveSetup::default()
+        };
+        let result = Realtime::new(raw).validate_setup();
+        assert_eq!(result.map_err(|e| e.field), Err("extra"), "{extra}");
     }
 }
 
@@ -1446,7 +1579,7 @@ fn transcripts_carry_their_item_part_and_whether_they_are_whole() {
             "response.output_audio_transcript.done",
             "r1",
             "transcript",
-            "Hi!",
+            "Hi there!",
         ),
         said(
             "response.audio_transcript.done",
@@ -1492,7 +1625,7 @@ fn transcripts_carry_their_item_part_and_whether_they_are_whole() {
             mirror,
             r#"said 1 Some("out") None "Hi" false"#,
             r#"said 1 Some("out") None "!" false"#,
-            r#"said 1 Some("out") None "Hi!" true"#,
+            r#"said 1 Some("out") None "Hi there!" true"#,
             "raw response.output_audio_transcript.done",
             "raw response.audio_transcript.done",
         ]

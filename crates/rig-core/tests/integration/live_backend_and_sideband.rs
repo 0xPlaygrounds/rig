@@ -418,9 +418,9 @@ async fn gpt_live_sideband_sends_no_startup_refuses_audio_steers_controls_and_dr
             match ev {
                 LiveEvent::Accepted { command, .. } => accepted.push(command),
                 LiveEvent::Native(GptLiveEvent::Described {
+                    command: Some(command),
                     snapshot: Some(snap),
-                    ..
-                }) if snap.id.as_deref() == Some("live_42") => {
+                }) if command == c1 && snap.id.as_deref() == Some("live_42") => {
                     saw_described = true;
                 }
                 _ => {}

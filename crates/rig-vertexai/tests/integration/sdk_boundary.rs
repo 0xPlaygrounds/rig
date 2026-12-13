@@ -32,7 +32,7 @@ use crate::support::{
 
 const PROJECT: &str = "rig-test-project";
 const LOCATION: &str = "us-central1";
-const MODEL: &str = rig_vertexai::completion::GEMINI_2_5_FLASH;
+const MODEL: &str = rig_vertexai::completion::GEMINI_3_8_FLASH;
 
 /// A Rig client whose SDK client is host-built against `endpoint`.
 async fn hosted_model(

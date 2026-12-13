@@ -21,7 +21,7 @@ thiserror = { workspace = true }
 # The stack needs sockets and a C crypto library, and a browser has its own
 # peer connection: this crate is native-only.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-rig-core = { path = "../rig-core", version = "0.47.2", default-features = false }
+rig-core = { path = "../rig-core", version = "0.48.0-rc.1", default-features = false }
 # `aws-lc-rs` is the backend that says it builds aws-lc (C). The backend named
 # `rust-crypto` builds the same library for its certificates.
 str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
@@ -29,7 +29,7 @@ tokio = { workspace = true, features = ["net", "rt"] }
 opus-pure = { version = "0.2.6", optional = true }
 
 [dev-dependencies]
-rig-core = { path = "../rig-core", version = "0.47.2", default-features = false, features = ["kit"] }
+rig-core = { path = "../rig-core", version = "0.48.0-rc.1", default-features = false, features = ["kit"] }
 divan = { workspace = true }
 futures = { workspace = true }
 web-time = { workspace = true }

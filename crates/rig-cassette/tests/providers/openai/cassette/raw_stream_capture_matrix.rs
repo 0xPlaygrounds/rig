@@ -21,7 +21,6 @@ use rig::completion::CompletionResponse;
 use rig::completion::FinishReason;
 use rig::completion::ToolDefinition;
 use rig::message::ToolChoice;
-use rig::providers::openai;
 use serde_json::{Value, json};
 
 use super::super::support::{sse_json_frames, with_openai_cassette_result};
@@ -31,7 +30,7 @@ use crate::support::normalized_without_raw;
 use crate::support::{Observed, assert_matches_recorded_token};
 
 const PROVIDER: &str = "openai";
-const MODEL: &str = openai::GPT_4_1_NANO;
+const MODEL: &str = "gpt-4.1-nano";
 const PROMPT: &str = "Reply with exactly the single word: pong";
 const TOOL_PROMPT: &str = "Call ping exactly once with no arguments.";
 

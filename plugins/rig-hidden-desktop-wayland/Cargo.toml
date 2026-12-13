@@ -12,16 +12,16 @@ repository = "https://github.com/0xPlaygrounds/rig"
 workspace = true
 
 [dependencies]
-rig-harness = { path = "../../crates/rig-harness", version = "0.47.2", default-features = false }
+rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.1", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rig-harness = { path = "../../crates/rig-harness", version = "0.47.2" }
+rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.1" }
 base64 = { workspace = true }
 bevy_ecs = { workspace = true }
 bevy_tasks = { workspace = true }
 libc = { workspace = true }
 png = "0.18"
-rig-basics = { path = "../rig-basics", version = "0.47.2", default-features = false }
+rig-basics = { path = "../rig-basics", version = "0.48.0-rc.1", default-features = false }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

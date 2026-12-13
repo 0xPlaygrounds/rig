@@ -6,9 +6,7 @@ use rig::http_client::DynHttpClient;
 use rig::providers::anthropic::wire::AnthropicConfig;
 use rig::providers::doubleword::{QWEN3_5_9B, QWEN3_5_397B_A17B};
 use rig::providers::gemini::GeminiConfig;
-use rig::providers::gemini::completion::{
-    GEMINI_3_1_FLASH_LITE_PREVIEW, GEMINI_3_FLASH_PREVIEW, GenerateContent,
-};
+use rig::providers::gemini::completion::{GEMINI_3_FLASH_PREVIEW, GenerateContent};
 use rig::providers::openai::wire::{Chat, DEEPSEEK, DOUBLEWORD, OpenAIConfig, OpenAiWire, VENICE};
 use rig::providers::openai::{GPT_5_MINI, GPT_5_NANO};
 use rig::providers::venice::MISTRAL_SMALL_3_2_24B;
@@ -98,7 +96,7 @@ pub(crate) fn gemini(http: DynHttpClient) -> Wire<rig::Model<GenerateContent, Dy
     Wire {
         thinking: ThinkingWire::Gemini,
         model: client.completion(GEMINI_3_FLASH_PREVIEW),
-        route: Some(client.completion(GEMINI_3_1_FLASH_LITE_PREVIEW)),
+        route: Some(client.completion("gemini-3.1-flash-lite-preview")),
         temperature: Some(0.0),
         additional_params: None,
         options: None,

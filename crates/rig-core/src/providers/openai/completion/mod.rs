@@ -5,6 +5,12 @@
 //! assert_eq!(GPT_4O, "gpt-4o");
 //! ```
 
+/// GPT-6.3 Astra, API ID `gpt-6.3-astra`: a reasoning model that cannot
+/// turn reasoning off. Its catalog entry holds the rules the encoders check,
+/// through `on_unsupported`, for a request that sets generation options:
+/// no sampling parameters, and tools only through Responses.
+pub const GPT_6_3_ASTRA: &str = "gpt-6.3-astra";
+
 /// GPT-6.2 Astra, API ID `gpt-6.2-astra`: a reasoning model that cannot
 /// turn reasoning off. Its catalog entry holds the rules the encoders check,
 /// through `on_unsupported`, for a request that sets generation options:
@@ -101,23 +107,13 @@ pub const GPT_4O_2024_11_20: &str = "gpt-4o-2024-11-20";
 pub const GPT_4O: &str = "gpt-4o";
 /// `gpt-4o-mini` completion model
 pub const GPT_4O_MINI: &str = "gpt-4o-mini";
-/// `gpt-4-turbo` completion model
-pub const GPT_4_TURBO: &str = "gpt-4-turbo";
-/// `gpt-4` completion model
-pub const GPT_4: &str = "gpt-4";
 /// `gpt-4-32k` completion model
 pub const GPT_4_32K: &str = "gpt-4-32k";
 /// `gpt-4-32k-0613` completion model
 pub const GPT_4_32K_0613: &str = "gpt-4-32k-0613";
 
-/// `o4-mini` completion model
-pub const O4_MINI: &str = "o4-mini";
 /// `o3` completion model
 pub const O3: &str = "o3";
-/// `o3-mini` completion model
-pub const O3_MINI: &str = "o3-mini";
-/// `o1` completion model.
-pub const O1: &str = "o1";
 /// `o1-preview` completion model
 pub const O1_PREVIEW: &str = "o1-preview";
 /// `o1-mini` completion model.
@@ -125,8 +121,6 @@ pub const O1_MINI: &str = "o1-mini";
 
 /// `gpt-4.1-mini` completion model
 pub const GPT_4_1_MINI: &str = "gpt-4.1-mini";
-/// `gpt-4.1-nano` completion model
-pub const GPT_4_1_NANO: &str = "gpt-4.1-nano";
 /// `gpt-4.1-2025-04-14` completion model
 pub const GPT_4_1_2025_04_14: &str = "gpt-4.1-2025-04-14";
 /// `gpt-4.1` completion model

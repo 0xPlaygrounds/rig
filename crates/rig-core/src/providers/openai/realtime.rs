@@ -73,7 +73,7 @@ use crate::live::{
     extra_overrides, merged, parse_object, send, send_mic_frame, text, validate_extra_object,
     validate_named_voice, validate_tool_object_schema,
 };
-use crate::session::{Input, Machine, Turn, Tx};
+use crate::session::{Input, Machine, MainHandoff, Turn, Tx};
 
 /// OpenAI Realtime–specific control commands sent via
 /// [`LinkSession::native`](crate::session::LinkSession::native) or
@@ -81,7 +81,9 @@ use crate::session::{Input, Machine, Turn, Tx};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RealtimeControl {
     /// Update the input audio transcription language in place via
-    /// `session.update`.
+    /// `session.update`. A matching language echo can acknowledge the
+    /// command only after the link takes its frame. Stepping with a bare
+    /// [`Tx`] queues frames but does not hand them to a link.
     SetLanguage(LanguageTag),
 }
 
@@ -119,8 +121,18 @@ const XAI_FORMATS: [AudioFormat; 9] = [
     AudioFormat::G711A,
 ];
 
-/// How many of the latest speech-start items a machine remembers, to drop a repeat.
-const STARTS_KEPT: usize = 64;
+/// Remember a new id, or report a repeat without refreshing its place.
+fn repeated(recent: &mut VecDeque<String>, id: &str) -> bool {
+    const KEPT: usize = 64;
+    if recent.iter().any(|seen| seen == id) {
+        return true;
+    }
+    if recent.len() == KEPT {
+        recent.pop_front();
+    }
+    recent.push_back(id.to_owned());
+    false
+}
 
 impl RealtimeDialect {
     /// The formats a session on a WebSocket of this dialect can be set up
@@ -235,7 +247,8 @@ impl OpenAIConfig {
 /// own: [`Voice::input_format`] and [`Voice::output_format`] say which it
 /// uses. No reply audio is taken before then. Transcripts carry the
 /// provider's item and part, and the speech start of an item among the
-/// latest 64 that started is not told again.
+/// latest 64 that started is not told again. The machine also ignores
+/// repeats of the latest 64 distinct non-empty `session.updated` event ids.
 pub struct Realtime<W = LiveSocket> {
     dialect: RealtimeDialect,
     input_format: AudioFormat,
@@ -249,7 +262,9 @@ pub struct Realtime<W = LiveSocket> {
     transcription_model: Option<String>,
     /// Pending in-place `SetLanguage` commands waiting on a matching
     /// `session.updated` (bounded and deadline-tracked via [`Receipts`]).
-    pending_language_updates: Receipts<LanguageTag>,
+    pending_language_updates: Receipts<(LanguageTag, MainHandoff)>,
+    /// Server event ids, including the update that made the session ready.
+    updates: VecDeque<String>,
     /// The provider cancels a reply the person speaks over, by the setup as sent.
     interrupts: bool,
     replies: Replies,
@@ -350,6 +365,7 @@ impl<W: LiveWire> Realtime<W> {
                 Some("gpt-4o-mini-transcribe".to_owned())
             },
             pending_language_updates: Receipts::default(),
+            updates: VecDeque::new(),
             interrupts: false,
             replies: Replies::new(format),
             interrupting: false,
@@ -530,6 +546,10 @@ impl<W: LiveWire> Realtime<W> {
         session: Option<&RawValue>,
         out: &mut Tx<W, LiveEvent>,
     ) -> Result<(), ProviderError> {
+        let event_id = event_id.filter(|id| !id.is_empty());
+        if event_id.is_some_and(|id| repeated(&mut self.updates, id)) {
+            return Ok(());
+        }
         let parsed: Option<Value> = session.and_then(|raw| serde_json::from_str(raw.get()).ok());
         if let Some(session) = parsed.as_ref() {
             self.sync_session_flags(session);
@@ -545,15 +565,16 @@ impl<W: LiveWire> Realtime<W> {
                 })
                 .and_then(Value::as_str)
                 .filter(|lang| !lang.is_empty());
-            if let Some(returned_lang) = returned_lang
-                && let Some((command, _)) = self
-                    .pending_language_updates
-                    .take_first_matching(|tag| tag.as_str().eq_ignore_ascii_case(returned_lang))
+            let pending = &mut self.pending_language_updates;
+            if let Some(lang) = returned_lang
+                && let Some((command, _)) = pending.take_first_matching(|(tag, frame)| {
+                    out.handed_over(*frame) && tag.as_str().eq_ignore_ascii_case(lang)
+                })
             {
                 out.emit(LiveEvent::Accepted {
                     command,
                     receipt: Receipt {
-                        event_id: event_id.filter(|id| !id.is_empty()).map(str::to_owned),
+                        event_id: event_id.map(str::to_owned),
                         start_ms: None,
                         end_ms: None,
                     },
@@ -835,9 +856,9 @@ fn validate_realtime_setup_for_wire<W: LiveWire>(
                 return Err(SetupError::new(field, format!("{format:?}"), reason));
             }
         }
-        if let Some(extra) = &setup.extra
-            && (extra.pointer("/audio/input/format").is_some()
-                || extra.pointer("/audio/output/format").is_some())
+        if let Some(extra) = setup.extra.as_ref().and_then(Value::as_object)
+            && (extra_overrides(extra, &["audio", "input", "format"])
+                || extra_overrides(extra, &["audio", "output", "format"]))
         {
             return Err(SetupError::new(
                 "extra",
@@ -972,15 +993,9 @@ impl<W: LiveWire> Machine for Realtime<W> {
                 self.set_up(event.event_id.as_option(), event.session, out)?
             }
             "input_audio_buffer.speech_started" => {
-                if let Some(item) = item {
-                    // A repeat of a start already told must not mark a newer reply as interrupted.
-                    if self.starts.iter().any(|seen| seen == item) {
-                        return Ok(ControlFlow::Continue(()));
-                    }
-                    if self.starts.len() == STARTS_KEPT {
-                        self.starts.pop_front();
-                    }
-                    self.starts.push_back(item.to_owned());
+                // A repeated start must not mark a newer reply as interrupted.
+                if item.is_some_and(|id| repeated(&mut self.starts, id)) {
+                    return Ok(ControlFlow::Continue(()));
                 }
                 self.interrupting = self.interrupts && self.replies.open().is_some();
                 let item = item.map(str::to_owned);
@@ -1147,7 +1162,11 @@ impl<W: LiveWire> Machine for Realtime<W> {
                     .as_deref()
                     .or(parsed.event_id.as_deref())
                     .and_then(|wire| self.ids.parse_wire_id(wire))
-                    .filter(|cmd| self.pending_language_updates.take_meta(*cmd).is_some());
+                    .filter(|cmd| {
+                        self.pending_language_updates
+                            .take_if(*cmd, |(_, frame)| out.handed_over(*frame))
+                            .is_some()
+                    });
                 let class = self.options.error_policy.classify(
                     parsed.code.as_deref(),
                     parsed.param.as_deref(),
@@ -1343,16 +1362,10 @@ impl<W: LiveWire> Realtime<W> {
                     })?;
                     return Ok(ControlFlow::Continue(()));
                 };
-                if let Err(limit_err) = self.pending_language_updates.register_with(
-                    command,
-                    now,
-                    self.options.receipt_deadline,
-                    tag.clone(),
-                ) {
-                    out.emit(LiveEvent::Refused {
-                        command,
-                        error: limit_err,
-                    })?;
+                let pending = &mut self.pending_language_updates;
+                let deadline = self.options.receipt_deadline;
+                if let Err(error) = pending.check_register(command, deadline) {
+                    out.emit(LiveEvent::Refused { command, error })?;
                     return Ok(ControlFlow::Continue(()));
                 }
                 let wire_id = self.ids.wire_id(command);
@@ -1362,14 +1375,22 @@ impl<W: LiveWire> Realtime<W> {
                     RealtimeDialect::OpenAi => merged(json!({"type": "realtime"}), Some(audio)),
                     RealtimeDialect::Xai => audio,
                 };
-                send(
-                    out,
-                    json!({
-                        "type": "session.update",
-                        "event_id": wire_id,
-                        "session": session,
-                    }),
-                )?;
+                let update = json!({
+                    "type": "session.update",
+                    "event_id": wire_id,
+                    "session": session,
+                });
+                let Some(frame) = out.send_main_tracked(update.to_string())? else {
+                    out.emit(LiveEvent::Refused {
+                        command,
+                        error: LiveError::Unsupported("no more control frames can be tracked"),
+                    })?;
+                    return Ok(ControlFlow::Continue(()));
+                };
+                // Nothing can change the preflighted table during the enqueue.
+                pending
+                    .register_with(command, now, deadline, (tag, frame))
+                    .map_err(|error| ProviderError::Response(error.to_string()))?;
             }
             LiveInput::Control(_, LiveControl::Close) => out.close(None),
         }

@@ -95,6 +95,7 @@ enum Dropped {
 pub(super) struct LaneStats {
     pub(super) taken: u64,
     pub(super) taken_expirable: u64,
+    pub(super) reliable_main_taken: u64,
     pub(super) datagrams_taken: u64,
     pub(super) expired: u64,
     pub(super) evicted: u64,
@@ -554,6 +555,9 @@ impl<P: Protocol> Lanes<P> {
         }
         tally(&mut self.stats.taken, 1);
         tally(&mut self.stats.taken_expirable, u64::from(expirable));
+        if lane == P::Lane::MAIN && !expirable {
+            tally(&mut self.stats.reliable_main_taken, 1);
+        }
     }
 
     /// The next lane end that is due: a reset and a stop from their call,
@@ -643,6 +647,16 @@ impl<P: Protocol> Lanes<P> {
 
     pub(super) fn queued(&self, lane: P::Lane) -> usize {
         self.find(lane).map_or(0, |out| out.queue.len())
+    }
+
+    /// The next reliable main frame's position. Expirable frames may disappear
+    /// before hand-over and other lanes may pass the main lane.
+    pub(super) fn next_reliable_main(&self) -> Option<u64> {
+        let ahead = self.main.queue.iter().filter(|q| q.until.is_none()).count();
+        self.stats
+            .reliable_main_taken
+            .checked_add(u64::try_from(ahead).ok()?)?
+            .checked_add(1)
     }
 
     /// The frames of one class queued now, on every lane.

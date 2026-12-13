@@ -7,14 +7,14 @@ fn a_policy_for_a_spec_reads_its_cached_ratio_from_its_pricing() {
     let gemini = crate::providers::registry::ProviderId::catalog(super::super::PROVIDER_NAME)
         .expect("a catalog vendor");
     let spec = crate::catalog::Catalog::builtin()
-        .get_exact(gemini, "gemini-2.5-flash-image")
+        .get_exact(gemini, "gemini-4-neon")
         .expect("listed");
-    let image = AutoCache::for_spec(spec);
-    assert!((image.cached_ratio - 0.25).abs() < 1e-9, "{image:?}");
+    let neon = AutoCache::for_spec(spec);
+    assert!((neon.cached_ratio - 0.05).abs() < 1e-9, "{neon:?}");
     assert_eq!(
         AutoCache {
             cached_ratio: AutoCache::default().cached_ratio,
-            ..image
+            ..neon
         },
         AutoCache::default()
     );

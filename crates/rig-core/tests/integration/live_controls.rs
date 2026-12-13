@@ -529,6 +529,7 @@ async fn usage_mute_patch_tristate_and_describe_snapshot() -> Result<()> {
     let mut usages = Vec::new();
     let mut muted_events = Vec::new();
     let mut snapshots = Vec::new();
+    let mut pending = None;
     loop {
         let turn =
             tokio::time::timeout(Duration::from_secs(5), session.turn(&session_clock)).await??;
@@ -554,18 +555,22 @@ async fn usage_mute_patch_tristate_and_describe_snapshot() -> Result<()> {
                             verbosity: Patch::Set(Verbosity::Low),
                             ..SessionPatch::default()
                         };
-                        let _ =
-                            session.native(session_clock.now(), GptLiveControl::Update(patch))?;
+                        pending = session
+                            .native(session_clock.now(), GptLiveControl::Update(patch))?
+                            .continue_value();
                         stage = 3;
                     }
                 }
                 LiveEvent::Native(GptLiveEvent::Described {
+                    command: Some(command),
                     snapshot: Some(snap),
-                    ..
                 }) => {
+                    ensure!(pending.take() == Some(command));
                     snapshots.push(snap);
                     if stage == 3 {
-                        let _ = session.native(session_clock.now(), GptLiveControl::Describe)?;
+                        pending = session
+                            .native(session_clock.now(), GptLiveControl::Describe)?
+                            .continue_value();
                         stage = 4;
                     } else if stage == 4 {
                         let _ = session.control(session_clock.now(), LiveControl::Close)?;

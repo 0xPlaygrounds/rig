@@ -52,7 +52,7 @@ const CONSULTANT_PROMPT: &str = "You are a consultant: another agent asks for yo
 ///
 /// ```toml
 /// [consult]
-/// models = ["openai/gpt-5.1", "anthropic/claude-sonnet-4-5"]
+/// models = ["openai/gpt-5.1", "anthropic/claude-sonnet-4-6"]
 /// max_steps = 8
 /// timeout = 120
 /// ```

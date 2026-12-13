@@ -140,7 +140,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let index = vector_store.index(embedding_model);
 
     // Create RAG agent with a single context prompt and a dynamic tool source
-    let calculator_rag = AgentBuilder::new(openai_client.completion(openai::GPT_4))
+    let calculator_rag = AgentBuilder::new(openai_client.completion(openai::GPT_4O))
         .preamble("You are a calculator here to help the user perform arithmetic operations.")
         // Add a dynamic tool source with a sample rate of 2 (i.e.: only
         // 2 additional tools will be added to prompts)

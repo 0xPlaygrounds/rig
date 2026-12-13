@@ -224,7 +224,7 @@ fn each_request_gets_its_models_parameters() {
 }
 
 /// An Anthropic model, whose wire has no `seed`.
-const ANTHROPIC: &str = "anthropic/claude-sonnet-4-5";
+const ANTHROPIC: &str = "anthropic/claude-haiku-4-5";
 
 /// What the test's HTTP client saw: each request's headers and body.
 #[derive(Clone, Default)]

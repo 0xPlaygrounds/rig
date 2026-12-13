@@ -35,7 +35,7 @@ pub const FIXTURE: ChatHistory = ChatHistory {
     dialect: &AZURE,
     model: azure::GPT_4O,
     other_model: azure::GPT_4O_MINI,
-    text_only_model: Some(azure::GPT_4),
+    text_only_model: Some(azure::GPT_4_32K),
     rich,
     rich_deltas,
     interleaved: None,
