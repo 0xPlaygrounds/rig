@@ -40,9 +40,8 @@ use crate::live::{
     InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveExtension, LiveInput,
     LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool,
     OptObj, OptStr, RawFrame, Replies, ReplyEndReason, ReplyStatus, SetupError, Voice, VoiceId,
-    admit, close_live_error, closed, decode, encode_audio_frame, merged, parse_object, send,
-    send_mic_frame, send_typed, text, validate_extra_object, validate_named_voice,
-    validate_tool_object_schema,
+    admitted, closed, decode, encode_audio_frame, merged, parse_object, send, send_mic_frame,
+    send_typed, text, validate_extra_object, validate_named_voice, validate_tool_object_schema,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -920,6 +919,13 @@ fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
             "model must not be empty",
         ));
     }
+    if let Some(language) = &setup.input_language {
+        return Err(SetupError::new(
+            "input_language",
+            language.as_str(),
+            "Gemini Live sets no input transcription language at startup",
+        ));
+    }
     if let Some(voice) = &setup.voice {
         match voice {
             VoiceId::Named(name) => validate_named_voice(name)?,
@@ -1072,7 +1078,7 @@ impl Machine for GeminiLive {
                     self.last_resumption_handle = None;
                     self.phase = SetupPhase::AwaitingRecovered { sent: fallback };
                 }
-                let close_err = close_live_error(close.as_ref());
+                let close_err = LiveError::from_close(close.as_ref());
                 self.replies.fail_unsettled(&close_err, out)?;
                 return closed(close, out);
             }
@@ -1185,6 +1191,8 @@ impl Machine for GeminiLive {
                 out.emit(LiveEvent::Ready {
                     session: None,
                     model: self.model.clone(),
+                    input: None,
+                    output: None,
                 })?;
             }
         }
@@ -1285,7 +1293,12 @@ impl Machine for GeminiLive {
             return Ok(ControlFlow::Continue(()));
         };
         if let Some(heard) = content.input_transcription.0.and_then(|t| t.text.0) {
-            out.emit(LiveEvent::Heard(heard.into_owned()))?;
+            out.emit(LiveEvent::Heard {
+                item: None,
+                content_index: None,
+                text: heard.into_owned(),
+                done: false,
+            })?;
         }
         if let Some(turn) = content.model_turn.0 {
             for part in turn.parts.as_slice() {
@@ -1307,7 +1320,10 @@ impl Machine for GeminiLive {
             let reply = self.reply(out)?;
             out.emit(LiveEvent::Said {
                 reply,
+                item: None,
+                content_index: None,
                 text: said.into_owned(),
+                done: false,
             })?;
         }
         if content.generation_complete.0 || content.turn_complete.0 || content.interrupted.0 {
@@ -1323,7 +1339,7 @@ impl Machine for GeminiLive {
         }
         // The provider heard the person over its reply and stopped it.
         if content.interrupted.0 {
-            out.emit(LiveEvent::PersonStarted)?;
+            out.emit(LiveEvent::PersonStarted { item: None })?;
             self.end(true, out)?;
         }
         if content.turn_complete.0 {
@@ -1356,16 +1372,7 @@ impl GeminiLive {
             }
             return Ok(ControlFlow::Continue(()));
         }
-        if let Err(refused) = admit(AudioRoute::Events, self.ready, &input) {
-            match input {
-                LiveInput::Control(command, _) => {
-                    out.emit(LiveEvent::Refused {
-                        command,
-                        error: refused,
-                    })?;
-                }
-                LiveInput::Media(_) => out.emit(LiveEvent::Error(refused))?,
-            }
+        if !admitted(AudioRoute::Events, self.ready, &input, out)? {
             return Ok(ControlFlow::Continue(()));
         }
         match input {

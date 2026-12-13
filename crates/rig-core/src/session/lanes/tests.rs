@@ -468,6 +468,31 @@ fn a_frame_as_large_as_the_byte_cap_leaves_no_room_and_overflows_nothing() {
 }
 
 #[test]
+fn only_reliable_main_handoffs_advance_a_tracked_frame() {
+    let mut tx = crate::session::Tx::<Wire, ()>::default();
+    tx.lanes.stats.reliable_main_taken = u64::MAX - 2;
+    assert!(tx.send_until(L::Main, 1, std::time::Duration::MAX).is_ok());
+    assert!(tx.send(L::Main, 2).is_ok());
+    let Ok(Some(target)) = tx.send_main_tracked(3) else {
+        unreachable!("the last position is available")
+    };
+    assert!(matches!(tx.send_main_tracked(4), Ok(None)));
+    assert_eq!(tx.lanes.queued(L::Main), 3);
+    let now = super::At::default();
+    for id in 1..=3 {
+        let super::Taken::Frame(frame, receipt) = tx.lanes.take(L::Main, now) else {
+            unreachable!("three queued frames")
+        };
+        assert_eq!(frame.taken(), id);
+        assert!(!tx.handed_over(target));
+        tx.lanes.sent(receipt, now);
+    }
+    assert!(tx.handed_over(target));
+    assert!(matches!(tx.send_main_tracked(4), Ok(None)));
+    assert_eq!(tx.lanes.queued(L::Main), 0);
+}
+
+#[test]
 fn the_message_of_a_full_send_is_true_whichever_limit_refused_it() {
     let said =
         |lanes: &mut super::Lanes<Huge>, lane, frame, until| match lanes.send(lane, frame, until) {

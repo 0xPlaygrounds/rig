@@ -397,6 +397,17 @@ impl Backoff {
 
 /// Retry policy specifying how many retries follow the initial send, which
 /// [`FailureClass`]es qualify, and the backoff between retries.
+///
+/// For streamed replies, automatic retry, stall resend, hedge, and fallback
+/// commit to an attempt as soon as it queues its first successful stream item
+/// (including non-text parts and [`Item::Unknown`](crate::streaming::Item::Unknown))
+/// or completes cleanly. Once any output has been published to the stream,
+/// automatic layers never switch attempts because published output cannot be
+/// retracted. Callers that need a stricter domain-level commit boundary (for
+/// example, retrying until the first visible answer text) should run an outer
+/// loop using [`Self::allows`], [`Self::delay_for`], and a [`PolicyClock`]
+/// with a fresh stream and owned request, never retrying after forwarding any
+/// external side effect.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RetryPolicy {
     /// Number of retries *after* the initial attempt (`0` sends once, `3` sends
@@ -569,7 +580,9 @@ impl Hedge {
 
 /// Fallback layer that replays the identical request with only its model field
 /// changed when the primary model fails on a matching failure class or HTTP
-/// status before output is committed.
+/// status before output is committed (that is, before the first successful
+/// queued stream item, including non-text and [`Item::Unknown`](crate::streaming::Item::Unknown)
+/// items, or terminal completion).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fallback {
     /// Ordered fallback model identifiers tried once each after the primary.

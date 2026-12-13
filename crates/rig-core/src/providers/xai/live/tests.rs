@@ -96,8 +96,8 @@ fn session_update_encodes_xai_wire_shape_and_asymmetric_formats() {
         assert_eq!(machine.input_format(), in_fmt);
         assert_eq!(machine.output_format(), out_fmt);
         let caps = machine.capabilities();
-        assert_eq!(caps.input_formats, vec![in_fmt]);
-        assert_eq!(caps.output_formats, vec![out_fmt]);
+        assert!(caps.input_formats.contains(&in_fmt));
+        assert!(caps.output_formats.contains(&out_fmt));
         assert!(machine.validate_setup().is_ok());
 
         let mut bench = Bench::open(machine);
@@ -131,6 +131,29 @@ fn session_update_encodes_xai_wire_shape_and_asymmetric_formats() {
 
 #[test]
 fn validation_rejects_bad_rates_extra_format_overrides_and_redacts_xai_keys() {
+    // The advertised formats are those validation accepts, each way.
+    let caps = new(base_setup()).capabilities();
+    assert_eq!(caps.input_formats, caps.output_formats);
+    assert_eq!(caps.input_formats.len(), 9);
+    for format in &caps.input_formats {
+        let input = new(base_setup()).with_audio_formats(*format, AudioFormat::PCM_24K);
+        let output = new(base_setup()).with_audio_formats(AudioFormat::PCM_24K, *format);
+        assert!(input.validate_setup().is_ok() && output.validate_setup().is_ok());
+    }
+    let openai = Realtime::new(base_setup()).capabilities();
+    assert_eq!(openai.input_formats, [AudioFormat::PCM_24K]);
+    assert_eq!(openai.output_formats, [AudioFormat::PCM_24K]);
+    for rate in [11_025, 96_000] {
+        let odd = AudioFormat::pcm16(NonZeroU32::new(rate).expect("non-zero"));
+        assert!(!caps.input_formats.contains(&odd));
+        assert!(
+            new(base_setup())
+                .with_audio_format(odd)
+                .validate_setup()
+                .is_err()
+        );
+    }
+
     let odd_rate = AudioFormat::pcm16(NonZeroU32::new(12_345).expect("non-zero"));
     let bad_xai = new(base_setup()).with_audio_format(odd_rate);
     assert!(bad_xai.validate_setup().is_err());
@@ -172,8 +195,8 @@ fn handles_g711_timing_cut_truncation_vad_to_manual_sync_and_language_hint() {
     let caps = machine.capabilities();
     assert_eq!(caps.cut, CutSupport::Provider);
     assert!(caps.language_in_place);
-    assert_eq!(caps.input_formats, vec![AudioFormat::PCM_16K]);
-    assert_eq!(caps.output_formats, vec![AudioFormat::G711Mu]);
+    assert_eq!(machine.input_format(), AudioFormat::PCM_16K);
+    assert_eq!(machine.output_format(), AudioFormat::G711Mu);
 
     let mut bench = Bench::open(machine);
     bench.read([json!({"type": "conversation.created"})]);
@@ -186,6 +209,8 @@ fn handles_g711_timing_cut_truncation_vad_to_manual_sync_and_language_hint() {
     assert!(ready_events.contains(&LiveEvent::Ready {
         session: Some("xai_sess_1".into()),
         model: "grok-voice-latest".into(),
+        input: None,
+        output: None,
     }));
 
     // Because server synced `turn_detection: null`, EndOfSpeech now commits + creates response.
@@ -240,14 +265,19 @@ fn handles_g711_timing_cut_truncation_vad_to_manual_sync_and_language_hint() {
         LiveEvent::Audio(chunk) => chunk.format == AudioFormat::G711Mu,
         _ => true,
     }));
-    assert!(told.contains(&LiveEvent::Said {
-        reply: 1,
-        text: "Hello ".into()
-    }));
-    assert!(told.contains(&LiveEvent::Said {
-        reply: 1,
-        text: "world.".into()
-    }));
+    let said: Vec<_> = told
+        .iter()
+        .filter_map(|ev| match ev {
+            LiveEvent::Said {
+                reply: 1,
+                text,
+                done: false,
+                ..
+            } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(said, ["Hello ", "world."]);
 
     // Cut at 150 ms truncates item i1 to 150 ms and cancels the in-flight response.
     let _ = bench.control(LiveControl::Cut {

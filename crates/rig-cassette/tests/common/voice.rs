@@ -90,6 +90,9 @@ pub fn setup_for_a_call(model: &str) -> LiveSetup {
     setup
 }
 
+// Reply (None for the person), item and content index, in first-seen order.
+type Part = (Option<u64>, Option<String>, Option<u64>);
+
 /// What the scenario gave.
 #[derive(Debug, Default)]
 pub struct Told {
@@ -97,6 +100,7 @@ pub struct Told {
     pub model: String,
     /// What the provider heard the person say.
     pub heard: String,
+    parts: Vec<(Part, String)>,
     /// Each reply by its number: how it ended, the bytes of audio emitted
     /// for it, and what it said.
     pub replies: Vec<(u64, Option<ReplyStatus>, usize, String)>,
@@ -134,6 +138,26 @@ impl Told {
             .iter()
             .position(|(number, ..)| *number == reply);
         &mut self.replies[at.expect("just pushed")]
+    }
+
+    /// A piece adds to its item's words; a whole transcript replaces them.
+    fn words(&mut self, key: Part, text: &str, done: bool) {
+        let reply = key.0;
+        match self.parts.iter_mut().find(|(at, _)| *at == key) {
+            Some((_, words)) if done => text.clone_into(words),
+            Some((_, words)) => words.push_str(text),
+            None => self.parts.push((key, text.to_owned())),
+        }
+        let transcript = self
+            .parts
+            .iter()
+            .filter(|(at, _)| at.0 == reply)
+            .map(|(_, words)| words.as_str())
+            .collect();
+        match reply {
+            Some(reply) => self.reply(reply).3 = transcript,
+            None => self.heard = transcript,
+        }
     }
 
     /// A chunk of `reply`'s audio was emitted.
@@ -235,7 +259,7 @@ where
                 assert!(asked.is_ok(), "a request was refused");
             };
             match event {
-                LiveEvent::Ready { session, model } => {
+                LiveEvent::Ready { session, model, .. } => {
                     (told.session, told.model) = (session, model);
                     microphone = frames("sea_story");
                     next_frame = Some(now + FRAME);
@@ -262,7 +286,7 @@ where
                         }
                     }
                 }
-                LiveEvent::PersonStarted => {
+                LiveEvent::PersonStarted { .. } => {
                     told.person_started += 1;
                     if barged && !std::mem::replace(&mut cut, true) {
                         ask(LiveControl::Cut {
@@ -291,8 +315,19 @@ where
                         ask(LiveControl::Close);
                     }
                 }
-                LiveEvent::Heard(text) => told.heard.push_str(&text),
-                LiveEvent::Said { reply, text } => told.reply(reply).3.push_str(&text),
+                LiveEvent::Heard {
+                    item,
+                    content_index,
+                    text,
+                    done,
+                } => told.words((None, item, content_index), &text, done),
+                LiveEvent::Said {
+                    reply,
+                    item,
+                    content_index,
+                    text,
+                    done,
+                } => told.words((Some(reply), item, content_index), &text, done),
                 LiveEvent::Truncated { played, reply } => {
                     (told.truncated, told.truncated_of) = (Some(played), Some(reply));
                 }
@@ -740,7 +775,7 @@ where
             };
             match event {
                 LiveEvent::Ready { .. } if attached => {}
-                LiveEvent::Ready { session, model } => {
+                LiveEvent::Ready { session, model, .. } => {
                     (told.session, told.model) = (session, model);
                     microphone = frames("sea_story");
                     next_frame = Some(now + FRAME);
@@ -792,7 +827,7 @@ where
                         }
                     }
                 }
-                LiveEvent::PersonStarted => {
+                LiveEvent::PersonStarted { .. } => {
                     told.person_started += 1;
                     if barged && !std::mem::replace(&mut cut, true) {
                         ask(LiveControl::Cut {
@@ -813,8 +848,19 @@ where
                         }
                     }
                 }
-                LiveEvent::Heard(text) => told.heard.push_str(&text),
-                LiveEvent::Said { reply, text } => told.reply(reply).3.push_str(&text),
+                LiveEvent::Heard {
+                    item,
+                    content_index,
+                    text,
+                    done,
+                } => told.words((None, item, content_index), &text, done),
+                LiveEvent::Said {
+                    reply,
+                    item,
+                    content_index,
+                    text,
+                    done,
+                } => told.words((Some(reply), item, content_index), &text, done),
                 LiveEvent::Truncated { played, reply } => {
                     (told.truncated, told.truncated_of) = (Some(played), Some(reply));
                 }
@@ -833,4 +879,24 @@ where
     }
     told.held = held(control.machine());
     told
+}
+
+#[test]
+fn a_late_final_replaces_only_its_own_reply_item_and_part() {
+    let mut told = Told::default();
+    let item = || Some("a".to_owned());
+    told.words((Some(1), item(), Some(0)), "he", false);
+    told.words((Some(1), item(), Some(0)), "lo", false);
+    told.words((Some(1), item(), Some(1)), "!", false);
+    told.words((Some(1), Some("b".into()), Some(0)), " Bye", false);
+    assert_eq!(told.reply(1).3, "helo! Bye");
+    told.reply(1).1 = Some(ReplyStatus::Completed);
+    told.words((Some(2), item(), Some(0)), "next", false);
+    for _ in 0..2 {
+        told.words((Some(1), item(), Some(0)), "hello", true);
+        assert_eq!(told.reply(1).3, "hello! Bye");
+    }
+    told.words((Some(1), item(), Some(1)), "", true);
+    assert_eq!(told.reply(1).3, "hello Bye");
+    assert_eq!(told.reply(2).3, "next");
 }

@@ -185,9 +185,14 @@ pub struct LiveCapabilities {
     /// provider's native control extension (for example,
     /// `RealtimeControl::SetLanguage`).
     pub language_in_place: bool,
-    /// Microphone input audio formats accepted by this machine.
+    /// The microphone formats this machine on its wire can be configured
+    /// with. Together with [`output_formats`](Self::output_formats) it does
+    /// not promise that every pair is valid. The format a session uses is
+    /// [`Voice::input_format`](super::Voice::input_format) or the app's own
+    /// track setup.
     pub input_formats: Vec<AudioFormat>,
-    /// Output audio formats emitted by this machine.
+    /// The reply audio formats this machine on its wire can be configured
+    /// with, on the same terms.
     pub output_formats: Vec<AudioFormat>,
     /// Protocol limits for application-side pre-flight checks.
     pub limits: LiveLimits,

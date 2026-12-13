@@ -58,9 +58,9 @@ use crate::live::{
     LiveChannel, LiveControl, LiveError, LiveEvent, LiveExtension, LiveInput, LiveLane, LiveLimits,
     LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket, LiveWire, Offer,
     RawFrame, Receipt, Receipts, Replies, ReplyBoundary, ReplyEndReason, ReplyStatus, SetupError,
-    SilenceLevel, TrackAt, TranscriptFilter, UtteranceTracker, Utterances, Voice, admit,
-    close_live_error, closed, contains_token, decode, encode_audio_frame, filter_fragment,
-    parse_object, send, send_mic_frame_until, send_typed, text,
+    SilenceLevel, TrackAt, TranscriptFilter, UtteranceTracker, Utterances, Voice, admitted, closed,
+    contains_token, decode, encode_audio_frame, filter_fragment, parse_object, send,
+    send_mic_frame_until, send_typed, text,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -632,10 +632,11 @@ impl<W: LiveWire> LiveMachine for GptLive<W> {
 
     fn capabilities(&self) -> LiveCapabilities {
         let (cut, input_formats, output_formats) = match W::AUDIO {
+            // The socket names one format for both directions.
             AudioRoute::Events => (
                 CutSupport::LocalOnly,
                 GptLive::SUPPORTED_INPUT_FORMATS.to_vec(),
-                vec![self.replies.format],
+                GptLive::SUPPORTED_INPUT_FORMATS.to_vec(),
             ),
             AudioRoute::Track => (
                 CutSupport::LocalOnly,
@@ -733,6 +734,8 @@ impl<W: LiveWire> Machine for GptLive<W> {
                         out.emit(LiveEvent::Ready {
                             session: None,
                             model: self.configured_model.clone(),
+                            input: None,
+                            output: None,
                         })?;
                     }
                     return Ok(ControlFlow::Continue(()));
@@ -753,7 +756,7 @@ impl<W: LiveWire> Machine for GptLive<W> {
             Input::Command(command) => return self.ask(now, command, out),
             Input::Closed(close) => {
                 self.flush_utterance_on_close(out)?;
-                let close_err = close_live_error(close.as_ref());
+                let close_err = LiveError::from_close(close.as_ref());
                 self.fail_all_pending_delegations(&close_err, out)?;
                 return closed(close, out);
             }
@@ -832,7 +835,12 @@ impl<W: LiveWire> Machine for GptLive<W> {
                     }
                     None => (None, self.configured_model.clone()),
                 };
-                out.emit(LiveEvent::Ready { session, model })?;
+                out.emit(LiveEvent::Ready {
+                    session,
+                    model,
+                    input: None,
+                    output: None,
+                })?;
             }
             "session.output_audio.delta" if W::AUDIO == AudioRoute::Events => {
                 self.hear(decode(event.delta.as_str())?, out)?;
@@ -878,7 +886,12 @@ impl<W: LiveWire> Machine for GptLive<W> {
                             .is_some_and(|reply| self.replies.is_cut(reply));
                     }
                 }
-                out.emit(LiveEvent::Heard(text))?;
+                out.emit(LiveEvent::Heard {
+                    item: None,
+                    content_index: None,
+                    text,
+                    done: false,
+                })?;
             }
             "session.output_transcript.delta" => {
                 let Some((text, _)) =
@@ -887,7 +900,13 @@ impl<W: LiveWire> Machine for GptLive<W> {
                     return Ok(ControlFlow::Continue(()));
                 };
                 let reply = self.speaking(self.heard, out)?;
-                out.emit(LiveEvent::Said { reply, text })?;
+                out.emit(LiveEvent::Said {
+                    reply,
+                    item: None,
+                    content_index: None,
+                    text,
+                    done: false,
+                })?;
             }
             "session.delegation.created" => {
                 let Some(delegation) = event.delegation.0 else {
@@ -1154,11 +1173,17 @@ impl<W: LiveWire> Machine for GptLive<W> {
                 out.emit(LiveEvent::Native(GptLiveEvent::Muted(false)))?;
             }
             "session.updated" => {
-                self.accept(&event, out, |k| {
-                    matches!(k, PendingKind::Update | PendingKind::Describe)
-                })?;
-                if let Some(snapshot) = event.session.and_then(decode_session_snapshot) {
-                    out.emit(LiveEvent::Native(GptLiveEvent::Described(snapshot)))?;
+                let command = self
+                    .accept(&event, out, |k| {
+                        matches!(k, PendingKind::Update | PendingKind::Describe)
+                    })?
+                    .map(|(command, _)| command);
+                let snapshot = event.session.and_then(decode_session_snapshot);
+                if command.is_some() || snapshot.is_some() {
+                    out.emit(LiveEvent::Native(GptLiveEvent::Described {
+                        command,
+                        snapshot,
+                    }))?;
                 }
             }
             "decision.item.created" | "session.decision_item.created" => {
@@ -1226,7 +1251,10 @@ impl<W: LiveWire> Machine for GptLive<W> {
                 };
                 self.fail_all_pending_delegations(&close_err, out)?;
                 if let Some(snapshot) = event.session.and_then(decode_session_snapshot) {
-                    out.emit(LiveEvent::Native(GptLiveEvent::Described(snapshot)))?;
+                    out.emit(LiveEvent::Native(GptLiveEvent::Described {
+                        command: None,
+                        snapshot: Some(snapshot),
+                    }))?;
                 }
                 // The provider sends no close frame: this side's close ends the link.
                 out.emit(LiveEvent::Ended(reason))?;
@@ -1737,16 +1765,7 @@ impl<W: LiveWire> GptLive<W> {
         input: LiveInput<GptLiveControl>,
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Turn {
-        if let Err(refused) = admit(W::AUDIO, self.ready, &input) {
-            match input {
-                LiveInput::Control(command, _) => {
-                    out.emit(LiveEvent::Refused {
-                        command,
-                        error: refused,
-                    })?;
-                }
-                LiveInput::Media(_) => out.emit(LiveEvent::Error(refused))?,
-            }
+        if !admitted(W::AUDIO, self.ready, &input, out)? {
             return Ok(ControlFlow::Continue(()));
         }
         match input {

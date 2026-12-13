@@ -205,11 +205,12 @@ where
         for (attached, event) in events.chain(placed) {
             let who = if attached { "sideband " } else { "" };
             match event {
-                LiveEvent::Ready { session, model } if attached => {
+                // A call's track has its own codec: no echo of a format is read here.
+                LiveEvent::Ready { session, model, .. } if attached => {
                     println!("sideband ready: {model} {}", session.unwrap_or_default());
                     next_frame = Some(now);
                 }
-                LiveEvent::Ready { session, model } => {
+                LiveEvent::Ready { session, model, .. } => {
                     println!("ready: {model} {}", session.unwrap_or_default());
                     if let Some(attach) = attach.take() {
                         sideband = attach(id.as_deref())?;
@@ -220,14 +221,18 @@ where
                 // The attached socket is told what the call is: say it once.
                 _ if attached
                     && !matches!(event, LiveEvent::ToolCall { .. } | LiveEvent::Error(_)) => {}
-                LiveEvent::Heard(text) => println!("heard: {text}"),
-                LiveEvent::Said { reply, text } => println!("reply {reply}: {text}"),
+                LiveEvent::Heard { text, done, .. } => {
+                    println!("heard{}: {text}", crate::mark(done))
+                }
+                LiveEvent::Said {
+                    reply, text, done, ..
+                } => println!("reply {reply}{}: {text}", crate::mark(done)),
                 LiveEvent::ReplyStarted { .. } => (spoke, quiet_since) = (false, None),
                 LiveEvent::Audio(chunk) => {
                     spoke = true;
                     sink.play(&chunk.data)?;
                 }
-                LiveEvent::PersonStarted => {
+                LiveEvent::PersonStarted { .. } => {
                     // The person speaks over a reply: what the edge and the speaker hold of it is not played.
                     sink.hush()?;
                     if speaker.command(now, Hush)?.is_break() {

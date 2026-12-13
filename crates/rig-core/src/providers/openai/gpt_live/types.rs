@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::completion::{Reasoning, ServiceTier, ToolDefinition, Verbosity};
 use crate::decision::{DecisionResponse, Question};
-use crate::live::{CommandId, LiveError, SetupError};
+use crate::live::{CommandId, LiveError, SetupError, VoiceId};
 use crate::message::{ImageDetail, ToolChoice};
 
 /// Minimum and validated backend output-token cap (`>= 16`).
@@ -280,7 +280,8 @@ pub enum Patch<T> {
 
 /// Mid-session patch sent via [`GptLiveControl::Update`].
 ///
-/// Updates the backend Responses delegation settings (and optional extra fields).
+/// Updates the backend Responses delegation settings, the voice's own
+/// instructions and voice, and optional extra fields.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionPatch {
     /// Backend instructions patch.
@@ -301,7 +302,13 @@ pub struct SessionPatch {
     pub reasoning_summary: Patch<String>,
     /// Backend verbosity patch.
     pub verbosity: Patch<Verbosity>,
-    /// Additional JSON object merged into the `session` update payload.
+    /// The voice's own instructions (`session.instructions`), or unchanged.
+    pub session_instructions: Option<String>,
+    /// The voice it speaks with (`session.audio.output.voice`), or
+    /// unchanged. A custom id must start with `voice_`.
+    pub voice: Option<VoiceId>,
+    /// Additional JSON object merged into the `session` update payload. It
+    /// may not set or replace a field the typed fields above set.
     pub extra: Option<Value>,
 }
 
@@ -389,6 +396,9 @@ pub struct SessionSnapshot {
     pub model: Option<String>,
     /// Resolved session instructions, when reported.
     pub instructions: Option<String>,
+    /// The voice reported at `audio.output.voice`, as a name or an object
+    /// with an `id`. The `audio` object stays in [`extra`](Self::extra).
+    pub voice: Option<VoiceId>,
     /// Provider session status string (for example `"active"` or `"closed"`).
     pub status: Option<String>,
     /// Whether input audio is currently muted, when reported.
@@ -483,9 +493,18 @@ pub enum GptLiveEvent {
     },
     /// Input audio mute state changed after [`GptLiveControl::Mute`].
     Muted(bool),
-    /// Resolved session configuration snapshot (from [`GptLiveControl::Describe`],
-    /// [`GptLiveControl::Update`], or a final close receipt).
-    Described(SessionSnapshot),
+    /// A session configuration report confirms only the settings it includes.
+    /// The machine emits this event only when at least one of `command` and
+    /// `snapshot` is `Some`.
+    Described {
+        /// The [`GptLiveControl::Update`] or [`GptLiveControl::Describe`]
+        /// the report answers, after its [`LiveEvent::Accepted`](crate::live::LiveEvent::Accepted).
+        /// `None` for an unsolicited report or a final close receipt.
+        command: Option<CommandId>,
+        /// The session as reported, or `None` where a correlated report
+        /// held no session object.
+        snapshot: Option<SessionSnapshot>,
+    },
     /// A Responses backend event received inside a live session
     /// (`response.event`).
     Backend {

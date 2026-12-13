@@ -126,7 +126,10 @@ async fn default_close_wait_emits_final_described_before_ended() -> Result<()> {
         .position(|ev| {
             matches!(
                 ev,
-                LiveEvent::Native(GptLiveEvent::Described(snap))
+                LiveEvent::Native(GptLiveEvent::Described {
+                    command: None,
+                    snapshot: Some(snap),
+                })
                     if snap.id.as_deref() == Some("live_close_1")
                         && snap.status.as_deref() == Some("closed")
                         && snap.extra.get("final_turns") == Some(&json!(2))

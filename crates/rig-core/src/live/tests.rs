@@ -567,7 +567,9 @@ fn declared_capabilities_match_live_machines() {
     assert!(gpt_caps.history_at_start);
     assert_eq!(gpt_caps.cut, CutSupport::LocalOnly);
     assert!(!gpt_caps.language_in_place);
-    assert_eq!(gpt_caps.output_formats, vec![AudioFormat::PCM_24K]);
+    // The socket names one format both ways: either list is its choices.
+    assert_eq!(gpt_caps.output_formats, GptLive::SUPPORTED_INPUT_FORMATS);
+    assert_eq!(gpt_caps.input_formats, gpt_caps.output_formats);
     assert_eq!(gpt_caps.limits.max_instruction_tokens, Some(16_384));
     assert_eq!(gpt_caps.limits.max_append_tokens, Some(500));
     assert_eq!(

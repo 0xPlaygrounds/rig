@@ -186,7 +186,7 @@ fn extra_cannot_replace_an_ancestor_of_a_typed_field() {
 fn surviving_an_append_error_does_not_make_it_a_size_refusal() {
     use super::super::{GptLive, GptLiveControl};
     use crate::live::tests::Bench;
-    use crate::live::{ErrorClass, ErrorPolicy, LiveEvent};
+    use crate::live::{ErrorClass, ErrorMatch, ErrorPolicy, LiveEvent};
 
     let append_refused = |policy: Option<ErrorPolicy>, code: &str, message: &str| {
         let machine = GptLive::new(LiveSetup {
@@ -222,7 +222,6 @@ fn surviving_an_append_error_does_not_make_it_a_size_refusal() {
     };
     let invalid = "invalid_value";
     for message in [
-        "invalid token",
         "invalid token format",
         "bad length",
         "minimum length",
@@ -230,7 +229,6 @@ fn surviving_an_append_error_does_not_make_it_a_size_refusal() {
         "rate limit of 500 requests",
         "Rate limit exceeded: maximum of 500 tokens per minute",
         "Rate limit exceeded: token limit reached",
-        "token limit per minute",
         "minimum length limit is 10 characters",
         "token limited",
         "not a max_length_field",
@@ -255,10 +253,25 @@ fn surviving_an_append_error_does_not_make_it_a_size_refusal() {
             (false, provider(message, ErrorClass::Survivable))
         );
     }
-    assert_eq!(
-        append_refused(Some(ErrorPolicy::strict()), invalid, "too long"),
-        (true, provider("too long", ErrorClass::EndsSession))
-    );
+    for (message, size) in [
+        ("too long: got 620 tokens, limit is 500", true),
+        ("token limit per minute", false),
+        ("invalid token", false),
+    ] {
+        assert_eq!(
+            append_refused(Some(ErrorPolicy::strict()), invalid, message),
+            (true, provider(message, ErrorClass::EndsSession))
+        );
+        let custom = ErrorPolicy::strict().allow(ErrorMatch::code(invalid));
+        for policy in [None, Some(custom)] {
+            let expected = if size {
+                LiveError::TooLong { limit: Some(500) }
+            } else {
+                provider(message, ErrorClass::Survivable)
+            };
+            assert_eq!(append_refused(policy, invalid, message), (false, expected));
+        }
+    }
     for code in ["context_length_exceeded", "string_above_max_length"] {
         assert_eq!(
             append_refused(None, code, "rejected"),

@@ -270,6 +270,10 @@ struct TapState {
     notes: Vec<(&'static str, serde_json::Value)>,
 }
 
+/// Position of one reliable frame in this session's main lane.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MainHandoff(u64);
+
 /// What a step writes: its events for the owner, in order, and what it
 /// sends, per lane.
 pub struct Tx<P: Protocol, E> {
@@ -353,6 +357,24 @@ impl<P: Protocol, E> Tx<P, E> {
     /// the machine handles does not.
     pub fn send(&mut self, lane: P::Lane, frame: P::Up) -> Result<(), ProviderError> {
         self.lanes.send(lane, frame, None)
+    }
+
+    /// Queue one reliable main frame and return its hand-over position.
+    /// An exhausted counter returns `None` without queueing the frame.
+    pub(crate) fn send_main_tracked(
+        &mut self,
+        frame: P::Up,
+    ) -> Result<Option<MainHandoff>, ProviderError> {
+        let Some(position) = self.lanes.next_reliable_main() else {
+            return Ok(None);
+        };
+        self.send(P::Lane::MAIN, frame)?;
+        Ok(Some(MainHandoff(position)))
+    }
+
+    /// Whether this session's edge took the frame, not whether the peer read it.
+    pub(crate) fn handed_over(&self, frame: MainHandoff) -> bool {
+        self.lanes.stats.reliable_main_taken >= frame.0
     }
 
     /// As [`Self::send`], but the frame is dropped, and counted, if the edge
