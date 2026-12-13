@@ -98,7 +98,7 @@ impl fmt::Display for ActivityStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Idle => f.write_str("idle"),
-            Self::Thinking => f.write_str("thinking"),
+            Self::Thinking => f.write_str("waiting for model"),
             Self::Writing => f.write_str("writing"),
             Self::RunningTools => f.write_str("running tools"),
             Self::Busy(what) => f.write_str(what),
@@ -257,7 +257,7 @@ const CLOCK_AFTER: u64 = 5;
 
 /// Each agent's status, in its status line: green when idle, yellow at
 /// work, after the [`animation`]'s bars when it runs, red waiting to retry. Work that has lasted
-/// [`CLOCK_AFTER`] seconds shows how long, such as `thinking… 1m12s`, so a
+/// [`CLOCK_AFTER`] seconds shows how long, such as `waiting for model… 1m12s`, so a
 /// silent model does not look frozen.
 #[cfg(feature = "tui")]
 fn show_status(

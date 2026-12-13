@@ -1,4 +1,4 @@
-//! The basic slash commands ([`BasicCommandsPlugin`]): `/help` and `/quit`.
+//! The basic slash commands ([`BasicCommandsPlugin`]): `/help`, `/assignment` and `/quit`.
 //!
 //! Every module holds one group of rig's plugins, each named in
 //! `settings.toml` by the path of the module that defines it, its only
@@ -22,6 +22,7 @@ pub mod activity;
 pub mod agent_picker;
 pub mod agents_md;
 pub mod approval;
+mod assignment;
 pub mod budget;
 pub mod coding_tools;
 pub mod compaction;
@@ -41,12 +42,13 @@ pub mod subagents;
 pub mod telemetry;
 pub mod welcome;
 
-/// Registers `/help` and `/quit`.
+/// Registers `/help`, `/assignment` and `/quit`.
 #[derive(Default)]
 pub struct BasicCommandsPlugin;
 
 impl Plugin for BasicCommandsPlugin {
     fn build(&self, app: &mut App) {
+        assignment::add(app);
         app.add_command("help", "List the commands", help)
             .add_command("quit", "Quit; the session stays for /resume", quit);
     }

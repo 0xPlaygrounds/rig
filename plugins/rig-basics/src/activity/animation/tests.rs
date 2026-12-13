@@ -54,7 +54,10 @@ fn a_working_agents_status_waves_while_the_loop_stays_awake() {
     let (second, awake) = step(&mut app, agent, STEP);
     assert_eq!(awake, 1, "one KeepAwake, not one a step");
     assert_ne!(first, second, "the wave moves a step");
-    let label = |text: &Option<String>| text.as_deref().is_some_and(|t| t.ends_with(" thinking…"));
+    let label = |text: &Option<String>| {
+        text.as_deref()
+            .is_some_and(|t| t.ends_with(" waiting for model…"))
+    };
     assert!(label(&first) && label(&second), "{first:?} {second:?}");
 
     // A question stops it; work after the answer starts it again.
@@ -79,7 +82,11 @@ fn with_animate_off_the_wave_is_still_and_the_loop_sleeps() {
     assert_eq!(first, second);
     assert_eq!(awake, 0);
     // Still a wave, before the label.
-    assert!(first.is_some_and(|text| text.ends_with(" thinking…") && text != "thinking…"));
+    assert!(
+        first.is_some_and(
+            |text| text.ends_with(" waiting for model…") && text != "waiting for model…"
+        )
+    );
 }
 
 /// A run whose front is not the terminal view, such as `rig -p`, keeps

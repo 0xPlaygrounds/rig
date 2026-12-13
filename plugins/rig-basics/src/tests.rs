@@ -42,6 +42,57 @@ macro_rules! workspace_stubs {
 }
 pub(crate) use workspace_stubs;
 
+/// Saving a brief starts no work. Restore its latest value, not each earlier version.
+#[test]
+fn an_assignment_survives_restart_until_explicitly_cleared() {
+    use rig_harness_test_support::{MemoryStore, app_on, first_agent};
+    let store = MemoryStore::default();
+    let start = || {
+        let (mut app, wakes) = app_on(&store);
+        app.add_plugins((AgentPlugin, SessionLogPlugin, BasicCommandsPlugin));
+        app.finish();
+        app.update();
+        (app, wakes)
+    };
+    let briefs = |world: &mut World| {
+        world
+            .query::<(&SectionOf, &PromptSection)>()
+            .iter(world)
+            .filter(|(_, section)| section.tag == "assignment" && !section.text.is_empty())
+            .map(|(of, section)| (of.0, section.text.clone()))
+            .collect::<Vec<_>>()
+    };
+    let (mut app, _wakes) = start();
+    let agent = spawn_root(app.world_mut(), ()).id();
+    for text in ["assignment set old", "assignment set verify offline"] {
+        app.world_mut()
+            .trigger(RunCommand::new(agent, text.to_owned()));
+        app.update();
+    }
+    assert!(app.world().get::<ActiveTurn>(agent).is_none());
+    let recorded = briefs(app.world_mut());
+    assert!(
+        matches!(recorded.as_slice(), [(id, text)] if *id == agent && text.ends_with("verify offline"))
+    );
+    drop(app);
+    let (mut app, _wakes) = start();
+    let restored = first_agent(app.world_mut());
+    assert!(restored.is_some());
+    let Some(agent) = restored else { return };
+    let restored = briefs(app.world_mut());
+    assert!(
+        matches!(restored.as_slice(), [(id, text)] if *id == agent && text.ends_with("verify offline"))
+    );
+    app.world_mut()
+        .trigger(RunCommand::new(agent, "assignment clear".to_owned()));
+    app.update();
+    assert!(briefs(app.world_mut()).is_empty());
+    drop(app);
+    let (mut app, _wakes) = start();
+    assert!(first_agent(app.world_mut()).is_some());
+    assert!(briefs(app.world_mut()).is_empty());
+}
+
 #[test]
 fn retry_is_an_unknown_command() {
     let mut app = App::new();
@@ -77,13 +128,12 @@ fn every_help_starts_two_columns_after_the_widest_name() {
         .iter()
         .flat_map(|text| text.lines())
         .map(|line| {
-            ["Cloak", "Diagnose", "Wide", "List the commands", "Quit"]
-                .iter()
-                .find_map(|help| line.get(..line.find(help)?))
-                .map(unicode_width::UnicodeWidthStr::width)
+            let (_, help) = line.split_once(' ')?;
+            let start = line.len() - help.trim_start().len();
+            line.get(..start).map(unicode_width::UnicodeWidthStr::width)
         })
         .collect();
-    assert_eq!(columns.len(), 5, "{text:?}");
+    assert_eq!(columns.len(), 6, "{text:?}");
     assert!(
         columns
             .iter()

@@ -199,8 +199,8 @@ on the same session. `rig update` in a shell works without it.";
                 Some("/plugins itself"),
                 "/plugins: every plugin, on and off, to turn on and off; leaving with changes \
 asks whether to rebuild the agent now or at the next start.";
-            on rig_basics::BasicCommandsPlugin, "rig-basics", "Help and quit", [], None,
-                "/help and /quit.";
+            on rig_basics::BasicCommandsPlugin, "rig-basics", "Basic commands", [], None,
+                "/help, /assignment for a saved brief, and /quit.";
             on rig_basics::welcome::WelcomePlugin, "rig-basics", "Welcome", [], None,
                 "The welcome at the top of the transcript: rig's mark, its version, the model and \
 the project's directory. Never sent to the model.";

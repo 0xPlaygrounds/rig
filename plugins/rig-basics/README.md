@@ -5,7 +5,7 @@ the services only some plugins add. One crate, one module per area, all on
 rig-harness's public API. Each plugin is its own name in `[plugins]` of
 `settings.toml`, so each can be turned off alone.
 
-- the root: `BasicCommandsPlugin` (`/help`, `/quit`);
+- the root: `BasicCommandsPlugin` (`/help`, `/assignment`, `/quit`);
 - `prompt`: rig's fixed system prompt for an agent without one
   (`DefaultPromptPlugin`, `DEFAULT_SYSTEM_PROMPT`);
 - `agents_md`: the project's and the user's `AGENTS.md` files in the system
@@ -29,8 +29,9 @@ rig-harness's public API. Each plugin is its own name in `[plugins]` of
 - `telemetry`: what model calls cost and `/usage` (`usage::UsagePlugin`),
   the effect log (`effect_log::EffectLogPlugin`), and warnings and errors
   as data (`diagnostics::DiagnosticsPlugin`);
-- `activity`: what the agent is doing, in the status line: writing,
-  running tools or the question it waits on (`ActivityPlugin`), and the
+- `activity`: what the agent is doing, in the status line: waiting for
+  model output, writing, running tools or waiting for the user to answer
+  a question (`ActivityPlugin`), and the
   working animation, the bars before its status and the welcome mark's
   pulse (`animation::WorkingAnimationPlugin`);
 - `coding_tools`: the `read`, `edit`, `write` and `shell` tools (`ReadTool`,
@@ -76,6 +77,20 @@ tool its parent keeps but the run leaves out is given, and cannot be called
 in that run.
 The kernel keeps every agent within the run's tools (`rig_ecs::agent::RunTools`)
 before anything is admitted, as it keeps each within its parents.
+
+`/assignment set <text>` pins a brief to the current agent, for example
+`/assignment set Port the importer, keep CSV compatibility, verify offline`.
+Use up to 2048 characters or point to a longer file. The brief is saved in
+plain text with the agent, separate from the conversation summary. It is
+included in that agent's system prompt until replaced or cleared. Changing
+it can invalidate a cached prompt or a warm bridge session. Keep progress
+in the conversation or a project note, not in frequent changes to the brief.
+
+`/assignment` shows it. `/assignment check` asks the agent to check results
+and finish outstanding authorized work in one normal turn. Esc stops it.
+No check starts automatically, including on resume. `/assignment clear`
+removes the brief from future prompts, not from earlier logs. Only show is
+available during a turn. Use ordinary steering for corrections in flight.
 
 A turn's request asks for its own output limit, else the model's, fitted to
 the room its input leaves in the window, as pi asks; compaction keeps

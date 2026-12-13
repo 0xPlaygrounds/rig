@@ -173,11 +173,17 @@ fn the_status_line_shows_how_long_a_step_has_lasted() {
         item.map(|item| item.text.clone())
     };
     // A short step shows no clock, so it does not flicker.
-    assert_eq!(shown(&mut app, 0).as_deref(), Some("thinking…"));
-    assert_eq!(shown(&mut app, 4).as_deref(), Some("thinking…"));
-    assert_eq!(shown(&mut app, 1).as_deref(), Some("thinking… 5s"));
-    assert_eq!(shown(&mut app, 7).as_deref(), Some("thinking… 12s"));
-    assert_eq!(shown(&mut app, 65).as_deref(), Some("thinking… 1m17s"));
+    assert_eq!(shown(&mut app, 0).as_deref(), Some("waiting for model…"));
+    assert_eq!(shown(&mut app, 4).as_deref(), Some("waiting for model…"));
+    assert_eq!(shown(&mut app, 1).as_deref(), Some("waiting for model… 5s"));
+    assert_eq!(
+        shown(&mut app, 7).as_deref(),
+        Some("waiting for model… 12s")
+    );
+    assert_eq!(
+        shown(&mut app, 65).as_deref(),
+        Some("waiting for model… 1m17s")
+    );
 
     // The clock counts from when the status changed.
     let answer = Partial {
