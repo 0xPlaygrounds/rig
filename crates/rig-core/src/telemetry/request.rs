@@ -59,13 +59,8 @@ pub(crate) struct ProviderRequestSpan {
 }
 
 impl ProviderRequestSpan {
-    /// Open a new `provider_request` span for one physical attempt.
-    pub(crate) fn open(
-        provider: &str,
-        model: &str,
-        attempt: u32,
-        request: &RequestTelemetry,
-    ) -> Self {
+    /// Open the send span. Record `attempt` only once the transport has been called.
+    pub(crate) fn open(provider: &str, model: &str, request: &RequestTelemetry) -> Self {
         let operation = if request.operation.is_empty() {
             "request"
         } else {
@@ -77,7 +72,7 @@ impl ProviderRequestSpan {
             provider = provider,
             operation = operation,
             model = model,
-            attempt = attempt,
+            attempt = tracing::field::Empty,
             requested_tier = tracing::field::Empty,
             served_tier = tracing::field::Empty,
             question_count = tracing::field::Empty,
