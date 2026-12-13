@@ -201,13 +201,19 @@ impl UtteranceTracker {
     /// Exact session-time deadline for closing the open utterance (`Quiet` or
     /// `Deadline`), or `None` when no close timer is armed.
     pub(crate) fn next_deadline(&self) -> Option<Duration> {
-        let end_at = self.ended_at_session?;
-        let quiet_base = self
-            .last_fragment_session
-            .map_or(end_at, |last| end_at.max(last));
-        let quiet_due = quiet_base.saturating_add(self.config.quiet);
-        let hard_due = end_at.saturating_add(self.config.deadline_after_end);
-        Some(quiet_due.min(hard_due))
+        self.next_close().map(|(at, _)| at)
+    }
+
+    fn next_close(&self) -> Option<(Duration, UtteranceClose)> {
+        let end = self.ended_at_session?;
+        let last = self.last_fragment_session.unwrap_or(end);
+        let quiet = end.max(last).saturating_add(self.config.quiet);
+        let hard = end.saturating_add(self.config.deadline_after_end);
+        Some(if hard <= quiet {
+            (hard, UtteranceClose::Deadline)
+        } else {
+            (quiet, UtteranceClose::Quiet)
+        })
     }
 
     /// Apply a caller [`Activity`] mark at session time `now` and input track
@@ -321,22 +327,8 @@ impl UtteranceTracker {
     /// Advance deadlines at session time `now`, emitting a closed utterance if
     /// `Quiet` or `Deadline` has been reached.
     pub(crate) fn on_tick(&mut self, now: Duration) -> Option<(String, UtteranceClose)> {
-        let end_at = self.ended_at_session?;
-        let quiet_base = self
-            .last_fragment_session
-            .map_or(end_at, |last| end_at.max(last));
-        let quiet_due = quiet_base.saturating_add(self.config.quiet);
-        let hard_due = end_at.saturating_add(self.config.deadline_after_end);
-        if now >= hard_due && hard_due <= quiet_due {
-            return self.finish(UtteranceClose::Deadline);
-        }
-        if now >= quiet_due {
-            return self.finish(UtteranceClose::Quiet);
-        }
-        if now >= hard_due {
-            return self.finish(UtteranceClose::Deadline);
-        }
-        None
+        let (_, why) = self.next_close().filter(|(at, _)| now >= *at)?;
+        self.finish(why)
     }
 
     /// Close any open utterance when a substantive assistant reply starts.

@@ -483,123 +483,61 @@ impl LanguageTag {
 }
 
 fn is_valid_bcp47(raw: &str) -> bool {
-    if raw.is_empty() || raw.len() > 35 || raw.starts_with('-') || raw.ends_with('-') {
+    if raw.len() > 35 {
         return false;
     }
-    let parts: Vec<&str> = raw.split('-').collect();
-    if parts.iter().any(|p| p.is_empty() || !p.is_ascii()) {
+    let mut parts = raw.split('-');
+    // Every subtag, including private use, shares this alphabet and size bound.
+    if parts
+        .clone()
+        .any(|s| !(1..=8).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
         return false;
     }
-    let is_alpha = |s: &str| s.bytes().all(|b| b.is_ascii_alphabetic());
-    let is_alnum = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric());
-    let is_digit = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-
-    let Some((&first, mut rest)) = parts.split_first() else {
+    let Some(language) = parts.next() else {
         return false;
     };
-
-    // Private-use tag: `x` followed by 1+ subtags of 1..=8 alnum.
-    if first.eq_ignore_ascii_case("x") {
-        return !rest.is_empty()
-            && rest
-                .iter()
-                .all(|s| (1..=8).contains(&s.len()) && is_alnum(s));
+    if language.eq_ignore_ascii_case("x") {
+        return parts.next().is_some();
     }
-
-    // Primary language subtag: 2..=3 alpha (ISO 639) or 4..=8 alpha.
-    if !(2..=8).contains(&first.len()) || !is_alpha(first) {
+    let alpha = |s: &str| s.bytes().all(|b| b.is_ascii_alphabetic());
+    if language.len() < 2 || !alpha(language) {
         return false;
     }
 
-    // Optional extlang: up to 3 subtags of 3 alpha (only when primary is 2..=3).
-    if (2..=3).contains(&first.len()) {
-        let mut extlangs = 0usize;
-        while extlangs < 3
-            && let Some(&sub) = rest.first()
-            && sub.len() == 3
-            && is_alpha(sub)
-        {
-            extlangs = extlangs.saturating_add(1);
-            rest = rest.get(1..).unwrap_or_default();
+    let mut rest = parts.peekable();
+    if language.len() <= 3 {
+        for _ in 0..3 {
+            if rest.next_if(|s| s.len() == 3 && alpha(s)).is_none() {
+                break;
+            }
         }
     }
+    // Script and region each occur at most once, in that order.
+    rest.next_if(|s| s.len() == 4 && alpha(s));
+    rest.next_if(|s| {
+        (s.len() == 2 && alpha(s)) || (s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
+    });
+    let variant = |s: &&str| {
+        s.len() >= 5 || (s.len() == 4 && s.as_bytes().first().is_some_and(u8::is_ascii_digit))
+    };
+    while rest.next_if(variant).is_some() {}
 
-    // Optional script: 4 alpha.
-    if let Some(&sub) = rest.first()
-        && sub.len() == 4
-        && is_alpha(sub)
-    {
-        rest = rest.get(1..).unwrap_or_default();
-    }
-
-    // Optional region: 2 alpha or 3 digits.
-    if let Some(&sub) = rest.first()
-        && ((sub.len() == 2 && is_alpha(sub)) || (sub.len() == 3 && is_digit(sub)))
-    {
-        rest = rest.get(1..).unwrap_or_default();
-    }
-
-    // Optional variants: 5..=8 alnum, or 4 chars starting with digit + 3 alnum.
-    while let Some(&sub) = rest.first() {
-        let is_variant = ((5..=8).contains(&sub.len()) && is_alnum(sub))
-            || (sub.len() == 4
-                && sub.as_bytes().first().is_some_and(u8::is_ascii_digit)
-                && is_alnum(sub));
-        if is_variant {
-            rest = rest.get(1..).unwrap_or_default();
-        } else {
-            break;
+    let extension_part = |s: &&str| s.len() >= 2;
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(singleton) = rest.next() {
+        let [key] = singleton.as_bytes() else {
+            return false;
+        };
+        if key.eq_ignore_ascii_case(&b'x') {
+            return rest.next().is_some();
         }
-    }
-
-    // Optional extensions: singleton (1 alnum, != 'x') + 1+ subtags of 2..=8 alnum.
-    let mut seen_singletons = [false; 128];
-    while let Some(&singleton) = rest.first() {
-        if singleton.len() != 1 || singleton.eq_ignore_ascii_case("x") || !is_alnum(singleton) {
-            break;
-        }
-        let key = usize::from(
-            singleton
-                .as_bytes()
-                .first()
-                .copied()
-                .unwrap_or(0)
-                .to_ascii_lowercase(),
-        );
-        if seen_singletons.get(key).copied().unwrap_or(true) {
+        if !seen.insert(key.to_ascii_lowercase()) || rest.next_if(extension_part).is_none() {
             return false;
         }
-        if let Some(slot) = seen_singletons.get_mut(key) {
-            *slot = true;
-        }
-        rest = rest.get(1..).unwrap_or_default();
-        let mut ext_count = 0usize;
-        while let Some(&sub) = rest.first()
-            && (2..=8).contains(&sub.len())
-            && is_alnum(sub)
-        {
-            ext_count = ext_count.saturating_add(1);
-            rest = rest.get(1..).unwrap_or_default();
-        }
-        if ext_count == 0 {
-            return false;
-        }
+        while rest.next_if(extension_part).is_some() {}
     }
-
-    // Optional trailing private-use: `x` + 1+ subtags of 1..=8 alnum.
-    if let Some(&sub) = rest.first()
-        && sub.eq_ignore_ascii_case("x")
-    {
-        rest = rest.get(1..).unwrap_or_default();
-        if rest.is_empty() {
-            return false;
-        }
-        return rest
-            .iter()
-            .all(|s| (1..=8).contains(&s.len()) && is_alnum(s));
-    }
-
-    rest.is_empty()
+    true
 }
 
 impl AsRef<str> for LanguageTag {

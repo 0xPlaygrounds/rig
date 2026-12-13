@@ -389,7 +389,7 @@ impl<Up, Down> Folded<Up, Down> {
             up: Box::pin(up),
             down: Box::pin(down),
             side: fold::Up::Open { unflushed: false },
-            read: fold::Down::OPEN,
+            read: fold::Down::Open,
         }
     }
 
@@ -481,24 +481,17 @@ impl<Up, Down> Folded<Up, Down> {
         // end. Frames read meanwhile are discarded; a read error is the close's.
         // A peer that never stops sending must not keep this poll: the caller's bound is
         // checked between polls.
-        let (read, mut drain) = self.read.drain();
-        self.read = read;
-        loop {
-            match drain {
-                fold::Drain::Settled => return Poll::Ready(Ok(())),
-                fold::Drain::Yield => {
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
-                fold::Drain::Poll => {}
+        let Some(reads) = self.read.drain() else {
+            return Poll::Ready(Ok(()));
+        };
+        for _ in reads {
+            match ready!(self.next::<D, L>(cx))? {
+                Recv::Closed(_) => return Poll::Ready(Ok(())),
+                Recv::Frame(..) | Recv::Datagram(_) | Recv::Lane(..) | Recv::Pong(_) => {}
             }
-            (self.read, drain) = match ready!(self.next::<D, L>(cx))? {
-                Recv::Closed(_) => self.read.drain(),
-                Recv::Frame(..) | Recv::Datagram(_) | Recv::Lane(..) | Recv::Pong(_) => {
-                    self.read.discarded()
-                }
-            };
         }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 
