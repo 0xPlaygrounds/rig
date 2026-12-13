@@ -194,3 +194,28 @@ async fn realtime_updates_transcription_language_in_place_and_receives_receipt()
     ensure!(LanguageTag::new("es-419").is_ok());
     Ok(())
 }
+
+#[test]
+fn language_tag_syntax_boundaries() {
+    for tag in [
+        "zh-aaa-bbb-ccc-Hans-419-1abc",
+        "en-abcde-abcde-0-ab-X-a-a",
+        "X-12345678-12345678-12345678-123456",
+    ] {
+        assert!(
+            LanguageTag::new(tag).is_ok_and(|t| t.as_str() == tag),
+            "{tag}"
+        );
+    }
+    for tag in [
+        "zh-aaa-bbb-ccc-ddd",
+        "abcd-aaa",
+        "en-a-ab-A-cd",
+        "en-a-x-ab",
+        "en-x",
+        "x-a-ø",
+        "X-12345678-12345678-12345678-1234567",
+    ] {
+        assert!(LanguageTag::new(tag).is_err(), "{tag}");
+    }
+}

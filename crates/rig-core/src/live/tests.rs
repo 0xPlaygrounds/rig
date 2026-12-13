@@ -227,6 +227,27 @@ fn call(replies: &mut Replies, reply: u64, id: &str, name: &str) -> Option<bool>
 }
 
 #[test]
+fn utterance_deadline_wins_a_tie_before_the_next_caption() {
+    let due = Duration::from_secs(1);
+    let mut tracker = UtteranceTracker::new(Utterances {
+        quiet: due,
+        deadline_after_end: due,
+        admission: CaptionAdmission::Heard { after_end: due },
+        ..Utterances::default()
+    });
+    let start = TrackAt(Duration::ZERO);
+    tracker.on_activity(Duration::ZERO, start, Activity::Ended);
+    tracker.on_caption(Duration::ZERO, start, "first");
+    assert_eq!(tracker.next_deadline(), Some(due));
+    let next = tracker.on_caption(due, TrackAt(due), "second");
+    assert_eq!(
+        next.closed_before,
+        Some(("first".into(), UtteranceClose::Deadline))
+    );
+    assert_eq!(tracker.next_deadline(), Some(due + due));
+}
+
+#[test]
 fn audio_is_placed_in_its_own_reply_and_a_cut_reply_is_held_back() {
     let mut replies = Replies::new(AudioFormat::PCM_24K);
     let first = replies.named("a").expect("room");
