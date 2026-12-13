@@ -978,6 +978,12 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         raw.filter(|idle| *idle <= LONGEST_TIMER)
     }
 
+    fn expired(&self) -> Option<ProviderError> {
+        let deadline = self.total_deadline_at?;
+        let total = self.plan.effective_deadline()?;
+        (self.clock.0.now() >= deadline).then_some(ProviderError::TimedOut(total))
+    }
+
     fn build_attempt(&mut self, now: Duration) -> Result<ActiveAttempt<W>, ProviderError> {
         let model_name = self.current_model_name();
 
@@ -1043,8 +1049,6 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         };
 
         let attempt_num = self.next_attempt;
-        self.next_attempt = self.next_attempt.saturating_add(1);
-
         let mut extensions = self.base_extensions.clone();
         extensions.insert(AttemptMeta {
             call: self.call_id,
@@ -1054,20 +1058,25 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
             extensions.insert(MaxResponseBytes(limit));
         }
 
-        let telemetry = ProviderRequestSpan::open(
-            &self.provider,
-            &model_name,
-            attempt_num,
-            &self.request_telemetry,
-        );
+        if let Some(timeout) = self.expired() {
+            return Err(timeout);
+        }
+        let telemetry =
+            ProviderRequestSpan::open(&self.provider, &model_name, &self.request_telemetry);
         let exchange = Exchange {
             mode: self.mode,
             extensions,
         };
         let opening = {
             let _entered = telemetry.span().enter();
+            // Even entering the span can run synchronous subscriber code.
+            if let Some(timeout) = self.expired() {
+                return Err(timeout);
+            }
             self.transport.send(payload, exchange)
         };
+        self.next_attempt = attempt_num.saturating_add(1);
+        telemetry.span().record("attempt", attempt_num);
         let wire_for_make = wire;
         let make: MakeCodec<W> = Box::new(move |whole: bool| {
             (
@@ -1462,7 +1471,7 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
 
                     // 2. Launch hedge if due (and primary hasn't committed yet).
                     if hedge.is_none()
-                        && primary.is_some()
+                        && let Some(live) = primary.as_mut()
                         && let Some(due) = hedge_due
                     {
                         const MAX_REARMS_PER_POLL: usize = 4;
@@ -1495,7 +1504,17 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
                             let now = self.clock.0.now();
                             match self.build_attempt(now) {
                                 Ok(h) => hedge = Some(h),
-                                Err(err) => last_error = Some(err),
+                                Err(err) => {
+                                    // Only total expiry ends the still-live primary.
+                                    if let Some(timeout) = self.expired() {
+                                        let now = self.clock.0.now();
+                                        live.finish_err(now, &timeout);
+                                        // End the opening before fail_all wakes a permit waiter.
+                                        drop(primary);
+                                        return self.fail_all(now, timeout);
+                                    }
+                                    last_error = Some(err);
+                                }
                             }
                         }
                     }

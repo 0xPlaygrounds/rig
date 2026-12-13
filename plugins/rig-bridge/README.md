@@ -136,8 +136,9 @@ said since:
 This is done only where rig's history is what the program had when it last
 ended a turn or was stopped, under the same model and system prompt. A saved
 session is found by that history, whichever conversation left it. In every
-other case the new process is given the whole conversation so far written out
-as text. Those cases are `/compact`, a history that was edited, another model
+other case the new process is given the conversation so far as a transcript.
+Images in the unanswered tool batch and the latest user messages are sent
+as images when available. Older images appear as text placeholders. Those cases are `/compact`, a history that was edited, another model
 or system prompt, a process that ended in the middle of a turn (a tool call
 open, or a message of yours not yet given to it), a saved session the program
 does not open, and on Antigravity another set of tools: its saved session keeps
@@ -225,7 +226,10 @@ sessions = 8           # how many idle processes are kept; the oldest ends first
 ## Commands
 
 - `/bridge` or `/bridge status`: installed harnesses, warm sessions, where
-  saved sessions are kept, session token totals, and cache hit rates.
+  saved sessions are kept, session token totals, and cache hit rates. The
+  latest diagnostic note can include the reason for a cold start with history
+  and how many messages it replayed. A tool that rewrites earlier results
+  changes history and can cause a cold start on every call.
 - `/bridge usage`: queries plan/subscription quotas in parallel in the
   background across all 6 harnesses (Claude Code `get_usage`, Codex
   `account/rateLimits/read`, Muse `muse usage --json`, Grok billing endpoint

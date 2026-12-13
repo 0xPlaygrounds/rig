@@ -149,6 +149,8 @@ pub(crate) struct Bridge {
     landed: Notify,
     /// Per-vendor usage and diagnostic state.
     stats: Mutex<BTreeMap<Vendor, VendorStats>>,
+    /// A handler built before a window update still needs it for its next cold replay.
+    windows: Mutex<BTreeMap<(Vendor, String), u32>>,
     /// Optional channel for notices and runtime context window updates.
     signals: Option<mpsc::UnboundedSender<BridgeSignal>>,
 }
@@ -188,6 +190,7 @@ impl Bridge {
             flights: Mutex::default(),
             landed: Notify::new(),
             stats: Mutex::default(),
+            windows: Mutex::default(),
             signals: None,
         }
     }
@@ -206,6 +209,17 @@ impl Bridge {
     }
 
     fn signal(&self, signal: BridgeSignal) {
+        // Publish window changes in the same order replay observes them.
+        let mut windows;
+        if let BridgeSignal::Window {
+            vendor,
+            model,
+            limit,
+        } = &signal
+        {
+            windows = lock(&self.windows);
+            windows.insert((*vendor, model.clone()), *limit);
+        }
         if let Some(signals) = &self.signals {
             let _ = signals.send(signal);
         }
@@ -336,7 +350,11 @@ impl Bridge {
         let mut stats = lock(&self.stats);
         let entry = stats.entry(vendor).or_default();
         entry.calls = entry.calls.saturating_add(1);
-        entry.last_model = Some(model.to_owned());
+        if entry.last_model.as_deref() != Some(model) {
+            entry.last_context_tokens = None;
+            entry.last_context_limit = None;
+            entry.last_model = Some(model.to_owned());
+        }
         entry.input_tokens = entry
             .input_tokens
             .saturating_add(usage.input_tokens.unwrap_or(0));
@@ -359,7 +377,12 @@ impl Bridge {
     /// The waiting session `history` continues, with what to send it.
     /// Any idle session whose harness has already exited is pruned so the
     /// conversation transparently starts a fresh process.
-    fn resume(&self, setup: &Setup, history: &[Arc<Message>]) -> Option<(Session, Next)> {
+    fn resume(
+        &self,
+        setup: &Setup,
+        history: &[Arc<Message>],
+    ) -> Result<(Session, Next), &'static str> {
+        let mut reason = "no matching warm session";
         let (found, dead) = {
             let mut waiting = lock(&self.waiting);
             let (alive, dead): (VecDeque<_>, VecDeque<_>) = waiting
@@ -371,18 +394,20 @@ impl Bridge {
                 .enumerate()
                 .rev()
                 .find_map(|(index, session)| {
-                    (session
+                    if !session
                         .setup
-                        .fits(setup, session.changes_effort && session.open.is_empty()))
-                    .then(|| session.next(history))
-                    .flatten()
-                    .map(|next| (index, next))
+                        .fits(setup, session.changes_effort && session.open.is_empty())
+                    {
+                        return None;
+                    }
+                    reason = "history or pending results did not match";
+                    session.next(history).map(|next| (index, next))
                 })
                 .and_then(|(index, next)| waiting.remove(index).map(|session| (session, next)));
             (found, dead)
         };
         drop(dead);
-        found
+        found.ok_or(reason)
     }
 
     /// Keeps `session` for its next request, ending those past the limit.
@@ -541,6 +566,13 @@ enum Wrote {
 }
 
 impl Model {
+    fn input_limit(&self) -> Option<u32> {
+        lock(&self.bridge.windows)
+            .get(&(self.vendor, self.model.clone()))
+            .copied()
+            .or(self.context_limit)
+    }
+
     async fn run(self, request: Arc<CompletionRequest>, out: mpsc::UnboundedSender<Wrote>) {
         let _ = out.send(match self.answer(&request, &out).await {
             Some(Ok(finish)) => Wrote::Finish(Box::new(finish)),
@@ -673,30 +705,47 @@ impl Model {
     ) -> Result<(Session, bool), ErrorReport> {
         // A session that cannot take what is next, its harness gone or a
         // call given up, is ended: the conversation goes on in a new one.
-        if let Some((mut session, next)) = self.bridge.resume(setup, history) {
-            let is_prompt = matches!(next, Next::Prompt(_));
-            if is_prompt {
-                session.setup.effort = setup.effort;
-            }
-            // The harness is told of other tools before it goes on, or is
-            // ended when it cannot take them.
-            if session.retool(&setup.tools).await && session.send(next).await.is_ok() {
+        let mut reason = match self.bridge.resume(setup, history) {
+            Err(reason) => reason,
+            Ok((mut session, next)) => {
+                let is_prompt = matches!(next, Next::Prompt(_));
                 if is_prompt {
-                    session.prompts = session.prompts.saturating_add(1);
+                    session.setup.effort = setup.effort;
                 }
-                return Ok((session, is_prompt));
+                // The harness is told of other tools before it goes on, or is
+                // ended when it cannot take them.
+                if !session.retool(&setup.tools).await {
+                    "tool list could not be refreshed"
+                } else if session.send(next).await.is_err() {
+                    "warm session could not accept the continuation"
+                } else {
+                    if is_prompt {
+                        session.prompts = session.prompts.saturating_add(1);
+                    }
+                    return Ok((session, is_prompt));
+                }
             }
-        }
+        };
         let retools = self.harness.retools_saved();
         if let Some((dir, resumed, prompt)) =
             self.bridge.saved(self.vendor, retools, setup, history)
-            && let Ok(session) = self.launch(setup.clone(), dir, Some(resumed), prompt).await
         {
-            let note = "went on from a saved session".to_owned();
-            self.bridge.record_note(self.vendor, note);
-            return Ok((session, true));
+            if let Ok(session) = self.launch(setup.clone(), dir, Some(resumed), prompt).await {
+                let note = "went on from a saved session".to_owned();
+                self.bridge.record_note(self.vendor, note);
+                return Ok((session, true));
+            }
+            reason = "saved session failed to start";
         }
-        Ok((self.start(setup.clone(), history).await?, false))
+        let session = self.start(setup.clone(), history).await?;
+        if history.len() > 1 {
+            let count = history.len();
+            self.bridge.record_note(
+                self.vendor,
+                format!("cold start with {count} messages: {reason}"),
+            );
+        }
+        Ok((session, false))
     }
 
     /// A new session, sent the whole of `history` as its first prompt. One
@@ -712,7 +761,7 @@ impl Model {
             }
         }
         let tokens = opening_tokens((&self.system(&setup), &setup.tools), &prompt);
-        let budget = replay_budget(self.context_limit);
+        let budget = replay_budget(self.input_limit());
         if tokens > budget {
             return Err(too_long(tokens, budget));
         }
@@ -754,7 +803,7 @@ impl Model {
             sent: 0,
             cache_health: CacheHealth::Healthy,
             last_context_tokens: None,
-            context_limit: self.context_limit,
+            context_limit: self.input_limit(),
             seen,
             last_reply,
             open: Vec::new(),
@@ -1613,33 +1662,53 @@ fn returned(result: &ToolResult) -> String {
         .collect()
 }
 
-/// A replayed message as text. A tool's output has a heading of its own: it
-/// is not the user's.
-fn render_message(message: &Message) -> String {
+/// Write a transcript entry. Only active inputs have a destination for images.
+fn render_message(
+    message: &Message,
+    out: &mut String,
+    mut images: Option<&mut Vec<Part>>,
+    unanswered: bool,
+) {
     match message {
         Message::User { content } => {
-            let mut out = String::new();
             let mut users = false;
             for item in content {
-                match item {
+                let parts = match item {
                     UserContent::ToolResult(result) => {
                         users = false;
                         out.push_str(&format!("## Tool {}\n", result_title(result)));
-                        out.push_str(&format!("{}\n", returned(result)));
+                        if !unanswered {
+                            out.push_str(&returned(result));
+                            out.push('\n');
+                            continue;
+                        }
+                        outcome(result).content
                     }
                     other => {
                         if !std::mem::replace(&mut users, true) {
                             out.push_str("## User\n");
                         }
-                        match parts([other]).into_iter().next() {
-                            Some(Part::Text(said)) => out.push_str(&format!("{said}\n")),
-                            _ => out.push_str("[an image]\n"),
-                        }
+                        parts([other])
                     }
+                };
+                for part in parts {
+                    match (part, images.as_deref_mut()) {
+                        (Part::Text(said), _) => out.push_str(&said),
+                        (image, Some(prompt)) => {
+                            if !out.trim().is_empty() {
+                                prompt.push(Part::Text(std::mem::take(out)));
+                            }
+                            prompt.push(image);
+                        }
+                        (_, None) => out.push_str("[an image]"),
+                    }
+                    out.push('\n');
+                }
+                if !users {
+                    out.push('\n');
                 }
             }
             out.push('\n');
-            out
         }
         Message::Assistant(reply) => {
             let body: String = reply
@@ -1655,15 +1724,14 @@ fn render_message(message: &Message) -> String {
                     _ => None,
                 })
                 .collect();
-            format!("## Assistant\n{body}\n")
+            out.push_str(&format!("## Assistant\n{body}\n"));
         }
-        Message::System { .. } => String::new(),
+        Message::System { .. } => {}
     }
 }
 
-/// The first prompt of a new session for `history`, whole: the
-/// conversation before the user's last messages written out as text, then
-/// those messages.
+/// Keep user attachments from the current turn and the unanswered tool batch
+/// inline, but do not reattach every historical screenshot.
 pub(crate) fn opening(history: &[Arc<Message>]) -> Vec<Part> {
     let is_plain_user = |m: &Arc<Message>| matches!(&**m, Message::User { content } if !content.iter().any(|c| matches!(c, UserContent::ToolResult(_))));
     let latest_count = history
@@ -1678,7 +1746,17 @@ pub(crate) fn opening(history: &[Arc<Message>]) -> Vec<Part> {
             "The conversation so far follows between the markers. Continue it: the tool calls \
              in it were yours.\n\n<conversation>\n",
         );
-        text.extend(before.iter().map(|message| render_message(message)));
+        let answered = before
+            .iter()
+            .rposition(|message| matches!(&**message, Message::Assistant(_)))
+            .map_or(0, |index| index + 1);
+        let active = before.iter().rposition(|message| {
+            matches!(&**message, Message::Assistant(reply) if reply.tool_calls().next().is_none())
+        }).map_or(0, |index| index + 1);
+        for (index, message) in before.iter().enumerate() {
+            let images = (index >= active).then_some(&mut prompt);
+            render_message(message, &mut text, images, index >= answered);
+        }
         text.push_str(match latest.is_empty() {
             true => "</conversation>\n\nGo on from where the conversation stops.",
             false => "</conversation>\n",

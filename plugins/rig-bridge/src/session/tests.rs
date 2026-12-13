@@ -1068,6 +1068,68 @@ fn huge_tool_history(latest: &str) -> Vec<Message> {
     ]
 }
 
+/// A tool call does not end the turn of the user who attached an image.
+#[test]
+fn cold_replay_keeps_unanswered_images_in_tool_order() {
+    use rig_harness::rig_core::message::{CallId, ImageMediaType};
+    let Some(name) = ToolName::new("screen").ok() else {
+        return;
+    };
+    let result = |data: &str| {
+        let call = ToolCall::new(
+            CallId::from_wire(data),
+            ToolFunction::new(name.clone(), json!({})),
+        );
+        let image =
+            ToolResultContent::image_base64(data.to_owned(), Some(ImageMediaType::PNG), None);
+        Arc::new(Message::tool_results(vec![
+            call.result(vec![image.clone(), image]),
+        ]))
+    };
+    let history = [
+        result("AAAA"),
+        Arc::new(Message::assistant("seen")),
+        Arc::new(Message::User {
+            content: vec![
+                UserContent::ToolResult(
+                    ToolCall::from_wire("earlier", ToolFunction::new(name.clone(), json!({})))
+                        .result(vec![ToolResultContent::image_base64(
+                            "PAST".to_owned(),
+                            Some(ImageMediaType::PNG),
+                            None,
+                        )]),
+                ),
+                UserContent::image_base64("USER".to_owned(), Some(ImageMediaType::PNG), None),
+            ],
+        }),
+        Arc::new(Message::Assistant(AssistantMessage::new(vec![
+            AssistantContent::tool_call("BBBB", name.clone(), json!({})),
+            AssistantContent::tool_call("CCCC", name.clone(), json!({})),
+        ]))),
+        result("BBBB"),
+        result("CCCC"),
+        Arc::new(Message::user("compare")),
+    ];
+    let parts = opening(&history);
+    let images: Vec<_> = parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Image { data, .. } => Some(data.as_str()),
+            Part::Text(_) => None,
+        })
+        .collect();
+    assert_eq!(images, ["USER", "BBBB", "BBBB", "CCCC", "CCCC"]);
+    assert!(
+        !parts
+            .iter()
+            .any(|part| matches!(part, Part::Text(text) if text.trim().is_empty()))
+    );
+    assert!(
+        matches!(parts.first(), Some(Part::Text(text)) if text.contains("## Tool result of `screen`"))
+    );
+    assert!(matches!(parts.last(), Some(Part::Text(text)) if text == "compare"));
+}
+
 /// A new session's opening replays the whole history, however large, the
 /// user's latest message last: nothing is elided or omitted.
 #[test]
@@ -1125,6 +1187,14 @@ async fn a_cold_opening_goes_whole_within_the_limit_and_is_refused_as_an_overflo
         "{report:?}"
     );
     assert!(prompts(&seen).is_empty(), "no harness started");
+    // Updating the catalog doesn't replace an already connected model's handler.
+    model.bridge.signal(super::BridgeSignal::Window {
+        vendor: model.vendor,
+        model: model.model.clone(),
+        limit: 200_000,
+    });
+    assert!(answer(&model, asks("", &history)).await.is_some());
+    assert_eq!(prompts(&seen).len(), 1);
     assert_eq!(replay_budget(None), replay_budget(Some(200_000)));
     assert_eq!(replay_budget(Some(0)), replay_budget(None));
 }
@@ -2003,6 +2073,20 @@ async fn warm_session_reuses_harness_across_effort_changes_only_when_supported()
         assert_eq!(snap.warm.len(), expected_warm);
         assert_eq!(snap.warm.last().and_then(|w| w.effort), Some(Effort::High));
     }
+}
+
+#[tokio::test]
+async fn changing_models_retains_spend_but_not_the_previous_context() {
+    let (model, _, _) = model(1);
+    let bridge = model.bridge;
+    let usage = Usage::new().input_tokens(100).total_tokens(110);
+    bridge.record_usage(model.vendor, "first", &usage, Some(1000));
+    bridge.record_usage(model.vendor, "second", &Usage::new(), None);
+    let snap = bridge.snapshot();
+    let stats = snap.vendors.get(&model.vendor);
+    assert!(stats.is_some_and(|s| s.input_tokens == 100
+        && s.last_context_tokens.is_none()
+        && s.last_context_limit.is_none()));
 }
 
 #[test]

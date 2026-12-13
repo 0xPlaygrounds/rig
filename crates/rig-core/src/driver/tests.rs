@@ -6,6 +6,8 @@
 //! model exists for: a unary reply and a streamed reply of the same content
 //! fold to the same response.
 
+mod deadline;
+
 use bytes::Bytes;
 use futures::StreamExt;
 use serde_json::json;
@@ -317,6 +319,9 @@ impl Wire for Echo {
     }
 
     fn encode(&self, request: CompletionRequest, _mode: Mode) -> Result<Encoded, EncodeError> {
+        if let Some(hook) = deadline::ON_ENCODE.take() {
+            hook()?;
+        }
         let body = serde_json::to_vec(&serde_json::json!({
             "messages": request.chat_history.len(),
         }))?;

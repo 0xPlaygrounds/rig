@@ -3,6 +3,114 @@ use rig_memory::MIN_SUMMARY_OUTPUT;
 
 use super::*;
 
+/// A trailing tool exchange can leave nothing but the opening instruction to cut.
+#[test]
+fn pressure_from_the_first_result_keeps_the_short_prompt_verbatim() {
+    let model = MockCompletionModel::from_stream_turns([reply("done")]);
+    let Some(connection) = connect(&model) else {
+        return;
+    };
+    let spec = (*connection.spec).clone().with_context_window(40_000);
+    let settings = CompactionSettings {
+        keep_recent_tokens: 100,
+        ..Default::default()
+    };
+    let mut conversation = Conversation::default();
+    conversation.push(Message::user("Check offline only"));
+    conversation.extend(read("1", "src/big.rs", &"x".repeat(100_000)));
+    let limits = (&settings, &spec);
+    assert!(over_threshold(&conversation, 30_000, limits, 3).is_none());
+    // Once the whole exchange is eligible, summarize it before the next prompt.
+    conversation.push(Message::user("And now?"));
+    assert!(over_threshold(&conversation, 30_000, limits, 3).is_some());
+}
+
+/// A second cut in the same turn rewrites the checkpoint instead of appending a block.
+#[test]
+fn a_repeated_split_updates_the_previous_checkpoint() {
+    let prepared = CompactionPreparation {
+        replaces: Vec::new(),
+        to_summarize: Vec::new(),
+        turn_prefix: vec![Arc::new(Message::user("also verify offline"))],
+        previous: Some(SummaryState {
+            summary: "keep the export".to_owned(),
+            ..Default::default()
+        }),
+        files: Default::default(),
+    };
+    let plan = Summarizing::of(prepared, CompactReason::Threshold);
+    assert!(plan.history.is_none() && plan.turn_prefix.is_none());
+    assert_eq!(plan.messages.len(), 1);
+    assert_eq!(
+        plan.previous.as_ref().map(|state| state.summary.as_str()),
+        Some("keep the export")
+    );
+    assert!(plan.next("updated".to_owned()).is_none());
+}
+
+/// Bound each request, not the whole prefix: no message in the middle may disappear.
+#[test]
+fn a_large_split_turn_includes_its_middle_in_a_chunk() {
+    let model = MockCompletionModel::from_stream_turns([summary("done")]);
+    let Some(connection) = connect(&model) else {
+        return;
+    };
+    let spec = (*connection.spec).clone().with_context_window(17_000);
+    let messages: Vec<_> = (0..12)
+        .map(|i| Arc::new(Message::user(format!("item-{i}: {}", "data ".repeat(1200)))))
+        .collect();
+    let prepared = CompactionPreparation {
+        replaces: messages.clone(),
+        to_summarize: Vec::new(),
+        turn_prefix: messages,
+        previous: None,
+        files: Default::default(),
+    };
+    let mut plan = Some(Summarizing::of(prepared, CompactReason::Threshold));
+    let mut sent = Vec::new();
+    while let Some(chunk) = plan.take() {
+        let chunk = chunk.fit(&spec);
+        let request = chunk.request(&spec, None);
+        assert!(request.is_ok());
+        if let Ok(request) = request {
+            sent.push(request);
+        }
+        assert!(sent.len() <= 12);
+        plan = chunk.next("checkpoint".to_owned());
+    }
+    assert!(sent.len() > 1);
+    let sent = bodies(&sent);
+    for i in 0..12 {
+        assert_eq!(
+            sent.iter()
+                .filter(|s| s.contains(&format!("item-{i}:")))
+                .count(),
+            1
+        );
+    }
+}
+
+/// An automatic recovery that would consume more space cannot replace the original.
+#[test]
+fn an_expanding_recovery_leaves_the_history_intact() {
+    let model =
+        MockCompletionModel::from_stream_turns([too_long(), summary(&"long ".repeat(2000))]);
+    let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
+    let Some(agent) = agent(&mut app, &model, 200_000, turns(0, 4)) else {
+        return;
+    };
+    ask(&mut app, &wakes, agent, "next", 1);
+    assert!(summaries(&app, agent).is_empty());
+    assert!(
+        notices(&app)
+            .iter()
+            .any(|notice| notice.contains("would not reduce context")),
+        "{:?}",
+        notices(&app)
+    );
+    assert_eq!(model.requests().len(), 2);
+}
+
 /// A summary reply saying `text`.
 fn summary(text: &str) -> Vec<MockStreamEvent> {
     reply(&format!("## Goal\n{text}"))
@@ -388,6 +496,12 @@ fn an_overflow_on_a_trailing_giant_tool_result_summarizes_it_and_goes_again() {
     let requests = sent(&model);
     assert_eq!(requests.len(), 4, "{:?}", notices(&app));
     assert!(requests.get(1).is_some_and(|it| it.contains("TAIL-CANARY")));
+    // The full result fits the summary budget, including evidence in its middle.
+    assert!(
+        requests
+            .get(2)
+            .is_some_and(|it| it.contains("line 0150:") && it.contains("TAIL-CANARY"))
+    );
     let resent = requests.get(3).map(String::as_str).unwrap_or_default();
     assert!(!resent.contains("TAIL-CANARY"), "{resent}");
     assert!(resent.contains("Turn Context (split turn)"), "{resent}");
