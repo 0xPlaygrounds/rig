@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0-rc.2](https://github.com/0xPlaygrounds/rig/compare/rig-cassette-v0.48.0-rc.1...rig-cassette-v0.48.0-rc.2) - 2026-12-13
+
+### Other
+
+- *(live)* held-out v0.48 surface redesign (startup language, ready audio, transcript identity, shared admission) ([#3711](https://github.com/0xPlaygrounds/rig/pull/3711)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 ## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/rig-cassette-v0.47.0...rig-cassette-v0.47.1) - 2026-11-25
 
 ### Other
