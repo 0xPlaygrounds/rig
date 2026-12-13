@@ -506,29 +506,19 @@ pub(crate) fn without_file_lists(summary: &str) -> &str {
     }
 }
 
-/// The most characters of a tool result a summary request shows.
+/// The most original characters of a tool result a history checkpoint shows.
 const TOOL_RESULT_MAX_CHARS: usize = 2_000;
 
-/// `text` cut to `max_chars` UTF-16 code units, saying how many more there were. A character
-/// that would straddle the cut is left out whole.
-fn truncate_for_summary(text: &str, max_chars: usize) -> String {
-    let total = text.encode_utf16().count();
-    if total <= max_chars {
-        return text.to_owned();
-    }
-    format!(
-        "{}\n\n[... {} more characters truncated]",
-        text.get(..head_end(text, max_chars)).unwrap_or_default(),
-        total - max_chars
-    )
+/// `messages` as labeled text, so the model reads them rather than continues them. Thinking is
+/// left out. Long tool results keep the first and last 1000 UTF-16 units around a notice.
+pub fn serialize_conversation(messages: &[impl Borrow<Message>]) -> String {
+    transcript(messages, TOOL_RESULT_MAX_CHARS)
 }
 
-/// `messages` as labeled text, so the model reads them rather than continues them. Thinking is
-/// left out, and tool results are cut to 2000 characters.
-pub fn serialize_conversation(messages: &[impl Borrow<Message>]) -> String {
+fn transcript(messages: &[impl Borrow<Message>], tool_chars: usize) -> String {
     let parts: Vec<String> = messages
         .iter()
-        .flat_map(|message| message_parts(message.borrow()))
+        .flat_map(|message| message_parts(message.borrow(), tool_chars))
         .collect();
     parts.join("\n\n")
 }
@@ -551,7 +541,7 @@ pub fn fit_prefix(messages: &[impl Borrow<Message>], budget: u64) -> usize {
     for (at, message) in messages.iter().enumerate() {
         // Messages with nothing serialized before this one stay in its chunk.
         let had_before = used.is_some();
-        for part in message_parts(message.borrow()) {
+        for part in message_parts(message.borrow(), TOOL_RESULT_MAX_CHARS) {
             let separator = used.map_or(0, |_| PART_SEPARATOR_CHARS);
             let total = used
                 .unwrap_or(0)
@@ -575,7 +565,7 @@ pub fn fit_prefix(messages: &[impl Borrow<Message>], budget: u64) -> usize {
 pub fn serialize_bounded(messages: &[impl Borrow<Message>], budget: u64) -> String {
     let parts: Vec<String> = messages
         .iter()
-        .flat_map(|message| message_parts(message.borrow()))
+        .flat_map(|message| message_parts(message.borrow(), TOOL_RESULT_MAX_CHARS))
         .collect();
     let lengths: Vec<u64> = parts.iter().map(|part| chars(part)).collect();
     let separators = PART_SEPARATOR_CHARS.saturating_mul(lengths.len().saturating_sub(1) as u64);
@@ -692,7 +682,7 @@ fn elide(text: &str, keep: usize) -> String {
 }
 
 /// The labeled parts of `message` in a serialized conversation.
-fn message_parts(message: &Message) -> Vec<String> {
+fn message_parts(message: &Message, tool_chars: usize) -> Vec<String> {
     let mut parts = Vec::new();
     match message {
         Message::System { content } if !content.is_empty() => {
@@ -703,10 +693,7 @@ fn message_parts(message: &Message) -> Vec<String> {
             for result in content.iter().filter_map(UserContent::as_tool_result) {
                 let text: String = result.content.iter().map(|part| part.to_text("")).collect();
                 if !text.is_empty() {
-                    parts.push(format!(
-                        "[Tool result]: {}",
-                        truncate_for_summary(&text, TOOL_RESULT_MAX_CHARS)
-                    ));
+                    parts.push(format!("[Tool result]: {}", elide(&text, tool_chars)));
                 }
             }
             let text: String = content
@@ -754,81 +741,36 @@ pub const SUMMARIZATION_SYSTEM_PROMPT: &str = "You are a context summarization a
 
 Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.";
 
-const SUMMARIZATION_PROMPT: &str = "The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.
-
-Use this EXACT format:
+const SUMMARIZATION_PROMPT: &str = "Create a structured context checkpoint for another assistant to continue the work. Aim for less than 2,000 tokens total, much less for simple work. Keep active obligations before historical detail. Do not copy transcripts, logs or file inventories. Use exact paths, names and errors where needed to resume. Later messages may be kept separately. Do not infer what happened after this excerpt.
 
 ## Goal
-[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]
+[Current objective and acceptance criteria, including user corrections]
 
 ## Constraints & Preferences
-- [Any constraints, preferences, or requirements mentioned by user]
-- [Or \"(none)\" if none were mentioned]
+- [Active requirements, boundaries and work the user stopped or cancelled]
 
 ## Progress
 ### Done
-- [x] [Completed tasks/changes]
-
+- [x] [Group completed work by outcome and evidence, not step]
 ### In Progress
-- [ ] [Current work]
-
+- [ ] [Unfinished requirements and verification still owed]
 ### Blocked
-- [Issues preventing progress, if any]
+- [Unresolved blockers and decisions needed from the user]
 
 ## Key Decisions
-- **[Decision]**: [Brief rationale]
+- [Decisions still in force and why]
 
 ## Next Steps
-1. [Ordered list of what should happen next]
+1. [Concrete actions in order]
 
 ## Critical Context
-- [Any data, examples, or references needed to continue]
-- [Or \"(none)\" if not applicable]
+- [Facts and references needed to resume, distinguishing verified results from hypotheses]";
 
-Keep each section concise. Preserve exact file paths, function names, and error messages.";
-
-const UPDATE_SUMMARIZATION_PROMPT: &str = "The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.
-
-Update the existing structured summary with new information. RULES:
-- PRESERVE all existing information from the previous summary
-- ADD new progress, decisions, and context from the new messages
-- UPDATE the Progress section: move items from \"In Progress\" to \"Done\" when completed
-- UPDATE \"Next Steps\" based on what was accomplished
-- PRESERVE exact file paths, function names, and error messages
-- If something is no longer relevant, you may remove it
-
-Use this EXACT format:
-
-## Goal
-[Preserve existing goals, add new ones if the task expanded]
-
-## Constraints & Preferences
-- [Preserve existing, add new ones discovered]
-
-## Progress
-### Done
-- [x] [Include previously done items AND newly completed items]
-
-### In Progress
-- [ ] [Current work - update based on progress]
-
-### Blocked
-- [Current blockers - remove if resolved]
-
-## Key Decisions
-- **[Decision]**: [Brief rationale] (preserve all previous, add new)
-
-## Next Steps
-1. [Update based on current state]
-
-## Critical Context
-- [Preserve important context, add new if needed]
-
-Keep each section concise. Preserve exact file paths, function names, and error messages.";
+const UPDATE_SUMMARIZATION_PROMPT: &str = "The NEW conversation messages update <previous-summary>. Rewrite one replacement checkpoint, not an append-only history. Carry forward unresolved obligations even if not repeated. Apply later user corrections, drop superseded plans and resolved blockers, and consolidate completed work.";
 
 const TURN_PREFIX_SUMMARIZATION_PROMPT: &str = "The messages above are earlier context from an ongoing conversation. Later messages are stored separately and do not need to be reconstructed.
 
-Create a concise checkpoint of the user's request and the progress shown above. This checkpoint will be placed before the later messages so the conversation can continue with the necessary context.
+In under 1,000 tokens, capture the user's request, corrections, stops, constraints, progress, outstanding work and verification still needed. This checkpoint will be placed before the later messages so the conversation can continue with the necessary context.
 
 ## Original Request
 [What did the user ask for?]
@@ -984,17 +926,15 @@ fn with_focus(prompt: &str, instructions: &str) -> String {
 
 /// The history summary prompt around `conversation`, updating `previous` when there is one.
 fn history_prompt(conversation: &str, previous: Option<&str>, instructions: &str) -> String {
-    let base = match previous {
-        Some(_) => UPDATE_SUMMARIZATION_PROMPT,
-        None => SUMMARIZATION_PROMPT,
-    };
     let mut prompt = format!("<conversation>\n{conversation}\n</conversation>\n\n");
     if let Some(previous) = previous {
         prompt.push_str(&format!(
             "<previous-summary>\n{previous}\n</previous-summary>\n\n"
         ));
+        prompt.push_str(UPDATE_SUMMARIZATION_PROMPT);
+        prompt.push_str("\n\n");
     }
-    prompt.push_str(&with_focus(base, instructions));
+    prompt.push_str(&with_focus(SUMMARIZATION_PROMPT, instructions));
     prompt
 }
 
@@ -1026,6 +966,25 @@ pub fn turn_prefix_budget(instructions: &str, spec: &ModelSpec) -> Option<u64> {
     summary_input_budget(spec, prompt_overhead(&empty))
 }
 
+/// Limit plain checkpoints to the reserved space. Models that may reason by
+/// default need their fitted limit because reasoning can share the output budget.
+fn checkpoint_request(
+    prompt: String,
+    spec: &ModelSpec,
+    reasoning: Option<Reasoning>,
+) -> Result<CompletionRequest, UnsupportedOption> {
+    let parts = (SUMMARIZATION_SYSTEM_PROMPT, prompt);
+    let mut request = summarization_request(parts, spec, reasoning, None)?;
+    if spec.reasoning == rig_core::catalog::ReasoningSupport::None
+        || request.options.reasoning == Some(Reasoning::Off)
+    {
+        request.max_tokens = request
+            .max_tokens
+            .map(|limit| limit.min(MIN_SUMMARY_OUTPUT));
+    }
+    Ok(request)
+}
+
 /// The request for the history summary of `messages` to `spec` with the `reasoning` effort,
 /// updating `previous` (the newest summary, sent with its file lists) when it holds anything,
 /// focused on `instructions`. The messages are serialized within `budget` tokens and within
@@ -1047,7 +1006,20 @@ pub fn summary_request(
     let previous = previous.and_then(SummaryState::previous_summary);
     let conversation = conversation_text(messages, budget);
     let prompt = history_prompt(&conversation, previous.as_deref(), instructions);
-    summarization_request((SUMMARIZATION_SYSTEM_PROMPT, prompt), spec, reasoning, None)
+    checkpoint_request(prompt, spec, reasoning)
+}
+
+/// Serialize an unfinished turn for a checkpoint or retry. Keep tool output whole
+/// when the entire transcript fits the known message budget. Otherwise use the
+/// same excerpts as a history checkpoint.
+pub fn serialize_turn_prefix(messages: &[impl Borrow<Message>], budget: Option<u64>) -> String {
+    budget
+        .filter(|&room| estimate_tokens(messages) <= room)
+        .and_then(|room| {
+            let full = transcript(messages, usize::MAX);
+            (chars(&full) <= budget_chars(room)).then_some(full)
+        })
+        .unwrap_or_else(|| conversation_text(messages, budget))
 }
 
 /// The request for the summary of a split turn's earlier part, `messages`, to `spec` with the
@@ -1065,9 +1037,9 @@ pub fn turn_prefix_request(
     budget: Option<u64>,
 ) -> Result<CompletionRequest, UnsupportedOption> {
     let budget = tighter(turn_prefix_budget(instructions, spec), budget);
-    let conversation = conversation_text(messages, budget);
+    let conversation = serialize_turn_prefix(messages, budget);
     let prompt = turn_prefix_prompt(&conversation, instructions);
-    summarization_request((SUMMARIZATION_SYSTEM_PROMPT, prompt), spec, reasoning, None)
+    checkpoint_request(prompt, spec, reasoning)
 }
 
 /// The history summary when a split turn's earlier part has no messages of its own to summarize:
