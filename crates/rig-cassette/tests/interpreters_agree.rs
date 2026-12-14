@@ -212,7 +212,7 @@ async fn hand_interpreter(case: &Case) -> (String, Trace) {
                     &model.capabilities(),
                     prompt,
                     &history,
-                    catalog.definitions().to_vec(),
+                    catalog.definitions(),
                     run.output_tool_name(),
                     None,
                 )

@@ -256,6 +256,12 @@ are preserved verbatim: reusing one replaces its binding, even across tool
 names. Standalone registry execution runs inline rather than through an agent's
 handlers.
 
+`ToolCatalog::definitions()` collects a `Vec<Arc<ToolDefinition>>` in
+advertisement order. Pass it directly to `prepare_request`. The catalog keeps
+its pinned registrations, so later reads return the same shared definitions.
+For allocation-free inspection, use `catalog.iter()` and borrow each
+registration's definition with `tool.definition()`.
+
 ## Target support
 
 | Tier | Target | Status |

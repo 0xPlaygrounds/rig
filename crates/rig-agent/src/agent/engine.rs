@@ -1522,7 +1522,7 @@ pub(crate) async fn run_single_tool(
         },
     };
     let context = published.unwrap_or_else(|| runner.tool_context.for_dispatch());
-    let definition = tool_entry.map(|tool| tool.definition_ref());
+    let definition = tool_entry.map(|tool| tool.definition().as_ref());
     let outcome = match scope
         .close(runner, ctx, &outcome, Some((call_id, &context)), definition)
         .await

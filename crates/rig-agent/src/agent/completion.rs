@@ -88,7 +88,7 @@ pub(crate) async fn build_prepared_completion_request(
         model.capabilities(),
         prompt,
         chat_history,
-        tool_snapshot.take_definitions(),
+        tool_snapshot.definitions(),
         committed_output_tool,
         request_patch,
     )?;
