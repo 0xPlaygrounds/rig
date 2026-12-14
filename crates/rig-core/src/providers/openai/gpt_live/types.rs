@@ -308,7 +308,10 @@ pub struct SessionPatch {
     /// unchanged. A custom id must start with `voice_`.
     pub voice: Option<VoiceId>,
     /// Additional JSON object merged into the `session` update payload. It
-    /// may not set or replace a field the typed fields above set.
+    /// may not set or replace a field the typed fields above set. With
+    /// [`Delegation::Decisions`], `delegation.questions` is also reserved:
+    /// replies matched to tracked delegations are checked against the
+    /// questions configured at startup.
     pub extra: Option<Value>,
 }
 

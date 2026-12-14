@@ -2236,6 +2236,47 @@ fn strict_predicate(question: crate::decision::Question) -> Bench<GptLive> {
     bench
 }
 
+#[test]
+fn raw_extras_cannot_replace_configured_decision_questions() {
+    let question = crate::decision::Question::predicate(Some("q".into()), "ready?");
+    let replacement = json!({"delegation": {"questions": [
+        {"name": "q", "type": "predicate", "instructions": "done?"}
+    ]}});
+    let mut start = setup(false);
+    start.extra = Some(replacement.clone());
+    let machine = GptLive::new(start).with_delegation(Delegation::Decisions {
+        model: "gpt-6-luna".into(),
+        questions: vec![question.clone()],
+    });
+    assert_eq!(machine.startup().err().map(|e| e.field), Some("extra"));
+
+    let mut bench = strict_predicate(question);
+    let update = |extra| GptLiveControl::Update(SessionPatch {
+        extra: Some(extra),
+        ..SessionPatch::default()
+    });
+    let mut untyped = ready();
+    let _ = untyped.native(update(replacement.clone()));
+    assert_eq!(
+        untyped.sent().last().and_then(|f| f.get("session")),
+        Some(&replacement)
+    );
+    let sent = bench.sent().len();
+    for extra in [replacement, json!({"delegation": {"questions": null}})] {
+        let command = bench.native(update(extra));
+        assert!(matches!(bench.told().as_slice(), [LiveEvent::Refused {
+            command: id, error: LiveError::Invalid(_),
+        }] if *id == command));
+    }
+    assert_eq!(bench.sent().len(), sent);
+    let extension = json!({"delegation": {"provider_option": true}});
+    let _ = bench.native(update(extension.clone()));
+    assert_eq!(
+        bench.sent().last().and_then(|f| f.get("session")),
+        Some(&extension)
+    );
+}
+
 fn predicate_answer(event: &str, delegation: Option<&str>, name: &str) -> Value {
     json!({
         "type":"decision.completed","event_id":event,"delegation_id":delegation,

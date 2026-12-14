@@ -2233,6 +2233,20 @@ impl<W: LiveWire> GptLive<W> {
                 ))
                 .into());
             }
+            Native(Update(patch))
+                if matches!(self.config.delegation, Delegation::Decisions { .. })
+                    && patch
+                        .extra
+                        .as_ref()
+                        .is_some_and(|extra| extra.pointer("/delegation/questions").is_some()) =>
+            {
+                return Err(LiveError::Invalid(SetupError::new(
+                    "session_update.extra.delegation",
+                    "questions",
+                    "Decisions replies are checked against the questions configured at startup",
+                ))
+                .into());
+            }
             Native(BackendItem(item)) if text(item, "/type").trim().is_empty() => {
                 let kind = if item.is_object() {
                     "object missing non-empty `type`"
