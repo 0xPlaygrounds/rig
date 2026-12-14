@@ -91,6 +91,7 @@ enum SseScript {
     DelayedAnswer(Duration),
     Refused(StatusCode, &'static str),
     AnonymousRefusal,
+    Complete429(&'static str),
 }
 
 #[derive(Clone)]
@@ -166,6 +167,13 @@ impl HttpClientExt for SseHttp {
                         "winner",
                         Some("stop"),
                     ))]))
+                }
+                SseScript::Complete429(text) => {
+                    let chunks = futures::stream::iter([Ok(Bytes::from_static(text.as_bytes()))]);
+                    let body: BoxedStream = Box::pin(chunks);
+                    return Ok(Response::builder()
+                        .status(StatusCode::TOO_MANY_REQUESTS)
+                        .body(body)?);
                 }
                 SseScript::AnonymousRefusal => {
                     let body: BoxedStream = Box::pin(futures::stream::pending());
@@ -251,6 +259,7 @@ async fn idle_after_refusal_spends_only_matching_typed_retries() -> Result<()> {
             ensure!(error.failure_class() == class);
             ensure!(error.provider_request_id() == Some("private-id"));
             ensure!(error.provider_response_body() == Some(""));
+            ensure!(error.provider_response().is_some_and(|r| r.body_stalled));
             let headers = error.provider_response_headers();
             ensure!(headers.is_some_and(|h| h.contains_key("retry-after")));
             ensure!(http.sent_times().len() == sends);
@@ -517,7 +526,43 @@ async fn a_stalled_error_body_cannot_bypass_wire_privacy() -> Result<()> {
     ensure!(error.provider_response_status() == Some(status));
     ensure!(error.provider_request_id().is_none());
     ensure!(error.provider_response_headers().is_none());
+    ensure!(error.provider_response().is_some_and(|r| r.body_stalled));
+    let report = error.report();
+    ensure!(report.provider_response.as_ref().is_some_and(|r| r.body_stalled));
+    ensure!(!serde_json::to_string(&report)?.contains("body_stalled"));
     ensure!(!format!("{error:?} {error}").contains("private-"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn completed_429_bodies_are_not_stalls_even_when_empty_or_scrubbed() -> Result<()> {
+    use rig_core::decision::{DecisionRequest, Question};
+    use rig_core::error::FailureClass;
+
+    let quota = r#"{"error":{"type":"insufficient_quota"}}"#;
+    for (body, class) in [("", FailureClass::RateLimited), (quota, FailureClass::Final)] {
+        for scrubbed in [false, true] {
+            let http = SseHttp::new(ManualClock::default(), vec![SseScript::Complete429(body)]);
+            let client = OpenAIConfig::new("sk-test").connect(DynHttpClient::new(http));
+            let idle = StallPolicy::new(Duration::from_secs(1));
+            let result = if scrubbed {
+                let model = client.decisions("gpt-6-luna").layer(idle);
+                let questions = vec![Question::predicate(Some("p".into()), "ok?")];
+                let request = DecisionRequest::new("hi", questions);
+                model.stream(request)?.finish().await.map(|_| ())
+            } else {
+                let model = client.chat("gpt-4o-mini").layer(idle);
+                let request = CompletionRequest::new("hi");
+                model.stream(request)?.finish().await.map(|_| ())
+            };
+            let Err(error) = result else {
+                anyhow::bail!("expected a completed refusal");
+            };
+            ensure!(error.provider_response_status() == Some(StatusCode::TOO_MANY_REQUESTS));
+            ensure!(error.provider_response().is_some_and(|r| !r.body_stalled));
+            ensure!(error.failure_class() == class);
+        }
+    }
     Ok(())
 }
 

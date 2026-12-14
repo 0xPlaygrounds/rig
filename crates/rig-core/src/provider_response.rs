@@ -24,6 +24,12 @@ pub struct ProviderResponseError {
     pub status: Option<StatusCode>,
     /// Raw response body as returned by the provider.
     pub body: String,
+    /// The driver's idle bound expired while reading a non-success HTTP body.
+    /// No body bytes are retained in that case. False does not guarantee a
+    /// complete read: truncation and read errors do not set this flag, and
+    /// serialization omits it.
+    #[serde(skip)]
+    pub body_stalled: bool,
     /// Transport request ID from response headers or SDK metadata, when captured.
     pub provider_request_id: Option<String>,
     /// Captured response headers, including rate-limit metadata. `None` means
@@ -84,6 +90,7 @@ impl ProviderResponseError {
         Self {
             status: None,
             body: body.into(),
+            body_stalled: false,
             provider_request_id: None,
             headers: None,
             code: None,
@@ -99,7 +106,7 @@ impl ProviderResponseError {
         self.scrubbed_class.is_some()
     }
 
-    /// Keep only the status, verdict and typed retry hint. New transport
+    /// Keep only the status, stall flag, verdict and typed retry hint. New transport
     /// fields must not pass through scrubbing by default.
     pub(crate) fn scrubbed(self) -> Self {
         let class = self.failure_class();
@@ -109,6 +116,7 @@ impl ProviderResponseError {
         };
         Self {
             status: self.status,
+            body_stalled: self.body_stalled,
             scrubbed_class: Some(class),
             transient: Some(class.is_transient()),
             refusal: class == FailureClass::Refusal,

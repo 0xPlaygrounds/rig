@@ -105,7 +105,10 @@ impl HttpExchange {
             // can recover and open another request on this attempt.
             let details = http_client::Error::non_success_with_details;
             if let Some(slot) = &provisional {
-                let head = self.rejection(details(status, headers.clone(), String::new()));
+                let mut head = self.rejection(details(status, headers.clone(), String::new()));
+                if let ProviderError::ProviderResponse(response) = &mut head {
+                    response.body_stalled = true;
+                }
                 *crate::lock(slot) = Some(Box::new(head));
             }
             let read_headers = if scrub {
