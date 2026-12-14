@@ -102,8 +102,10 @@ fn only_the_agent_relaxes_a_forced_named_output_tool() {
     assert_eq!(fallback.request.output_schema, spec.output_schema);
     assert_eq!(
         fallback.request.system_instructions(),
-        Some("base\n\nThe `submit` tool is not available for this model. Reply with only the JSON \
-              object you would have passed to it.")
+        Some(
+            "base\n\nThe `submit` tool is not available for this model. Reply with only the JSON \
+              object you would have passed to it."
+        )
     );
 
     let add = Arc::new(ToolDefinition::new(

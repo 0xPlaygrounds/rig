@@ -2014,7 +2014,9 @@ async fn hand_drive(program: &Program, resume: Resume) {
                         other => panic!("retrieved ids, not {other:?}"),
                     }
                 }
-                let definitions = server.snapshot_with_dynamic(&dynamic_tool_ids).definitions();
+                let definitions = server
+                    .snapshot_with_dynamic(&dynamic_tool_ids)
+                    .definitions();
                 let prepared = prepare_request(
                     &spec,
                     &model.capabilities(),
