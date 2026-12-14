@@ -528,7 +528,12 @@ async fn a_stalled_error_body_cannot_bypass_wire_privacy() -> Result<()> {
     ensure!(error.provider_response_headers().is_none());
     ensure!(error.provider_response().is_some_and(|r| r.body_stalled));
     let report = error.report();
-    ensure!(report.provider_response.as_ref().is_some_and(|r| r.body_stalled));
+    ensure!(
+        report
+            .provider_response
+            .as_ref()
+            .is_some_and(|r| r.body_stalled)
+    );
     ensure!(!serde_json::to_string(&report)?.contains("body_stalled"));
     ensure!(!format!("{error:?} {error}").contains("private-"));
     Ok(())
@@ -540,7 +545,10 @@ async fn completed_429_bodies_are_not_stalls_even_when_empty_or_scrubbed() -> Re
     use rig_core::error::FailureClass;
 
     let quota = r#"{"error":{"type":"insufficient_quota"}}"#;
-    for (body, class) in [("", FailureClass::RateLimited), (quota, FailureClass::Final)] {
+    for (body, class) in [
+        ("", FailureClass::RateLimited),
+        (quota, FailureClass::Final),
+    ] {
         for scrubbed in [false, true] {
             let http = SseHttp::new(ManualClock::default(), vec![SseScript::Complete429(body)]);
             let client = OpenAIConfig::new("sk-test").connect(DynHttpClient::new(http));
