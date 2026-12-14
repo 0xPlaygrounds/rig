@@ -1486,9 +1486,17 @@ impl<M: Machine> LinkSession<M> {
         self.machine
     }
 
-    /// Abort and give the machine back.
+    /// Abort and give the machine back, discarding unread events. A machine
+    /// may suppress a replay even when the owner never took the original event.
+    /// Use [`Self::into_machine_and_events`] to keep those events.
     pub fn into_machine(self) -> M {
         self.machine
+    }
+
+    /// Abort and return the machine with its unread events in emission order.
+    /// This does not poll the link, deliver queued frames or synthesize endings.
+    pub fn into_machine_and_events(self) -> (M, impl ExactSizeIterator<Item = M::Event>) {
+        (self.machine, self.tx.events.into_iter())
     }
 }
 

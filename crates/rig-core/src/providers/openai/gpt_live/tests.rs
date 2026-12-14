@@ -4060,6 +4060,50 @@ fn decision_contract_survives_replacing_the_machine_configuration() {
 }
 
 #[test]
+fn recovery_keeps_unread_decisions_even_when_the_machine_suppresses_replays() {
+    let question = crate::decision::Question::predicate(Some("q".into()), "Ready?");
+    let mut first = Bench::open(
+        GptLive::new(setup(false))
+            .with_decision_source_limit(512)
+            .with_delegation(Delegation::Decisions {
+                model: "gpt-6-luna".into(),
+                questions: vec![question],
+            }),
+    );
+    let frame = predicate_answer("first", Some("a"), "q");
+    first.read([
+        json!({"type":"session.started"}),
+        decision_owner("a"),
+        frame.clone(),
+    ]);
+    assert!(matches!(
+        first.session.event(),
+        Some(LiveEvent::Ready { .. })
+    ));
+    let (machine, mut unread) = first.session.into_machine_and_events();
+    let mut resumed = Bench::open(machine);
+    resumed.read([frame.clone()]);
+    assert!(resumed.told().is_empty());
+    assert_eq!(unread.len(), 2);
+    assert!(matches!(
+        unread.next(),
+        Some(LiveEvent::Native(GptLiveEvent::Delegated { .. }))
+    ));
+    let Some(LiveEvent::Native(GptLiveEvent::Decided { decision, .. })) = unread.next() else {
+        panic!("missing unread decision");
+    };
+    assert!(decision.answers.is_matched());
+    let source = decision
+        .answers
+        .sources()
+        .expect("missing retained evidence");
+    assert_eq!(
+        source.read::<Value>(0).ok().as_ref(),
+        frame.pointer("/answers/0")
+    );
+}
+
+#[test]
 fn decision_contract_survives_converting_to_a_call() {
     let (machine, _) = GptLive::new(setup(false))
         .with_decision_source_limit(512)

@@ -350,7 +350,10 @@ Track the pair until `LiveEvent::ToolCallEnded`, not
 not that the provider accepted it. `CallEnd::Closed { why, unsent }` means
 the machine stopped waiting without queueing it. `unsent` identifies a
 result held for the reply's end. Drain events even on the final turn or an
-error. Dropping the session cannot deliver events.
+error. Dropping the session cannot deliver events. If you need the machine
+back, `session.into_machine_and_events()` returns it with the unread events
+in order. `into_machine()` discards them. An identifiable terminal decision
+may already be in the replay window even if you have not yet read it.
 
 ```rust,no_run
 use rig_core::link::socket::Sockets;
