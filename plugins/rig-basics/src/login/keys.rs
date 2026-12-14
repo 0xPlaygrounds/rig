@@ -94,7 +94,7 @@ impl Keys {
         let record = match bevy_tasks::block_on(self.store.load(vendor)) {
             Ok(Some(record)) => record,
             Ok(None) => return Ok(None),
-            Err(why) => return Err(unreadable(&why)),
+            Err(why) => return Err(unreadable(&why.into_inner())),
         };
         // serde's message may quote the file, which holds the key.
         let saved: Saved = serde_json::from_str(&record).map_err(|why| {

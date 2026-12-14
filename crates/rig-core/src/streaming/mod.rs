@@ -375,8 +375,9 @@ impl Streamed<Completion> {
     }
 
     /// What arrived so far: every part that ended, and the provider's end
-    /// once it arrived. Before the end, usage is the latest cumulative
-    /// report, if any. Valid after an error or when polling has paused.
+    /// once it arrived. Until then, usage is the latest cumulative report
+    /// published to this stream. Reports from uncommitted attempts stay
+    /// private. Valid after an error or when polling has paused.
     pub fn partial(&self) -> CompletionResponse {
         let shared = self.reading.state();
         if let Some(response) = &shared.response {
