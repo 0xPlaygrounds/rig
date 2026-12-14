@@ -28,6 +28,8 @@ jobs:
     name: Release-plz
     needs: run-ci
     runs-on: ubuntu-latest
+    outputs:
+      rig_tag: ${{ steps.rig-release.outputs.tag }}
     permissions:
       pull-requests: write
       contents: write
@@ -41,7 +43,8 @@ jobs:
           alsa: "true"
       # No cache: a 1 GB entry only this job reads does not fit the repository's
       # cache budget, and no cached executable can run next to the registry token.
-      - uses: MarcoIeni/release-plz-action@v0.5
+      - id: release-plz
+        uses: MarcoIeni/release-plz-action@v0.5
         env:
           # release-plz works on a temporary copy of the repository, and
           # cargo-semver-checks builds each crate in its own placeholder
@@ -49,3 +52,23 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      - id: rig-release
+        shell: bash
+        env:
+          RELEASES: ${{ steps.release-plz.outputs.releases }}
+        run: |
+          tag=""
+          if [ -n "$RELEASES" ]; then
+            tag=$(printf '%s' "$RELEASES" | jq -r '(if type == "object" then .releases else . end // []) | map(select(.package_name == "rig")) | .[0].tag // empty')
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+  binaries:
+    name: Build & Publish Binaries
+    needs: release-plz
+    if: needs.release-plz.outputs.rig_tag != ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/binaries.yaml
+    with:
+      tag: ${{ needs.release-plz.outputs.rig_tag }}

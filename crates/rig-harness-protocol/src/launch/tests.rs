@@ -103,12 +103,17 @@ fn children(launch: &Launch) -> Vec<Command> {
         Purpose::Cargo,
         Purpose::Install(Path::new("/opt/rig")),
         Purpose::Rebuild,
+        Purpose::Download,
         Purpose::Stty,
     ];
     // A new purpose fails to compile here until it is listed above.
     for purpose in all {
         match purpose {
-            Purpose::Cargo | Purpose::Install(_) | Purpose::Rebuild | Purpose::Stty => {}
+            Purpose::Cargo
+            | Purpose::Install(_)
+            | Purpose::Rebuild
+            | Purpose::Download
+            | Purpose::Stty => {}
         }
     }
     let describing = launch.describing(
@@ -174,6 +179,7 @@ fn each_process_gets_only_the_variables_it_is_told() {
         (env::VERSION, "0.46.0 (abc)"),
         (env::SWITCHED_FROM, "5-6"),
         (env::WARNED, "1"),
+        (env::PLUGINS, "rig_tui::TuiPlugin"),
     ];
     let given = launch(&inherited);
     assert!(given.is_ok(), "{given:?}");
@@ -235,10 +241,16 @@ fn each_process_gets_only_the_variables_it_is_told() {
         (env::START, "new"),
         (env::RUN, "/home/.rig/runs/acp/1"),
         (env::VERSION, "0.46.0 (abc)"),
+        (env::PLUGINS, "rig_tui::TuiPlugin"),
     ]
     .map(|(name, value)| (name.to_owned(), value.to_owned()))
     .into();
     assert_eq!(set(&agent), expected);
+    assert_eq!(
+        envs(&launch.reexec()).get(env::PLUGINS),
+        Some(&None),
+        "reexec drops RIG_PLUGINS"
+    );
     let removed = removed(&agent);
     for name in [
         env::WARNING,
@@ -271,4 +283,35 @@ fn a_value_that_does_not_read_names_its_variable() {
             "{name}: {read:?}"
         );
     }
+}
+
+/// An empty `RIG_PLUGINS=""` is preserved as `Some("")` for an agent with zero
+/// built-in plugins, unlike unset `RIG_PLUGINS` (`None`).
+#[test]
+fn empty_plugins_is_preserved_distinct_from_unset() {
+    let run = RunDir::at("/home/.rig/runs/1");
+    let agent = |launch: &Launch| {
+        launch.agent(&Agent {
+            program: Path::new("/home/.rig/bin/good"),
+            args: &[],
+            dir: None,
+            run: &run,
+            version: "0.48.0",
+            launcher: None,
+        })
+    };
+    let empty = launch(&[(env::PLUGINS, "")]);
+    assert!(empty.is_ok(), "{empty:?}");
+    let Ok(empty) = empty else { return };
+    assert_eq!(empty.plugins.as_deref(), Some(""));
+    assert_eq!(
+        envs(&agent(&empty)).get(env::PLUGINS),
+        Some(&Some(String::new()))
+    );
+
+    let unset = launch(&[]);
+    assert!(unset.is_ok(), "{unset:?}");
+    let Ok(unset) = unset else { return };
+    assert_eq!(unset.plugins, None);
+    assert_eq!(envs(&agent(&unset)).get(env::PLUGINS), Some(&None));
 }

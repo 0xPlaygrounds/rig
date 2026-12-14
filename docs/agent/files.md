@@ -102,8 +102,10 @@ The settings tables this guide describes:
 | Path | What it holds |
 | --- | --- |
 | `project/` | The generated agent project, regenerated before each build. |
+| `project/prebuilt` | The prebuilt agent wrapper script. |
 | `safe-project/` | The generated default-plugins project for `rig --safe`, apart from `project/`. |
-| `target/` | cargo's build of the agent project, a few gigabytes. |
+| `safe-project/prebuilt` | The prebuilt agent wrapper script for safe mode. |
+| `target/` | cargo's build of the agent project, a few gigabytes (only populated when Cargo builds run). |
 | `bin/` | The builds, listed below. |
 | `build.log` | The last build's whole output. |
 | `safe-build.log` | The last `rig --safe` build's whole output. |
@@ -113,6 +115,7 @@ What `bin/` holds:
 
 | Name | What it is |
 | --- | --- |
+| `agent-<version>` | The prebuilt agent binary for that version. |
 | `good` | The last build that started. |
 | `staged` | A new build waiting for the next start. |
 | `staged-<session>` | A build made for one session's `rig` by its start or its `/reload`. |
@@ -121,6 +124,13 @@ What `bin/` holds:
 | `lock` | The build lock. |
 | `safe` | The build `rig --safe` starts. |
 | `safe.version` | The launcher version and source the safe build was built by. |
+
+### Installer locations
+
+The GitHub release installer puts the launcher at `~/.local/bin/rig` and
+the prebuilt agent at `~/.local/libexec/rig/agent-<version>`. Passing
+`--root <root>` puts them under `<root>/bin/rig` and
+`<root>/libexec/rig/agent-<version>`.
 
 ## What rig cleans up
 

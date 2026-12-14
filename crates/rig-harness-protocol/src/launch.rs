@@ -248,6 +248,8 @@ pub enum Purpose<'a> {
     /// it there, building the agent: it gets the home, the source and the
     /// session, so a `/update`'s build stages for that session.
     Rebuild,
+    /// `sh`, downloading and running the release installer (`rig update`).
+    Download,
     /// `stty`, on the launcher's terminal.
     Stty,
 }
@@ -267,6 +269,8 @@ pub struct Launch {
     pub terminal: bool,
     /// A rig checkout to build the agent from ([`env::SOURCE`]).
     pub source: Option<AbsPath>,
+    /// Prebuilt plugins passed via [`env::PLUGINS`]; preserved even when empty.
+    pub plugins: Option<String>,
     /// Its command line, after the program.
     pub args: Vec<OsString>,
     /// The secrets the launcher holds, by variable
@@ -338,6 +342,15 @@ impl Launch {
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect();
         let source = path(env::SOURCE)?;
+        let plugins = vars
+            .get(OsStr::new(env::PLUGINS))
+            .map(|value| {
+                value
+                    .to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| LaunchError::new(env::PLUGINS, "it is not UTF-8"))
+            })
+            .transpose()?;
         let launcher = AbsPath::within(here.as_ref(), launcher)
             .map_err(|why| LaunchError::new("its file", why))?;
         Ok(Self {
@@ -346,6 +359,7 @@ impl Launch {
             here,
             terminal,
             source,
+            plugins,
             args: args.into_iter().map(OsStr::to_owned).collect(),
             secrets,
             carry: Carry::read(&vars)?,
@@ -388,6 +402,9 @@ impl Launch {
             .env(env::RUN, agent.run.path())
             .env(env::VERSION, agent.version)
             .envs(&self.secrets);
+        if let Some(plugins) = &self.plugins {
+            command.env(env::PLUGINS, plugins);
+        }
         if let Some(stamp) = agent.launcher {
             command
                 .env(env::LAUNCHER, &self.launcher)
@@ -445,6 +462,7 @@ impl Launch {
                 }
                 command
             }
+            Purpose::Download => self.bare("sh"),
             Purpose::Stty => self.bare("stty"),
         }
     }

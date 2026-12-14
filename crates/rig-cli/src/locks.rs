@@ -106,6 +106,7 @@ pub fn sweep(home: &Home) {
             session.discard_unsaved_locked(lock).ok();
         }
     }
+    super::prebuilt::prune_agents(home);
 }
 
 /// How long a headless start waits for the build lock before it says so:

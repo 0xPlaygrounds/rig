@@ -181,6 +181,14 @@ fn agent() {
         calls("q1", "shell", json!({ "command": "true" })),
         reply("ran"),
     ]);
+    let plugins_env_tool = script(vec![
+        calls(
+            "p1",
+            "shell",
+            json!({ "command": "printf %s \"${RIG_PLUGINS-unset}\" > tool.plugins" }),
+        ),
+        reply("checked"),
+    ]);
     let mcp = script(vec![
         calls("m1", "files__add", json!({ "a": 2, "b": 3 })),
         reply("added"),
@@ -199,6 +207,7 @@ fn agent() {
         ("test/wait", &wait),
         ("test/mcp", &mcp),
         ("test/shell", &quick),
+        ("test/plugins-env", &plugins_env_tool),
         ("test/pair", &pair),
     ]);
     // A model of the catalog no key reaches.
@@ -258,6 +267,7 @@ fn agent() {
     .add_command("branch", "Fork an in-session branch", branch)
     .add_command("early", "Start a call early", early)
     .add_command("hold", "Wait until stopped", hold)
+    .add_command("plugins-env", "Record RIG_PLUGINS", plugins_env)
     .add_observer(asked)
     .add_observer(carry_on)
     .add_observer(release)
@@ -329,6 +339,14 @@ fn branch(In(args): In<CommandArgs>, mut commands: Commands) {
                 commands.write_message(Notice::info(target, "Branched into a new agent."));
             },
         );
+}
+
+/// Records `RIG_PLUGINS` seen by the ACP session process.
+fn plugins_env(In(args): In<CommandArgs>, root: Res<ProjectRoot>, mut commands: Commands) {
+    let value = std::env::var(rig_harness::harness_protocol::env::PLUGINS)
+        .unwrap_or_else(|_| "unset".to_owned());
+    std::fs::write(root.0.join("session.plugins"), value).ok();
+    commands.write_message(Notice::info(args.agent, "recorded"));
 }
 
 /// Carries on a turn the session restored, as a plugin may.

@@ -31,6 +31,7 @@ fn built(name: &str, body: &str) -> Home {
 fn stage_on(home: &Home, staged: &Path, staging: Staging) -> Result<()> {
     stage(
         &crate::test_launch(home, Path::new("/opt/rig/bin/rig"))?,
+        &artifact(home),
         staged,
         staging,
     )
@@ -119,7 +120,7 @@ fn a_known_build_whose_stamp_cannot_be_read_is_named() {
     let staged = home.bin().join("staged-for-session");
     let rejected = home.rejected();
     let made = fs::create_dir_all(&rejected);
-    let passed = passed_over(&home, &staged).map_err(|why| why.to_string());
+    let passed = passed_over(&home, &artifact(&home), &staged).map_err(|why| why.to_string());
     let restaged = stage_on(&home, &staged, Staging::OnlyNew).map_err(|why| why.to_string());
     let restaged = restaged.map(|()| staged.exists());
     let looped = std::os::unix::fs::symlink(home.staged(), home.staged());
@@ -147,15 +148,15 @@ fn a_rebuilt_rejected_build_is_passed_over_out_loud() {
                   > \"$RIG_DESCRIBE\"";
     let home = built("passed-over", report);
     let staged = home.bin().join("staged-for-session");
-    let before = passed_over(&home, &staged).ok();
+    let before = passed_over(&home, &artifact(&home), &staged).ok();
     let recorded = stamp(&artifact(&home)).map(|stamp| fs::write(home.rejected(), stamp));
     let restaged = stage_on(&home, &staged, Staging::OnlyNew).map_err(|why| why.to_string());
-    let after = passed_over(&home, &staged).ok();
+    let after = passed_over(&home, &artifact(&home), &staged).ok();
     let retried = stage_on(&home, &staged, Staging::Always).is_ok()
-        && passed_over(&home, &staged).is_ok_and(|passed| !passed);
+        && passed_over(&home, &artifact(&home), &staged).is_ok_and(|passed| !passed);
     // The retried build started, so it is the good build that runs.
     let promoted = fs::rename(&staged, home.good()).is_ok()
-        && passed_over(&home, &staged).is_ok_and(|passed| !passed);
+        && passed_over(&home, &artifact(&home), &staged).is_ok_and(|passed| !passed);
     fs::remove_dir_all(home.root()).ok();
     assert!(matches!(recorded, Ok(Ok(()))), "{recorded:?}");
     assert_eq!(
@@ -1511,7 +1512,15 @@ fn a_foreign_bevy_is_refused_before_cargo_compiles_and_the_advice_leads() {
         let shown = Shown::default();
         let mut log =
             BuildLog::create(home.build_log(), BuildOutput::Live, Box::new(shown.clone()));
-        let built = compile_logged(&launch, &home.project(), &plugins, &source, &mut log);
+        let built = compile_logged(
+            &launch,
+            &home.project(),
+            &plugins,
+            &source,
+            &mut log,
+            &crate::prebuilt::script(&home),
+            COMMIT,
+        );
         let failure = built.err().map(|why| log.fail(FailedAt::Build, &*why));
         let calls = fs::read_to_string(bin.join("cargo.calls")).unwrap_or_default();
         let calls: Vec<String> = calls.lines().map(str::to_owned).collect();
@@ -1635,5 +1644,89 @@ fn a_foreign_bevy_is_refused_before_cargo_compiles_and_the_advice_leads() {
     assert_eq!(
         errors.first().map(String::as_str),
         Some("error: registry unavailable")
+    );
+}
+
+/// With a prebuilt agent installed under `RIG_SOURCE`-free registry mode and
+/// no `cargo` on `PATH`, `compile_logged` writes the wrapper script without
+/// running cargo; when `rig-inspect` is enabled, it fails with an `Explained`
+/// error naming the plugin, `https://rustup.rs`, and `rig plugin disable`.
+#[cfg(unix)]
+#[test]
+fn compile_logged_writes_prebuilt_script_or_explains_missing_cargo() {
+    const PROBE: &str = "RIG_PREBUILT_BUILD_PROBE";
+    let Some(root) = std::env::var_os(PROBE).map(PathBuf::from) else {
+        let root = std::env::temp_dir().join(format!("rig-prebuilt-build-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        let empty_path = root.join("empty-path");
+        fs::create_dir_all(&empty_path).ok();
+        let name = "build::tests::compile_logged_writes_prebuilt_script_or_explains_missing_cargo";
+        let output = std::env::current_exe().and_then(|test| {
+            Command::new(test)
+                .args(["--exact", name, "--test-threads", "1"])
+                .env(PROBE, &root)
+                .env("PATH", &empty_path)
+                .output()
+        });
+        fs::remove_dir_all(&root).ok();
+        let output = output.map(|output| {
+            let said = String::from_utf8_lossy(&output.stdout).into_owned();
+            (output.status.success() && said.contains("1 passed"), said)
+        });
+        return assert!(matches!(output, Ok((true, _))), "{output:?}");
+    };
+    let home = Home::at(root.join("home"));
+    let prefix = root.join("prefix");
+    let launcher = prefix.join("bin/rig");
+    let agent = prefix.join("libexec/rig").join(format!(
+        "agent-{}{}",
+        crate::VERSION,
+        std::env::consts::EXE_SUFFIX
+    ));
+    for path in [&launcher, &agent] {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).ok();
+        }
+        fs::write(path, "#!/bin/sh\nexit 0\n").ok();
+        fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).ok();
+    }
+    let launch = crate::test_launch(&home, &launcher);
+    let Ok(launch) = launch else {
+        return assert!(launch.is_ok());
+    };
+    let mut plugins = project::defaults();
+    let mut log = BuildLog::create(home.build_log(), BuildOutput::LogOnly, Box::new(Vec::new()));
+    let script_path = crate::prebuilt::script(&home);
+    let ok = compile_logged(
+        &launch,
+        &home.project(),
+        &plugins,
+        &RigSource::Registry,
+        &mut log,
+        &script_path,
+        "",
+    );
+    assert_eq!(ok.ok(), Some(script_path.clone()));
+    assert!(script_path.is_file());
+
+    plugins.on.push("rig_inspect::InspectPlugin".to_owned());
+    let err = compile_logged(
+        &launch,
+        &home.project(),
+        &plugins,
+        &RigSource::Registry,
+        &mut log,
+        &script_path,
+        "",
+    );
+    assert!(err.is_err(), "expected missing cargo failure");
+    let Some(failure) = err.err() else { return };
+    assert!(failure.is::<Explained>(), "{failure}");
+    let msg = failure.to_string();
+    assert!(msg.contains("rig_inspect::InspectPlugin"), "{msg}");
+    assert!(msg.contains("https://rustup.rs"), "{msg}");
+    assert!(
+        msg.contains("rig plugin disable rig_inspect::InspectPlugin"),
+        "{msg}"
     );
 }

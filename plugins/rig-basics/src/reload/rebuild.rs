@@ -204,9 +204,9 @@ fn start_queued_reload(
             *status = ReloadStatus::Building { latest: None };
             match rebuild {
                 Rebuild::Build => "Rebuilding the agent…".to_owned(),
-                Rebuild::Update => "Updating rig with `rig update`, then building the agent \
-                                    with it; after a change this takes 2-3 minutes…"
-                    .to_owned(),
+                Rebuild::Update => {
+                    "Updating rig with `rig update`, then building the agent with it…".to_owned()
+                }
             }
         }
         Err(failure) => format!("Could not start the rebuild: {failure}"),

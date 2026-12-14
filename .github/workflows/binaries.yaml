@@ -1,0 +1,279 @@
+name: Release Binaries
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag to build and publish (e.g. v0.47.2)
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional release tag to build and publish (e.g. v0.47.2)
+        required: false
+        type: string
+        default: ""
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - crates/rig-cli/**
+      - crates/rig-prebuilt/**
+      - crates/rig-harness/**
+      - crates/rig-harness-protocol/**
+      - plugins/**
+      - scripts/install.sh
+      - .github/scripts/smoke-binaries.sh
+      - .github/workflows/binaries.yaml
+      - .github/workflows/cd.yaml
+      - release-plz.toml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            cmake_osx_architectures: x86_64
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+
+      - name: Resolve version
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          version=$(awk '
+            /^\[workspace\.package\]$/ { in_pkg = 1; next }
+            /^\[/ { in_pkg = 0 }
+            in_pkg && /^version[[:space:]]*=/ {
+              gsub(/.*=[[:space:]]*"|".*/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)
+          if [ -z "$version" ]; then
+            echo "::error::could not read workspace.package.version from Cargo.toml"
+            exit 1
+          fi
+          if [ -n "$TAG" ] && [ "$version" != "${TAG#v}" ]; then
+            echo "::error::Cargo.toml version ($version) does not match tag $TAG"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Install Linux musl build dependencies
+        if: endsWith(matrix.target, '-linux-musl')
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y musl-tools cmake
+
+      - uses: ./.github/actions/rust-setup
+        with:
+          target: ${{ matrix.target }}
+
+      - name: Build rig and rig-prebuilt
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          RIG_RELEASE: "1"
+          MATRIX_CMAKE_OSX_ARCHITECTURES: ${{ matrix.cmake_osx_architectures }}
+        run: |
+          if [ -n "$MATRIX_CMAKE_OSX_ARCHITECTURES" ]; then
+            export CMAKE_OSX_ARCHITECTURES="$MATRIX_CMAKE_OSX_ARCHITECTURES"
+          fi
+          cargo build --locked --profile dist --target "$TARGET" -p rig --bin rig -p rig-prebuilt --bin rig-prebuilt
+
+      - name: Verify static Linux musl binaries
+        if: endsWith(matrix.target, '-linux-musl')
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          for bin in "target/$TARGET/dist/rig" "target/$TARGET/dist/rig-prebuilt"; do
+            if readelf -d "$bin" | grep -q '(NEEDED)'; then
+              echo "::error::$bin is dynamically linked"
+              readelf -d "$bin"
+              exit 1
+            fi
+          done
+
+      - name: Pack archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          stage="$RUNNER_TEMP/stage"
+          rm -rf "$stage"
+          mkdir -p "$stage/bin" "$stage/libexec/rig"
+          cp "target/$TARGET/dist/rig" "$stage/bin/rig"
+          cp "target/$TARGET/dist/rig-prebuilt" "$stage/libexec/rig/agent-$VERSION"
+          cp LICENSE "$stage/LICENSE"
+          chmod 0755 "$stage/bin/rig" "$stage/libexec/rig/agent-$VERSION"
+          tar -C "$stage" -czf "$RUNNER_TEMP/rig-${TARGET}.tar.gz" bin/rig "libexec/rig/agent-$VERSION" LICENSE
+
+          if [ "$TARGET" = "x86_64-unknown-linux-musl" ]; then
+            mkdir -p "$RUNNER_TEMP/metadata"
+            cp scripts/install.sh "$RUNNER_TEMP/metadata/install.sh"
+            cp .github/scripts/smoke-binaries.sh "$RUNNER_TEMP/metadata/smoke-binaries.sh"
+            chmod 0755 "$RUNNER_TEMP/metadata/install.sh" "$RUNNER_TEMP/metadata/smoke-binaries.sh"
+            printf '%s\n' "$VERSION" > "$RUNNER_TEMP/metadata/VERSION"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rig-${{ matrix.target }}
+          path: ${{ runner.temp }}/rig-${{ matrix.target }}.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        with:
+          name: release-metadata
+          path: ${{ runner.temp }}/metadata
+
+  smoke-macos:
+    name: Smoke (macOS / aarch64-apple-darwin)
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rig-aarch64-apple-darwin
+          path: ${{ runner.temp }}/work
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-metadata
+          path: ${{ runner.temp }}/work
+
+      - name: Run smoke test without cargo or rustc
+        shell: sh
+        env:
+          WORK: ${{ runner.temp }}/work
+          TARGET: aarch64-apple-darwin
+          SMOKE_SHELL: /bin/zsh
+          SMOKE_RC: .zshrc
+        run: sh "$WORK/smoke-binaries.sh"
+
+  smoke-linux:
+    name: Smoke (${{ matrix.target }} / ${{ matrix.image }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            image: debian:bookworm-slim
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            image: alpine:3.21
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            image: debian:bookworm-slim
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            image: alpine:3.21
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rig-${{ matrix.target }}
+          path: ${{ runner.temp }}/work
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-metadata
+          path: ${{ runner.temp }}/work
+
+      - name: Run container smoke test without cargo or rustc
+        shell: bash
+        env:
+          WORK: ${{ runner.temp }}/work
+          TARGET: ${{ matrix.target }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          docker run --rm \
+            -v "$WORK:/work" \
+            -e WORK=/work \
+            -e "TARGET=$TARGET" \
+            -e SMOKE_SHELL=/bin/sh \
+            -e SMOKE_RC=.profile \
+            "$IMAGE" sh /work/smoke-binaries.sh
+
+  publish:
+    name: Publish Release Assets
+    needs: [build, smoke-macos, smoke-linux]
+    if: github.event_name != 'pull_request' && inputs.tag != ''
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rig-x86_64-unknown-linux-musl
+          path: ${{ runner.temp }}/assets
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rig-aarch64-unknown-linux-musl
+          path: ${{ runner.temp }}/assets
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rig-aarch64-apple-darwin
+          path: ${{ runner.temp }}/assets
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rig-x86_64-apple-darwin
+          path: ${{ runner.temp }}/assets
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-metadata
+          path: ${{ runner.temp }}/assets
+
+      - name: Generate SHA256SUMS and upload release assets
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd "$RUNNER_TEMP/assets"
+          sha256sum \
+            rig-x86_64-unknown-linux-musl.tar.gz \
+            rig-aarch64-unknown-linux-musl.tar.gz \
+            rig-aarch64-apple-darwin.tar.gz \
+            rig-x86_64-apple-darwin.tar.gz \
+            > SHA256SUMS
+
+          gh release upload "$TAG" \
+            rig-x86_64-unknown-linux-musl.tar.gz \
+            rig-aarch64-unknown-linux-musl.tar.gz \
+            rig-aarch64-apple-darwin.tar.gz \
+            rig-x86_64-apple-darwin.tar.gz \
+            install.sh \
+            SHA256SUMS \
+            --clobber
+
+          is_prerelease=$(gh release view "$TAG" --json isPrerelease -q .isPrerelease)
+          if [ "$is_prerelease" != "true" ]; then
+            gh release edit "$TAG" --latest
+          fi

@@ -25,13 +25,13 @@ const TUI: &str = "rig_tui::TuiPlugin";
 /// The generated package's name, and so its binary's.
 pub const PACKAGE: &str = "rig-harness-agent";
 
-/// The rig checkout this launcher is built in, when it is built from one:
-/// `crates/rig-cli` is two folders below its root.
-pub(super) const CHECKOUT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+/// The rig checkout this launcher was built in, when it was built from one
+/// without `RIG_RELEASE=1`; empty otherwise.
+pub(super) const CHECKOUT: &str = env!("RIG_CHECKOUT");
 
 /// The plugins on that the agent builds: without the terminal view, none
 /// of its crate, so nothing builds rig-tui.
-fn built(plugins: &Plugins) -> impl Iterator<Item = &str> {
+pub(super) fn built(plugins: &Plugins) -> impl Iterator<Item = &str> {
     let view = plugins.on.iter().any(|plugin| plugin == TUI);
     let part = |plugin: &str| built_in(plugin).is_some_and(|it| it.krate == "rig-tui");
     (plugins.on.iter().map(String::as_str)).filter(move |plugin| view || !part(plugin))
@@ -83,6 +83,9 @@ impl RigSource {
                 .into());
             }
             return Ok(Self::Local(checkout));
+        }
+        if CHECKOUT.is_empty() {
+            return Ok(Self::Registry);
         }
         let installed_from = std::path::absolute(CHECKOUT)?;
         let cargo_home = std::env::var_os("CARGO_HOME")

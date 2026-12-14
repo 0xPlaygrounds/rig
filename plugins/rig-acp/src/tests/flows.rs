@@ -1172,3 +1172,34 @@ fn text_a_reviewer_gives_a_reply_that_streamed_reasoning_reaches_the_client_once
         assert!(router.is_some(), "the router ran");
     }
 }
+
+/// `RIG_PLUGINS` reaches an ACP session child so a prebuilt agent keeps
+/// its plugins, while a tool process started by that session drops it.
+#[test]
+fn rig_plugins_reaches_an_acp_session_and_not_a_tool_process() {
+    let mut place = Place::new("rig-plugins-env");
+    place.env.push((
+        rig_harness::harness_protocol::env::PLUGINS.to_owned(),
+        "rig_acp::AcpPlugin,rig_tui::TuiPlugin".to_owned(),
+    ));
+    let router = drive(&place, acp::ClientCapabilities::new(), async |driven| {
+        let new = driven.new_session(Vec::new()).await;
+        assert!(new.is_some(), "no session");
+        let Some(new) = new else { return };
+        let id = new.session_id;
+        assert!(driven.prompt(&id, "/plugins-env").await.is_ok());
+        assert!(driven.model(&id, "test/plugins-env").await);
+        assert_eq!(
+            driven.prompt(&id, "Check env.").await.ok(),
+            Some(acp::StopReason::EndTurn)
+        );
+    });
+    assert!(router.is_some(), "the router ran");
+    let session = std::fs::read_to_string(place.project.join("session.plugins")).ok();
+    let tool = std::fs::read_to_string(place.project.join("tool.plugins")).ok();
+    assert_eq!(
+        session.as_deref(),
+        Some("rig_acp::AcpPlugin,rig_tui::TuiPlugin")
+    );
+    assert_eq!(tool.as_deref(), Some("unset"));
+}
