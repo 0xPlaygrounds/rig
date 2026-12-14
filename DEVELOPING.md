@@ -268,8 +268,9 @@ cargo xtask catalog sync --from ../api.json
 
 Finish implementation, examples, tests, migration notes, and scope review.
 Inspect the complete intended diff against its actual merge base, including
-staged, unstaged, and relevant untracked files. Preserve unrelated changes
-and complete independent full-diff review before authorized publication.
+staged, unstaged, and relevant untracked files. Review formatting and
+whitespace in the diff. Preserve unrelated changes and complete independent
+full-diff review before authorized publication.
 Validate findings; fix confirmed P0/P1 and in-scope lower-severity issues, or
 document why lower-severity findings should remain. Repeat independent review
 after fixes.
