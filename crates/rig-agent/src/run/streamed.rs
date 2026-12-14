@@ -19,7 +19,6 @@ use rig_core::completion::Message;
 use rig_core::error::ProviderError;
 use rig_core::message::{AssistantContent, AssistantMessage, ToolCall, ToolName};
 use rig_core::streaming::{Item, PartKind, StreamEvent};
-use rig_core::tool::feedback::invalid_call_feedback;
 
 use super::policy::TurnPolicy;
 
@@ -132,9 +131,12 @@ impl PartialStreamedTurn {
     pub fn rollback_messages(&self, invalid_tool_call: ToolCall, feedback: String) -> [Message; 2] {
         // `content_with` always places the call it is given, so `invalid_at` is set.
         let (content, invalid_at) = self.content_with(Some(invalid_tool_call));
-        let results = invalid_call_feedback(&content, invalid_at.unwrap_or(usize::MAX), &feedback);
-        let assistant_message = Message::Assistant(self.head.clone().with_content(content));
-        [assistant_message, Message::User { content: results }]
+        super::feedback_messages(
+            self.head.clone(),
+            content,
+            invalid_at.unwrap_or(usize::MAX),
+            &feedback,
+        )
     }
 }
 

@@ -33,16 +33,16 @@ use super::{
     ModelHandle,
     completion::{PreparedCompletionRequest, build_prepared_completion_request},
     hook::{
-        AgentHook, CompletionCallEvent, HookAction, HookContext, HookStack, InvalidToolCallAction,
-        InvalidToolCallContext, ModelSelection, ModelTurnFinished, OutcomeAction, ReasoningDelta,
-        RunSettled, RunStart, SettledOutcome, StepEventKind, TextDelta, ToolCallDelta,
+        AgentHook, CompletionCallEvent, HookAction, HookContext, HookStack, InvalidToolCallContext,
+        ModelSelection, ModelTurnFinished, OutcomeAction, ReasoningDelta, RunSettled, RunStart,
+        SettledOutcome, StepEventKind, TextDelta, ToolCallDelta,
     },
     runner::AgentRunner,
     telemetry::{build_chat_span, new_execute_tool_span},
 };
 use crate::run::{
     AgentRun, AgentRunStep, ExecCall, MalformedCall, ModelTurn, ModelTurnOutcome, PendingToolCall,
-    ToolAnswer, UnhandledInvalidToolCall,
+    ToolAnswer,
     response::{CompletionCall, PromptResponse, finalize_output_tool_choice},
     streamed::{StreamedResolution, StreamedTurnAssembler, StreamedTurnEvent},
 };
@@ -404,10 +404,14 @@ pub(crate) fn drive_agent(
                                 let mut turn_recovered = false;
                                 let mut held: BTreeMap<Part, Vec<StreamEvent>> = BTreeMap::new();
                                 let mut ahead = VecDeque::new();
-                                while let Some(item) = match ahead.pop_front() {
-                                    Some(item) => item,
-                                    None => stream.next().await,
-                                } {
+                                let assembler = 'events: loop {
+                                    let item = match ahead.pop_front() {
+                                        Some(item) => item,
+                                        None => stream.next().await,
+                                    };
+                                    let Some(item) = item else {
+                                        break Some(assembler);
+                                    };
                                     let item = match item {
                                         Ok(item) => item,
                                         Err(err) => {
@@ -545,69 +549,44 @@ pub(crate) fn drive_agent(
                                                 } else {
                                                     None
                                                 };
-                                                let action = hook_action.or_else(|| {
-                                                    match run.unhandled_invalid_tool_call() {
-                                                        UnhandledInvalidToolCall::Fail => {
-                                                            Some(InvalidToolCallAction::fail())
-                                                        }
-                                                        UnhandledInvalidToolCall::Ignore => None,
-                                                    }
-                                                });
-                                                let resolution = match match action {
+                                                let action = hook_action
+                                                    .or_else(|| run.unhandled_action());
+                                                let resolution = match action {
                                                     Some(action) => run
                                                         .resolve_streamed_invalid_tool_call(
                                                             &partial, &invalid, action,
                                                         ),
                                                     None => run.ignore_streamed_invalid_tool_call(),
-                                                } {
+                                                };
+                                                let resolution = match resolution {
                                                     Ok(res) => res,
                                                     Err(err) => {
                                                         turn_err = Some(err);
                                                         break 'stream_turn;
                                                     }
                                                 };
+                                                next = assembler
+                                                    .resolve_pending_invalid(&resolution);
                                                 match resolution {
                                                     StreamedResolution::Ignored => {
-                                                        assembler
-                                                            .resolve_pending_invalid(&resolution);
                                                         if let Some(part) = rejected {
                                                             held.remove(&part);
                                                         }
-                                                        item_slot = None;
                                                     }
                                                     StreamedResolution::Repaired { .. } => {
                                                         turn_recovered = true;
-                                                        next = assembler
-                                                            .resolve_pending_invalid(&resolution);
                                                     }
                                                     StreamedResolution::TurnAbandoned => {
-                                                        assembler
-                                                            .resolve_pending_invalid(&resolution);
                                                         held.clear();
-                                                        match scope
-                                                            .finish_stream(
-                                                                stream,
-                                                                &mut run,
-                                                                &chat_span,
-                                                                observe_outcome,
-                                                            )
-                                                            .await
-                                                        {
-                                                            Ok((_, call)) => {
-                                                                yield Ok(DriveItem::Surfaced(
-                                                                    Surfaced::CompletionCall(call),
-                                                                ));
-                                                            }
-                                                            Err(err) => turn_err = Some(err),
-                                                        }
-                                                        break 'stream_turn;
+                                                        break 'events None;
                                                     }
                                                 }
                                             }
                                         }
                                     }
-                                }
+                                };
 
+                                // Even an abandoned stream must drain and report its usage once.
                                 let (response, call) = match scope
                                     .finish_stream(stream, &mut run, &chat_span, observe_outcome)
                                     .await
@@ -620,10 +599,13 @@ pub(crate) fn drive_agent(
                                 };
                                 yield Ok(DriveItem::Surfaced(Surfaced::CompletionCall(call)));
 
+                                let Some(assembler) = assembler else {
+                                    break 'stream_turn;
+                                };
                                 let streamed_turn = assembler.finish(response);
                                 streaming.last_response_id =
                                     response.response_id().map(str::to_owned);
-                                let mut final_turn_content = std::mem::replace(
+                                let final_turn_content = std::mem::replace(
                                     &mut response.choice,
                                     streamed_turn.choice.clone(),
                                 );
@@ -638,6 +620,11 @@ pub(crate) fn drive_agent(
                                     &mut scope,
                                     attempt_max_tokens,
                                     turn_recovered,
+                                    |_, scope| rig_core::telemetry::record_model_output(
+                                        &chat_span,
+                                        scope.choice(),
+                                        streaming.record_telemetry_content,
+                                    ),
                                 )
                                 .await
                                 {
@@ -649,9 +636,8 @@ pub(crate) fn drive_agent(
                                 };
                                 match settlement {
                                     ModelTurnDecision::Advance { replaced } => {
-                                        if let Some(choice) = replaced {
-                                            final_turn_content = choice;
-                                        }
+                                        streaming.last_final_choice =
+                                            replaced.unwrap_or(final_turn_content);
                                     }
                                     ModelTurnDecision::Retried => {
                                         yield Ok(DriveItem::Surfaced(
@@ -659,24 +645,8 @@ pub(crate) fn drive_agent(
                                                 turn: hook_ctx.turn(),
                                             },
                                         ));
-                                        break 'stream_turn;
-                                    }
-                                    ModelTurnDecision::Terminate(reason) => {
-                                        rig_core::telemetry::record_model_output(
-                                            &chat_span,
-                                            scope.choice(),
-                                            streaming.record_telemetry_content,
-                                        );
-                                        turn_err = Some(run.cancel_error(reason));
-                                        break 'stream_turn;
                                     }
                                 }
-                                rig_core::telemetry::record_model_output(
-                                    &chat_span,
-                                    scope.choice(),
-                                    streaming.record_telemetry_content,
-                                );
-                                streaming.last_final_choice = final_turn_content;
                             }
                             scope.fire(&runner, &hook_ctx, turn_err.as_ref()).await;
                             turn_err
@@ -1246,7 +1216,7 @@ impl StreamingTurnSource {
 }
 
 /// Resolved outcome of the shared, medium-neutral model-turn hook.
-pub(crate) enum ModelTurnDecision {
+enum ModelTurnDecision {
     /// Accept the turn and advance normally. Carries the content a hook
     /// replaced the turn with, when one did. The streaming surface's final item
     /// follows it.
@@ -1255,33 +1225,23 @@ pub(crate) enum ModelTurnDecision {
     },
     /// The turn was rejected and the run is ready to issue another model call.
     Retried,
-    /// Stop the run with the supplied reason.
-    Terminate(String),
 }
 
-/// Settle a parked model turn: close the completion `scope` with
-/// [`AgentHook::on_outcome`] (a replacement lands on the parked turn, a
-/// `Cancelled` replacement terminates), then
-/// [`AgentHook::on_model_turn_finished`] and apply its action to the sans-IO
-/// run. Both media close an accepted turn in this slot, after the run
-/// validated the answer's tool calls and while the turn can still be
-/// replaced. A `recovered` turn fires neither hook and advances; the engine
-/// closes its scope, observe-only, as it does for every attempt that ends
-/// unsettled. Both drivers call this once per accepted attempt, so retry
-/// history, tool-turn rejection, and state transitions cannot diverge by
-/// medium. `scope` holds this attempt's response with the choice the hooks
-/// see, and `max_tokens` the cap it was prepared with. The callers own what
-/// happens next: both record the accepted turn's telemetry, and the streaming
-/// driver also keeps the content its final item surfaces.
-pub(crate) async fn settle_model_turn<M>(
+/// Close an accepted turn with `on_outcome`, then `on_model_turn_finished`.
+/// Recovered turns advance with only the driver's observe-only close.
+/// Record content on advance or termination, never on retry. Unary telemetry
+/// uses the parked choice and streaming telemetry the scope's choice.
+async fn settle_model_turn<M>(
     runner: &AgentRunner,
     hook_ctx: &HookContext,
     run: &mut AgentRun,
     scope: &mut CompletionScope<M>,
     max_tokens: Option<u64>,
     recovered: bool,
+    record: impl FnOnce(&AgentRun, &CompletionScope<M>),
 ) -> Result<ModelTurnDecision, PromptError> {
     if recovered {
+        record(run, scope);
         return Ok(ModelTurnDecision::Advance { replaced: None });
     }
     let (action, response) = scope.close(runner, hook_ctx).await?;
@@ -1299,7 +1259,8 @@ pub(crate) async fn settle_model_turn<M>(
         }
         OutcomeAction::Replace(Err(report)) => {
             if report.kind == ErrorKind::Cancelled {
-                return Ok(ModelTurnDecision::Terminate(report.message));
+                record(run, scope);
+                return Err(run.cancel_error(report.message));
             }
             return Err(PromptError::Report(report));
         }
@@ -1321,14 +1282,15 @@ pub(crate) async fn settle_model_turn<M>(
             },
         )
         .await;
-    match action {
-        HookAction::Continue => Ok(ModelTurnDecision::Advance { replaced }),
-        HookAction::Apply(request) => {
-            run.retry_model_turn(request)?;
-            Ok(ModelTurnDecision::Retried)
-        }
-        HookAction::Stop(reason) => Ok(ModelTurnDecision::Terminate(reason)),
+    if let HookAction::Apply(request) = action {
+        run.retry_model_turn(request)?;
+        return Ok(ModelTurnDecision::Retried);
     }
+    record(run, scope);
+    if let HookAction::Stop(reason) = action {
+        return Err(run.cancel_error(reason));
+    }
+    Ok(ModelTurnDecision::Advance { replaced })
 }
 
 /// Dispatch any effect through the agent's handlers at the dispatch boundary:
@@ -1422,23 +1384,6 @@ impl UnaryTurnSource {
         chat_span: tracing::Span,
         scope: &mut CompletionScope<Self>,
     ) -> Result<(), PromptError> {
-        // Content telemetry for the accepted provider turn. Called at each
-        // terminal site (stop, terminate, accept) rather than hoisted: a
-        // retried turn must not record output for the discarded attempt.
-        let record_accepted_turn = |run: &AgentRun| {
-            if runner.config.record_telemetry_content
-                && let Some(choice) = run.accepted_turn_choice()
-            {
-                rig_core::telemetry::record_model_output(&chat_span, &choice, true);
-            }
-        };
-
-        // Bound before the builder is consumed: this is the cap this exact
-        // attempt was prepared with, patches included, and it is what the
-        // per-turn hook reports. Reading it later off the agent config would
-        // silently drop a completion-call hook's patch.
-        let attempt_max_tokens = prepared.max_tokens;
-
         let response = scope
             .dispatch_response(runner, &prepared.model)
             .instrument(chat_span.clone())
@@ -1453,39 +1398,35 @@ impl UnaryTurnSource {
                         .hooks
                         .on_invalid_tool_call(hook_ctx, &context)
                         .await;
-                    let resolution = match action {
+                    outcome = match action {
                         Some(action) => run.resolve_invalid_tool_call(action),
                         None => run.resolve_unhandled_invalid_tool_call(),
-                    };
-                    outcome = resolution?;
+                    }?;
                 }
-                ModelTurnOutcome::TurnRetried => break,
+                ModelTurnOutcome::TurnRetried => return Ok(()),
                 ModelTurnOutcome::Continue {
                     response_hook_suppressed,
                 } => {
-                    let settlement = settle_model_turn(
+                    settle_model_turn(
                         runner,
                         hook_ctx,
                         run,
                         scope,
-                        attempt_max_tokens,
+                        prepared.max_tokens,
                         response_hook_suppressed,
+                        |run, _| {
+                            if runner.config.record_telemetry_content
+                                && let Some(choice) = run.accepted_turn_choice()
+                            {
+                                rig_core::telemetry::record_model_output(&chat_span, &choice, true);
+                            }
+                        },
                     )
                     .await?;
-                    match settlement {
-                        ModelTurnDecision::Advance { .. } => {}
-                        ModelTurnDecision::Retried => break,
-                        ModelTurnDecision::Terminate(reason) => {
-                            record_accepted_turn(run);
-                            return Err(run.cancel_error(reason));
-                        }
-                    }
-                    record_accepted_turn(run);
-                    break;
+                    return Ok(());
                 }
             }
         }
-        Ok(())
     }
 }
 
