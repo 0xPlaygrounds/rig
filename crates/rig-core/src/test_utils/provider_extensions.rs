@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::completion::{CacheRetention, Effort, Reasoning, ServiceTier, Verbosity};
 use crate::completion::{
-    CompletionRequest, CompletionResponse, ExtraKey, GenerationOptions, OnUnsupported,
+    CompletionRequest, CompletionResponse, ExtraKey, GenerationOptions, KeyTarget, OnUnsupported,
     ProviderOptions, ToolDefinition,
 };
 use crate::error::ProviderError;
@@ -65,7 +65,10 @@ pub(crate) fn recorded_reply(provider: &str, scenario: &str, index: usize) -> St
 }
 
 /// The value reply key `key` reads from `reply`, which must decode.
-pub(crate) fn extra_of<K: ExtraKey>(reply: &CompletionResponse, key: K) -> Option<K::Value> {
+pub(crate) fn extra_of<V>(
+    reply: &CompletionResponse,
+    key: ExtraKey<impl KeyTarget, V>,
+) -> Option<V> {
     reply
         .extra(key)
         .unwrap_or_else(|error| panic!("the reply field decodes: {error}"))

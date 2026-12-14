@@ -87,7 +87,7 @@ pub enum Hook {
     DemandDone,
     /// `on_run_start` dispatches `add(1, 2)` through the run's bus.
     LookupBeforeRun,
-    /// `on_model_select` → `Select(fast)` on every turn after the first.
+    /// `on_model_select` → `HookAction::select(fast)` on every turn after the first.
     RouteAfterFirstTurn,
     /// `on_run_start` → `Stop`.
     StopAtStart,
@@ -150,9 +150,9 @@ pub enum Hook {
     PatchActiveToolsNoneSecond,
     /// `on_completion_call` → a prior exchange as turn 1's history.
     PatchHistoryFirst,
-    /// `on_model_select` → `Select("fast")` on the first turn only.
+    /// `on_model_select` → `HookAction::select("fast")` on the first turn only.
     RouteOnFirstTurn,
-    /// `on_model_select` → `Select("late")` on every turn: a route
+    /// `on_model_select` → `HookAction::select("late")` on every turn: a route
     /// registered after build.
     SelectLate,
     /// `on_model_turn_finished` → `Stop` after turn `n`, named by `n`

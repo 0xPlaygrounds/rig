@@ -88,7 +88,8 @@ async fn an_agents_log_carries_its_spec_and_the_agent_checks_it() {
 /// row. Each is a refusal with both sides in the message.
 #[tokio::test]
 async fn the_header_names_the_program_and_the_agent_refuses_another() {
-    use rig_agent::agent::{AgentHook, HookContext, RunStart, RunStartAction};
+    use rig_agent::agent::{AgentHook, HookAction, HookContext, RunStart};
+    use rig_agent::completion::Message;
     use rig_core::effect::EffectFamily;
 
     #[derive(serde::Deserialize)]
@@ -116,8 +117,12 @@ async fn the_header_names_the_program_and_the_agent_refuses_another() {
 
     struct Tagger;
     impl AgentHook for Tagger {
-        async fn on_run_start(&self, _ctx: &HookContext, _event: RunStart<'_>) -> RunStartAction {
-            RunStartAction::Continue
+        async fn on_run_start(
+            &self,
+            _ctx: &HookContext,
+            _event: RunStart<'_>,
+        ) -> HookAction<Message> {
+            HookAction::Continue
         }
     }
 

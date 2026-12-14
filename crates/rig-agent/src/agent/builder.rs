@@ -17,7 +17,7 @@ use rig_core::serve::adapters::{ModelAdapter, RetrieveAdapter};
 use rig_core::serve::{ErasedHandler, Recorder};
 use rig_core::{
     completion::{
-        Document, IntoOpt, MapOptionKey, ModelRef, OptionKey, ProviderOptions,
+        Document, IntoOpt, KeyTarget, MapOptionKey, ModelRef, OptionKey, ProviderOptions,
         ProviderToolDefinition,
     },
     effect::{HandlerKey, Key, RetrieveQuery},
@@ -27,7 +27,7 @@ use rig_core::{
 use schemars::{JsonSchema, Schema, schema_for};
 
 use crate::{
-    agent::{AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, RequestPatch},
+    agent::{AgentHook, CompletionCallEvent, HookAction, HookContext, RequestPatch},
     completion::message::ToolChoice,
     tool::{
         DynamicTool, Tool, ToolSet,
@@ -54,19 +54,17 @@ impl AgentHook for DynamicContext {
         &self,
         ctx: &HookContext,
         event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         let Some(query) = super::completion::retrieval_query(event.prompt, event.history) else {
-            return CompletionCallAction::continue_run();
+            return HookAction::Continue;
         };
         let Some(key) = self.key.get() else {
-            return CompletionCallAction::stop(
-                "dynamic context is keyed at build; this hook was not built",
-            );
+            return HookAction::stop("dynamic context is keyed at build; this hook was not built");
         };
         let index = match ctx.bind(key) {
             Ok(index) => index,
             Err(report) => {
-                return CompletionCallAction::stop(format!(
+                return HookAction::stop(format!(
                     "failed to bind the dynamic context index: {report}"
                 ));
             }
@@ -77,7 +75,7 @@ impl AgentHook for DynamicContext {
             .samples(self.samples as u64)
             .build();
         match index.top_n::<serde_json::Value>(request).await {
-            Ok(results) => CompletionCallAction::patch(RequestPatch::new().extra_context(
+            Ok(results) => HookAction::Apply(RequestPatch::new().extra_context(
                 results.into_iter().map(|result| {
                     Document {
                         text: serde_json::to_string_pretty(&result.document)
@@ -87,9 +85,7 @@ impl AgentHook for DynamicContext {
                     }
                 }),
             )),
-            Err(error) => {
-                CompletionCallAction::stop(format!("failed to retrieve dynamic context: {error}"))
-            }
+            Err(error) => HookAction::stop(format!("failed to retrieve dynamic context: {error}")),
         }
     }
 }
@@ -287,7 +283,7 @@ impl AgentBuilder {
     /// Set the typed provider option `key` to `value` on every request of
     /// this agent ([`ProviderOptions::set`]). A value that does not
     /// serialize fails each request's encode.
-    pub fn opt<K: OptionKey>(mut self, key: K, value: impl IntoOpt<K::Value>) -> Self {
+    pub fn opt<V>(mut self, key: OptionKey<impl KeyTarget, V>, value: impl IntoOpt<V>) -> Self {
         let spec = self.config.spec_mut();
         spec.provider_options = std::mem::take(&mut spec.provider_options).set(key, value);
         self
@@ -295,10 +291,11 @@ impl AgentBuilder {
 
     /// Append `item` to the typed list option `key` on every request of
     /// this agent ([`ProviderOptions::push`]).
-    pub fn push_opt<K, T>(mut self, key: K, item: impl IntoOpt<T>) -> Self
-    where
-        K: OptionKey<Value = Vec<T>>,
-    {
+    pub fn push_opt<T>(
+        mut self,
+        key: OptionKey<impl KeyTarget, Vec<T>>,
+        item: impl IntoOpt<T>,
+    ) -> Self {
         let spec = self.config.spec_mut();
         spec.provider_options = std::mem::take(&mut spec.provider_options).push(key, item);
         self
@@ -306,11 +303,11 @@ impl AgentBuilder {
 
     /// Set entry `name` of the typed map option `key` on every request of
     /// this agent ([`ProviderOptions::insert`]).
-    pub fn insert_opt<M: MapOptionKey>(
+    pub fn insert_opt<K: ToString, V: serde::Serialize>(
         mut self,
-        key: M,
-        name: impl IntoOpt<M::Key>,
-        value: impl IntoOpt<M::Value>,
+        key: MapOptionKey<impl KeyTarget, K, V>,
+        name: impl IntoOpt<K>,
+        value: impl IntoOpt<V>,
     ) -> Self {
         let spec = self.config.spec_mut();
         spec.provider_options = std::mem::take(&mut spec.provider_options).insert(key, name, value);
@@ -386,7 +383,7 @@ impl AgentBuilder {
     }
 
     /// Register another model the run can select by label
-    /// (`ModelSelectionAction::select(label)`, `using_model(label)`).
+    /// (`HookAction::select(label)`, `using_model(label)`).
     pub fn model_route(
         self,
         label: impl Into<ModelRef>,

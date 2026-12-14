@@ -18,7 +18,7 @@
 
 use anyhow::{Result, bail};
 use rig::agent::{
-    AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, OutcomeAction, OutcomeEvent,
+    AgentHook, CompletionCallEvent, HookAction, HookContext, OutcomeAction, OutcomeEvent,
     RequestPatch,
 };
 use rig::message::ToolChoice;
@@ -148,11 +148,8 @@ impl AgentHook for ForceSystemProbeOnFirstTurn {
         &self,
         _ctx: &HookContext,
         event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
-        match system_probe_patch(event.turn) {
-            Some(patch) => CompletionCallAction::patch(patch),
-            None => CompletionCallAction::continue_run(),
-        }
+    ) -> HookAction<RequestPatch> {
+        system_probe_patch(event.turn).map_or(HookAction::Continue, HookAction::Apply)
     }
 }
 

@@ -7,7 +7,9 @@
 //! `cargo xtask cassette record ollama/native/<scenario>.yaml`.
 
 use futures::StreamExt;
-use rig::completion::{CompletionRequest, CompletionResponse, ExtraKey, FinishReason, Reasoning};
+use rig::completion::{
+    CompletionRequest, CompletionResponse, ExtraKey, FinishReason, KeyTarget, Reasoning,
+};
 use rig::message::AssistantContent;
 use rig::providers::ollama::extension::{self as ollama, KeepAlive, reply};
 use rig::streaming::{Item, PartKind, StreamEvent};
@@ -50,7 +52,7 @@ fn recorded_content(scenario: &str) -> String {
 }
 
 /// The value `key` reads from `response`, an Ollama reply.
-fn read<K: ExtraKey>(response: &CompletionResponse, key: K) -> Option<K::Value> {
+fn read<V>(response: &CompletionResponse, key: ExtraKey<impl KeyTarget, V>) -> Option<V> {
     response.extra(key).expect("the field reads")
 }
 

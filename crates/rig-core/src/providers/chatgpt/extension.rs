@@ -60,29 +60,29 @@ impl Supports<OpenAiResponsesReply> for ChatGptExt {
 /// read from the terminal response object of its event stream.
 pub mod reply {
     use super::ChatGptExt;
-    use crate::completion::BoundExtra;
+    use crate::completion::{ExtraKey, On};
     use crate::providers::openai::extension::ItemPhase;
     use crate::providers::openai::extension::reply as openai;
 
     /// OpenAI's [`SERVICE_TIER`](openai::SERVICE_TIER) on ChatGPT.
-    pub const SERVICE_TIER: BoundExtra<ChatGptExt, String> = openai::SERVICE_TIER.on();
+    pub const SERVICE_TIER: ExtraKey<On<ChatGptExt>, String> = openai::SERVICE_TIER.on();
     /// OpenAI's [`REASONING_EFFORT`](openai::REASONING_EFFORT) on ChatGPT.
-    pub const REASONING_EFFORT: BoundExtra<ChatGptExt, String> = openai::REASONING_EFFORT.on();
+    pub const REASONING_EFFORT: ExtraKey<On<ChatGptExt>, String> = openai::REASONING_EFFORT.on();
     /// OpenAI's [`REASONING_SUMMARY`](openai::REASONING_SUMMARY) on ChatGPT.
-    pub const REASONING_SUMMARY: BoundExtra<ChatGptExt, String> = openai::REASONING_SUMMARY.on();
+    pub const REASONING_SUMMARY: ExtraKey<On<ChatGptExt>, String> = openai::REASONING_SUMMARY.on();
     /// OpenAI's [`REASONING_MODE`](openai::REASONING_MODE) on ChatGPT.
-    pub const REASONING_MODE: BoundExtra<ChatGptExt, String> = openai::REASONING_MODE.on();
+    pub const REASONING_MODE: ExtraKey<On<ChatGptExt>, String> = openai::REASONING_MODE.on();
     /// OpenAI's [`REASONING_CONTEXT`](openai::REASONING_CONTEXT) on ChatGPT.
-    pub const REASONING_CONTEXT: BoundExtra<ChatGptExt, String> = openai::REASONING_CONTEXT.on();
+    pub const REASONING_CONTEXT: ExtraKey<On<ChatGptExt>, String> = openai::REASONING_CONTEXT.on();
     /// OpenAI's [`PROMPT_CACHE_RETENTION`](openai::PROMPT_CACHE_RETENTION)
     /// on ChatGPT; the backend keeps prompts for `24h`.
-    pub const PROMPT_CACHE_RETENTION: BoundExtra<ChatGptExt, String> =
+    pub const PROMPT_CACHE_RETENTION: ExtraKey<On<ChatGptExt>, String> =
         openai::PROMPT_CACHE_RETENTION.on();
     /// OpenAI's [`INCOMPLETE_REASON`](openai::INCOMPLETE_REASON) on ChatGPT.
-    pub const INCOMPLETE_REASON: BoundExtra<ChatGptExt, String> = openai::INCOMPLETE_REASON.on();
+    pub const INCOMPLETE_REASON: ExtraKey<On<ChatGptExt>, String> = openai::INCOMPLETE_REASON.on();
     /// OpenAI's [`PHASES`](openai::PHASES) on ChatGPT, read from the items
     /// the stream finished.
-    pub const PHASES: BoundExtra<ChatGptExt, Vec<ItemPhase>> = openai::PHASES.on();
+    pub const PHASES: ExtraKey<On<ChatGptExt>, Vec<ItemPhase>> = openai::PHASES.on();
 }
 
 #[cfg(test)]

@@ -33,11 +33,9 @@ use super::{
     ModelHandle,
     completion::{PreparedCompletionRequest, build_prepared_completion_request},
     hook::{
-        AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, HookStack,
-        InvalidToolCallAction, InvalidToolCallContext, ModelSelection, ModelSelectionAction,
-        ModelTurnAction, ModelTurnFinished, ObservationAction, OutcomeAction, ReasoningDelta,
-        RunSettled, RunStart, RunStartAction, SettledOutcome, StepEventKind, TextDelta,
-        ToolCallDelta,
+        AgentHook, CompletionCallEvent, HookAction, HookContext, HookStack, InvalidToolCallAction,
+        InvalidToolCallContext, ModelSelection, ModelTurnFinished, OutcomeAction, ReasoningDelta,
+        RunSettled, RunStart, SettledOutcome, StepEventKind, TextDelta, ToolCallDelta,
     },
     runner::AgentRunner,
     telemetry::{build_chat_span, new_execute_tool_span},
@@ -214,14 +212,14 @@ pub(crate) fn drive_agent(
                 }
                 // A run resumed past its first model call has no pending
                 // initial prompt to steer.
-                None => RunStartAction::Continue,
+                None => HookAction::Continue,
             };
             let early_stop = match action {
-                RunStartAction::Continue => None,
-                RunStartAction::Rewrite(prompt) => run
+                HookAction::Continue => None,
+                HookAction::Apply(prompt) => run
                     .rewrite_initial_prompt(prompt)
                     .err(),
-                RunStartAction::Stop(reason) => {
+                HookAction::Stop(reason) => {
                     Some(run.cancel_error(reason))
                 }
             };
@@ -253,11 +251,11 @@ pub(crate) fn drive_agent(
                     // Selection must see merged request patches and must not run after a stop.
                     let completion_call = CompletionCallEvent { prompt: &prompt, history: &history, turn };
                     let request_patch = match runner.config.hooks.on_completion_call(&hook_ctx, completion_call).await {
-                        CompletionCallAction::Stop(reason) => {
+                        HookAction::Stop(reason) => {
                             fail!(run.cancel_error(reason), break 'outer)
                         }
-                        CompletionCallAction::Patch(patch) => Some(patch),
-                        CompletionCallAction::Continue => None,
+                        HookAction::Apply(patch) => Some(patch),
+                        HookAction::Continue => None,
                     };
 
                     // Preparation and execution must use the same selected model's capabilities.
@@ -273,9 +271,9 @@ pub(crate) fn drive_agent(
                             selected_model: &default_label,
                         },
                     ) {
-                        ModelSelectionAction::Continue => default_label.clone(),
-                        ModelSelectionAction::Select(model) => model,
-                        ModelSelectionAction::Stop(reason) => {
+                        HookAction::Continue => default_label.clone(),
+                        HookAction::Apply(model) => model,
+                        HookAction::Stop(reason) => {
                             fail!(run.cancel_error(reason), break 'outer)
                         }
                     };
@@ -1199,7 +1197,11 @@ impl DeltaObserver<'_> {
             }
             _ => return None,
         };
-        observe_action(action)
+        match action {
+            HookAction::Continue => None,
+            HookAction::Stop(reason) => Some(reason),
+            HookAction::Apply(never) => match never {},
+        }
     }
 }
 
@@ -1240,14 +1242,6 @@ impl StreamingTurnSource {
             });
         response.content = final_choice;
         DriveItem::Surfaced(Surfaced::Final(response.with_output_tool_calls(0)))
-    }
-}
-
-/// Convert an observe-only action into an optional stop reason.
-pub(crate) fn observe_action(action: ObservationAction) -> Option<String> {
-    match action {
-        ObservationAction::Continue => None,
-        ObservationAction::Stop(reason) => Some(reason),
     }
 }
 
@@ -1328,12 +1322,12 @@ pub(crate) async fn settle_model_turn<M>(
         )
         .await;
     match action {
-        ModelTurnAction::Continue => Ok(ModelTurnDecision::Advance { replaced }),
-        ModelTurnAction::Retry(request) => {
+        HookAction::Continue => Ok(ModelTurnDecision::Advance { replaced }),
+        HookAction::Apply(request) => {
             run.retry_model_turn(request)?;
             Ok(ModelTurnDecision::Retried)
         }
-        ModelTurnAction::Stop(reason) => Ok(ModelTurnDecision::Terminate(reason)),
+        HookAction::Stop(reason) => Ok(ModelTurnDecision::Terminate(reason)),
     }
 }
 

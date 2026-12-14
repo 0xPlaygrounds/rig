@@ -204,6 +204,40 @@ fn an_entry_is_keyed_by_the_provider_and_holds_its_sections() {
 }
 
 #[test]
+fn keys_need_no_copy_or_debug_bounds_on_their_parameters() {
+    struct Marker;
+    fn key<T: Copy + fmt::Debug>() {}
+
+    key::<Opt<Marker, Marker>>();
+    key::<MapOpt<Marker, Marker, Marker>>();
+    key::<Extra<Marker, Marker>>();
+    key::<OptionKey<On<Marker>, Marker>>();
+    key::<MapOptionKey<On<Marker>, Marker, Marker>>();
+    key::<ExtraKey<On<Marker>, Marker>>();
+}
+
+#[test]
+fn binding_preserves_the_codec_and_selects_the_providers_section() {
+    #[derive(Clone, Copy)]
+    struct Explicit(());
+    impl Supports<Explicit> for Other {
+        const SECTION: &'static str = "other.chat";
+    }
+    const DOUBLE: Opt<Explicit, u32> =
+        Opt::with_codec(Explicit(()), &["count"], |value| Ok(json!(value * 2)));
+    let keys = [TOP_K.on::<Other>(), DOUBLE.on()];
+    let set = keys
+        .into_iter()
+        .fold(ProviderOptions::new(), |set, key| set.set(key, 3));
+    assert_eq!(
+        set.get::<Other>(),
+        Some(sections(
+            json!({"*": {"top_k": 3}, "other.chat": {"count": 6}})
+        ))
+    );
+}
+
+#[test]
 fn a_bound_key_writes_the_other_providers_entry() {
     let set = ProviderOptions::new().set(TOP_K.on::<Other>(), 5);
     assert!(!set.contains::<Fake>());
@@ -640,10 +674,9 @@ const COST: Extra<FakeShared, f64> = Extra::new(FakeShared(()), &["usage", "cost
 const FIRST_TAG: Extra<FakeShared, String> = Extra::new(FakeShared(()), &["tags", "0"]);
 const ALL_TAGS: Extra<FakeShared, Vec<String>> = Extra::new(FakeShared(()), &["tags"]);
 const CHAT_ONLY: Extra<FakeChat, String> = Extra::new(FakeChat(()), &["other"]);
-const TAG_COUNT: Extra<FakeShared, usize> =
-    Extra::with_decoder(FakeShared(()), &["tags"], |tags| {
-        Ok(tags.as_array().map(Vec::len))
-    });
+const TAG_COUNT: Extra<FakeShared, usize> = Extra::with_codec(FakeShared(()), &["tags"], |tags| {
+    Ok(tags.as_array().map(Vec::len))
+});
 
 /// A reply key reads its one field of its own provider's reply on its own
 /// routes: `None` for another provider, another route, or an absent,
@@ -964,7 +997,7 @@ fn expanded_depth_is_bounded_on_write_and_read() {
 #[test]
 fn a_list_encoder_that_writes_no_list_fails_push() {
     const NOT_A_LIST: Opt<FakeShared, Vec<u32>> =
-        Opt::with_encoder(FakeShared(()), &["not_a_list"], not_a_list::<Vec<u32>>);
+        Opt::with_codec(FakeShared(()), &["not_a_list"], not_a_list::<Vec<u32>>);
     let options = ProviderOptions::new().push(TAGS, "a").push(NOT_A_LIST, 1);
     assert_eq!(options.get::<Fake>(), None);
     assert_eq!(

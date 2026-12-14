@@ -171,7 +171,7 @@ pub mod reply {
     /// The `phase` of each `message` item in `output` on Responses, in
     /// order; `None` when the output holds no message.
     pub const PHASES: Extra<OpenAiResponsesReply, Vec<ItemPhase>> =
-        Extra::with_decoder(OpenAiResponsesReply(()), &["output"], phases);
+        Extra::with_codec(OpenAiResponsesReply(()), &["output"], phases);
 
     fn phases(output: &Value) -> Result<Option<Vec<ItemPhase>>, serde_json::Error> {
         let Some(items) = output.as_array() else {

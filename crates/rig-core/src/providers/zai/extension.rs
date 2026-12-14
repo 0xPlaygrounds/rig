@@ -54,15 +54,15 @@ impl Supports<AnthropicReply> for ZaiExt {
 /// own on the OpenAI-format API.
 pub mod reply {
     use super::{ZaiChat, ZaiExt};
-    use crate::completion::{BoundExtra, Extra};
+    use crate::completion::{Extra, ExtraKey, On};
     use crate::providers::anthropic::extension::reply as anthropic;
 
     /// `request_id`: the request's id.
     pub const REQUEST_ID: Extra<ZaiChat, String> = Extra::new(ZaiChat(()), &["request_id"]);
     /// Anthropic's [`STOP_REASON`](anthropic::STOP_REASON) on Z.AI.
-    pub const STOP_REASON: BoundExtra<ZaiExt, String> = anthropic::STOP_REASON.on();
+    pub const STOP_REASON: ExtraKey<On<ZaiExt>, String> = anthropic::STOP_REASON.on();
     /// Anthropic's [`STOP_SEQUENCE`](anthropic::STOP_SEQUENCE) on Z.AI.
-    pub const STOP_SEQUENCE: BoundExtra<ZaiExt, String> = anthropic::STOP_SEQUENCE.on();
+    pub const STOP_SEQUENCE: ExtraKey<On<ZaiExt>, String> = anthropic::STOP_SEQUENCE.on();
 }
 
 #[cfg(test)]

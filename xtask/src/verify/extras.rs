@@ -31,7 +31,7 @@ use super::guards::{
 const EXTENSION: &str = "extension";
 
 /// The names only extension modules may use.
-const EXTENSION_TRAITS: &[&str] = &["ProviderExtension", "ExtraKey", "Extra", "BoundExtra"];
+const EXTENSION_NAMES: &[&str] = &["ProviderExtension", "KeyTarget", "ExtraKey", "Extra"];
 
 /// The types whose values only the completion fold and `Text` build.
 const CITATION_TYPES: &[&str] = &["Citation", "Span"];
@@ -136,7 +136,7 @@ impl Guard<'_> {
                 Some(format!("names {}", path.join("::")))
             } else {
                 path.iter()
-                    .find(|segment| EXTENSION_TRAITS.contains(&segment.as_str()))
+                    .find(|segment| EXTENSION_NAMES.contains(&segment.as_str()))
                     .map(|name| format!("names {name}"))
             }
         })

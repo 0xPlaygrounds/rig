@@ -355,7 +355,7 @@ pub mod reply {
     /// The model a leading `fallback` block switched to, when the request
     /// was refused and re-run on another model.
     pub const FALLBACK_MODEL: Extra<AnthropicReply, String> =
-        Extra::with_decoder(AnthropicReply(()), &["content", "0"], fallback_model);
+        Extra::with_codec(AnthropicReply(()), &["content", "0"], fallback_model);
 
     fn fallback_model(block: &Value) -> Result<Option<String>, serde_json::Error> {
         if block.get("type").and_then(Value::as_str) != Some("fallback") {

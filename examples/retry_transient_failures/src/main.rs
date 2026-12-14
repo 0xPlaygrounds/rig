@@ -4,13 +4,13 @@
 //! run with a retryable error. This example waits as long as the provider
 //! asked ([`ErrorReport::retry_after`]), else a doubling wait, and sends the
 //! prompt again, a few times at most. An [`AgentHook`] cannot do this:
-//! [`ModelTurnAction::Retry`] only re-asks after a model call that succeeded,
+//! [`HookAction::repeat`] only re-asks after a model call that succeeded,
 //! and no hook can re-send a call that failed. Sending the prompt again also
 //! repeats any tool calls the failed run made.
 //!
 //! [`ErrorReport::retry_after`]: rig::error::ErrorReport::retry_after
 //! [`AgentHook`]: rig::agent::AgentHook
-//! [`ModelTurnAction::Retry`]: rig::agent::ModelTurnAction::Retry
+//! [`HookAction::repeat`]: rig::agent::HookAction::repeat
 //!
 //! Requires `OPENAI_API_KEY`. `OPENAI_BASE_URL` points it at another
 //! OpenAI-compatible endpoint, such as a local stub. Run with

@@ -5,8 +5,9 @@ use crate::{
     agent::{
         AgentBuilder,
         hook::{
-            AgentHook, DispatchAction, DispatchEvent, HookContext, InvalidToolCallAction,
-            InvalidToolCallContext, ModelTurnAction, ModelTurnFinished,
+            AgentHook, CompletionCallEvent, DispatchAction, DispatchEvent, HookAction, HookContext,
+            InvalidToolCallAction, InvalidToolCallContext, ModelTurnFinished, RequestPatch,
+            RetryRequest,
         },
     },
     completion::{
@@ -91,7 +92,7 @@ impl AgentHook for PanicOnUnknownToolHook {
         &self,
         _ctx: &HookContext,
         _event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         panic!("unknown tool response should fail before response hooks run")
     }
     async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
@@ -1027,11 +1028,9 @@ impl AgentHook for PatchChoiceThenSkip {
     async fn on_completion_call(
         &self,
         _ctx: &HookContext,
-        _event: crate::agent::CompletionCallEvent<'_>,
-    ) -> crate::agent::CompletionCallAction {
-        crate::agent::CompletionCallAction::patch(
-            crate::agent::RequestPatch::new().tool_choice(self.choice.clone()),
-        )
+        _event: CompletionCallEvent<'_>,
+    ) -> HookAction<RequestPatch> {
+        HookAction::Apply(RequestPatch::new().tool_choice(self.choice.clone()))
     }
 
     async fn on_invalid_tool_call(

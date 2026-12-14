@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex};
 
 use futures::StreamExt as _;
 use rig::agent::{
-    AgentBuilder, AgentHook, HookContext, ModelTurnAction, ModelTurnFinished, MultiTurnStreamItem,
-    OutcomeAction, OutcomeEvent,
+    AgentBuilder, AgentHook, HookAction, HookContext, ModelTurnFinished, MultiTurnStreamItem,
+    OutcomeAction, OutcomeEvent, RetryRequest,
 };
 use rig::completion::ResponseIdentity;
 use rig::message::AssistantContent;
@@ -145,12 +145,12 @@ impl AgentHook for RawProbe {
         &self,
         _ctx: &HookContext,
         event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         self.turns
             .lock()
             .expect("probe")
             .push((event.identity.clone(), event.raw.clone()));
-        ModelTurnAction::continue_run()
+        HookAction::Continue
     }
 }
 

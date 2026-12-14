@@ -49,7 +49,7 @@ pub mod reply {
     use serde_json::Value;
 
     use super::{XiaomiMimoChat, XiaomiMimoExt};
-    use crate::completion::{BoundExtra, Extra};
+    use crate::completion::{Extra, ExtraKey, On};
     use crate::providers::anthropic::extension::reply as anthropic;
 
     /// The first choice's `message.annotations`, such as web-search
@@ -59,10 +59,10 @@ pub mod reply {
         &["choices", "0", "message", "annotations"],
     );
     /// Anthropic's [`STOP_REASON`](anthropic::STOP_REASON) on Xiaomi MiMo.
-    pub const STOP_REASON: BoundExtra<XiaomiMimoExt, String> = anthropic::STOP_REASON.on();
+    pub const STOP_REASON: ExtraKey<On<XiaomiMimoExt>, String> = anthropic::STOP_REASON.on();
     /// Anthropic's [`STOP_SEQUENCE`](anthropic::STOP_SEQUENCE) on Xiaomi
     /// MiMo.
-    pub const STOP_SEQUENCE: BoundExtra<XiaomiMimoExt, String> = anthropic::STOP_SEQUENCE.on();
+    pub const STOP_SEQUENCE: ExtraKey<On<XiaomiMimoExt>, String> = anthropic::STOP_SEQUENCE.on();
 }
 
 #[cfg(test)]

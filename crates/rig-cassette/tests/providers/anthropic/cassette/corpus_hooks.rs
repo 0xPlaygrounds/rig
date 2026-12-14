@@ -377,7 +377,7 @@ async fn preamble_override_effect_log_is_the_golden_fixture() {
     .await;
 }
 
-/// `on_model_turn_finished` → `Retry` with feedback: the first answer lacks
+/// `on_model_turn_finished` → retry with feedback: the first answer lacks
 /// `DONE`, the hook asks again, the second has it. Two completions.
 #[tokio::test]
 async fn demand_done_effect_log_is_the_golden_fixture() {

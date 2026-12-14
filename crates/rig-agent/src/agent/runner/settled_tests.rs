@@ -5,14 +5,14 @@ use std::sync::{Arc, Mutex};
 use rig_core::test_utils::MockCompletionModel;
 
 use crate::agent::{
-    AgentBuilder, AgentHook, HookContext, RunSettled, RunStart, RunStartAction, SettledOutcome,
+    AgentBuilder, AgentHook, HookAction, HookContext, RunSettled, RunStart, SettledOutcome,
 };
-use crate::completion::PromptError;
+use crate::completion::{Message, PromptError};
 
 struct StopAtStart;
 impl AgentHook for StopAtStart {
-    async fn on_run_start(&self, _ctx: &HookContext, _event: RunStart<'_>) -> RunStartAction {
-        RunStartAction::stop("stopped at start")
+    async fn on_run_start(&self, _ctx: &HookContext, _event: RunStart<'_>) -> HookAction<Message> {
+        HookAction::stop("stopped at start")
     }
 }
 

@@ -10,8 +10,8 @@ use rig_memory::{AsyncStore, Files, LogWriteError, MemoryStore, SessionError, St
 
 use crate::agent::stream_to_stdout;
 use crate::agent::{
-    Agent, AgentBuilder, AgentHook, HookContext, ModelTurnAction, ModelTurnFinished, RunStart,
-    RunStartAction,
+    Agent, AgentBuilder, AgentHook, HookAction, HookContext, ModelTurnFinished, RetryRequest,
+    RunStart,
 };
 use crate::completion::PromptError;
 
@@ -197,10 +197,10 @@ async fn a_failed_save_fails_the_run_and_a_failed_load_calls_no_model() {
 struct Overtaken(Agent);
 
 impl AgentHook for Overtaken {
-    async fn on_run_start(&self, _ctx: &HookContext, _event: RunStart<'_>) -> RunStartAction {
+    async fn on_run_start(&self, _ctx: &HookContext, _event: RunStart<'_>) -> HookAction<Message> {
         let other = self.0.prompt("I was second to start.").await;
         assert!(other.is_ok(), "{other:?}");
-        RunStartAction::Continue
+        HookAction::Continue
     }
 }
 
@@ -236,8 +236,8 @@ impl AgentHook for StopTheTurn {
         &self,
         _ctx: &HookContext,
         _event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
-        ModelTurnAction::Stop("stopped".to_owned())
+    ) -> HookAction<RetryRequest> {
+        HookAction::Stop("stopped".to_owned())
     }
 }
 

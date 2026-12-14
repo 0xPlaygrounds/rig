@@ -151,11 +151,11 @@ impl AgentHook for RouteModels {
         &self,
         context: &HookContext,
         _event: ModelSelection<'_>,
-    ) -> ModelSelectionAction {
+    ) -> HookAction<ModelRef> {
         if context.turn() == 1 {
-            ModelSelectionAction::select("fast")
+            HookAction::select("fast")
         } else {
-            ModelSelectionAction::select("strong")
+            HookAction::select("strong")
         }
     }
 }
@@ -180,6 +180,12 @@ ordinary value semantics. Concurrent runs keep independent default and
 hook-stack snapshots; explicitly synchronized state captured by a hook follows
 that hook's own clone semantics. See the credential-free
 `runtime_model_routing` example for a complete two-model tool round trip.
+
+For hooks returning `HookAction<T>`, `Continue` keeps the current value and
+`Stop(reason)` cancels the run. `Apply` takes a `Message` at run start, a
+`RequestPatch` before a completion, a `ModelRef` at model selection, or a
+`RetryRequest` after a turn. Delta hooks return `HookAction` without a payload,
+so they can only continue or stop.
 
 Hook stacks preserve registration order, including nested stacks. Request patches
 merge; dispatch patches and outcome replacements feed later hooks. Denials,

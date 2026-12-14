@@ -12,15 +12,15 @@ use rig_agent::handlers::Handlers;
 use rig_agent::{
     Agent, AgentBuilder,
     agent::{
-        AgentHook, CompletionCallAction, CompletionCallEvent, DispatchAction, DispatchEvent,
-        HookContext, InvalidToolCallAction, InvalidToolCallContext, ModelSelection,
-        ModelSelectionAction, ModelTurnAction, ModelTurnFinished, ObservationAction, OutcomeAction,
-        OutcomeEvent, ReasoningDelta, RunSettled, RunStart, RunStartAction, StepEventKind,
-        TextDelta, ToolCallDelta,
+        AgentHook, CompletionCallEvent, DispatchAction, DispatchEvent, HookAction, HookContext,
+        InvalidToolCallAction, InvalidToolCallContext, ModelRef, ModelSelection, ModelTurnFinished,
+        OutcomeAction, OutcomeEvent, ReasoningDelta, RequestPatch, RetryRequest, RunSettled,
+        RunStart, StepEventKind, TextDelta, ToolCallDelta,
     },
     tool::{Tool, ToolContext, ToolExecutionError, ToolSet},
 };
 use rig_core::{
+    completion::Message,
     effect::{EffectFamily, EffectKind, HandlerKey},
     error::ErrorKind,
     test_utils::{MockCompletionModel, MockTurn},
@@ -219,8 +219,8 @@ async fn selecting_an_unregistered_model_label_fails_at_bind_time() {
             &self,
             _ctx: &HookContext,
             _event: rig_agent::agent::ModelSelection<'_>,
-        ) -> rig_agent::agent::ModelSelectionAction {
-            rig_agent::agent::ModelSelectionAction::select("nope")
+        ) -> HookAction<ModelRef> {
+            HookAction::select("nope")
         }
     }
     let model = MockCompletionModel::text("never");
@@ -385,9 +385,9 @@ impl Sequence {
 }
 
 impl AgentHook for Sequence {
-    async fn on_run_start(&self, _ctx: &HookContext, _event: RunStart<'_>) -> RunStartAction {
+    async fn on_run_start(&self, _ctx: &HookContext, _event: RunStart<'_>) -> HookAction<Message> {
         self.push("on_run_start");
-        RunStartAction::Continue
+        HookAction::Continue
     }
 
     async fn on_run_settled(&self, _ctx: &HookContext, _event: RunSettled<'_>) {
@@ -398,27 +398,27 @@ impl AgentHook for Sequence {
         &self,
         _ctx: &HookContext,
         _event: ModelSelection<'_>,
-    ) -> ModelSelectionAction {
+    ) -> HookAction<ModelRef> {
         self.push("on_model_select");
-        ModelSelectionAction::Continue
+        HookAction::Continue
     }
 
     async fn on_completion_call(
         &self,
         _ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         self.push("on_completion_call");
-        CompletionCallAction::Continue
+        HookAction::Continue
     }
 
     async fn on_model_turn_finished(
         &self,
         _ctx: &HookContext,
         _event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         self.push("on_model_turn_finished");
-        ModelTurnAction::Continue
+        HookAction::Continue
     }
 
     async fn on_invalid_tool_call(
@@ -430,27 +430,27 @@ impl AgentHook for Sequence {
         None
     }
 
-    async fn on_text_delta(&self, _ctx: &HookContext, _event: TextDelta<'_>) -> ObservationAction {
+    async fn on_text_delta(&self, _ctx: &HookContext, _event: TextDelta<'_>) -> HookAction {
         self.push("on_text_delta");
-        ObservationAction::Continue
+        HookAction::Continue
     }
 
     async fn on_reasoning_delta(
         &self,
         _ctx: &HookContext,
         _event: ReasoningDelta<'_>,
-    ) -> ObservationAction {
+    ) -> HookAction {
         self.push("on_reasoning_delta");
-        ObservationAction::Continue
+        HookAction::Continue
     }
 
     async fn on_tool_call_delta(
         &self,
         _ctx: &HookContext,
         _event: ToolCallDelta<'_>,
-    ) -> ObservationAction {
+    ) -> HookAction {
         self.push("on_tool_call_delta");
-        ObservationAction::Continue
+        HookAction::Continue
     }
 
     async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
@@ -621,7 +621,7 @@ impl AgentHook for AsksTheModel {
         &self,
         ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         let model = ctx.bind(&self.key).expect("bound for this run");
         let request = rig_core::completion::CompletionRequest::new("side question");
         let answer = model.call(request).await.expect("the side model answers");
@@ -636,7 +636,7 @@ impl AgentHook for AsksTheModel {
                 .collect::<Vec<_>>()
                 .join(""),
         );
-        CompletionCallAction::continue_run()
+        HookAction::Continue
     }
 }
 

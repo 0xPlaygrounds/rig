@@ -64,7 +64,7 @@ pub mod reply {
     use serde_json::Value;
 
     use super::{MoonshotChat, MoonshotExt};
-    use crate::completion::{BoundExtra, Extra};
+    use crate::completion::{Extra, ExtraKey, On};
     use crate::providers::anthropic::extension::reply as anthropic;
 
     /// The first choice's own `usage`.
@@ -74,9 +74,9 @@ pub mod reply {
     pub const PROMPT_TOKENS_DETAILS: Extra<MoonshotChat, Value> =
         Extra::new(MoonshotChat(()), &["usage", "prompt_tokens_details"]);
     /// Anthropic's [`STOP_REASON`](anthropic::STOP_REASON) on Moonshot.
-    pub const STOP_REASON: BoundExtra<MoonshotExt, String> = anthropic::STOP_REASON.on();
+    pub const STOP_REASON: ExtraKey<On<MoonshotExt>, String> = anthropic::STOP_REASON.on();
     /// Anthropic's [`STOP_SEQUENCE`](anthropic::STOP_SEQUENCE) on Moonshot.
-    pub const STOP_SEQUENCE: BoundExtra<MoonshotExt, String> = anthropic::STOP_SEQUENCE.on();
+    pub const STOP_SEQUENCE: ExtraKey<On<MoonshotExt>, String> = anthropic::STOP_SEQUENCE.on();
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 use crate::agent::{
-    DispatchAction, DispatchEvent, InvalidToolCallAction, InvalidToolCallContext, ModelTurnAction,
-    ModelTurnFinished, ObservationAction, OutcomeAction, OutcomeEvent, ReasoningDelta, TextDelta,
+    DispatchAction, DispatchEvent, HookAction, InvalidToolCallAction, InvalidToolCallContext,
+    ModelTurnFinished, OutcomeAction, OutcomeEvent, ReasoningDelta, RetryRequest, TextDelta,
     ToolCallDelta,
 };
 
@@ -240,15 +240,11 @@ struct PanicOnUnknownToolHook;
 impl AgentHook for PanicOnUnknownToolHook {
     /// A call to a known tool streams its arguments; an unknown one's are
     /// held for its end and never reach the hook.
-    async fn on_tool_call_delta(
-        &self,
-        _: &HookContext,
-        event: ToolCallDelta<'_>,
-    ) -> ObservationAction {
+    async fn on_tool_call_delta(&self, _: &HookContext, event: ToolCallDelta<'_>) -> HookAction {
         if !["add", "subtract"].contains(&event.tool_name) {
             panic!("unknown tool call delta should fail before delta hooks run")
         }
-        ObservationAction::continue_run()
+        HookAction::Continue
     }
     async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
         if event.tool_name().is_some() {
@@ -739,8 +735,8 @@ async fn streamed_run_records_its_completion_once_at_the_end() {
             &self,
             _: &HookContext,
             _: ModelTurnFinished<'_>,
-        ) -> ModelTurnAction {
-            ModelTurnAction::Stop("enough".to_owned())
+        ) -> HookAction<RetryRequest> {
+            HookAction::Stop("enough".to_owned())
         }
     }
 
@@ -1102,11 +1098,7 @@ impl RecordingToolCallDeltaHook {
 }
 
 impl AgentHook for RecordingToolCallDeltaHook {
-    async fn on_tool_call_delta(
-        &self,
-        _ctx: &HookContext,
-        event: ToolCallDelta<'_>,
-    ) -> ObservationAction {
+    async fn on_tool_call_delta(&self, _ctx: &HookContext, event: ToolCallDelta<'_>) -> HookAction {
         let record = (
             event.part.index(),
             event.tool_name.to_string(),
@@ -1117,9 +1109,9 @@ impl AgentHook for RecordingToolCallDeltaHook {
             .expect("tool call delta hook records mutex was poisoned")
             .push(record);
         if self.stop {
-            ObservationAction::stop("stop on tool call delta")
+            HookAction::stop("stop on tool call delta")
         } else {
-            ObservationAction::continue_run()
+            HookAction::Continue
         }
     }
 }
@@ -1139,14 +1131,14 @@ impl RecordingTextDeltaHook {
 }
 
 impl AgentHook for RecordingTextDeltaHook {
-    async fn on_text_delta(&self, _ctx: &HookContext, event: TextDelta<'_>) -> ObservationAction {
+    async fn on_text_delta(&self, _ctx: &HookContext, event: TextDelta<'_>) -> HookAction {
         let TextDelta { delta, aggregated } = event;
         let record = (delta.to_string(), aggregated.to_string());
         self.deltas
             .lock()
             .expect("text delta hook records mutex was poisoned")
             .push(record);
-        ObservationAction::continue_run()
+        HookAction::Continue
     }
 }
 
@@ -1169,7 +1161,7 @@ impl AgentHook for RecordingReasoningDeltaHook {
         &self,
         _ctx: &HookContext,
         event: ReasoningDelta<'_>,
-    ) -> ObservationAction {
+    ) -> HookAction {
         let record = (
             event.part.index(),
             event.delta.to_string(),
@@ -1179,7 +1171,7 @@ impl AgentHook for RecordingReasoningDeltaHook {
             .lock()
             .expect("reasoning delta hook records mutex was poisoned")
             .push(record);
-        ObservationAction::continue_run()
+        HookAction::Continue
     }
 }
 
@@ -1195,13 +1187,9 @@ impl TerminatingReasoningDeltaHook {
 }
 
 impl AgentHook for TerminatingReasoningDeltaHook {
-    async fn on_reasoning_delta(
-        &self,
-        ctx: &HookContext,
-        event: ReasoningDelta<'_>,
-    ) -> ObservationAction {
+    async fn on_reasoning_delta(&self, ctx: &HookContext, event: ReasoningDelta<'_>) -> HookAction {
         self.recorder.on_reasoning_delta(ctx, event).await;
-        ObservationAction::stop("stop on reasoning delta")
+        HookAction::stop("stop on reasoning delta")
     }
 }
 
@@ -1212,11 +1200,7 @@ struct RetryFirstReasoningTurnHook {
 }
 
 impl AgentHook for RetryFirstReasoningTurnHook {
-    async fn on_reasoning_delta(
-        &self,
-        ctx: &HookContext,
-        event: ReasoningDelta<'_>,
-    ) -> ObservationAction {
+    async fn on_reasoning_delta(&self, ctx: &HookContext, event: ReasoningDelta<'_>) -> HookAction {
         self.recorder.on_reasoning_delta(ctx, event).await
     }
 
@@ -1224,11 +1208,11 @@ impl AgentHook for RetryFirstReasoningTurnHook {
         &self,
         _ctx: &HookContext,
         _event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         if self.retried.swap(true, Ordering::SeqCst) {
-            ModelTurnAction::continue_run()
+            HookAction::Continue
         } else {
-            ModelTurnAction::repeat()
+            HookAction::repeat()
         }
     }
 }

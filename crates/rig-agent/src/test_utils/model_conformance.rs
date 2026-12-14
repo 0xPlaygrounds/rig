@@ -19,9 +19,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     agent::{
-        AgentBuilder, AgentHook, CompletionCallAction, CompletionCallEvent, DispatchAction,
-        DispatchEvent, HookContext, InvalidToolCallAction, MultiTurnStreamItem, OutcomeAction,
-        OutcomeEvent, OutputMode, RequestPatch,
+        AgentBuilder, AgentHook, CompletionCallEvent, DispatchAction, DispatchEvent, HookAction,
+        HookContext, InvalidToolCallAction, MultiTurnStreamItem, OutcomeAction, OutcomeEvent,
+        OutputMode, RequestPatch,
     },
     completion::{AssistantContent, Message, PromptError, ToolDefinition},
     run::{AgentRun, AgentRunStep, ModelTurn, ModelTurnOutcome, PendingToolCall, TurnPolicy},
@@ -574,11 +574,11 @@ impl AgentHook for FirstTurnPatch {
         &self,
         ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         if ctx.turn() == 1 {
-            CompletionCallAction::patch(self.0.clone())
+            HookAction::Apply(self.0.clone())
         } else {
-            CompletionCallAction::continue_run()
+            HookAction::Continue
         }
     }
 }

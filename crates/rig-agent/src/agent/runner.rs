@@ -26,7 +26,9 @@ use super::{
     telemetry::acquire_agent_span,
 };
 use crate::run::{AgentRun, response::PromptResponse, spec::UnhandledInvalidToolCall};
-use rig_core::completion::{IntoOpt, MapOptionKey, ModelRef, OptionKey, ProviderOptions};
+use rig_core::completion::{
+    IntoOpt, KeyTarget, MapOptionKey, ModelRef, OptionKey, ProviderOptions,
+};
 use rig_core::error::ProviderError;
 use rig_core::message::ToolChoice;
 
@@ -344,7 +346,7 @@ impl<O> AgentRunner<O> {
     /// Set the typed provider option `key` to `value` for this run, in
     /// place of the agent's value there and beside its others
     /// ([`ProviderOptions::set`]).
-    pub fn opt<K: OptionKey>(mut self, key: K, value: impl IntoOpt<K::Value>) -> Self {
+    pub fn opt<V>(mut self, key: OptionKey<impl KeyTarget, V>, value: impl IntoOpt<V>) -> Self {
         let spec = self.config.spec_mut();
         spec.provider_options = std::mem::take(&mut spec.provider_options).set(key, value);
         self
@@ -352,10 +354,11 @@ impl<O> AgentRunner<O> {
 
     /// Append `item` to the typed list option `key` for this run, after
     /// the agent's items ([`ProviderOptions::push`]).
-    pub fn push_opt<K, T>(mut self, key: K, item: impl IntoOpt<T>) -> Self
-    where
-        K: OptionKey<Value = Vec<T>>,
-    {
+    pub fn push_opt<T>(
+        mut self,
+        key: OptionKey<impl KeyTarget, Vec<T>>,
+        item: impl IntoOpt<T>,
+    ) -> Self {
         let spec = self.config.spec_mut();
         spec.provider_options = std::mem::take(&mut spec.provider_options).push(key, item);
         self
@@ -363,11 +366,11 @@ impl<O> AgentRunner<O> {
 
     /// Set entry `name` of the typed map option `key` for this run, beside
     /// the agent's entries ([`ProviderOptions::insert`]).
-    pub fn insert_opt<M: MapOptionKey>(
+    pub fn insert_opt<K: ToString, V: serde::Serialize>(
         mut self,
-        key: M,
-        name: impl IntoOpt<M::Key>,
-        value: impl IntoOpt<M::Value>,
+        key: MapOptionKey<impl KeyTarget, K, V>,
+        name: impl IntoOpt<K>,
+        value: impl IntoOpt<V>,
     ) -> Self {
         let spec = self.config.spec_mut();
         spec.provider_options = std::mem::take(&mut spec.provider_options).insert(key, name, value);

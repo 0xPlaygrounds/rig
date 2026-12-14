@@ -1,6 +1,6 @@
 use super::ChatBot;
 use crate::AgentBuilder;
-use crate::agent::{AgentHook, HookContext, ModelTurnAction, ModelTurnFinished};
+use crate::agent::{AgentHook, HookAction, HookContext, ModelTurnFinished, RetryRequest};
 use rig_core::completion::Usage;
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
 use std::io::{self, BufRead, Write};
@@ -34,11 +34,11 @@ impl AgentHook for RetryOnce {
         &self,
         _ctx: &HookContext,
         _event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         if self.0.swap(true, Ordering::SeqCst) {
-            ModelTurnAction::continue_run()
+            HookAction::Continue
         } else {
-            ModelTurnAction::repeat()
+            HookAction::repeat()
         }
     }
 }

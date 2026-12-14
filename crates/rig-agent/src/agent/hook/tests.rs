@@ -229,6 +229,57 @@ fn ctx() -> HookContext {
     HookContext::new(false, crate::handlers::Handlers::default())
 }
 
+#[test]
+fn nested_selection_threads_candidates_and_stops_both_stacks() {
+    struct Route(HookAction<ModelRef>);
+    impl AgentHook for Route {
+        fn on_model_select(
+            &self,
+            ctx: &HookContext,
+            event: ModelSelection<'_>,
+        ) -> HookAction<ModelRef> {
+            ctx.scratchpad().update(|seen: &mut Vec<String>| {
+                seen.push(event.selected_model.to_string());
+            });
+            self.0.clone()
+        }
+    }
+
+    let mut inner = HookStack::new();
+    inner.push(Route(HookAction::select("inner")));
+    inner.push(Route(HookAction::Continue));
+    let mut outer = HookStack::new();
+    outer.push(Route(HookAction::select("outer")));
+
+    let default = ModelRef::new("default");
+    let event = ModelSelection {
+        prompt: &Message::user("hi"),
+        history: &[],
+        request_patch: None,
+        previous_model: None,
+        default_model: &default,
+        selected_model: &default,
+    };
+    let mut success = outer.clone();
+    success.push(inner.clone());
+    success.push(Route(HookAction::Continue));
+    assert_eq!(
+        success.on_model_select(&ctx(), event),
+        HookAction::select("inner")
+    );
+
+    inner.push(Route(HookAction::stop("veto")));
+    inner.push(Route(HookAction::select("too late")));
+    outer.push(inner);
+    outer.push(Route(HookAction::select("also too late")));
+    let ctx = ctx();
+    assert_eq!(outer.on_model_select(&ctx, event), HookAction::stop("veto"));
+    assert_eq!(
+        ctx.scratchpad().get::<Vec<String>>().unwrap_or_default(),
+        ["default", "outer", "inner", "inner"]
+    );
+}
+
 struct InvalidResponder {
     action: InvalidToolCallAction,
     calls: Arc<AtomicUsize>,
@@ -474,32 +525,32 @@ async fn nested_wrong_family_patch_preserves_valid_tool_and_stops_later_hooks() 
 struct NotObserving(Arc<AtomicUsize>);
 
 impl AgentHook for NotObserving {
-    async fn on_run_start(&self, _ctx: &HookContext, _event: RunStart<'_>) -> RunStartAction {
+    async fn on_run_start(&self, _ctx: &HookContext, _event: RunStart<'_>) -> HookAction<Message> {
         self.0.fetch_add(1, Ordering::Relaxed);
-        RunStartAction::Continue
+        HookAction::Continue
     }
     async fn on_run_settled(&self, _ctx: &HookContext, _event: RunSettled<'_>) {
         self.0.fetch_add(1, Ordering::Relaxed);
     }
-    async fn on_text_delta(&self, _ctx: &HookContext, _event: TextDelta<'_>) -> ObservationAction {
+    async fn on_text_delta(&self, _ctx: &HookContext, _event: TextDelta<'_>) -> HookAction {
         self.0.fetch_add(1, Ordering::Relaxed);
-        ObservationAction::Continue
+        HookAction::Continue
     }
     async fn on_reasoning_delta(
         &self,
         _ctx: &HookContext,
         _event: ReasoningDelta<'_>,
-    ) -> ObservationAction {
+    ) -> HookAction {
         self.0.fetch_add(1, Ordering::Relaxed);
-        ObservationAction::Continue
+        HookAction::Continue
     }
     async fn on_tool_call_delta(
         &self,
         _ctx: &HookContext,
         _event: ToolCallDelta<'_>,
-    ) -> ObservationAction {
+    ) -> HookAction {
         self.0.fetch_add(1, Ordering::Relaxed);
-        ObservationAction::Continue
+        HookAction::Continue
     }
     fn observes(&self, kind: StepEventKind) -> bool {
         !matches!(
