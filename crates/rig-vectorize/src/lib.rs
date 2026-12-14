@@ -32,7 +32,6 @@ pub use client::{
     VectorizeError, VectorizeFilter,
 };
 
-use client::{QueryRequest as ApiQueryRequest, VectorInput as ApiVectorInput};
 use rig_core::vector_store::request::VectorSearchRequest;
 use rig_core::vector_store::{InsertDocuments, ProjectedIndex, SearchProjection, VectorStoreError};
 use rig_core::wasm_compat::WasmCompatSend;
@@ -87,7 +86,7 @@ impl ProjectedIndex for VectorizeVectorStore {
 
         let embedding = self.model.embed_text(req.query()).await?;
 
-        let query_request = ApiQueryRequest {
+        let query_request = QueryRequest {
             vector: embedding.vec,
             top_k: req.samples(),
             return_values: Some(false),
@@ -96,7 +95,7 @@ impl ProjectedIndex for VectorizeVectorStore {
             } else {
                 ReturnMetadata::None
             }),
-            filter: req.filter().map(|f| f.clone().into_inner()),
+            filter: req.filter().map(|f| f.as_value().clone()),
         };
 
         let result = self.client.query(query_request).await?;
@@ -125,7 +124,7 @@ impl InsertDocuments for VectorizeVectorStore {
     ) -> Result<(), VectorStoreError> {
         let vectors =
             rig_core::vector_store::flatten_embedded(documents, |metadata, embedding| {
-                Ok(ApiVectorInput {
+                Ok(VectorInput {
                     id: Uuid::new_v4().to_string(),
                     values: embedding.vec,
                     metadata: Some(metadata.clone()),
@@ -141,12 +140,10 @@ impl InsertDocuments for VectorizeVectorStore {
 
         const BATCH_SIZE: usize = 1000;
 
-        for batch in vectors.chunks(BATCH_SIZE) {
-            let request = UpsertRequest {
-                vectors: batch.to_vec(),
-            };
-
-            self.client.upsert(request).await?;
+        let mut remaining = vectors.into_iter();
+        while !remaining.as_slice().is_empty() {
+            let vectors = remaining.by_ref().take(BATCH_SIZE).collect();
+            self.client.upsert(UpsertRequest { vectors }).await?;
         }
 
         Ok(())

@@ -144,12 +144,6 @@ where
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SurrealSearchFilter(String);
 
-impl SurrealSearchFilter {
-    fn inner(self) -> String {
-        self.0
-    }
-}
-
 impl DynamicSearchFilter for SurrealSearchFilter {
     fn from_dynamic_filter(filter: Filter<serde_json::Value>) -> Result<Self, FilterError> {
         filter.try_interpret(|v| Ok(Value::from_t(v)))
@@ -289,40 +283,30 @@ where
         req: &VectorSearchRequest<SurrealSearchFilter>,
         with_document: bool,
     ) -> Result<surrealdb::IndexedResults, VectorStoreError> {
-        let embedded_query: Vec<f64> = self.model.embed_text(req.query()).await?.vec;
+        let embedded_query = self.model.embed_text(req.query()).await?.vec;
+        let fields = if with_document {
+            ", document, embedded_text"
+        } else {
+            ""
+        };
+        let distance = format!("{}($vec, embedding)", self.distance_function);
+        let query = format!(
+            "SELECT id{fields}, {distance} as distance \
+             from type::table($tablename) \
+             where {distance} >= $threshold AND $filter \
+             order by distance desc LIMIT $limit"
+        );
+        let filter = req.filter().map_or("true", |filter| filter.0.as_str());
 
         self.surreal
-            .query(self.search_query(with_document).as_str())
+            .query(query.as_str())
             .bind(("vec", embedded_query))
             .bind(("tablename", self.documents_table.clone()))
             .bind(("threshold", req.threshold().unwrap_or(0.)))
             .bind(("limit", req.samples() as usize))
-            .bind((
-                "filter",
-                req.filter()
-                    .cloned()
-                    .map_or("true".into(), SurrealSearchFilter::inner),
-            ))
+            .bind(("filter", filter.to_owned()))
             .await
             .map_err(VectorStoreError::datastore)
-    }
-
-    fn search_query(&self, with_document: bool) -> String {
-        let document = if with_document { ", document" } else { "" };
-        let embedded_text = if with_document { ", embedded_text" } else { "" };
-
-        let Self {
-            distance_function, ..
-        } = self;
-
-        format!(
-            "
-            SELECT id {document} {embedded_text}, {distance_function}($vec, embedding) as distance \
-              from type::table($tablename) \
-              where {distance_function}($vec, embedding) >= $threshold AND $filter \
-              order by distance desc \
-            LIMIT $limit",
-        )
     }
 }
 

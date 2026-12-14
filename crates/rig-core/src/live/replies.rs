@@ -101,21 +101,12 @@ pub(super) const KEPT: usize = 8;
 /// How many tool calls one reply may make.
 pub(super) const CALLS: usize = 32;
 
-/// Where a reply is. A cut holds how much of the reply the person heard.
-enum Stage {
-    /// The provider is saying it.
-    Open,
-    /// Cut, by this side or the provider, while the provider may still send it.
-    Cut(Duration),
-    /// Ended, and cut if it was cut before its end, or by this side since.
-    Ended(Option<Duration>),
-}
-
 /// A stretch of a reply's audio, as the provider names it.
 struct Part {
     item: String,
     index: u64,
-    bytes: u64,
+    /// Cumulative byte offset, including this part.
+    end: u64,
 }
 
 /// What became of a tool call's result.
@@ -135,44 +126,37 @@ struct Call {
     answer: Owed,
 }
 
+#[derive(Default)]
 struct Reply {
     number: u64,
     /// The provider's name for it, where it gave one.
     key: Option<String>,
-    stage: Stage,
+    ended: bool,
+    /// Playback may be cut before or after generation ends.
+    heard: Option<Duration>,
     parts: Vec<Part>,
     calls: Vec<Call>,
 }
 
 impl Reply {
-    fn ended(&self) -> bool {
-        matches!(self.stage, Stage::Ended(_))
+    fn accepts_input(&self) -> bool {
+        !self.ended && self.heard.is_none()
     }
 
-    /// Whether a call of this reply still waits for its result or to be sent.
-    fn waits(&self) -> bool {
-        let done = |call: &Call| matches!(call.answer, Owed::Done);
-        !self.calls.iter().all(done)
-    }
-
-    /// Whether the reply ended and only backend calls of it are outstanding.
-    fn leaves_backend_only(&self) -> bool {
-        let free = |call: &Call| matches!(call.answer, Owed::Done | Owed::Backend);
-        self.ended() && self.calls.iter().all(free)
+    fn pending(&self) -> impl Iterator<Item = &Call> {
+        self.calls
+            .iter()
+            .filter(|call| !matches!(call.answer, Owed::Done))
     }
 
     /// Each part with the bytes of this reply's audio before it.
     fn placed(&self) -> impl Iterator<Item = (u64, &Part)> {
-        self.parts.iter().scan(0_u64, |before, part| {
-            let start = *before;
-            *before = start.saturating_add(part.bytes);
-            Some((start, part))
-        })
+        let starts = std::iter::once(0).chain(self.parts.iter().map(|part| part.end));
+        starts.zip(&self.parts)
     }
 
     fn bytes(&self) -> u64 {
-        let bytes = self.parts.iter().map(|part| part.bytes);
-        bytes.fold(0, u64::saturating_add)
+        self.parts.last().map_or(0, |part| part.end)
     }
 }
 
@@ -230,19 +214,29 @@ impl Replies {
     /// Begin the next reply and return its number, from 1.
     pub(crate) fn start(&mut self) -> Result<u64, ProviderError> {
         if self.kept.len() == KEPT {
-            let settled = |reply: &Reply| reply.ended() && !reply.waits();
-            let oldest = self.kept.iter().position(settled);
-            let oldest = oldest.or_else(|| self.kept.iter().position(Reply::leaves_backend_only));
-            let oldest = oldest.ok_or_else(|| too_many("replies in progress"))?;
-            let waits = |call: &Call| !matches!(call.answer, Owed::Done);
-            let leaving = self.kept.get(oldest).map(|reply| reply.calls.iter());
-            let leaving = leaving.map_or(0, |calls| calls.filter(|&call| waits(call)).count());
+            // Prefer a fully settled reply. Equal candidates stay in age order.
+            let (oldest, reply) = self
+                .kept
+                .iter()
+                .enumerate()
+                .filter(|(_, reply)| {
+                    reply.ended
+                        && reply
+                            .pending()
+                            .all(|call| matches!(call.answer, Owed::Backend))
+                })
+                .min_by_key(|(_, reply)| reply.pending().next().is_some())
+                .ok_or_else(|| too_many("replies in progress"))?;
+            let leaving = reply.pending().count();
             if self.detached.len().saturating_add(leaving) > KEPT.saturating_mul(CALLS) {
                 return Err(too_many("backend tool calls in progress"));
             }
             if let Some(gone) = self.kept.remove(oldest) {
                 let number = gone.number;
-                let calls = gone.calls.into_iter().filter(waits);
+                let calls = gone
+                    .calls
+                    .into_iter()
+                    .filter(|call| matches!(call.answer, Owed::Backend));
                 self.detached.extend(calls.map(|call| (number, call)));
             }
         }
@@ -252,10 +246,7 @@ impl Replies {
             .ok_or_else(|| too_many("replies"))?;
         self.kept.push_back(Reply {
             number: self.count,
-            key: None,
-            stage: Stage::Open,
-            parts: Vec::new(),
-            calls: Vec::new(),
+            ..Reply::default()
         });
         Ok(self.count)
     }
@@ -285,13 +276,13 @@ impl Replies {
 
     /// The reply the provider knows as `key`, while it has not ended.
     pub(crate) fn saying(&self, key: &str) -> Option<u64> {
-        let named = self.keyed(key).filter(|reply| !reply.ended());
+        let named = self.keyed(key).filter(|reply| !reply.ended);
         named.map(|reply| reply.number)
     }
 
     /// The newest reply, while it has not ended.
     pub(crate) fn open(&self) -> Option<u64> {
-        let newest = self.kept.back().filter(|reply| !reply.ended());
+        let newest = self.kept.back().filter(|reply| !reply.ended);
         newest.map(|reply| reply.number)
     }
 
@@ -318,26 +309,29 @@ impl Replies {
         data: Bytes,
     ) -> Option<AudioChunk> {
         let format = self.format;
-        let open = |reply: &&mut Reply| matches!(reply.stage, Stage::Open);
-        let Some(placed) = reply.and_then(|reply| self.reply(reply)).filter(open) else {
+        let Some(placed) = reply
+            .and_then(|reply| self.reply(reply))
+            .filter(|reply| reply.accepts_input())
+        else {
             self.held = self.held.saturating_add(1);
             return None;
         };
-        let (at, bytes) = (format.duration(placed.bytes()), data.len() as u64);
+        let start = placed.bytes();
+        let end = start.saturating_add(data.len() as u64);
         let same =
             |newest: &&mut Part| part.is_none_or(|named| (&*newest.item, newest.index) == named);
         match placed.parts.last_mut().filter(same) {
-            Some(newest) => newest.bytes = newest.bytes.saturating_add(bytes),
+            Some(newest) => newest.end = end,
             None => {
                 let (item, index) = part.unwrap_or_default();
                 let item = item.to_owned();
-                placed.parts.push(Part { item, index, bytes });
+                placed.parts.push(Part { item, index, end });
             }
         }
         let reply = placed.number;
         Some(AudioChunk {
             reply,
-            at,
+            at: format.duration(start),
             format,
             data,
         })
@@ -359,34 +353,43 @@ impl Replies {
             _ => reply.parts.push(Part {
                 item: item.to_owned(),
                 index,
-                bytes: 0,
+                end: reply.bytes(),
             }),
         }
     }
 
-    /// Cut `reply` where the person heard it to: at `played`, or at the end
-    /// of the audio that came if that is sooner. The machine retires affected
-    /// calls separately. `Ok(None)` for one already cut. Otherwise each part
-    /// from the one the person was hearing, with where in it they stopped.
-    /// The last part of a reply that has not ended is one: more of it may come.
+    /// Record playback once. Local interruptions need no wire truncation list.
+    fn record_cut(
+        &mut self,
+        reply: u64,
+        played: Duration,
+    ) -> Result<Option<(&Reply, Duration)>, LiveError> {
+        let format = self.format;
+        let cut = self.reply(reply).ok_or(LiveError::UnknownReply(reply))?;
+        if cut.heard.is_some() {
+            return Ok(None);
+        }
+        let heard = played.min(format.duration(cut.bytes()));
+        cut.heard = Some(heard);
+        Ok(Some((cut, heard)))
+    }
+
+    /// Each unheard part with where in it playback stopped. Include the last
+    /// part while generation continues, since more of it may come.
     pub(crate) fn cut(
         &mut self,
         reply: u64,
         played: Duration,
     ) -> Result<Option<Vec<(String, u64, Duration)>>, LiveError> {
         let format = self.format;
-        let cut = self.reply(reply).ok_or(LiveError::UnknownReply(reply))?;
-        let heard = played.min(format.duration(cut.bytes()));
-        let growing = (!cut.ended()).then(|| cut.parts.len().saturating_sub(1));
-        cut.stage = match cut.stage {
-            Stage::Open => Stage::Cut(heard),
-            Stage::Ended(None) => Stage::Ended(Some(heard)),
-            Stage::Cut(_) | Stage::Ended(Some(_)) => return Ok(None),
+        let Some((cut, heard)) = self.record_cut(reply, played)? else {
+            return Ok(None);
         };
+        let growing = (!cut.ended).then(|| cut.parts.len().saturating_sub(1));
         let unheard = cut.placed().enumerate().filter_map(|(at, (start, part))| {
-            let end = format.duration(start.saturating_add(part.bytes));
             let within = heard.saturating_sub(format.duration(start));
-            (end > heard || growing == Some(at)).then(|| (part.item.clone(), part.index, within))
+            (format.duration(part.end) > heard || growing == Some(at))
+                .then(|| (part.item.clone(), part.index, within))
         });
         Ok(Some(unheard.collect()))
     }
@@ -398,7 +401,7 @@ impl Replies {
         played: Duration,
         out: &mut Tx<W, LiveEvent<E>>,
     ) -> Result<(), super::Stop> {
-        if self.cut(reply, played)?.is_some() {
+        if self.record_cut(reply, played)?.is_some() {
             self.cut_calls(reply, out)?;
             out.emit(LiveEvent::NotTruncated { reply })?;
         }
@@ -416,9 +419,7 @@ impl Replies {
     ) -> Option<(u64, Duration)> {
         let format = self.format;
         self.kept.iter().find_map(|reply| {
-            let (Stage::Cut(heard) | Stage::Ended(Some(heard))) = reply.stage else {
-                return None;
-            };
+            let heard = reply.heard?;
             let mut parts = reply.placed();
             let (start, _) = parts.find(|(_, part)| part.item == item && part.index == index)?;
             let start = format.duration(start);
@@ -434,13 +435,15 @@ impl Replies {
         status: ReplyStatus,
         why: ReplyEndReason,
     ) -> Option<LiveEvent<E>> {
-        let ended = self.reply(reply)?;
-        let (cut, status, why) = match ended.stage {
-            Stage::Open => (None, status, why),
-            Stage::Cut(heard) => (Some(heard), ReplyStatus::Cut, ReplyEndReason::Cut),
-            Stage::Ended(_) => return None,
+        let current = self.reply(reply)?;
+        if std::mem::replace(&mut current.ended, true) {
+            return None;
+        }
+        let (status, why) = if current.heard.is_some() {
+            (ReplyStatus::Cut, ReplyEndReason::Cut)
+        } else {
+            (status, why)
         };
-        ended.stage = Stage::Ended(cut);
         Some(LiveEvent::ReplyEnded { reply, status, why })
     }
 
@@ -449,7 +452,7 @@ impl Replies {
         self.kept
             .iter()
             .find(|kept| kept.number == reply)
-            .is_some_and(Reply::waits)
+            .is_some_and(|reply| reply.pending().next().is_some())
     }
 
     /// A provider interruption applies to the whole reply as received so far.
@@ -458,7 +461,7 @@ impl Replies {
         reply: u64,
         out: &mut Tx<W, LiveEvent<E>>,
     ) -> Result<(), ProviderError> {
-        let _ = self.cut(reply, Duration::MAX);
+        let _ = self.record_cut(reply, Duration::MAX);
         self.cut_calls(reply, out)
     }
 
@@ -487,7 +490,7 @@ impl Replies {
 
     /// Whether `reply` was cut and has not ended.
     pub(crate) fn is_cut(&self, reply: u64) -> bool {
-        let cut = |kept: &Reply| kept.number == reply && matches!(kept.stage, Stage::Cut(_));
+        let cut = |kept: &Reply| kept.number == reply && !kept.ended && kept.heard.is_some();
         self.kept.iter().any(cut)
     }
 
@@ -532,8 +535,7 @@ impl Replies {
             (Some(_), _) => return Ok(None),
             (None, _) => false,
         };
-        let open = |reply: &&mut Reply| matches!(reply.stage, Stage::Open);
-        let Some(made) = self.reply(reply).filter(open) else {
+        let Some(made) = self.reply(reply).filter(|reply| reply.accepts_input()) else {
             return Ok(None);
         };
         if clash {
@@ -563,7 +565,7 @@ impl Replies {
     pub(crate) fn remaining_call_capacity(&self) -> usize {
         self.kept
             .back()
-            .filter(|reply| matches!(reply.stage, Stage::Open))
+            .filter(|reply| reply.accepts_input())
             .map_or(CALLS, |reply| CALLS.saturating_sub(reply.calls.len()))
     }
 
@@ -620,20 +622,16 @@ impl Replies {
     pub(crate) fn due(&self) -> Option<Due<'_>> {
         self.kept
             .iter()
-            .filter(|reply| reply.ended())
+            .filter(|reply| reply.ended)
             .find_map(|reply| {
-                let mut pending = reply
-                    .calls
-                    .iter()
-                    .filter(|call| !matches!(call.answer, Owed::Done));
-                let (id, output) = pending.clone().find_map(|call| match &call.answer {
+                let (id, output) = reply.pending().find_map(|call| match &call.answer {
                     Owed::Given(output) => Some((&call.id, output)),
                     _ => None,
                 })?;
                 Some(Due {
                     call: id.clone(),
                     output,
-                    last: pending.nth(1).is_none(),
+                    last: reply.pending().nth(1).is_none(),
                 })
             })
     }
@@ -663,8 +661,8 @@ impl Replies {
             })?;
             call.answer = Owed::Done;
         }
-        let done = |(_, call): &(u64, Call)| matches!(call.answer, Owed::Done);
-        self.detached.retain(|call| !done(call));
+        self.detached
+            .retain(|(_, call)| !matches!(call.answer, Owed::Done));
         Ok(())
     }
 

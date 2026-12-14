@@ -22,7 +22,7 @@ use rig_core::completion::{Accepts, CompletionRequest, Media, Pairing, ReplayTar
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
 use rig_core::error::{EncodeError, ProviderError};
 use rig_core::json_utils::Lenient;
-use rig_core::message::{Api, DocumentData, DocumentSourceKind, Origin, ToolChoice};
+use rig_core::message::{Api, Origin, ToolChoice};
 use rig_core::operation::Completion;
 use rig_core::wire::{Descriptor, Mode, Wire};
 use serde_json::Value;
@@ -403,20 +403,11 @@ impl ReplayTarget for Converse {
     /// takes no audio, so a text document goes as its text.
     fn encodes(&self, model: &str, media: Media<'_>) -> bool {
         let nova = self.family(model) == Family::Nova;
-        let stored = |data: &DocumentSourceKind| {
-            nova || !matches!(data, DocumentSourceKind::Url(url) if url.starts_with("s3://"))
-        };
-        match media {
-            Media::Image(image, _) => stored(&image.data) && request::image(image).is_ok(),
-            Media::Document(document) => {
-                matches!(&document.data, DocumentData::File(data) if stored(data))
-                    && request::document(document).is_ok()
-            }
-            Media::Video(video) => {
-                nova && self.accepts(model).user_images && request::video(video).is_ok()
-            }
-            Media::Audio(_) => false,
+        if matches!(media, Media::Video(_)) && !(nova && self.accepts(model).user_images) {
+            return false;
         }
+        request::source(media)
+            .is_ok_and(|(_, _, source)| nova || matches!(source, request::Source::Inline(_)))
     }
 
     /// Converse tool-use ids match `[a-zA-Z0-9_-]{1,64}`.

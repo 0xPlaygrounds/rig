@@ -27,7 +27,7 @@ impl ProviderExtension for MiniMaxExt {
 pub struct MiniMaxChat(());
 
 impl Supports<MiniMaxChat> for MiniMaxExt {
-    const SECTION: &'static str = "openai.chat";
+    const SECTION: &'static str = crate::providers::openai::extension::CHAT_API;
 }
 
 impl OptionSchema for MiniMaxChat {
@@ -39,7 +39,7 @@ impl OptionSchema for MiniMaxChat {
 pub struct MiniMaxMessages(());
 
 impl Supports<MiniMaxMessages> for MiniMaxExt {
-    const SECTION: &'static str = "anthropic.messages";
+    const SECTION: &'static str = crate::providers::anthropic::wire::MESSAGES_API;
 }
 
 impl OptionSchema for MiniMaxMessages {
@@ -55,7 +55,7 @@ pub const METADATA_USER_ID: OptionKey<Schema<MiniMaxMessages>, String> =
     OptionKey::new(MiniMaxMessages(()), &["metadata", "user_id"]);
 
 impl Supports<AnthropicReply> for MiniMaxExt {
-    const SECTION: &'static str = "anthropic.messages";
+    const SECTION: &'static str = crate::providers::anthropic::wire::MESSAGES_API;
 }
 
 /// MiniMax's reply keys: its own on the OpenAI-format API, and Anthropic's

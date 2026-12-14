@@ -170,6 +170,9 @@ impl DynamicSearchFilter for ScyllaSearchFilter {
     }
 }
 
+/// Column order shared by inserts, lookups and full-document scans.
+const DOCUMENT_COLUMNS: &str = "id, vector, metadata, created_at";
+
 impl ScyllaDbVectorStore {
     /// Creates a store, creating the keyspace and table when absent and
     /// preparing the fixed statements.
@@ -213,22 +216,19 @@ impl ScyllaDbVectorStore {
 
         let insert_stmt = session
             .prepare(format!(
-                "INSERT INTO {keyspace}.{table} (id, vector, metadata, created_at) VALUES (?, ?, ?, ?)"
+                "INSERT INTO {keyspace}.{table} ({DOCUMENT_COLUMNS}) VALUES (?, ?, ?, ?)"
             ))
             .await
             .map_err(VectorStoreError::datastore)?;
 
+        let select = format!("SELECT {DOCUMENT_COLUMNS} FROM {keyspace}.{table}");
         let search_stmt = session
-            .prepare(format!(
-                "SELECT id, vector, metadata, created_at FROM {keyspace}.{table}"
-            ))
+            .prepare(select.clone())
             .await
             .map_err(VectorStoreError::datastore)?;
 
         let get_by_id_stmt = session
-            .prepare(format!(
-                "SELECT id, vector, metadata, created_at FROM {keyspace}.{table} WHERE id = ?"
-            ))
+            .prepare(format!("{select} WHERE id = ?"))
             .await
             .map_err(VectorStoreError::datastore)?;
 
@@ -313,7 +313,7 @@ impl ScyllaDbVectorStore {
             return Ok(self.search_stmt.clone());
         }
         let columns = if P::WITH_DOCUMENT {
-            "id, vector, metadata, created_at"
+            DOCUMENT_COLUMNS
         } else {
             "id, vector"
         };

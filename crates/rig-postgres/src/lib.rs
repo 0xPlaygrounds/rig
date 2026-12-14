@@ -296,7 +296,7 @@ impl PostgresVectorStore {
             .bind(embedded_query)
             .bind(req.samples() as i64);
 
-        let builder = params.iter().cloned().fold(builder, bind_value);
+        let builder = params.into_iter().fold(builder, bind_value);
 
         builder
             .fetch_all(&self.pg_pool)
@@ -363,25 +363,23 @@ impl InsertDocuments for PostgresVectorStore {
         &self,
         documents: Vec<(Doc, Vec<Embedding>)>,
     ) -> Result<(), VectorStoreError> {
+        let insert = format!(
+            "INSERT INTO {} (id, document, embedded_text, embedding) VALUES ($1, $2, $3, $4)",
+            self.documents_table
+        );
         for (document, embeddings) in documents {
             let id = Uuid::new_v4();
             let json_document = serde_json::to_value(&document)?;
 
             for embedding in embeddings {
-                let embedding_text = embedding.document;
-                let embedding: Vec<f64> = embedding.vec;
-
-                sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "INSERT INTO {} (id, document, embedded_text, embedding) VALUES ($1, $2, $3, $4)",
-                    self.documents_table
-                )))
-                .bind(id)
-                .bind(&json_document)
-                .bind(&embedding_text)
-                .bind(&embedding)
-                .execute(&self.pg_pool)
-                .await
-                .map_err(VectorStoreError::datastore)?;
+                sqlx::query(sqlx::AssertSqlSafe(insert.clone()))
+                    .bind(id)
+                    .bind(&json_document)
+                    .bind(&embedding.document)
+                    .bind(&embedding.vec)
+                    .execute(&self.pg_pool)
+                    .await
+                    .map_err(VectorStoreError::datastore)?;
             }
         }
 

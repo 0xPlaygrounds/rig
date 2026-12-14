@@ -45,8 +45,22 @@ enum Open {
         fields: Map<String, Value>,
         input: String,
     },
+    // The live decoder writes images and opaque items directly to Out.
     Image,
     Opaque,
+    // The raw document also needs partial blocks, including unknown unions.
+    RawImage {
+        fields: Map<String, Value>,
+        chunks: Vec<String>,
+    },
+    RawResult {
+        fields: Map<String, Value>,
+        content: Vec<Value>,
+    },
+    Other {
+        kind: String,
+        fields: Map<String, Value>,
+    },
 }
 
 /// Raw evidence keeps malformed payloads. Replay keeps only items the model accepts.
@@ -122,6 +136,17 @@ impl Open {
             (Self::Call { input, .. }, "toolUse") => {
                 input.push_str(body.str("input").unwrap_or_default())
             }
+            (Self::RawResult { content, .. }, "toolResult") => match body {
+                Value::Array(parts) => content.extend(parts.iter().cloned()),
+                Value::Null => {}
+                part => content.push(part.clone()),
+            },
+            (Self::RawImage { chunks, .. }, "image") => {
+                chunks.extend(image_bytes(body).map(str::to_owned));
+            }
+            (Self::Other { kind: own, fields }, kind) if own == kind => {
+                document::merge(fields, body, false);
+            }
             _ => {}
         }
     }
@@ -181,6 +206,23 @@ impl Open {
                 fields.insert("input".to_owned(), input);
                 json!({ "toolUse": fields })
             }
+            Self::RawResult {
+                mut fields,
+                content,
+            } => {
+                fields.insert("content".to_owned(), Value::Array(content));
+                json!({ "toolResult": fields })
+            }
+            Self::RawImage { mut fields, chunks } => {
+                if !chunks.is_empty() {
+                    fields.insert(
+                        "source".to_owned(),
+                        json!({ "bytes": joined(&chunks, projection) }),
+                    );
+                }
+                json!({ "image": fields })
+            }
+            Self::Other { kind, fields } => json!({ kind: fields }),
             Self::Image | Self::Opaque => return None,
         })
     }
@@ -197,6 +239,10 @@ pub struct StreamState {
 fn member(value: &Value) -> Option<(&str, &Value)> {
     let (key, value) = value.as_object()?.iter().next()?;
     Some((key.as_str(), value))
+}
+
+fn image_bytes(body: &Value) -> Option<&str> {
+    body.get("source")?.str("bytes")
 }
 
 impl StreamState {
@@ -358,7 +404,7 @@ impl StreamState {
                 });
             }
             ("image", Open::Image) => {
-                if let Some(data) = body.get("source").and_then(|source| source.str("bytes")) {
+                if let Some(data) = image_bytes(body) {
                     out.push(index, data)?;
                 }
                 return Ok(());

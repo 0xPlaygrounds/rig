@@ -18,7 +18,7 @@
 //! Read `template.md`, then ...
 //! ```
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use bevy_app::prelude::*;
@@ -139,38 +139,38 @@ pub fn roots(project: &Project, dir: &Path, home: &Path) -> Vec<PathBuf> {
 /// Of two skills with one name, the first root's wins.
 pub fn discover(roots: &[PathBuf]) -> (Vec<Skill>, Vec<String>) {
     let mut skills: Vec<Skill> = Vec::new();
-    let mut problems = Vec::new();
-    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut seen = HashSet::new();
     let mut walk = Walk::default();
     for root in roots {
         walk.find(root);
-        problems.append(&mut walk.problems);
-        for file in std::mem::take(&mut walk.files) {
+        for file in walk.files.drain(..) {
             let Ok(real) = file.canonicalize() else {
                 continue;
             };
-            if seen.contains(&real) {
+            if !seen.insert(real) {
                 continue;
             }
-            seen.push(real);
-            match read(&file) {
-                Ok((skill, mut doubts)) => {
-                    problems.append(&mut doubts);
-                    match skills.iter().find(|kept| kept.name == skill.name) {
-                        Some(kept) => problems.push(format!(
-                            "Skill {} skipped: {} has the name `{}` already.",
-                            file.display(),
-                            kept.file.display(),
-                            skill.name
-                        )),
-                        None => skills.push(skill),
-                    }
+            let skill = match read(&file, &mut walk.problems) {
+                Ok(skill) => skill,
+                Err(why) => {
+                    walk.problems
+                        .push(format!("Skill {} skipped: {why}.", file.display()));
+                    continue;
                 }
-                Err(why) => problems.push(format!("Skill {} skipped: {why}.", file.display())),
+            };
+            if let Some(kept) = skills.iter().find(|kept| kept.name == skill.name) {
+                walk.problems.push(format!(
+                    "Skill {} skipped: {} has the name `{}` already.",
+                    file.display(),
+                    kept.file.display(),
+                    skill.name
+                ));
+            } else {
+                skills.push(skill);
             }
         }
     }
-    (skills, problems)
+    (skills, walk.problems)
 }
 
 /// A search of skill directories that visits each directory once, by its
@@ -179,13 +179,15 @@ pub fn discover(roots: &[PathBuf]) -> (Vec<Skill>, Vec<String>) {
 struct Walk {
     /// The `SKILL.md` files found, in name order.
     files: Vec<PathBuf>,
-    /// Every directory searched.
-    searched: HashSet<PathBuf>,
-    /// The directories being searched, from the root down.
-    path: Vec<PathBuf>,
-    /// The directories a link led back to, each named once.
-    looped: HashSet<PathBuf>,
+    directories: HashMap<PathBuf, Visit>,
     problems: Vec<String>,
+}
+
+enum Visit {
+    /// Active ancestor with no back link reported yet.
+    Searching,
+    /// Already warned or finished searching.
+    Skip,
 }
 
 impl Walk {
@@ -196,19 +198,20 @@ impl Walk {
         let Ok(real) = dir.canonicalize() else {
             return;
         };
-        if self.path.contains(&real) && self.looped.insert(real.clone()) {
-            self.problems.push(format!(
-                "Skills: {} leads back to {}, which is searched once.",
-                dir.display(),
-                real.display()
-            ));
-        }
-        if !self.searched.insert(real.clone()) {
+        if let Some(visit) = self.directories.get_mut(&real) {
+            if matches!(visit, Visit::Searching) {
+                *visit = Visit::Skip;
+                self.problems.push(format!(
+                    "Skills: {} leads back to {}, which is searched once.",
+                    dir.display(),
+                    real.display()
+                ));
+            }
             return;
         }
-        self.path.push(real);
+        self.directories.insert(real.clone(), Visit::Searching);
         self.search(dir);
-        self.path.pop();
+        self.directories.insert(real, Visit::Skip);
     }
 
     fn search(&mut self, dir: &Path) {
@@ -237,8 +240,8 @@ impl Walk {
     }
 }
 
-/// The skill `file` describes, with doubts about it, or why it is skipped.
-fn read(file: &Path) -> Result<(Skill, Vec<String>), String> {
+/// Reports doubts about a usable skill, or returns why it is skipped.
+fn read(file: &Path, problems: &mut Vec<String>) -> Result<Skill, String> {
     let text = std::fs::read_to_string(file).map_err(|error| error.to_string())?;
     let (front, _) = split(&text)?;
     let front: Frontmatter = match front {
@@ -252,58 +255,55 @@ fn read(file: &Path) -> Result<(Skill, Vec<String>), String> {
         .map(|text| text.trim().to_owned())
         .filter(|text| !text.is_empty())
         .ok_or("it has no description")?;
-    let directory = file
-        .parent()
-        .and_then(Path::file_name)
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let name = front.name.map_or(directory, |name| name.trim().to_owned());
-    let mut doubts = Vec::new();
+    let name = match front.name {
+        Some(name) => name.trim().to_owned(),
+        None => file
+            .parent()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    };
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return Err(format!("the name `{name}` is empty or has spaces"));
+    }
     if description.chars().count() > MAX_DESCRIPTION {
-        doubts.push(format!(
+        problems.push(format!(
             "Skill {}: its description is longer than {MAX_DESCRIPTION} characters.",
             file.display()
         ));
     }
     if !valid_name(&name) {
-        doubts.push(format!(
+        problems.push(format!(
             "Skill {}: the name `{name}` should be lowercase letters, digits and single \
              hyphens, at most {MAX_NAME} characters.",
             file.display()
         ));
     }
-    if name.is_empty() || name.contains(char::is_whitespace) {
-        return Err(format!("the name `{name}` is empty or has spaces"));
-    }
-    let skill = Skill {
+    Ok(Skill {
         name,
         description,
         file: file.to_owned(),
         manual: front.disable_model_invocation,
-    };
-    Ok((skill, doubts))
+    })
 }
 
 /// `text`'s YAML frontmatter, if it starts with a `---` line, and its body.
 fn split(text: &str) -> Result<(Option<&str>, &str), String> {
-    let Some(rest) = text
-        .strip_prefix("---")
-        .and_then(|rest| rest.split_once('\n'))
-        .filter(|(after, _)| after.trim().is_empty())
-        .map(|(_, rest)| rest)
+    let Some((_, rest)) = text
+        .split_once('\n')
+        .filter(|(line, _)| line.trim_end() == "---")
     else {
         return Ok((None, text));
     };
-    let end = rest
-        .match_indices("---")
-        .find(|(at, _)| *at == 0 || rest.get(..*at).is_some_and(|before| before.ends_with('\n')))
-        .map(|(at, _)| at)
-        .ok_or("the frontmatter has no closing `---` line")?;
-    let yaml = rest.get(..end).unwrap_or_default();
-    let body = rest
-        .get(end..)
-        .and_then(|after| after.split_once('\n'))
-        .map_or("", |(_, body)| body);
+    let end = if rest.starts_with("---") {
+        0
+    } else {
+        rest.find("\n---")
+            .ok_or("the frontmatter has no closing `---` line")?
+            + 1
+    };
+    let (yaml, closing) = rest.split_at(end);
+    let body = closing.split_once('\n').map_or("", |(_, body)| body);
     Ok((Some(yaml), body))
 }
 

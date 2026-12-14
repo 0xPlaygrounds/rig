@@ -28,7 +28,7 @@ impl ProviderExtension for ZaiExt {
 pub struct ZaiChat(());
 
 impl Supports<ZaiChat> for ZaiExt {
-    const SECTION: &'static str = "openai.chat";
+    const SECTION: &'static str = crate::providers::openai::extension::CHAT_API;
 }
 
 impl OptionSchema for ZaiChat {
@@ -48,7 +48,7 @@ pub const CLEAR_THINKING: OptionKey<Schema<ZaiChat>, bool> =
     OptionKey::new(ZaiChat(()), &["thinking", "clear_thinking"]);
 
 impl Supports<AnthropicReply> for ZaiExt {
-    const SECTION: &'static str = "anthropic.messages";
+    const SECTION: &'static str = crate::providers::anthropic::wire::MESSAGES_API;
 }
 
 /// Z.AI's reply keys: Anthropic's stop fields on the Messages API, and its

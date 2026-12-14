@@ -11,7 +11,7 @@ use aws_sdk_s3vectors::{
     Client,
     types::{PutInputVector, VectorData},
 };
-use aws_smithy_types::Document;
+use aws_smithy_types::{Document, Number};
 use rig_core::{
     vector_store::{
         InsertDocuments, ProjectedIndex, SearchProjection, VectorStoreError,
@@ -40,53 +40,33 @@ impl SearchFilter for S3SearchFilter {
     type Value = aws_smithy_types::Document;
 
     fn eq(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(document_comparison(key, "$eq", value))
+        Self(field(key.as_ref(), field("$eq", value)))
     }
 
     fn gt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(document_comparison(key, "$gt", value))
+        Self(field(key.as_ref(), field("$gt", value)))
     }
 
     fn lt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(document_comparison(key, "$lt", value))
+        Self(field(key.as_ref(), field("$lt", value)))
     }
 
     fn and(self, rhs: Self) -> Self {
-        Self(document_object([(
-            "$and",
-            Document::Array(vec![self.0, rhs.0]),
-        )]))
+        Self(field("$and", Document::Array(vec![self.0, rhs.0])))
     }
 
     fn or(self, rhs: Self) -> Self {
-        Self(document_object([(
-            "$or",
-            Document::Array(vec![self.0, rhs.0]),
-        )]))
+        Self(field("$or", Document::Array(vec![self.0, rhs.0])))
     }
 }
 
-/// Builds an object document from the given entries.
-fn document_object<K>(entries: impl IntoIterator<Item = (K, Document)>) -> Document
-where
-    K: Into<String>,
-{
-    Document::Object(
-        entries
-            .into_iter()
-            .map(|(key, value)| (key.into(), value))
-            .collect(),
-    )
-}
-
-/// Builds the `{ key: { op: value } }` comparison shape.
-fn document_comparison(key: impl AsRef<str>, op: &str, value: Document) -> Document {
-    document_object([(key.as_ref(), document_object([(op, value)]))])
+fn field(key: impl Into<String>, value: Document) -> Document {
+    Document::Object(HashMap::from([(key.into(), value)]))
 }
 
 impl DynamicSearchFilter for S3SearchFilter {
     fn from_dynamic_filter(filter: Filter<serde_json::Value>) -> Result<Self, FilterError> {
-        Ok(filter.interpret_with(|value| json_value_to_document(&value)))
+        Ok(filter.interpret_with(json_value_to_document))
     }
 }
 
@@ -100,26 +80,20 @@ impl S3SearchFilter {
     }
 
     pub fn gte(key: impl Into<String>, value: <Self as SearchFilter>::Value) -> Self {
-        let key = key.into();
-        Self(document_comparison(key, "$gte", value))
+        Self(field(key, field("$gte", value)))
     }
 
     pub fn lte(key: impl Into<String>, value: <Self as SearchFilter>::Value) -> Self {
-        let key = key.into();
-        Self(document_comparison(key, "$lte", value))
+        Self(field(key, field("$lte", value)))
     }
 
     /// Matches records carrying `key`, rendered as `{"$exists": {key: true}}`.
     pub fn exists(key: impl Into<String>) -> Self {
-        let key = key.into();
-        Self(document_object([(
-            "$exists",
-            document_object([(key, Document::Bool(true))]),
-        )]))
+        Self(field("$exists", field(key, Document::Bool(true))))
     }
 
     pub fn not(self) -> Self {
-        Self(document_object([("$not", self.0)]))
+        Self(field("$not", self.0))
     }
 }
 
@@ -175,7 +149,7 @@ impl InsertDocuments for S3VectorsVectorStore {
                 };
                 let document =
                     serde_json::to_value(&document).map_err(VectorStoreError::JsonError)?;
-                let document = json_value_to_document(&document);
+                let document = json_value_to_document(document);
                 let vec = y.vec.into_iter().map(|item| item as f32).collect();
                 PutInputVector::builder()
                     .metadata(document)
@@ -200,27 +174,27 @@ impl InsertDocuments for S3VectorsVectorStore {
 
 /// Converts a JSON value into an SDK document. Numbers outside every supported
 /// representation become null.
-fn json_value_to_document(value: &Value) -> Document {
+fn json_value_to_document(value: Value) -> Document {
     match value {
         Value::Null => Document::Null,
-        Value::Bool(b) => Document::Bool(*b),
+        Value::Bool(b) => Document::Bool(b),
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                Document::Number(aws_smithy_types::Number::NegInt(i))
+                Document::Number(Number::NegInt(i))
             } else if let Some(u) = n.as_u64() {
-                Document::Number(aws_smithy_types::Number::PosInt(u))
+                Document::Number(Number::PosInt(u))
             } else if let Some(f) = n.as_f64() {
-                Document::Number(aws_smithy_types::Number::Float(f))
+                Document::Number(Number::Float(f))
             } else {
                 Document::Null
             }
         }
-        Value::String(s) => Document::String(s.clone()),
-        Value::Array(arr) => Document::Array(arr.iter().map(json_value_to_document).collect()),
+        Value::String(s) => Document::String(s),
+        Value::Array(arr) => Document::Array(arr.into_iter().map(json_value_to_document).collect()),
         Value::Object(obj) => Document::Object(
-            obj.iter()
-                .map(|(k, v)| (k.clone(), json_value_to_document(v)))
-                .collect::<HashMap<_, _>>(),
+            obj.into_iter()
+                .map(|(k, v)| (k, json_value_to_document(v)))
+                .collect(),
         ),
     }
 }
@@ -231,25 +205,18 @@ fn document_to_json_value(value: &Document) -> Value {
         Document::Null => Value::Null,
         Document::Bool(b) => Value::Bool(*b),
         Document::Number(n) => match n {
-            aws_smithy_types::Number::Float(f) => serde_json::Number::from_f64(*f)
+            Number::Float(f) => serde_json::Number::from_f64(*f)
                 .map_or_else(|| Value::String(f.to_string()), Value::Number),
-            aws_smithy_types::Number::NegInt(i) => {
-                serde_json::Value::Number(serde_json::Number::from(*i))
-            }
-            aws_smithy_types::Number::PosInt(u) => {
-                serde_json::Value::Number(serde_json::Number::from(*u))
-            }
+            Number::NegInt(i) => Value::from(*i),
+            Number::PosInt(u) => Value::from(*u),
         },
         Document::String(s) => Value::String(s.clone()),
         Document::Array(arr) => Value::Array(arr.iter().map(document_to_json_value).collect()),
-        Document::Object(obj) => {
-            let res = obj
-                .iter()
+        Document::Object(obj) => Value::Object(
+            obj.iter()
                 .map(|(k, v)| (k.clone(), document_to_json_value(v)))
-                .collect::<serde_json::Map<String, serde_json::Value>>();
-
-            serde_json::Value::Object(res)
-        }
+                .collect(),
+        ),
     }
 }
 

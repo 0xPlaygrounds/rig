@@ -33,6 +33,7 @@
 //! the agent's process, and a launcher that replaces this one, get the
 //! answers.
 
+use std::borrow::Cow;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs::File;
@@ -76,8 +77,8 @@ const SAFE_NOTICE: &str = "Safe mode: only rig's default plugins run, and [plugi
 /// Whether `args` start in safe mode, and the rest of them: only a first
 /// word `--safe` counts, so a prompt, an option's value or a word after
 /// `--` that reads `--safe` stays the agent's.
-pub fn safe_flag(mut args: Vec<String>) -> (bool, Vec<String>) {
-    let safe = args.first().is_some_and(|first| first == "--safe");
+pub fn safe_flag<S: AsRef<str>>(mut args: Vec<S>) -> (bool, Vec<S>) {
+    let safe = args.first().is_some_and(|first| first.as_ref() == "--safe");
     if safe {
         args.remove(0);
     }
@@ -91,7 +92,11 @@ pub fn safe_flag(mut args: Vec<String>) -> (bool, Vec<String>) {
 /// plugins alone ([`build::compile_safe`]) until a `/reload`; after a
 /// reload re-executed from safe mode, it also builds the user's plugins
 /// and starts that build as a trial that rolls back to the safe build.
-pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode, Box<dyn Error>> {
+pub fn run(
+    mut launch: Launch,
+    args: &[impl AsRef<str>],
+    safe: bool,
+) -> Result<ExitCode, Box<dyn Error>> {
     let home = &launch.home();
     let terminal = launch.terminal;
     // Before the build, the command line as the last build reads it; the
@@ -105,11 +110,7 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode, 
     let print = (last.invocation(args))
         .or_else(|_| Invocation::parse(args))
         .is_ok_and(|invocation| invocation.print.is_some());
-    let output = if print || !terminal {
-        BuildOutput::LogOnly
-    } else {
-        BuildOutput::Live
-    };
+    let output = build_output(print || !terminal);
     let asked = last.resume(args);
     let (start, mut asked) = match start_of(home, asked.as_deref()) {
         Ok(start) => (start, asked),
@@ -117,7 +118,7 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode, 
     };
     let carried = std::mem::take(&mut launch.carry);
     let (run, (mut claimed, mut notice), failure, running) = {
-        let _typing = (terminal && !print)
+        let _typing = (output == BuildOutput::Live)
             .then(|| TypeAhead::hold(&launch))
             .flatten();
         let _lock = locks::hold_build_lock(home, output)?;
@@ -211,12 +212,7 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode, 
         .and_then(|command| report.command(command));
     let headless =
         invocation.is_headless() || !terminal || command.is_some_and(|command| !command.terminal);
-    let Ended {
-        code,
-        said,
-        restore,
-        reexec,
-    } = run_agent(
+    let ended = run_agent(
         &mut launch,
         run.dir(),
         &invocation,
@@ -224,26 +220,33 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode, 
         claimed,
         running,
     )?;
-    let sane = if restore { sane(&launch) } else { None };
-    close(restore, sane, said);
+    let sane = if ended.restore { sane(&launch) } else { None };
+    close(ended.restore, sane, ended.said);
     // The run's own cleanup, before the signal ends the launcher.
     drop(run);
     stop::end_as_heard();
-    match reexec {
+    match ended.reexec {
         Some(next) => update::reexec(&next),
-        None => Ok(code),
+        None => Ok(ended.code),
+    }
+}
+
+fn build_output(headless: bool) -> BuildOutput {
+    if headless {
+        BuildOutput::LogOnly
+    } else {
+        BuildOutput::Live
     }
 }
 
 /// Only a re-exec overrides the claim's notice. Agent-only state from the
 /// environment does not belong to the new run.
-fn carry_on(carried: Carry, notice: Option<String>) -> Carry {
+fn carry_on(mut carried: Carry, notice: Option<String>) -> Carry {
+    if carried.reason.is_none() {
+        carried.notice = notice;
+    }
     Carry {
-        notice: if carried.reason.is_some() {
-            carried.notice
-        } else {
-            notice
-        },
+        notice: carried.notice,
         reason: carried.reason,
         left: carried.left,
         warned: carried.warned,
@@ -311,11 +314,7 @@ fn run_agent(
     // A headless run that answers a prompt, restarted on a reload: without
     // the prompt, which it answered already.
     let answers_prompt = headless && invocation.command.is_none();
-    let restarted = Invocation {
-        print: invocation.print.as_ref().map(|_| String::new()),
-        ..invocation.clone()
-    };
-    let mut invocation: &Invocation = invocation;
+    let mut invocation = Cow::Borrowed(invocation);
     let legacy = super::legacy::warnings(home);
     loop {
         let session = claimed.id.clone();
@@ -336,11 +335,11 @@ fn run_agent(
         run.clear_messages()?;
         // Only the first start of a claim runs elsewhere than it was, and
         // only the run's starts until one is ready warn of a 0.46 home.
-        let unwarned = (!launch.carry.warned)
-            .then_some(&legacy)
-            .into_iter()
-            .flatten();
-        launch.carry.warnings = claimed.moved.iter().chain(unwarned).cloned().collect();
+        launch.carry.warnings.clear();
+        launch.carry.warnings.extend(claimed.moved.iter().cloned());
+        if !launch.carry.warned {
+            launch.carry.warnings.extend_from_slice(&legacy);
+        }
         launch.carry.session = Some(session.clone());
         let reason = *launch.carry.reason.get_or_insert(claimed.reason);
         let args = invocation.to_args();
@@ -394,7 +393,7 @@ fn run_agent(
                 started = true;
                 launch.carry.warned = true;
             }
-            let promoted = if started && running.current.is_trial() {
+            let promoted = if started {
                 promote(home, &mut running.current)
             } else {
                 Ok(true)
@@ -475,17 +474,12 @@ fn run_agent(
                     ..Carry::default()
                 };
                 if !reexec {
-                    if headless {
-                        invocation = &restarted;
+                    if headless && invocation.print.is_some() {
+                        invocation.to_mut().print = Some(String::new());
                     }
                     let Running { current, previous } = running;
                     let current = if rejected { previous } else { Some(current) };
-                    let output = if headless {
-                        BuildOutput::LogOnly
-                    } else {
-                        BuildOutput::Live
-                    };
-                    let _lock = locks::hold_build_lock(home, output)?;
+                    let _lock = locks::hold_build_lock(home, build_output(headless))?;
                     running = select(launch, &claimed.id, run, current)?;
                     kept_screen = !headless;
                     continue;
@@ -1515,11 +1509,11 @@ fn held(run: &RunDir) -> Result<PathBuf, Box<dyn Error>> {
 /// [`Role::Trial`] says, when the build lock is free. Returns whether it
 /// was done; once done, the build is [`Role::Proven`].
 fn promote(home: &Home, build: &mut BuildRef) -> Result<bool, Box<dyn Error>> {
-    let Some(_lock) = locks::try_build_lock(home)? else {
-        return Ok(false);
-    };
     let Role::Trial { good } = &build.role else {
         return Ok(true);
+    };
+    let Some(_lock) = locks::try_build_lock(home)? else {
+        return Ok(false);
     };
     // It stays a trial until the rename is done, so a failed one is retried.
     if build::stamp_if_any(&home.good())? == *good {

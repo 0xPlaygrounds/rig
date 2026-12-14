@@ -1077,14 +1077,11 @@ impl UsageTotals {
     /// Adds a finished call's `usage`.
     pub fn record(&mut self, usage: &Usage) {
         self.calls += 1;
-        match usage.cost {
-            Some(cost) => {
-                self.cost += cost.total;
-                if !cost.is_complete() {
-                    self.unpriced += 1;
-                }
-            }
-            None => self.unpriced += 1,
+        if let Some(cost) = usage.cost {
+            self.cost += cost.total;
+        }
+        if usage.cost.is_none_or(|cost| !cost.is_complete()) {
+            self.unpriced += 1;
         }
         self.tokens += usage.cost(None);
     }
@@ -1143,15 +1140,13 @@ impl std::fmt::Display for UsageTotals {
             calls => write!(f, "{calls} model calls")?,
         }
         write!(f, ": {} in", tokens_label(self.uncached_input()))?;
-        if let Some(read) = self.tokens.cached_input_tokens.filter(|read| *read > 0) {
-            write!(f, ", {} cache read", tokens_label(read))?;
-        }
-        if let Some(written) = self
-            .tokens
-            .cache_creation_input_tokens
-            .filter(|written| *written > 0)
-        {
-            write!(f, ", {} cache written", tokens_label(written))?;
+        for (tokens, label) in [
+            (self.tokens.cached_input_tokens, "cache read"),
+            (self.tokens.cache_creation_input_tokens, "cache written"),
+        ] {
+            if let Some(count) = tokens.filter(|count| *count > 0) {
+                write!(f, ", {} {label}", tokens_label(count))?;
+            }
         }
         write!(
             f,
@@ -1370,11 +1365,7 @@ impl OutputSchema {
 
     /// Wrap `schema` with explicit wire `name` and sanitization enabled.
     pub fn named(name: impl Into<String>, schema: schemars::Schema) -> Self {
-        Self {
-            name: Some(name.into()),
-            schema,
-            sanitize: true,
-        }
+        Self::new(schema).with_name(name)
     }
 
     /// Set the explicit wire name for this schema.
@@ -1587,18 +1578,12 @@ impl CompletionRequest {
             ));
         }
 
-        if let Some((index, role)) =
-            self.chat_history
-                .iter()
-                .enumerate()
-                .find_map(|(index, message)| match &**message {
-                    Message::User { content } if content.is_empty() => Some((index, "user")),
-                    Message::Assistant(turn) if turn.content.is_empty() => {
-                        Some((index, "assistant"))
-                    }
-                    Message::System { .. } | Message::User { .. } | Message::Assistant(_) => None,
-                })
-        {
+        for (index, message) in self.chat_history.iter().enumerate() {
+            let role = match message.as_ref() {
+                Message::User { content } if content.is_empty() => "user",
+                Message::Assistant(turn) if turn.content.is_empty() => "assistant",
+                Message::System { .. } | Message::User { .. } | Message::Assistant(_) => continue,
+            };
             return Err(ProviderError::request(format!(
                 "{role} message at index {index} has no content; \
                  providers reject empty content blocks"
@@ -1659,35 +1644,6 @@ pub(crate) fn insert_after_leading_system(chat_history: &mut Vec<Arc<Message>>, 
     }
 }
 
-fn merge_provider_tools_into_additional_params(
-    additional_params: Option<serde_json::Value>,
-    provider_tools: Vec<ProviderToolDefinition>,
-) -> Option<serde_json::Value> {
-    if provider_tools.is_empty() {
-        return additional_params;
-    }
-
-    let mut params_map = match additional_params {
-        None | Some(serde_json::Value::Null) => serde_json::Map::new(),
-        Some(serde_json::Value::Object(map)) => map,
-        Some(other) => return Some(other),
-    };
-
-    let mut merged_tools = match remove_preserving_order(&mut params_map, "tools") {
-        Some(serde_json::Value::Array(existing)) => existing,
-        _ => Vec::new(),
-    };
-    merged_tools.extend(provider_tools.into_iter().map(
-        |ProviderToolDefinition { kind, mut config }| {
-            // Force the provider tool type from the strongly-typed field.
-            config.insert("type".to_string(), serde_json::Value::String(kind));
-            serde_json::Value::Object(config)
-        },
-    ));
-    params_map.insert("tools".to_string(), serde_json::Value::Array(merged_tools));
-    Some(serde_json::Value::Object(params_map))
-}
-
 impl CompletionRequest {
     /// A request whose conversation is the one user message `prompt`, with
     /// no preamble, documents or tools. The setters below add to it and
@@ -1745,7 +1701,7 @@ impl CompletionRequest {
     /// Override the model for this request.
     pub fn model<S: Into<String>>(mut self, model: impl Into<Option<S>>) -> Self {
         self.model = model.into().map(Into::into);
-        self.warn_if_shadowed("model", self.model.is_some());
+        self.warn_if_shadowed("model");
         self
     }
 
@@ -1789,7 +1745,9 @@ impl CompletionRequest {
     ) -> Self {
         let first = self.tools.is_empty();
         self.tools.extend(tools.into_iter().map(Into::into));
-        self.warn_if_shadowed("tools", first && !self.tools.is_empty());
+        if first {
+            self.warn_if_shadowed("tools");
+        }
         self
     }
 
@@ -1807,8 +1765,28 @@ impl CompletionRequest {
     /// invalid non-null, non-object value, it is preserved unchanged so
     /// request encoding rejects it rather than silently discarding it.
     pub fn provider_tools(mut self, tools: Vec<ProviderToolDefinition>) -> Self {
-        self.additional_params =
-            merge_provider_tools_into_additional_params(self.additional_params.take(), tools);
+        use serde_json::Value;
+        if tools.is_empty() {
+            return self;
+        }
+        let params = self.additional_params.get_or_insert(Value::Null);
+        if params.is_null() {
+            *params = Value::Object(serde_json::Map::new());
+        }
+        let Value::Object(params) = params else {
+            return self;
+        };
+        let mut merged = match remove_preserving_order(params, "tools") {
+            Some(Value::Array(existing)) => existing,
+            _ => Vec::new(),
+        };
+        merged.reserve(tools.len());
+        for ProviderToolDefinition { kind, mut config } in tools {
+            // The typed tool kind wins over any configured type.
+            config.insert("type".to_owned(), Value::String(kind));
+            merged.push(Value::Object(config));
+        }
+        params.insert("tools".to_owned(), Value::Array(merged));
         self
     }
 
@@ -1821,19 +1799,7 @@ impl CompletionRequest {
         additional_params: impl Into<Option<serde_json::Value>>,
     ) -> Self {
         let additional_params = additional_params.into();
-        for key in shadowed_typed_fields(
-            additional_params.as_ref(),
-            &[
-                ("temperature", self.temperature.is_some()),
-                ("max_tokens", self.max_tokens.is_some()),
-                ("tool_choice", self.tool_choice.is_some()),
-                ("model", self.model.is_some()),
-                ("tools", !self.tools.is_empty()),
-                ("response_format", self.output_schema.is_some()),
-            ],
-        ) {
-            warn_shadowed(key);
-        }
+        self.warn_shadowed_in(additional_params.as_ref(), None);
         self.additional_params =
             json_utils::merge_params(self.additional_params.take(), additional_params);
         self
@@ -1842,7 +1808,7 @@ impl CompletionRequest {
     /// Set, or with `None` clear, the temperature.
     pub fn temperature(mut self, temperature: impl Into<Option<f64>>) -> Self {
         self.temperature = temperature.into();
-        self.warn_if_shadowed("temperature", self.temperature.is_some());
+        self.warn_if_shadowed("temperature");
         self
     }
 
@@ -1850,14 +1816,14 @@ impl CompletionRequest {
     /// defaults and requirements apply.
     pub fn max_tokens(mut self, max_tokens: impl Into<Option<u64>>) -> Self {
         self.max_tokens = max_tokens.into();
-        self.warn_if_shadowed("max_tokens", self.max_tokens.is_some());
+        self.warn_if_shadowed("max_tokens");
         self
     }
 
     /// Set the tool-selection policy.
     pub fn tool_choice(mut self, tool_choice: ToolChoice) -> Self {
         self.tool_choice = Some(tool_choice);
-        self.warn_if_shadowed("tool_choice", true);
+        self.warn_if_shadowed("tool_choice");
         self
     }
 
@@ -1867,7 +1833,7 @@ impl CompletionRequest {
     /// deserialized.
     pub fn output_schema(mut self, schema: impl IntoOutputSchema) -> Self {
         self.output_schema = schema.into_output_schema();
-        self.warn_if_shadowed("response_format", self.output_schema.is_some());
+        self.warn_if_shadowed("response_format");
         self
     }
 
@@ -2058,10 +2024,26 @@ impl CompletionRequest {
         messages
     }
 
-    /// Log a typed field `key` that `additional_params` already overrides.
-    fn warn_if_shadowed(&self, key: &'static str, set: bool) {
-        if !shadowed_typed_fields(self.additional_params.as_ref(), &[(key, set)]).is_empty() {
-            warn_shadowed(key);
+    fn warn_if_shadowed(&self, key: &'static str) {
+        self.warn_shadowed_in(self.additional_params.as_ref(), Some(key));
+    }
+
+    /// Check the changed field, or all fields when setting additional parameters.
+    fn warn_shadowed_in(&self, params: Option<&serde_json::Value>, only: Option<&str>) {
+        let Some(serde_json::Value::Object(params)) = params else {
+            return;
+        };
+        for (key, set) in [
+            ("temperature", self.temperature.is_some()),
+            ("max_tokens", self.max_tokens.is_some()),
+            ("tool_choice", self.tool_choice.is_some()),
+            ("model", self.model.is_some()),
+            ("tools", !self.tools.is_empty()),
+            ("response_format", self.output_schema.is_some()),
+        ] {
+            if set && only.is_none_or(|changed| changed == key) && params.contains_key(key) {
+                warn_shadowed(key);
+            }
         }
     }
 }
@@ -2104,24 +2086,6 @@ impl From<Vec<Message>> for CompletionRequest {
     fn from(chat_history: Vec<Message>) -> Self {
         Self::conversation(chat_history.into_iter().map(Arc::new).collect())
     }
-}
-
-/// The passthrough keys that will override a typed field the caller also set.
-/// The override itself is the documented precedence (see
-/// [`CompletionRequest::additional_params`]); naming the collisions
-/// makes an accidental one visible instead of silent.
-pub(crate) fn shadowed_typed_fields<'a>(
-    additional_params: Option<&serde_json::Value>,
-    typed: &[(&'a str, bool)],
-) -> Vec<&'a str> {
-    let Some(serde_json::Value::Object(params)) = additional_params else {
-        return Vec::new();
-    };
-    typed
-        .iter()
-        .filter(|(key, set)| *set && params.contains_key(*key))
-        .map(|(key, _)| *key)
-        .collect()
 }
 
 #[cfg(test)]

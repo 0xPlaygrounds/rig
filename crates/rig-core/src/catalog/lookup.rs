@@ -81,57 +81,38 @@ pub(super) fn snapshot_bases(model: &str) -> impl Iterator<Item = &str> {
         .filter(|base| !base.is_empty())
 }
 
-/// Up to [`SUGGESTIONS`] references from `candidates` close to `reference`,
+/// Up to [`SUGGESTIONS`] references and their models close to `reference`,
 /// closest first. A candidate is close when it contains the reference's
 /// model id or its edit distance is at most a third of the reference's
-/// length.
+/// length. With `vendor_fallback`, keep the vendor's other models only
+/// until the first close match, so each distance is computed once.
 pub(super) fn suggestions<'a>(
     reference: &str,
     candidates: impl Iterator<Item = &'a ModelSpec>,
-) -> Vec<String> {
+    mut vendor_fallback: bool,
+) -> impl Iterator<Item = (String, &'a ModelSpec)> {
     let wanted = reference.to_lowercase();
-    let model = wanted
-        .split_once('/')
-        .map_or(wanted.as_str(), |(_, model)| model);
+    let (vendor, model) = wanted.split_once('/').unwrap_or(("", &wanted));
     let limit = wanted.chars().count() / 3 + 1;
-    closest(&wanted, candidates, |spec, distance| {
-        let contains = !model.is_empty() && spec.id.to_lowercase().contains(model);
-        contains || distance <= limit
-    })
-}
-
-/// Up to [`SUGGESTIONS`] models of `reference`'s vendor from `candidates`,
-/// closest first however far, for a miss no listed model is close to.
-pub(super) fn vendor_models<'a>(
-    reference: &str,
-    candidates: impl Iterator<Item = &'a ModelSpec>,
-) -> Vec<String> {
-    let wanted = reference.to_lowercase();
-    let vendor = wanted.split_once('/').map_or("", |(vendor, _)| vendor);
-    closest(&wanted, candidates, |spec, _| {
-        spec.provider.vendor().eq_ignore_ascii_case(vendor)
-    })
-}
-
-/// Up to [`SUGGESTIONS`] references from `candidates` that are not
-/// deprecated and that `keep` takes, given their edit distance from
-/// `wanted` (lowercase), closest first.
-fn closest<'a>(
-    wanted: &str,
-    candidates: impl Iterator<Item = &'a ModelSpec>,
-    keep: impl Fn(&ModelSpec, usize) -> bool,
-) -> Vec<String> {
-    let mut close: Vec<(usize, String)> = candidates
-        .filter(|spec| !spec.deprecated)
-        .filter_map(|spec| {
-            let candidate = format!("{}/{}", spec.provider.vendor(), spec.id);
-            let distance = edit_distance(wanted, &candidate.to_lowercase());
-            keep(spec, distance).then_some((distance, candidate))
-        })
-        .collect();
-    close.sort();
-    close.truncate(SUGGESTIONS);
-    close.into_iter().map(|(_, candidate)| candidate).collect()
+    let mut ranked = Vec::new();
+    for spec in candidates.filter(|spec| !spec.deprecated) {
+        let candidate = spec.reference();
+        let distance = edit_distance(&wanted, &candidate.to_lowercase());
+        if distance <= limit || (!model.is_empty() && spec.id.to_lowercase().contains(model)) {
+            if vendor_fallback {
+                ranked.clear();
+                vendor_fallback = false;
+            }
+        } else if !vendor_fallback || !spec.provider.vendor().eq_ignore_ascii_case(vendor) {
+            continue;
+        }
+        ranked.push(((distance, candidate), spec));
+    }
+    ranked.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    ranked
+        .into_iter()
+        .take(SUGGESTIONS)
+        .map(|((_, name), spec)| (name, spec))
 }
 
 /// The name in `names` closest to `word` by [`edit_distance`], if within a

@@ -17,9 +17,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, MouseButton
 use ratatui::layout::{Position, Rect};
 
 use super::clipboard;
-use super::complete::{
-    self, Completion, CompletionKind, CompletionSource, CompletionState, FileIndex, Sources,
-};
+use super::complete::{self, Completion, CompletionKind, CompletionSource, FileIndex, Sources};
 use super::editor::{Editor, MainEditor};
 use super::history::{PromptHistory, Sent};
 use super::keys::{self, Found, InputAction, KeyBinding, KeyFocus, KeyPress, KeyPressed, KeyScope};
@@ -418,7 +416,7 @@ pub(crate) struct Context<'a, 'w, 's> {
 /// pane the keys act on, the one with the [`KeyFocus`] or else the main
 /// one. Its view is marked changed only when a key really changes it, as
 /// plugins rerun on its changes.
-pub(crate) struct Target<'a> {
+pub(crate) struct Target<'a, 'w> {
     view: &'a mut TuiView,
     input: &'a mut Editor,
     /// The input's entity, if it is one.
@@ -427,7 +425,7 @@ pub(crate) struct Target<'a> {
     main: bool,
     /// Waiting user messages of the shown busy agent, oldest first, so Up on
     /// an empty main editor pops the newest back into the input.
-    waiting: &'a mut Vec<(Entity, String)>,
+    waiting: &'a mut Vec<(&'w Effect, Entity, &'w str)>,
     pane: Option<(Mut<'a, TranscriptView>, Mut<'a, PaneState>)>,
 }
 
@@ -476,26 +474,22 @@ pub(crate) fn read_input(
         .0
         .and_then(|agent| agents.get(agent).ok())
         .unwrap_or(false);
-    let mut recallable: Vec<(Entity, String)> = match shown.0.filter(|_| busy) {
-        Some(agent) => {
-            let mut pending: Vec<_> = waiting
-                .iter()
-                .filter(|(_, _, message, to, decision)| {
-                    to.0 == agent
-                        && message.author == Author::user()
-                        && message.mode != DeliveryMode::Inform
-                        && !decision.is_decided()
-                        && !message.text().trim().is_empty()
-                })
-                .collect();
-            pending.sort_unstable_by_key(|(_, effect, ..)| effect.id());
-            pending
-                .into_iter()
-                .map(|(entity, _, message, ..)| (entity, message.text().trim().to_owned()))
-                .collect()
+    let mut recallable = Vec::new();
+    if let Some(agent) = shown.0.filter(|_| busy) {
+        for (entity, effect, message, to, decision) in &waiting {
+            if to.0 == agent
+                && message.author == Author::user()
+                && message.mode != DeliveryMode::Inform
+                && !decision.is_decided()
+            {
+                let text = message.text().trim();
+                if !text.is_empty() {
+                    recallable.push((effect, entity, text));
+                }
+            }
         }
-        None => Vec::new(),
-    };
+        recallable.sort_unstable_by_key(|(effect, ..)| effect.id());
+    }
     let context = Context {
         agent: shown.0,
         busy,
@@ -834,11 +828,9 @@ fn act(
         waiting,
         pane,
     } = target;
-    // The main input's list, open for it as it is now, and whether its
-    // selected item is typed out already; one listed for another text is
-    // not open, and no other editor has one.
-    let open = view.completion.open_for(input).filter(|_| *main);
-    let listed = open.map(Completion::is_exact);
+    if *main && view.completion.handle(action, input) {
+        return;
+    }
     // A question answered in the input: Enter answers it, Esc refuses it,
     // in the editor that holds its answer.
     let editing = showing
@@ -847,11 +839,11 @@ fn act(
         .map(|(entity, _)| entity);
     let answering = editing.filter(|ask| input.answering() == Some(*ask));
     match (action, answering) {
-        (Do::Send, Some(ask)) if listed != Some(false) => {
+        (Do::Send, Some(ask)) => {
             let answer = Chosen::text(input.take_answer());
             return close(ask, Some(answer), target, (context, showing), commands);
         }
-        (Do::Stop, Some(ask)) if listed.is_none() => {
+        (Do::Stop, Some(ask)) => {
             return close(ask, None, target, (context, showing), commands);
         }
         _ => {}
@@ -880,11 +872,6 @@ fn act(
         Do::DeleteWordAfter => input.delete_word_after(),
         Do::DeleteToLineStart => input.delete_to_line_start(),
         Do::DeleteToLineEnd => input.delete_to_line_end(),
-        Do::Up | Do::Down if listed.is_some() => {
-            if let Some(completion) = view.completion.open_mut() {
-                completion.select(if action == Do::Up { -1 } else { 1 });
-            }
-        }
         Do::Up | Do::LineUp => {
             if !recall_waiting(*main, answering, input, waiting, commands) {
                 input.up_from(context.history, action == Do::Up);
@@ -902,8 +889,6 @@ fn act(
                 }
             }
         }
-        Do::Tab if listed.is_some() => accept_completion(view, input),
-        Do::Send if listed == Some(false) => accept_completion(view, input),
         Do::Tab if !context.busy || answering.is_some() => input.stop_browsing(),
         Do::Tab | Do::Send => {
             // Refuse before Enter can turn a trailing `\` into a newline.
@@ -918,14 +903,11 @@ fn act(
             let queue = action == Do::Tab;
             send(view, input, state, context.agent, commands, queue);
         }
-        Do::Stop => match listed.and_then(|_| view.completion.take_open()) {
-            Some(completion) => view.completion = CompletionState::DismissedAt(completion.start),
-            None => {
-                if let Some(entity) = context.agent {
-                    commands.trigger(StopTurn::new(entity));
-                }
+        Do::Stop => {
+            if let Some(entity) = context.agent {
+                commands.trigger(StopTurn::new(entity));
             }
-        },
+        }
         Do::PasteImage => {
             let Some(images) = context.scratch.and_then(Scratch::images) else {
                 let why = "This session keeps no files to paste an image into.";
@@ -1102,13 +1084,13 @@ fn recall_waiting(
     main: bool,
     answering: Option<Entity>,
     input: &mut Editor,
-    waiting: &mut Vec<(Entity, String)>,
+    waiting: &mut Vec<(&Effect, Entity, &str)>,
     commands: &mut Commands,
 ) -> bool {
     if !main || answering.is_some() || !input.is_empty() {
         return false;
     }
-    let Some((entity, text)) = waiting.pop() else {
+    let Some((_, entity, text)) = waiting.pop() else {
         return false;
     };
     commands
@@ -1116,16 +1098,6 @@ fn recall_waiting(
         .try_insert_if_new(Outcome::custom("recalled"));
     input.set(text);
     true
-}
-
-/// Puts the selected completion in place of the token being completed.
-fn accept_completion(view: &mut TuiView, input: &mut Editor) {
-    let Some(completion) = view.completion.take_open_for(input) else {
-        return;
-    };
-    if let Some(text) = completion.chosen() {
-        input.replace_before_cursor(completion.start, &text);
-    }
 }
 
 #[cfg(test)]

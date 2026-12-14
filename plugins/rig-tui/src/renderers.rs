@@ -16,7 +16,7 @@ use rig_core::message::{
     Audio, DocumentContent, Image, ToolCall, ToolFunction, ToolResult, ToolResultContent,
     UserContent, Video,
 };
-use rig_core::tool::{ExitStatus, KeptEnd, OutputCut, ToolResultContext};
+use rig_core::tool::{ExitStatus, ToolResultContext};
 use rig_ecs::prelude::{Aside, AsideId, Author, AuthorKind, MessageId};
 use rig_harness::rig_core::conversation::Note;
 
@@ -230,7 +230,7 @@ impl ToolRender {
     /// The whole result, indented under the header, red for an error but
     /// a stop's. A unified diff is
     /// coloured. The line that says the tool cut its output
-    /// ([`OutputCut`]), naming the file with all of it, is on its side.
+    /// ([`rig_core::tool::OutputCut`]), naming the file with all of it, stays where the tool put it.
     /// Before the result, a running call's progress.
     pub fn result_lines(&self) -> Vec<LookLine> {
         let Some(text) = self.result_text() else {
@@ -245,33 +245,11 @@ impl ToolRender {
         {
             return lines;
         }
-        let (output, marker) = self.cut_marker(&text);
         let failed = self.failed() && !self.stopped();
-        let rows = result_rows(output.into_iter(), marker, result_style(failed));
-        rows.into_iter().map(LookLine::from).collect()
-    }
-
-    /// The lines of `text`, the result, without the line that says the
-    /// tool cut its output, and that line with the end it is on, when the
-    /// call published [`OutputCut`] (a call without it, such as one saved
-    /// before calls kept their facts, has its marker as a line like any
-    /// other).
-    fn cut_marker<'t>(&self, text: &'t str) -> (Vec<&'t str>, Option<(&'t str, KeptEnd)>) {
-        let mut lines: Vec<&str> = text.lines().collect();
-        let cut = self
-            .facts
-            .as_ref()
-            .and_then(|facts| facts.get::<OutputCut>().ok().flatten());
-        let marker = cut.and_then(|cut| {
-            let line = match cut.kept {
-                // The output's ends are kept: the marker is its first line.
-                KeptEnd::Ends if lines.is_empty() => None,
-                KeptEnd::Ends => Some(lines.remove(0)),
-                KeptEnd::Start => lines.pop(),
-            };
-            Some((line?, cut.kept))
-        });
-        (lines, marker)
+        text_rows(&text, result_style(failed))
+            .into_iter()
+            .map(LookLine::from)
+            .collect()
     }
 
     /// A running call's progress, indented under the header, where its
@@ -281,7 +259,7 @@ impl ToolRender {
         let CallState::Running(Some(progress)) = &self.state else {
             return Vec::new();
         };
-        result_rows(progress.lines(), None, Style::new().yellow())
+        text_rows(progress, Style::new().yellow())
     }
 
     /// The look of a tool no render system draws: the name, the arguments and
@@ -466,28 +444,12 @@ pub const OUTPUT_INDENT: &str = "   ";
 
 /// The lines of `text` in `style`, each indented by [`OUTPUT_INDENT`].
 pub fn text_rows(text: &str, style: Style) -> Vec<Line<'static>> {
-    result_rows(text.lines(), None, style)
-}
-
-/// `lines` of a result in `style`, indented, with `marker`
-/// before them when the output's ends were kept and after them when its
-/// start was.
-fn result_rows<'t>(
-    lines: impl Iterator<Item = &'t str>,
-    marker: Option<(&'t str, KeptEnd)>,
-    style: Style,
-) -> Vec<Line<'static>> {
-    let (before, after) = match marker {
-        Some((marker, KeptEnd::Ends)) => (Some(marker), None),
-        Some((marker, KeptEnd::Start)) => (None, Some(marker)),
-        None => (None, None),
-    };
-    let rows = before.into_iter().chain(lines).chain(after);
-    rows.map(|line| {
-        let line = line.replace('\t', "    ");
-        Line::styled(format!("{OUTPUT_INDENT}{line}"), style)
-    })
-    .collect()
+    text.lines()
+        .map(|line| {
+            let line = rig_markdown::code::untabbed(line);
+            Line::styled(format!("{OUTPUT_INDENT}{line}"), style)
+        })
+        .collect()
 }
 
 /// A line a look draws: styled text, from a [`Line`], or a line of

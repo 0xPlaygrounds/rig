@@ -1,15 +1,17 @@
 use std::path::Path;
 
 use base64::{Engine, prelude::BASE64_STANDARD};
-use serde_json::{Map, Value, json};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::{Map, Value};
 
-use super::completion::usage_of;
+use super::completion::{content, generate_content, text_part, usage_of};
 use crate::error::{EncodeError, ProviderError};
 use crate::json_utils::Lenient;
 use crate::operation::Transcription;
 use crate::providers::internal::object;
 use crate::transcription;
-use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
+use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Mode, Wire};
 
 const TRANSCRIPTION_PREAMBLE: &str =
     "Transcribe the provided audio exactly. Do not add additional information.";
@@ -43,21 +45,17 @@ fn transcription_body(
         BASE64_STANDARD.encode(request.data),
         true,
     )?];
-    parts.extend(
-        request
-            .prompt
-            .map(|prompt| json!({ "text": prompt, "thought": false })),
-    );
-    let mut instruction = vec![json!({ "text": TRANSCRIPTION_PREAMBLE, "thought": false })];
-    instruction.extend(request.language.map(|language| {
-        json!({ "text": format!("Use {language} as the output language."), "thought": false })
-    }));
+    parts.extend(request.prompt.map(text_part));
+    let mut instruction = vec![text_part(TRANSCRIPTION_PREAMBLE)];
+    if let Some(language) = request.language {
+        instruction.push(text_part(format!("Use {language} as the output language.")));
+    }
     let body = object! {
-        "contents": vec![object! { "parts": parts, "role": "user" }],
+        "contents": vec![content(parts, "user")],
         "generationConfig": generation_config,
         "safetySettings": Value::Null,
         "toolConfig": Value::Null,
-        "systemInstruction": json!({ "parts": instruction, "role": "model" }),
+        "systemInstruction": content(instruction, "model"),
     };
     Ok(serde_json::to_vec(&body)?)
 }
@@ -91,10 +89,7 @@ impl Wire for Transcriptions {
         _mode: Mode,
     ) -> Result<Encoded, EncodeError> {
         let body = transcription_body(request)?;
-        let path = format!("/v1beta/models/{}:generateContent", self.model);
-        let request = self.provider.post_json(&path, Body::Bytes(body))?;
-        // Gemini reports no transport request-id header.
-        Ok(Encoded::new(request, Framing::Whole))
+        generate_content(&self.provider, &self.model, Mode::Unary, Body::Bytes(body))
     }
 
     /// The first candidate's visible text; missing candidates or text are

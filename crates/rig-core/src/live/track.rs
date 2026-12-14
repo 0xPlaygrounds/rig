@@ -91,15 +91,13 @@ impl InputTrack {
         fill_silence: bool,
     ) -> Self {
         Self {
-            format,
             pacing: Pacing::WallTime {
                 tick,
                 max_per_tick,
                 fill_silence,
             },
             stale_after: None,
-            backlog_report: None,
-            capacity_bytes: DEFAULT_INPUT_TRACK_CAPACITY_BYTES,
+            ..Self::as_received(format)
         }
     }
 
@@ -133,11 +131,7 @@ impl InputTrack {
             fill_silence,
         } = self.pacing
         {
-            if tick.is_zero()
-                || max_per_tick.is_zero()
-                || self.format.bytes_for(tick) == 0
-                || self.format.bytes_for(max_per_tick) == 0
-            {
+            if self.format.bytes_for(tick.min(max_per_tick)) == 0 {
                 return Err(LiveError::Invalid(SetupError::new(
                     "input_track.pacing",
                     format!("tick={tick:?}, max_per_tick={max_per_tick:?}"),
@@ -175,14 +169,14 @@ pub(crate) struct InputTrackState {
 }
 
 impl InputTrackState {
-    pub(crate) fn new(config: InputTrack) -> Self {
-        let next_backlog_threshold = config.backlog_report.filter(|d| !d.is_zero());
+    pub(crate) fn new(mut config: InputTrack) -> Self {
+        config.backlog_report = config.backlog_report.filter(|d| !d.is_zero());
         Self {
             config,
             queue: VecDeque::new(),
             handed_bytes: 0,
             next_due: None,
-            next_backlog_threshold,
+            next_backlog_threshold: config.backlog_report,
         }
     }
 
@@ -268,7 +262,11 @@ impl InputTrackState {
                 .max(bps)
                 .min(self.queue.len());
             let chunk: Vec<_> = self.queue.drain(..take - take % bps).collect();
-            self.maybe_reset_backlog();
+            if let Some(base) = self.config.backlog_report
+                && self.queued_duration() < base
+            {
+                self.next_backlog_threshold = Some(base);
+            }
             Some(Bytes::from(chunk))
         } else if fill_silence && self.queue.is_empty() {
             // Never inject silence into a partial sample.
@@ -305,37 +303,21 @@ impl InputTrackState {
             .len()
             .saturating_add(data.len())
             .saturating_sub(cap);
-        let tail = if excess == 0 {
-            data
-        } else {
-            let drop = excess.checked_next_multiple_of(bps).unwrap_or(usize::MAX);
-            let queued = drop.min(self.queue.len());
-            self.queue.drain(..queued);
-            data.get(drop - queued..).unwrap_or_default()
-        };
-        self.queue.extend(tail.iter().copied());
+        let drop = excess.checked_next_multiple_of(bps).unwrap_or(usize::MAX);
+        let queued = drop.min(self.queue.len());
+        self.queue.drain(..queued);
+        self.queue
+            .extend(data.get(drop - queued..).unwrap_or_default());
     }
 
     fn collect_backlog_reports(&mut self) -> Vec<Duration> {
         let queued = self.queued_duration();
         let mut reports = Vec::new();
-        while let Some(threshold) = self.next_backlog_threshold {
-            if queued >= threshold {
-                reports.push(threshold);
-                let doubled = threshold.saturating_mul(2);
-                self.next_backlog_threshold = (doubled > threshold).then_some(doubled);
-            } else {
-                break;
-            }
+        while let Some(threshold) = self.next_backlog_threshold.filter(|&at| at <= queued) {
+            reports.push(threshold);
+            let doubled = threshold.saturating_mul(2);
+            self.next_backlog_threshold = (doubled > threshold).then_some(doubled);
         }
         reports
-    }
-
-    fn maybe_reset_backlog(&mut self) {
-        if let Some(base) = self.config.backlog_report.filter(|d| !d.is_zero())
-            && self.queued_duration() < base
-        {
-            self.next_backlog_threshold = Some(base);
-        }
     }
 }

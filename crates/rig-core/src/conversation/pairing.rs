@@ -12,7 +12,6 @@
 //! ```
 
 use std::borrow::Borrow;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -293,42 +292,34 @@ pub struct Normalized {
 /// moves after the entries that answer them. A list [`repair`] leaves as it
 /// is comes back unchanged.
 pub fn normalize(entries: Vec<Entry>) -> Normalized {
-    let (messages, metas): (Vec<Message>, Vec<_>) = entries
+    let (messages, mut metas): (Vec<Message>, Vec<_>) = entries
         .into_iter()
         .map(|entry| {
             let message = Arc::unwrap_or_clone(entry.message);
-            (message, (entry.author, entry.id, entry.made, entry.facts))
+            (
+                message,
+                Some((entry.author, entry.id, entry.made, entry.facts)),
+            )
         })
         .unzip();
     let shaped = shape(messages, false);
-    let mut used = HashSet::new();
     let mut merged = Vec::new();
     let mut entries = Vec::with_capacity(shaped.messages.len());
     for (message, sources) in shaped.messages.into_iter().zip(shaped.sources) {
-        // The facts of every entry it holds anything of, found by call.
-        let facts = sources
-            .iter()
-            .filter_map(|source| metas.get(*source))
-            .fold(ResultFacts::default(), |facts, (.., more)| facts.and(more));
-        let mut free = sources.iter().filter(|source| used.insert(**source));
-        let kept = free.next().and_then(|source| metas.get(*source));
-        let into = kept.and_then(|(_, id, ..)| *id);
-        for gone in free.filter_map(|source| metas.get(*source)?.1) {
-            if let Some(into) = into {
+        // Normalization never splits a source. Its metadata moves with the message,
+        // leaving only dropped entries in the input slots.
+        let mut origins = sources
+            .into_iter()
+            .filter_map(|at| metas.get_mut(at)?.take());
+        let (author, id, made, mut facts) = origins
+            .next()
+            .unwrap_or_else(|| (Some(Author::rig()), None, None, ResultFacts::default()));
+        for (_, gone, _, more) in origins {
+            facts = facts.and(&more);
+            if let (Some(into), Some(gone)) = (id, gone) {
                 merged.push((into, gone));
             }
         }
-        let (author, id, made) = match kept {
-            Some((author, id, made, _)) => (author.clone(), *id, *made),
-            // Part of an entry already kept, by its author, or results
-            // made up, by rig.
-            None => {
-                let first = sources.first().and_then(|source| metas.get(*source));
-                let author =
-                    first.map_or_else(|| Some(Author::rig()), |(author, ..)| author.clone());
-                (author, None, None)
-            }
-        };
         entries.push(Entry {
             message: Arc::new(message),
             author,
@@ -337,13 +328,12 @@ pub fn normalize(entries: Vec<Entry>) -> Normalized {
             facts,
         });
     }
-    let dropped = metas.iter().enumerate();
-    let dropped = dropped.filter(|(source, _)| !used.contains(source));
+    let dropped = metas.into_iter().flatten().filter_map(|(_, id, ..)| id);
     Normalized {
         entries,
         repairs: shaped.repairs,
         merged,
-        dropped: dropped.filter_map(|(_, (_, id, ..))| *id).collect(),
+        dropped: dropped.collect(),
     }
 }
 

@@ -175,7 +175,7 @@ impl Bridge {
         Ok(Self {
             limits,
             code,
-            tools: tools.into_iter().collect(),
+            tools,
             phase: Phase::Booting,
             last_id: 0,
             calls: 0,
@@ -235,42 +235,30 @@ impl Bridge {
     /// [`Limits::max_output_bytes`]. The log gives way first.
     pub fn result(&self, ended: &Ended) -> ToolResult {
         let most = self.limits.max_output_bytes;
-        let (ok, outcome) = match ended {
-            Ended::Returned(value) if value.is_empty() => {
-                (true, "The program ended without a result.".to_owned())
+        let outcome = match ended {
+            Ended::Returned(value) if value.is_empty() => "The program ended without a result.",
+            Ended::Returned(value) => value.as_str(),
+            Ended::Threw(error) => &format!("The program failed:\n{error}"),
+            Ended::Broke(violation) => {
+                &format!("The program was stopped: its worker broke the protocol: {violation}.")
             }
-            Ended::Returned(value) => (true, value.clone()),
-            Ended::Threw(error) => (false, format!("The program failed:\n{error}")),
-            Ended::Broke(violation) => (
-                false,
-                format!("The program was stopped: its worker broke the protocol: {violation}."),
+            Ended::BootTimedOut => &format!(
+                "The JavaScript sandbox worker did not start within {} ms \
+                 (check the sandbox URL and CSP).",
+                self.limits
+                    .boot_timeout
+                    .min(self.limits.timeout)
+                    .as_millis()
             ),
-            Ended::BootTimedOut => (
-                false,
-                format!(
-                    "The JavaScript sandbox worker did not start within {} ms \
-                     (check the sandbox URL and CSP).",
-                    self.limits
-                        .boot_timeout
-                        .min(self.limits.timeout)
-                        .as_millis()
-                ),
+            Ended::TimedOut => &format!(
+                "The program was stopped: it ran for more than {} ms, waits on tools \
+                 included.",
+                self.limits.timeout.as_millis()
             ),
-            Ended::TimedOut => (
-                false,
-                format!(
-                    "The program was stopped: it ran for more than {} ms, waits on tools \
-                     included.",
-                    self.limits.timeout.as_millis()
-                ),
-            ),
-            Ended::Cancelled => (false, "The program was cancelled.".to_owned()),
-            Ended::WorkerLost => (
-                false,
-                "The program's worker stopped without a result.".to_owned(),
-            ),
+            Ended::Cancelled => "The program was cancelled.",
+            Ended::WorkerLost => "The program's worker stopped without a result.",
         };
-        let outcome = capped(&outcome, most, most);
+        let outcome = capped(outcome, most, most);
         let mut text = String::new();
         if !self.logged.is_empty() {
             let room = most.saturating_sub(outcome.len() + "\n\n".len());
@@ -281,7 +269,7 @@ impl Bridge {
             }
         }
         text.push_str(&outcome);
-        if ok {
+        if let Ended::Returned(_) = ended {
             ToolResult::success(text.into())
         } else {
             failure(text)
@@ -307,9 +295,9 @@ impl Bridge {
                 };
                 Ok(vec![Action::Post(exec)])
             }
-            // The worker did not start; the sandbox's relay says why.
+            // A failure is valid even during boot, when the relay reports a startup error.
             (
-                Phase::Booting,
+                _,
                 WorkerToHost::Done {
                     ok: false,
                     value: None,
@@ -323,14 +311,15 @@ impl Bridge {
                 self.log(&text);
                 Ok(Vec::new())
             }
-            (_, WorkerToHost::Done { ok, value, error }) => {
-                let ended = match (ok, value, error) {
-                    (true, value, None) => Ended::Returned(value.unwrap_or_default()),
-                    (false, None, Some(error)) => Ended::Threw(error),
-                    _ => return Err(Violation::ContradictoryDone),
-                };
-                Ok(self.end(ended))
-            }
+            (
+                _,
+                WorkerToHost::Done {
+                    ok: true,
+                    value,
+                    error: None,
+                },
+            ) => Ok(self.end(Ended::Returned(value.unwrap_or_default()))),
+            (_, WorkerToHost::Done { .. }) => Err(Violation::ContradictoryDone),
         }
     }
 

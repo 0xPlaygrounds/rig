@@ -49,9 +49,21 @@ impl fmt::Display for ModelRef {
     }
 }
 
-impl<T: Into<Arc<str>>> From<T> for ModelRef {
-    fn from(label: T) -> Self {
-        Self::new(label)
+impl From<&str> for ModelRef {
+    fn from(label: &str) -> Self {
+        Self(Arc::from(label))
+    }
+}
+
+impl From<String> for ModelRef {
+    fn from(label: String) -> Self {
+        Self(Arc::from(label))
+    }
+}
+
+impl From<Arc<str>> for ModelRef {
+    fn from(label: Arc<str>) -> Self {
+        Self(label)
     }
 }
 

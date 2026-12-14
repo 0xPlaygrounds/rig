@@ -406,24 +406,13 @@ impl ProviderId {
         if vendor.is_empty() {
             return Err(malformed());
         }
-        let Some(format) = format else {
-            let mut registered = Self::vendor_selections(vendor);
-            let first = registered.next().ok_or_else(|| SelectionError::Unknown {
-                vendor: vendor.to_owned(),
-            })?;
-            return match registered.next() {
-                None => Ok(first),
-                Some(_) => Err(SelectionError::Ambiguous {
-                    vendor: vendor.to_owned(),
-                    alternatives: alternatives(vendor),
-                }),
-            };
-        };
-        let Some(family) = Format::named(format) else {
-            return Err(SelectionError::UnknownFormat {
-                format: format.to_owned(),
-            });
-        };
+        let family = format
+            .map(|format| {
+                Format::named(format).ok_or_else(|| SelectionError::UnknownFormat {
+                    format: format.to_owned(),
+                })
+            })
+            .transpose()?;
         Self::selection(vendor, family)
     }
 
@@ -564,25 +553,38 @@ impl ProviderId {
 
     fn selecting(self, format: Option<Format>) -> Result<Self, SelectionError> {
         match format {
-            Some(format) if self.is_registered() => Self::selection(self.vendor(), format),
+            Some(_) if self.is_registered() => Self::selection(self.vendor(), format),
             _ => Ok(self),
         }
     }
 
-    /// `vendor` in `format`, or why this build registers no such pair.
-    fn selection(vendor: &str, format: Format) -> Result<Self, SelectionError> {
-        Self::new(vendor, format).ok_or_else(|| {
-            let alternatives = alternatives(vendor);
-            match alternatives.is_empty() {
-                true => SelectionError::Unknown {
-                    vendor: vendor.to_owned(),
-                },
-                false => SelectionError::Unregistered {
-                    vendor: vendor.to_owned(),
-                    format,
-                    alternatives,
-                },
+    /// Select a registered pair, inferring a missing family only when unique.
+    fn selection(vendor: &str, format: Option<Format>) -> Result<Self, SelectionError> {
+        let selected = match format {
+            Some(family) => Self::new(vendor, family),
+            None => {
+                let mut registered = Self::vendor_selections(vendor);
+                registered.next().filter(|_| registered.next().is_none())
             }
+        };
+        if let Some(id) = selected {
+            return Ok(id);
+        }
+        let alternatives: Vec<_> = Self::vendor_selections(vendor)
+            .map(|id| id.to_string())
+            .collect();
+        let vendor = vendor.to_owned();
+        Err(match format {
+            _ if alternatives.is_empty() => SelectionError::Unknown { vendor },
+            Some(format) => SelectionError::Unregistered {
+                vendor,
+                format,
+                alternatives,
+            },
+            None => SelectionError::Ambiguous {
+                vendor,
+                alternatives,
+            },
         })
     }
 }
@@ -597,13 +599,6 @@ fn primary(vendor: &str) -> Option<Format> {
         }
         _ => None,
     }
-}
-
-/// The qualified spellings registered for `vendor`, in registration order.
-fn alternatives(vendor: &str) -> Vec<String> {
-    ProviderId::vendor_selections(vendor)
-        .map(|id| id.to_string())
-        .collect()
 }
 
 impl fmt::Display for ProviderId {

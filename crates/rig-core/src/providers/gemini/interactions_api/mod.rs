@@ -194,7 +194,7 @@ impl ReplayTarget for Interactions {
         fields: crate::completion::options::OptionFields<'_>,
     ) -> crate::completion::options::OptionMap {
         let model = request.model.as_deref().unwrap_or(&self.model);
-        super::options::interactions(&self.facts, model, fields)
+        super::options::Api::Interactions.options(&self.facts, model, fields)
     }
 
     fn facts(&self) -> Option<&crate::catalog::ModelFacts> {

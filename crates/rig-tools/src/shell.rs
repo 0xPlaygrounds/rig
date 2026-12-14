@@ -4,7 +4,6 @@ use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Write as _;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -413,33 +412,23 @@ const FAILURES: [&str; 8] = [
 /// flood of them never crowds out an error.
 fn matters(line: &str) -> Option<Failure> {
     let rest = line.trim_start();
-    let start = line.len() - rest.len();
-    if let Some(word) = ["error", "Error"]
-        .into_iter()
-        .find(|word| rest.starts_with(word))
-    {
-        return Some(Failure {
-            word,
-            span: start..start + word.len(),
-        });
+    let at = line.len() - rest.len();
+    for word in ["error", "Error"] {
+        if rest.starts_with(word) {
+            return Some(Failure { word, at });
+        }
     }
     FAILURES
         .into_iter()
-        .filter_map(|word| {
-            let at = line.find(word)?;
-            Some(Failure {
-                word,
-                span: at..at + word.len(),
-            })
-        })
-        .min_by_key(|failure| failure.span.start)
+        .filter_map(|word| line.find(word).map(|at| Failure { word, at }))
+        .min_by_key(|failure| failure.at)
 }
 
-/// A word that makes a line [`matter`](matters), and where it is.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A word that makes a line [`matter`](matters), and where it starts.
+#[derive(Clone, Copy)]
 struct Failure {
     word: &'static str,
-    span: Range<usize>,
+    at: usize,
 }
 
 /// `line` without the terminal escape sequences in it, such as the colours
@@ -510,13 +499,13 @@ impl Line {
     /// is, with the command that shows it in the file `spill` (quoted for
     /// `sh`) that has the whole output, when there is one.
     fn shorten(&mut self, chars: usize, spill: Option<&str>) {
-        let span = self.matters.as_ref().map(|failure| failure.span.clone());
+        let span = self.matters.map(|Failure { at, word }| at..at + word.len());
         let (body, _) = self.text.split_at(self.kept);
         let cut = Excerpt::within(body, self.bytes, span, chars);
         if !cut.is_cut() {
             return;
         }
-        let what = match &self.matters {
+        let what = match self.matters {
             Some(failure) => format!("`{}`", failure.word),
             None => String::new(),
         };
@@ -530,6 +519,25 @@ impl Line {
         self.text.push_str(&mark);
         self.text.push('\n');
         self.text.shrink_to_fit();
+    }
+}
+
+impl OutputLimit {
+    fn fraction(self, divisor: usize) -> Self {
+        Self {
+            lines: self.lines / divisor,
+            bytes: self.bytes / divisor,
+        }
+    }
+
+    /// Spends room for a whole line, or leaves the budget unchanged.
+    fn reserve(&mut self, line: &Line) -> bool {
+        if self.lines == 0 || self.bytes < line.len() {
+            return false;
+        }
+        self.lines -= 1;
+        self.bytes -= line.len();
+        true
     }
 }
 
@@ -551,16 +559,13 @@ struct Kept {
     held: [String; 2],
     /// How many lines came.
     lines: usize,
-    /// The first lines, once the output was cut.
-    head: Vec<Line>,
-    /// The bytes of `head`.
-    head_bytes: usize,
-    /// The first lines that matter from the middle.
-    picked: Vec<Line>,
-    /// The bytes of `picked`.
-    picked_bytes: usize,
-    /// The last lines that matter from the middle once `picked` is full,
-    /// with the lines after them.
+    /// The displayed bytes of all kept lines.
+    bytes: usize,
+    /// Lines kept for good: the head, then the first errors and context.
+    fixed: Vec<Line>,
+    /// Room for more errors in `fixed`. None until the first cut.
+    room: Option<OutputLimit>,
+    /// The last errors and context once the first ones no longer fit.
     later: VecDeque<Line>,
     /// The bytes of `later`.
     later_bytes: usize,
@@ -570,10 +575,6 @@ struct Kept {
     context: usize,
     /// The last lines: all of them before the first cut.
     tail: VecDeque<Line>,
-    /// The bytes of `tail`.
-    tail_bytes: usize,
-    /// Whether some output was cut, and `head` is final.
-    cutting: bool,
     /// Where the whole output goes once some is cut.
     spill: Option<Spill>,
     /// The file it goes to, from the first cut on, and its path; or why
@@ -652,52 +653,36 @@ impl Kept {
             text: line,
         };
         let mut spill = self.spill_path();
-        if self.cutting {
+        if self.room.is_some() {
             line.shorten(MAX_LINE_CHARS, spill.as_deref());
         }
-        self.tail_bytes += line.len();
+        self.bytes += line.len();
         self.tail.push_back(line);
         self.lines += 1;
         let Some(limit) = self.cut else {
             return;
         };
-        if !self.cutting {
-            if self.tail.len() <= limit.lines && self.tail_bytes <= limit.bytes {
+        if self.room.is_none() {
+            if self.tail.len() <= limit.lines && self.bytes <= limit.bytes {
                 return;
             }
-            self.cutting = true;
             self.spill();
             spill = self.spill_path();
             for line in &mut self.tail {
                 line.shorten(MAX_LINE_CHARS, spill.as_deref());
             }
-            self.tail_bytes = self.tail.iter().map(Line::len).sum();
-            while self.head.len() < limit.lines / 2
-                && let Some(line) = self.tail.pop_front()
-            {
-                if self.head_bytes + line.len() > limit.bytes / 2 {
-                    self.tail.push_front(line);
-                    break;
-                }
-                self.head_bytes += line.len();
-                self.tail_bytes -= line.len();
-                self.head.push(line);
+            self.bytes = self.tail.iter().map(Line::len).sum();
+            let mut head = limit.fraction(2);
+            while let Some(line) = self.tail.pop_front_if(|line| head.reserve(line)) {
+                self.fixed.push(line);
             }
+            self.room = Some(limit.fraction(8));
         }
-        // The last lines take what the first and the picked ones leave.
-        while self.tail.len()
-            > limit
-                .lines
-                .saturating_sub(self.head.len() + self.picked.len() + self.later.len())
-            || self.tail_bytes
-                > limit
-                    .bytes
-                    .saturating_sub(self.head_bytes + self.picked_bytes + self.later_bytes)
-        {
+        while self.kept_lines() > limit.lines || self.bytes > limit.bytes {
             let Some(mut line) = self.tail.pop_front() else {
                 break;
             };
-            self.tail_bytes -= line.len();
+            self.bytes -= line.len();
             if line.matters.is_some() {
                 self.context = CONTEXT + 1;
             }
@@ -709,24 +694,25 @@ impl Kept {
         }
     }
 
-    /// Keeps `line` from the middle: in `picked` while it has room, then
-    /// in `later`, which drops its oldest lines that matter, with the lines
-    /// after them, to make room for new ones.
+    fn kept_lines(&self) -> usize {
+        self.fixed.len() + self.later.len() + self.tail.len()
+    }
+
+    /// Keeps `line` from the middle for good while it fits, then in
+    /// `later`, which drops its oldest errors with their context.
     fn pick(&mut self, limit: OutputLimit, line: Line) {
-        let (lines, bytes) = (limit.lines / 8, limit.bytes / 8);
-        if self.later.is_empty()
-            && self.picked.len() < lines
-            && self.picked_bytes + line.len() <= bytes
-        {
-            self.picked_bytes += line.len();
-            self.picked.push(line);
+        self.bytes += line.len();
+        if self.later.is_empty() && self.room.as_mut().is_some_and(|room| room.reserve(&line)) {
+            self.fixed.push(line);
             return;
         }
         self.later_bytes += line.len();
         self.later.push_back(line);
-        while self.later.len() > lines || self.later_bytes > bytes {
+        let limit = limit.fraction(8);
+        while self.later.len() > limit.lines || self.later_bytes > limit.bytes {
             self.missed = true;
             while let Some(line) = self.later.pop_front() {
+                self.bytes -= line.len();
                 self.later_bytes -= line.len();
                 if self.later.front().is_none_or(|line| line.matters.is_some()) {
                     break;
@@ -763,18 +749,13 @@ impl Kept {
     /// numbered as in that file; and that cut as a fact.
     fn text(mut self) -> (String, Option<OutputCut>) {
         self.flush();
-        let kept_lines = self.head.len() + self.picked.len() + self.later.len() + self.tail.len();
+        let kept_lines = self.kept_lines();
         let errors = match self.missed {
             true => "the first and last lines with errors or failures",
             false => "lines with errors or failures",
         };
         let cut = self.lines - kept_lines;
-        let kept = self
-            .head
-            .iter()
-            .chain(&self.picked)
-            .chain(&self.later)
-            .chain(&self.tail);
+        let kept = self.fixed.iter().chain(&self.later).chain(&self.tail);
         let mut shortened = kept.clone().filter(|line| line.long());
         let first_long = shortened.next();
         let long = usize::from(first_long.is_some()) + shortened.count();

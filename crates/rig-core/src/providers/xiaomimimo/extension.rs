@@ -32,7 +32,7 @@ impl ProviderExtension for XiaomiMimoExt {
 pub struct XiaomiMimoChat(());
 
 impl Supports<XiaomiMimoChat> for XiaomiMimoExt {
-    const SECTION: &'static str = "openai.chat";
+    const SECTION: &'static str = crate::providers::openai::extension::CHAT_API;
 }
 
 impl OptionSchema for XiaomiMimoChat {
@@ -40,7 +40,7 @@ impl OptionSchema for XiaomiMimoChat {
 }
 
 impl Supports<AnthropicReply> for XiaomiMimoExt {
-    const SECTION: &'static str = "anthropic.messages";
+    const SECTION: &'static str = crate::providers::anthropic::wire::MESSAGES_API;
 }
 
 /// Xiaomi MiMo's reply keys: its own on the OpenAI-format API, and

@@ -165,7 +165,7 @@ impl Catalog {
     /// The model `provider` lists as exactly `model`, for a caller that
     /// must not read a snapshot as its base model.
     pub fn get_exact(&self, provider: ProviderId, model: &str) -> Option<&ModelSpec> {
-        self.exact(provider.vendor(), model)
+        self.entry(provider.vendor(), model).map(Arc::as_ref)
     }
 
     /// The model a reference names, by [`Self::get`]'s rule. A reference is
@@ -187,13 +187,11 @@ impl Catalog {
 
     /// The miss [`Self::resolve`] reports for `reference`.
     pub(crate) fn not_found(&self, reference: &str) -> NotFound {
-        let mut suggestions = lookup::suggestions(reference, self.iter());
-        if suggestions.is_empty() {
-            suggestions = lookup::vendor_models(reference, self.iter());
-        }
         NotFound {
             reference: reference.to_owned(),
-            suggestions,
+            suggestions: lookup::suggestions(reference, self.iter(), true)
+                .map(|(name, _)| name)
+                .collect(),
         }
     }
 
@@ -248,6 +246,10 @@ impl Catalog {
             row: Arc::new(Row::from_spec(&spec)),
             spec: Arc::new(spec),
         };
+        self.store(position, entry);
+    }
+
+    fn store(&mut self, position: Result<usize, usize>, entry: Entry) {
         let entries = Arc::make_mut(&mut self.entries);
         match position {
             Ok(index) => {
@@ -279,10 +281,6 @@ impl Catalog {
             .or_else(|| lookup::snapshot_bases(model).find_map(|base| self.entry(vendor, base)))
     }
 
-    fn exact(&self, vendor: &str, model: &str) -> Option<&ModelSpec> {
-        self.entry(vendor, model).map(|spec| &**spec)
-    }
-
     fn entry(&self, vendor: &str, model: &str) -> Option<&Arc<ModelSpec>> {
         self.position(vendor, model)
             .ok()
@@ -299,26 +297,15 @@ impl Catalog {
     /// Add `row` for `provider`'s `id`, laid over any row already there.
     fn put(&mut self, provider: ProviderId, id: &str, row: Row, merge: fn(Row, Row) -> Row) {
         let position = self.position(provider.vendor(), id);
-        let entries = Arc::make_mut(&mut self.entries);
-        match position {
-            Ok(index) => {
-                if let Some(entry) = entries.get_mut(index) {
-                    let row = merge(Row::clone(&entry.row), row);
-                    entry.spec = Arc::new(row.spec(entry.spec.provider, id));
-                    entry.row = Arc::new(row);
-                }
-            }
-            Err(index) => {
-                let spec = Arc::new(row.spec(provider, id));
-                entries.insert(
-                    index,
-                    Entry {
-                        row: Arc::new(row),
-                        spec,
-                    },
-                );
-            }
-        }
+        let (provider, row) = match position.ok().and_then(|index| self.entries.get(index)) {
+            Some(base) => (base.spec.provider, merge(Row::clone(&base.row), row)),
+            None => (provider, row),
+        };
+        let entry = Entry {
+            spec: Arc::new(row.spec(provider, id)),
+            row: Arc::new(row),
+        };
+        self.store(position, entry);
     }
 }
 

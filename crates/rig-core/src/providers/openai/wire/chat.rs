@@ -348,10 +348,7 @@ impl Chat {
             .content
             .iter()
             .enumerate()
-            .filter_map(|(index, block)| match block {
-                AssistantContent::Text(text) => Some((index, text.text.as_str())),
-                _ => None,
-            })
+            .filter_map(|(index, block)| Some((index, block.as_text()?)))
             .peekable();
         let mut parts = Vec::new();
         let mut part = |at: usize, value| {
@@ -573,23 +570,20 @@ fn call_item(call: &ToolCall, replay: Replay<'_>, ids: &WireIds, custom: &[&str]
     let id = ids.spell(&call.id);
     item.insert("id".to_owned(), Value::String(id));
     let (slot, key, value) = if custom {
-        let input = match call.function.arguments.get("input") {
-            Some(Value::String(input)) => input.clone(),
-            Some(input) => input.to_string(),
-            None => String::new(),
-        };
+        let input = call
+            .function
+            .arguments
+            .get("input")
+            .map(value_to_json_cow)
+            .unwrap_or_default()
+            .into_owned();
         ("custom", "input", input)
     } else {
         let arguments = serde_json::to_string(&call.function.arguments).unwrap_or_default();
         ("function", "arguments", arguments)
     };
-    let slot = item
-        .entry(slot)
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !slot.is_object() {
-        *slot = Value::Object(Map::new());
-    }
-    if let Value::Object(fields) = slot {
+    if let Some(Value::Object(fields)) = crate::wire::document::slot(&mut item, slot, Value::Object)
+    {
         fields.insert("name".to_owned(), Value::from(name));
         fields.insert(key.to_owned(), Value::String(value));
     }

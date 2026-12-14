@@ -16,7 +16,7 @@ use super::{
     wire_index,
 };
 use crate::json_utils::{Lenient, ObjectCompleteness, remove_preserving_order};
-use crate::wire::document::{Reassemble, keep};
+use crate::wire::document::{Reassemble, keep, slot};
 
 /// The unary document's tag.
 const OBJECT: &str = "chat.completion";
@@ -156,11 +156,15 @@ fn object_field<'a>(
 }
 
 fn append_text(map: &mut Map<String, Value>, key: &str, fragment: &str) {
-    match map.get_mut(key) {
-        Some(Value::String(text)) => text.push_str(fragment),
-        _ => {
-            map.insert(key.to_owned(), Value::from(fragment));
-        }
+    if let Some(Value::String(text)) = slot(map, key, Value::String) {
+        text.push_str(fragment);
+    }
+}
+
+fn append_list(map: &mut Map<String, Value>, key: &str, value: &Value) {
+    match (map.get_mut(key), value) {
+        (Some(Value::Array(entries)), Value::Array(more)) => entries.extend(more.iter().cloned()),
+        _ => keep(map, key, value),
     }
 }
 
@@ -202,14 +206,7 @@ fn merge_delta(
             (reasoning, Value::Array(details)) if REASONING_DETAIL_KEYS.contains(&reasoning) => {
                 merge_details(message, reasoning, details);
             }
-            (list, Value::Array(entries)) if APPENDED_LISTS.contains(&list) => {
-                match message.get_mut(key) {
-                    Some(Value::Array(merged)) => merged.extend(entries.iter().cloned()),
-                    _ => {
-                        message.insert(key.clone(), value.clone());
-                    }
-                }
-            }
+            (list, _) if APPENDED_LISTS.contains(&list) => append_list(message, key, value),
             ("audio", Value::Object(audio)) => {
                 merge_appending(message, key, audio, &["data", "transcript"]);
             }
@@ -239,10 +236,9 @@ fn merge_call(
         return;
     };
     if !matches!(message.get("tool_calls"), Some(Value::Array(_))) {
-        message.insert("tool_calls".to_owned(), Value::Array(Vec::new()));
         call_completeness.clear();
     }
-    let Some(Value::Array(calls)) = message.get_mut("tool_calls") else {
+    let Some(Value::Array(calls)) = slot(message, "tool_calls", Value::Array) else {
         return;
     };
     if call_completeness.len() < calls.len() {
@@ -297,16 +293,11 @@ fn merge_call(
                     && let Some(tracker) = call_completeness.get_mut(position)
                     && let Some(arg_val) = delta.arguments
                 {
-                    match arg_val {
-                        Value::String(more) => tracker.push(more),
-                        _ => {
-                            let full = call
-                                .get("function")
-                                .and_then(|f| f.get("arguments"))
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            tracker.reset(full);
-                        }
+                    if let Some(more) = arg_val.as_str() {
+                        tracker.push(more);
+                    } else {
+                        let held = call.get("function").and_then(|f| f.str("arguments"));
+                        tracker.reset(held.unwrap_or_default());
                     }
                 }
             }
@@ -324,10 +315,7 @@ fn merge_logprobs(choice: &mut Map<String, Value>, logprobs: &Value) {
         return;
     };
     for (key, value) in logprobs {
-        match (merged.get_mut(key), value) {
-            (Some(Value::Array(tokens)), Value::Array(more)) => tokens.extend(more.iter().cloned()),
-            _ => keep(merged, key, value),
-        }
+        append_list(merged, key, value);
     }
 }
 

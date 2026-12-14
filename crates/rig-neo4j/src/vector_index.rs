@@ -264,30 +264,25 @@ impl InsertDocuments for Neo4jVectorIndex {
             .unwrap_or(DEFAULT_NODE_LABEL);
         let embedding_property = &self.index_config.embedding_property;
 
-        let mut items: Vec<neo4rs::BoltType> = Vec::new();
-        for (document, embeddings) in documents {
-            let json_doc = serde_json::to_value(&document)?;
-
-            for embedding in embeddings {
-                let mut props = neo4rs::BoltMap::new();
-                if let serde_json::Value::Object(map) = &json_doc {
-                    for (key, value) in map {
-                        props.put(neo4rs::BoltString::new(key), value.to_bolt_type());
-                    }
-                } else {
-                    props.put(neo4rs::BoltString::new("document"), json_doc.to_bolt_type());
+        let items = rig_core::vector_store::flatten_embedded(documents, |document, embedding| {
+            let mut props = match document {
+                serde_json::Value::Object(map) => crate::bolt_map(map),
+                _ => {
+                    let mut map = neo4rs::BoltMap::new();
+                    map.put(neo4rs::BoltString::new("document"), document.to_bolt_type());
+                    map
                 }
-                props.put(
-                    neo4rs::BoltString::new("embedded_text"),
-                    neo4rs::BoltType::String(neo4rs::BoltString::new(&embedding.document)),
-                );
-                props.put(
-                    neo4rs::BoltString::new(embedding_property),
-                    embedding.vec.to_bolt_type(),
-                );
-                items.push(neo4rs::BoltType::Map(props));
-            }
-        }
+            };
+            props.put(
+                neo4rs::BoltString::new("embedded_text"),
+                neo4rs::BoltType::String(neo4rs::BoltString::new(&embedding.document)),
+            );
+            props.put(
+                neo4rs::BoltString::new(embedding_property),
+                embedding.vec.to_bolt_type(),
+            );
+            Ok(neo4rs::BoltType::Map(props))
+        })?;
 
         self.graph
             .run(neo4rs::query(&insert_documents_query(node_label)).param("items", items))

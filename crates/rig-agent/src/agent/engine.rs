@@ -39,7 +39,7 @@ use super::{
     telemetry::{build_chat_span, new_execute_tool_span},
 };
 use crate::run::{
-    AgentRun, AgentRunStep, ModelTurn, ModelTurnOutcome, PendingToolCall, ToolAnswer,
+    AgentRun, AgentRunStep, ModelTurn, ModelTurnOutcome, PendingToolCall,
     response::{CompletionCall, PromptResponse, output_content},
     streamed::{StreamedResolution, StreamedTurnAssembler, StreamedTurnEvent},
 };
@@ -82,10 +82,13 @@ pub(crate) fn drive_agent(
     let streams = matches!(medium, Medium::Streaming);
     let hooks = &runner.config.hooks;
     let has_hooks = !hooks.is_empty();
-    let interest = DeltaInterest {
-        text: streams && hooks.observes(StepEventKind::TextDelta),
-        reasoning: streams && hooks.observes(StepEventKind::ReasoningDelta),
-        tool_call: streams && hooks.observes(StepEventKind::ToolCallDelta),
+    // Only allocate aggregates for requested deltas. Every turn starts
+    // with a fresh copy of these empty buffers.
+    let observes = |kind| streams && hooks.observes(kind);
+    let buffers = DeltaBuffers {
+        text: observes(StepEventKind::TextDelta).then(String::new),
+        reasoning: observes(StepEventKind::ReasoningDelta).then(BTreeMap::new),
+        arguments: observes(StepEventKind::ToolCallDelta).then(BTreeMap::new),
     };
     let (agent_span, created_agent_span) = runner.open_agent_span(ambient);
     let hook_ctx = runner.hook_context(streams);
@@ -314,14 +317,7 @@ pub(crate) fn drive_agent(
                             }
                             CompletionReply::Streaming(mut stream) => {
                                 let mut assembler = StreamedTurnAssembler::new(policy);
-                                let mut deltas = DeltaObserver {
-                                    hooks,
-                                    ctx: &hook_ctx,
-                                    interest: &interest,
-                                    text: String::new(),
-                                    reasoning: BTreeMap::new(),
-                                    arguments: BTreeMap::new(),
-                                };
+                                let mut deltas = buffers.clone();
                                 let mut recovered = false;
                                 let mut held: BTreeMap<Part, Vec<StreamEvent>> = BTreeMap::new();
                                 let mut ahead = VecDeque::new();
@@ -348,12 +344,13 @@ pub(crate) fn drive_agent(
                                                 None => break,
                                             }
                                         }
+                                        let partial = stream.partial();
                                         let cut = matches!(ahead.back(), Some(None))
-                                            && stream.partial().cut_off_calls().any(|cut| cut.id == invalid.tool_call.id);
+                                            && partial.cut_off_calls().any(|cut| cut.id == invalid.tool_call.id);
                                         if cut {
                                             assembler.keep_pending_cut_off()
                                         } else {
-                                            let partial = assembler.partial_turn(&stream.partial());
+                                            let partial = assembler.partial_turn(&partial);
                                             let action = if has_hooks {
                                                 let context = run.streamed_invalid_tool_call_context(&partial, &invalid);
                                                 hooks.on_invalid_tool_call(&hook_ctx, &context).await
@@ -383,6 +380,8 @@ pub(crate) fn drive_agent(
                                     } else {
                                         Some(event)
                                     };
+                                    let mut prefix = Vec::new();
+                                    let mut repaired = None;
                                     let item = match event {
                                         Some(StreamedTurnEvent::HoldToolCall) => {
                                             if let Item::Event(event) = item {
@@ -392,31 +391,32 @@ pub(crate) fn drive_agent(
                                         }
                                         Some(StreamedTurnEvent::EmitToolCall { call }) => {
                                             let Item::Event(StreamEvent::End { part, .. }) = item else { continue };
-                                            deltas.arguments.remove(&part.index());
-                                            for mut event in held.remove(&part).unwrap_or_default() {
-                                                if let StreamEvent::Start { name, .. } = &mut event {
-                                                    *name = Some(call.function.name.clone());
-                                                }
-                                                if let Some(reason) = deltas.observe(&event, |_| Some(&call.function.name)).await {
-                                                    break 'attempt Some(run.cancel_error(reason));
-                                                }
-                                                run.record_answer_forwarded();
-                                                yield Ok(DriveItem::Provider(Item::Event(event)));
+                                            if let Some(arguments) = &mut deltas.arguments {
+                                                arguments.remove(&part.index());
+                                            }
+                                            prefix = held.remove(&part).unwrap_or_default();
+                                            if !prefix.is_empty() {
+                                                repaired = Some(call.function.name.clone());
                                             }
                                             Item::Event(StreamEvent::End { part, content: AssistantContent::ToolCall(call) })
                                         }
                                         Some(StreamedTurnEvent::EmitIngested | StreamedTurnEvent::EmitToolCallDelta) => item,
                                         None | Some(StreamedTurnEvent::InvalidToolCall(_)) => continue,
                                     };
-                                    if let Item::Event(event) = &item {
-                                        if deltas.any_observed()
-                                            && let Some(reason) = deltas.observe(event, |index| assembler.streaming_tool_name(index)).await
-                                        {
-                                            break 'attempt Some(run.cancel_error(reason));
+                                    // Held fragments pass through the same hooks and retry latch as live ones.
+                                    for mut item in prefix.into_iter().map(Item::Event).chain([item]) {
+                                        if let Item::Event(event) = &mut item {
+                                            if let StreamEvent::Start { name, .. } = event && repaired.is_some() {
+                                                name.clone_from(&repaired);
+                                            }
+                                            let name = |index| repaired.as_ref().or_else(|| assembler.streaming_tool_name(index));
+                                            if has_hooks && let Some(reason) = deltas.observe(hooks, &hook_ctx, event, name).await {
+                                                break 'attempt Some(run.cancel_error(reason));
+                                            }
+                                            run.record_answer_forwarded();
                                         }
-                                        run.record_answer_forwarded();
+                                        yield Ok(DriveItem::Provider(item));
                                     }
-                                    yield Ok(DriveItem::Provider(item));
                                 };
 
                                 // Even an abandoned stream must drain and report its usage once.
@@ -619,8 +619,6 @@ where
     F: Fn(tracing::Span) -> tracing::Span + WasmCompatSend + 'a,
 {
     Box::pin(async move {
-        let call_count = calls.len();
-
         let mut queued: Vec<_> = calls
             .into_iter()
             .map(|call| Some((call, chain_tool_span(new_execute_tool_span()))))
@@ -636,9 +634,8 @@ where
                 _ => None,
             })
             .collect();
-        let mut collected: Vec<Option<(ToolAnswer, Option<ToolCall>)>> =
-            (0..call_count).map(|_| None).collect();
-        let mut first_error: Option<(usize, ErrorReport)> = None;
+        let mut collected = Vec::with_capacity(queued.len());
+        collected.resize_with(queued.len(), || None);
         let tool_body_ran = AtomicBool::new(false);
         {
             // A scheduled future may not have been polled when a sibling
@@ -664,7 +661,7 @@ where
                         )
                         .await;
                         if let (Some(live), Ok(outcome)) = (&live, &outcome) {
-                            report_output(live, tool_call.answer(&outcome.result)).await;
+                            report_output(live, tool_call, &outcome.result).await;
                         }
                         outcome.map(|outcome| (call.answer(outcome.result), outcome.executed))
                     }
@@ -701,21 +698,12 @@ where
                 if let Some(footprint) = footprints.get_mut(index) {
                     *footprint = None;
                 }
-                match outcome {
-                    None => {}
-                    Some(Ok(answered)) => {
-                        if answered.0.ends_run() {
-                            terminating.store(true, Ordering::SeqCst);
-                        }
-                        if let Some(slot) = collected.get_mut(index) {
-                            *slot = Some(answered);
-                        }
-                    }
-                    Some(Err(err)) => {
+                if let Some(outcome) = outcome {
+                    if !matches!(&outcome, Ok((answer, _)) if !answer.ends_run()) {
                         terminating.store(true, Ordering::SeqCst);
-                        if first_error.as_ref().is_none_or(|(i, _)| index < *i) {
-                            first_error = Some((index, err));
-                        }
+                    }
+                    if let Some(slot) = collected.get_mut(index) {
+                        *slot = Some(outcome);
                     }
                 }
             }
@@ -723,25 +711,29 @@ where
         if tool_body_ran.load(Ordering::SeqCst) {
             run.record_tool_executed();
         }
-        // Keep all settled results, but only let a terminating answer win
-        // when it precedes the earliest dispatch error.
-        let mut ran = Vec::with_capacity(call_count);
+        // Visit outcomes in proposal order. A terminating answer wins only
+        // before the first dispatch error. Always submit settled results.
+        let mut first_error = None;
+        let mut ran = Vec::new();
         run.answer_all(
             collected
                 .into_iter()
-                .enumerate()
-                .filter_map(|(index, slot)| {
-                    let (answer, executed) = slot?;
-                    if answer.ends_run() && first_error.as_ref().is_some_and(|(i, _)| *i < index) {
-                        return None;
+                .flatten()
+                .filter_map(|outcome| match outcome {
+                    Err(report) => {
+                        first_error.get_or_insert(report);
+                        None
                     }
-                    ran.push((answer.index, executed));
-                    Some(answer)
+                    Ok((answer, _)) if first_error.is_some() && answer.ends_run() => None,
+                    Ok((answer, executed)) => {
+                        if let Some(call) = executed {
+                            ran.push((answer.index, call));
+                        }
+                        Some(answer)
+                    }
                 }),
         )?;
-
-        // On termination return only the deterministic error; a stop keeps history.
-        if let Some((_, report)) = first_error {
+        if let Some(report) = first_error {
             return Err(match report.kind {
                 ErrorKind::Cancelled => run.cancel_error(report.message),
                 _ => PromptError::Report(report),
@@ -758,7 +750,7 @@ where
         let mut executed: Vec<Option<ToolCall>> = vec![None; committed];
         for (index, call) in ran {
             if let Some(slot) = executed.get_mut(index) {
-                *slot = call;
+                *slot = Some(call);
             }
         }
         Ok(executed)
@@ -790,42 +782,30 @@ async fn report(sender: &mpsc::UnboundedSender<(LiveTool, oneshot::Sender<()>)>,
 /// one JSON array, else one holding all its content.
 async fn report_output(
     sender: &mpsc::UnboundedSender<(LiveTool, oneshot::Sender<()>)>,
-    mut result: message::ToolResult,
+    call: &ToolCall,
+    result: &ToolResult,
 ) {
-    if let [
-        ToolResultContent::Json {
-            value: serde_json::Value::Array(elements),
-        },
-    ] = result.content.as_mut_slice()
-    {
-        let count = elements.len();
-        for (index, value) in std::mem::take(elements).into_iter().enumerate() {
-            let tool_result = message::ToolResult {
-                call: result.call.clone(),
-                name: result.name.clone(),
-                is_error: result.is_error,
-                content: vec![ToolResultContent::Json { value }],
-            };
-            report(
-                sender,
-                LiveTool::Output {
-                    tool_result,
-                    index,
-                    count,
-                },
-            )
-            .await;
-        }
-    } else {
+    let send = |tool_result, index, count| {
         report(
             sender,
             LiveTool::Output {
-                tool_result: result,
-                index: 0,
-                count: 1,
+                tool_result,
+                index,
+                count,
             },
         )
-        .await;
+    };
+    // Clone each element only as the consumer accepts it, not the entire array.
+    if let Some(serde_json::Value::Array(elements)) = result.output().as_json() {
+        for (index, value) in elements.iter().enumerate() {
+            let mut item = call.result(vec![ToolResultContent::Json {
+                value: value.clone(),
+            }]);
+            item.is_error = !result.is_success();
+            send(item, index, elements.len()).await;
+        }
+    } else {
+        send(call.answer(result), 0, 1).await;
     }
 }
 
@@ -851,56 +831,44 @@ fn footprint(catalog: &ToolCatalog, call: &ToolCall) -> Touches {
         .normalized()
 }
 
-/// Hook interest is fixed for the run, but aggregation starts over each turn.
-struct DeltaInterest {
-    text: bool,
-    reasoning: bool,
-    tool_call: bool,
+/// Presence of a buffer is the run's interest in the corresponding hook.
+#[derive(Clone)]
+struct DeltaBuffers {
+    text: Option<String>,
+    reasoning: Option<BTreeMap<usize, String>>,
+    arguments: Option<BTreeMap<usize, String>>,
 }
 
-/// Aggregated delta buffers and hook dispatch for one streamed model turn.
-struct DeltaObserver<'a> {
-    hooks: &'a HookStack,
-    ctx: &'a HookContext,
-    interest: &'a DeltaInterest,
-    text: String,
-    reasoning: BTreeMap<usize, String>,
-    arguments: BTreeMap<usize, String>,
-}
-
-impl DeltaObserver<'_> {
-    fn any_observed(&self) -> bool {
-        self.interest.text || self.interest.reasoning || self.interest.tool_call
-    }
-
+impl DeltaBuffers {
     /// Observe one streamed delta through its matching hook, appending to its
     /// aggregated buffer first. Returns the stop reason when a hook cancels.
-    async fn observe<'b>(
+    async fn observe<'a>(
         &mut self,
+        hooks: &HookStack,
+        ctx: &HookContext,
         event: &StreamEvent,
-        tool_name: impl FnOnce(usize) -> Option<&'b ToolName>,
+        tool_name: impl FnOnce(usize) -> Option<&'a ToolName>,
     ) -> Option<String> {
         let action = match event {
-            StreamEvent::Text { text: delta, .. } if self.interest.text => {
-                self.text.push_str(delta);
-                let event = TextDelta {
-                    delta,
-                    aggregated: &self.text,
-                };
-                self.hooks.on_text_delta(self.ctx, event).await
+            StreamEvent::Text { text: delta, .. } => {
+                let aggregated = self.text.as_mut()?;
+                aggregated.push_str(delta);
+                hooks
+                    .on_text_delta(ctx, TextDelta { delta, aggregated })
+                    .await
             }
-            StreamEvent::Reasoning { part, text: delta } if self.interest.reasoning => {
-                let aggregated = self.reasoning.entry(part.index()).or_default();
+            StreamEvent::Reasoning { part, text: delta } => {
+                let aggregated = self.reasoning.as_mut()?.entry(part.index()).or_default();
                 aggregated.push_str(delta);
                 let event = ReasoningDelta {
                     part: *part,
                     delta,
                     aggregated,
                 };
-                self.hooks.on_reasoning_delta(self.ctx, event).await
+                hooks.on_reasoning_delta(ctx, event).await
             }
-            StreamEvent::Arguments { part, json } if self.interest.tool_call => {
-                let aggregated = self.arguments.entry(part.index()).or_default();
+            StreamEvent::Arguments { part, json } => {
+                let aggregated = self.arguments.as_mut()?.entry(part.index()).or_default();
                 aggregated.push_str(json);
                 let tool_name = tool_name(part.index())
                     .map(ToolName::as_str)
@@ -911,7 +879,7 @@ impl DeltaObserver<'_> {
                     delta: json,
                     aggregated,
                 };
-                self.hooks.on_tool_call_delta(self.ctx, event).await
+                hooks.on_tool_call_delta(ctx, event).await
             }
             _ => return None,
         };

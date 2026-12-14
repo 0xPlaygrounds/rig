@@ -172,22 +172,16 @@ impl<D: Serialize> InMemoryVectorStore<D> {
         }
         let limit = n.min(self.embeddings.len());
         let prompt = prompt_embedding.vec.as_slice();
-        let prompt_magnitude = magnitude(prompt);
-        let mut scorer = BatchScorer::new(prompt, prompt_magnitude, limit, threshold);
-
-        if let Some(filter) = filter {
-            self.visit_candidates(prompt, |id, stored| {
-                if filter.satisfies(&serde_json::to_value(&stored.doc)?) {
-                    scorer.push(id, stored);
-                }
-                Ok::<_, serde_json::Error>(())
-            })?;
-        } else {
-            let Ok(()) = self.visit_candidates(prompt, |id, stored| {
-                scorer.push(id, stored);
-                Ok::<_, std::convert::Infallible>(())
-            });
-        }
+        let mut scorer = BatchScorer::new(prompt, limit, threshold);
+        self.visit_candidates(prompt, |id, stored| {
+            if let Some(filter) = filter
+                && !filter.satisfies(&serde_json::to_value(&stored.doc)?)
+            {
+                return Ok::<_, serde_json::Error>(());
+            }
+            scorer.push(id, stored);
+            Ok(())
+        })?;
 
         let docs = scorer.finish();
 
@@ -354,14 +348,14 @@ struct BatchScorer<'p, 'a, D: Serialize> {
 }
 
 impl<'p, 'a, D: Serialize> BatchScorer<'p, 'a, D> {
-    fn new(prompt: &'p [f64], prompt_magnitude: f64, n: usize, threshold: Option<f64>) -> Self {
+    fn new(prompt: &'p [f64], n: usize, threshold: Option<f64>) -> Self {
         Self {
             prompt,
-            prompt_magnitude,
+            prompt_magnitude: magnitude(prompt),
             n,
             threshold,
             docs: BinaryHeap::with_capacity(n.min(1024)),
-            batch: [None, None, None, None, None, None, None, None],
+            batch: Default::default(),
             len: 0,
         }
     }
@@ -394,69 +388,47 @@ impl<'p, 'a, D: Serialize> BatchScorer<'p, 'a, D> {
                     magnitude: *mag,
                 });
                 self.len += 1;
-                if self.len == 8 {
-                    self.flush_eight();
+                if self.len == self.batch.len() {
+                    let batch = std::mem::take(&mut self.batch);
+                    self.len = 0;
+                    self.score_batch(&batch);
                 }
             }
             return;
         }
-        // Multi-embedding or mismatched-length fallback: exact same formula.
-        let mut best: Option<OrderedFloat<f64>> = None;
-        for (e, &length) in stored.embeddings.iter().zip(&stored.magnitudes) {
-            let score = dot(&e.vec, self.prompt) / (length * self.prompt_magnitude);
-            if score.is_finite() {
-                let candidate = OrderedFloat(score);
-                best = Some(best.map_or(candidate, |prev| prev.max(candidate)));
-            }
-        }
-        if let Some(best) = best {
+        let scores = stored
+            .embeddings
+            .iter()
+            .zip(&stored.magnitudes)
+            .map(|(e, length)| dot(&e.vec, self.prompt) / (length * self.prompt_magnitude));
+        if let Some(best) = scores.filter(|s| s.is_finite()).map(OrderedFloat).max() {
             self.consider(best.0, id, &stored.doc);
         }
     }
 
-    fn flush_eight(&mut self) {
-        let [
-            Some(p0),
-            Some(p1),
-            Some(p2),
-            Some(p3),
-            Some(p4),
-            Some(p5),
-            Some(p6),
-            Some(p7),
-        ] = std::mem::take(&mut self.batch)
-        else {
-            return;
-        };
-        self.len = 0;
-        let dots = dot_n(
-            self.prompt,
-            [
-                p0.vec, p1.vec, p2.vec, p3.vec, p4.vec, p5.vec, p6.vec, p7.vec,
-            ],
-        );
-        let pm = self.prompt_magnitude;
-        for (p, d) in [p0, p1, p2, p3, p4, p5, p6, p7].into_iter().zip(dots) {
-            self.consider(d / (p.magnitude * pm), p.id, p.doc);
+    /// Score a full batch or the four-wide prefix of the final batch.
+    fn score_batch<const N: usize>(&mut self, batch: &[Option<Pending<'a, D>>; N]) {
+        let vectors = batch
+            .each_ref()
+            .map(|slot| slot.as_ref().map_or(self.prompt, |p| p.vec));
+        let dots = dot_n(self.prompt, vectors);
+        for (slot, d) in batch.iter().zip(dots) {
+            if let Some(p) = slot {
+                self.consider(d / (p.magnitude * self.prompt_magnitude), p.id, p.doc);
+            }
         }
     }
 
     fn finish(mut self) -> BinaryHeap<Reverse<RankingItem<'a, D>>> {
-        let items = std::mem::take(&mut self.batch);
-        let mut iter = items.into_iter().take(self.len).flatten();
-        let pm = self.prompt_magnitude;
-        if self.len >= 4
-            && let (Some(p0), Some(p1), Some(p2), Some(p3)) =
-                (iter.next(), iter.next(), iter.next(), iter.next())
-        {
-            let dots = dot_n(self.prompt, [p0.vec, p1.vec, p2.vec, p3.vec]);
-            for (p, d) in [p0, p1, p2, p3].into_iter().zip(dots) {
-                self.consider(d / (p.magnitude * pm), p.id, p.doc);
-            }
+        let batch = std::mem::take(&mut self.batch);
+        let pending = batch.get(..self.len).unwrap_or_default();
+        let (groups, tail) = pending.as_chunks::<4>();
+        for group in groups {
+            self.score_batch(group);
         }
-        for p in iter {
+        for p in tail.iter().flatten() {
             let d = dot(p.vec, self.prompt);
-            self.consider(d / (p.magnitude * pm), p.id, p.doc);
+            self.consider(d / (p.magnitude * self.prompt_magnitude), p.id, p.doc);
         }
         self.docs
     }

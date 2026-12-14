@@ -156,7 +156,7 @@ fn search_bounds(
     };
     let limit = u32::try_from(samples).map_err(|_| too_many())?;
     let candidates = match (params.exact, params.num_candidates) {
-        (Some(true), _) => None,
+        (true, _) => None,
         (_, Some(candidates)) => Some(candidates),
         (_, None) => Some(limit.checked_mul(10).ok_or_else(too_many)?),
     };
@@ -286,22 +286,19 @@ where
 /// [MongoDB Vector Search](https://www.mongodb.com/docs/atlas/atlas-vector-search/vector-search-stage/).
 #[derive(Default)]
 pub struct SearchParams {
-    exact: Option<bool>,
+    exact: bool,
     num_candidates: Option<u32>,
 }
 
 impl SearchParams {
     /// Initializes a new `SearchParams` with default values.
     pub fn new() -> Self {
-        Self {
-            exact: None,
-            num_candidates: None,
-        }
+        Self::default()
     }
 
     /// Selects exact (ENN) search instead of the default approximate (ANN) search.
     pub fn exact(mut self, exact: bool) -> Self {
-        self.exact = Some(exact);
+        self.exact = exact;
         self
     }
 

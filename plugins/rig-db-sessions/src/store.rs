@@ -27,6 +27,7 @@ use rig_memory::{AsyncStore, Files, LogWriteError, Store};
 use rig_postgres::PostgresSessionStore;
 use rig_sqlite::SqliteSessionStore;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use tokio::runtime::Runtime;
 use tokio_rusqlite::{Connection, OpenFlags};
 
 use crate::config::DbBackend;
@@ -285,13 +286,7 @@ pub(crate) fn check_marker(dir: &Path, expected: &str) -> io::Result<()> {
 /// The thread that runs every database call, one at a time, on a runtime
 /// of its own. It ends once the last handle to it is dropped.
 pub(crate) struct DbRuntime {
-    jobs: Sender<Job>,
-}
-
-/// A call, run on the runtime thread unless its caller stopped waiting.
-struct Job {
-    deadline: Instant,
-    work: Box<dyn FnOnce(Option<&tokio::runtime::Runtime>) + Send>,
+    jobs: Sender<Box<dyn FnOnce(&Runtime) + Send>>,
 }
 
 /// Why a call has no answer: it panicked, or the runtime thread is gone.
@@ -317,7 +312,8 @@ fn receive<T>(answer: mpsc::Receiver<io::Result<T>>, deadline: Instant) -> io::R
 impl DbRuntime {
     /// Starts the thread and its runtime, waiting until `deadline`.
     pub(crate) fn start(deadline: Instant) -> io::Result<Self> {
-        let (jobs, queue) = mpsc::channel::<Job>();
+        let (jobs, queue) = mpsc::channel();
+        let thread = Self { jobs };
         let (ready, started) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("rig-db-sessions".to_owned())
@@ -336,18 +332,13 @@ impl DbRuntime {
                 };
                 ready.send(Ok(())).ok();
                 for job in queue {
-                    // Its caller stopped waiting: signal timeout and never run late.
-                    if Instant::now() >= job.deadline {
-                        (job.work)(None);
-                        continue;
-                    }
                     // A panic fails its own call, whose answer is dropped,
                     // and leaves the thread to run the next.
-                    catch_unwind(AssertUnwindSafe(|| (job.work)(Some(&runtime)))).ok();
+                    catch_unwind(AssertUnwindSafe(|| job(&runtime))).ok();
                 }
             })?;
         receive(started, deadline)?;
-        Ok(Self { jobs })
+        Ok(thread)
     }
 
     /// The output of `work`, run on the runtime thread until `deadline`;
@@ -359,11 +350,12 @@ impl DbRuntime {
         deadline: Instant,
     ) -> io::Result<T> {
         let (reply, answer) = mpsc::sync_channel(1);
-        let work = Box::new(move |runtime: Option<&tokio::runtime::Runtime>| {
-            let Some(runtime) = runtime else {
+        let job = Box::new(move |runtime: &Runtime| {
+            // A timeout future can poll its work once even after expiry.
+            if Instant::now() >= deadline {
                 reply.send(Err(timed_out())).ok();
                 return;
-            };
+            }
             // The timer is made inside the runtime, which it needs.
             let until = tokio::time::Instant::from_std(deadline);
             let done = runtime
@@ -371,9 +363,7 @@ impl DbRuntime {
                 .map_err(|_| timed_out());
             reply.send(done).ok();
         });
-        self.jobs
-            .send(Job { deadline, work })
-            .map_err(|_| stopped())?;
+        self.jobs.send(job).map_err(|_| stopped())?;
         receive(answer, deadline)
     }
 }

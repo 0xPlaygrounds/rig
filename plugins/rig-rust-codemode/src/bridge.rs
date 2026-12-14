@@ -8,10 +8,11 @@ use std::collections::HashMap;
 use std::fs::{self, DirBuilder};
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::net::Shutdown;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -41,25 +42,23 @@ pub(crate) struct Bridge {
     dir: PathBuf,
     socket: PathBuf,
     open: Arc<Open>,
-    /// Dropped as the bridge ends, so every call still waiting ends.
-    cancel: Option<oneshot::Sender<()>>,
     accept: Option<JoinHandle<()>>,
 }
 
 /// What the accepting thread and the calls share with the bridge.
-#[derive(Default)]
 struct Open {
-    /// Set, under the `calls` lock, when the bridge ends.
-    done: AtomicBool,
+    caller: AgentCaller,
+    agent: AgentId,
+    cancelled: Shared<oneshot::Receiver<()>>,
     calls: Mutex<Calls>,
 }
 
 /// The connections of the calls not yet answered, so the end closes what
 /// one still reads or writes. A call takes its own out when it is done.
-#[derive(Default)]
 struct Calls {
-    next: u64,
-    streams: HashMap<u64, UnixStream>,
+    /// Taking the sender closes admission and wakes every waiting call.
+    cancel: Option<oneshot::Sender<()>>,
+    streams: HashMap<RawFd, Arc<UnixStream>>,
 }
 
 impl Open {
@@ -72,12 +71,12 @@ impl Open {
 /// the call is answered, or its thread never started.
 struct Registered {
     open: Arc<Open>,
-    id: u64,
+    stream: Arc<UnixStream>,
 }
 
 impl Drop for Registered {
     fn drop(&mut self) {
-        self.open.calls().streams.remove(&self.id);
+        self.open.calls().streams.remove(&self.stream.as_raw_fd());
     }
 }
 
@@ -95,28 +94,29 @@ impl Bridge {
         let dir = private_dir()?;
         let socket = dir.join("tools.sock");
         let (cancel, cancelled) = oneshot::channel();
-        let open = Arc::new(Open::default());
-        let accept = UnixListener::bind(&socket).and_then(|listener| {
-            listener.set_nonblocking(true)?;
-            let open = open.clone();
-            let cancelled = cancelled.shared();
+        let open = Arc::new(Open {
+            caller,
+            agent,
+            cancelled: cancelled.shared(),
+            calls: Mutex::new(Calls {
+                cancel: Some(cancel),
+                streams: HashMap::new(),
+            }),
+        });
+        let mut bridge = Self {
+            dir,
+            socket,
+            open: open.clone(),
+            accept: None,
+        };
+        let listener = UnixListener::bind(bridge.socket())?;
+        listener.set_nonblocking(true)?;
+        bridge.accept = Some(
             thread::Builder::new()
                 .name("rig-rust-tools".into())
-                .spawn(move || accept(&listener, &open, &caller, &agent, &cancelled))
-        });
-        match accept {
-            Ok(accept) => Ok(Self {
-                dir,
-                socket,
-                open,
-                cancel: Some(cancel),
-                accept: Some(accept),
-            }),
-            Err(error) => {
-                let _ = fs::remove_dir_all(&dir);
-                Err(error)
-            }
-        }
+                .spawn(move || accept(&listener, &open))?,
+        );
+        Ok(bridge)
     }
 
     /// The socket the program connects to.
@@ -130,9 +130,8 @@ impl Drop for Bridge {
         {
             // Under the lock, so no call is made once the end began: a call
             // made before it is answered by the cancellation.
-            let calls = self.open.calls();
-            self.open.done.store(true, Ordering::Release);
-            drop(self.cancel.take());
+            let mut calls = self.open.calls();
+            drop(calls.cancel.take());
             // The calls' threads end once their connections close.
             for stream in calls.streams.values() {
                 let _ = stream.shutdown(Shutdown::Both);
@@ -171,100 +170,69 @@ fn private_dir() -> io::Result<PathBuf> {
 
 /// Takes connections until the bridge is done, answering each on a thread
 /// of its own, so calls from several threads of the program run at once.
-fn accept(
-    listener: &UnixListener,
-    open: &Arc<Open>,
-    caller: &AgentCaller,
-    agent: &AgentId,
-    cancelled: &Shared<oneshot::Receiver<()>>,
-) {
-    while !open.done.load(Ordering::Acquire) {
-        let stream = match listener.accept() {
-            Ok((stream, _)) => stream,
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(ACCEPT_POLL);
-                continue;
-            }
-            // Such as too many open files: give it a moment.
-            Err(_) => {
-                thread::sleep(ACCEPT_POLL);
-                continue;
-            }
+fn accept(listener: &UnixListener, open: &Arc<Open>) {
+    while open.calls().cancel.is_some() {
+        let Ok((stream, _)) = listener.accept() else {
+            // Back off both when idle and on errors such as too many open files.
+            thread::sleep(ACCEPT_POLL);
+            continue;
         };
-        let kept = stream
-            .set_nonblocking(false)
-            .and_then(|()| stream.try_clone());
-        let Ok(kept) = kept else { continue };
-        let registered = {
+        if stream.set_nonblocking(false).is_err() {
+            continue;
+        }
+        let stream = Arc::new(stream);
+        {
             let mut calls = open.calls();
-            // A connection that came as the bridge ended is closed with it.
-            if open.done.load(Ordering::Acquire) {
+            if calls.cancel.is_none() {
                 return;
             }
-            let id = calls.next;
-            calls.next = id.wrapping_add(1);
-            calls.streams.insert(id, kept);
-            Registered {
-                open: open.clone(),
-                id,
-            }
+            calls.streams.insert(stream.as_raw_fd(), stream.clone());
+        }
+        let registered = Registered {
+            open: open.clone(),
+            stream,
         };
-        let (open, caller, agent, cancelled) = (
-            open.clone(),
-            caller.clone(),
-            agent.clone(),
-            cancelled.clone(),
-        );
         let _ = thread::Builder::new()
             .name("rig-rust-call".into())
-            .spawn(move || {
-                let _registered = registered;
-                answer(&stream, &open, &caller, agent, cancelled);
-            });
+            .spawn(move || answer(registered));
     }
 }
 
-/// Reads one request from `stream`, makes the call and writes its answer.
-fn answer(
-    stream: &UnixStream,
-    open: &Open,
-    caller: &AgentCaller,
-    agent: AgentId,
-    cancelled: Shared<oneshot::Receiver<()>>,
-) {
+/// Reads one request from the registered stream and writes its answer.
+fn answer(registered: Registered) {
+    let mut stream = registered.stream.as_ref();
     let mut line = String::new();
     if BufReader::new(stream).read_line(&mut line).is_err() || line.is_empty() {
         return;
     }
     let (ok, text) = match serde_json::from_str::<Request>(&line) {
-        Ok(Request { name, args }) => {
-            // The call is made, by its first poll, under the lock the end
-            // takes: so either it is made before the end, and the end's
-            // cancellation answers it, or it is not made at all.
-            let made = {
-                let _calls = open.calls();
-                if open.done.load(Ordering::Acquire) {
-                    None
-                } else {
-                    let mut call = Box::pin(caller.call_tool(agent, &name, args));
-                    let answered = call.as_mut().now_or_never();
-                    Some((call, answered))
-                }
-            };
-            match made {
-                None => (false, ENDED.to_owned()),
-                Some((_, Some(answered))) => reply_of(answered),
-                Some((call, None)) => match futures::executor::block_on(select(call, cancelled)) {
-                    Either::Left((answered, _)) => reply_of(answered),
-                    Either::Right(_) => (false, ENDED.to_owned()),
-                },
-            }
-        }
+        Ok(request) => registered.open.call(request),
         Err(error) => (false, format!("a bad request: {error}")),
     };
     let mut reply = json!({ "ok": ok, "text": text }).to_string();
     reply.push('\n');
-    let _ = (&*stream).write_all(reply.as_bytes());
+    let _ = stream.write_all(reply.as_bytes());
+}
+
+impl Open {
+    fn call(&self, Request { name, args }: Request) -> (bool, String) {
+        let mut call = Box::pin(self.caller.call_tool(self.agent.clone(), &name, args));
+        // Only the first poll submits work. Serialize that poll with shutdown,
+        // but never hold the lock while waiting for an answer.
+        let calls = self.calls();
+        if calls.cancel.is_none() {
+            return (false, ENDED.to_owned());
+        }
+        let answered = call.as_mut().now_or_never();
+        drop(calls);
+        if let Some(answered) = answered {
+            return reply_of(answered);
+        }
+        match futures::executor::block_on(select(call, self.cancelled.clone())) {
+            Either::Left((answered, _)) => reply_of(answered),
+            Either::Right(_) => (false, ENDED.to_owned()),
+        }
+    }
 }
 
 /// Whether a call succeeded, and its text.

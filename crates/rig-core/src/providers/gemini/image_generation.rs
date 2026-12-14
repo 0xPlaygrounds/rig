@@ -22,7 +22,7 @@
 //! ```
 
 use super::ImageSize;
-use super::completion::usage_of;
+use super::completion::{generate_content, usage_of};
 use crate::error::{EncodeError, ProviderError};
 use crate::image_generation;
 use crate::image_generation::ImageGenerationRequest;
@@ -30,7 +30,7 @@ use crate::json_utils::Lenient;
 use crate::message::{DocumentSourceKind, Image, MimeType};
 use crate::operation::ImageGeneration;
 use crate::providers::internal::object;
-use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
+use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Mode, Wire};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use serde_json::{Value, json};
@@ -286,10 +286,7 @@ impl Wire for Images {
 
     fn encode(&self, request: ImageGenerationRequest, _mode: Mode) -> Result<Encoded, EncodeError> {
         let body = serde_json::to_vec(&create_request_body(request)?)?;
-        let path = format!("/v1beta/models/{}:generateContent", self.model);
-        let request = self.provider.post_json(&path, Body::Bytes(body))?;
-        // Gemini reports no transport request-id header.
-        Ok(Encoded::new(request, Framing::Whole))
+        generate_content(&self.provider, &self.model, Mode::Unary, Body::Bytes(body))
     }
 
     /// The first non-thought image; missing image data and invalid base64

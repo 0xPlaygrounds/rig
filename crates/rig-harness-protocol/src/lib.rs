@@ -1528,7 +1528,7 @@ impl Invocation {
     /// `--print`, the first other word is a command, and every word after
     /// it is the command's.
     pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Self, String> {
-        match read_args(args, |flag, _| plugin_flag(flag))? {
+        match read_args(args, Options::Canonical)? {
             (invocation, None) => Ok(invocation),
             (_, Some(_)) => Err("`--resume` is the launcher's".to_owned()),
         }
@@ -1572,16 +1572,18 @@ impl Invocation {
     }
 }
 
-/// Reads a command line left to right, as [`Invocation::parse`] and
-/// [`AgentDescription`] do, into the invocation and the session `-r` names; they
-/// differ in how a plugin option is read: `option` reads one, `--…`,
-/// given the words after it, from which it may take its value.
-fn read_args<'a, S: AsRef<str>>(
-    args: &'a [S],
-    mut option: impl FnMut(
-        &'a str,
-        &mut dyn Iterator<Item = &'a str>,
-    ) -> Result<(String, Option<String>), String>,
+/// The agent gets canonical options. The launcher validates against the
+/// selected build, but scans for a resume even with an incomplete report.
+#[derive(Clone, Copy)]
+enum Options<'a> {
+    Canonical,
+    Validate(&'a AgentDescription),
+    Resume(&'a AgentDescription),
+}
+
+fn read_args<S: AsRef<str>>(
+    args: &[S],
+    options: Options<'_>,
 ) -> Result<(Invocation, Option<String>), String> {
     let mut invocation = Invocation::default();
     let mut resume = None;
@@ -1605,7 +1607,46 @@ fn read_args<'a, S: AsRef<str>>(
             flag if flag.starts_with("--resume=") => {
                 resume = flag.strip_prefix("--resume=").map(str::to_owned);
             }
-            flag if flag.starts_with("--") => invocation.flags.push(option(flag, &mut args)?),
+            flag if flag.starts_with("--") => {
+                let option = flag.strip_prefix("--").unwrap_or(flag);
+                let (name, mut value) = match option.split_once('=') {
+                    Some((name, value)) => (name, Some(value)),
+                    None => (option, None),
+                };
+                if !is_name(name) {
+                    return Err(match options {
+                        Options::Validate(report) => report.unknown_option(flag),
+                        _ => format!("unknown option `{flag}`"),
+                    });
+                }
+                if let Options::Validate(report) | Options::Resume(report) = options {
+                    // A partial report may list a flag twice. Scan past a value
+                    // if either declaration takes one, but validate against the first.
+                    let scan = matches!(options, Options::Resume(_));
+                    let known = report
+                        .flags
+                        .iter()
+                        .find(|f| f.name == name && (!scan || f.value.is_some()));
+                    let takes = known.and_then(|f| f.value.as_deref());
+                    if takes.is_some() && value.is_none() {
+                        value = args.next();
+                    }
+                    if scan {
+                        continue;
+                    }
+                    match (known, takes, value) {
+                        (None, _, _) => return Err(report.unknown_option(flag)),
+                        (_, Some(what), None) => {
+                            return Err(format!("--{name} needs a value: --{name} {what}"));
+                        }
+                        (_, None, Some(_)) => return Err(format!("--{name} takes no value")),
+                        _ => {}
+                    }
+                }
+                invocation
+                    .flags
+                    .push((name.to_owned(), value.map(str::to_owned)));
+            }
             flag if flag.starts_with('-') && flag.len() > 1 => {
                 return Err(format!("unknown option `{flag}`"));
             }
@@ -1615,6 +1656,9 @@ fn read_args<'a, S: AsRef<str>>(
                 break;
             }
         }
+    }
+    if matches!(options, Options::Resume(_)) {
+        return Ok((invocation, resume));
     }
     if let Some(text) = &mut invocation.print {
         prompt.extend(args);
@@ -1626,20 +1670,6 @@ fn read_args<'a, S: AsRef<str>>(
         invocation.arguments = args.map(str::to_owned).collect();
     }
     Ok((invocation, resume))
-}
-
-/// A plugin's option, `--name` or `--name=value`: the name is lowercase
-/// ASCII letters, digits and dashes, starting with a letter.
-fn plugin_flag(flag: &str) -> Result<(String, Option<String>), String> {
-    let option = flag.strip_prefix("--").unwrap_or(flag);
-    let (name, value) = match option.split_once('=') {
-        Some((name, value)) => (name, Some(value.to_owned())),
-        None => (option, None),
-    };
-    if !is_name(name) {
-        return Err(format!("unknown option `{flag}`"));
-    }
-    Ok((name.to_owned(), value))
 }
 
 /// Opens the lock file at `path` for writing, creating it when `create`.
@@ -1905,22 +1935,7 @@ impl AgentDescription {
     /// command, and every later word is its argument. An option or command
     /// no plugin adds, and a launcher's word as a command, are refused.
     pub fn invocation<S: AsRef<str>>(&self, args: &[S]) -> Result<Invocation, String> {
-        let invocation = read_args(args, |flag, rest| {
-            let (name, value) = plugin_flag(flag).map_err(|_| self.unknown_option(flag))?;
-            let Some(known) = self.flags.iter().find(|known| known.name == name) else {
-                return Err(self.unknown_option(flag));
-            };
-            match (&known.value, value) {
-                (Some(_), Some(value)) => Ok((name, Some(value))),
-                (Some(what), None) => match rest.next() {
-                    Some(value) => Ok((name, Some(value.to_owned()))),
-                    None => Err(format!("--{name} needs a value: --{name} {what}")),
-                },
-                (None, Some(_)) => Err(format!("--{name} takes no value")),
-                (None, None) => Ok((name, None)),
-            }
-        })?
-        .0;
+        let (invocation, _) = read_args(args, Options::Validate(self))?;
         if let Some(command) = &invocation.command {
             if RESERVED_COMMANDS.contains(&command.as_str()) {
                 let line = launcher_command_line(command, &invocation.arguments);
@@ -1945,23 +1960,7 @@ impl AgentDescription {
     /// option it does not know takes none. `None` without `-r`, or when
     /// the command line cannot be read.
     pub fn resume<S: AsRef<str>>(&self, args: &[S]) -> Option<String> {
-        let read = read_args(args, |flag, rest| {
-            let (name, value) = plugin_flag(flag)?;
-            let spaced = value.is_none()
-                && self
-                    .flags
-                    .iter()
-                    .any(|known| known.name == name && known.value.is_some());
-            Ok((
-                name,
-                if spaced {
-                    rest.next().map(str::to_owned)
-                } else {
-                    value
-                },
-            ))
-        });
-        read.ok().and_then(|(_, resume)| resume)
+        read_args(args, Options::Resume(self)).ok()?.1
     }
 
     /// What `rig help` lists of the build: the plugins' commands, their

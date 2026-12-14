@@ -12,7 +12,7 @@ use rig_core::tool::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, Serializer};
 
-use crate::fs::{listed, shown, unread};
+use crate::fs::{has_lone_cr, listed, shown, unread};
 use crate::workspace::{Listing, Observation, Root, Workspace};
 use crate::{MAX_FILE_BYTES, Source, blocking, excerpt, shell_path};
 
@@ -337,13 +337,12 @@ pub fn find(workspace: &dyn Workspace, args: &SearchArgs) -> Result<Found, ToolE
         .collect();
     let files = listed.files;
     if args.files && args.pattern.is_empty() {
-        for file in files {
-            found.names.push(walked(&file).to_path_buf());
-            if found.names.len() == MAX_FILES {
-                found.stopped = true;
-                break;
-            }
-        }
+        found.names = files
+            .iter()
+            .take(MAX_FILES)
+            .map(|path| walked(path).to_path_buf())
+            .collect();
+        found.stopped = found.names.len() == MAX_FILES;
         return Ok(found);
     }
     let read = files.chunks(100).flat_map(|chunk| {
@@ -371,8 +370,9 @@ pub fn find(workspace: &dyn Workspace, args: &SearchArgs) -> Result<Found, ToolE
             continue;
         };
         let path = walked(file);
+        // Whole-text `.` skips lone carriage returns that a line match accepts.
         if let Some(whole) = &whole
-            && !lone_cr(&text)
+            && !has_lone_cr(text.as_bytes())
             && !whole.is_match(&text)
         {
             continue;
@@ -385,7 +385,7 @@ pub fn find(workspace: &dyn Workspace, args: &SearchArgs) -> Result<Found, ToolE
         if lines.peek().is_none() {
             continue;
         }
-        found.files.push(FileRead::new(
+        let read = found.files.push_mut(FileRead::new(
             workspace.canonical(path).to_string_lossy(),
             content_hash(text.as_bytes()),
         ));
@@ -399,16 +399,10 @@ pub fn find(workspace: &dyn Workspace, args: &SearchArgs) -> Result<Found, ToolE
         }
         // Only a file's first hit cut before its match gives the command,
         // which the others follow with their own line and bytes.
-        let mut command_shown = false;
+        let mut command = Some(read.path.as_str());
         for (number, line, span) in lines {
             let cut = excerpt(line, Some(span), MAX_LINE);
-            let shown = cut.hidden().and_then(|_| {
-                if command_shown {
-                    return None;
-                }
-                command_shown = true;
-                found.files.last().and_then(|read| shell_path(&read.path))
-            });
+            let shown = cut.hidden().and_then(|_| shell_path(command.take()?));
             let source = shown.as_deref().map(|path| Source {
                 path,
                 line: number + 1,
@@ -443,13 +437,6 @@ fn whole_text(pattern: &str) -> Option<Regex> {
         .crlf(true)
         .build()
         .ok()
-}
-
-/// Whether `text` has a `\r` that does not end a line: [`whole_text`]'s
-/// `.` does not match it, though a line's does.
-fn lone_cr(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    memchr::memchr_iter(b'\r', bytes).any(|at| bytes.get(at + 1) != Some(&b'\n'))
 }
 
 impl Unread {

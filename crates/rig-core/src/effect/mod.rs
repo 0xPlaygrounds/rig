@@ -144,9 +144,15 @@ impl fmt::Display for HandlerKey {
     }
 }
 
-impl<T: Into<Arc<str>>> From<T> for HandlerKey {
-    fn from(key: T) -> Self {
-        Self::new(key)
+impl From<&str> for HandlerKey {
+    fn from(key: &str) -> Self {
+        Self(Arc::from(key))
+    }
+}
+
+impl From<String> for HandlerKey {
+    fn from(key: String) -> Self {
+        Self(Arc::from(key))
     }
 }
 

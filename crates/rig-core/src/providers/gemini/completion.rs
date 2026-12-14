@@ -32,9 +32,9 @@ use base64::prelude::BASE64_STANDARD;
 use serde_json::{Map, Value, json};
 
 pub use super::cached_content::with_cached_content;
+use super::options::Api;
 #[doc(hidden)]
 pub use super::options::Route;
-use super::options::generate_content_options;
 use crate::completion::options::{BaseInput, FinalBody, RawAt, Rewrite, request_params};
 use crate::completion::{Accepts, CompletionRequest, Media, Place, Replay, ReplayTarget};
 use crate::error::{EncodeError, ProviderError};
@@ -192,22 +192,28 @@ impl Wire for GenerateContent {
                 }
             },
         )?;
-        // `alt=sse` is what makes the streamed reply an event stream rather
-        // than a JSON array of the same chunks.
-        let (verb, framing) = match mode {
-            Mode::Unary => ("generateContent", Framing::Whole),
-            Mode::Streaming => ("streamGenerateContent?alt=sse", Framing::Sse),
-        };
-        let request = self
-            .provider
-            .post_json(&format!("/v1beta/models/{model}:{verb}"), body.into_body())?;
-        // Gemini supplies no transport request-id response header.
-        Ok(Encoded::new(request, framing))
+        generate_content(&self.provider, model, mode, body.into_body())
     }
 
     fn decoder(&self) -> Self::Decoder {
         super::streaming::GenerateContentDecoder::default()
     }
+}
+
+/// The REST endpoint and framing for completion, image generation and transcription.
+pub(super) fn generate_content(
+    provider: &super::GeminiConfig,
+    model: &str,
+    mode: Mode,
+    body: crate::wire::Body,
+) -> Result<Encoded, EncodeError> {
+    // Without `alt=sse` a streamed reply is a JSON array of chunks.
+    let (verb, framing) = match mode {
+        Mode::Unary => ("generateContent", Framing::Whole),
+        Mode::Streaming => ("streamGenerateContent?alt=sse", Framing::Sse),
+    };
+    let request = provider.post_json(&format!("/v1beta/models/{model}:{verb}"), body)?;
+    Ok(Encoded::new(request, framing))
 }
 
 impl GenerateContentWire for GenerateContent {
@@ -348,7 +354,7 @@ impl<W: GenerateContentWire> ReplayTarget for W {
         fields: crate::completion::options::OptionFields<'_>,
     ) -> crate::completion::options::OptionMap {
         let model = request.model.as_deref().unwrap_or(self.wire_model());
-        generate_content_options(self.wire_facts(), model, W::ROUTE, fields)
+        Api::GenerateContent(W::ROUTE).options(self.wire_facts(), model, fields)
     }
 }
 

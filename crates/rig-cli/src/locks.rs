@@ -145,10 +145,14 @@ pub fn say_waiting(home: &Home) {
 /// it now.
 pub fn try_build_lock(home: &Home) -> Result<Option<File>, Box<dyn Error>> {
     let file = lock_file(&home.build_lock(), true)?;
+    Ok(try_take(&file)?.then_some(file))
+}
+
+fn try_take(file: &File) -> std::io::Result<bool> {
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(failure)) => Err(failure.into()),
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(failure)) => Err(failure),
     }
 }
 
@@ -156,20 +160,15 @@ pub fn try_build_lock(home: &Home) -> Result<Option<File>, Box<dyn Error>> {
 /// `quiet`, calls `say`.
 fn take(lock: &File, quiet: Duration, say: impl FnOnce()) -> Result<(), Box<dyn Error>> {
     let deadline = Instant::now() + quiet;
-    loop {
-        match lock.try_lock() {
-            Ok(()) => return Ok(()),
-            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                std::thread::sleep(LOCK_POLL);
-            }
-            Err(TryLockError::WouldBlock) => {
-                say();
-                lock.lock()?;
-                return Ok(());
-            }
-            Err(TryLockError::Error(failure)) => return Err(failure.into()),
+    while !try_take(lock)? {
+        if Instant::now() >= deadline {
+            say();
+            lock.lock()?;
+            break;
         }
+        std::thread::sleep(LOCK_POLL);
     }
+    Ok(())
 }
 
 #[cfg(test)]

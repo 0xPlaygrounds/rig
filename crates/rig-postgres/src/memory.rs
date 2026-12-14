@@ -24,7 +24,7 @@
 use std::io;
 
 use rig_memory::{AsyncStore, LogWriteError, check_log_name, check_name};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction, postgres::PgArguments, query::Query};
 
 /// A log's head (its length) and its appends. A log is the bytes of its
 /// chunks in `start` order; an append inserts one chunk, so it writes only
@@ -144,11 +144,7 @@ impl PostgresSessionStore {
                 ));
             }
         };
-        let mut tx = self
-            .pool
-            .begin_with(BEGIN)
-            .await
-            .map_err(io::Error::other)?;
+        let mut tx = self.begin_write().await?;
         for delete in [
             "DELETE FROM rig_memory_logs WHERE starts_with(name, $1)",
             "DELETE FROM rig_memory_log_chunks WHERE starts_with(name, $1)",
@@ -160,6 +156,24 @@ impl PostgresSessionStore {
                 .await
                 .map_err(io::Error::other)?;
         }
+        tx.commit().await.map_err(io::Error::other)
+    }
+
+    async fn begin_write(&self) -> io::Result<Transaction<'static, Postgres>> {
+        self.pool.begin_with(BEGIN).await.map_err(io::Error::other)
+    }
+
+    async fn mutate_file<'a>(
+        &self,
+        name: &str,
+        query: impl FnOnce(String) -> Query<'a, Postgres, PgArguments>,
+    ) -> io::Result<()> {
+        check_name(name)?;
+        let mut tx = self.begin_write().await?;
+        query(self.key(name))
+            .execute(&mut *tx)
+            .await
+            .map_err(io::Error::other)?;
         tx.commit().await.map_err(io::Error::other)
     }
 
@@ -206,11 +220,7 @@ impl PostgresSessionStore {
         ) else {
             return Err(LogWriteError::Changed);
         };
-        let mut tx = self
-            .pool
-            .begin_with(BEGIN)
-            .await
-            .map_err(io::Error::other)?;
+        let mut tx = self.begin_write().await?;
         // A log not there yet is started by an insert that a racing one
         // turns into the conditional update, so one of them wins either way.
         let head = if held == 0 {
@@ -314,69 +324,43 @@ impl AsyncStore for PostgresSessionStore {
 
     async fn read_file_async(&self, name: &str) -> io::Result<Vec<u8>> {
         check_name(name)?;
-        let name = self.key(name);
-        let file: Option<(Vec<u8>,)> =
-            sqlx::query_as("SELECT bytes FROM rig_memory_files WHERE name = $1")
-                .bind(&name)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(io::Error::other)?;
-        file.map(|(bytes,)| bytes)
+        sqlx::query_scalar("SELECT bytes FROM rig_memory_files WHERE name = $1")
+            .bind(self.key(name))
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(io::Error::other)?
             .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
     async fn write_file_async(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        check_name(name)?;
-        let name = self.key(name);
-        let mut tx = self
-            .pool
-            .begin_with(BEGIN)
-            .await
-            .map_err(io::Error::other)?;
-        sqlx::query(
-            "INSERT INTO rig_memory_files (name, bytes) VALUES ($1, $2)
-             ON CONFLICT (name) DO UPDATE SET bytes = EXCLUDED.bytes",
-        )
-        .bind(&name)
-        .bind(bytes)
-        .execute(&mut *tx)
+        self.mutate_file(name, |key| {
+            sqlx::query(
+                "INSERT INTO rig_memory_files (name, bytes) VALUES ($1, $2)
+                 ON CONFLICT (name) DO UPDATE SET bytes = EXCLUDED.bytes",
+            )
+            .bind(key)
+            .bind(bytes)
+        })
         .await
-        .map_err(io::Error::other)?;
-        tx.commit().await.map_err(io::Error::other)
     }
 
     async fn append_file_async(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        check_name(name)?;
-        let mut tx = self
-            .pool
-            .begin_with(BEGIN)
-            .await
-            .map_err(io::Error::other)?;
-        sqlx::query(
-            "INSERT INTO rig_memory_files (name, bytes) VALUES ($1, $2)
-             ON CONFLICT (name) DO UPDATE SET bytes = rig_memory_files.bytes || EXCLUDED.bytes",
-        )
-        .bind(self.key(name))
-        .bind(bytes)
-        .execute(&mut *tx)
+        self.mutate_file(name, |key| {
+            sqlx::query(
+                "INSERT INTO rig_memory_files (name, bytes) VALUES ($1, $2)
+                 ON CONFLICT (name) DO UPDATE SET bytes = rig_memory_files.bytes || EXCLUDED.bytes",
+            )
+            .bind(key)
+            .bind(bytes)
+        })
         .await
-        .map_err(io::Error::other)?;
-        tx.commit().await.map_err(io::Error::other)
     }
 
     async fn remove_file_async(&self, name: &str) -> io::Result<()> {
-        check_name(name)?;
-        let mut tx = self
-            .pool
-            .begin_with(BEGIN)
-            .await
-            .map_err(io::Error::other)?;
-        sqlx::query("DELETE FROM rig_memory_files WHERE name = $1")
-            .bind(self.key(name))
-            .execute(&mut *tx)
-            .await
-            .map_err(io::Error::other)?;
-        tx.commit().await.map_err(io::Error::other)
+        self.mutate_file(name, |key| {
+            sqlx::query("DELETE FROM rig_memory_files WHERE name = $1").bind(key)
+        })
+        .await
     }
 }
 

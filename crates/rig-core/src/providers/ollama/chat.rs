@@ -25,8 +25,8 @@ use crate::message::{
     ToolResultContent, UserContent,
 };
 use crate::operation::Completion;
-use crate::providers::internal::chat;
 use crate::providers::internal::wire_ids::WireIds;
+use crate::providers::internal::{chat, set_fields};
 use crate::wire::{Capabilities, Descriptor, Encoded, Framing, Mode, Wire};
 
 use super::streaming::ChatDecoder;
@@ -137,13 +137,10 @@ impl Chat {
             tracing::warn!("Ollama has no tool choice; `tool_choice` is ignored");
         }
 
-        let mut options = Map::new();
-        if let Some(temperature) = request.temperature {
-            options.insert("temperature".to_owned(), Value::from(temperature));
-        }
-        if let Some(max_tokens) = request.max_tokens {
-            options.insert("num_predict".to_owned(), Value::from(max_tokens));
-        }
+        let options = set_fields([
+            ("temperature", request.temperature.map(Value::from)),
+            ("num_predict", request.max_tokens.map(Value::from)),
+        ]);
 
         // Defer the schema until a tool result exists: a constrained reply
         // cannot call a tool.
@@ -156,7 +153,7 @@ impl Chat {
             .filter(|_| tools.is_empty() || answered)
             .map(|schema| schema.to_value());
 
-        Ok(crate::providers::internal::set_fields([
+        Ok(set_fields([
             ("model", Some(Value::String(model))),
             ("messages", Some(Value::Array(messages))),
             ("tools", (!tools.is_empty()).then_some(Value::Array(tools))),
@@ -199,17 +196,18 @@ impl Chat {
         if text.is_empty() && thinking.is_empty() && calls.is_empty() {
             return None;
         }
-        let mut message = Map::from_iter([
-            ("role".to_owned(), Value::from("assistant")),
-            ("content".to_owned(), Value::String(text)),
-        ]);
-        if !thinking.is_empty() {
-            message.insert("thinking".to_owned(), Value::String(thinking.join("\n")));
-        }
-        if !calls.is_empty() {
-            message.insert("tool_calls".to_owned(), Value::Array(calls));
-        }
-        Some(Value::Object(message))
+        Some(Value::Object(set_fields([
+            ("role", Some(Value::from("assistant"))),
+            ("content", Some(Value::String(text))),
+            (
+                "thinking",
+                (!thinking.is_empty()).then(|| Value::String(thinking.join("\n"))),
+            ),
+            (
+                "tool_calls",
+                (!calls.is_empty()).then_some(Value::Array(calls)),
+            ),
+        ])))
     }
 }
 
@@ -233,7 +231,7 @@ fn user_message(parts: &[UserContent]) -> Result<Value, EncodeError> {
             UserContent::ToolResult(_) => return Err(unsendable("a tool result as user content")),
         }
     }
-    Ok(Value::Object(crate::providers::internal::set_fields([
+    Ok(Value::Object(set_fields([
         ("role", Some(Value::from("user"))),
         ("content", Some(Value::String(texts.join("\n")))),
         (

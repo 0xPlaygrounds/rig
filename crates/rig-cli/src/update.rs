@@ -81,19 +81,15 @@ fn install_root(launcher: &Path) -> Result<PathBuf, Box<dyn Error>> {
 /// for crates.io in `root`, which the launcher's own `bin` directory is
 /// in, not in the directory rig was started in.
 pub fn install_command(launch: &Launch, source: &RigSource, root: &Path) -> Command {
-    let mut command = match source {
-        RigSource::Registry => {
-            let mut command = launch.build_child(Purpose::Install(root));
-            command.args(["install", "--force", "--locked", PACKAGE]);
-            command
-        }
-        RigSource::Local(checkout) => {
-            let mut command = launch.build_child(Purpose::Install(checkout));
-            command
-                .args(["install", "--force", "--locked", "--path"])
-                .arg(checkout);
-            command
-        }
+    let checkout = match source {
+        RigSource::Registry => None,
+        RigSource::Local(path) => Some(path.as_path()),
+    };
+    let mut command = launch.build_child(Purpose::Install(checkout.unwrap_or(root)));
+    command.args(["install", "--force", "--locked"]);
+    match checkout {
+        Some(path) => command.arg("--path").arg(path),
+        None => command.arg(PACKAGE),
     };
     command.arg("--root").arg(root);
     command
@@ -106,21 +102,23 @@ pub fn install_command(launch: &Launch, source: &RigSource, root: &Path) -> Comm
 fn install_and_build(launch: &Launch, mut install: Command) -> ExitCode {
     let shown = shell_words(&install);
     eprintln!("{UPDATE_SAYS}running {shown}");
+    let failed = |message: std::fmt::Arguments<'_>| {
+        eprintln!("{UPDATE_SAYS}{message}");
+        ExitCode::FAILURE
+    };
     match install.status() {
         Ok(status) if status.success() => {}
         Ok(status) => {
-            eprintln!(
-                "{UPDATE_SAYS}`{shown}` failed ({status}); this rig is unchanged. Fix what \
+            return failed(format_args!(
+                "`{shown}` failed ({status}); this rig is unchanged. Fix what \
                  cargo says above and run `rig update` again."
-            );
-            return ExitCode::FAILURE;
+            ));
         }
         Err(failure) => {
-            eprintln!(
-                "{UPDATE_SAYS}could not run cargo: {failure}; this rig is unchanged. Put \
+            return failed(format_args!(
+                "could not run cargo: {failure}; this rig is unchanged. Put \
                  cargo on PATH and run `rig update` again."
-            );
-            return ExitCode::FAILURE;
+            ));
         }
     }
     eprintln!(
@@ -132,20 +130,14 @@ fn install_and_build(launch: &Launch, mut install: Command) -> ExitCode {
             eprintln!("{UPDATE_SAYS}done.");
             ExitCode::SUCCESS
         }
-        Ok(status) => {
-            eprintln!(
-                "{UPDATE_SAYS}rig is updated, but building the agent failed ({status}); \
+        Ok(status) => failed(format_args!(
+            "rig is updated, but building the agent failed ({status}); \
                  `rig build` tries again, and the next start or /reload runs the new rig."
-            );
-            ExitCode::FAILURE
-        }
-        Err(failure) => {
-            eprintln!(
-                "{UPDATE_SAYS}rig is updated, but could not run `rig build`: {failure}; the \
+        )),
+        Err(failure) => failed(format_args!(
+            "rig is updated, but could not run `rig build`: {failure}; the \
                  next start or /reload runs the new rig."
-            );
-            ExitCode::FAILURE
-        }
+        )),
     }
 }
 

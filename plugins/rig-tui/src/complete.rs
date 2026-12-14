@@ -11,6 +11,7 @@ use bevy_log::warn;
 use bevy_tasks::{IoTaskPool, TaskPool};
 
 use super::editor::{Editor, MainEditor};
+use super::keys::InputAction;
 use super::view::TuiView;
 use rig_ecs::commands::SlashCommand;
 use rig_ecs::tasks::{Running, Wake};
@@ -185,7 +186,7 @@ impl Completion {
     /// marker, the item, and a space unless it is a directory. A path is
     /// written as a [`Reference`] reads it back, a directory's left open
     /// for the path below it.
-    pub(crate) fn chosen(&self) -> Option<String> {
+    fn chosen(&self) -> Option<String> {
         let item = self.items.get(self.selected)?;
         if self.kind == CompletionKind::Path {
             let reference = Reference::format(&item.text);
@@ -202,7 +203,7 @@ impl Completion {
     /// Whether the token already is the selected item exactly, so Enter
     /// sends rather than completes: for a path, as its [`Reference`]
     /// writes it.
-    pub(crate) fn is_exact(&self) -> bool {
+    fn is_exact(&self) -> bool {
         let Some(item) = self.items.get(self.selected) else {
             return false;
         };
@@ -214,11 +215,8 @@ impl Completion {
         }
     }
 
-    pub(crate) fn select(&mut self, step: isize) {
-        let count = self.items.len();
-        if count > 0 {
-            self.selected = self.selected.saturating_add_signed(step).min(count - 1);
-        }
+    fn applies(&self, input: &Editor) -> bool {
+        self.listed_for.0 == input.text() && self.listed_for.1 == input.cursor()
     }
 }
 
@@ -252,28 +250,39 @@ impl CompletionState {
         }
     }
 
-    pub(crate) fn open_mut(&mut self) -> Option<&mut Completion> {
-        match self {
-            Self::Open(c) => Some(c),
-            Self::Idle | Self::DismissedAt(_) | Self::AfterPaste(_) => None,
-        }
-    }
-
     /// The open list, while `input` is still as it was listed for: text
     /// typed or a cursor moved since leaves it for another input, which no
     /// key acts on.
     pub(crate) fn open_for(&self, input: &Editor) -> Option<&Completion> {
-        self.open().filter(|open| {
-            let (text, cursor) = &open.listed_for;
-            text == input.text() && *cursor == input.cursor()
-        })
+        self.open().filter(|open| open.applies(input))
     }
 
-    /// Takes the open list out, while [`open_for`](Self::open_for) gives
-    /// it for `input`.
-    pub(crate) fn take_open_for(&mut self, input: &Editor) -> Option<Completion> {
-        self.open_for(input)?;
-        self.take_open()
+    /// Handles the main editor's action before it reaches a question or
+    /// the editor itself. Enter on an exact match passes through.
+    pub(crate) fn handle(&mut self, action: InputAction, input: &mut Editor) -> bool {
+        let Self::Open(list) = self else {
+            return false;
+        };
+        if !list.applies(input) {
+            return false;
+        }
+        match action {
+            InputAction::Up | InputAction::Down => {
+                let step = if action == InputAction::Up { -1 } else { 1 };
+                let last = list.items.len().saturating_sub(1);
+                list.selected = list.selected.saturating_add_signed(step).min(last);
+            }
+            InputAction::Stop => *self = Self::DismissedAt(list.start),
+            InputAction::Send if list.is_exact() => return false,
+            InputAction::Tab | InputAction::Send => {
+                if let Some(text) = list.chosen() {
+                    input.replace_before_cursor(list.start, &text);
+                }
+                *self = Self::Idle;
+            }
+            _ => return false,
+        }
+        true
     }
 
     pub(crate) fn take_open(&mut self) -> Option<Completion> {

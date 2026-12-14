@@ -117,25 +117,17 @@ impl ProjectedIndex for QdrantVectorStore {
         &self,
         req: VectorSearchRequest<Self::Filter>,
     ) -> Result<Vec<P>, VectorStoreError> {
-        let query = match self.query_params.query {
-            Some(ref q) => q.clone(),
-            None => Query::new_nearest(req.embed_f32(&self.model).await?),
-        };
-
-        let filter = req
+        let mut params = self.query_params.clone();
+        if params.query.is_none() {
+            params.query = Some(Query::new_nearest(req.embed_f32(&self.model).await?));
+        }
+        params.limit = Some(req.samples());
+        params.score_threshold = req.threshold().map(|x| x as f32);
+        params.filter = req
             .filter()
-            .cloned()
-            .map(QdrantFilter::interpret)
+            .map(QdrantFilter::compile)
             .transpose()?
             .flatten();
-
-        let mut params = QueryPoints {
-            query: Some(query),
-            limit: Some(req.samples()),
-            score_threshold: req.threshold().map(|x| x as f32),
-            filter,
-            ..self.query_params.clone()
-        };
 
         if !P::WITH_DOCUMENT {
             params.with_payload = None;

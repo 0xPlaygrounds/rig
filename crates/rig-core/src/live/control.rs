@@ -550,50 +550,24 @@ impl TryFrom<String> for LanguageTag {
 /// - Returns an empty `Vec` when `text` is empty or `max_bytes == 0`.
 #[must_use]
 pub fn split_at_lines(text: &str, max_bytes: usize) -> Vec<String> {
-    if text.is_empty() || max_bytes == 0 {
+    if max_bytes == 0 {
         return Vec::new();
     }
     let mut parts = Vec::new();
-    let mut current = String::new();
-
-    for line in text.split_inclusive('\n') {
-        if !current.is_empty() && current.len().saturating_add(line.len()) > max_bytes {
-            parts.push(std::mem::take(&mut current));
-        }
-        if line.len() <= max_bytes {
-            current.push_str(line);
-        } else {
-            if !current.is_empty() {
-                parts.push(std::mem::take(&mut current));
-            }
-            let mut rest = line;
-            while !rest.is_empty() {
-                if rest.len() <= max_bytes {
-                    current.push_str(rest);
-                    break;
-                }
-                let mut cut = 0usize;
-                for (idx, ch) in rest.char_indices() {
-                    let end = idx.saturating_add(ch.len_utf8());
-                    if end > max_bytes {
-                        if cut == 0 {
-                            cut = end;
-                        }
-                        break;
-                    }
-                    cut = end;
-                }
-                if let Some((head, tail)) = rest.split_at_checked(cut) {
-                    parts.push(head.to_owned());
-                    rest = tail;
-                } else {
-                    break;
-                }
-            }
-        }
+    let mut rest = text;
+    while rest.len() > max_bytes {
+        // A single wide character must still advance the cursor.
+        let limit = rest
+            .floor_char_boundary(max_bytes)
+            .max(rest.ceil_char_boundary(1));
+        let (prefix, _) = rest.split_at(limit);
+        let cut = prefix.rfind('\n').map_or(limit, |newline| newline + 1);
+        let (head, tail) = rest.split_at(cut);
+        parts.push(head.to_owned());
+        rest = tail;
     }
-    if !current.is_empty() {
-        parts.push(current);
+    if !rest.is_empty() {
+        parts.push(rest.to_owned());
     }
     parts
 }

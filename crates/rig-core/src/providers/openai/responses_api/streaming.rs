@@ -38,15 +38,7 @@ fn is_known_responses_event_type(kind: &str) -> bool {
     };
     match event.split_once('.') {
         Some(("output_item" | "content_part" | "reasoning_summary_part", "added" | "done")) => true,
-        Some((field, "delta" | "done")) => matches!(
-            field,
-            "output_text"
-                | "refusal"
-                | "function_call_arguments"
-                | "custom_tool_call_input"
-                | "reasoning_summary_text"
-                | "reasoning_text"
-        ),
+        Some((field, "delta" | "done")) => delta_field(field).is_some(),
         _ => false,
     }
 }
@@ -204,6 +196,15 @@ impl Kind {
     }
 }
 
+/// A streamed slot's relation to the terminal output.
+#[derive(Clone, Copy, PartialEq)]
+enum Position {
+    Unindexed,
+    Aligned,
+    Shifted,
+    Taken,
+}
+
 /// One output item of the reply, as the decoder saw it.
 struct Slot {
     /// The writer index its block opened at.
@@ -212,19 +213,48 @@ struct Slot {
     /// The item id it states.
     id: Option<String>,
     open: bool,
-    /// A terminal output can restate a slot only once.
-    taken: bool,
-    /// Unescaped text, arguments or custom input, by item kind.
+    /// Exactly what was sent, including JSON escaping for custom calls.
     streamed: String,
-    /// A new reasoning part starts a paragraph. A second field restating
-    /// the same reasoning is not appended.
-    field: Option<&'static str>,
-    part: u64,
+    /// Only the first reasoning channel contributes text. Its part
+    /// boundaries separate paragraphs.
+    reasoning: Option<(ReasoningField, u64)>,
     custom: bool,
     /// Whether the call's id was stated.
     named: bool,
     /// Whether the call's tool name was stated.
     titled: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ReasoningField {
+    Summary,
+    Raw,
+}
+
+/// A refusal contributes to the assistant message, not a separate block.
+fn delta_field(field: &str) -> Option<(Kind, Option<ReasoningField>)> {
+    Some(match field {
+        "output_text" | "refusal" => (Kind::Message, None),
+        "reasoning_summary_text" => (Kind::Reasoning, Some(ReasoningField::Summary)),
+        "reasoning_text" => (Kind::Reasoning, Some(ReasoningField::Raw)),
+        "function_call_arguments" | "custom_tool_call_input" => (Kind::Call, None),
+        _ => return None,
+    })
+}
+
+impl Slot {
+    /// A final item either extends the streamed prefix or replaces it silently.
+    fn suffix<'a>(
+        &self,
+        stated: &'a str,
+        out: &mut Out<'_, Completion>,
+    ) -> Result<&'a str, ProviderError> {
+        if let Some(rest) = stated.strip_prefix(self.streamed.as_str()) {
+            return Ok(rest);
+        }
+        out.restate(self.at, stated)?;
+        Ok("")
+    }
 }
 
 /// The item types the client executes, which nothing in rig answers: they
@@ -243,7 +273,7 @@ fn item_id(item: &Value) -> Option<&str> {
 
 /// The text a done item states: a message's parts joined, refusals
 /// included; reasoning's summary, or its raw content when it has none.
-fn text_of(item: &Value) -> String {
+fn text_of(item: &Value, kind: Kind) -> String {
     let texts = |key: &str| -> Vec<&str> {
         match item.get(key) {
             Some(Value::String(text)) => vec![text.as_str()],
@@ -258,7 +288,7 @@ fn text_of(item: &Value) -> String {
                 .collect(),
         }
     };
-    match Kind::of(item) {
+    match kind {
         Kind::Message => texts("content").concat(),
         Kind::Reasoning => Some(texts("summary"))
             .filter(|summary| !summary.is_empty())
@@ -278,9 +308,7 @@ fn stating(mut item: Value, kind: Kind, text: &str) -> Value {
         ),
         _ => ("summary", json!({"type": "summary_text", "text": text})),
     };
-    if let Some(fields) = item.as_object_mut() {
-        fields.insert(key.to_owned(), json!([part]));
-    }
+    super::set(&mut item, key, Value::Array(vec![part]));
     item
 }
 
@@ -424,10 +452,9 @@ impl ResponsesDecoder {
     /// one the stream is on, when the frame names no index or that item
     /// was opened by a frame that named none (an envelope-less delta, then
     /// its envelope-full done item). `None` for an item no slot holds yet.
-    fn addressed(&self, frame: &Value, kind: Kind) -> Result<Option<usize>, ProviderError> {
-        let index = output_index(frame)?;
+    fn addressed(&self, frame: &Value, index: Option<usize>, kind: Kind) -> Option<usize> {
         if let Some(slot) = index.and_then(|index| self.indexed.get(&index)) {
-            return Ok(Some(*slot));
+            return Some(*slot);
         }
         let id = frame
             .at("/item/id")
@@ -438,15 +465,13 @@ impl ResponsesDecoder {
                 .iter()
                 .rposition(|slot| slot.id.as_deref() == Some(id))
         }) {
-            return Ok(Some(slot));
+            return Some(slot);
         }
-        Ok(self.slots.len().checked_sub(1).filter(|current| {
-            (index.is_none() || !self.indexed.values().any(|slot| slot == current))
-                && self
-                    .slots
-                    .get(*current)
-                    .is_some_and(|slot| slot.open && slot.kind == kind)
-        }))
+        let (current, slot) = self.slots.iter().enumerate().next_back()?;
+        (slot.open
+            && slot.kind == kind
+            && (index.is_none() || !self.indexed.values().any(|&at| at == current)))
+        .then_some(current)
     }
 
     /// Open the block of `item` as a new slot at output `index`, closing what
@@ -454,6 +479,7 @@ impl ResponsesDecoder {
     fn added(
         &mut self,
         index: Option<usize>,
+        kind: Kind,
         item: &Value,
         out: &mut Out<'_, Completion>,
     ) -> Result<usize, ProviderError> {
@@ -464,7 +490,6 @@ impl ResponsesDecoder {
             Some(index) if !self.slots.iter().any(|slot| slot.at == index) => index,
             _ => out.fresh_index(),
         };
-        let kind = Kind::of(item);
         let custom = item.str("type") == Some("custom_tool_call");
         match kind {
             Kind::Message => out.open(at, Block::Text, Value::Null)?,
@@ -485,30 +510,24 @@ impl ResponsesDecoder {
                 out.open(at, Block::Opaque { replay }, item.clone())?;
             }
         }
-        self.slots.push(Slot {
+        let slot = self.slots.len();
+        let draft = self.slots.push_mut(Slot {
             at,
             kind,
             id: item_id(item).map(str::to_owned),
             open: true,
-            taken: false,
             streamed: String::new(),
-            field: None,
-            part: 0,
+            reasoning: None,
             custom,
             named: item.str("call_id").is_some_and(|id| !id.is_empty()),
             titled: item.str("name").is_some_and(|name| !name.is_empty()),
         });
-        let slot = self.slots.len() - 1;
         if let Some(index) = index {
             self.indexed.insert(index, slot);
         }
-        if let Some(call) = self
-            .slots
-            .get_mut(slot)
-            .filter(|slot| slot.kind == Kind::Call)
-        {
+        if kind == Kind::Call {
             let arguments = item.str(if custom { "input" } else { "arguments" });
-            send(call, arguments.unwrap_or_default(), out)?;
+            send(draft, arguments.unwrap_or_default(), out)?;
         }
         Ok(slot)
     }
@@ -536,78 +555,69 @@ impl ResponsesDecoder {
         complete: bool,
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
-        std::mem::take(&mut self.held)
-            .into_iter()
-            .try_for_each(|at| {
-                if complete {
-                    out.finish(at)
-                } else {
-                    out.close(at)
-                }
-            })
+        for at in self.held.drain(..) {
+            if complete {
+                out.finish(at)?;
+            } else {
+                out.close(at)?;
+            }
+        }
+        Ok(())
     }
 
-    /// Append a text delta of `field` to the item `frame` addresses,
-    /// opening a block for an item the stream never announced.
-    fn text(
+    /// Only text can start an unannounced block. A closed block already
+    /// stated its contents, even when more deltas arrive.
+    fn delta(
         &mut self,
         frame: &Value,
-        field: &'static str,
-        part: &str,
+        event: &str,
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
+        let Some((kind, reasoning)) = event
+            .strip_prefix("response.")
+            .and_then(|tag| tag.strip_suffix(".delta"))
+            .and_then(delta_field)
+        else {
+            return Ok(());
+        };
         let delta = frame.str("delta").unwrap_or_default();
-        if delta.is_empty() {
+        if delta.is_empty() && kind != Kind::Call {
             return Ok(());
         }
-        let part = frame.u64(part).unwrap_or(0);
-        let kind = match field {
-            "message" => Kind::Message,
-            _ => Kind::Reasoning,
-        };
+        let index = output_index(frame)?;
         let known = self
-            .addressed(frame, kind)?
+            .addressed(frame, index, kind)
             .filter(|at| self.slots.get(*at).is_some_and(|slot| slot.kind == kind));
         let slot = match known {
             Some(at) => at,
-            None => self.added(
-                output_index(frame)?,
-                &json!({"type": if kind == Kind::Message { "message" } else { "reasoning" }}),
-                out,
-            )?,
+            None if kind == Kind::Call => return Ok(()),
+            None => self.added(index, kind, &Value::Null, out)?,
         };
-        // A closed item already stated its text.
         let Some(draft) = self.slots.get_mut(slot).filter(|slot| slot.open) else {
             return Ok(());
         };
-        if draft.field.is_some_and(|known| known != field) {
-            return Ok(());
+        if kind == Kind::Call {
+            return send(draft, delta, out);
         }
-        if draft.part != part && kind != Kind::Message && !draft.streamed.is_empty() {
-            draft.streamed.push_str("\n\n");
-            out.push(draft.at, "\n\n")?;
+        if let Some(field) = reasoning {
+            let key = match field {
+                ReasoningField::Summary => "summary_index",
+                ReasoningField::Raw => "content_index",
+            };
+            let part = frame.u64(key).unwrap_or_default();
+            if let Some((known, previous)) = draft.reasoning {
+                if known != field {
+                    return Ok(());
+                }
+                if previous != part {
+                    draft.streamed.push_str("\n\n");
+                    out.push(draft.at, "\n\n")?;
+                }
+            }
+            draft.reasoning = Some((field, part));
         }
-        draft.field = Some(field);
-        draft.part = part;
         draft.streamed.push_str(delta);
         out.push(draft.at, delta)
-    }
-
-    /// Append an argument delta to the call `frame` addresses and write
-    /// it to the call, which streams it.
-    fn arguments(
-        &mut self,
-        frame: &Value,
-        out: &mut Out<'_, Completion>,
-    ) -> Result<(), ProviderError> {
-        let slot = self.addressed(frame, Kind::Call)?;
-        if let Some(call) = slot
-            .and_then(|slot| self.slots.get_mut(slot))
-            .filter(|slot| slot.open && slot.kind == Kind::Call)
-        {
-            send(call, frame.str("delta").unwrap_or_default(), out)?;
-        }
-        Ok(())
     }
 
     /// The item at `slot` is done: it merges into what streamed and becomes
@@ -616,7 +626,7 @@ impl ResponsesDecoder {
     fn done(
         &mut self,
         slot: usize,
-        item: Value,
+        mut item: Value,
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
         let Some(done) = self.slots.get_mut(slot) else {
@@ -627,7 +637,6 @@ impl ResponsesDecoder {
             done.id = item_id(&item).map(str::to_owned);
         }
         let at = done.at;
-        let mut item = item;
         let mut nameless = false;
         let incomplete = done.kind == Kind::Call && item.str("status") == Some("incomplete");
         match done.kind {
@@ -636,25 +645,27 @@ impl ResponsesDecoder {
                 finish_call(done, &item, out)?;
             }
             Kind::Message | Kind::Reasoning => {
-                let text = text_of(&item);
+                let text = text_of(&item, done.kind);
                 if text.is_empty() {
                     // Raw reasoning text the done item leaves out stays out:
                     // written in as a summary, it would replay one the
                     // provider never produced.
-                    if !done.streamed.is_empty() && done.field != Some("reasoning") {
+                    if !done.streamed.is_empty()
+                        && !matches!(done.reasoning, Some((ReasoningField::Raw, _)))
+                    {
                         item = stating(item, done.kind, &done.streamed);
                     }
-                } else if let Some(rest) = text.strip_prefix(done.streamed.as_str()) {
-                    out.push(at, rest)?;
                 } else {
-                    // The done item states the whole text, as pi takes it.
-                    out.restate(at, &text)?;
+                    let rest = done.suffix(&text, out)?;
+                    out.push(at, rest)?;
                 }
-                let citations = citations_of(&item);
-                if done.kind == Kind::Message && !citations.is_empty() {
-                    // The item restates every annotation, so its list
-                    // replaces any an earlier snapshot gave.
-                    out.set_citations(at, citations);
+                if done.kind == Kind::Message {
+                    let citations = citations_of(&item);
+                    if !citations.is_empty() {
+                        // The item restates every annotation, so its list
+                        // replaces any an earlier snapshot gave.
+                        out.set_citations(at, citations);
+                    }
                 }
             }
             Kind::Opaque => {}
@@ -681,92 +692,66 @@ impl ResponsesDecoder {
     /// Write one output-item event into the reply.
     fn item_event(
         &mut self,
-        kind: &str,
+        added: bool,
         mut frame: Value,
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
-        match kind {
-            "response.output_item.added" | "response.output_item.done" => {
-                let Some(item) = frame.get("item").filter(|item| item.is_object()) else {
-                    return Ok(());
-                };
-                let index = output_index(&frame)?;
-                if kind == "response.output_item.added" {
-                    return self.added(index, item, out).map(|_| ());
-                }
-                let kind = Kind::of(item);
-                let id = item_id(item);
-                // A named index takes precedence over a conflicting item id.
-                let known = self.addressed(&frame, kind)?.and_then(|at| {
-                    let slot = self.slots.get(at)?;
-                    let same = id.zip(slot.id.as_deref()).map(|(id, known)| id == known);
-                    let restates =
-                        slot.open && slot.kind == kind && (index.is_some() || same != Some(false));
-                    Some((at, restates, same == Some(true)))
-                });
-                let slot = match known {
-                    Some((slot, true, _)) => slot,
-                    // The item this one restates is already done.
-                    Some((_, false, true)) => return Ok(()),
-                    _ => self.added(index, item, out)?,
-                };
-                let item = frame.get_mut("item").map(Value::take).unwrap_or_default();
-                self.done(slot, item, out)
-            }
-            // A refusal is the assistant's message for that turn.
-            "response.output_text.delta" | "response.refusal.delta" => {
-                self.text(&frame, "message", "content_index", out)
-            }
-            "response.reasoning_summary_text.delta" => {
-                self.text(&frame, "summary", "summary_index", out)
-            }
-            "response.reasoning_text.delta" => self.text(&frame, "reasoning", "content_index", out),
-            "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
-                self.arguments(&frame, out)
-            }
-            _ => Ok(()),
+        let Some(item) = frame.get("item").filter(|item| item.is_object()) else {
+            return Ok(());
+        };
+        let index = output_index(&frame)?;
+        let kind = Kind::of(item);
+        if added {
+            return self.added(index, kind, item, out).map(|_| ());
         }
+        let id = item_id(item);
+        // A named index takes precedence over a conflicting item id.
+        let known = self.addressed(&frame, index, kind).and_then(|at| {
+            let slot = self.slots.get(at)?;
+            let same = id.zip(slot.id.as_deref()).map(|(id, known)| id == known);
+            let restates =
+                slot.open && slot.kind == kind && (index.is_some() || same != Some(false));
+            Some((at, restates, same == Some(true)))
+        });
+        let slot = match known {
+            Some((slot, true, _)) => slot,
+            // The item this one restates is already done.
+            Some((_, false, true)) => return Ok(()),
+            _ => self.added(index, kind, item, out)?,
+        };
+        let item = frame.get_mut("item").map(Value::take).unwrap_or_default();
+        self.done(slot, item, out)
     }
 
-    /// The slot the terminal's item at output `index` restates, among those
-    /// no earlier terminal item took: the one with its id; else the one the
-    /// stream gave that index when it is of the item's kind, whatever id it
-    /// states; else the first of its kind the stream
-    /// gave no index and no other id; else the first of its kind with no
-    /// other id that the stream put at an index the terminal holds no item
-    /// of that kind at, a stream whose indices are shifted against it.
-    fn restated(&self, index: usize, item: &Value, kinds: &[Kind]) -> Option<usize> {
-        let id = item_id(item);
-        let kind = Kind::of(item);
-        let free = |at: &usize| {
-            self.slots
-                .get(*at)
-                .is_some_and(|slot| !slot.taken && slot.kind == kind)
+    /// Prefer an exact id, then the stated index even with a different id.
+    /// Anonymous matches take unindexed slots before shifted ones.
+    fn restated(
+        &self,
+        index: usize,
+        id: Option<&str>,
+        kind: Kind,
+        positions: &mut [Position],
+    ) -> Option<usize> {
+        let free = |&at: &usize| {
+            positions.get(at).is_some_and(|p| *p != Position::Taken)
+                && self.slots.get(at).is_some_and(|slot| slot.kind == kind)
         };
-        let find = |fits: &dyn Fn(usize, &Slot) -> bool| {
+        let find = |fits: &dyn Fn(&Slot, Position) -> bool| {
             self.slots
                 .iter()
+                .zip(positions.iter())
                 .enumerate()
-                .find(|(at, slot)| free(at) && fits(*at, slot))
+                .find(|(at, (slot, p))| free(at) && fits(slot, **p))
                 .map(|(at, _)| at)
         };
-        id.and_then(|id| find(&|_, slot| slot.id.as_deref() == Some(id)))
+        let fallback = |target| find(&|slot, p| p == target && (id.is_none() || slot.id.is_none()));
+        let at = id
+            .and_then(|id| find(&|slot, _| slot.id.as_deref() == Some(id)))
             .or_else(|| self.indexed.get(&index).copied().filter(free))
-            .or_else(|| {
-                find(&|at, slot| {
-                    !self.indexed.values().any(|indexed| *indexed == at)
-                        && (id.is_none() || slot.id.is_none())
-                })
-            })
-            .or_else(|| {
-                find(&|at, slot| {
-                    (id.is_none() || slot.id.is_none())
-                        && self.indexed.iter().any(|(streamed, indexed)| {
-                            *indexed == at
-                                && kinds.get(*streamed).is_none_or(|other| *other != slot.kind)
-                        })
-                })
-            })
+            .or_else(|| fallback(Position::Unindexed))
+            .or_else(|| fallback(Position::Shifted))?;
+        *positions.get_mut(at)? = Position::Taken;
+        Some(at)
     }
 
     /// The terminal response: finish or write each item of its output,
@@ -796,30 +781,35 @@ impl ResponsesDecoder {
                 reasoning,
             )?;
         }
-        // A whole response cannot restate any earlier slot. Only streamed
-        // replies need a lookahead for shifted output indices.
-        let kinds =
-            (!self.slots.is_empty()).then(|| output.iter().map(Kind::of).collect::<Vec<_>>());
+        // Only pre-terminal slots can be restated. Classify each index
+        // once, before consuming the output that tells us which shifted.
+        let mut positions = vec![Position::Unindexed; self.slots.len()];
+        for (&index, &at) in &self.indexed {
+            if let (Some(position), Some(slot)) = (positions.get_mut(at), self.slots.get(at)) {
+                *position = match output.get(index) {
+                    Some(item) if Kind::of(item) == slot.kind => Position::Aligned,
+                    _ => Position::Shifted,
+                };
+            }
+        }
         for (index, item) in output
             .into_iter()
             .enumerate()
             .filter(|(_, item)| item.is_object())
         {
-            let known = kinds
-                .as_ref()
-                .and_then(|kinds| self.restated(index, &item, kinds));
-            let slot = match known {
+            let kind = Kind::of(&item);
+            let slot = match self.restated(index, item_id(&item), kind, &mut positions) {
                 Some(slot) => slot,
                 None => self.added(
                     Some(index).filter(|index| !self.indexed.contains_key(index)),
+                    kind,
                     &item,
                     &mut out,
                 )?,
             };
-            let Some(held) = self.slots.get_mut(slot) else {
+            let Some(held) = self.slots.get(slot) else {
                 continue;
             };
-            held.taken = true;
             if held.open {
                 self.done(slot, item, &mut out)?;
             } else if held.kind == Kind::Reasoning
@@ -841,8 +831,7 @@ impl ResponsesDecoder {
         let open = self.slots.iter().any(|slot| slot.open);
         self.release(!open, &mut out)?;
         // A call never done shows what streamed, in a turn that fails.
-        for slot in &mut self.slots {
-            slot.taken = false;
+        for slot in &self.slots {
             if slot.open && slot.kind == Kind::Call {
                 finish_call(slot, &Value::Null, &mut out)?;
             }
@@ -869,31 +858,16 @@ fn finish_call(
     item: &Value,
     out: &mut Out<'_, Completion>,
 ) -> Result<(), ProviderError> {
-    let custom = |input: &str| json!({"input": input}).to_string();
     let stated = if item.str("type") == Some("custom_tool_call") {
-        item.str("input").map(|input| Cow::Owned(custom(input)))
+        item.str("input")
+            .map(|input| Cow::Owned(json!({"input": input}).to_string()))
     } else {
         item.get("arguments")
             .filter(|value| !value.is_null() && value.as_str() != Some(""))
             .map(crate::json_utils::value_to_json_cow)
     };
     let rest = match stated.as_deref() {
-        Some(arguments) => {
-            let quoted;
-            let sent = if slot.custom && !slot.streamed.is_empty() {
-                quoted = custom(&slot.streamed);
-                quoted.strip_suffix("\"}").unwrap_or(&quoted)
-            } else {
-                &slot.streamed
-            };
-            match arguments.strip_prefix(sent) {
-                Some(rest) => rest,
-                None => {
-                    out.restate(slot.at, arguments)?;
-                    ""
-                }
-            }
-        }
+        Some(arguments) => slot.suffix(arguments, out)?,
         None if !slot.custom => "",
         None if slot.streamed.is_empty() => r#"{"input":""}"#,
         None => "\"}",
@@ -917,17 +891,18 @@ fn send(slot: &mut Slot, delta: &str, out: &mut Out<'_, Completion>) -> Result<(
     if delta.is_empty() {
         return Ok(());
     }
+    let quoted;
     let fragment = if slot.custom {
-        let quoted = serde_json::to_string(delta)?;
+        quoted = serde_json::to_string(delta)?;
         let open = quoted.strip_suffix('"').unwrap_or(&quoted);
-        Cow::Owned(match open.strip_prefix('"') {
-            Some(escaped) if !slot.streamed.is_empty() => escaped.to_owned(),
-            _ => format!("{{\"input\":{open}"),
-        })
+        match open.strip_prefix('"') {
+            Some(escaped) if !slot.streamed.is_empty() => Cow::Borrowed(escaped),
+            _ => Cow::Owned(format!("{{\"input\":{open}")),
+        }
     } else {
         Cow::Borrowed(delta)
     };
-    slot.streamed.push_str(delta);
+    slot.streamed.push_str(&fragment);
     let fragment = CallFragment {
         arguments: Some(&fragment),
         ..CallFragment::default()
@@ -983,8 +958,12 @@ impl Decoder<Completion> for ResponsesDecoder {
                     normalize(kind, &mut response);
                     self.finish(response, out)
                 }
+                "response.output_item.added" | "response.output_item.done" => {
+                    self.item_event(kind == "response.output_item.added", frame, &mut out)?;
+                    Ok(Flow::More)
+                }
                 kind => {
-                    self.item_event(kind, frame, &mut out)?;
+                    self.delta(&frame, kind, &mut out)?;
                     Ok(Flow::More)
                 }
             },

@@ -29,7 +29,7 @@ impl ProviderExtension for MoonshotExt {
 pub struct MoonshotChat(());
 
 impl Supports<MoonshotChat> for MoonshotExt {
-    const SECTION: &'static str = "openai.chat";
+    const SECTION: &'static str = crate::providers::openai::extension::CHAT_API;
 }
 
 impl OptionSchema for MoonshotChat {
@@ -55,7 +55,7 @@ pub enum ThinkingKeep {
 }
 
 impl Supports<AnthropicReply> for MoonshotExt {
-    const SECTION: &'static str = "anthropic.messages";
+    const SECTION: &'static str = crate::providers::anthropic::wire::MESSAGES_API;
 }
 
 /// Moonshot's reply keys: its own on the OpenAI-format API, and Anthropic's

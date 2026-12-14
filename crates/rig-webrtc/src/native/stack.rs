@@ -112,6 +112,10 @@ impl State {
         self.failed.clone().map_or(answer, Err)
     }
 
+    pub(crate) fn channel_closed(&self) -> bool {
+        self.ended || self.shut
+    }
+
     /// The next unread message, for the data channel's link.
     pub(crate) fn message(&mut self) -> Option<String> {
         let text = self.messages.pop_front()?;

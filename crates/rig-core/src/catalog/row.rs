@@ -861,56 +861,45 @@ impl Experimental {
 /// same case-insensitive wire tier with different rates, that ambiguous tier
 /// is omitted so callers never bill an arbitrary winner.
 fn modes_to_tiers(modes: &BTreeMap<String, Mode>) -> Vec<TierPricing> {
-    let mut tiers: Vec<TierPricing> = Vec::new();
-    let mut ambiguous: Vec<String> = Vec::new();
+    // Preserve the first spelling and position. A conflict stays ambiguous
+    // even if a later mode agrees with the first.
+    let mut tiers: Vec<(&str, Option<&Rates>)> = Vec::new();
     for (mode_name, mode) in modes {
-        let Some(rates) = mode.cost else {
+        let Some(rates) = mode.cost.as_ref() else {
             continue;
         };
-        let tier_name = mode_served_tier(mode_name, mode);
-        if ambiguous
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(tier_name))
+        let name = mode_served_tier(mode_name, mode);
+        match tiers
+            .iter_mut()
+            .find(|(tier, _)| tier.eq_ignore_ascii_case(name))
         {
-            continue;
+            Some((_, previous)) if *previous != Some(rates) => *previous = None,
+            Some(_) => {}
+            None => tiers.push((name, Some(rates))),
         }
-        if let Some(pos) = tiers
-            .iter()
-            .position(|existing| existing.tier.eq_ignore_ascii_case(tier_name))
-        {
-            let matches_existing = tiers
-                .get(pos)
-                .is_some_and(|existing| existing.rate == super::spec::TierRate::Rates(rates));
-            if !matches_existing {
-                tiers.remove(pos);
-                ambiguous.push(tier_name.to_owned());
-            }
-            continue;
-        }
-        tiers.push(TierPricing::rates(tier_name, rates));
     }
     tiers
+        .into_iter()
+        .filter_map(|(name, rates)| rates.map(|rates| TierPricing::rates(name, *rates)))
+        .collect()
 }
 
 /// The served tier name a service mode corresponds to on the wire, falling
 /// back to the mode key when no explicit non-empty wire tier string is set.
 fn mode_served_tier<'a>(mode_name: &'a str, mode: &'a Mode) -> &'a str {
-    let nonempty = |value: Option<&'a serde_json::Value>| {
-        value
-            .and_then(serde_json::Value::as_str)
-            .filter(|tier| !tier.is_empty())
-    };
-    let Some(body) = mode
+    let body = mode
         .provider
         .as_ref()
-        .and_then(|provider| provider.body.as_ref())
-    else {
-        return mode_name;
-    };
-    nonempty(body.get("service_tier"))
-        .or_else(|| nonempty(body.pointer("/additionalModelRequestFields/service_tier")))
-        .or_else(|| nonempty(body.get("speed")))
-        .unwrap_or(mode_name)
+        .and_then(|provider| provider.body.as_ref());
+    [
+        "/service_tier",
+        "/additionalModelRequestFields/service_tier",
+        "/speed",
+    ]
+    .into_iter()
+    .filter_map(|path| body?.pointer(path)?.as_str())
+    .find(|tier| !tier.is_empty())
+    .unwrap_or(mode_name)
 }
 
 /// `over` laid over `base`, price by price.

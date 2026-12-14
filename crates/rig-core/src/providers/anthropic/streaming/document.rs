@@ -142,22 +142,19 @@ impl Reassemble<MessagesEvent> for Message {
             "content_block_start" => {
                 // Only a closed index can be replayed. A block still open
                 // keeps its first start, as the decoder's does.
-                if let (Ok(index), Ok(block)) = (event.index(), event.item("content_block")) {
-                    if self.closed.contains(&index) {
-                        if !self.replays.takes(index, block) {
-                            return;
-                        }
-                        self.closed.remove(&index);
-                    } else if self.block(index).is_some() {
+                if let Ok((index, block)) = event.item("content_block") {
+                    let closed = self.closed.contains(&index);
+                    if (!closed && self.block(index).is_some())
+                        || self.replays.start(index, block, closed).is_none()
+                    {
                         return;
-                    } else {
-                        self.replays.accept(index, block);
                     }
+                    self.closed.remove(&index);
                     self.place(index, block.clone());
                 }
             }
             "content_block_delta" => {
-                if let (Ok(index), Ok(delta)) = (event.index(), event.item("delta"))
+                if let Ok((index, delta)) = event.item("delta")
                     && !self.replays.replayed.contains(&index)
                 {
                     self.delta(index, delta);

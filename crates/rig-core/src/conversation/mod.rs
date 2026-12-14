@@ -648,13 +648,11 @@ impl Conversation {
     /// Where a turn starting now begins: the first of the user messages at
     /// the end, which it answers, else the first entry it adds.
     pub fn turn_start(&self) -> MessageId {
-        let trailing = self.messages.iter().rev();
-        let trailing = trailing
-            .take_while(|message| matches!(&***message, Message::User { .. }))
-            .count();
-        let first = self.messages.len().saturating_sub(trailing);
-        let answered = (trailing > 0).then(|| self.id(first)).flatten();
-        answered.unwrap_or(MessageId(self.next_id))
+        self.entries()
+            .rev()
+            .take_while(|entry| matches!(entry.message, Message::User { .. }))
+            .last()
+            .map_or_else(|| self.next_id(), |entry| entry.id)
     }
 
     /// The entries a turn that began at `start` (its
@@ -818,34 +816,24 @@ impl Conversation {
     /// and end it shares with them (the same messages, ids and authors), so
     /// entries taken from it keep their ids. Nothing when they are equal.
     pub fn set_entries(&mut self, entries: Vec<Entry>, by: Author) -> Spliced {
-        let same = |entry: &Entry, at: usize| {
-            entry.id.is_some()
-                && entry.id == self.id(at)
-                && entry.author.as_ref() == self.author(at)
-                && Some(&entry.message) == self.messages.get(at)
-                && Some(&entry.facts) == self.meta.get(at).map(|meta| &meta.facts)
+        let same = |(old, new): &(EntryRef<'_>, &Entry)| {
+            Some(old.id) == new.id
+                && old.author == new.author.as_ref()
+                && old.message == new.message.as_ref()
+                && old.facts == &new.facts
         };
-        let (len, count) = (self.messages.len(), entries.len());
-        let start = entries
-            .iter()
-            .enumerate()
-            .take_while(|(at, entry)| same(entry, *at))
-            .count();
-        let end = entries
-            .iter()
+        let len = self.messages.len();
+        let start = self.entries().zip(&entries).take_while(same).count();
+        let end = self
+            .entries()
             .rev()
-            .zip((0..len).rev())
-            .take(len.min(count).saturating_sub(start))
-            .take_while(|(entry, at)| same(entry, *at))
+            .zip(entries.iter().rev())
+            .take(len.min(entries.len()) - start)
+            .take_while(same)
             .count();
-        if start == len && start == count {
-            return Spliced::default();
-        }
-        let with = entries
-            .into_iter()
-            .skip(start)
-            .take(count.saturating_sub(start).saturating_sub(end));
-        self.restore(start..len.saturating_sub(end), with, by)
+        let count = entries.len() - start - end;
+        let with = entries.into_iter().skip(start).take(count);
+        self.restore(start..len - end, with, by)
     }
 
     /// Replaces entries in `range` with `with`: [`splice`](Self::splice),
@@ -995,37 +983,33 @@ impl Conversation {
     pub fn normalize(&mut self, by: Author) -> Normalized {
         let entries = (0..self.messages.len()).filter_map(|at| self.entry(at));
         let normalized = pairing::normalize(entries.collect());
-        let into: HashMap<MessageId, MessageId> = normalized
+        let mut anchors: HashMap<MessageId, Option<MessageId>> = normalized
             .merged
             .iter()
-            .map(|(kept, gone)| (*gone, *kept))
+            .map(|&(kept, gone)| (gone, Some(kept)))
+            .chain(normalized.dropped.iter().map(|&gone| (gone, None)))
             .collect();
-        let dropped: HashSet<MessageId> = normalized.dropped.iter().copied().collect();
-        // Where an aside that followed `id` goes: the entry it went into,
-        // or for a dropped one, the entry before it that stays.
-        let anchor = |id: MessageId| -> Option<MessageId> {
-            let before = self.meta.iter().rev().skip_while(|meta| meta.id != id);
-            before
-                .map(|meta| meta.id)
-                .find_map(|id| match into.get(&id) {
-                    Some(kept) => Some(*kept),
-                    None => (!dropped.contains(&id)).then_some(id),
-                })
-        };
-        let moves: Vec<(AsideId, Option<MessageId>)> = self
-            .asides
-            .iter()
-            .filter_map(|(at, aside)| {
-                let after = aside.after?;
-                let moves = into.contains_key(&after) || dropped.contains(&after);
-                moves.then(|| (*at, anchor(after)))
+        // Dropped entries inherit the preceding surviving anchor, even across a run of drops.
+        let mut previous = None;
+        for meta in &self.meta {
+            previous = match anchors.get_mut(&meta.id) {
+                Some(anchor) => {
+                    *anchor = anchor.or(previous);
+                    *anchor
+                }
+                None => Some(meta.id),
+            };
+        }
+        let moves: Vec<_> = self
+            .asides()
+            .filter_map(|(id, aside)| {
+                let after = anchors.get(&aside.after?)?;
+                Some((id, aside.clone().after(*after)))
             })
             .collect();
         self.set_entries(normalized.entries.clone(), by.clone());
-        for (id, after) in moves {
-            if let Some(aside) = self.aside(id).cloned() {
-                self.put_aside(id, aside.after(after), Some(&by));
-            }
+        for (id, aside) in moves {
+            self.put_aside(id, aside, Some(&by));
         }
         normalized
     }
@@ -1234,22 +1218,10 @@ impl Conversation {
     /// checking it fits. An entry that keeps its id keeps when it was made;
     /// any other was made when its record says, else at `at`.
     fn change(&mut self, change: &Change, at: u64) -> Result<(), ApplyError> {
-        let meta = |entry: &Entry, made: u64| Meta {
-            id: entry.id.unwrap_or_default(),
-            author: entry.author.clone(),
-            made,
-            facts: entry.facts.clone(),
-        };
         match change {
             Change::Push { entries } => {
                 let end = self.meta.len();
-                let next = self.new_ids(entries, &HashMap::new(), end..end)?;
-                for entry in entries {
-                    self.messages.push(entry.message.clone());
-                    self.meta.push(meta(entry, entry.made.unwrap_or(at)));
-                }
-                self.next_id = next;
-                self.halted = None;
+                self.apply_splice(end..end, &[], entries, at)?;
             }
             Change::Splice {
                 from,
@@ -1257,31 +1229,7 @@ impl Conversation {
                 removed,
                 with,
             } => {
-                let (from, to) = (*from, *to);
-                let reaches_end = to == self.meta.len();
-                let replaced = self.meta.get(from..to).ok_or_else(|| {
-                    mismatch(format!(
-                        "splice of {from}..{to} in {} entries",
-                        self.meta.len()
-                    ))
-                })?;
-                if !replaced.iter().map(|meta| &meta.id).eq(removed) {
-                    return Err(mismatch(format!("splice of {from}..{to} names other ids")));
-                }
-                let kept: HashMap<MessageId, u64> =
-                    replaced.iter().map(|meta| (meta.id, meta.made)).collect();
-                let next = self.new_ids(with, &kept, from..to)?;
-                let metas = with.iter().map(|entry| {
-                    let made = entry.id.and_then(|id| kept.get(&id).copied());
-                    meta(entry, made.or(entry.made).unwrap_or(at))
-                });
-                self.messages
-                    .splice(from..to, with.iter().map(|entry| entry.message.clone()));
-                self.meta.splice(from..to, metas);
-                self.next_id = next;
-                if reaches_end {
-                    self.halted = None;
-                }
+                self.apply_splice(*from..*to, removed, with, at)?;
             }
             Change::Halt { halt } => self.halted = *halt,
             Change::Aside {
@@ -1307,16 +1255,23 @@ impl Conversation {
         Ok(())
     }
 
-    /// Checks that each of `entries`, which replace `range`, has an id
-    /// that is, at most once, one of `reused` or an earlier id no entry
-    /// outside `range` holds (put back), or else new: rising from the next
-    /// id. Returns the next id after them.
-    fn new_ids(
-        &self,
-        entries: &[Entry],
-        reused: &HashMap<MessageId, u64>,
+    /// Validate the range and every incoming id before changing either column.
+    fn apply_splice(
+        &mut self,
         range: Range<usize>,
-    ) -> Result<u64, ApplyError> {
+        removed: &[MessageId],
+        entries: &[Entry],
+        at: u64,
+    ) -> Result<(), ApplyError> {
+        let len = self.meta.len();
+        let replaced = self
+            .meta
+            .get(range.clone())
+            .ok_or_else(|| mismatch(format!("splice of {range:?} in {len} entries")))?;
+        if !replaced.iter().map(|meta| &meta.id).eq(removed) {
+            return Err(mismatch(format!("splice of {range:?} names other ids")));
+        }
+        let reused: HashMap<_, _> = replaced.iter().map(|meta| (meta.id, meta.made)).collect();
         let mut next = self.next_id;
         let mut seen = HashSet::new();
         let mut outside = None;
@@ -1335,7 +1290,25 @@ impl Conversation {
                 return Err(mismatch(format!("message id {} reused", id.0)));
             }
         }
-        Ok(next)
+        let metas = entries.iter().map(|entry| {
+            let id = entry.id.unwrap_or_default();
+            Meta {
+                id,
+                author: entry.author.clone(),
+                made: reused.get(&id).copied().or(entry.made).unwrap_or(at),
+                facts: entry.facts.clone(),
+            }
+        });
+        if range.end == len {
+            self.halted = None;
+        }
+        self.messages.splice(
+            range.clone(),
+            entries.iter().map(|entry| entry.message.clone()),
+        );
+        self.meta.splice(range, metas);
+        self.next_id = next;
+        Ok(())
     }
 }
 

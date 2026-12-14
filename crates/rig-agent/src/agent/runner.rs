@@ -16,12 +16,10 @@
 
 use std::sync::Arc;
 
-use futures::StreamExt;
 use tracing_futures::Instrument;
 
 use super::{
     completion::{Agent, AgentConfig},
-    engine::{DriveItem, Medium, drive_agent},
     hook::{AgentHook, HookContext},
     telemetry::acquire_agent_span,
 };
@@ -33,7 +31,7 @@ use rig_core::error::ProviderError;
 use rig_core::message::ToolChoice;
 
 use crate::{
-    completion::{Document, Message, PromptError, Usage},
+    completion::{Document, Message, PromptError},
     tool::{ToolContext, server::ToolServerHandle},
 };
 
@@ -533,28 +531,6 @@ impl AgentRunner {
         let ambient = tracing::Span::current();
         let run_under = ambient.clone();
         async move { self.run_under(run_under).await.map_err(|(err, _)| err) }.instrument(ambient)
-    }
-
-    pub(super) async fn run_under(
-        self,
-        ambient: tracing::Span,
-    ) -> Result<PromptResponse, (PromptError, Usage)> {
-        // Boxed, so the futures awaiting the run stay small.
-        let mut driver = Box::pin(drive_agent(self, Medium::Unary, ambient));
-        let mut response = None;
-        while let Some(item) = driver.next().await {
-            match item {
-                Ok(DriveItem::Done(done)) => response = Some(done),
-                Ok(_) => {}
-                Err(err) => {
-                    // Drain through termination so engine teardown completes
-                    // rather than being dropped at the error yield.
-                    while driver.next().await.is_some() {}
-                    return Err(err);
-                }
-            }
-        }
-        response.ok_or_else(|| (no_final_response(), Usage::default()))
     }
 }
 
