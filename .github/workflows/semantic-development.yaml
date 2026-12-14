@@ -128,6 +128,62 @@ jobs:
           done
           exit "$failed"
 
+      - name: Verify ordinary regression tests detect two independent faults
+        if: success() && github.event.pull_request.draft
+        shell: bash
+        run: |
+          [[ $(git rev-parse HEAD) == "$HEAD_SHA" ]]
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target-head"
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+
+          # Keep the appended probes identical in both builds. Neither test uses them.
+          tests = {
+              'driver::tests::deadline::cancelling_notified_front_passes_capacity_to_the_latest_waker':
+                  'left: [("wake", 1)]',
+              'live::tests::lenient_fields_skip_wrong_shapes_but_reject_invalid_contents':
+                  'InlineList<OptU64>',
+          }
+          def check(mutated):
+              result = subprocess.run(
+                  ['cargo', 'test', '--locked', '-p', 'rig-core', '--lib', '--',
+                   '--exact', '--test-threads=1', '--format=pretty', *tests],
+                  stdout=subprocess.PIPE, text=True)
+              print(result.stdout, flush=True)
+              status, code, summary = (
+                  ('FAILED', 101, 'FAILED. 0 passed; 2 failed; 0 ignored;') if mutated else
+                  ('ok', 0, 'ok. 2 passed; 0 failed; 0 ignored;'))
+              lines = result.stdout.splitlines()
+              if result.returncode != code or not any(line.startswith('test result: ' + summary) for line in lines):
+                  raise SystemExit('Inconclusive regression control')
+              for name, evidence in tests.items():
+                  if lines.count(f'test {name} ... {status}') != 1:
+                      raise SystemExit(f'Unexpected test outcome: {name}')
+                  if mutated and evidence not in result.stdout.partition(f'---- {name} stdout ----')[2].split('----')[0]:
+                      raise SystemExit(f'Unexpected failure reason: {name}')
+
+          check(False)
+          root = Path('crates/rig-core/src')
+          originals = {}
+          try:
+              for file, old, new in [
+                  ('driver/policy.rs', 'Self::wake_front(state);', 'drop(state);'),
+                  ('live/json.rs', 'u64::try_from(v).map(T::from_u64).unwrap_or_default()',
+                   'T::from_u64(v.unsigned_abs())'),
+              ]:
+                  path = root / file
+                  source = path.read_text()
+                  if source.count(old) != 1:
+                      raise SystemExit(f'Expected one control site in {path}')
+                  originals[path] = source
+                  path.write_text(source.replace(old, new))
+              check(True)
+          finally:
+              for path, source in originals.items():
+                  path.write_text(source)
+          PY
+
       - name: Propagate formatting failures after comparison
         if: >-
           !cancelled() &&
