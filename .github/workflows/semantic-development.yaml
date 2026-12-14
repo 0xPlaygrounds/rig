@@ -7,6 +7,32 @@ permissions:
   contents: read
 
 jobs:
+  immutable:
+    if: >-
+      github.event.pull_request.number == 3721 && github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'feat/decision-and-live-outcomes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Run matched offline inference interpretations
+        shell: bash
+        run: |
+          rustc -Vv
+          uname -m
+          test ! -e tests/immutable
+          cp -R .github/semantic-probes/immutable tests/immutable
+          cargo test --locked -p rig --no-default-features \
+            --features rig-core/kit,typesafeai,test-utils,reqwest,rustls \
+            --test immutable -- --nocapture --test-threads=1
+
   compare:
     if: >-
       github.event.pull_request.number == 3721 &&
