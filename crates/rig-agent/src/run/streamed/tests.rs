@@ -477,6 +477,25 @@ fn streamed_completion_call_record_requires_a_model_call() {
     .expect("recording during a pending model call succeeds");
 }
 
+#[test]
+fn streamed_completion_response_records_origin_before_turn_acceptance() {
+    let mut terminal = response(vec![AssistantContent::text("done")]);
+    terminal.origin.response_id = Some("response-1".into());
+    let mut run = AgentRun::new("hello");
+    run.next_step().expect("model call");
+
+    let call = run
+        .record_streamed_completion_response(&terminal)
+        .expect("terminal response records");
+    assert_eq!(call.origin.as_ref(), Some(&terminal.origin));
+    run.streamed_turn(assembler().finish(&terminal))
+        .expect("turn accepts");
+    let AgentRunStep::Done(final_response) = run.next_step().expect("run finishes") else {
+        panic!("expected Done");
+    };
+    assert_eq!(final_response.completion_calls, vec![call]);
+}
+
 /// Record the turn's completion call the way a driver does from the
 /// stream's response, for tests that feed a hand-assembled turn.
 fn record_terminal(run: &mut AgentRun) {
@@ -522,12 +541,7 @@ fn streamed_completion_call_is_recorded_once_per_turn() {
     )
     .expect("first record succeeds");
     let err = run
-        .record_streamed_completion_call(
-            Usage::default(),
-            rig_core::completion::ResponseIdentity::default(),
-            None,
-            serde_json::json!({}),
-        )
+        .record_streamed_completion_response(&response(vec![AssistantContent::text("done")]))
         .expect_err("second record for the same turn must be rejected");
     assert!(matches!(err, PromptError::Cancelled { .. }));
     assert_eq!(run.completion_calls().len(), 1);

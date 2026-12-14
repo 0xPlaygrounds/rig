@@ -274,9 +274,7 @@ impl CompletionScope<StreamingTurnSource> {
         } else {
             std::mem::take(&mut response.raw)
         };
-        let (usage, identity) = (response.usage, response.identity());
-        let call =
-            run.record_streamed_completion_call(usage, identity, response.finish_reason(), raw)?;
+        let call = run.record_streamed_response_with_raw(response, raw)?;
         Ok((response, call))
     }
 }
