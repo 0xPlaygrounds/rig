@@ -11,8 +11,8 @@ use crate::{at, connect, ensure, next, send, within};
 const PATH: &str = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 #[tokio::test]
-async fn calls_are_answered_by_id_then_audio_bursts_and_a_stale_resume_is_refused(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn calls_are_answered_by_id_then_audio_bursts_and_a_stale_resume_is_refused()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let script = Script::new()
         .expect_open(json!({"path": PATH, "query": {"key": "test-key"}}))
         .expect(json!({"setup": {"model": "models/gemini-live"}}))

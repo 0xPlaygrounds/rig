@@ -510,7 +510,9 @@ struct MockEmbeddings {
 }
 
 /// The mock runtime as a model.
-fn mock_model(dimensions: usize) -> rig::Model<rig::driver::Local<rig::operation::Embedding>, MockEmbeddings> {
+fn mock_model(
+    dimensions: usize,
+) -> rig::Model<rig::driver::Local<rig::operation::Embedding>, MockEmbeddings> {
     rig::Model::new(
         rig::driver::Local::new("mock")
             .with_capabilities(rig::wire::Capabilities::embedding(100, dimensions)),

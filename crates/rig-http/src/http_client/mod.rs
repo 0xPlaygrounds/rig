@@ -59,9 +59,11 @@ pub enum Error {
     #[error("Http client error: {0}")]
     Transient(
         #[cfg(not(target_family = "wasm"))]
-        #[source] Box<dyn std::error::Error + Send + Sync>,
+        #[source]
+        Box<dyn std::error::Error + Send + Sync>,
         #[cfg(target_family = "wasm")]
-        #[source] Box<dyn std::error::Error>,
+        #[source]
+        Box<dyn std::error::Error>,
     ),
     /// The transport failed without a reply, and sending the same request
     /// again fails the same way: a request it cannot send as it is, missing
@@ -69,9 +71,11 @@ pub enum Error {
     #[error("Http client error: {0}")]
     Permanent(
         #[cfg(not(target_family = "wasm"))]
-        #[source] Box<dyn std::error::Error + Send + Sync>,
+        #[source]
+        Box<dyn std::error::Error + Send + Sync>,
         #[cfg(target_family = "wasm")]
-        #[source] Box<dyn std::error::Error>,
+        #[source]
+        Box<dyn std::error::Error>,
     ),
 }
 
@@ -205,7 +209,9 @@ impl From<NoBody> for Bytes {
 pub const DEFAULT_ERROR_BODY_LIMIT: usize = 64 * 1024;
 
 /// Reads `body` to its end. A body of one chunk is returned uncopied.
-pub async fn read_all(mut body: WasmBoxedStream<'static, Result<Bytes, Error>>) -> Result<Bytes, Error> {
+pub async fn read_all(
+    mut body: WasmBoxedStream<'static, Result<Bytes, Error>>,
+) -> Result<Bytes, Error> {
     use futures::StreamExt;
     let Some(first) = body.next().await.transpose()? else {
         return Ok(Bytes::new());
@@ -238,12 +244,19 @@ const MAX_EMPTY_CHUNKS: usize = 4096;
 /// Reads at most `limit` bytes of `body`, and one more to learn whether it
 /// was longer. A read error ends the read and keeps the bytes before it, as
 /// does a body that sends more than 4096 empty chunks.
-pub async fn read_bounded(body: WasmBoxedStream<'static, Result<Bytes, Error>>, limit: usize) -> BoundedBody {
+pub async fn read_bounded(
+    body: WasmBoxedStream<'static, Result<Bytes, Error>>,
+    limit: usize,
+) -> BoundedBody {
     read_prefix(body, limit, limit).await
 }
 
 // Count the entire response against the limit even when only a diagnostic prefix is needed.
-async fn read_prefix(mut body: WasmBoxedStream<'static, Result<Bytes, Error>>, mut remaining: usize, keep: usize) -> BoundedBody {
+async fn read_prefix(
+    mut body: WasmBoxedStream<'static, Result<Bytes, Error>>,
+    mut remaining: usize,
+    keep: usize,
+) -> BoundedBody {
     use futures::StreamExt;
     let mut bytes = Vec::new();
     let mut empty = 0;
@@ -278,7 +291,10 @@ async fn read_prefix(mut body: WasmBoxedStream<'static, Result<Bytes, Error>>, m
 /// Reads a non-success body under a hard response limit. Returns `None` on
 /// excess. Counts past the diagnostic prefix without storing the rest. A
 /// failed read keeps only provider bytes, not local error text.
-pub async fn read_limited_error_body(body: WasmBoxedStream<'static, Result<Bytes, Error>>, limit: usize) -> Option<String> {
+pub async fn read_limited_error_body(
+    body: WasmBoxedStream<'static, Result<Bytes, Error>>,
+    limit: usize,
+) -> Option<String> {
     // Allow for a leading BOM and one byte to distinguish exact fit from truncation.
     let keep = limit.min(DEFAULT_ERROR_BODY_LIMIT + BOM.len() + 1);
     let read = read_prefix(body, limit, keep).await;
@@ -303,7 +319,11 @@ fn error_text(read: &BoundedBody) -> String {
 /// marker when there was more. The bytes read before a read error are kept;
 /// with none, the error is the text. Every caller builds the error here, so
 /// the same reply gives the same error whichever transport carried it.
-pub async fn into_status_error(status: StatusCode, headers: HeaderMap, body: WasmBoxedStream<'static, Result<Bytes, Error>>) -> Error {
+pub async fn into_status_error(
+    status: StatusCode,
+    headers: HeaderMap,
+    body: WasmBoxedStream<'static, Result<Bytes, Error>>,
+) -> Error {
     let read = read_bounded(body, DEFAULT_ERROR_BODY_LIMIT).await;
     let text = match &read.failure {
         Some(error) if read.bytes.is_empty() => {
@@ -315,7 +335,9 @@ pub async fn into_status_error(status: StatusCode, headers: HeaderMap, body: Was
 }
 
 /// `response` when its status is a success, else its [`into_status_error`].
-pub async fn reject_non_success(response: Response<WasmBoxedStream<'static, Result<Bytes, Error>>>) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error> {
+pub async fn reject_non_success(
+    response: Response<WasmBoxedStream<'static, Result<Bytes, Error>>>,
+) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error> {
     if response.status().is_success() {
         return Ok(response);
     }
@@ -339,7 +361,10 @@ pub trait HttpClientExt: WasmCompatSend + WasmCompatSync {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>> + WasmCompatSend + 'static;
+    ) -> impl Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    > + WasmCompatSend
+    + 'static;
 }
 
 #[cfg(test)]

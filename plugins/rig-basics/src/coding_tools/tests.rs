@@ -3,8 +3,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rig_harness::prelude::*;
-use rig_harness::rig_core::serde_json::json;
 use rig_harness::rig_core::Model;
+use rig_harness::rig_core::serde_json::json;
 use rig_harness::rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::rig_core::tool::ToolContext;
 use rig_harness_test_support::{

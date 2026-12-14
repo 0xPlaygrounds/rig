@@ -18,8 +18,7 @@ mod trace_capture;
 mod tracing_isolation;
 
 pub use completion::{
-    MOCK_API, MOCK_MODEL, MockError, MockRuntime, MockScript, MockTurn,
-    refuse_options,
+    MOCK_API, MOCK_MODEL, MockError, MockRuntime, MockScript, MockTurn, refuse_options,
 };
 pub use embeddings::MockEmbeddings;
 pub use relay::MockRelay;

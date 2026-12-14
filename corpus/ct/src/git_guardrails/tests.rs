@@ -201,10 +201,8 @@ fn unsafe_git_is_refused_and_safe_git_runs() {
 #[test]
 fn an_ask_rule_runs_once_the_user_allows() {
     let (_remote, work) = repo("ct-git-guard-ask");
-    let model = Model::from_stream_turns([
-        shell("amend", "git commit --amend -q -m z"),
-        reply("done"),
-    ]);
+    let model =
+        Model::from_stream_turns([shell("amend", "git commit --amend -q -m z"), reply("done")]);
     let mut config = GitGuardConfig::default();
     config.rules.rewrite_pushed = Level::Ask;
     let answers = Answers::new([Answer::choice(ALLOW)]);

@@ -1,7 +1,7 @@
 use rig_basics::coding_tools::ShellTool;
 use rig_basics::telemetry::usage::{AgentUsage, UsagePlugin};
 use rig_core::Model;
-use rig_core::test_utils::{MockRuntime, MockScript, MockError, MockStreamEvent};
+use rig_core::test_utils::{MockError, MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Ended, app_on, calls, connect, first_agent, log_ended, reply, run_until, scripted_models,
@@ -25,7 +25,11 @@ fn run(
 }
 
 /// [`run`], with the cheap model among `models`.
-fn run_on(main: &Model<MockScript, MockRuntime>, models: Models, root: &Path) -> Option<(App, Entity)> {
+fn run_on(
+    main: &Model<MockScript, MockRuntime>,
+    models: Models,
+    root: &Path,
+) -> Option<(App, Entity)> {
     let store = MemoryStore::default();
     let (mut app, wakes) = app_on(&store);
     let settings =

@@ -3,10 +3,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::StreamExt;
+use rig_core::Model;
 use rig_core::effect::{EffectKind, HandlerDescriptor};
 use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
 use rig_core::streaming::{Item, Relayed};
-use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::ask::AskPlugin;
 use rig_harness::harness_protocol::{Home, SessionId};
@@ -208,10 +208,7 @@ fn a_killed_turn_continues_with_real_and_unknown_results() {
 fn a_streamed_turn_is_shown_and_discarded_after_a_torn_record() {
     let home = scratch_home("crash-resume-stream");
     let session = SessionId::generate();
-    let model = Model::from_stream_turns([
-        reply("Step one is done. Now"),
-        reply("Fresh start."),
-    ]);
+    let model = Model::from_stream_turns([reply("Step one is done. Now"), reply("Fresh start.")]);
 
     let (mut first, wakes) = app(&home, &session);
     use_model(first.world_mut(), &model, Some(0));

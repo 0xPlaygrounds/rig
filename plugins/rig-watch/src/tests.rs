@@ -130,7 +130,10 @@ fn a_call_with_a_watch_that_cannot_be_taken_changes_nothing_and_done_ends_it() {
 
 /// The kernel and the plugin on `store`, after the first frame restored the
 /// session, with its one agent answered by `model`.
-fn start(store: &MemoryStore, model: &Model<MockScript, MockRuntime>) -> (App, Receiver<()>, Entity) {
+fn start(
+    store: &MemoryStore,
+    model: &Model<MockScript, MockRuntime>,
+) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(store);
     app.add_plugins((AgentPlugin, SessionLogPlugin, WatchPlugin));
     app.finish();

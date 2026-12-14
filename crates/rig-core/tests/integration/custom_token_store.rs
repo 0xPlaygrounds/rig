@@ -33,12 +33,18 @@ struct LeasedStore {
 
 impl TokenStore for LeasedStore {
     #[cfg(not(target_family = "wasm"))]
-    fn load<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, Box<dyn std::error::Error + Send + Sync>>> {
+    fn load<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> WasmBoxedFuture<'a, Result<Option<String>, Box<dyn std::error::Error + Send + Sync>>> {
         self.records.load(key)
     }
 
     #[cfg(target_family = "wasm")]
-    fn load<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, Box<dyn std::error::Error>>> {
+    fn load<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> WasmBoxedFuture<'a, Result<Option<String>, Box<dyn std::error::Error>>> {
         self.records.load(key)
     }
 
@@ -61,17 +67,26 @@ impl TokenStore for LeasedStore {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn delete<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
+    fn delete<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
         self.records.delete(key)
     }
 
     #[cfg(target_family = "wasm")]
-    fn delete<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error>>> {
+    fn delete<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error>>> {
         self.records.delete(key)
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn lock<'a>(&'a self, _key: &'a str) -> WasmBoxedFuture<'a, Result<StoreLock, Box<dyn std::error::Error + Send + Sync>>> {
+    fn lock<'a>(
+        &'a self,
+        _key: &'a str,
+    ) -> WasmBoxedFuture<'a, Result<StoreLock, Box<dyn std::error::Error + Send + Sync>>> {
         Box::pin(async move {
             self.leases.taken.fetch_add(1, Ordering::SeqCst);
             Ok(StoreLock::new(Lease(self.leases.clone())))
@@ -79,7 +94,10 @@ impl TokenStore for LeasedStore {
     }
 
     #[cfg(target_family = "wasm")]
-    fn lock<'a>(&'a self, _key: &'a str) -> WasmBoxedFuture<'a, Result<StoreLock, Box<dyn std::error::Error>>> {
+    fn lock<'a>(
+        &'a self,
+        _key: &'a str,
+    ) -> WasmBoxedFuture<'a, Result<StoreLock, Box<dyn std::error::Error>>> {
         Box::pin(async move {
             self.leases.taken.fetch_add(1, Ordering::SeqCst);
             Ok(StoreLock::new(Lease(self.leases.clone())))

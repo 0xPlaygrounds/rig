@@ -17,7 +17,7 @@ use http::{Request, Response};
 
 use super::middleware::{Exchange, HttpMiddleware};
 use super::{Bytes, Error, HttpClientExt, RequestBody};
-use crate::wasm_compat::{WasmBoxedStream, WasmBoxedFuture, WasmCompatSend, WasmCompatSync};
+use crate::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend, WasmCompatSync};
 
 /// Object-safe mirror of [`HttpClientExt`] with a boxed future. Private: the
 /// only way to reach it is through [`DynHttpClient`].
@@ -25,7 +25,10 @@ pub(crate) trait ErasedHttpClient: WasmCompatSend + WasmCompatSync {
     fn send_boxed(
         &self,
         req: Request<RequestBody>,
-    ) -> WasmBoxedFuture<'static, Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>>;
+    ) -> WasmBoxedFuture<
+        'static,
+        Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    >;
 }
 
 impl<H> ErasedHttpClient for H
@@ -35,7 +38,10 @@ where
     fn send_boxed(
         &self,
         req: Request<RequestBody>,
-    ) -> WasmBoxedFuture<'static, Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>> {
+    ) -> WasmBoxedFuture<
+        'static,
+        Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    > {
         Box::pin(self.send(req))
     }
 }
@@ -140,7 +146,10 @@ impl HttpClientExt for DynHttpClient {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    > + WasmCompatSend
+    + 'static {
         if self.middleware.is_empty() {
             return futures::future::Either::Left(self.inner.send_boxed(req));
         }

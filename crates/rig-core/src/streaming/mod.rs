@@ -113,9 +113,18 @@ pub struct Streamed<Op: Operation> {
 /// [`Streamed`] drives and reads.
 pub(crate) trait Reading<Op: Operation>: WasmCompatSend {
     /// [`LinkSession::poll_turn`] on the wall clock.
-    fn poll_turn(&mut self, cx: &mut Context<'_>, clock: &Instant) -> Poll<Result<ControlFlow<()>, ProviderError>>;
+    fn poll_turn(
+        &mut self,
+        cx: &mut Context<'_>,
+        clock: &Instant,
+    ) -> Poll<Result<ControlFlow<()>, ProviderError>>;
     /// The reply's state and the items not taken yet.
-    fn reply(&mut self) -> (&mut State<Op>, &mut VecDeque<Result<Item<Op::Event>, ProviderError>>);
+    fn reply(
+        &mut self,
+    ) -> (
+        &mut State<Op>,
+        &mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
+    );
     fn state(&self) -> &State<Op>;
     fn omitted_retry_delay(&self) -> Option<Duration> {
         None
@@ -132,11 +141,20 @@ where
     D: Decoder<Op, F> + WasmCompatSend,
     R: Reassemble<D::Event>,
 {
-    fn poll_turn(&mut self, cx: &mut Context<'_>, clock: &Instant) -> Poll<Result<ControlFlow<()>, ProviderError>> {
+    fn poll_turn(
+        &mut self,
+        cx: &mut Context<'_>,
+        clock: &Instant,
+    ) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         LinkSession::poll_turn(self, cx, clock)
     }
 
-    fn reply(&mut self) -> (&mut State<Op>, &mut VecDeque<Result<Item<Op::Event>, ProviderError>>) {
+    fn reply(
+        &mut self,
+    ) -> (
+        &mut State<Op>,
+        &mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
+    ) {
         (&mut self.machine.state, &mut self.tx.events)
     }
 
@@ -353,7 +371,11 @@ struct RelayedReading {
 }
 
 impl Reading<Completion> for RelayedReading {
-    fn poll_turn(&mut self, cx: &mut Context<'_>, _clock: &Instant) -> Poll<Result<ControlFlow<()>, ProviderError>> {
+    fn poll_turn(
+        &mut self,
+        cx: &mut Context<'_>,
+        _clock: &Instant,
+    ) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         loop {
             let Some(events) = self.events.as_mut() else {
                 return Poll::Ready(Ok(ControlFlow::Break(())));
@@ -387,7 +409,12 @@ impl Reading<Completion> for RelayedReading {
         }
     }
 
-    fn reply(&mut self) -> (&mut State<Completion>, &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>) {
+    fn reply(
+        &mut self,
+    ) -> (
+        &mut State<Completion>,
+        &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
+    ) {
         (&mut self.state, &mut self.items)
     }
 

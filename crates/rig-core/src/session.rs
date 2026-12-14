@@ -1036,10 +1036,7 @@ impl<P: Protocol, M: Machine<Link = P>> LinkSession<M> {
     /// # use futures::SinkExt;
     /// let _ = LinkSession::from_opened(Talk, ordered);
     /// ```
-    pub fn from_opened(
-        machine: M,
-        opened: Opened<P::Down, P::Up, P::Lane, P::Mode>,
-    ) -> Self {
+    pub fn from_opened(machine: M, opened: Opened<P::Down, P::Up, P::Lane, P::Mode>) -> Self {
         Self::new(machine, Opening::ready(opened))
     }
 
@@ -1339,7 +1336,11 @@ impl<P: Protocol, M: Machine<Link = P>> LinkSession<M> {
     /// half that is over) is dropped, and the next input is read in the
     /// same poll, up to [`Limits::budget`] inputs read in one poll: after
     /// that many, all dropped, the turn wakes itself and is pending.
-    pub fn poll_turn(&mut self, cx: &mut Context<'_>, clock: &impl Clock) -> Poll<Result<ControlFlow<()>, ProviderError>> {
+    pub fn poll_turn(
+        &mut self,
+        cx: &mut Context<'_>,
+        clock: &impl Clock,
+    ) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         match self.drive(cx, clock, Resume::Turn) {
             Done::Turn(turn) => turn,
             // The turn in which the link ends is `Break`.
@@ -1348,7 +1349,10 @@ impl<P: Protocol, M: Machine<Link = P>> LinkSession<M> {
     }
 
     /// [`Self::poll_turn`] as a future. Dropping it loses nothing.
-    pub fn turn(&mut self, clock: &impl Clock) -> impl Future<Output = Result<ControlFlow<()>, ProviderError>> {
+    pub fn turn(
+        &mut self,
+        clock: &impl Clock,
+    ) -> impl Future<Output = Result<ControlFlow<()>, ProviderError>> {
         std::future::poll_fn(move |cx| self.poll_turn(cx, clock))
     }
 
@@ -1361,7 +1365,11 @@ impl<P: Protocol, M: Machine<Link = P>> LinkSession<M> {
     /// no next turn: what that step queued is left to [`Self::close`], or
     /// abandoned with the link. A step that fails drops the link. On a
     /// session that ended the machine is not stepped, and the result is `Break`.
-    pub fn command(&mut self, now: Duration, command: M::Command) -> Result<ControlFlow<()>, ProviderError> {
+    pub fn command(
+        &mut self,
+        now: Duration,
+        command: M::Command,
+    ) -> Result<ControlFlow<()>, ProviderError> {
         let turn = self.core().command(At::of(now), command);
         flush_tap_parts(&mut self.tx, self.tap.as_deref_mut());
         observe_turn(self.tap.as_deref_mut(), &turn);
@@ -1514,7 +1522,10 @@ impl<P: Protocol, M: Machine<Link = P>> LinkSession<M> {
     }
 }
 
-fn observe_turn<P: Protocol, E>(tap: Option<&mut TapCell<P, E>>, turn: &Result<ControlFlow<()>, ProviderError>) {
+fn observe_turn<P: Protocol, E>(
+    tap: Option<&mut TapCell<P, E>>,
+    turn: &Result<ControlFlow<()>, ProviderError>,
+) {
     if !matches!(turn, Ok(ControlFlow::Continue(())))
         && let Some(cell) = tap
     {

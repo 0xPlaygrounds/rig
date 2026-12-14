@@ -24,9 +24,7 @@ use super::{Close, Lane, Ordered, Outgoing, Protocol, Recv};
 use crate::driver::{Exchange, Opened, Opening, Transport};
 use crate::error::{LinkError, ProviderError};
 use crate::http_client::{NoBody, Request};
-use crate::ws_client::{
-    CloseFrame, ConnectOptions, Frame, WebSocket, WebSocketClientExt,
-};
+use crate::ws_client::{CloseFrame, ConnectOptions, Frame, WebSocket, WebSocketClientExt};
 
 /// What each half tells the other about the two closes.
 #[derive(Default)]

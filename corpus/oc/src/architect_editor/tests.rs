@@ -1,8 +1,8 @@
 use rig_basics::coding_tools::{EditTool, ReadTool, ShellTool, WriteTool};
 use rig_basics::telemetry::usage::{SessionUsage, UsagePlugin};
+use rig_core::Model;
 use rig_core::completion::CompletionRequest;
 use rig_core::effect::EffectKind;
-use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::{
     Collected, MemoryStore, ToolOutputs, app_on, calls, collect, log_tool_outputs, reply,

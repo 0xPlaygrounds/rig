@@ -95,11 +95,13 @@ fn funnel_preserves_status_and_body() {
     // A transport that reported the reply as an error routes through the
     // same funnel: status, body and headers -> ProviderResponse; no
     // response at all stays a transport error, with no status.
-    let err = ProviderError::from_transport_error(crate::http_client::Error::InvalidStatusCodeWithDetails {
-        status: StatusCode::TOO_MANY_REQUESTS,
-        body: body.to_string(),
-        headers: retry_after_headers(),
-    });
+    let err = ProviderError::from_transport_error(
+        crate::http_client::Error::InvalidStatusCodeWithDetails {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            body: body.to_string(),
+            headers: retry_after_headers(),
+        },
+    );
     assert!(matches!(err, ProviderError::ProviderResponse(_)));
     assert_eq!(err.provider_response_body(), Some(body));
     assert_eq!(

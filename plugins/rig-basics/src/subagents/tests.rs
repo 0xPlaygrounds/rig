@@ -9,10 +9,10 @@ use std::io;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
+use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector};
 use rig_core::completion::{CompletionResponse, Message, Usage};
 use rig_core::message::{AssistantContent, Origin, Text};
-use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -241,8 +241,7 @@ fn peers_agree_and_each_reports_as_it_is_done() {
         reply("We agreed on Lumen."),
     ]);
     let wait = json!({ "agent": session.short(a) });
-    let critic =
-        Model::from_stream_turns([calls("w1", WAIT, wait), reply("Lumen is good.")]);
+    let critic = Model::from_stream_turns([calls("w1", WAIT, wait), reply("Lumen is good.")]);
     session.answer_by(a, &proposer);
     session.answer_by(b, &critic);
     let parent_agent = session.parent;

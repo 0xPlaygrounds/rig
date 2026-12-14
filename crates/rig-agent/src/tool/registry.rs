@@ -21,8 +21,8 @@ use rig_core::{
     error::{ErrorKind, ErrorReport},
     message::ToolName,
     tool::{
-        DynamicTool, Tool, ToolContext, ToolEmbedding, ToolExecutionError, ToolLiveness, ToolResult,
-        tool_definition,
+        DynamicTool, Tool, ToolContext, ToolEmbedding, ToolExecutionError, ToolLiveness,
+        ToolResult, tool_definition,
     },
 };
 

@@ -645,20 +645,24 @@ pub(crate) static AZURE: OptionPolicy<Chat> = OptionPolicy(|chat, request, field
 pub(crate) static OPENROUTER: OptionPolicy<Chat> =
     OptionPolicy(|c, r, f| openrouter(&c.facts, model(c, r), f, Endpoint::ChatCompletions));
 pub(crate) static DEEPSEEK: OptionPolicy<Chat> = OptionPolicy(|_, _, fields| deepseek(fields));
-pub(crate) static MISTRAL: OptionPolicy<Chat> = OptionPolicy(|c, r, f| mistral(&c.facts, model(c, r), f));
+pub(crate) static MISTRAL: OptionPolicy<Chat> =
+    OptionPolicy(|c, r, f| mistral(&c.facts, model(c, r), f));
 pub(crate) static GROQ: OptionPolicy<Chat> =
     OptionPolicy(|c, r, f| groq(&c.facts, model(c, r), f, Endpoint::ChatCompletions));
 pub(crate) static XAI: OptionPolicy<Chat> =
     OptionPolicy(|c, r, f| xai(&c.facts, model(c, r), f, Endpoint::ChatCompletions));
 pub(crate) static TOGETHER: OptionPolicy<Chat> = OptionPolicy(|_, _, fields| together(fields));
-pub(crate) static VENICE: OptionPolicy<Chat> = OptionPolicy(|c, r, f| venice(&c.facts, model(c, r), f));
+pub(crate) static VENICE: OptionPolicy<Chat> =
+    OptionPolicy(|c, r, f| venice(&c.facts, model(c, r), f));
 pub(crate) static MOONSHOT: OptionPolicy<Chat> =
     OptionPolicy(|c, r, f| moonshot(model(c, r), f, Endpoint::ChatCompletions));
 pub(crate) static ZAI: OptionPolicy<Chat> = OptionPolicy(|c, r, f| zai(model(c, r), f));
 pub(crate) static LLAMACPP: OptionPolicy<Chat> = OptionPolicy(|_, _, fields| llamacpp(fields));
 pub(crate) static OLLAMA: OptionPolicy<Chat> = OptionPolicy(|_, _, fields| ollama(fields));
-pub(crate) static COHERE: OptionPolicy<Chat> = OptionPolicy(|c, r, f| cohere(&c.facts, model(c, r), f));
-pub(crate) static PERPLEXITY: OptionPolicy<Chat> = OptionPolicy(|c, r, f| perplexity(model(c, r), f));
+pub(crate) static COHERE: OptionPolicy<Chat> =
+    OptionPolicy(|c, r, f| cohere(&c.facts, model(c, r), f));
+pub(crate) static PERPLEXITY: OptionPolicy<Chat> =
+    OptionPolicy(|c, r, f| perplexity(model(c, r), f));
 pub(crate) static MINIMAX: OptionPolicy<Chat> =
     OptionPolicy(|c, r, f| minimax(model(c, r), f, Endpoint::ChatCompletions));
 pub(crate) static XIAOMIMIMO: OptionPolicy<Chat> = OptionPolicy(|_, _, fields| xiaomimimo(fields));

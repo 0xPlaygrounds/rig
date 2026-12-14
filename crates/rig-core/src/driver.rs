@@ -644,7 +644,9 @@ where
     pub fn call(
         &self,
         request: impl Into<<W::Op as Operation>::Request>,
-    ) -> impl Future<Output = Result<<W::Op as Operation>::Response, ProviderError>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<<W::Op as Operation>::Response, ProviderError>>
+    + WasmCompatSend
+    + 'static {
         let request = request.into();
         let model = self.clone();
         // Open under the caller's span when the future is first polled.
@@ -655,7 +657,10 @@ where
     /// Open a streamed reply. Encoding errors return here; every later
     /// failure arrives in-band, as the stream's last item. Nothing is sent
     /// until the stream is first polled.
-    pub fn stream(&self, request: impl Into<<W::Op as Operation>::Request>) -> Result<Streamed<W::Op>, ProviderError> {
+    pub fn stream(
+        &self,
+        request: impl Into<<W::Op as Operation>::Request>,
+    ) -> Result<Streamed<W::Op>, ProviderError> {
         self.open(request.into(), Exchange::new(Mode::Streaming))
     }
 
@@ -673,7 +678,10 @@ where
 
     /// `request` prepared and encoded as [`Self::call`] would, with nothing
     /// sent.
-    pub(crate) fn dry_run(&self, request: <W::Op as Operation>::Request) -> Result<(), ProviderError> {
+    pub(crate) fn dry_run(
+        &self,
+        request: <W::Op as Operation>::Request,
+    ) -> Result<(), ProviderError> {
         let request = <W::Op as Operation>::prepare(request, &self.descriptor(&self.wire))?;
         self.wire.encode(request, Mode::Unary)?;
         Ok(())
@@ -759,8 +767,8 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
     }
 }
 
-impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassemble<D::Event>>
-    Machine for Reply<Op, F, D, R>
+impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassemble<D::Event>> Machine
+    for Reply<Op, F, D, R>
 {
     type Link = Downlink<F>;
     type Command = Infallible;
@@ -1057,7 +1065,10 @@ pub(crate) use feed_frames;
 
 /// One reply's writer, for a test that drives a decoder by hand.
 #[cfg(test)]
-pub(crate) struct Replying<'a, Op: Operation>(&'a mut State<Op>, &'a mut VecDeque<Result<Item<Op::Event>, ProviderError>>);
+pub(crate) struct Replying<'a, Op: Operation>(
+    &'a mut State<Op>,
+    &'a mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
+);
 
 #[cfg(test)]
 impl<Op: Operation> Replying<'_, Op> {

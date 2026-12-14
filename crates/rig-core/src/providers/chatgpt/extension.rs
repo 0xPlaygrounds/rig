@@ -13,7 +13,9 @@
 //! # let _ = request;
 //! ```
 
-use crate::completion::{MapOptionKey, OptionKey, OptionSchema, ProviderExtension, Schema, Supports};
+use crate::completion::{
+    MapOptionKey, OptionKey, OptionSchema, ProviderExtension, Schema, Supports,
+};
 use crate::providers::openai::extension::{AccessPrograms, OpenAiReply, OpenAiResponsesReply};
 
 /// ChatGPT's provider extension.

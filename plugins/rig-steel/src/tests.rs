@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use futures::FutureExt;
 
+use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector};
 use rig_core::effect::{Disposition, EffectKind, EffectRecord};
-use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_ecs::prelude::*;
 use rig_harness_test_support::{MemoryStore, app_on, calls, connect, reply, run_until, start_call};
@@ -213,8 +213,7 @@ fn a_programs_tool_calls_are_gated_and_recorded_under_its_call() {
 #[test]
 fn an_interrupt_ends_a_held_tool_call_of_a_program_and_its_hold() {
     let code = r#"(call-tool "touch")"#;
-    let model =
-        Model::from_stream_turns([calls("s1", RUN_STEEL, json!({ "code": code }))]);
+    let model = Model::from_stream_turns([calls("s1", RUN_STEEL, json!({ "code": code }))]);
     let (mut app, wakes, agent) = app(&model);
     app.world_mut()
         .trigger(Deliver::new(agent, "Touch it.", DeliveryMode::Queue));
@@ -258,8 +257,7 @@ fn wait(called: On<ToolCalled<NoArgs>>, cancels: Query<&CallCancel>, mut waits: 
 #[test]
 fn stopping_a_program_cancels_its_open_tool_call_as_its_parent_ended() {
     let code = r#"(call-tool "wait")"#;
-    let model =
-        Model::from_stream_turns([calls("s1", RUN_STEEL, json!({ "code": code }))]);
+    let model = Model::from_stream_turns([calls("s1", RUN_STEEL, json!({ "code": code }))]);
     let (mut app, wakes, agent) = app(&model);
     let reads = ToolOptions {
         footprint: Some(Touches::Reads(Scope::Anything)),

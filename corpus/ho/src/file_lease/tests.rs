@@ -140,10 +140,7 @@ fn writes_to_one_file_wait_for_its_lease_and_its_owner_hears_of_the_change() {
         write("a2", "y.txt", "Y\n"),
         reply("A done"),
     ]);
-    let b = Model::from_stream_turns([
-        write("b1", "x.txt", "B1\nB2\nB3\n"),
-        reply("B done"),
-    ]);
+    let b = Model::from_stream_turns([write("b1", "x.txt", "B1\nB2\nB3\n"), reply("B done")]);
     let c = Model::from_stream_turns([write("c1", "x.txt", "C\n"), reply("C")]);
     let d = Model::from_stream_turns([write("d1", "x.txt", "D\n"), reply("D")]);
     let desk = Shared::default();

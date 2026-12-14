@@ -524,8 +524,10 @@ async fn a_scrubbed_chunk_error_does_not_inherit_the_opening_request_id() {
         fn send(
             &self,
             request: http::Request<RequestBody>,
-        ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>> + WasmCompatSend + 'static
-        {
+        ) -> impl Future<
+            Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+        > + WasmCompatSend
+        + 'static {
             let reply = HttpClientExt::send(&self.0, request);
             async move {
                 let mut response = reply.await?;

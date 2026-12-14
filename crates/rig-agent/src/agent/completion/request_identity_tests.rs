@@ -9,8 +9,8 @@
 
 use super::*;
 use crate::agent::{AgentBuilder, AgentHook, CompletionCallEvent, HookAction, HookContext};
-use rig_core::Model;
 use crate::test_utils::{MockAddTool, MockRuntime, MockScript, MockSubtractTool, MockTurn};
+use rig_core::Model;
 use rig_core::completion::Document;
 use rig_core::message::ToolChoice;
 use serde_json::json;

@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
+use rig_core::Model;
 use rig_core::conversation::Author;
 use rig_core::message::{AssistantContent, Message, UserContent};
-use rig_core::Model;
 use rig_harness::prelude::{AgentPlugin, Deliver, DeliveryMode, World};
 use rig_harness::rig_ecs::session_log::SessionLogPlugin;
 use rig_harness_protocol::{Home, SessionDir, SessionId};

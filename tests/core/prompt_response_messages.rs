@@ -4,8 +4,8 @@
 use rig::agent::AgentBuilder;
 use rig::completion::{Message, Usage};
 use rig::message::{AssistantContent, UserContent};
-use rig_core::Model;
 use rig_agent::test_utils::{MockAddTool, MockRuntime, MockScript, MockTurn};
+use rig_core::Model;
 
 // ---------------------------------------------------------------------------
 // Mock model infrastructure

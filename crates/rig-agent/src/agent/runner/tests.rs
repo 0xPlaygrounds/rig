@@ -3,7 +3,6 @@ use std::sync::{Arc, Mutex};
 use futures::StreamExt;
 use serde_json::json;
 
-use rig_core::Model;
 use crate::{
     agent::{
         AgentBuilder, AgentHook, HookAction, HookContext, ModelRef, ModelSelection, OutcomeAction,
@@ -13,6 +12,7 @@ use crate::{
     test_utils::{MockRuntime, MockScript, MockStreamEvent, MockTurn},
     tool::{Tool, ToolContext, ToolErrorKind, ToolExecutionError},
 };
+use rig_core::Model;
 use rig_core::message::ToolChoice;
 
 struct MetadataFailingTool;
@@ -291,8 +291,7 @@ async fn opt_on_the_agent_and_the_run_equals_the_long_form() {
     let requests = |short: bool| {
         let beta = beta.clone();
         async move {
-            let model =
-                Model::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
+            let model = Model::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
             let builder = AgentBuilder::new(model.clone()).provider_options(beta.clone());
             let agent = match short {
                 true => builder.opt(TOP_K, 4).push_opt(TAGS, "a"),

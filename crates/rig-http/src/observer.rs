@@ -343,7 +343,10 @@ where
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<bytes::Bytes, Error>>>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<bytes::Bytes, Error>>>, Error>,
+    > + WasmCompatSend
+    + 'static {
         let inner = self.inner.clone();
         async move {
             let Some(observer) = current_observer() else {

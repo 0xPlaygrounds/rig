@@ -3,7 +3,6 @@
 //! refusals, preserved unknown fields, scrubbed HTTP/decode errors, and
 //! non-redirect enforcement.
 
-use rig_core::wasm_compat::WasmBoxedStream;
 use anyhow::{Result, ensure};
 use http::{Response, StatusCode};
 use rig_core::completion::message::ImageDetail;
@@ -14,6 +13,7 @@ use rig_core::decision::{
 use rig_core::error::FailureClass;
 use rig_core::http_client::{Bytes, DynHttpClient, Error as HttpError, HttpClientExt, RequestBody};
 use rig_core::providers::openai::OpenAIConfig;
+use rig_core::wasm_compat::WasmBoxedStream;
 use serde_json::json;
 
 #[derive(Clone)]
@@ -28,7 +28,10 @@ impl HttpClientExt for FixedReplyHttp {
         &self,
         req: http::Request<RequestBody>,
     ) -> impl std::future::Future<
-        Output = std::result::Result<Response<WasmBoxedStream<'static, Result<Bytes, HttpError>>>, HttpError>,
+        Output = std::result::Result<
+            Response<WasmBoxedStream<'static, Result<Bytes, HttpError>>>,
+            HttpError,
+        >,
     > + rig_core::wasm_compat::WasmCompatSend
     + 'static {
         let status = self.status;
@@ -384,7 +387,10 @@ impl HttpClientExt for ErrorHttp {
         &self,
         _req: http::Request<RequestBody>,
     ) -> impl std::future::Future<
-        Output = Result<http::Response<WasmBoxedStream<'static, Result<Bytes, HttpError>>>, HttpError>,
+        Output = Result<
+            http::Response<WasmBoxedStream<'static, Result<Bytes, HttpError>>>,
+            HttpError,
+        >,
     > + rig_core::wasm_compat::WasmCompatSend
     + 'static {
         let err = (self.0)();

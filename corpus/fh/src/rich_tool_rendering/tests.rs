@@ -2,10 +2,10 @@ use std::collections::HashMap;
 use std::time::SystemTime;
 
 use rig_basics::coding_tools::{EditTool, ShellTool};
+use rig_core::Model;
 use rig_core::completion::{AssistantContent, Message};
 use rig_core::message::{CallId, ToolCall, ToolFunction, ToolName, ToolResult, UserContent};
 use rig_core::streaming::parse_partial_arguments;
-use rig_core::Model;
 use rig_core::tool::ToolResultContext;
 use rig_harness::rig_ecs::session_log::SessionLogPlugin;
 use rig_harness_test_support::MemoryStore;

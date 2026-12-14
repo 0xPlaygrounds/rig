@@ -61,9 +61,11 @@ pub enum VectorStoreError {
     #[error("Datastore error: {0}")]
     DatastoreError(
         #[cfg(not(target_family = "wasm"))]
-        #[from] Box<dyn std::error::Error + Send + Sync>,
+        #[from]
+        Box<dyn std::error::Error + Send + Sync>,
         #[cfg(target_family = "wasm")]
-        #[from] Box<dyn std::error::Error>,
+        #[from]
+        Box<dyn std::error::Error>,
     ),
 
     /// Filter construction or translation failed.

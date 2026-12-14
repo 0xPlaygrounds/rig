@@ -8,12 +8,12 @@
 //! rig-cassette with nothing behind the keys, both interpreters.
 
 use futures::StreamExt;
+use rig::Model;
 use rig::agent::{AgentBuilder, MultiTurnStreamItem};
 use rig::completion::PromptError;
 use rig::effect::EffectFamily;
 use rig::message::{AssistantContent, ToolCall, ToolChoice, ToolFunction};
 use rig::run::UnhandledInvalidToolCall;
-use rig::Model;
 use rig::test_utils::{MockStreamEvent, MockTurn};
 use rig_cassette::agent::AgentReplayExt;
 use serde_json::json;

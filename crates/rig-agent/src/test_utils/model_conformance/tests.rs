@@ -1,9 +1,9 @@
 use super::*;
-use rig_core::Model;
 use crate::{
     completion::Usage,
     test_utils::{MockStreamEvent, MockTurn, mock_final},
 };
+use rig_core::Model;
 use rig_core::message::{ToolCall, ToolFunction};
 
 fn tool_call(id: &str, name: &str, arguments: serde_json::Value) -> AssistantContent {

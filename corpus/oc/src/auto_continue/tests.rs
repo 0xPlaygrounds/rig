@@ -3,10 +3,10 @@ use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::WriteTool;
 use rig_basics::telemetry::usage::{TurnUsage, UsagePlugin};
+use rig_core::Model;
 use rig_core::completion::{FinishReason, Usage};
 use rig_core::message::{Message as Said, StopReason};
 use rig_core::operation::Finish;
-use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::{
     Collected, Ended, MemoryStore, ToolOutputs, app_on, calls, collect, log_ended,
@@ -261,9 +261,7 @@ fn a_stop_during_a_continuation_keeps_the_calls_it_carried_never_run() {
 
 #[test]
 fn a_reply_cut_too_often_is_kept_with_a_notice() {
-    let model = Model::from_stream_turns(
-        ["alpha ", "bravo ", "charlie ", "delta "].map(cut_text),
-    );
+    let model = Model::from_stream_turns(["alpha ", "bravo ", "charlie ", "delta "].map(cut_text));
     let (app, agent) = run_turn(&model, scratch_dir("auto-continue-limit"), "Go on.");
 
     assert_eq!(model.request_count(), 4);

@@ -29,9 +29,7 @@ use axum::http;
 use futures::future::{BoxFuture, Either};
 use futures::{Sink, Stream};
 use rig_core::http_client::{Error, NoBody, Request};
-use rig_core::ws_client::{
-    CloseFrame, ConnectOptions, Frame, WebSocket, WebSocketClientExt,
-};
+use rig_core::ws_client::{CloseFrame, ConnectOptions, Frame, WebSocket, WebSocketClientExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -1075,9 +1073,11 @@ impl Stream for Taped {
 async fn record(
     links: &Links,
     recorder: &DirectRecorder,
-    live: &(dyn Fn(Request<NoBody>, ConnectOptions) -> BoxFuture<'static, Result<WebSocket, Error>>
-          + Send
-          + Sync),
+    live: &(
+         dyn Fn(Request<NoBody>, ConnectOptions) -> BoxFuture<'static, Result<WebSocket, Error>>
+             + Send
+             + Sync
+     ),
     zero: &OnceLock<Instant>,
     mut request: Request<NoBody>,
     options: ConnectOptions,
@@ -1419,7 +1419,10 @@ impl Sink<Frame> for Recording<Pin<Box<dyn Sink<Frame, Error = Error> + Send>>> 
 impl Stream for Recording<Pin<Box<dyn Stream<Item = Result<Frame, Error>> + Send>>> {
     type Item = Result<Frame, Error>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame, Error>>> {
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame, Error>>> {
         let next = std::task::ready!(self.half.as_mut().poll_next(cx));
         let next = next.map(|next| next.map_err(withheld));
         // What the peer sent is the session's to read: a refusal fails the recording, not the read.

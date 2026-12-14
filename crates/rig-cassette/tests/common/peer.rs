@@ -165,7 +165,10 @@ pub struct Call {
 /// Dial a peer connection through `backend`, the cassette's sockets: the
 /// channel with `offer`, the request line of the offer exchange, and each
 /// track with a `GET` of that path that names it, under the offer's headers.
-pub async fn dial(backend: &impl WebSocketClientExt, offer: Request<NoBody>) -> Result<Call, Error> {
+pub async fn dial(
+    backend: &impl WebSocketClientExt,
+    offer: Request<NoBody>,
+) -> Result<Call, Error> {
     // A track's dial carries the offer's headers: a cassette's policy asks them of every request.
     let track = |name: &str| {
         let uri = format!("{}?track={name}", offer.uri());

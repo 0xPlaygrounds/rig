@@ -1091,7 +1091,9 @@ impl Ledger {
     /// The listed groups `pick` picks.
     fn ids(&self, pick: impl Fn(&Listed) -> bool) -> Vec<Key> {
         let picked = self.groups.iter().filter(|(_, group)| pick(group));
-        picked.map(|(&id, group)| Key(id, group.generation)).collect()
+        picked
+            .map(|(&id, group)| Key(id, group.generation))
+            .collect()
     }
 
     /// Marks those of `ids` listed as asked to stop, or no more.

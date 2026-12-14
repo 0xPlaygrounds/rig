@@ -33,7 +33,11 @@ impl Session {
     /// A worker on `test/worker`, given a supervisor by `typed` (a
     /// `/supervise` naming `model=test/supervisor`), then asked to fix the
     /// parser.
-    fn new(worker: &Model<MockScript, MockRuntime>, supervisor: &Model<MockScript, MockRuntime>, typed: &str) -> Self {
+    fn new(
+        worker: &Model<MockScript, MockRuntime>,
+        supervisor: &Model<MockScript, MockRuntime>,
+        typed: &str,
+    ) -> Self {
         let (mut app, wakes) = app_on(&MemoryStore::default());
         let read = |called: On<ToolCalled<ReadArgs>>, mut reads: ResMut<Reads>| {
             reads.0.push((called.call, called.args.path.clone()));

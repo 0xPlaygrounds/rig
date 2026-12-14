@@ -47,8 +47,10 @@ impl HttpClientExt for Replay {
     fn send(
         &self,
         _: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    > + WasmCompatSend
+    + 'static {
         let body: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(Chunks {
             replay: self.clone(),
             offset: 0,

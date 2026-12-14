@@ -441,7 +441,10 @@ fn a_review_of_a_model_models_dev_dropped_needs_its_facts() {
     assert!(error.contains("claude-gone"), "{error}");
     let review = json!({"anthropic": {"models": {"claude-gone": {"name": "Claude Gone"}}}});
     let rows = generate(&models_dev(), &review).expect("generates");
-    assert_eq!(rows.vendors["anthropic"]["claude-gone"]["name"], "Claude Gone");
+    assert_eq!(
+        rows.vendors["anthropic"]["claude-gone"]["name"],
+        "Claude Gone"
+    );
 }
 
 /// A models.dev-shaped document holding the one row `id` of `provider`.
@@ -1305,7 +1308,10 @@ fn the_reading_is_rig_cores() {
         assert_eq!(differ, Vec::<String>::new());
         assert_eq!(
             read,
-            rows.vendors.values().map(|models| models.len()).sum::<usize>()
+            rows.vendors
+                .values()
+                .map(|models| models.len())
+                .sum::<usize>()
         );
     }
 }

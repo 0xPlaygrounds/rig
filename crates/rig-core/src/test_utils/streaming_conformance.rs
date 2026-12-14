@@ -283,7 +283,9 @@ pub fn event_frame<T: Send + Sync + 'static>(event: T) -> WireInput {
 }
 
 /// Build the chunk list for an all-delivered frame sequence.
-pub fn ok_chunks(frames: impl IntoIterator<Item = impl Into<WireInput>>) -> Vec<Result<WireInput, http_client::Error>> {
+pub fn ok_chunks(
+    frames: impl IntoIterator<Item = impl Into<WireInput>>,
+) -> Vec<Result<WireInput, http_client::Error>> {
     frames.into_iter().map(|frame| Ok(frame.into())).collect()
 }
 
@@ -526,7 +528,9 @@ pub struct WireDriver {
     /// Stable descriptor name of the provider under test.
     pub provider: &'static str,
     drive: Box<
-        dyn Fn(Vec<Result<WireInput, http_client::Error>>) -> BoxFuture<'static, Result<DrainedStream, ProviderError>>
+        dyn Fn(
+                Vec<Result<WireInput, http_client::Error>>,
+            ) -> BoxFuture<'static, Result<DrainedStream, ProviderError>>
             + Send
             + Sync,
     >,
@@ -536,7 +540,9 @@ impl WireDriver {
     /// Wrap a provider pipeline closure.
     pub fn new(
         provider: &'static str,
-        drive: impl Fn(Vec<Result<WireInput, http_client::Error>>) -> BoxFuture<'static, Result<DrainedStream, ProviderError>>
+        drive: impl Fn(
+            Vec<Result<WireInput, http_client::Error>>,
+        ) -> BoxFuture<'static, Result<DrainedStream, ProviderError>>
         + Send
         + Sync
         + 'static,
@@ -549,7 +555,10 @@ impl WireDriver {
 
     /// Run the provider's full pipeline over `chunks` and drain it.
     /// An `Err` chunk models a mid-stream transport failure.
-    pub async fn drive(&self, chunks: Vec<Result<WireInput, http_client::Error>>) -> Result<DrainedStream, ProviderError> {
+    pub async fn drive(
+        &self,
+        chunks: Vec<Result<WireInput, http_client::Error>>,
+    ) -> Result<DrainedStream, ProviderError> {
         (self.drive)(chunks).await
     }
 }
@@ -1411,7 +1420,9 @@ pub mod fixtures {
     /// Lower fixture frames onto the byte transport a `SequencedStreamingHttpClient`
     /// replays. Only byte frames are valid here — an event frame in a
     /// byte-driver fixture is a fixture authoring error.
-    fn byte_chunks(chunks: Vec<Result<WireInput, http_client::Error>>) -> Result<Vec<Result<Bytes, http_client::Error>>, ProviderError> {
+    fn byte_chunks(
+        chunks: Vec<Result<WireInput, http_client::Error>>,
+    ) -> Result<Vec<Result<Bytes, http_client::Error>>, ProviderError> {
         chunks
             .into_iter()
             .map(|chunk| match chunk {

@@ -1,7 +1,7 @@
+use rig_core::Model;
 use rig_core::catalog::{ModelSpec, ReasoningSupport};
 use rig_core::completion::CompletionRequest;
 use rig_core::providers::registry::ProviderId;
-use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{

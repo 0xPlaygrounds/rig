@@ -1,8 +1,8 @@
 use std::sync::mpsc::Receiver;
 
 use rig_basics::subagents::SubagentsPlugin;
-use rig_core::message::Message;
 use rig_core::Model;
+use rig_core::message::Message;
 use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::settings::Settings;
 use rig_harness_test_support::{
@@ -101,7 +101,13 @@ fn count_asks(added: On<Add<Ask>>, asks: Query<&Ask>, mut asked: ResMut<Asked>) 
 const SETTINGS: &str = "[clarify]\nmodel = \"test/interviewer\"";
 
 /// Sends `line` from the user and runs until the main agent answered.
-fn run(app: &mut App, wakes: &Receiver<()>, agent: Entity, main: &Model<MockScript, MockRuntime>, line: &str) {
+fn run(
+    app: &mut App,
+    wakes: &Receiver<()>,
+    agent: Entity,
+    main: &Model<MockScript, MockRuntime>,
+    line: &str,
+) {
     app.world_mut()
         .trigger(Deliver::new(agent, line, DeliveryMode::Steer));
     run_until(app, wakes, |world| {

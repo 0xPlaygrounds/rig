@@ -47,7 +47,10 @@ impl Execute for ReqwestMiddlewareClient {
         &self,
         parts: http::request::Parts,
         payload: Result<Payload, Error>,
-    ) -> Result<impl Future<Output = Result<reqwest::Response, Error>> + WasmCompatSend + 'static, Error> {
+    ) -> Result<
+        impl Future<Output = Result<reqwest::Response, Error>> + WasmCompatSend + 'static,
+        Error,
+    > {
         let no_redirects = parts
             .extensions
             .get::<rig_http::http_client::NoRedirects>()

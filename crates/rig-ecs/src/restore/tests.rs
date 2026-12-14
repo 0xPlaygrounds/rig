@@ -38,6 +38,7 @@ use crate::turn::{RetryVerdict, TurnCall};
 use rig_core::catalog::Catalog;
 use rig_core::completion::{CompletionResponse, FinishReason};
 
+use rig_core::Model;
 use rig_core::effect::{Decider, EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerKey};
 use rig_core::message::{
     AssistantContent, CallId, Origin, ToolCall, ToolFunction, ToolName, UserContent,
@@ -46,7 +47,6 @@ use rig_core::operation::Completion;
 use rig_core::serve::adapters::ModelAdapter;
 use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
 use rig_core::streaming::{Item, Part, Relayed, StreamEvent};
-use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_core::tool::{
     ExitStatus, Scope, Tool, ToolContext, ToolErrorKind, ToolExecutionError, Touches,

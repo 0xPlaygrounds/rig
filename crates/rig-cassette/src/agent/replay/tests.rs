@@ -55,10 +55,7 @@ async fn stored_float_calls_replay_with_their_native_items() {
     handlers
         .register(
             "model",
-            ModelAdapter::new(
-                "mock",
-                Model::from_turns([MockTurn::from_content(block)]),
-            ),
+            ModelAdapter::new("mock", Model::from_turns([MockTurn::from_content(block)])),
         )
         .expect("register");
     let recorder = EffectLogRecorder::new();

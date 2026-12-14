@@ -209,12 +209,7 @@ pub(crate) enum Act<'a, P: Protocol, E: Edge> {
     /// Ask whether the edge can take a frame of the lane.
     Ready(&'a mut E::Full, P::Lane, Offering<P::Lane>),
     /// Hand the edge the frame it is ready for.
-    Send(
-        &'a mut E::Full,
-        P::Lane,
-        Owed<P::Up>,
-        Handing<P::Lane>,
-    ),
+    Send(&'a mut E::Full, P::Lane, Owed<P::Up>, Handing<P::Lane>),
     /// Hand the edge a datagram.
     Datagram(&'a mut E::Full, P::Up, Posting),
     /// End a half of a lane.
@@ -419,7 +414,11 @@ impl<'a, P: Protocol, M: Machine<Link = P>, E: Edge> Core<'a, M, E> {
     }
 
     /// Step the machine with `command` now. A command hands nothing over.
-    pub(crate) fn command(mut self, now: At, command: M::Command) -> Result<ControlFlow<()>, ProviderError> {
+    pub(crate) fn command(
+        mut self,
+        now: At,
+        command: M::Command,
+    ) -> Result<ControlFlow<()>, ProviderError> {
         match self.phase {
             Phase::Live(Stage::Running, _) => {}
             Phase::Live(Stage::Over, _) | Phase::Gone(_) => return BREAK,
@@ -738,7 +737,11 @@ impl<'a, P: Protocol, M: Machine<Link = P>, E: Edge> Core<'a, M, E> {
         Act::Return(Poll::Ready(flow))
     }
 
-    fn stepped(&mut self, now: At, input: Input<M::Command, M::Link>) -> Result<ControlFlow<()>, ProviderError> {
+    fn stepped(
+        &mut self,
+        now: At,
+        input: Input<M::Command, M::Link>,
+    ) -> Result<ControlFlow<()>, ProviderError> {
         self.tx.lanes.now = now;
         let flow = self.machine.step(now.get(), input, self.tx);
         self.deadline();

@@ -550,11 +550,9 @@ impl AgentHook for ReplaceAnswer {
 
 #[tokio::test]
 async fn a_replacement_on_a_streamed_completion_is_what_the_run_keeps() {
-    let agent = AgentBuilder::new(Model::from_stream_turns([streamed_text(
-        "streamed",
-    )]))
-    .add_hook(ReplaceAnswer)
-    .build();
+    let agent = AgentBuilder::new(Model::from_stream_turns([streamed_text("streamed")]))
+        .add_hook(ReplaceAnswer)
+        .build();
     let mut stream = agent.prompt("go").stream();
     assert_eq!(drain(&mut stream).await.as_deref(), Some("replaced"));
 }

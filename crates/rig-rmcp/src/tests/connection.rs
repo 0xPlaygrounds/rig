@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rig_agent::agent::AgentBuilder;
-use rig_core::Model;
 use rig_agent::tool::server::ToolServer;
 use rig_agent::tool::{DynamicTool, ToolContext};
+use rig_core::Model;
 use rig_core::message::ToolName;
 use rmcp::model::*;
 use rmcp::service::RequestContext;

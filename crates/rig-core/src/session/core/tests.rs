@@ -84,7 +84,12 @@ impl Machine for Plan {
     type Command = Do;
     type Event = ();
 
-    fn step(&mut self, now: Duration, input: Input<Do, Wire2>, out: &mut Tx<Wire2, ()>) -> Result<ControlFlow<()>, ProviderError> {
+    fn step(
+        &mut self,
+        now: Duration,
+        input: Input<Do, Wire2>,
+        out: &mut Tx<Wire2, ()>,
+    ) -> Result<ControlFlow<()>, ProviderError> {
         let (saw, todo) = match input {
             Input::Opened(_) => (Saw::Opened, None),
             Input::Frame(_, frame) => (Saw::Frame(frame), None),
@@ -445,10 +450,14 @@ fn open(wire: Wire<Fake>, stuck: Option<u64>, budget: usize) -> (Sess, World) {
     (session, world)
 }
 
-const CONTINUE: Poll<Result<ControlFlow<()>, ProviderError>> = Poll::Ready(Ok(ControlFlow::Continue(())));
+const CONTINUE: Poll<Result<ControlFlow<()>, ProviderError>> =
+    Poll::Ready(Ok(ControlFlow::Continue(())));
 const BROKE: Poll<Result<ControlFlow<()>, ProviderError>> = Poll::Ready(Ok(ControlFlow::Break(())));
 
-fn is(turn: &Poll<Result<ControlFlow<()>, ProviderError>>, want: &Poll<Result<ControlFlow<()>, ProviderError>>) -> bool {
+fn is(
+    turn: &Poll<Result<ControlFlow<()>, ProviderError>>,
+    want: &Poll<Result<ControlFlow<()>, ProviderError>>,
+) -> bool {
     match (turn, want) {
         (Poll::Pending, Poll::Pending) => true,
         (Poll::Ready(Ok(flow)), Poll::Ready(Ok(want))) => flow == want,

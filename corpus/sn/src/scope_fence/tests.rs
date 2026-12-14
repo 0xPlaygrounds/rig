@@ -115,8 +115,7 @@ fn file_changes_outside_the_scope_are_refused_until_it_is_lifted() {
         ),
         reply("wrote it"),
     ]);
-    let sub =
-        Model::from_stream_turns([turn([write("s", "docs/d.md")]), reply("refused")]);
+    let sub = Model::from_stream_turns([turn([write("s", "docs/d.md")]), reply("refused")]);
     let store = MemoryStore::default();
     let (mut app, wakes, agent) = start(&store, &dir, &parent, &sub);
     command(&mut app, agent, "scope src/parser");

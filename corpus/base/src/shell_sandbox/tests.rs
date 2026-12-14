@@ -132,10 +132,7 @@ fn without_a_sandbox_program_calls_are_refused() {
     let Some(base) = base else {
         return;
     };
-    let model = Model::from_stream_turns([
-        shell("inside", "echo hi > inside.txt"),
-        reply("Done."),
-    ]);
+    let model = Model::from_stream_turns([shell("inside", "echo hi > inside.txt"), reply("Done.")]);
     let (notices, outputs) = run(&base, OsString::new(), &model);
     let said = notices.iter().filter(|notice| notice.contains(UNAVAILABLE));
     assert_eq!(said.count(), 1, "said once: {notices:?}");

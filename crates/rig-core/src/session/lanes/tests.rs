@@ -205,7 +205,14 @@ struct Refused {
 impl Refused {
     /// If `op` was refused, the model and the session are as they were
     /// before it, `was` and `held`: an error and a drop change nothing.
-    fn audit(&mut self, op: Op<L>, was: &Model<L>, held: &(LinkStats, [usize; 5], usize, usize), model: &Model<L>, real: &Real) {
+    fn audit(
+        &mut self,
+        op: Op<L>,
+        was: &Model<L>,
+        held: &(LinkStats, [usize; 5], usize, usize),
+        model: &Model<L>,
+        real: &Real,
+    ) {
         let went = model.calls.last().copied();
         let mut same = model.clone();
         match op {

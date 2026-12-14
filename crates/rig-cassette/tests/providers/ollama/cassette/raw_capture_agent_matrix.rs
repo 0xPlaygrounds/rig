@@ -23,8 +23,8 @@ use rig::agent::{
     AgentHook, HookAction, HookContext, ModelTurnFinished, MultiTurnStreamItem, OutcomeAction,
     OutcomeEvent, RetryRequest,
 };
-use rig::completion::PromptError;
 use rig::completion::Message;
+use rig::completion::PromptError;
 use rig::message::AssistantContent;
 use rig::tool::Tool;
 use rig::wasm_compat::WasmBoxedStream;

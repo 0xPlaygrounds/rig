@@ -1,7 +1,7 @@
 use std::sync::mpsc::Receiver;
 
-use rig_core::effect::Disposition;
 use rig_core::Model;
+use rig_core::effect::Disposition;
 use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::pick::PickPlugin;
@@ -112,8 +112,7 @@ fn press(app: &mut App, agent: Entity, label: &str) {
 
 #[test]
 fn alt_2_sends_the_second_suggestion_as_the_users_next_message() {
-    let agent_model =
-        Model::from_stream_turns([reply("Fixed the parser."), reply("Done.")]);
+    let agent_model = Model::from_stream_turns([reply("Fixed the parser."), reply("Done.")]);
     let suggester = Model::from_stream_turns([
         reply("1. run the full test suite\n2. update CHANGELOG\n3. add a regression test"),
         reply("commit it"),
@@ -175,8 +174,7 @@ fn alt_2_sends_the_second_suggestion_as_the_users_next_message() {
 
 #[test]
 fn a_message_sent_first_cancels_the_suggesting_call() {
-    let agent_model =
-        Model::from_stream_turns([reply("Fixed the parser."), reply("Ok.")]);
+    let agent_model = Model::from_stream_turns([reply("Fixed the parser."), reply("Ok.")]);
     let suggester = Model::from_stream_turns([reply("run the lexer tests")]);
     let (mut app, wakes, agent) = start("fh-suggest-cancel", &agent_model, &suggester);
     app.add_systems(

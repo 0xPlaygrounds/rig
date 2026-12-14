@@ -93,8 +93,7 @@ fn a_large_split_turn_includes_its_middle_in_a_chunk() {
 /// An automatic recovery that would consume more space cannot replace the original.
 #[test]
 fn an_expanding_recovery_leaves_the_history_intact() {
-    let model =
-        Model::from_stream_turns([too_long(), summary(&"long ".repeat(2000))]);
+    let model = Model::from_stream_turns([too_long(), summary(&"long ".repeat(2000))]);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     let Some(agent) = agent(&mut app, &model, 200_000, turns(0, 4)) else {
         return;

@@ -1,5 +1,5 @@
-use rig_core::conversation::CallRef;
 use rig_core::Model;
+use rig_core::conversation::CallRef;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::pick::PickPlugin;
 use rig_harness_test_support::{

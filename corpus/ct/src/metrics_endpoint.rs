@@ -196,7 +196,9 @@ fn turn_settled(
 ) {
     if let Ok(TurnClock(began)) = turns.get(settled.entity) {
         let took = began.elapsed().as_secs_f64();
-        registry.lock().observe(registry::TURN_DURATION, Vec::new(), took);
+        registry
+            .lock()
+            .observe(registry::TURN_DURATION, Vec::new(), took);
     }
 }
 

@@ -16,7 +16,9 @@ use crate::{Audio, Heard, Published, Sent, Subscribed};
 /// and a close with a status, which a peer connection cannot carry, fails it.
 /// A session that offers a frame to the ended link is not asked: the link
 /// refuses the frame first, and the session fails with `Error::Closed`.
-fn ended<P: rig_core::link::Protocol, C>(input: Input<C, P>) -> Result<ControlFlow<()>, ProviderError> {
+fn ended<P: rig_core::link::Protocol, C>(
+    input: Input<C, P>,
+) -> Result<ControlFlow<()>, ProviderError> {
     match input {
         Input::Closed(None) => Ok(ControlFlow::Break(())),
         Input::Closed(Some(status)) => Err(ProviderError::Response(status.reason)),

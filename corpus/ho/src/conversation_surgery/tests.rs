@@ -30,7 +30,10 @@ fn shell(called: On<ToolCalled<Command>>, mut commands: Commands) {
 
 /// The kernel and the plugin on `store`, with a `shell` tool, the agent
 /// answered by `model`.
-fn start(store: &MemoryStore, model: &Model<MockScript, MockRuntime>) -> Option<(App, Receiver<()>, Entity)> {
+fn start(
+    store: &MemoryStore,
+    model: &Model<MockScript, MockRuntime>,
+) -> Option<(App, Receiver<()>, Entity)> {
     let (mut app, wakes) = app_on(store);
     app.insert_resource(scripted_models([("test/model", model)]))
         .add_plugins((AgentPlugin, SessionLogPlugin, ConversationSurgeryPlugin))

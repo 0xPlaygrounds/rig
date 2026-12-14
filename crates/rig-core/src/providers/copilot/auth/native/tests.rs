@@ -351,15 +351,25 @@ async fn an_unrepresentable_device_expiry_is_an_error() {
 struct ReadOnlyVault;
 
 impl TokenStore for ReadOnlyVault {
-    fn load<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, Box<dyn std::error::Error + Send + Sync>>> {
+    fn load<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> WasmBoxedFuture<'a, Result<Option<String>, Box<dyn std::error::Error + Send + Sync>>> {
         Box::pin(async { Ok(None) })
     }
 
-    fn save<'a>(&'a self, _: &'a str, _: &'a str) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
+    fn save<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+    ) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
         Box::pin(async { Err("the vault is read-only".into()) })
     }
 
-    fn delete<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
+    fn delete<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
         Box::pin(async { Err("the vault is read-only".into()) })
     }
 }

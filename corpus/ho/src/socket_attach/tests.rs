@@ -100,8 +100,7 @@ struct Seen {
 #[test]
 fn clients_watch_and_type_and_one_that_never_reads_is_dropped() {
     let big = "x".repeat(800_000);
-    let model =
-        Model::from_stream_turns([reply("hi there"), reply(&big), reply(&big)]);
+    let model = Model::from_stream_turns([reply("hi there"), reply(&big), reply(&big)]);
     let home = scratch_home("attach");
     let id = SessionId::generate();
     let (mut app, wakes) = app_in(&home, &id);

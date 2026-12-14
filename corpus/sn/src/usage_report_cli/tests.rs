@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 
 use rig_basics::subagents::{SubagentsPlugin, TASK};
 use rig_basics::telemetry::effect_log::EffectLogPlugin;
+use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector, ModelSpec, Pricing};
 use rig_core::completion::{Cost, Usage};
 use rig_core::providers::registry::ProviderId;
-use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::{Invocation, SessionDir, SessionId};
 use rig_harness::rig_ecs::StopTurnsOnExit;

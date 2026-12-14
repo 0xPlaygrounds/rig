@@ -36,7 +36,10 @@ fn frame(time: u64) -> Audio {
     Audio::new(Codec::Pcmu, time, vec![0xff; 160])
 }
 
-fn turn<M: Machine>(session: &mut LinkSession<M>, clock: &Manual) -> Poll<Result<ControlFlow<()>, ProviderError>> {
+fn turn<M: Machine>(
+    session: &mut LinkSession<M>,
+    clock: &Manual,
+) -> Poll<Result<ControlFlow<()>, ProviderError>> {
     session.poll_turn(&mut Context::from_waker(Waker::noop()), clock)
 }
 

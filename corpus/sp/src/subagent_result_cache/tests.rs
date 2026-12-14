@@ -181,9 +181,8 @@ fn a_repeated_read_only_task_is_answered_from_its_record_while_its_inputs_hold()
         asks("t6", BUILD, true),
     ];
     let main = Model::from_stream_turns(script.concat());
-    let sub = Model::from_stream_turns(
-        [finds(1), finds(3), finds(4), builds(5), builds(6)].concat(),
-    );
+    let sub =
+        Model::from_stream_turns([finds(1), finds(3), finds(4), builds(5), builds(6)].concat());
     let mut session = Session::new(&store, &dir, main, &sub);
 
     session.ask("Where is the config loaded?", 3);
@@ -250,9 +249,7 @@ fn a_repeated_read_only_task_is_answered_from_its_record_while_its_inputs_hold()
     );
     drop(session);
 
-    let main = Model::from_stream_turns(
-        [asks("t7", FIND, false), asks("t8", FIND, true)].concat(),
-    );
+    let main = Model::from_stream_turns([asks("t7", FIND, false), asks("t8", FIND, true)].concat());
     let sub = Model::from_stream_turns(finds(8));
     let mut session = Session::new(&store, &dir, main, &sub);
     session.ask("After the restart?", 2);

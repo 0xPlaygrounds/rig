@@ -244,7 +244,11 @@ pub enum Assembled {}
 pub trait Emit<Op: Operation>: reply::Closing<Op> {}
 
 impl<Op: Operation> reply::Closing<Op> for Free {
-    fn close(_state: &mut State<Op>, _items: &mut VecDeque<Result<Item<Op::Event>, ProviderError>>) {}
+    fn close(
+        _state: &mut State<Op>,
+        _items: &mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
+    ) {
+    }
 }
 
 impl<Op: Operation> Emit<Op> for Free {}
@@ -512,7 +516,10 @@ pub(crate) mod reply {
 
     /// What the reply's end closes, after it is recorded.
     pub trait Closing<Op: Operation> {
-        fn close(state: &mut State<Op>, items: &mut VecDeque<Result<Item<Op::Event>, ProviderError>>);
+        fn close(
+            state: &mut State<Op>,
+            items: &mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
+        );
     }
 }
 
@@ -731,7 +738,10 @@ pub struct Out<'id, Op: Operation> {
 impl<'id, Op: Operation> Out<'id, Op> {
     /// The writer of one decode step: it holds the reply's state and the
     /// step's output exclusively, so nothing else writes either meanwhile.
-    pub(crate) fn new(state: &'id mut State<Op>, items: &'id mut VecDeque<Result<Item<Op::Event>, ProviderError>>) -> Self {
+    pub(crate) fn new(
+        state: &'id mut State<Op>,
+        items: &'id mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
+    ) -> Self {
         Self { state, items }
     }
 
@@ -887,7 +897,11 @@ pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
     /// The request to send. Pure: it may read `self`, `request` and `mode`,
     /// and nothing else. A request that cannot be built is an
     /// [`EncodeError`], which always reports as a request failure.
-    fn encode(&self, request: <Self::Op as Operation>::Request, mode: Mode) -> Result<Self::Payload, EncodeError>;
+    fn encode(
+        &self,
+        request: <Self::Op as Operation>::Request,
+        mode: Mode,
+    ) -> Result<Self::Payload, EncodeError>;
 
     /// A fresh decoder for one reply.
     fn decoder(&self) -> Self::Decoder;

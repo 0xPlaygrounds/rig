@@ -2,10 +2,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
+use rig_core::Model;
 use rig_core::completion::{CompletionResponse, FinishReason, Usage};
 use rig_core::effect::Answered;
 use rig_core::message::{Origin, ToolFunction, ToolName};
-use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_core::tool::ExitStatus;
 use rig_harness_test_support::{
@@ -254,11 +254,7 @@ skip { next }
 
     // The edit is in the session's log; undo, after a restart, brings
     // turn 3 back and keeps the turn since.
-    let restarted = start(
-        &store,
-        &Model::from_stream_turns([reply("Unused.")]),
-        &home,
-    );
+    let restarted = start(&store, &Model::from_stream_turns([reply("Unused.")]), &home);
     assert!(restarted.is_some(), "the agent was restored");
     let Some((mut app, wakes, agent)) = restarted else {
         return;

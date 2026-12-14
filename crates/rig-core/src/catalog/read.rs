@@ -170,7 +170,8 @@ impl Catalog {
                 error(key.clone(), OverrideErrorKind::UnknownVendor { suggestion });
                 continue;
             };
-            let Ok(section) = serde_json::from_str::<IndexMap<String, &RawValue>>(section.get()) else {
+            let Ok(section) = serde_json::from_str::<IndexMap<String, &RawValue>>(section.get())
+            else {
                 error(key.clone(), invalid("expected an object with `models`"));
                 continue;
             };
@@ -184,7 +185,8 @@ impl Catalog {
             let Some(models) = section.get("models") else {
                 continue;
             };
-            let Ok(models) = serde_json::from_str::<IndexMap<String, &RawValue>>(models.get()) else {
+            let Ok(models) = serde_json::from_str::<IndexMap<String, &RawValue>>(models.get())
+            else {
                 error(
                     format!("{key}.models"),
                     invalid("expected an object of model ids"),
@@ -193,7 +195,8 @@ impl Catalog {
             };
             for (id, value) in &models {
                 let path = format!("{key}.models.{id}");
-                let Ok(fields) = serde_json::from_str::<IndexMap<String, &RawValue>>(value.get()) else {
+                let Ok(fields) = serde_json::from_str::<IndexMap<String, &RawValue>>(value.get())
+                else {
                     error(path, invalid("expected an object"));
                     continue;
                 };

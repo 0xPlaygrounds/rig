@@ -666,10 +666,8 @@ impl CandlePoseModel {
     async fn open(
         &self,
         request: PoseRequest,
-    ) -> Result<
-        WasmBoxedStream<'static, Result<Step<PoseEstimation>, ProviderError>>,
-        ProviderError,
-    > {
+    ) -> Result<WasmBoxedStream<'static, Result<Step<PoseEstimation>, ProviderError>>, ProviderError>
+    {
         let permit = self.state.concurrency.acquire().await?;
         let state = Arc::clone(&self.state);
         Ok(Box::pin(spawn_stream(
@@ -696,10 +694,8 @@ impl CandlePoseModel {
     async fn open(
         &self,
         request: PoseRequest,
-    ) -> Result<
-        WasmBoxedStream<'static, Result<Step<PoseEstimation>, ProviderError>>,
-        ProviderError,
-    > {
+    ) -> Result<WasmBoxedStream<'static, Result<Step<PoseEstimation>, ProviderError>>, ProviderError>
+    {
         let mut items = Vec::new();
         if let Err(error) = self
             .state

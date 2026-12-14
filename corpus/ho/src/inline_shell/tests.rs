@@ -1,6 +1,6 @@
 use rig_basics::BasicCommandsPlugin;
-use rig_core::completion::Message;
 use rig_core::Model;
+use rig_core::completion::Message;
 use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::{
     Collected, Ended, MemoryStore, app_on, collect, connect, log_ended, reply, run_until,

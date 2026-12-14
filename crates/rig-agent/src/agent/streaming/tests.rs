@@ -12,13 +12,14 @@ use crate::agent::runner::prompt_tests::PatchChoiceThenSkip;
 use crate::completion::{CompletionRequest, FinishReason, PromptError, ToolDefinition, Usage};
 use crate::run::{AgentRun, AgentRunStep};
 use crate::streaming::{Item, StreamEvent};
-use rig_core::Model;
 use crate::test_utils::{
-    CapturedSpan, Counted, MockAddTool, MockRuntime, MockScript, MockContextProbeTool, MockStreamEvent,
-    MockSubtractTool, SessionId, TraceCapture, drive_to_final_response, mock_final,
+    CapturedSpan, Counted, MockAddTool, MockContextProbeTool, MockRuntime, MockScript,
+    MockStreamEvent, MockSubtractTool, SessionId, TraceCapture, drive_to_final_response,
+    mock_final,
 };
 use crate::tool::ToolContext;
 use futures::{StreamExt, TryStreamExt};
+use rig_core::Model;
 use rig_core::message::{AssistantContent, Message, ToolChoice, ToolResultContent, UserContent};
 use rig_core::operation::Finish;
 use rig_core::providers::anthropic;
@@ -2556,11 +2557,10 @@ async fn final_response_can_remain_empty_for_truly_textless_turns() {
 /// a provider cannot be made to emit an exactly-empty `MAX_TOKENS` turn.
 #[tokio::test]
 async fn empty_turn_truncated_at_max_tokens_is_an_error_not_an_empty_answer() {
-    let model =
-        Model::from_stream_turns([[MockStreamEvent::FinalResponse(Finish {
-            reason: Some(FinishReason::Length),
-            ..mock_final(Usage::default())
-        })]]);
+    let model = Model::from_stream_turns([[MockStreamEvent::FinalResponse(Finish {
+        reason: Some(FinishReason::Length),
+        ..mock_final(Usage::default())
+    })]]);
     let agent = AgentBuilder::new(model).build();
 
     let mut stream = agent.prompt("write a long essay").stream();
@@ -2646,11 +2646,10 @@ async fn partial_output_truncated_at_max_tokens_stays_a_valid_answer() {
 /// A content-filtered turn that delivered nothing fails like a truncated one.
 #[tokio::test]
 async fn empty_content_filtered_turn_is_an_error_not_an_empty_answer() {
-    let model =
-        Model::from_stream_turns([[MockStreamEvent::FinalResponse(Finish {
-            reason: Some(FinishReason::ContentFilter),
-            ..mock_final(Usage::default())
-        })]]);
+    let model = Model::from_stream_turns([[MockStreamEvent::FinalResponse(Finish {
+        reason: Some(FinishReason::ContentFilter),
+        ..mock_final(Usage::default())
+    })]]);
     let agent = AgentBuilder::new(model).build();
 
     let mut stream = agent.prompt("something the filter rejects").stream();
@@ -2688,11 +2687,10 @@ async fn empty_content_filtered_turn_is_an_error_not_an_empty_answer() {
 /// turn ending in one fails the run instead of finishing with `""`.
 #[tokio::test]
 async fn empty_turn_with_an_unknown_finish_reason_fails_the_run() {
-    let model =
-        Model::from_stream_turns([[MockStreamEvent::FinalResponse(Finish {
-            reason: Some(FinishReason::Other("PROVIDER_SPECIFIC".to_string())),
-            ..mock_final(Usage::default())
-        })]]);
+    let model = Model::from_stream_turns([[MockStreamEvent::FinalResponse(Finish {
+        reason: Some(FinishReason::Other("PROVIDER_SPECIFIC".to_string())),
+        ..mock_final(Usage::default())
+    })]]);
     let agent = AgentBuilder::new(model).build();
 
     let mut stream = agent.prompt("say nothing").stream();

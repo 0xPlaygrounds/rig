@@ -260,11 +260,7 @@ fn tasks_run_one_after_another_in_agents_of_their_own() {
 fn a_quit_interrupts_the_running_task_and_the_restart_runs_the_pending_ones() {
     let store = MemoryStore::default();
     let main = Model::from_stream_turns([reply("unused")]);
-    let tasks = Model::from_stream_turns([calls(
-        "t4",
-        "shell",
-        json!({ "command": "make" }),
-    )]);
+    let tasks = Model::from_stream_turns([calls("t4", "shell", json!({ "command": "make" }))]);
     let (mut app, wakes, agent) = session(&store, &tasks, &main);
     send(&mut app, agent, "/queue --model test/tasks T4 build it");
     send(&mut app, agent, "/queue --model test/tasks T5 test it");

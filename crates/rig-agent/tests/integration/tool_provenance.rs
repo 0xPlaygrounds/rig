@@ -53,8 +53,13 @@ impl HttpClientExt for RecordingHttp {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl std::future::Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, http_client::Error>>>, http_client::Error>> + Send + 'static
-    {
+    ) -> impl std::future::Future<
+        Output = Result<
+            Response<WasmBoxedStream<'static, Result<Bytes, http_client::Error>>>,
+            http_client::Error,
+        >,
+    > + Send
+    + 'static {
         let replies = Arc::clone(&self.replies);
         let raw_requests = Arc::clone(&self.raw_requests);
         async move {
@@ -69,7 +74,8 @@ impl HttpClientExt for RecordingHttp {
                 .ok()
                 .and_then(|mut q| q.pop_front())
                 .ok_or_else(|| http_client::Error::transient("no scripted reply"))?;
-            let stream: WasmBoxedStream<'static, Result<Bytes, http_client::Error>> = Box::pin(futures::stream::iter([Ok(body)]));
+            let stream: WasmBoxedStream<'static, Result<Bytes, http_client::Error>> =
+                Box::pin(futures::stream::iter([Ok(body)]));
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", "application/json")

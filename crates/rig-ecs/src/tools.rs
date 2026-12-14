@@ -538,7 +538,10 @@ pub(crate) enum ToolStart {
     /// The kernel runs `kind` through the handler.
     Run(Handler, EffectKind),
     /// The open call is started by its tool, the entity.
-    Open(fn(&mut World, Entity, Entity, Started) -> Result<(), ErrorReport>, Entity),
+    Open(
+        fn(&mut World, Entity, Entity, Started) -> Result<(), ErrorReport>,
+        Entity,
+    ),
     /// Refused before it started.
     Refused(ErrorReport),
 }

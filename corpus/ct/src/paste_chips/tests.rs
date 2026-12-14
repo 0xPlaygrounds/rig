@@ -1,8 +1,8 @@
 use std::sync::mpsc::Receiver;
 
+use rig_core::Model;
 use rig_core::completion::CompletionRequest;
 use rig_core::message::{Message, UserContent};
-use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::harness_protocol::SessionId;
 use rig_harness_test_support::{
@@ -93,7 +93,10 @@ fn fake_clipboard(_: &Launcher, into: &Path) -> io::Result<Option<PathBuf>> {
 
 /// The terminal view on a scratch session with the plugin, `test/model`
 /// reading no images and `test/vision` reading them, showing its agent.
-fn app(model: &Model<MockScript, MockRuntime>, vision: &Model<MockScript, MockRuntime>) -> (App, Receiver<()>, Entity) {
+fn app(
+    model: &Model<MockScript, MockRuntime>,
+    vision: &Model<MockScript, MockRuntime>,
+) -> (App, Receiver<()>, Entity) {
     let home = scratch_home("ct-paste-chips");
     let (mut app, wakes) = app_in(&home, &SessionId::generate());
     let mut models = scripted_models([("test/model", model), ("test/vision", vision)]);

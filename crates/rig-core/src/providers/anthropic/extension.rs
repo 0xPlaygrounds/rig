@@ -97,10 +97,11 @@ pub const MCP_SERVERS: OptionKey<Schema<AnthropicMessages>, Vec<McpServer>> =
 /// `diagnostics.previous_message_id` + beta [`CACHE_DIAGNOSIS_BETA`]: `None`
 /// sends `null` on a conversation's first request, `Some(id)` the previous
 /// reply's id.
-pub const DIAGNOSTICS_PREVIOUS_MESSAGE_ID: OptionKey<Schema<AnthropicMessages>, Option<String>> = OptionKey::new(
-    AnthropicMessages(()),
-    &["diagnostics", "previous_message_id"],
-);
+pub const DIAGNOSTICS_PREVIOUS_MESSAGE_ID: OptionKey<Schema<AnthropicMessages>, Option<String>> =
+    OptionKey::new(
+        AnthropicMessages(()),
+        &["diagnostics", "previous_message_id"],
+    );
 
 /// A one-key object: `{key: value}`.
 struct Nested<'a, T>(&'static str, &'a T);

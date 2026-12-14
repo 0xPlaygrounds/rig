@@ -139,11 +139,7 @@ fn trashed(dir: &Path, name: &str) -> Option<PathBuf> {
 #[test]
 fn the_files_a_turn_created_are_offered_deleted_and_restored() {
     let dir = repository("picker");
-    let model = Model::from_stream_turns([
-        makes_files(),
-        reply("Found it."),
-        reply("Noted."),
-    ]);
+    let model = Model::from_stream_turns([makes_files(), reply("Found it."), reply("Noted.")]);
     let (mut app, wakes, agent) = after_a_turn(&dir, &model, true);
 
     let offer = picker_with::<StrayPicker>(app.world());

@@ -9,12 +9,12 @@ use rig_cassette::agent::AgentReplayExt;
 use std::time::Duration;
 
 use futures::StreamExt;
+use rig::Model;
 use rig::agent::{AgentBuilder, MultiTurnStreamItem};
 use rig::completion::PromptError;
 use rig::effect::EffectFamily;
 use rig::handlers::Handlers;
 use rig::serve::ErasedHandler;
-use rig::Model;
 use rig::test_utils::{MockRuntime, MockScript, MockStreamEvent, MockTurn};
 use rig_cassette::effect_log::EffectLog;
 use serde_json::json;

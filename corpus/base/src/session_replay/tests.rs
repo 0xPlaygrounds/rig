@@ -6,11 +6,11 @@ use std::borrow::Cow;
 use corpus_ho::exit_notes::{ExitNotesPlugin, NotesCall};
 use rig_basics::BasicCommandsPlugin;
 use rig_basics::telemetry::effect_log::EffectLogPlugin;
+use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector, ModelSpec, Transport};
 use rig_core::operation::Completion;
 use rig_core::providers::registry::{ConnectError, ProviderId};
 use rig_core::serve::adapters::ModelAdapter;
-use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::{Home, Invocation, SessionId};
 use rig_harness::host::exit::ExitPlugin;
@@ -609,7 +609,11 @@ const SUBAGENT_ID: &str = "sub-1";
 
 /// The kernel, the subagents and the write tool, as [`with_agents`] has
 /// them: the primary agent on `main`, every subagent on `sub`.
-fn with_subagents(app: &mut App, main: &Model<MockScript, MockRuntime>, sub: &Model<MockScript, MockRuntime>) {
+fn with_subagents(
+    app: &mut App,
+    main: &Model<MockScript, MockRuntime>,
+    sub: &Model<MockScript, MockRuntime>,
+) {
     with_agents(app, None);
     app.insert_resource(Models(Connector::new(Catalog::default())));
     let (main, sub) = (connect(main), connect(sub));

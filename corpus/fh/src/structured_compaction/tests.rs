@@ -228,8 +228,7 @@ fn compact_writes_the_template_keeps_the_last_exchanges_and_builds_on_the_last_s
 #[test]
 fn a_summary_without_its_headings_twice_falls_back_and_the_turn_goes_on() {
     let (mut app, wakes) = app_on(&MemoryStore::default());
-    let summarizer =
-        Model::from_stream_turns([reply("Just some prose."), reply("More prose.")]);
+    let summarizer = Model::from_stream_turns([reply("Just some prose."), reply("More prose.")]);
     // The fallback is the default summary of the messages the plugin planned.
     let model = Model::from_stream_turns([
         reply("## Goal\nThe default summary (DEFAULT-SUMMARY)."),

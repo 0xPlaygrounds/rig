@@ -1,5 +1,5 @@
-use rig_core::message::Message;
 use rig_core::Model;
+use rig_core::message::Message;
 use rig_core::test_utils::MockStreamEvent;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness_test_support::{

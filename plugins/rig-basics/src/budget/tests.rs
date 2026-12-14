@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
+use rig_core::Model;
 use rig_core::catalog::Catalog;
 use rig_core::completion::Usage;
-use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::{
     Collected, Ended, MemoryStore, app_on, calls, collect, connect, first_agent, log_ended, reply,

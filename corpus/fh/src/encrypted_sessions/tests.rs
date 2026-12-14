@@ -176,8 +176,7 @@ fn a_sealed_session_resumes_with_its_key_only() {
     let key = Some("correct horse");
     let session = SessionId::generate();
     let dir = home.session(&session);
-    let model =
-        Model::from_stream_turns([calls("c1", "echo", json!({})), reply("noted")]);
+    let model = Model::from_stream_turns([calls("c1", "echo", json!({})), reply("noted")]);
     let (mut app, wakes) = start(&home, &session, &model, key);
     ask(&mut app, &wakes, &format!("Remember {MARKER}."));
     drop(app);

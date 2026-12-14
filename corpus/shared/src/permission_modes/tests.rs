@@ -3,8 +3,8 @@ use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::{EditTool, ReadTool, ShellTool, WriteTool};
 use rig_basics::subagents::{SubagentsPlugin, TASK};
-use rig_harness::rig_core::catalog::{Catalog, Connector};
 use rig_harness::rig_core::Model;
+use rig_harness::rig_core::catalog::{Catalog, Connector};
 use rig_harness::rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
@@ -19,7 +19,10 @@ use super::*;
 /// An app with the coding tools, subagents and permission modes, someone
 /// at it who answers questions, after its first frame, and an agent in
 /// `mode` on `model`.
-fn session(mode: PermissionMode, model: &Model<MockScript, MockRuntime>) -> (App, Receiver<()>, Entity) {
+fn session(
+    mode: PermissionMode,
+    model: &Model<MockScript, MockRuntime>,
+) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(Models(Connector::new(Catalog::default())))
         .add_plugins((AgentPlugin, SessionLogPlugin, SubagentsPlugin))

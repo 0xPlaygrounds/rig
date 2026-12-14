@@ -4,9 +4,9 @@ use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::{EditTool, ShellTool};
 use rig_basics::compaction::CompactionPlugin;
+use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector};
 use rig_core::completion::{CompletionRequest, Message};
-use rig_core::Model;
 use rig_core::test_utils::MockStreamEvent;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness_test_support::{

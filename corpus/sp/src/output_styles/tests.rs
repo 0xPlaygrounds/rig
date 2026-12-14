@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
 use rig_basics::subagents::{SubagentsPlugin, TASK};
-use rig_core::completion::CompletionRequest;
 use rig_core::Model;
+use rig_core::completion::CompletionRequest;
 use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::harness_protocol::{Home, SessionId};
 use rig_harness::pick::PickPlugin;

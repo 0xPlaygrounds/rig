@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use rig_basics::BasicCommandsPlugin;
 use rig_basics::coding_tools::WriteTool;
 use rig_core::Model;
-use rig_core::test_utils::{MockRuntime, MockScript, MockError, MockStreamEvent};
+use rig_core::test_utils::{MockError, MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::{
     Ended, MemoryStore, app_on, calls, connect, first_agent, log_ended, reply, run_until,
     scratch_dir,
@@ -102,11 +102,7 @@ fn write_a(root: &Path) -> Vec<MockStreamEvent> {
 #[test]
 fn quitting_writes_the_summary_and_the_changed_files() {
     let root = project("summary");
-    let model = Model::from_stream_turns([
-        write_a(&root),
-        reply("Wrote it."),
-        reply(SUMMARY),
-    ]);
+    let model = Model::from_stream_turns([write_a(&root), reply("Wrote it."), reply(SUMMARY)]);
     let conversation = session(&root, &model, &["Write a.txt."]);
     let notes = notes_in(&root);
     assert_eq!(notes.len(), 1, "{notes:?}");
@@ -138,8 +134,7 @@ fn quitting_writes_the_summary_and_the_changed_files() {
 fn a_failed_summary_still_writes_the_files_and_exits() {
     let root = project("failed");
     let failed = vec![MockStreamEvent::Error(MockError::provider("down"))];
-    let model =
-        Model::from_stream_turns([write_a(&root), reply("Wrote it."), failed]);
+    let model = Model::from_stream_turns([write_a(&root), reply("Wrote it."), failed]);
     session(&root, &model, &["Write a.txt."]);
     let notes = notes_in(&root);
     assert_eq!(notes.len(), 1, "{notes:?}");

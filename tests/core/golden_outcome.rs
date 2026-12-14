@@ -7,10 +7,10 @@
 //! Scripted from the mock model: no live model in the corpus emits a call
 //! to a tool that is not in its request.
 
+use rig::Model;
 use rig::agent::AgentBuilder;
 use rig::completion::PromptError;
 use rig::effect::EffectFamily;
-use rig::Model;
 use rig::test_utils::MockTurn;
 use rig_cassette::agent::AgentReplayExt;
 use serde_json::json;

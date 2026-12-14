@@ -1,8 +1,8 @@
 use super::ChatBot;
 use crate::AgentBuilder;
 use crate::agent::{AgentHook, HookAction, HookContext, ModelTurnFinished, RetryRequest};
-use rig_core::completion::Usage;
 use rig_core::Model;
+use rig_core::completion::Usage;
 use rig_core::test_utils::MockStreamEvent;
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};

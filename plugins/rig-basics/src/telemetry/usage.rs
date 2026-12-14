@@ -250,11 +250,7 @@ fn record_usage<E: EventPattern<Event: EntityEvent>, F: QueryFilter>(
     calls: Query<
         (
             (&ModelRequest, &Effect, Option<&SentTo>),
-            (
-                Option<&Outcome>,
-                Option<&ReportedUsage>,
-                Option<&CallUsage>,
-            ),
+            (Option<&Outcome>, Option<&ReportedUsage>, Option<&CallUsage>),
             (Option<&Streamed>, Has<StreamTiming>),
             (Option<&ForAgent>, Option<&CallOf>, Has<TurnCall>),
         ),

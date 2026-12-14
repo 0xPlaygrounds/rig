@@ -3,11 +3,11 @@ use std::sync::Arc;
 
 use rig_agent::tool::{Tool, ToolContext};
 use rig_agent::{Agent, AgentBuilder};
+use rig_core::Model;
 use rig_core::message::{
     AssistantContent, AssistantMessage, DocumentSourceKind, Image, Message, Reasoning, Text,
     ToolCall, ToolFunction, ToolName, ToolResultContent, UserContent,
 };
-use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript, MockTurn};
 
 use super::*;
@@ -129,12 +129,10 @@ async fn the_repository_is_the_only_copy() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn agents_share_one_repository() {
     let (repo, shared) = setup();
-    let helper = Model::from_turns(
-        std::iter::repeat_with(|| MockTurn::text("from helper")).take(12),
-    );
-    let summarizer = Model::from_turns(
-        std::iter::repeat_with(|| MockTurn::text("summary")).take(2),
-    );
+    let helper =
+        Model::from_turns(std::iter::repeat_with(|| MockTurn::text("from helper")).take(12));
+    let summarizer =
+        Model::from_turns(std::iter::repeat_with(|| MockTurn::text("summary")).take(2));
     let service = ChatService::new(
         shared,
         [

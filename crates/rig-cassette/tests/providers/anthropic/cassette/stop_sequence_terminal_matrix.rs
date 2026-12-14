@@ -45,7 +45,10 @@ fn weather_tool() -> ToolDefinition {
 }
 
 /// Drain a provider-native stream and return its terminal record.
-async fn terminal_record(model: &Model<Messages>, request: CompletionRequest) -> CompletionResponse {
+async fn terminal_record(
+    model: &Model<Messages>,
+    request: CompletionRequest,
+) -> CompletionResponse {
     let mut stream = model
         .stream(request)
         .expect("stop-sequence stream should open");

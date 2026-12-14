@@ -1,7 +1,7 @@
 use rig_basics::coding_tools::{ReadTool, WriteTool};
+use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector};
 use rig_core::completion::{CompletionRequest, Message};
-use rig_core::Model;
 use rig_core::test_utils::MockStreamEvent;
 use rig_harness_test_support::MemoryStore;
 use serde_json::json;

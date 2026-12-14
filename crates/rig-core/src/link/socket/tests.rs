@@ -67,7 +67,10 @@ impl Machine for Relay {
 const OPENED: &str = r#"Some(101) Some("req_1")"#;
 
 /// A socket that reads `frames`, then ends or stays open, and records what it is sent.
-fn socket(frames: Vec<Result<Frame, Error>>, ends: bool) -> (LinkSession<Relay>, Arc<Mutex<Vec<Frame>>>) {
+fn socket(
+    frames: Vec<Result<Frame, Error>>,
+    ends: bool,
+) -> (LinkSession<Relay>, Arc<Mutex<Vec<Frame>>>) {
     let sent = Arc::new(Mutex::new(Vec::new()));
     let sink = futures::sink::unfold(sent.clone(), |sent, frame| async move {
         sent.lock().expect("lock").push(frame);
@@ -101,7 +104,10 @@ fn status(code: u16, reason: &str) -> CloseFrame {
 }
 
 /// The session's events after `turns` turns, and how the last turn went.
-fn turns(session: &mut LinkSession<Relay>, turns: usize) -> (Vec<String>, Result<ControlFlow<()>, ProviderError>) {
+fn turns(
+    session: &mut LinkSession<Relay>,
+    turns: usize,
+) -> (Vec<String>, Result<ControlFlow<()>, ProviderError>) {
     let clock = Manual::default();
     let mut last = Ok(ControlFlow::Continue(()));
     for _ in 0..turns {

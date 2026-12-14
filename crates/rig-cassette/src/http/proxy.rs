@@ -37,7 +37,7 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::Response;
 use axum::{Router, routing::any};
 use futures::{StreamExt, stream};
-use rig_core::http_client::{self, Error, DynHttpClient, HttpClientExt, RequestBody};
+use rig_core::http_client::{self, DynHttpClient, Error, HttpClientExt, RequestBody};
 use rig_core::wasm_compat::{WasmBoxedStream, WasmCompatSend};
 use rig_reqwest::reqwest;
 use tokio::net::TcpListener;
@@ -283,8 +283,12 @@ impl HttpClientExt for Raw {
     fn send(
         &self,
         req: http_client::Request<RequestBody>,
-    ) -> impl Future<Output = Result<http_client::Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>>
-    + WasmCompatSend
+    ) -> impl Future<
+        Output = Result<
+            http_client::Response<WasmBoxedStream<'static, Result<Bytes, Error>>>,
+            Error,
+        >,
+    > + WasmCompatSend
     + 'static {
         let (parts, body) = req.into_parts();
         let request = self.request(parts);
@@ -320,8 +324,12 @@ impl HttpClientExt for ReadWhole {
     fn send(
         &self,
         req: http_client::Request<RequestBody>,
-    ) -> impl Future<Output = Result<http_client::Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>>
-    + WasmCompatSend
+    ) -> impl Future<
+        Output = Result<
+            http_client::Response<WasmBoxedStream<'static, Result<Bytes, Error>>>,
+            Error,
+        >,
+    > + WasmCompatSend
     + 'static {
         let streamed = traffic::streamed(&req);
         let sent = self.0.send(req);
@@ -344,7 +352,8 @@ impl HttpClientExt for ReadWhole {
                 }
             }
             let chunks = std::iter::once(Ok(read.into())).chain(failure.map(Err));
-            let body: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(stream::iter(chunks));
+            let body: WasmBoxedStream<'static, Result<Bytes, Error>> =
+                Box::pin(stream::iter(chunks));
             Ok(http_client::Response::from_parts(parts, body))
         }
     }

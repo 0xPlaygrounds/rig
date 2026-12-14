@@ -1,7 +1,7 @@
 use std::sync::mpsc::Receiver;
 
 use rig_core::Model;
-use rig_core::test_utils::{MockRuntime, MockScript, MockHttpResponse, SequencedHttpClient};
+use rig_core::test_utils::{MockHttpResponse, MockRuntime, MockScript, SequencedHttpClient};
 use rig_ecs::AgentPlugin;
 use rig_ecs::commands::RunCommand;
 use rig_ecs::inbox::{Deliver, DeliveryMode};

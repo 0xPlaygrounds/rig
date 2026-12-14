@@ -15,7 +15,11 @@ use super::*;
 
 /// A new session of the project in `dir`, under `home`, with the `read`
 /// tool and the plugin, its agent talking to `model`.
-fn session(home: &Home, dir: &Path, model: &Model<MockScript, MockRuntime>) -> (App, Receiver<()>, Entity) {
+fn session(
+    home: &Home,
+    dir: &Path,
+    model: &Model<MockScript, MockRuntime>,
+) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_in(home, &SessionId::generate());
     app.insert_resource(ProjectRoot(dir.to_path_buf()))
         .add_plugins((
@@ -96,8 +100,7 @@ fn notes_follow_the_code_across_sessions_and_go_stale() {
 
     // Session 1: the agent notes lines 4-5.
     let note = json!({ "path": "net.rs", "lines": "4-5", "note": "retry is intentional" });
-    let first =
-        Model::from_stream_turns([calls("a", "annotate", note), reply("noted")]);
+    let first = Model::from_stream_turns([calls("a", "annotate", note), reply("noted")]);
     let (mut app, wakes, agent) = session(&home, &dir, &first);
     turn(&mut app, &wakes, agent, 1);
     let added = output(&app, "a");

@@ -4,8 +4,8 @@ use std::time::Duration;
 use bevy_ecs::prelude::*;
 
 use super::{
-    Admitted, Due, IncomingMessages, ModelCalls, PluginEffects, ReadyToSettle, ReadyToStart, Settled,
-    ToolCalls, Waiting, end_open,
+    Admitted, Due, IncomingMessages, ModelCalls, PluginEffects, ReadyToSettle, ReadyToStart,
+    Settled, ToolCalls, Waiting, end_open,
 };
 
 #[test]

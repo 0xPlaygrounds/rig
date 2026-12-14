@@ -43,8 +43,8 @@ use super::status::{AppStatus, StatusItems, StatusLine};
 use super::terminal::{CopyToClipboard, Tui, TuiTestScreen};
 use super::theme::Theme;
 use super::transcript::{
-    CallFacts, CallTree, ChildCalls, Inside, Look, Part, Replaced, ShownAside, ShownEntries,
-    Stops, Transcript, live_call, notice_lines, on_band, plain_lines,
+    CallFacts, CallTree, ChildCalls, Inside, Look, Part, Replaced, ShownAside, ShownEntries, Stops,
+    Transcript, live_call, notice_lines, on_band, plain_lines,
 };
 use super::view::{
     CallItem, DrawnTranscript, Highlight, MarkIn, Notices, RowWrap, ShownNotice, TranscriptItem,

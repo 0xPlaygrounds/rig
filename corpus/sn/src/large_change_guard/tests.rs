@@ -165,10 +165,8 @@ fn a_run_nobody_answers_denies_a_large_change() {
     let dir = project("sn-large-change-guard-headless");
     let big_rs = dir.join("big.rs");
     let big_path = big_rs.display().to_string();
-    let model = Model::from_stream_turns([
-        rewrites("1", &big_path, &rewrite()),
-        reply("Could not."),
-    ]);
+    let model =
+        Model::from_stream_turns([rewrites("1", &big_path, &rewrite()), reply("Could not.")]);
     let (mut app, wakes, agent) = start(&MemoryStore::default(), &dir, &model, None);
     app.world_mut()
         .trigger(Deliver::new(agent, "Simplify big.rs.", DeliveryMode::Steer));

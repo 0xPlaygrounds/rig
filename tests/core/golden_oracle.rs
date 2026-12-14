@@ -3,11 +3,11 @@
 //! rerank cassette suite), and a `Prompted` answer the run refuses because
 //! it misses the output schema.
 
+use rig::Model;
 use rig::agent::AgentBuilder;
 use rig::effect::{EffectFamily, HandlerKey};
 use rig::handlers::Handlers;
 use rig::run::OutputMode;
-use rig::Model;
 use rig_cassette::agent::AgentReplayExt;
 
 use crate::goldens::{MockRerank, RERANK_KEY, RerankDocs, event_schema, families};

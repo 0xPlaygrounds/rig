@@ -29,7 +29,11 @@ fn edit(id: &str, path: &Path, old: &str, new: &str) -> Vec<MockStreamEvent> {
 
 /// A session of `home` on the project `dir`, its agent on `model`, with
 /// the terminal view on a test screen.
-fn session(home: &Home, dir: &Path, model: &Model<MockScript, MockRuntime>) -> (App, Receiver<()>, Entity) {
+fn session(
+    home: &Home,
+    dir: &Path,
+    model: &Model<MockScript, MockRuntime>,
+) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_in(home, &SessionId::generate());
     app.insert_resource(ProjectRoot(dir.to_owned()))
         .insert_resource(TuiTestScreen::new(100, 30))

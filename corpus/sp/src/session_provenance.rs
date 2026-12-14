@@ -266,12 +266,8 @@ struct Ready;
 #[derive(bevy_ecs::system::SystemParam)]
 struct SetupInputs<'w, 's> {
     plugins: Query<'w, 's, (&'static Name, &'static PluginSource)>,
-    models: Query<
-        'w,
-        's,
-        (&'static AgentId, &'static Connection),
-        (With<Agent>, Without<SpawnedBy>),
-    >,
+    models:
+        Query<'w, 's, (&'static AgentId, &'static Connection), (With<Agent>, Without<SpawnedBy>)>,
     root: Option<Res<'w, ProjectRoot>>,
     workspace: Option<Res<'w, ProjectWorkspace>>,
     processes: Option<Res<'w, Processes>>,

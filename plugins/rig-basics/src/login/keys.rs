@@ -314,7 +314,12 @@ fn save_typed_key(
     keys: Res<Keys>,
     mut models: ResMut<Models>,
     agents: Query<
-        (Entity, Option<&Connection>, Option<&ModelChoice>, Has<ActiveTurn>),
+        (
+            Entity,
+            Option<&Connection>,
+            Option<&ModelChoice>,
+            Has<ActiveTurn>,
+        ),
         With<Agent>,
     >,
     mut commands: Commands,
@@ -382,7 +387,12 @@ fn remove_key(
     keys: Res<Keys>,
     mut models: ResMut<Models>,
     agents: Query<
-        (Entity, Option<&Connection>, Option<&ModelChoice>, Has<ActiveTurn>),
+        (
+            Entity,
+            Option<&Connection>,
+            Option<&ModelChoice>,
+            Has<ActiveTurn>,
+        ),
         With<Agent>,
     >,
     mut commands: Commands,
@@ -418,7 +428,12 @@ fn remove_key(
 fn reconnect(
     vendor: &str,
     agents: &Query<
-        (Entity, Option<&Connection>, Option<&ModelChoice>, Has<ActiveTurn>),
+        (
+            Entity,
+            Option<&Connection>,
+            Option<&ModelChoice>,
+            Has<ActiveTurn>,
+        ),
         With<Agent>,
     >,
     commands: &mut Commands,

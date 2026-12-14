@@ -14,8 +14,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 #[tokio::test]
-async fn a_frame_with_the_wrong_opcode_fails_the_script_before_any_match(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn a_frame_with_the_wrong_opcode_fails_the_script_before_any_match()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let script = Script::new()
         .expect_open(json!({"upgrade": "websocket"}))
         .expect(json!({}))
@@ -39,8 +39,8 @@ async fn a_frame_with_the_wrong_opcode_fails_the_script_before_any_match(
 }
 
 #[tokio::test]
-async fn a_broken_frame_fails_a_script_that_would_match_it(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn a_broken_frame_fails_a_script_that_would_match_it()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     const OPENING: &str = "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
     // An unmasked client frame breaks RFC 6455; bare `hello` in a masked text frame
     // is not JSON.
@@ -73,8 +73,8 @@ async fn a_broken_frame_fails_a_script_that_would_match_it(
 }
 
 #[tokio::test]
-async fn an_invalid_handshake_or_body_fails_even_a_match_all_script(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn an_invalid_handshake_or_body_fails_even_a_match_all_script()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     const KEY: &str =
         "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
     const UPGRADE: &str = "GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n";
@@ -139,8 +139,8 @@ async fn exchange(
 }
 
 #[tokio::test]
-async fn a_message_shaped_like_a_close_does_not_match_a_close(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn a_message_shaped_like_a_close_does_not_match_a_close()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let script = Script::new()
         .expect_open(json!({"upgrade": "websocket"}))
         .expect_close(json!(null));
@@ -161,8 +161,8 @@ async fn a_message_shaped_like_a_close_does_not_match_a_close(
 }
 
 #[tokio::test]
-async fn an_empty_close_frame_and_an_ending_without_one_differ(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn an_empty_close_frame_and_an_ending_without_one_differ()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let script = Script::new()
         .expect_open(json!({"upgrade": "websocket"}))
         .expect_close(json!(null));
@@ -185,8 +185,8 @@ async fn an_empty_close_frame_and_an_ending_without_one_differ(
 }
 
 #[tokio::test]
-async fn a_message_shaped_like_an_opening_does_not_match_an_opening(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn a_message_shaped_like_an_opening_does_not_match_an_opening()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let attach = json!({"upgrade": "websocket", "path": "/v1/live/sessions/live_1/attach"});
     let script = Script::new()
         .expect_open(json!({"upgrade": "websocket"}))
@@ -203,8 +203,8 @@ async fn a_message_shaped_like_an_opening_does_not_match_an_opening(
 }
 
 #[tokio::test]
-async fn finish_is_fixed_when_the_script_ends(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn finish_is_fixed_when_the_script_ends()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // More than the 256 frames the engine's intake holds, so some are taken in
     // before the fake answers the close.
     const LATE: usize = 300;
@@ -228,8 +228,8 @@ async fn finish_is_fixed_when_the_script_ends(
 }
 
 #[tokio::test]
-async fn settled_returns_the_failure_of_a_script_that_ended_early(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn settled_returns_the_failure_of_a_script_that_ended_early()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let script = Script::new()
         .expect(json!({"type": "first"}))
         .expect(json!({"type": "second"}));
@@ -246,8 +246,8 @@ async fn settled_returns_the_failure_of_a_script_that_ended_early(
 }
 
 #[tokio::test]
-async fn a_recording_overflow_ends_a_script_waiting_at_expect(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn a_recording_overflow_ends_a_script_waiting_at_expect()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // The recording holds 65,536 frames; the opening is one of them.
     const FRAMES: usize = 1 << 16;
     let script = Script::new()
@@ -270,8 +270,8 @@ async fn a_recording_overflow_ends_a_script_waiting_at_expect(
 }
 
 #[tokio::test]
-async fn a_frame_left_unmatched_when_the_script_ends_fails_it(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn a_frame_left_unmatched_when_the_script_ends_fails_it()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let script = Script::new()
         .expect_open(json!({"upgrade": "websocket"}))
         .wait(Duration::from_millis(100));
@@ -291,8 +291,8 @@ async fn a_frame_left_unmatched_when_the_script_ends_fails_it(
 }
 
 #[tokio::test]
-async fn a_wait_holds_until_the_clock_reaches_its_end(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn a_wait_holds_until_the_clock_reaches_its_end()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let script = Script::new()
         .expect_open(json!({"upgrade": "websocket"}))
         .wait(Duration::from_millis(500))
@@ -327,8 +327,8 @@ async fn a_wait_holds_until_the_clock_reaches_its_end(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn paced_audio_follows_the_clock_while_clients_keep_sending_ignored_frames(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn paced_audio_follows_the_clock_while_clients_keep_sending_ignored_frames()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     const SOCKETS: usize = 4;
     const NOISE: usize = 2_000;
     let script = Script::new()

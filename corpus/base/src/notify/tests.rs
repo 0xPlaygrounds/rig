@@ -1,8 +1,8 @@
 use std::sync::Mutex;
 
 use bevy_time::TimeUpdateStrategy;
-use rig_core::catalog::{Catalog, Connector};
 use rig_core::Model;
+use rig_core::catalog::{Catalog, Connector};
 use rig_harness::rig_ecs::spawn::spawn;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{app_on, connect, reply, run_until};

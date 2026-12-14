@@ -202,8 +202,7 @@ pub fn compile(
 /// Records a build that succeeded, or fails `built` at [`FailedAt::Build`].
 fn recorded(
     mut log: BuildLog,
-    built: Result<(),
-    Box<dyn Error>>,
+    built: Result<(), Box<dyn Error>>,
 ) -> std::result::Result<(), BuildFailure> {
     match built {
         Ok(()) => {

@@ -264,9 +264,9 @@ fn a_call_a_real_wire_cut_at_the_output_limit_is_answered_so() {
 /// less next time. Compaction leaves such a reply, which has a tool call, to the scheduler.
 #[test]
 fn a_call_cut_off_by_the_output_limit_is_answered_so() {
+    use rig_core::Model;
     use rig_core::completion::{Message, Usage};
     use rig_core::message::UserContent;
-    use rig_core::Model;
     use rig_core::test_utils::MockStreamEvent;
 
     let (mut app, wakes) = start_with_compaction(&MemoryStore::default());
@@ -282,8 +282,7 @@ fn a_call_cut_off_by_the_output_limit_is_answered_so() {
             ..rig_core::test_utils::mock_final(Usage::default())
         }),
     ];
-    let model =
-        Model::from_stream_turns([cut_off, rig_harness_test_support::reply("done")]);
+    let model = Model::from_stream_turns([cut_off, rig_harness_test_support::reply("done")]);
     let connection = rig_harness_test_support::connect(&model);
     assert!(connection.is_some(), "the catalog lists the model");
     let Some(connection) = connection else {

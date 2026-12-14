@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use rig_core::catalog::{Catalog, Connector, ModelStatus};
 use rig_core::http_client::{
-    self, Error, Bytes, DynHttpClient, HttpClientExt, Request, RequestBody, Response,
+    self, Bytes, DynHttpClient, Error, HttpClientExt, Request, RequestBody, Response,
 };
 use rig_core::wasm_compat::{WasmBoxedStream, WasmCompatSend};
 use rig_ecs::commands::RunCommand;
@@ -54,8 +54,10 @@ impl HttpClientExt for Backend {
     fn send(
         &self,
         request: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    > + WasmCompatSend
+    + 'static {
         // A credential refresh.
         let refresh = request.uri().host() == Some("auth.openai.com");
         let stalls = self.stalls;

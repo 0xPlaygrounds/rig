@@ -20,7 +20,7 @@ use rig_harness::rig_core::catalog::Connector;
 use rig_harness::rig_core::effect::EffectId;
 use rig_harness::rig_core::error::{self, RateLimits};
 use rig_harness::rig_core::http_client::{
-    self, Error, DynHttpClient, HeaderMap, HttpClientExt, Request, RequestBody, Response,
+    self, DynHttpClient, Error, HeaderMap, HttpClientExt, Request, RequestBody, Response,
 };
 use rig_harness::rig_core::serve::Serving;
 use rig_harness::rig_core::wasm_compat::{WasmBoxedStream, WasmCompatSend};
@@ -251,8 +251,13 @@ impl HttpClientExt for Observing {
     fn send(
         &self,
         request: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<http_client::Bytes, Error>>>, Error>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = Result<
+            Response<WasmBoxedStream<'static, Result<http_client::Bytes, Error>>>,
+            Error,
+        >,
+    > + WasmCompatSend
+    + 'static {
         self.clone().observe(request)
     }
 }

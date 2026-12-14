@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 use rig_basics::subagents::SubagentsPlugin;
-use rig_core::completion::CompletionRequest;
 use rig_core::Model;
+use rig_core::completion::CompletionRequest;
 use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::MemoryStore;
 use schemars::JsonSchema;
@@ -117,8 +117,7 @@ fn sent(request: Option<&CompletionRequest>) -> (String, Vec<String>) {
 fn a_profile_applies_survives_a_restart_and_comes_off() {
     let store = MemoryStore::default();
     let (mut app, wakes) = start(&store);
-    let model =
-        Model::from_stream_turns([calls("w1", "write", json!({})), reply("Looked.")]);
+    let model = Model::from_stream_turns([calls("w1", "write", json!({})), reply("Looked.")]);
     let agent = answered_by(&mut app, &model);
     command_then_ask(&mut app, &wakes, agent, "profile reviewer");
 

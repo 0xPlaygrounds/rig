@@ -266,7 +266,15 @@ struct ConsultArgs {
 /// What starting a consult reads.
 #[derive(bevy_ecs::system::SystemParam)]
 struct Start<'w, 's> {
-    askers: Query<'w, 's, (&'static ToolAccess, &'static Conversation, Option<&'static WorkDir>)>,
+    askers: Query<
+        'w,
+        's,
+        (
+            &'static ToolAccess,
+            &'static Conversation,
+            Option<&'static WorkDir>,
+        ),
+    >,
     tools: Query<'w, 's, (&'static ToolDef, &'static Footprint)>,
     config: Res<'w, ConsultConfig>,
     root: Res<'w, ProjectRoot>,

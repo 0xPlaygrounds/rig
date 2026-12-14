@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 
+use rig_core::Model;
 use rig_core::completion::Message;
 use rig_core::completion::Usage;
-use rig_core::Model;
 use rig_core::test_utils::{MockStreamEvent, MockTurn};
 use rig_memory::{AsyncStore, Files, LogWriteError, MemoryStore, SessionError, Store, load};
 

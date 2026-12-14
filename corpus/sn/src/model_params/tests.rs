@@ -3,12 +3,12 @@ use std::sync::mpsc::Receiver;
 
 use rig_basics::models::ModelsPlugin;
 use rig_basics::subagents::SubagentsPlugin;
+use rig_core::Model;
 use rig_core::completion::CompletionRequest;
 use rig_core::http_client::{
-    Error, Bytes, DynHttpClient, HttpClientExt, Request, RequestBody, Response, StatusCode,
+    Bytes, DynHttpClient, Error, HttpClientExt, Request, RequestBody, Response, StatusCode,
 };
 use rig_core::providers::registry::ConnectOptions;
-use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_core::wasm_compat::{WasmBoxedStream, WasmCompatSend};
 use rig_harness_test_support::MemoryStore;
@@ -235,7 +235,10 @@ struct Seen(Arc<Mutex<Vec<(HeaderMap, Value)>>>);
 struct Refusing(Seen);
 
 impl Refusing {
-    fn refuse(&self, request: Request<RequestBody>) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error> {
+    fn refuse(
+        &self,
+        request: Request<RequestBody>,
+    ) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error> {
         let body = match request.body() {
             RequestBody::Bytes(body) => serde_json::from_slice(body).unwrap_or_default(),
             RequestBody::Multipart(_) => Default::default(),
@@ -246,9 +249,9 @@ impl Refusing {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(kept);
-        let body: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(futures::stream::iter([Ok(Bytes::from_static(
-            b"refused by the test",
-        ))]));
+        let body: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(futures::stream::iter(
+            [Ok(Bytes::from_static(b"refused by the test"))],
+        ));
         Response::builder()
             .status(StatusCode::BAD_REQUEST)
             .body(body)
@@ -260,8 +263,10 @@ impl HttpClientExt for Refusing {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    > + WasmCompatSend
+    + 'static {
         std::future::ready(self.refuse(req))
     }
 }

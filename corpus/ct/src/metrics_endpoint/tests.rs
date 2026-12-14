@@ -3,8 +3,8 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 use rig_basics::approval::{ALLOW, ApprovalPlugin, ApprovalSystems, Approved};
-use rig_core::completion::{Cost, Usage};
 use rig_core::Model;
+use rig_core::completion::{Cost, Usage};
 use rig_core::test_utils::MockStreamEvent;
 use rig_core::tool::{ToolErrorKind, ToolOutput};
 use rig_harness::ask::AskPlugin;

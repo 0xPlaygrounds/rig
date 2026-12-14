@@ -48,7 +48,11 @@ fn init(home: &Home) {
     git(home, &["stash", "-q"]);
 }
 
-fn start(home: &Home, session: &SessionId, model: &Model<MockScript, MockRuntime>) -> (App, Receiver<()>) {
+fn start(
+    home: &Home,
+    session: &SessionId,
+    model: &Model<MockScript, MockRuntime>,
+) -> (App, Receiver<()>) {
     let (mut app, wakes) = app_in(home, session);
     app.insert_resource(ProjectRoot(repo(home)))
         .insert_resource(scripted_models([("test/model", model)]))

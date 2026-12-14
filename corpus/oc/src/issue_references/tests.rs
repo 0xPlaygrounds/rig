@@ -2,8 +2,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rig_core::message::Message as ChatMessage;
 use rig_core::Model;
+use rig_core::message::Message as ChatMessage;
 use rig_harness::settings::Settings;
 use rig_harness_test_support::{
     Ended, MemoryStore, ToolOutputs, app_on, calls, first_agent, log_ended, log_tool_outputs,

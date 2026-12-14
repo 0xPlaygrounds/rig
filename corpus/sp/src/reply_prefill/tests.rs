@@ -1,11 +1,11 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use rig_core::Model;
 use rig_core::catalog::{Compat, ModelSpec};
 use rig_core::message::{AssistantMessage, Message as Said, UserContent};
 use rig_core::providers::registry::ProviderId;
-use rig_core::Model;
-use rig_core::test_utils::{MockRuntime, MockScript, MockError, MockStreamEvent};
+use rig_core::test_utils::{MockError, MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::rig_ecs::effects::Handler;
 use rig_harness_test_support::{
     Collected, Ended, MemoryStore, app_on, collect, log_ended, reply, run_until, scripted_models,

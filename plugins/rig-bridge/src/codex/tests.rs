@@ -8,8 +8,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    Codec, Codex, Opening, build_dynamic_tools, converse, dynamic_tool_result,
-    image_extension, turn_failure,
+    Codec, Codex, Opening, build_dynamic_tools, converse, dynamic_tool_result, image_extension,
+    turn_failure,
 };
 use crate::harness::{
     ContextSnapshot, Event, Harness, Listed, Outcome, Part, Prompt, Steer, failure,

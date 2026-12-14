@@ -54,7 +54,11 @@ fn register_sqlite_vec_extension() {
     unsafe {
         sqlite3_auto_extension(Some(std::mem::transmute::<
             *const (),
-            unsafe extern "C" fn(*mut sqlite3, *mut *mut c_char, *const sqlite3_api_routines) -> i32,
+            unsafe extern "C" fn(
+                *mut sqlite3,
+                *mut *mut c_char,
+                *const sqlite3_api_routines,
+            ) -> i32,
         >(sqlite3_vec_init as *const ())));
     }
 }

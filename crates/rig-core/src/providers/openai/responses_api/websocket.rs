@@ -748,7 +748,10 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
 
     /// How a turn or a command went. An error dropped the link, so the
     /// session is let go of; one that is over stays for [`Self::close`].
-    fn turned(&mut self, turn: Result<ControlFlow<()>, ProviderError>) -> Result<(), ProviderError> {
+    fn turned(
+        &mut self,
+        turn: Result<ControlFlow<()>, ProviderError>,
+    ) -> Result<(), ProviderError> {
         match turn {
             Ok(ControlFlow::Continue(())) => Ok(()),
             Ok(ControlFlow::Break(())) => Err(closed()),
@@ -963,7 +966,13 @@ fn provider_error_from_event(error: &ResponsesWebSocketErrorEvent) -> ProviderEr
 /// the reply. Keep the full classified frame for the document reassembler.
 fn parse_server_event(
     payload: &str,
-) -> Result<(ResponsesWebSocketEvent, Result<WireEvent<ResponsesEvent>, ProviderError>), ProviderError> {
+) -> Result<
+    (
+        ResponsesWebSocketEvent,
+        Result<WireEvent<ResponsesEvent>, ProviderError>,
+    ),
+    ProviderError,
+> {
     use ResponsesWebSocketEvent as Event;
     use serde::de::Error as _;
 

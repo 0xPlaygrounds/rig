@@ -1,10 +1,10 @@
 use bevy_ecs::system::RunSystemOnce;
+use rig_harness::rig_core::Model;
 use rig_harness::rig_core::completion::{CompletionRequest, Document, ToolDefinition};
 use rig_harness::rig_core::effect::{Answered, EffectRecord};
 use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
 use rig_harness::rig_core::message::ToolName;
 use rig_harness::rig_core::serde_json::json;
-use rig_harness::rig_core::Model;
 use rig_harness::rig_core::test_utils::MockStreamEvent;
 use rig_harness::rig_core::tool::{FileChange, Lines, ToolOutput, ToolResultContext};
 use rig_harness::rig_ecs::spawn::spawn_root;

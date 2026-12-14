@@ -674,7 +674,10 @@ pub(super) async fn openai_call(
         OpenAIConfig,
         rig::rig_reqwest::ReqwestClient,
         String,
-    ) -> futures::future::BoxFuture<'static, Result<rig::live::Answer, rig::ProviderError>>,
+    ) -> futures::future::BoxFuture<
+        'static,
+        Result<rig::live::Answer, rig::ProviderError>,
+    >,
 ) -> (ProviderCassette, OpenAIConfig, Links) {
     let path = crate::cassettes::cassette_path("openai", spec.scenario());
     let (via, origin) = (
@@ -701,7 +704,10 @@ pub(super) async fn with_openai_call_cassette<F, Fut>(
         OpenAIConfig,
         rig::rig_reqwest::ReqwestClient,
         String,
-    ) -> futures::future::BoxFuture<'static, Result<rig::live::Answer, rig::ProviderError>>,
+    ) -> futures::future::BoxFuture<
+        'static,
+        Result<rig::live::Answer, rig::ProviderError>,
+    >,
     test_body: F,
 ) where
     F: FnOnce(OpenAIConfig, Links) -> Fut,

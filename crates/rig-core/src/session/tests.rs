@@ -162,7 +162,11 @@ mod lanes {
         }
     }
 
-    fn ask(session: &mut LinkSession<Relay>, clock: &kit::Manual, ask: Ask) -> Result<ControlFlow<()>, ProviderError> {
+    fn ask(
+        session: &mut LinkSession<Relay>,
+        clock: &kit::Manual,
+        ask: Ask,
+    ) -> Result<ControlFlow<()>, ProviderError> {
         session.command(clock.now(), ask)
     }
 
@@ -495,7 +499,12 @@ mod lanes {
         type Command = ();
         type Event = ();
 
-        fn step(&mut self, now: Duration, input: Input<(), Two>, out: &mut Tx<Two, ()>) -> Result<ControlFlow<()>, ProviderError> {
+        fn step(
+            &mut self,
+            now: Duration,
+            input: Input<(), Two>,
+            out: &mut Tx<Two, ()>,
+        ) -> Result<ControlFlow<()>, ProviderError> {
             if let Input::Frame(..) = input {
                 out.send_until(L::B, 1, now + SEC / 2)?;
                 self.0.advance(SEC);
@@ -1047,7 +1056,12 @@ mod lanes {
         type Command = ();
         type Event = ();
 
-        fn step(&mut self, _now: Duration, input: Input<(), Two>, out: &mut Tx<Two, ()>) -> Result<ControlFlow<()>, ProviderError> {
+        fn step(
+            &mut self,
+            _now: Duration,
+            input: Input<(), Two>,
+            out: &mut Tx<Two, ()>,
+        ) -> Result<ControlFlow<()>, ProviderError> {
             let Input::Frame(_, frame) = input else {
                 return Ok(ControlFlow::Continue(()));
             };
@@ -1098,7 +1112,12 @@ mod lanes {
         type Command = ();
         type Event = ();
 
-        fn step(&mut self, _now: Duration, input: Input<(), Two>, out: &mut Tx<Two, ()>) -> Result<ControlFlow<()>, ProviderError> {
+        fn step(
+            &mut self,
+            _now: Duration,
+            input: Input<(), Two>,
+            out: &mut Tx<Two, ()>,
+        ) -> Result<ControlFlow<()>, ProviderError> {
             let Input::Lane(lane, LaneEvent::Opened) = input else {
                 return Ok(ControlFlow::Continue(()));
             };
@@ -1142,7 +1161,12 @@ mod lanes {
         type Command = ();
         type Event = ();
 
-        fn step(&mut self, _now: Duration, input: Input<(), Vast>, out: &mut Tx<Vast, ()>) -> Result<ControlFlow<()>, ProviderError> {
+        fn step(
+            &mut self,
+            _now: Duration,
+            input: Input<(), Vast>,
+            out: &mut Tx<Vast, ()>,
+        ) -> Result<ControlFlow<()>, ProviderError> {
             if let Input::Command(()) = input {
                 (0..3).for_each(|frame| out.datagram(frame));
             }
@@ -1216,7 +1240,12 @@ mod lanes {
         type Command = ();
         type Event = ();
 
-        fn step(&mut self, _now: Duration, input: Input<(), Two>, out: &mut Tx<Two, ()>) -> Result<ControlFlow<()>, ProviderError> {
+        fn step(
+            &mut self,
+            _now: Duration,
+            input: Input<(), Two>,
+            out: &mut Tx<Two, ()>,
+        ) -> Result<ControlFlow<()>, ProviderError> {
             if let Input::Closed(_) = input {
                 out.send(L::A, 1)?;
             }
@@ -1259,7 +1288,12 @@ mod lanes {
         type Command = u8;
         type Event = u8;
 
-        fn step(&mut self, now: Duration, input: Input<u8, One>, out: &mut Tx<One, u8>) -> Result<ControlFlow<()>, ProviderError> {
+        fn step(
+            &mut self,
+            now: Duration,
+            input: Input<u8, One>,
+            out: &mut Tx<One, u8>,
+        ) -> Result<ControlFlow<()>, ProviderError> {
             match input {
                 Input::Command(0) => out.send_until(L::B, APPEND, now + SEC)?,
                 Input::Command(1) => {

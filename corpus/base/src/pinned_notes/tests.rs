@@ -2,8 +2,8 @@ use std::sync::mpsc::Receiver;
 
 use rig_basics::compaction::{CompactionDefault, CompactionPlugin};
 use rig_basics::subagents::SubagentsPlugin;
-use rig_core::catalog::{Catalog, Connector};
 use rig_core::Model;
+use rig_core::catalog::{Catalog, Connector};
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::MemoryStore;
 

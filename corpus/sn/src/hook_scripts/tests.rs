@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
-use rig_core::completion::CompletionRequest;
 use rig_core::Model;
+use rig_core::completion::CompletionRequest;
 use rig_core::test_utils::MockStreamEvent;
 use rig_harness::harness_protocol::{Invocation, SessionId};
 use rig_harness_test_support::{

@@ -80,10 +80,11 @@ pub const INCLUDE_SEARCH_RESULTS_IN_STREAM: OptionKey<Schema<VeniceShared>, bool
 );
 /// `venice_parameters.return_search_results_as_documents`: return the
 /// search results as tool-call documents.
-pub const RETURN_SEARCH_RESULTS_AS_DOCUMENTS: OptionKey<Schema<VeniceShared>, bool> = OptionKey::new(
-    VeniceShared(()),
-    &["venice_parameters", "return_search_results_as_documents"],
-);
+pub const RETURN_SEARCH_RESULTS_AS_DOCUMENTS: OptionKey<Schema<VeniceShared>, bool> =
+    OptionKey::new(
+        VeniceShared(()),
+        &["venice_parameters", "return_search_results_as_documents"],
+    );
 /// `venice_parameters.include_venice_system_prompt`: include Venice's
 /// default system prompt.
 pub const INCLUDE_VENICE_SYSTEM_PROMPT: OptionKey<Schema<VeniceShared>, bool> = OptionKey::new(

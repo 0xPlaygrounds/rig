@@ -4,10 +4,10 @@
 //! (`RunSpec::DEFAULT_OUTPUT_RETRIES`). No live model in the corpus
 //! produced either on request, so both are scripted from the mock model.
 
+use rig::Model;
 use rig::agent::AgentBuilder;
 use rig::effect::EffectFamily;
 use rig::run::OutputMode;
-use rig::Model;
 use rig::test_utils::MockTurn;
 use rig_cassette::agent::AgentReplayExt;
 use serde_json::json;

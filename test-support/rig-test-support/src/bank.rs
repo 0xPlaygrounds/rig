@@ -19,9 +19,7 @@ use base64::Engine as _;
 use futures::StreamExt as _;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use rig_agent::test_utils::MockHttpResponse;
-use rig_core::http_client::{
-    Error, DynHttpClient, HttpClientExt, Request, RequestBody, Response,
-};
+use rig_core::http_client::{DynHttpClient, Error, HttpClientExt, Request, RequestBody, Response};
 use rig_core::wasm_compat::{WasmBoxedStream, WasmCompatSend};
 use serde::Deserialize;
 
@@ -364,7 +362,9 @@ pub fn frames(body: &[u8]) -> Vec<bytes::Bytes> {
 
 /// `entry` as a transport delivers it: a server-sent event stream arrives
 /// one event per chunk.
-fn reply(entry: Option<Entry>) -> Result<Response<WasmBoxedStream<'static, Result<bytes::Bytes, Error>>>, Error> {
+fn reply(
+    entry: Option<Entry>,
+) -> Result<Response<WasmBoxedStream<'static, Result<bytes::Bytes, Error>>>, Error> {
     let entry = entry.ok_or_else(exhausted)?;
     let (status, body, headers) = entry.parts();
     let chunks = if entry.is_sse() {
@@ -372,10 +372,11 @@ fn reply(entry: Option<Entry>) -> Result<Response<WasmBoxedStream<'static, Resul
     } else {
         vec![body]
     };
-    let chunks: WasmBoxedStream<'static, Result<bytes::Bytes, Error>> = Box::pin(futures::stream::iter(chunks).then(|chunk| async move {
-        tokio::task::yield_now().await;
-        Ok::<_, rig_core::http_client::Error>(chunk)
-    }));
+    let chunks: WasmBoxedStream<'static, Result<bytes::Bytes, Error>> =
+        Box::pin(futures::stream::iter(chunks).then(|chunk| async move {
+            tokio::task::yield_now().await;
+            Ok::<_, rig_core::http_client::Error>(chunk)
+        }));
     let mut response = Response::builder()
         .status(status)
         .body(chunks)
@@ -388,8 +389,9 @@ impl HttpClientExt for BankHttpClient {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<bytes::Bytes, Error>>>, Error>>
-    + WasmCompatSend
+    ) -> impl Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<bytes::Bytes, Error>>>, Error>,
+    > + WasmCompatSend
     + 'static {
         std::future::ready(reply(self.next()))
     }

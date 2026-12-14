@@ -1,7 +1,7 @@
 use std::sync::mpsc::Receiver;
 
-use rig_core::message::Message;
 use rig_core::Model;
+use rig_core::message::Message;
 use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::harness_protocol::Home;
 
@@ -123,8 +123,7 @@ fn reported(world: &World, host: Entity) -> bool {
 #[test]
 fn a_failed_test_sends_the_pipeline_back_to_implement_and_the_agent_gets_the_report() {
     let main = Model::from_stream_turns([reply("Noted.")]);
-    let stages =
-        Model::from_stream_turns(["P", "I1", "FAIL: x", "I2", "PASS"].map(reply));
+    let stages = Model::from_stream_turns(["P", "I1", "FAIL: x", "I2", "PASS"].map(reply));
     let home = home("relay-pipeline");
     let (mut app, wakes, host) = session(&MemoryStore::default(), &home, &main, &stages);
 

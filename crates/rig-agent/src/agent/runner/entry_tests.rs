@@ -8,11 +8,11 @@
 
 use futures::StreamExt;
 
-use rig_core::Model;
 use crate::{
     agent::AgentBuilder,
     test_utils::{MockRuntime, MockScript, MockStreamEvent},
 };
+use rig_core::Model;
 
 fn unary_model() -> Model<MockScript, MockRuntime> {
     Model::text("collected")

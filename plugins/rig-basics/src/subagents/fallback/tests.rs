@@ -1,7 +1,7 @@
 use std::sync::mpsc::Receiver;
 
-use rig_core::ProviderResponseError;
 use rig_core::Model;
+use rig_core::ProviderResponseError;
 use rig_core::test_utils::{MockError, MockStreamEvent};
 use rig_harness_test_support::{
     Collected, Ended, MemoryStore, app_on, calls, collect, log_ended, reply, run_until, say,

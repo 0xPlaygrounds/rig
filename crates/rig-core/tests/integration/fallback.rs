@@ -13,7 +13,7 @@ use http::{Request, Response, StatusCode};
 use rig_core::completion::CompletionRequest;
 use rig_core::driver::Fallback;
 use rig_core::error::{FailureClass, ProviderError};
-use rig_core::http_client::{self, Error, DynHttpClient, HttpClientExt, RequestBody};
+use rig_core::http_client::{self, DynHttpClient, Error, HttpClientExt, RequestBody};
 use rig_core::providers::openai::OpenAIConfig;
 use serde_json::Value;
 
@@ -45,8 +45,10 @@ impl HttpClientExt for FallbackHttp {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl std::future::Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>> + Send + 'static
-    {
+    ) -> impl std::future::Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    > + Send
+    + 'static {
         let actions = Arc::clone(&self.actions);
         let bodies = Arc::clone(&self.bodies);
         async move {
@@ -63,7 +65,8 @@ impl HttpClientExt for FallbackHttp {
                 .unwrap_or(ReplyAction::TransportDrop);
             match action {
                 ReplyAction::Response(status, body) => {
-                    let stream: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(futures::stream::iter([Ok(body)]));
+                    let stream: WasmBoxedStream<'static, Result<Bytes, Error>> =
+                        Box::pin(futures::stream::iter([Ok(body)]));
                     Ok(Response::builder()
                         .status(status)
                         .header("content-type", "application/json")

@@ -1,12 +1,12 @@
 use std::sync::mpsc::Receiver;
 
+use rig_core::Model;
 use rig_core::catalog::{Catalog, ModelSpec, Transport};
 use rig_core::effect::{EffectKind, HandlerDescriptor};
 use rig_core::operation::Completion;
 use rig_core::providers::registry::ProviderId;
 use rig_core::serve::adapters::ModelAdapter;
 use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
-use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::prelude::*;
 use rig_harness_test_support::{

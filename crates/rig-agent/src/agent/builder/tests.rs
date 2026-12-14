@@ -1,6 +1,6 @@
 use super::*;
-use rig_core::Model;
 use crate::test_utils::{MockAddTool, MockRuntime, MockScript, MockSubtractTool};
+use rig_core::Model;
 
 /// Tools added through the builder join a shared registry at build, after
 /// the ones it already holds.

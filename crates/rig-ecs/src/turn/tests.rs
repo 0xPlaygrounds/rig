@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use bevy_app::prelude::*;
 use bevy_ecs::message::Messages;
 use bevy_ecs::prelude::*;
+use rig_core::Model;
 use rig_core::catalog::Catalog;
 use rig_core::completion::message::Origin;
 use rig_core::completion::{CompletionRequest, CompletionResponse, Message, Usage};
@@ -16,7 +17,6 @@ use rig_core::operation::Completion;
 use rig_core::serve::ErasedHandler;
 use rig_core::serve::adapters::ModelAdapter;
 use rig_core::streaming::{Part, PartKind, StreamEvent};
-use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_core::tool::ToolResult;
 

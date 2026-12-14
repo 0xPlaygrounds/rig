@@ -247,7 +247,13 @@ fn attach(
 /// time a read ends.
 fn release_read(
     _: On<Insert<ReadFiles>>,
-    mut holds: Query<(Entity, &Reading, &HoldOf, Option<&mut ReadFiles>, Option<&Order>)>,
+    mut holds: Query<(
+        Entity,
+        &Reading,
+        &HoldOf,
+        Option<&mut ReadFiles>,
+        Option<&Order>,
+    )>,
     mut messages: Query<(&Effect, &mut Incoming, &mut Decision)>,
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
@@ -260,7 +266,13 @@ fn release_read(
 /// releases it, in the order the messages to an agent were sent: one waits
 /// until those before it are read. The holds in `gone` are being removed.
 fn release(
-    holds: &mut Query<(Entity, &Reading, &HoldOf, Option<&mut ReadFiles>, Option<&Order>)>,
+    holds: &mut Query<(
+        Entity,
+        &Reading,
+        &HoldOf,
+        Option<&mut ReadFiles>,
+        Option<&Order>,
+    )>,
     messages: &mut Query<(&Effect, &mut Incoming, &mut Decision)>,
     gone: &[Entity],
     notices: &mut MessageWriter<Notice>,
@@ -309,7 +321,13 @@ fn release(
 /// it, such as a stop or the kernel dropping its message ([`release`]).
 fn release_removed(
     removed: On<Remove<Reading>>,
-    mut holds: Query<(Entity, &Reading, &HoldOf, Option<&mut ReadFiles>, Option<&Order>)>,
+    mut holds: Query<(
+        Entity,
+        &Reading,
+        &HoldOf,
+        Option<&mut ReadFiles>,
+        Option<&Order>,
+    )>,
     mut messages: Query<(&Effect, &mut Incoming, &mut Decision)>,
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,

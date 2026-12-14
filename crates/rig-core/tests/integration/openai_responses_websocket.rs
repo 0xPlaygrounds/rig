@@ -26,14 +26,21 @@ use std::time::Duration;
 
 /// A session over a memory link with an explicit event timeout, with the
 /// link and the clock the test moves.
-fn session_with_timeout(event_timeout: Option<Duration>) -> (ResponsesWebSocketSession<Manual>, Memory<ResponsesSocket>, Manual) {
+fn session_with_timeout(
+    event_timeout: Option<Duration>,
+) -> (
+    ResponsesWebSocketSession<Manual>,
+    Memory<ResponsesSocket>,
+    Manual,
+) {
     let (link, clock) = (Memory::default(), Manual::default());
     // The HTTP transport is never used: a session borrows the wire only.
     let model = OpenAIConfig::new("test-key")
         .connect(RecordingHttpClient::new("{}"))
         .responses("gpt-4o");
     let (wire, opened) = (model.wire.clone(), link.folded());
-    let session = ResponsesWebSocketSession::from_opened(wire, opened, event_timeout, clock.clone());
+    let session =
+        ResponsesWebSocketSession::from_opened(wire, opened, event_timeout, clock.clone());
     (session, link, clock)
 }
 

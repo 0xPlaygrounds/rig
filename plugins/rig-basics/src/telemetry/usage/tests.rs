@@ -2,13 +2,13 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use bevy_tasks::futures_lite::{StreamExt, stream};
+use rig_core::Model;
 use rig_core::catalog::Catalog;
 use rig_core::completion::{CompletionRequest, Message};
 use rig_core::effect::{EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerKey};
 use rig_core::error::ErrorReport;
 use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
 use rig_core::streaming::{Item, Part, Relayed, StreamEvent};
-use rig_core::Model;
 use rig_core::test_utils::MockStreamEvent;
 use rig_ecs::effects::Handler;
 use rig_harness_test_support::MemoryStore;
@@ -306,8 +306,7 @@ fn stale_context_survives_restore_and_unreported_replies_for_each_agent() {
             MockStreamEvent::final_response_with_total_tokens(tokens),
         ]
     };
-    let model =
-        Model::from_stream_turns([reported(500), reply("no usage"), reported(700)]);
+    let model = Model::from_stream_turns([reported(500), reply("no usage"), reported(700)]);
     let store = MemoryStore::default();
     let (mut app, wakes) = start(&store);
     let Some(connection) = connect(&model) else {

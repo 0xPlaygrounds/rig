@@ -161,13 +161,19 @@ pub struct Offer {
 
 impl Offer {
     /// An offer posted as a multipart form.
-    pub(crate) fn form(request: Request<MultipartForm>, read: fn(&http::HeaderMap, &[u8]) -> Result<Answer, ProviderError>) -> Self {
+    pub(crate) fn form(
+        request: Request<MultipartForm>,
+        read: fn(&http::HeaderMap, &[u8]) -> Result<Answer, ProviderError>,
+    ) -> Self {
         let request = Offered::Form(request);
         Self { request, read }
     }
 
     /// An offer posted as a JSON body.
-    pub(crate) fn json(request: Request<Bytes>, read: fn(&http::HeaderMap, &[u8]) -> Result<Answer, ProviderError>) -> Self {
+    pub(crate) fn json(
+        request: Request<Bytes>,
+        read: fn(&http::HeaderMap, &[u8]) -> Result<Answer, ProviderError>,
+    ) -> Self {
         let request = Offered::Json(request);
         Self { request, read }
     }
@@ -985,7 +991,11 @@ impl<M: LiveMachine> LinkSession<M> {
     }
 
     /// Step the live machine with high-frequency media input (no [`CommandId`]).
-    pub fn media(&mut self, now: Duration, media: LiveMedia) -> Result<ControlFlow<()>, ProviderError> {
+    pub fn media(
+        &mut self,
+        now: Duration,
+        media: LiveMedia,
+    ) -> Result<ControlFlow<()>, ProviderError> {
         self.command(now, LiveInput::Media(media))
     }
 
@@ -1204,7 +1214,10 @@ pub(crate) fn send_mic_frame<W: LiveWire, E>(
 ///
 /// # Errors
 /// Returns the error of queueing that event.
-pub fn closed<P: Protocol, E>(close: Option<Close>, out: &mut Tx<P, LiveEvent<E>>) -> Result<ControlFlow<()>, ProviderError> {
+pub fn closed<P: Protocol, E>(
+    close: Option<Close>,
+    out: &mut Tx<P, LiveEvent<E>>,
+) -> Result<ControlFlow<()>, ProviderError> {
     if let Some(Close { code, reason }) = close.filter(|close| close.code != 1000) {
         out.emit(LiveEvent::Error(LiveError::Closed { code, reason }))?;
     }

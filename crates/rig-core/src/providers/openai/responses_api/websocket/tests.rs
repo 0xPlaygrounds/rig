@@ -268,13 +268,20 @@ fn turns(
 }
 
 /// One poll of a turn: it never waits.
-fn poll(session: &mut LinkSession<ResponsesTurns>, clock: &Manual) -> Poll<Result<ControlFlow<()>, ProviderError>> {
+fn poll(
+    session: &mut LinkSession<ResponsesTurns>,
+    clock: &Manual,
+) -> Poll<Result<ControlFlow<()>, ProviderError>> {
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     session.poll_turn(&mut cx, clock)
 }
 
 /// Ask for a turn at `now`, as the session's owner does.
-fn ask(session: &mut LinkSession<ResponsesTurns>, now: Duration, prompt: &str) -> Result<ControlFlow<()>, ProviderError> {
+fn ask(
+    session: &mut LinkSession<ResponsesTurns>,
+    now: Duration,
+    prompt: &str,
+) -> Result<ControlFlow<()>, ProviderError> {
     let request = crate::completion::CompletionRequest::new(prompt);
     let create = session.machine().create(request, Default::default())?;
     session.command(now, ResponsesAsk::Create(create))

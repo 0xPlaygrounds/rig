@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use corpus_rf_02::{ChatService, Conversations, InMemoryConversations, decode};
 use rig_agent::AgentBuilder;
-use rig_core::message::Message;
 use rig_core::Model;
+use rig_core::message::Message;
 use rig_core::test_utils::MockTurn;
 
 #[tokio::main]

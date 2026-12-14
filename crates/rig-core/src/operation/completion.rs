@@ -236,7 +236,10 @@ impl Operation for Completion {
 }
 
 impl crate::wire::reply::Closing<Completion> for Assembled {
-    fn close(state: &mut State<Completion>, items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>) {
+    fn close(
+        state: &mut State<Completion>,
+        items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
+    ) {
         let State {
             fold, end, notes, ..
         } = state;
@@ -1072,7 +1075,12 @@ impl ReplyFold {
     /// is unfinished only when the reply was `cut` (its finish truncated
     /// the output), since a finish that did not cut it leaves it a call
     /// the provider sent as it is.
-    pub(crate) fn close_open(&mut self, items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>, notes: &mut Vec<Note>, cut: bool) {
+    pub(crate) fn close_open(
+        &mut self,
+        items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
+        notes: &mut Vec<Note>,
+        cut: bool,
+    ) {
         let mut closing: Vec<(usize, Draft, (Closing, bool))> = std::mem::take(&mut self.held)
             .into_iter()
             .map(|(index, draft)| (index, draft, (Closing::Incomplete, cut)))
@@ -1306,7 +1314,12 @@ fn emit(items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>, event: S
 }
 
 /// Carry the start of `part`, a tool call's with the tool it names.
-fn start(items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>, part: Part, kind: PartKind, name: Option<ToolName>) {
+fn start(
+    items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
+    part: Part,
+    kind: PartKind,
+    name: Option<ToolName>,
+) {
     emit(items, StreamEvent::Start { part, kind, name });
 }
 

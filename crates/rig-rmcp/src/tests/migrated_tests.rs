@@ -699,9 +699,9 @@ async fn disconnected_directly_registered_mcp_tool_is_retired_on_dispatch() {
 #[tokio::test]
 async fn builder_rmcp_tools_thread_timeout_into_registered_tools() {
     use rig_agent::agent::AgentBuilder;
-    use rig_core::Model;
     use rig_agent::tool::DynamicTool;
     use rig_agent::tool::{ToolContext, ToolErrorKind};
+    use rig_core::Model;
     use rmcp::model::{
         CallToolRequestParams, CallToolResponse, ClientConfig, ErrorData, Implementation,
         ProtocolVersion, ServerCapabilities, ServerConfig, Tool,

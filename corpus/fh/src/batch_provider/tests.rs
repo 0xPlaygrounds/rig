@@ -119,8 +119,10 @@ impl HttpClientExt for Fake {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    > + WasmCompatSend
+    + 'static {
         let (parts, body) = req.into_parts();
         let body = match body {
             RequestBody::Bytes(body) => body,
@@ -131,7 +133,8 @@ impl HttpClientExt for Fake {
             Value::String(lines) => Bytes::from(lines),
             other => Bytes::from(other.to_string()),
         };
-        let body: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(futures::stream::iter([Ok(bytes)]));
+        let body: WasmBoxedStream<'static, Result<Bytes, Error>> =
+            Box::pin(futures::stream::iter([Ok(bytes)]));
         let response = Response::builder().status(StatusCode::OK).body(body);
         future::ready(response.map_err(http_client::Error::Protocol))
     }

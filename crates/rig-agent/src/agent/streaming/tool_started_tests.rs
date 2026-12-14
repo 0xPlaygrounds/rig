@@ -14,11 +14,11 @@ use crate::agent::hook::{AgentHook, HookContext};
 use crate::agent::{
     AgentBuilder, DispatchAction, DispatchEvent, InvalidToolCallAction, InvalidToolCallContext,
 };
-use rig_core::Model;
 use crate::test_utils::{
-    MockAddTool, MockRuntime, MockScript, MockOperationArgs, MockStreamEvent, MockToolError,
+    MockAddTool, MockOperationArgs, MockRuntime, MockScript, MockStreamEvent, MockToolError,
 };
 use crate::tool::{Tool, ToolContext};
+use rig_core::Model;
 
 /// The call a start item reports.
 fn started(item: &MultiTurnStreamItem) -> Option<&ToolCall> {

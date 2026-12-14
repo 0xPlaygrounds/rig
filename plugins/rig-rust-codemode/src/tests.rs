@@ -209,8 +209,7 @@ fn stop_turn_ends_the_program_and_its_waiting_tool_call() {
         std::thread::sleep(std::time::Duration::from_secs(60));"#,
         pid_file.to_string_lossy()
     );
-    let model =
-        Model::from_stream_turns([calls("rust", RUN_RUST, json!({"code": code}))]);
+    let model = Model::from_stream_turns([calls("rust", RUN_RUST, json!({"code": code}))]);
     let (mut app, wake, agent) = app(&root, &model);
     app.add_systems(AgentPass, hold_echo.in_set(Stage::Gate));
     app.finish();

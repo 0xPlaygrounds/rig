@@ -9,11 +9,11 @@
 //! recorder are the cells, not the provider. The enumeration and the
 //! replays live in `crates/rig-cassette/tests/corpus_leftovers.rs`.
 
+use rig::Model;
 use rig::agent::AgentBuilder;
 use rig::effect::{EffectFamily, HandlerKey};
 use rig::handlers::Handlers;
 use rig::serve::ErasedHandler;
-use rig::Model;
 use rig::test_utils::{MockRuntime, MockScript, MockTurn};
 use rig_cassette::agent::AgentReplayExt;
 use rig_cassette::effect_log::{EffectLog, EffectLogRecorder};

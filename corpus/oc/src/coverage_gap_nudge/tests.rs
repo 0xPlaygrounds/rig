@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::{EditTool, WriteTool};
-use rig_core::message::{Message, UserContent as Content};
 use rig_core::Model;
+use rig_core::message::{Message, UserContent as Content};
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::clock::ClockPlugin;
 use rig_harness_test_support::{
@@ -261,8 +261,7 @@ fn a_new_message_kills_the_running_command() {
     assert!(dir.is_some(), "a scratch project");
     let Some(dir) = dir else { return };
     std::fs::write(dir.join("slow"), "").ok();
-    let model =
-        Model::from_stream_turns([handle_zero(&dir), reply("Done."), reply("Sure.")]);
+    let model = Model::from_stream_turns([handle_zero(&dir), reply("Done."), reply("Sure.")]);
     let (mut app, wakes, agent) = app(&dir, &model);
 
     say(&mut app, agent, "Handle division by zero.");

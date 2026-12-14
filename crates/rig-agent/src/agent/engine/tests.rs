@@ -22,15 +22,15 @@ use crate::agent::streaming::MultiTurnStreamItem;
 use crate::completion::{Message, PromptError, Usage};
 use crate::run::OutputMode;
 use crate::streaming::{Item, StreamEvent};
-use rig_core::Model;
 use crate::test_utils::{
-    Counted, MockAddTool, MockRuntime, MockOperationArgs, MockScript, MockStreamEvent,
+    Counted, MockAddTool, MockOperationArgs, MockRuntime, MockScript, MockStreamEvent,
     MockSubtractTool, MockToolError, MockTurn, drive_to_final_response,
 };
 use crate::tool::{
     Tool, ToolContext, ToolExecutionError,
     server::{ToolServer, ToolServerHandle},
 };
+use rig_core::Model;
 use rig_core::driver::{Exchange, Opening};
 use rig_core::message::{
     AssistantContent, ToolCall as MessageToolCall, ToolChoice, ToolFunction, UserContent,
@@ -692,12 +692,12 @@ mod structured_tool_results {
         AgentBuilder, AgentHook, DispatchAction, DispatchEvent, HookContext, HookStack,
         OutcomeAction, OutcomeEvent,
     };
-    use rig_core::Model;
     use crate::test_utils::{
-        MockAddTool, MockRuntime, MockScript, MockDeniedTool, MockFailingTool, MockHandledFailureTool,
-        MockMetadataTool, MockRequestId, MockStreamEvent, MockTurn, drive_to_final_response,
+        MockAddTool, MockDeniedTool, MockFailingTool, MockHandledFailureTool, MockMetadataTool,
+        MockRequestId, MockRuntime, MockScript, MockStreamEvent, MockTurn, drive_to_final_response,
     };
     use crate::tool::{ToolErrorKind, ToolResult};
+    use rig_core::Model;
 
     /// Records, for every `ToolResult` event, a compact outcome label and the
     /// model-visible result string — the machine metadata a policy reads.
@@ -1430,20 +1430,17 @@ mod structured_tool_results {
         ]);
 
         let observer = OutcomeHook::default();
-        let response = AgentBuilder::new(Model::from_turns([
-            turn,
-            MockTurn::text("done"),
-        ]))
-        .tool(MockAddTool)
-        .tool(MockFailingTool::new(ToolErrorKind::Timeout))
-        .add_hook(observer.clone())
-        .build()
-        .prompt("go")
-        .max_turns(3)
-        .tool_concurrency(2)
-        .run()
-        .await
-        .expect("run should succeed");
+        let response = AgentBuilder::new(Model::from_turns([turn, MockTurn::text("done")]))
+            .tool(MockAddTool)
+            .tool(MockFailingTool::new(ToolErrorKind::Timeout))
+            .add_hook(observer.clone())
+            .build()
+            .prompt("go")
+            .max_turns(3)
+            .tool_concurrency(2)
+            .run()
+            .await
+            .expect("run should succeed");
 
         // Hook order may interleave under concurrency, so compare as a set.
         let mut outcomes = observer.outcomes();
@@ -1495,9 +1492,9 @@ mod span_safety_net {
 
     use crate::agent::{AgentBuilder, HookContext, OutcomeAction, OutcomeEvent};
     use crate::completion::Usage;
-    use rig_core::Model;
     use crate::test_utils::{MockAddTool, MockRuntime, MockScript, MockTurn, TraceCapture};
     use crate::tool::{ToolContext, ToolExecutionError};
+    use rig_core::Model;
 
     fn usage(input: u64, output: u64) -> Usage {
         Usage::new().input_tokens(input).output_tokens(output)
@@ -1866,8 +1863,7 @@ async fn touch_log(paths: &[&str], ordered: bool) -> Vec<String> {
             ),
         ))
     });
-    let model =
-        Model::from_turns([MockTurn::from_contents(calls), MockTurn::text("done")]);
+    let model = Model::from_turns([MockTurn::from_contents(calls), MockTurn::text("done")]);
     let tool = TouchTool::default();
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -2945,9 +2941,7 @@ async fn run_streaming_scenario(
     shape: StreamShape,
     extra: impl AgentHook + 'static,
 ) -> ParityOutcome {
-    let model = Model::from_stream_turns(
-        turns.iter().map(|turn| turn.as_stream_events(shape)),
-    );
+    let model = Model::from_stream_turns(turns.iter().map(|turn| turn.as_stream_events(shape)));
     let hook = RecordingHook::default();
     let mut stream = AgentBuilder::new(model)
         .tool(MockAddTool)
@@ -4477,8 +4471,7 @@ async fn human_in_the_loop_abort_terminates_the_run() {
     const ABORT_REASON: &str = "aborted by the human reviewer";
 
     // Blocking driver: the run resolves to a Cancelled error.
-    let blocking_model =
-        Model::from_turns(turns.iter().map(ScriptedTurn::as_blocking_turn));
+    let blocking_model = Model::from_turns(turns.iter().map(ScriptedTurn::as_blocking_turn));
     let err = AgentBuilder::new(blocking_model)
         .tool(MockAddTool)
         .build()
@@ -5242,13 +5235,11 @@ where
 #[tokio::test]
 async fn unary_provider_error_closes_its_completion_dispatch() -> anyhow::Result<()> {
     let hook = CompletionPairingHook::default();
-    let result = AgentBuilder::new(Model::from_turns([
-        MockTurn::provider_response_error(
-            http::StatusCode::TOO_MANY_REQUESTS,
-            r#"{"error":"rate limited"}"#,
-            "req-failed",
-        ),
-    ]))
+    let result = AgentBuilder::new(Model::from_turns([MockTurn::provider_response_error(
+        http::StatusCode::TOO_MANY_REQUESTS,
+        r#"{"error":"rate limited"}"#,
+        "req-failed",
+    )]))
     .add_hook(hook.clone())
     .build()
     .prompt(Message::user("hi"))

@@ -1,8 +1,8 @@
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
-use rig_core::catalog::{Catalog, Connector};
 use rig_core::Model;
+use rig_core::catalog::{Catalog, Connector};
 use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{app_on, calls, connect, first_agent, reply, run_until, start_call};

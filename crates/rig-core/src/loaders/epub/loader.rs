@@ -77,7 +77,9 @@ impl<'a, P> EpubFileLoader<'a, Result<PathBuf, EpubLoaderError>, P> {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn load_with_path(self) -> EpubFileLoader<'a, Result<(PathBuf, EpubDoc<BufReader<File>>), EpubLoaderError>, P> {
+    pub fn load_with_path(
+        self,
+    ) -> EpubFileLoader<'a, Result<(PathBuf, EpubDoc<BufReader<File>>), EpubLoaderError>, P> {
         EpubFileLoader {
             iterator: Box::new(self.iterator.map(Loadable::load_with_path)),
             _processor: PhantomData,
@@ -196,7 +198,9 @@ impl<'a, P: TextProcessor> EpubFileLoader<'a, (PathBuf, EpubDoc<BufReader<File>>
     /// # Ok(())
     /// # }
     /// ```
-    pub fn by_chapter(self) -> EpubFileLoader<'a, (PathBuf, Vec<(usize, Result<String, EpubLoaderError>)>), P> {
+    pub fn by_chapter(
+        self,
+    ) -> EpubFileLoader<'a, (PathBuf, Vec<(usize, Result<String, EpubLoaderError>)>), P> {
         EpubFileLoader {
             iterator: Box::new(
                 self.iterator

@@ -9,8 +9,8 @@
 //! the corpus that is. It still holds the corpus contract: recorded once by
 //! this producer, replayed by rig-cassette with nothing behind the keys.
 
-use rig::agent::AgentBuilder;
 use rig::Model;
+use rig::agent::AgentBuilder;
 use rig::test_utils::{MockRuntime, MockScript, MockTurn};
 use rig::tool::{Tool, ToolContext, ToolExecutionError};
 use rig_cassette::agent::AgentReplayExt;

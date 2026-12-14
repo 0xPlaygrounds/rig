@@ -645,7 +645,11 @@ fn validate_review(review: &Rows) -> Result<(), String> {
 /// from another with `from`, or carries the facts itself.
 fn gone_from_models_dev(rows: &Rows, review: &Rows) -> Result<(), String> {
     let listed_vendor = |vendor: &str| KEYS.iter().any(|(_, ours)| *ours == vendor);
-    for (vendor, models) in review.vendors.iter().filter(|(vendor, _)| listed_vendor(vendor)) {
+    for (vendor, models) in review
+        .vendors
+        .iter()
+        .filter(|(vendor, _)| listed_vendor(vendor))
+    {
         for (id, reviewed) in models {
             let listed = rows.row(vendor, id).is_some();
             if !listed && !reviewed.contains_key("from") && !reviewed.contains_key("name") {
@@ -673,12 +677,11 @@ fn apply(rows: &mut Rows, review: &Rows) -> Result<(), String> {
     };
     for (vendor, id, reviewed) in reviewed_rows(false).chain(reviewed_rows(true)) {
         let mut row = match copies(reviewed).map_err(|error| format!("{vendor}/{id}: {error}"))? {
-            Some((from_vendor, from_id)) => rows
-                .row(from_vendor, from_id)
-                .cloned()
-                .ok_or_else(|| {
+            Some((from_vendor, from_id)) => {
+                rows.row(from_vendor, from_id).cloned().ok_or_else(|| {
                     format!("{vendor}/{id}: no row {from_vendor}/{from_id} to start from")
-                })?,
+                })?
+            }
             None => rows.row(vendor, id).cloned().unwrap_or_default(),
         };
         let mut over = reviewed.clone();

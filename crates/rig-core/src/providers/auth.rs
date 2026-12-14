@@ -25,7 +25,8 @@ pub struct DeviceCodePrompt {
 /// Optional callback invoked when an OAuth device flow needs user action.
 #[derive(Clone, Default)]
 pub struct DeviceCodeHandler(
-    #[cfg(not(target_family = "wasm"))] pub(crate) Option<Arc<dyn Fn(DeviceCodePrompt) + Send + Sync>>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate)  Option<Arc<dyn Fn(DeviceCodePrompt) + Send + Sync>>,
     #[cfg(target_family = "wasm")] pub(crate) Option<Arc<dyn Fn(DeviceCodePrompt)>>,
 );
 
@@ -89,9 +90,11 @@ pub enum AuthError {
     #[error("token store failed: {0}")]
     Store(
         #[cfg(not(target_family = "wasm"))]
-        #[source] Box<dyn std::error::Error + Send + Sync>,
+        #[source]
+        Box<dyn std::error::Error + Send + Sync>,
         #[cfg(target_family = "wasm")]
-        #[source] Box<dyn std::error::Error>,
+        #[source]
+        Box<dyn std::error::Error>,
     ),
 }
 

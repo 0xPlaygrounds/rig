@@ -22,8 +22,8 @@ fn session(turn_detection: Value) -> Value {
 }
 
 #[tokio::test]
-async fn a_truncate_stops_the_audio_and_every_client_event_is_recorded_in_order(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn a_truncate_stops_the_audio_and_every_client_event_is_recorded_in_order()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let update = json!({"type": "session.update",
         "session": {"type": "realtime", "audio": {"input": {"turn_detection": null}}}});
     let script = Script::new()

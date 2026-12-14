@@ -734,9 +734,10 @@ const FIRST_TAG: ExtraKey<Schema<FakeShared>, String> =
 const ALL_TAGS: ExtraKey<Schema<FakeShared>, Vec<String>> =
     ExtraKey::new(FakeShared(()), &["tags"]);
 const CHAT_ONLY: ExtraKey<Schema<FakeChat>, String> = ExtraKey::new(FakeChat(()), &["other"]);
-const TAG_COUNT: ExtraKey<Schema<FakeShared>, usize> = ExtraKey::with_codec(FakeShared(()), &["tags"], |tags| {
-    Ok(tags.as_array().map(Vec::len))
-});
+const TAG_COUNT: ExtraKey<Schema<FakeShared>, usize> =
+    ExtraKey::with_codec(FakeShared(()), &["tags"], |tags| {
+        Ok(tags.as_array().map(Vec::len))
+    });
 
 /// A reply key reads its one field of its own provider's reply on its own
 /// routes: `None` for another provider, another route, or an absent,

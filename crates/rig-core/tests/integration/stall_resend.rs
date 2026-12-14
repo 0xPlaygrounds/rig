@@ -15,9 +15,9 @@ use http::{Request, Response, StatusCode};
 use rig_core::ProviderError;
 use rig_core::completion::CompletionRequest;
 use rig_core::driver::{PolicyClock, STREAM_IDLE_TIMEOUT, StallPolicy};
-use rig_core::http_client::{Error, DynHttpClient, HttpClientExt, RequestBody};
+use rig_core::http_client::{DynHttpClient, Error, HttpClientExt, RequestBody};
 use rig_core::providers::openai::OpenAIConfig;
-use rig_core::wasm_compat::{WasmBoxedStream, WasmBoxedFuture};
+use rig_core::wasm_compat::{WasmBoxedFuture, WasmBoxedStream};
 
 #[derive(Clone, Default)]
 struct ManualClock {
@@ -143,8 +143,9 @@ impl HttpClientExt for SseHttp {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl std::future::Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>>
-    + Send
+    ) -> impl std::future::Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    > + Send
     + 'static {
         let clock = self.clock.clone();
         let scripts = Arc::clone(&self.scripts);
@@ -176,7 +177,8 @@ impl HttpClientExt for SseHttp {
                         .body(body)?);
                 }
                 SseScript::AnonymousRefusal => {
-                    let body: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(futures::stream::pending());
+                    let body: WasmBoxedStream<'static, Result<Bytes, Error>> =
+                        Box::pin(futures::stream::pending());
                     return Ok(Response::builder()
                         .status(StatusCode::FORBIDDEN)
                         .body(body)?);
@@ -184,7 +186,8 @@ impl HttpClientExt for SseHttp {
                 SseScript::Refused(status, retry_after) => {
                     let prefix = Bytes::from_static(br#"{"error":{"message":"private-prefix"#);
                     let chunks = futures::stream::iter([Ok(prefix)]);
-                    let body: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(chunks.chain(futures::stream::pending()));
+                    let body: WasmBoxedStream<'static, Result<Bytes, Error>> =
+                        Box::pin(chunks.chain(futures::stream::pending()));
                     return Ok(Response::builder()
                         .status(status)
                         .header("x-request-id", "private-id")

@@ -4,13 +4,12 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use rig_core::Model;
 use rig_core::catalog::Catalog;
 use rig_core::http_client::{
-    self, Error, Bytes, DynHttpClient, HttpClientExt, Request, RequestBody, Response,
-    StatusCode,
+    self, Bytes, DynHttpClient, Error, HttpClientExt, Request, RequestBody, Response, StatusCode,
 };
 use rig_core::providers::registry::ConnectOptions;
-use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_core::wasm_compat::{WasmBoxedStream, WasmCompatSend};
 use rig_harness::settings::Settings;
@@ -57,8 +56,10 @@ impl HttpClientExt for Fake {
     fn send(
         &self,
         request: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    > + WasmCompatSend
+    + 'static {
         let body = match request.into_body() {
             RequestBody::Bytes(body) => body,
             RequestBody::Multipart(_) => Bytes::new(),
@@ -76,7 +77,8 @@ impl HttpClientExt for Fake {
                 why,
             ))),
         });
-        let stream: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(futures::stream::iter(chunks));
+        let stream: WasmBoxedStream<'static, Result<Bytes, Error>> =
+            Box::pin(futures::stream::iter(chunks));
         let response = Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "text/event-stream")

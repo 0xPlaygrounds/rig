@@ -3,8 +3,8 @@ use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::{ReadTool, WriteTool};
 use rig_basics::subagents::{SpawnSubagent, SubagentsPlugin};
-use rig_core::message::Message;
 use rig_core::Model;
+use rig_core::message::Message;
 use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::harness_protocol::Invocation;
 use rig_harness::host::exit::ExitPlugin;

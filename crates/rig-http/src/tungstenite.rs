@@ -60,7 +60,9 @@ impl WebSocketClientExt for TungsteniteClient {
 
 /// Build a tungstenite handshake request, returning an error for an invalid URI.
 /// Caller headers, including authentication, override generated handshake headers.
-fn client_request(request: Request<NoBody>) -> Result<tungstenite::handshake::client::Request, Error> {
+fn client_request(
+    request: Request<NoBody>,
+) -> Result<tungstenite::handshake::client::Request, Error> {
     let (parts, _) = request.into_parts();
     let mut request = parts
         .uri
@@ -81,7 +83,15 @@ struct ConnectTimeout(Duration);
 async fn handshake(
     request: tungstenite::handshake::client::Request,
     timeout: Option<Duration>,
-) -> Result<(tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, tungstenite::handshake::client::Response), Error> {
+) -> Result<
+    (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        tungstenite::handshake::client::Response,
+    ),
+    Error,
+> {
     let connect = async {
         // No user-space write buffer and no send delay: a setting that
         // cannot be applied fails the connection.

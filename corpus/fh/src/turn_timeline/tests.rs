@@ -1,10 +1,10 @@
 use std::sync::mpsc::Receiver;
 
 use rig_basics::subagents::{SubagentsPlugin, TASK};
+use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector};
 use rig_core::effect::EffectKind;
 use rig_core::serve::{BeforeServe as Pass, Intercept};
-use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::rig_ecs::effects::Handler;

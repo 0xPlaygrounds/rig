@@ -1,6 +1,6 @@
+use rig_core::Model;
 use rig_core::completion::CompletionRequest;
 use rig_core::message::{Message, UserContent};
-use rig_core::Model;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::rig_ecs::commands::CommandPlugin;
 use rig_harness_test_support::{
@@ -69,10 +69,8 @@ fn status(app: &App) -> String {
 
 #[test]
 fn edits_the_input_as_vim_does_and_leaves_other_keys_alone() {
-    let model = Model::from_stream_turns([
-        reply("Noted."),
-        calls("c1", "wait", serde_json::json!({})),
-    ]);
+    let model =
+        Model::from_stream_turns([reply("Noted."), calls("c1", "wait", serde_json::json!({}))]);
     let home = scratch_home("sn-vim-input");
     let (mut app, wakes) = app_in(&home, &SessionId::generate());
     app.insert_resource(scripted_models([("test/model", &model)]))

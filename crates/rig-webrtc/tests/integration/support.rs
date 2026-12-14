@@ -178,7 +178,12 @@ impl Machine for Talk {
     type Command = Say;
     type Event = String;
 
-    fn step(&mut self, _: Duration, input: Input<Say, Chat>, out: &mut Tx<Chat, String>) -> Result<ControlFlow<()>, ProviderError> {
+    fn step(
+        &mut self,
+        _: Duration,
+        input: Input<Say, Chat>,
+        out: &mut Tx<Chat, String>,
+    ) -> Result<ControlFlow<()>, ProviderError> {
         match input {
             Input::Opened(meta) => (self.opened, self.id) = (true, meta.request_id),
             Input::Command(Say::Text(text)) => out.send(Sole, text)?,

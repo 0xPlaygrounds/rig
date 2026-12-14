@@ -122,12 +122,8 @@ fn last_user_message(model: &Model<MockScript, MockRuntime>) -> Vec<String> {
 
 #[test]
 fn comments_go_with_the_next_message() {
-    let model = Model::from_stream_turns([
-        reply(PLAN),
-        reply(NEXT),
-        reply("Revised."),
-        reply("Noted."),
-    ]);
+    let model =
+        Model::from_stream_turns([reply(PLAN), reply(NEXT), reply("Revised."), reply("Noted.")]);
     let home = scratch_home("ct-reply-review-comments");
     let (mut app, wakes) = app_in(&home, &SessionId::generate());
     app.add_plugins((AgentPlugin, SessionLogPlugin, ReviewCommentsPlugin))

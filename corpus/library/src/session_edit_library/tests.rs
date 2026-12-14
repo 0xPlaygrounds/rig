@@ -1,7 +1,7 @@
 use std::fmt::Display;
 
-use rig_core::message::{AssistantMessage, ToolName};
 use rig_core::Model;
+use rig_core::message::{AssistantMessage, ToolName};
 use rig_harness::prelude::{
     Agent, AgentPlugin, AppToolsExt, Deliver, DeliveryMode, Entity, On, SessionLogPlugin,
     SpawnedBy, ToolCalled, ToolOptions, TurnOutcome, With, Without,

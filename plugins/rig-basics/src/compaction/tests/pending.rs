@@ -38,8 +38,13 @@ impl HttpClientExt for PendingHttp {
     fn send(
         &self,
         _request: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<http_client::Bytes, Error>>>, Error>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = Result<
+            Response<WasmBoxedStream<'static, Result<http_client::Bytes, Error>>>,
+            Error,
+        >,
+    > + WasmCompatSend
+    + 'static {
         self.hang()
     }
 }

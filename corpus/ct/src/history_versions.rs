@@ -119,7 +119,12 @@ pub struct Shadow(Chat);
 /// each that is not an append.
 fn record(
     mut committed: MessageReader<ConversationChanged>,
-    mut agents: Query<(Entity, Ref<Conversation>, &mut ConvVersions, Option<&mut Shadow>)>,
+    mut agents: Query<(
+        Entity,
+        Ref<Conversation>,
+        &mut ConvVersions,
+        Option<&mut Shadow>,
+    )>,
     mut commands: Commands,
 ) {
     let mut changes: HashMap<Entity, Vec<&ChangeRecord>> = HashMap::new();

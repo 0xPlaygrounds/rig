@@ -96,8 +96,7 @@ fn cli_allowlists_filter_the_first_request_and_enforce_actual_dispatch() {
         (Some("allowed"), vec!["allowed"], "denied", false, true),
         (None, vec!["allowed", "denied"], "missing", false, false),
     ] {
-        let model =
-            Model::from_stream_turns([calls("c1", called, json!({})), reply("done")]);
+        let model = Model::from_stream_turns([calls("c1", called, json!({})), reply("done")]);
         let (mut app, wakes, lines, input) = restricted_run(&model, tools, ToolAccess::all());
         send(
             &input,
@@ -216,8 +215,7 @@ fn unknown_cli_tool_names_are_refused_before_any_model_call() {
 
 #[test]
 fn a_tool_a_later_plugin_registers_can_be_named() {
-    let model =
-        Model::from_stream_turns([calls("c1", "late", json!({})), reply("done")]);
+    let model = Model::from_stream_turns([calls("c1", "late", json!({})), reply("done")]);
     let (app, lines) = one_shot("Run it.", Some(MODEL), &model, true, |app| {
         app.add_plugins(LatePlugin);
         let flag = (TOOLS.to_owned(), Some("late".to_owned()));
@@ -273,10 +271,7 @@ fn actual_tui_policy_compaction_and_persistence_have_no_stage_conflicts() {
 fn policy_and_persistence_are_ordered_for_every_front() {
     for front in ["tui", FRONT, JSON] {
         for tools in [None, Some(""), Some("allowed")] {
-            let model = Model::from_stream_turns([
-                calls("c1", "denied", json!({})),
-                reply("done"),
-            ]);
+            let model = Model::from_stream_turns([calls("c1", "denied", json!({})), reply("done")]);
             let (mut app, wakes, _lines, _input) =
                 restricted_run_with(&model, tools, ToolAccess::only(["denied"]), |app| {
                     if front != JSON {
@@ -474,10 +469,8 @@ fn delegated_subagents_obey_inherited_and_cli_limits() {
             "allowed,denied,task"
         };
         let parent_model = silent();
-        let child_model = Model::from_stream_turns([
-            calls("child-call", called, json!({})),
-            reply("child done"),
-        ]);
+        let child_model =
+            Model::from_stream_turns([calls("child-call", called, json!({})), reply("child done")]);
         let (mut app, wakes, lines, _input) = restricted_run_with(
             &parent_model,
             Some(tools),

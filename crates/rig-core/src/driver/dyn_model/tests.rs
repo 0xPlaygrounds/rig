@@ -6,14 +6,12 @@ use futures::StreamExt;
 use serde_json::{Value, json};
 
 use super::DynModel;
+use crate::Model;
 use crate::completion::{CompletionRequest, Usage};
 use crate::message::AssistantContent;
 use crate::operation::Completion;
 use crate::streaming::StreamEvent;
-use crate::Model;
-use crate::test_utils::{
-    CapturedSpan, MockStreamEvent, MockTurn, TraceCapture,
-};
+use crate::test_utils::{CapturedSpan, MockStreamEvent, MockTurn, TraceCapture};
 
 /// Every span `body` opens, without ids.
 fn spans_of(body: impl FnOnce()) -> Vec<Value> {
@@ -158,8 +156,7 @@ fn an_erased_call_on_a_borrowed_prompt_outlives_the_prompt() {
     fn spawnable<F: std::future::Future + Send + 'static>(future: F) -> F {
         future
     }
-    let dyn_model: DynModel<Completion> =
-        Model::from_turns([MockTurn::text("hi")]).erase();
+    let dyn_model: DynModel<Completion> = Model::from_turns([MockTurn::text("hi")]).erase();
     let future = {
         let prompt = String::from("Say hi.");
         spawnable(dyn_model.call(prompt.as_str()))

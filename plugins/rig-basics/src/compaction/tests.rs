@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::sync::{Mutex, PoisonError};
 
+use rig_core::Model;
 use rig_core::ProviderResponseError;
 use rig_core::completion::{FinishReason, Message, Usage};
 use rig_core::conversation::Entry;
 use rig_core::message::{AssistantContent, AssistantMessage, CallId, ToolName};
-use rig_core::Model;
-use rig_core::test_utils::{MockRuntime, MockScript, MockError, MockStreamEvent};
+use rig_core::test_utils::{MockError, MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::services::ProjectRoot;
 use rig_harness::workspace::ProjectWorkspace;
 use rig_memory::CompactionSettings;
@@ -756,8 +756,7 @@ fn stopping_between_the_two_summaries_of_a_split_turn_cancels_the_compaction() {
 /// is sent and nothing is summarized.
 #[test]
 fn a_stop_during_the_retry_wait_cancels_the_compaction() {
-    let model =
-        Model::from_stream_turns([unavailable(), reply("## Goal\nNever asked.")]);
+    let model = Model::from_stream_turns([unavailable(), reply("## Goal\nNever asked.")]);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     let agent = agent(&mut app, &model, 1_000_000, turns(0, 4));
     assert!(agent.is_some(), "the catalog lists the model");
@@ -1336,10 +1335,7 @@ fn a_prompt_counts_toward_the_recent_messages_kept() {
 /// window: the summary goes before the prompt's request.
 #[test]
 fn a_measured_conversation_compacts_before_the_next_prompt() {
-    let model = Model::from_stream_turns([
-        reply("## Goal\nAnswer the questions."),
-        reply("done"),
-    ]);
+    let model = Model::from_stream_turns([reply("## Goal\nAnswer the questions."), reply("done")]);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     let agent = agent(&mut app, &model, 40_000, turns(0, 4));
     assert!(agent.is_some(), "the catalog lists the model");
@@ -1435,8 +1431,7 @@ fn until_ended_with_retries(app: &mut App, wakes: &Receiver<()>, count: usize) {
 /// itself is neither: a large kept result and a short prompt in a 40k window compact first.
 #[test]
 fn a_kept_tool_result_before_the_prompt_counts() {
-    let model =
-        Model::from_stream_turns([reply("## Goal\nRead the file."), reply("done")]);
+    let model = Model::from_stream_turns([reply("## Goal\nRead the file."), reply("done")]);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     let mut messages = turns(0, 2);
     messages.extend(read("1", "src/big.rs", &"x".repeat(100_000)));
@@ -1494,11 +1489,8 @@ fn stopping_a_cut_short_recovery_saves_none_of_the_reply() {
                 ..rig_core::test_utils::mock_final(Usage::new().output_tokens(10))
             },
         ));
-        let model = Model::from_stream_turns([
-            cut,
-            reply("## Goal\nAnswer."),
-            measured("done", 100),
-        ]);
+        let model =
+            Model::from_stream_turns([cut, reply("## Goal\nAnswer."), measured("done", 100)]);
         let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |app| {
             app.add_systems(AgentPass, hold_for_review.in_set(ReviewSystems::Act));
         });
@@ -1533,10 +1525,7 @@ fn stopping_a_cut_short_recovery_saves_none_of_the_reply() {
 #[test]
 fn messages_before_the_prompt_it_delivered_are_counted() {
     for inform in [false, true] {
-        let model = Model::from_stream_turns([
-            reply("## Goal\nRead it."),
-            measured("done", 100),
-        ]);
+        let model = Model::from_stream_turns([reply("## Goal\nRead it."), measured("done", 100)]);
         let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
         let mut messages = turns(0, 2);
         if !inform {
@@ -1781,10 +1770,8 @@ fn a_reply_cut_short_and_left_out_stays_in_the_saved_session() {
 fn a_follow_up_queued_during_compact_keeps_its_file_attached_once() {
     let files = Arc::new(Files::default());
     files.put("note.txt", "NOTE_BODY");
-    let model = Model::from_stream_turns([
-        reply("## Goal\nAnswer."),
-        measured("It is a note.", 100),
-    ]);
+    let model =
+        Model::from_stream_turns([reply("## Goal\nAnswer."), measured("It is a note.", 100)]);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |app| {
         collect::<rig_ecs::inbox::Recalled>(app);
         app.insert_resource(ProjectWorkspace(files.clone()))
@@ -2109,11 +2096,8 @@ fn summary_retries_follow_the_retry_settings_and_leave_the_turns_budget() {
     let live = entries(app.world(), agent);
     assert!(live.first().is_some_and(holds_summary), "{live:?}");
 
-    let model = Model::from_stream_turns([
-        unavailable(),
-        unavailable(),
-        reply("## Goal\nToo late."),
-    ]);
+    let model =
+        Model::from_stream_turns([unavailable(), unavailable(), reply("## Goal\nToo late.")]);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |app| {
         app.insert_resource(policy);
     });

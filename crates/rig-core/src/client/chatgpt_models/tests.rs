@@ -40,8 +40,10 @@ impl HttpClientExt for Scripted {
     fn send(
         &self,
         request: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    > + WasmCompatSend
+    + 'static {
         let mut chunks = self.chunks.clone().into_iter();
         let polls = self.polls.clone();
         let stall = self.stall;
@@ -56,14 +58,15 @@ impl HttpClientExt for Scripted {
                     "request recorder poisoned",
                 )));
             }
-            let body: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(futures::stream::poll_fn(move |_| {
-                polls.fetch_add(1, Ordering::SeqCst);
-                match chunks.next() {
-                    Some(chunk) => Poll::Ready(Some(Ok(chunk))),
-                    None if stall => Poll::Pending,
-                    None => Poll::Ready(None),
-                }
-            }));
+            let body: WasmBoxedStream<'static, Result<Bytes, Error>> =
+                Box::pin(futures::stream::poll_fn(move |_| {
+                    polls.fetch_add(1, Ordering::SeqCst);
+                    match chunks.next() {
+                        Some(chunk) => Poll::Ready(Some(Ok(chunk))),
+                        None if stall => Poll::Pending,
+                        None => Poll::Ready(None),
+                    }
+                }));
             Ok(Response::builder().status(status).body(body)?)
         }
     }
@@ -345,8 +348,10 @@ impl HttpClientExt for CutShort {
     fn send(
         &self,
         _request: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    > + WasmCompatSend
+    + 'static {
         let partial = (!self.0.is_empty()).then_some(Ok(Bytes::from_static(self.0)));
         let reset = http_client::Error::transient(std::io::Error::other("connection reset"));
         let body: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(futures::stream::iter(

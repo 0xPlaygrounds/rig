@@ -19,9 +19,9 @@ use crate::run::{
     AgentRunStep, ModelTurn, ModelTurnOutcome, OutputMode, PendingToolCall, TurnPolicy,
     UnhandledInvalidToolCall,
 };
-use rig_core::Model;
 use crate::test_utils::{MockAddTool, MockRuntime, MockScript, MockStreamEvent, MockTurn};
 use futures::StreamExt;
+use rig_core::Model;
 use rig_core::completion::{CompletionRequest, Usage};
 use rig_core::message::{
     AssistantContent, AssistantMessage, Message, ToolCall, ToolChoice, ToolFunction, ToolName,
@@ -60,8 +60,8 @@ fn add() -> ToolName {
 
 fn model(surface: Surface, script: &[Turn]) -> Model<MockScript, MockRuntime> {
     match surface {
-        Surface::Blocking => Model::from_turns(script.iter().enumerate().map(
-            |(index, turn)| match turn {
+        Surface::Blocking => {
+            Model::from_turns(script.iter().enumerate().map(|(index, turn)| match turn {
                 Turn::Malformed => MockTurn::from_content(AssistantContent::ToolCall(
                     ToolCall::from_wire(call_id(index + 1), ToolFunction::parse(add(), RAW)),
                 )),
@@ -69,10 +69,10 @@ fn model(surface: Surface, script: &[Turn]) -> Model<MockScript, MockRuntime> {
                     MockTurn::tool_call(call_id(index + 1), "add", json!({"x": 1, "y": 2}))
                 }
                 Turn::Answer => MockTurn::text("recovered"),
-            },
-        )),
-        Surface::Streamed => Model::from_stream_turns(script.iter().enumerate().map(
-            |(index, turn)| {
+            }))
+        }
+        Surface::Streamed => {
+            Model::from_stream_turns(script.iter().enumerate().map(|(index, turn)| {
                 let id = call_id(index + 1);
                 let mut events = match turn {
                     Turn::Malformed => vec![
@@ -91,8 +91,8 @@ fn model(surface: Surface, script: &[Turn]) -> Model<MockScript, MockRuntime> {
                 };
                 events.push(MockStreamEvent::final_response_with_total_tokens(4));
                 events
-            },
-        )),
+            }))
+        }
     }
 }
 

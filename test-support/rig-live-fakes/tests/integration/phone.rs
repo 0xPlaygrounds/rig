@@ -10,8 +10,8 @@ use futures::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 
 #[tokio::test]
-async fn the_gateway_streams_mulaw_and_records_the_application_replies(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn the_gateway_streams_mulaw_and_records_the_application_replies()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let app = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("ws://{}/media", app.local_addr()?);
     let start = json!({"accountSid": "AC1", "streamSid": "MZ1", "callSid": "CA1",

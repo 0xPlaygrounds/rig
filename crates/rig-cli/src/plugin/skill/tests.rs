@@ -1,5 +1,5 @@
-use std::error::Error;
 use super::*;
+use std::error::Error;
 
 /// The same whether a home's first build is of its own project or of the
 /// safe one: writing the skill before creating the first project directory

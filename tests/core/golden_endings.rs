@@ -4,8 +4,8 @@
 //! model is a mock that is never asked, and the golden is a header over an
 //! empty record. The run ends in `Cancelled` with the hook's reason.
 
-use rig::agent::AgentBuilder;
 use rig::Model;
+use rig::agent::AgentBuilder;
 use rig_cassette::agent::AgentReplayExt;
 
 use super::cancelled_reason;

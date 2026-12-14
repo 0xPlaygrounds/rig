@@ -5,13 +5,13 @@
 use futures::StreamExt;
 use serde_json::json;
 
-use rig_core::Model;
 use crate::{
     agent::{AgentBuilder, AgentHook, DispatchAction, DispatchEvent, HookContext},
     completion::Message,
     extractor::ExtractorBuilder,
     test_utils::{MockStreamEvent, MockTurn},
 };
+use rig_core::Model;
 
 /// Clears the history of every completion it sees: the one way an agent
 /// request reaches the model with no messages.

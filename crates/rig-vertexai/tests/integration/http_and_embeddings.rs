@@ -16,8 +16,7 @@ use rig_core::audio_generation::{AudioEncoding, AudioGenerationRequestBuilder};
 use rig_core::completion::CompletionRequest;
 use rig_core::driver::{Model, Signed};
 use rig_core::http_client::{
-    Error, Bytes, HeaderMap, HeaderValue, HttpClientExt, Request, RequestBody, Response,
-    StatusCode,
+    Bytes, Error, HeaderMap, HeaderValue, HttpClientExt, Request, RequestBody, Response, StatusCode,
 };
 use rig_core::message::{Audio, AudioMediaType, DocumentSourceKind, Message, UserContent};
 use rig_core::streaming::{Item, StreamEvent};
@@ -43,7 +42,11 @@ struct MockVertexHttp {
     calls: Arc<Mutex<Vec<CapturedCall>>>,
     count: Arc<AtomicUsize>,
     handler: Arc<
-        dyn Fn(usize, Request<RequestBody>) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>
+        dyn Fn(
+                usize,
+                Request<RequestBody>,
+            )
+                -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>
             + Send
             + Sync,
     >,
@@ -54,7 +57,8 @@ impl MockVertexHttp {
         handler: impl Fn(
             usize,
             Request<RequestBody>,
-        ) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>
+        )
+            -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>
         + Send
         + Sync
         + 'static,
@@ -75,8 +79,9 @@ impl HttpClientExt for MockVertexHttp {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl std::future::Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>>
-    + Send
+    ) -> impl std::future::Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    > + Send
     + 'static {
         let calls = Arc::clone(&self.calls);
         let idx = self.count.fetch_add(1, Ordering::SeqCst);
@@ -98,8 +103,11 @@ impl HttpClientExt for MockVertexHttp {
     }
 }
 
-fn json_ok(value: &Value) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error> {
-    let stream: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(futures::stream::iter([Ok(Bytes::from(value.to_string()))]));
+fn json_ok(
+    value: &Value,
+) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error> {
+    let stream: WasmBoxedStream<'static, Result<Bytes, Error>> =
+        Box::pin(futures::stream::iter([Ok(Bytes::from(value.to_string()))]));
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(http::header::CONTENT_TYPE, "application/json")
@@ -212,9 +220,10 @@ async fn vertex_generate_content_streams_sse_incrementally() -> Result<()> {
             .ok()
             .and_then(|mut g| g.take())
             .ok_or_else(|| rig_core::http_client::Error::permanent("consumed"))?;
-        let stream: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(futures::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|chunk| (Ok(chunk), rx))
-        }));
+        let stream: WasmBoxedStream<'static, Result<Bytes, Error>> =
+            Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|chunk| (Ok(chunk), rx))
+            }));
         Ok(Response::builder()
             .status(StatusCode::OK)
             .header(http::header::CONTENT_TYPE, "text/event-stream")

@@ -8,9 +8,9 @@
 //! to a tool that is not in its request (the corpus follow-up tried twice
 //! with Sonnet 4.6 and stopped).
 
+use rig::Model;
 use rig::agent::AgentBuilder;
 use rig::effect::EffectFamily;
-use rig::Model;
 use rig::test_utils::{MockRuntime, MockScript, MockTurn};
 use rig_cassette::agent::AgentReplayExt;
 use serde_json::json;

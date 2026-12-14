@@ -1129,7 +1129,8 @@ fn decode_decision_source(
         return None;
     }
     let lookup = |key: &str| field(outer, key).or_else(|| field(inner?, key));
-    if let Some(src) = lookup("source").and_then(|s| serde_json::from_str::<Members<&RawValue>>(s.get()).ok())
+    if let Some(src) =
+        lookup("source").and_then(|s| serde_json::from_str::<Members<&RawValue>>(s.get()).ok())
     {
         if repeated(&src, &["type", "event", "event_id"]) {
             return None;
@@ -1172,7 +1173,8 @@ fn decode_decision_failure(id: DecisionId, obj: &Members<&RawValue>) -> DecodedD
     if repeated(obj, &["error"]) {
         return invalid(id);
     }
-    let error = field(obj, "error").and_then(|e| serde_json::from_str::<Members<&RawValue>>(e.get()).ok());
+    let error =
+        field(obj, "error").and_then(|e| serde_json::from_str::<Members<&RawValue>>(e.get()).ok());
     let diagnostic = |key| {
         for level in error.iter().chain(std::iter::once(obj)) {
             if repeated(level, &[key]) {
@@ -1228,7 +1230,10 @@ pub(super) fn decode_decision_frame<'a>(
     let event = field(&outer, "event")
         .map(RawValue::get)
         .filter(|s| s.starts_with('{'));
-    let Ok(inner) = event.map(serde_json::from_str::<Members<&RawValue>>).transpose() else {
+    let Ok(inner) = event
+        .map(serde_json::from_str::<Members<&RawValue>>)
+        .transpose()
+    else {
         return invalid();
     };
     let inner = inner.as_ref();

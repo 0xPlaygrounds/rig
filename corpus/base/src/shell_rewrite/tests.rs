@@ -1,9 +1,9 @@
 use std::path::Path;
 
 use corpus_shared::confirm_destructive::ConfirmDestructivePlugin;
+use rig_core::Model;
 use rig_core::effect::EffectKind;
 use rig_core::message::Message;
-use rig_core::Model;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness_test_support::{
     AnswerAsks, Answers, Collected, Ended, ToolOutputs, app_in, calls, collect, connect,

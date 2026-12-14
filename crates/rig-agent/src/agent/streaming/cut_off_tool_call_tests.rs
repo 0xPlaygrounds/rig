@@ -17,9 +17,9 @@ use super::MultiTurnStreamItem;
 use crate::agent::hook::{AgentHook, HookContext};
 use crate::agent::{AgentBuilder, AgentRunner, InvalidToolCallAction, InvalidToolCallContext};
 use crate::run::OutputMode;
-use rig_core::Model;
 use crate::test_utils::{MockRuntime, MockScript, MockStreamEvent, mock_final};
 use crate::tool::{Tool, ToolContext, ToolExecutionError};
+use rig_core::Model;
 use rig_core::structured_output::OUTPUT_TOOL_NAME;
 
 const ID: &str = "call_1";

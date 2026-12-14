@@ -1,8 +1,8 @@
 use std::sync::mpsc::Receiver;
 
 use rig_basics::subagents::{SubagentsPlugin, TASK};
-use rig_core::completion::{CompletionRequest, Message};
 use rig_core::Model;
+use rig_core::completion::{CompletionRequest, Message};
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
@@ -120,14 +120,10 @@ fn every_call_is_spent_by_its_agent_subagent_or_plugin_and_kept() {
             (300, 200, 30),
         ),
     ]);
-    let sub = Model::from_stream_turns([used(
-        vec![MockStreamEvent::text("Found it.")],
-        (50, 0, 5),
-    )]);
-    let probe = Model::from_stream_turns([used(
-        vec![MockStreamEvent::text("Spend audit")],
-        (7, 0, 3),
-    )]);
+    let sub =
+        Model::from_stream_turns([used(vec![MockStreamEvent::text("Found it.")], (50, 0, 5))]);
+    let probe =
+        Model::from_stream_turns([used(vec![MockStreamEvent::text("Spend audit")], (7, 0, 3))]);
     let store = MemoryStore::default();
     let (mut app, wakes) = start(&store, &main, &sub, &probe);
     let world = app.world_mut();

@@ -48,6 +48,7 @@ use bevy_ecs::schedule::{
 use bevy_ecs::system::ScheduleSystem;
 use bevy_time::TimeUpdateStrategy;
 use futures::StreamExt;
+use rig_core::Model;
 use rig_core::ProviderResponseError;
 use rig_core::catalog::{Catalog, ModelSpec, Transport};
 use rig_core::completion::{FinishReason, ToolAnnotations};
@@ -61,8 +62,7 @@ use rig_core::providers::registry::ProviderId;
 use rig_core::serve::adapters::{ModelAdapter, ToolAdapter};
 use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
 use rig_core::streaming::{Item, Part, PartKind, Relayed, StreamEvent};
-use rig_core::Model;
-use rig_core::test_utils::{MockRuntime, MockScript, MockError, MockStreamEvent};
+use rig_core::test_utils::{MockError, MockRuntime, MockScript, MockStreamEvent};
 use rig_core::tool::{
     ContextValue, DynamicTool, ExitStatus, ToolContext, ToolErrorKind, ToolOutput, ToolResult,
 };
@@ -2896,11 +2896,7 @@ fn a_reviewer_carries_a_turn_on_with_a_queued_nudge() {
             },
         )
         .add_systems(AgentPass, nudge.in_set(Stage::Review));
-    let model = Model::from_stream_turns([
-        answer("first"),
-        answer("second"),
-        answer("third"),
-    ]);
+    let model = Model::from_stream_turns([answer("first"), answer("second"), answer("third")]);
     let agent = agent_on(&mut app, &model);
     let ended_once = |world: &mut World| world.resource::<Ended>().0.len() == 1;
     assert!(run_until(&mut app, ended_once), "{:?}", notices(&app));
@@ -2984,11 +2980,7 @@ fn a_hold_on_a_proposed_end_goes_when_the_turn_carries_on() {
         .init_resource::<Judging>()
         .add_observer(log_ended)
         .add_systems(AgentPass, hold_answers.in_set(Stage::Review));
-    let model = Model::from_stream_turns([
-        answer("first"),
-        answer("second"),
-        answer("third"),
-    ]);
+    let model = Model::from_stream_turns([answer("first"), answer("second"), answer("third")]);
     let agent = agent_on(&mut app, &model);
     let judged = |app: &App| app.world().resource::<Judging>().0;
     let held = |world: &mut World| world.resource::<Judging>().0.is_some();
@@ -5274,8 +5266,7 @@ fn a_message_names_the_turn_it_went_with_and_starts_its_first_call() {
 #[test]
 fn a_child_never_calls_or_is_offered_a_tool_its_parent_lacks() {
     let mut app = app();
-    let model =
-        Model::from_stream_turns([reply(&[("touch", "forbidden")]), answer("done")]);
+    let model = Model::from_stream_turns([reply(&[("touch", "forbidden")]), answer("done")]);
     app.init_resource::<Ended>().add_observer(log_ended);
     let child = connected(&mut app, &model);
     let world = app.world_mut();

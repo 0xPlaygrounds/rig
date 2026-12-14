@@ -179,12 +179,7 @@ impl ChatService {
     ///
     /// # Errors
     /// The repository's, or [`ChatError::NoText`].
-    pub async fn edit(
-        &self,
-        conversation: &str,
-        id: u64,
-        new_text: &str,
-    ) -> Result<(), ChatError> {
+    pub async fn edit(&self, conversation: &str, id: u64, new_text: &str) -> Result<(), ChatError> {
         let (_, message) = self
             .history(conversation)
             .await?

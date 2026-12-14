@@ -22,7 +22,15 @@ fn pickers(app: &mut App) -> Vec<Entity> {
 /// An app whose agent's turn edited line 1 and line 3 of a 3-line `a.txt`
 /// in two `edit` calls and ended, with a front that answers questions;
 /// then the model answers `Noted.`.
-fn edited(name: &str) -> (App, Receiver<()>, Entity, Model<MockScript, MockRuntime>, PathBuf) {
+fn edited(
+    name: &str,
+) -> (
+    App,
+    Receiver<()>,
+    Entity,
+    Model<MockScript, MockRuntime>,
+    PathBuf,
+) {
     let dir = scratch_home(name).root().to_owned();
     std::fs::create_dir_all(&dir).ok();
     let file = dir.join("a.txt");

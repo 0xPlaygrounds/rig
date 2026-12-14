@@ -48,7 +48,10 @@ impl Wake for Writers {
 impl Shared {
     /// One poll of the socket, in the runtime's context. The lock is held
     /// for that poll only, so a poisoned one guards nothing half-done.
-    fn poll<T>(&self, poll: impl FnOnce(Pin<&mut WebSocketStream<MaybeTlsStream<TcpStream>>>) -> T) -> T {
+    fn poll<T>(
+        &self,
+        poll: impl FnOnce(Pin<&mut WebSocketStream<MaybeTlsStream<TcpStream>>>) -> T,
+    ) -> T {
         let _entered = self.handle.enter();
         let mut socket = self.socket.lock().unwrap_or_else(PoisonError::into_inner);
         poll(Pin::new(&mut socket))
@@ -76,7 +79,10 @@ impl Shared {
         &self,
         me: usize,
         cx: &mut Context<'_>,
-        poll: impl FnOnce(Pin<&mut WebSocketStream<MaybeTlsStream<TcpStream>>>, &mut Context<'_>) -> Poll<T>,
+        poll: impl FnOnce(
+            Pin<&mut WebSocketStream<MaybeTlsStream<TcpStream>>>,
+            &mut Context<'_>,
+        ) -> Poll<T>,
     ) -> Poll<T> {
         let both = self.register(me, cx);
         let polled = self.poll(|socket| poll(socket, &mut Context::from_waker(both)));
@@ -102,7 +108,10 @@ pub(crate) struct Down {
 }
 
 /// `socket` as its two halves, polled in the context of `handle`.
-pub(crate) fn split(socket: WebSocketStream<MaybeTlsStream<TcpStream>>, handle: Handle) -> (Up, Down) {
+pub(crate) fn split(
+    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    handle: Handle,
+) -> (Up, Down) {
     let socket = Mutex::new(socket);
     let writers: Arc<Writers> = Arc::default();
     let write_waker = Waker::from(writers.clone());

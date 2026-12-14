@@ -1,8 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rig_core::message::{Message, ToolResultContent};
 use rig_core::Model;
+use rig_core::message::{Message, ToolResultContent};
 use rig_harness_test_support::{
     Collected, Ended, app_in, collect, first_agent, log_ended, reply, run_until, scratch_home,
     scripted_models,

@@ -264,9 +264,8 @@ pub struct DialectHooks {
     /// verification, transcription, images, speech) carries, on the finished
     /// request. Runs after shared authentication, so a hook may replace the
     /// credential header rather than add a second one.
-    pub modality_envelope: Option<
-        fn(&OpenAIConfig, &mut http::Request<crate::wire::Body>) -> Result<(), http::Error>,
-    >,
+    pub modality_envelope:
+        Option<fn(&OpenAIConfig, &mut http::Request<crate::wire::Body>) -> Result<(), http::Error>>,
     /// Read the models from the listing reply's JSON body. `None` reads the
     /// shared `{ "data": [...] }` entries.
     pub model_listing: Option<fn(serde_json::Value) -> crate::model::ModelList>,

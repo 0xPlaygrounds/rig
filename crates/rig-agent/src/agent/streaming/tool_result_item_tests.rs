@@ -14,11 +14,11 @@ use tokio::sync::Notify;
 use super::MultiTurnStreamItem;
 use crate::agent::hook::{AgentHook, HookContext};
 use crate::agent::{AgentBuilder, DispatchAction, DispatchEvent, OutcomeAction, OutcomeEvent};
-use rig_core::Model;
 use crate::test_utils::{
-    MockAddTool, MockRuntime, MockScript, MockOperationArgs, MockStreamEvent, MockToolError,
+    MockAddTool, MockOperationArgs, MockRuntime, MockScript, MockStreamEvent, MockToolError,
 };
 use crate::tool::{Tool, ToolContext, ToolOutput, ToolResult};
+use rig_core::Model;
 
 /// One reported item: call id, tool name, its content, index and count.
 fn seen(

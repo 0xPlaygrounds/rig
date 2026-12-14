@@ -103,10 +103,7 @@ fn edits_need_a_read_of_the_file_as_it_is() {
     drop(first);
 
     // A restart on the same session remembers the last read of `a.txt`.
-    let again = Model::from_stream_turns([
-        edit("7", &a, "three", "four"),
-        reply("third done"),
-    ]);
+    let again = Model::from_stream_turns([edit("7", &a, "three", "four"), reply("third done")]);
     let (mut second, wakes, agent) = app(&store, &again);
     turn(&mut second, &wakes, agent, 1);
     let sent = serde_json::to_string(&again.requests()).unwrap_or_default();

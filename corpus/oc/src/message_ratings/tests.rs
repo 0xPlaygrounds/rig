@@ -1,9 +1,9 @@
 use std::fs;
 use std::sync::mpsc::Receiver;
 
+use rig_core::Model;
 use rig_core::catalog::ModelSpec;
 use rig_core::providers::registry::ProviderId;
-use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::SessionId;
 use rig_harness_test_support::{

@@ -30,7 +30,7 @@ use rig_harness::rig_core::catalog::Connector;
 use rig_harness::rig_core::effect::EffectId;
 use rig_harness::rig_core::error::ErrorReport;
 use rig_harness::rig_core::http_client::{
-    self, Error, DynHttpClient, HeaderValue, HttpClientExt, Request, RequestBody, Response,
+    self, DynHttpClient, Error, HeaderValue, HttpClientExt, Request, RequestBody, Response,
 };
 use rig_harness::rig_core::providers::registry::{ConnectOptions, Format};
 use rig_harness::rig_core::serve::Serving;
@@ -483,7 +483,8 @@ impl Rotating {
             if !matches!(failed, Some(Failed::Next)) {
                 let bytes = (!read.bytes.is_empty()).then_some(Ok(read.bytes));
                 let chunks = bytes.into_iter().chain(read.failure.map(Err));
-                let body: WasmBoxedStream<'static, Result<http_client::Bytes, Error>> = Box::pin(futures::stream::iter(chunks));
+                let body: WasmBoxedStream<'static, Result<http_client::Bytes, Error>> =
+                    Box::pin(futures::stream::iter(chunks));
                 return Ok(reply.map(|()| body));
             }
         }
@@ -518,8 +519,13 @@ impl HttpClientExt for Rotating {
     fn send(
         &self,
         request: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<http_client::Bytes, Error>>>, Error>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = Result<
+            Response<WasmBoxedStream<'static, Result<http_client::Bytes, Error>>>,
+            Error,
+        >,
+    > + WasmCompatSend
+    + 'static {
         self.clone().send_keyed(request)
     }
 }

@@ -1,13 +1,13 @@
 use std::sync::mpsc::Receiver;
 
 use rig_basics::telemetry::usage::{AgentUsage, UsagePlugin};
+use rig_core::Model;
 use rig_core::catalog::{Catalog, ModelSpec, Transport};
 use rig_core::effect::{EffectKind, HandlerDescriptor};
 use rig_core::operation::Completion;
 use rig_core::providers::registry::ProviderId;
 use rig_core::serve::adapters::ModelAdapter;
 use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
-use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::SessionId;
 use rig_harness_test_support::{
@@ -238,8 +238,7 @@ fn the_judge_allows_denies_and_asks() {
 #[test]
 fn a_late_judge_asks_the_user_or_denies_headless() {
     for interactive in [true, false] {
-        let main =
-            Model::from_stream_turns([shell_calls(&["rm -rf build"]), reply("done")]);
+        let main = Model::from_stream_turns([shell_calls(&["rm -rf build"]), reply("done")]);
         let mut judge = ScriptedJudge::routes(&[]);
         judge.hangs = true;
         let answers = interactive.then(|| vec![Answer::choice("allow")]);

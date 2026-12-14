@@ -1,11 +1,11 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use rig_core::Model;
 use rig_core::catalog::{Catalog, Transport};
 use rig_core::operation::Completion;
 use rig_core::providers::registry::ProviderId;
 use rig_core::serve::ErasedHandler;
 use rig_core::serve::adapters::ModelAdapter;
-use rig_core::Model;
 
 use super::*;
 use crate::spawn::spawn_root;

@@ -1,8 +1,8 @@
 use rig_basics::coding_tools::ReadTool;
 use rig_basics::subagents::SubagentsPlugin;
 use rig_basics::telemetry::effect_log::EffectLogPlugin;
-use rig_core::catalog::{Catalog, Connector};
 use rig_core::Model;
+use rig_core::catalog::{Catalog, Connector};
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::{app_in, connect, run_until, scratch_home};
 use serde_json::{Value, json};

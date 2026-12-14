@@ -777,7 +777,11 @@ impl<W: Wire> ActiveAttempt<W> {
         poll
     }
 
-    fn poll_candidate(&mut self, cx: &mut Context<'_>, mode: Mode) -> Poll<Result<ControlFlow<()>, ProviderError>> {
+    fn poll_candidate(
+        &mut self,
+        cx: &mut Context<'_>,
+        mode: Mode,
+    ) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         // Bound synchronous work so a busy decoder cannot starve its sibling or the deadline.
         for _ in 0..64 {
             let turn = ready!(self.poll_turn(cx));
@@ -808,7 +812,11 @@ impl<W: Wire> ActiveAttempt<W> {
         self.finish(now, Ok(FailureClass::Cancelled.as_str()));
     }
 
-    fn finish_stream_turn(&mut self, now: Duration, turn: &Result<ControlFlow<()>, ProviderError>) -> bool {
+    fn finish_stream_turn(
+        &mut self,
+        now: Duration,
+        turn: &Result<ControlFlow<()>, ProviderError>,
+    ) -> bool {
         let state = &self.session.machine.state;
         let truncated = ProviderError::Truncated;
         let events = &self.session.tx.events;
@@ -1237,7 +1245,10 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         Poll::Ready(None)
     }
 
-    fn publish(&mut self, turn: Result<ControlFlow<()>, ProviderError>) -> Poll<Result<ControlFlow<()>, ProviderError>> {
+    fn publish(
+        &mut self,
+        turn: Result<ControlFlow<()>, ProviderError>,
+    ) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         if let Stage::Committed(attempt) = &mut self.stage
             && !attempt.finish_stream_turn(self.model.clock.now(), &turn)
         {
@@ -1247,7 +1258,11 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         Poll::Ready(turn)
     }
 
-    fn fail_all(&mut self, now: Duration, error: ProviderError) -> Poll<Result<ControlFlow<()>, ProviderError>> {
+    fn fail_all(
+        &mut self,
+        now: Duration,
+        error: ProviderError,
+    ) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         match std::mem::replace(&mut self.stage, Stage::Done) {
             Stage::Racing { primary, hedge, .. } => {
                 for mut attempt in primary.into_iter().chain(hedge) {
@@ -1314,7 +1329,11 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
 }
 
 impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
-    fn poll_turn(&mut self, cx: &mut Context<'_>, _clock: &Instant) -> Poll<Result<ControlFlow<()>, ProviderError>> {
+    fn poll_turn(
+        &mut self,
+        cx: &mut Context<'_>,
+        _clock: &Instant,
+    ) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         if matches!(self.stage, Stage::Init)
             && let Some(total) = self.model.plan.effective_deadline()
         {
@@ -1402,7 +1421,12 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
         }
     }
 
-    fn reply(&mut self) -> (&mut State<W::Op>, &mut VecDeque<Result<Item<<W::Op as Operation>::Event>, ProviderError>>) {
+    fn reply(
+        &mut self,
+    ) -> (
+        &mut State<W::Op>,
+        &mut VecDeque<Result<Item<<W::Op as Operation>::Event>, ProviderError>>,
+    ) {
         match &mut self.stage {
             Stage::Committed(attempt) => (
                 &mut attempt.session.machine.state,

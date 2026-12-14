@@ -70,9 +70,9 @@ impl StandIn {
     /// answers the rest.
     pub(crate) fn scripted(
         script: impl Fn(&Request, usize) -> Option<(u16, Vec<(&'static str, String)>, String)>
-            + Send
-            + Sync
-            + 'static,
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let issue_state = Arc::new(Mutex::new(IssueSnapshot {

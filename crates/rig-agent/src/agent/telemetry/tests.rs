@@ -7,11 +7,10 @@ use crate::agent::{
     HookAction, HookContext, RequestPatch,
 };
 use crate::completion::{CompletionRequest, Usage};
-use rig_core::Model;
 use crate::test_utils::{
-    CapturedSpan, MockAddTool, MockStreamEvent, MockSubtractTool, MockTurn,
-    TraceCapture,
+    CapturedSpan, MockAddTool, MockStreamEvent, MockSubtractTool, MockTurn, TraceCapture,
 };
+use rig_core::Model;
 use rig_core::effect::EffectKind;
 use std::sync::Arc;
 

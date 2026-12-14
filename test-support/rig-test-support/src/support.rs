@@ -1719,8 +1719,10 @@ impl rig_core::http_client::HttpMiddleware for WireProbe {
         _exchange: rig_core::http_client::Exchange<'a>,
         headers: &'a rig_core::http_client::HeaderMap,
         body: bytes::Bytes,
-    ) -> rig_core::wasm_compat::WasmBoxedFuture<'a, Result<bytes::Bytes, rig_core::http_client::Error>>
-    {
+    ) -> rig_core::wasm_compat::WasmBoxedFuture<
+        'a,
+        Result<bytes::Bytes, rig_core::http_client::Error>,
+    > {
         Box::pin(async move {
             self.body_phases
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

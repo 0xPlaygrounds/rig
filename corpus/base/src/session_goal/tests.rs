@@ -19,7 +19,10 @@ fn record_replies(mut notices: MessageReader<Notice>, mut replies: ResMut<Replie
 
 /// The kernel and the plugin on `store`, after the first frame restored the
 /// session, with its one agent answered by `model`.
-fn start(store: &MemoryStore, model: &Model<MockScript, MockRuntime>) -> (App, Receiver<()>, Entity) {
+fn start(
+    store: &MemoryStore,
+    model: &Model<MockScript, MockRuntime>,
+) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(store);
     app.set_error_handler(bevy_ecs::error::warn)
         .add_plugins((AgentPlugin, SessionLogPlugin, SessionGoalPlugin))
@@ -58,7 +61,12 @@ fn command(app: &mut App, agent: Entity, line: &str) -> String {
 }
 
 /// Asks `agent` something and returns the request the model got, as JSON.
-fn ask(app: &mut App, wakes: &Receiver<()>, agent: Entity, model: &Model<MockScript, MockRuntime>) -> String {
+fn ask(
+    app: &mut App,
+    wakes: &Receiver<()>,
+    agent: Entity,
+    model: &Model<MockScript, MockRuntime>,
+) -> String {
     let before = model.request_count();
     let ask = Deliver::new(agent, "What next?", DeliveryMode::Queue);
     app.world_mut().trigger(ask);

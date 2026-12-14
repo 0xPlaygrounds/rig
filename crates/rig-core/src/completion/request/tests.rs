@@ -6,8 +6,8 @@ use crate::message::AssistantContent;
 /// rejects it by role and index. An empty tool result is the adapter's to
 /// fill, as pi says `(no tool output)`.
 mod empty_lists_parse_and_are_rejected_when_sent {
-    use crate::message::Message;
     use crate::Model;
+    use crate::message::Message;
     use crate::test_utils::MockTurn;
     use serde_json::json;
 
@@ -271,10 +271,10 @@ fn documents_join_the_first_user_message_so_roles_alternate() {
 /// stops normally, and the turn replays: the response's stop, the run rule
 /// and replay read the one answer.
 mod unknown_finish_reasons {
+    use crate::Model;
     use crate::completion::message::turn_failure;
     use crate::completion::{CompletionRequest, FinishReason};
     use crate::message::{AssistantContent, Message, StopReason};
-    use crate::Model;
     use crate::test_utils::MockTurn;
 
     fn weird(turn: MockTurn) -> MockTurn {

@@ -1,8 +1,8 @@
 use rig_basics::telemetry::usage::{AgentUsage, UsagePlugin};
+use rig_core::Model;
 use rig_core::catalog::ReasoningSupport;
 use rig_core::completion::{CompletionRequest, Effort as Level, Reasoning};
 use rig_core::effect::model_key;
-use rig_core::Model;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Collected, Ended, app_on, calls, collect, first_agent, log_ended, reply, run_until,

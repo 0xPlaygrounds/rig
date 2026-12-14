@@ -2,9 +2,9 @@
 
 use std::time::SystemTime;
 
+use rig_core::Model;
 use rig_core::catalog::{Catalog, ModelSpec};
 use rig_core::providers::registry::ConnectOptions;
-use rig_core::Model;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::prelude::*;
 use rig_harness_test_support::{
@@ -21,10 +21,8 @@ fn look(called: On<ToolCalled<serde_json::Value>>, mut commands: Commands) {
 
 #[test]
 fn a_scripted_catalog_model_answers_in_a_session_directory_and_its_work_is_collected() {
-    let model = Model::from_stream_turns([
-        calls("c1", "look", serde_json::json!({})),
-        reply("done"),
-    ]);
+    let model =
+        Model::from_stream_turns([calls("c1", "look", serde_json::json!({})), reply("done")]);
     let home = scratch_home("helpers-home");
     let id = SessionId::generate();
     let (mut app, wakes) = app_in(&home, &id);

@@ -4,11 +4,11 @@
 //! HTTP client its models are reached through is wrapped.
 
 use super::*;
+use crate::Model;
 use crate::catalog::Pricing;
 use crate::completion::CompletionRequest;
 use crate::effect::{Answered, EffectKind};
 use crate::serve::serve_inline;
-use crate::Model;
 use crate::test_utils::RecordingHttpClient;
 
 /// A sign-in that serves nothing but names a plan for every model.

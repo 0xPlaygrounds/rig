@@ -42,7 +42,9 @@ fn debaters_answer_each_other_and_the_judges_verdict_reaches_the_agent() {
         !world.entity(host).contains::<Debate>() && said(world).contains("Verdict: P")
     });
 
-    let asked = |model: &Model<MockScript, MockRuntime>, at: usize| format!("{:?}", model.requests().get(at));
+    let asked = |model: &Model<MockScript, MockRuntime>, at: usize| {
+        format!("{:?}", model.requests().get(at))
+    };
     assert!(asked(&pro, 1).contains("C1"), "{}", asked(&pro, 1));
     assert!(asked(&con, 1).contains("P1"), "{}", asked(&con, 1));
     let judged = asked(&judge, 0);

@@ -242,7 +242,9 @@ impl<'a> PdfFileLoader<'a, (PathBuf, Document)> {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn by_page(self) -> PdfFileLoader<'a, (PathBuf, Vec<(usize, Result<String, PdfLoaderError>)>)> {
+    pub fn by_page(
+        self,
+    ) -> PdfFileLoader<'a, (PathBuf, Vec<(usize, Result<String, PdfLoaderError>)>)> {
         PdfFileLoader {
             iterator: Box::new(
                 self.iterator

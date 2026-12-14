@@ -122,9 +122,7 @@ fn warned_about_missing(app: &App) -> bool {
 fn mentions_go_with_the_message_as_sent() {
     let root = project("fh-mentions-seeing");
     let seeing = Model::from_stream_turns([reply("on it")]);
-    let unused = Model::from_stream_turns(Vec::<
-        Vec<rig_core::test_utils::MockStreamEvent>,
-    >::new());
+    let unused = Model::from_stream_turns(Vec::<Vec<rig_core::test_utils::MockStreamEvent>>::new());
     let store = MemoryStore::default();
     let (mut first, wakes, agent) = app(&store, &root, models(&seeing, &unused, &unused));
     send(&mut first, &wakes, agent, "test/seeing");
@@ -176,9 +174,7 @@ fn a_model_that_reads_no_images_gets_a_description() {
     let root = project("fh-mentions-blind");
     let blind = Model::from_stream_turns([reply("on it")]);
     let vision = Model::from_stream_turns([reply("a red error dialog")]);
-    let unused = Model::from_stream_turns(Vec::<
-        Vec<rig_core::test_utils::MockStreamEvent>,
-    >::new());
+    let unused = Model::from_stream_turns(Vec::<Vec<rig_core::test_utils::MockStreamEvent>>::new());
     let store = MemoryStore::default();
     let (mut app, wakes, agent) = app(&store, &root, models(&unused, &blind, &vision));
     send(&mut app, &wakes, agent, "test/blind");

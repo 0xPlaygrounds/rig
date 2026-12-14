@@ -8,8 +8,8 @@ use serde_json::json;
 use super::*;
 use crate::agent::{HookAction, HookContext, OutcomeAction, OutcomeEvent, RetryRequest};
 use crate::completion::{PromptError, StructuredOutputError, Usage};
-use rig_core::Model;
 use crate::test_utils::{MockRuntime, MockScript, MockTurn};
+use rig_core::Model;
 use rig_core::message::{AssistantContent, ToolCall, ToolFunction};
 use rig_core::vector_store::{
     VectorSearchIdResult, VectorSearchRequest, VectorSearchResult, VectorStoreError,
@@ -263,8 +263,7 @@ async fn skip_hook_preserves_valid_submit_sibling() {
 
 #[tokio::test]
 async fn exhausted_retries_return_last_error() {
-    let model =
-        Model::from_turns([MockTurn::text("no submit call").with_usage(usage(10))]);
+    let model = Model::from_turns([MockTurn::text("no submit call").with_usage(usage(10))]);
 
     let err = extractor(model, 0)
         .extract("John")
@@ -285,8 +284,7 @@ async fn exhausted_retries_return_last_error() {
 
 #[tokio::test]
 async fn exhausted_retries_return_error_from_final_attempt() {
-    let model =
-        Model::from_turns([MockTurn::error("first"), MockTurn::error("second")]);
+    let model = Model::from_turns([MockTurn::error("first"), MockTurn::error("second")]);
 
     let err = extractor(model, 1)
         .extract("John")

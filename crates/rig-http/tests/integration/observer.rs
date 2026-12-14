@@ -99,11 +99,15 @@ impl HttpClientExt for StubHttp {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl std::future::Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>> + Send + 'static {
+    ) -> impl std::future::Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    > + Send
+    + 'static {
         let status = self.status;
         let chunks = self.chunks.clone();
         async move {
-            let stream: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(futures::stream::iter(chunks.into_iter().map(Ok)));
+            let stream: WasmBoxedStream<'static, Result<Bytes, Error>> =
+                Box::pin(futures::stream::iter(chunks.into_iter().map(Ok)));
             let resp = Response::builder()
                 .status(status)
                 .header("x-secret-response-header", "RESP_SECRET_CANARY")

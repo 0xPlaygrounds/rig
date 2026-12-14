@@ -248,10 +248,8 @@ fn a_question_ends_a_wait_for_another_subagent_and_each_answer_goes_to_its_asker
     ];
     turns.extend((0..4).map(|_| reply("Noted.")));
     let parent = Model::from_stream_turns(turns);
-    let wrapper = Model::from_stream_turns([
-        ask_parent("qa", "Keep the wrapper?"),
-        reply("A done."),
-    ]);
+    let wrapper =
+        Model::from_stream_turns([ask_parent("qa", "Keep the wrapper?"), reply("A done.")]);
     let port = Model::from_stream_turns([
         calls("h1", "hold", json!({})),
         ask_parent("qb", "Which port?"),
@@ -295,10 +293,8 @@ fn an_unanswered_question_times_out_and_the_subagent_goes_on() {
         reply("Hmm."),
         reply("Ok."),
     ]);
-    let child = Model::from_stream_turns([
-        ask_parent("a1", "prod or dev?"),
-        reply("Assumed prod."),
-    ]);
+    let child =
+        Model::from_stream_turns([ask_parent("a1", "prod or dev?"), reply("Assumed prod.")]);
     let mut session = Session::new(
         &MemoryStore::default(),
         &[(PARENT, &parent), (CHILD, &child)],
@@ -328,8 +324,7 @@ fn stopping_the_parent_cancels_the_question_and_stops_the_subagent() {
         reply("Ok."),
         reply("Ok."),
     ]);
-    let child =
-        Model::from_stream_turns([ask_parent("a1", "prod or dev?"), reply("Never.")]);
+    let child = Model::from_stream_turns([ask_parent("a1", "prod or dev?"), reply("Never.")]);
     let mut session = Session::new(
         &MemoryStore::default(),
         &[(PARENT, &parent), (CHILD, &child)],

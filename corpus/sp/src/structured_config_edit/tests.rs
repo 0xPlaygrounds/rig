@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use corpus_shared::plan_mode::{PlanMode, PlanModePlugin, REFUSED};
 use rig_basics::coding_tools::EditTool;
-use rig_core::catalog::{Catalog, Connector};
 use rig_core::Model;
+use rig_core::catalog::{Catalog, Connector};
 use rig_harness::prelude::*;
 use rig_harness_test_support::{
     MemoryStore, ToolOutputs, app_on, calls, connect, log_tool_outputs, reply, run_until,

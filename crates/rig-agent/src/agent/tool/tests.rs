@@ -1,8 +1,8 @@
 use super::*;
 use crate::agent::AgentBuilder;
-use rig_core::Model;
 use crate::test_utils::{MockContextProbeTool, MockTurn, SessionId};
 use crate::tool::ToolContext;
+use rig_core::Model;
 
 /// A `ToolContext` set on the outer run propagates into a sub-agent
 /// invoked as a tool, so the inner agent's own tools observe it.
@@ -45,9 +45,7 @@ async fn context_propagates_into_sub_agent() {
 
 #[test]
 fn an_agent_with_an_empty_name_is_not_a_tool() {
-    let agent = AgentBuilder::new(Model::text("ok"))
-        .name("")
-        .build();
+    let agent = AgentBuilder::new(Model::text("ok")).name("").build();
     assert!(agent.into_tool().is_err());
 
     let unnamed = AgentBuilder::new(Model::text("ok")).build();

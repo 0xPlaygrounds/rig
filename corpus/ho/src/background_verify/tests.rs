@@ -246,11 +246,7 @@ fn a_note_left_when_a_busy_agents_turn_ends_is_still_withdrawn_by_a_pass() {
     let dir = project("corpus-ho-background-verify-turn-end");
     assert!(dir.is_some(), "a scratch project");
     let Some(dir) = dir else { return };
-    let model = Model::from_stream_turns([
-        write("1", &dir, "bad"),
-        reply("Done."),
-        reply("Next."),
-    ]);
+    let model = Model::from_stream_turns([write("1", &dir, "bad"), reply("Done."), reply("Next.")]);
     let (mut app, wakes, agent) = app(&dir, &model);
     app.init_resource::<SlowReview>()
         .add_systems(AgentPass, hold_ends.in_set(Stage::Review));

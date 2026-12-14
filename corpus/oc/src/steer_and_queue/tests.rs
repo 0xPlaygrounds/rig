@@ -24,7 +24,10 @@ fn shell(called: On<ToolCalled<serde_json::Value>>, mut shells: ResMut<Shells>) 
 
 /// The kernel, the journal, the terminal view and the plugin on `store`,
 /// with the scripted `model`, after the first frame; and the agent, shown.
-fn start(store: &MemoryStore, model: &Model<MockScript, MockRuntime>) -> (App, Receiver<()>, Entity) {
+fn start(
+    store: &MemoryStore,
+    model: &Model<MockScript, MockRuntime>,
+) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(store);
     app.insert_resource(scripted_models([("test/model", model)]))
         .add_plugins((AgentPlugin, SessionLogPlugin, PickPlugin, SteerQueuePlugin))

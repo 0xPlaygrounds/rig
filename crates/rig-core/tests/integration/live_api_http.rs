@@ -228,7 +228,10 @@ async fn live_http_requests_never_follow_redirects_and_scrub_transport_status_bo
             &self,
             _req: Request<RequestBody>,
         ) -> impl std::future::Future<
-            Output = Result<http::Response<WasmBoxedStream<'static, Result<http_client::Bytes, Error>>>, Error>,
+            Output = Result<
+                http::Response<WasmBoxedStream<'static, Result<http_client::Bytes, Error>>>,
+                Error,
+            >,
         > + Send
         + 'static {
             std::future::ready(Err(http_client::Error::non_success_with_details(

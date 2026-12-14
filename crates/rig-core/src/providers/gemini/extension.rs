@@ -161,10 +161,11 @@ pub mod generate_content {
         &["generationConfig", "candidateCount"],
     );
     /// `generationConfig.responseModalities`.
-    pub const RESPONSE_MODALITIES: OptionKey<Schema<GenerationConfig>, Vec<ResponseModality>> = OptionKey::new(
-        GenerationConfig(()),
-        &["generationConfig", "responseModalities"],
-    );
+    pub const RESPONSE_MODALITIES: OptionKey<Schema<GenerationConfig>, Vec<ResponseModality>> =
+        OptionKey::new(
+            GenerationConfig(()),
+            &["generationConfig", "responseModalities"],
+        );
     /// `generationConfig.imageConfig`.
     pub const IMAGE_CONFIG: OptionKey<Schema<GenerationConfig>, ImageConfig> =
         OptionKey::new(GenerationConfig(()), &["generationConfig", "imageConfig"]);
@@ -172,15 +173,17 @@ pub mod generate_content {
     pub const SPEECH_CONFIG: OptionKey<Schema<GenerationConfig>, SpeechConfig> =
         OptionKey::new(GenerationConfig(()), &["generationConfig", "speechConfig"]);
     /// `generationConfig.mediaResolution`.
-    pub const MEDIA_RESOLUTION: OptionKey<Schema<GenerationConfig>, MediaResolution> = OptionKey::new(
-        GenerationConfig(()),
-        &["generationConfig", "mediaResolution"],
-    );
+    pub const MEDIA_RESOLUTION: OptionKey<Schema<GenerationConfig>, MediaResolution> =
+        OptionKey::new(
+            GenerationConfig(()),
+            &["generationConfig", "mediaResolution"],
+        );
     /// `generationConfig.enableEnhancedCivicAnswers`.
-    pub const ENABLE_ENHANCED_CIVIC_ANSWERS: OptionKey<Schema<GeminiGenerateContent>, bool> = OptionKey::new(
-        GeminiGenerateContent(()),
-        &["generationConfig", "enableEnhancedCivicAnswers"],
-    );
+    pub const ENABLE_ENHANCED_CIVIC_ANSWERS: OptionKey<Schema<GeminiGenerateContent>, bool> =
+        OptionKey::new(
+            GeminiGenerateContent(()),
+            &["generationConfig", "enableEnhancedCivicAnswers"],
+        );
     /// `safetySettings`, which take the place of the `null` sent otherwise.
     pub const SAFETY_SETTINGS: OptionKey<Schema<GeminiGenerateContent>, Vec<SafetySetting>> =
         OptionKey::new(GeminiGenerateContent(()), &["safetySettings"]);
@@ -206,21 +209,24 @@ pub mod interactions {
     pub const PREVIOUS_INTERACTION_ID: OptionKey<Schema<GeminiInteractions>, String> =
         OptionKey::new(GeminiInteractions(()), &["previous_interaction_id"]);
     /// `safety_settings`, in the Interactions spelling.
-    pub const SAFETY_SETTINGS: OptionKey<Schema<GeminiInteractions>, Vec<SafetySetting>> = OptionKey::with_codec(
-        GeminiInteractions(()),
-        &["safety_settings"],
-        super::interactions_safety,
-    );
+    pub const SAFETY_SETTINGS: OptionKey<Schema<GeminiInteractions>, Vec<SafetySetting>> =
+        OptionKey::with_codec(
+            GeminiInteractions(()),
+            &["safety_settings"],
+            super::interactions_safety,
+        );
     /// `generation_config.thinking_summaries`.
-    pub const THINKING_SUMMARIES: OptionKey<Schema<GeminiInteractions>, ThinkingSummaries> = OptionKey::new(
-        GeminiInteractions(()),
-        &["generation_config", "thinking_summaries"],
-    );
+    pub const THINKING_SUMMARIES: OptionKey<Schema<GeminiInteractions>, ThinkingSummaries> =
+        OptionKey::new(
+            GeminiInteractions(()),
+            &["generation_config", "thinking_summaries"],
+        );
     /// `generation_config.speech_config`.
-    pub const SPEECH_CONFIG: OptionKey<Schema<GeminiInteractions>, InteractionSpeechConfig> = OptionKey::new(
-        GeminiInteractions(()),
-        &["generation_config", "speech_config"],
-    );
+    pub const SPEECH_CONFIG: OptionKey<Schema<GeminiInteractions>, InteractionSpeechConfig> =
+        OptionKey::new(
+            GeminiInteractions(()),
+            &["generation_config", "speech_config"],
+        );
 }
 
 /// How many candidates to generate. Rig reads only the first candidate of
@@ -632,67 +638,80 @@ pub mod reply {
     pub const SERVICE_TIER: ExtraKey<Schema<GenerateContentReply>, String> =
         ExtraKey::new(GenerateContentReply(()), &["usageMetadata", "serviceTier"]);
     /// GenerateContent `usageMetadata.promptTokensDetails`.
-    pub const PROMPT_TOKENS_DETAILS: ExtraKey<Schema<GenerateContentReply>, Vec<ModalityTokenCount>> =
-        ExtraKey::new(
-            GenerateContentReply(()),
-            &["usageMetadata", "promptTokensDetails"],
-        );
+    pub const PROMPT_TOKENS_DETAILS: ExtraKey<
+        Schema<GenerateContentReply>,
+        Vec<ModalityTokenCount>,
+    > = ExtraKey::new(
+        GenerateContentReply(()),
+        &["usageMetadata", "promptTokensDetails"],
+    );
     /// GenerateContent `usageMetadata.cacheTokensDetails`.
-    pub const CACHE_TOKENS_DETAILS: ExtraKey<Schema<GenerateContentReply>, Vec<ModalityTokenCount>> =
-        ExtraKey::new(
-            GenerateContentReply(()),
-            &["usageMetadata", "cacheTokensDetails"],
-        );
+    pub const CACHE_TOKENS_DETAILS: ExtraKey<
+        Schema<GenerateContentReply>,
+        Vec<ModalityTokenCount>,
+    > = ExtraKey::new(
+        GenerateContentReply(()),
+        &["usageMetadata", "cacheTokensDetails"],
+    );
     /// GenerateContent `usageMetadata.candidatesTokensDetails`.
-    pub const CANDIDATES_TOKENS_DETAILS: ExtraKey<Schema<GenerateContentReply>, Vec<ModalityTokenCount>> =
-        ExtraKey::new(
-            GenerateContentReply(()),
-            &["usageMetadata", "candidatesTokensDetails"],
-        );
+    pub const CANDIDATES_TOKENS_DETAILS: ExtraKey<
+        Schema<GenerateContentReply>,
+        Vec<ModalityTokenCount>,
+    > = ExtraKey::new(
+        GenerateContentReply(()),
+        &["usageMetadata", "candidatesTokensDetails"],
+    );
     /// GenerateContent `usageMetadata.toolUsePromptTokensDetails`.
-    pub const TOOL_USE_PROMPT_TOKENS_DETAILS: ExtraKey<Schema<GenerateContentReply>, Vec<ModalityTokenCount>> =
-        ExtraKey::new(
-            GenerateContentReply(()),
-            &["usageMetadata", "toolUsePromptTokensDetails"],
-        );
+    pub const TOOL_USE_PROMPT_TOKENS_DETAILS: ExtraKey<
+        Schema<GenerateContentReply>,
+        Vec<ModalityTokenCount>,
+    > = ExtraKey::new(
+        GenerateContentReply(()),
+        &["usageMetadata", "toolUsePromptTokensDetails"],
+    );
     /// GenerateContent `promptFeedback`.
     pub const PROMPT_FEEDBACK: ExtraKey<Schema<GenerateContentReply>, PromptFeedback> =
         ExtraKey::new(GenerateContentReply(()), &["promptFeedback"]);
     /// GenerateContent `safetyRatings` of the candidate.
-    pub const SAFETY_RATINGS: ExtraKey<Schema<GenerateContentReply>, Vec<SafetyRating>> = ExtraKey::new(
-        GenerateContentReply(()),
-        &["candidates", "0", "safetyRatings"],
-    );
+    pub const SAFETY_RATINGS: ExtraKey<Schema<GenerateContentReply>, Vec<SafetyRating>> =
+        ExtraKey::new(
+            GenerateContentReply(()),
+            &["candidates", "0", "safetyRatings"],
+        );
     /// GenerateContent `finishMessage` of the candidate.
     pub const FINISH_MESSAGE: ExtraKey<Schema<GenerateContentReply>, String> = ExtraKey::new(
         GenerateContentReply(()),
         &["candidates", "0", "finishMessage"],
     );
     /// GenerateContent `citationMetadata` of the candidate.
-    pub const CITATION_METADATA: ExtraKey<Schema<GenerateContentReply>, CitationMetadata> = ExtraKey::new(
-        GenerateContentReply(()),
-        &["candidates", "0", "citationMetadata"],
-    );
+    pub const CITATION_METADATA: ExtraKey<Schema<GenerateContentReply>, CitationMetadata> =
+        ExtraKey::new(
+            GenerateContentReply(()),
+            &["candidates", "0", "citationMetadata"],
+        );
     /// GenerateContent `groundingMetadata` of the candidate.
-    pub const GROUNDING_METADATA: ExtraKey<Schema<GenerateContentReply>, GroundingMetadata> = ExtraKey::new(
-        GenerateContentReply(()),
-        &["candidates", "0", "groundingMetadata"],
-    );
+    pub const GROUNDING_METADATA: ExtraKey<Schema<GenerateContentReply>, GroundingMetadata> =
+        ExtraKey::new(
+            GenerateContentReply(()),
+            &["candidates", "0", "groundingMetadata"],
+        );
     /// GenerateContent `urlContextMetadata` of the candidate.
-    pub const URL_CONTEXT_METADATA: ExtraKey<Schema<GenerateContentReply>, UrlContextMetadata> = ExtraKey::new(
-        GenerateContentReply(()),
-        &["candidates", "0", "urlContextMetadata"],
-    );
+    pub const URL_CONTEXT_METADATA: ExtraKey<Schema<GenerateContentReply>, UrlContextMetadata> =
+        ExtraKey::new(
+            GenerateContentReply(()),
+            &["candidates", "0", "urlContextMetadata"],
+        );
     /// GenerateContent `avgLogprobs` of the candidate.
     pub const AVG_LOGPROBS: ExtraKey<Schema<GenerateContentReply>, f64> = ExtraKey::new(
         GenerateContentReply(()),
         &["candidates", "0", "avgLogprobs"],
     );
     /// GenerateContent `logprobsResult` of the candidate.
-    pub const LOGPROBS_RESULT: ExtraKey<Schema<GenerateContentReply>, LogprobsResult> = ExtraKey::new(
-        GenerateContentReply(()),
-        &["candidates", "0", "logprobsResult"],
-    );
+    pub const LOGPROBS_RESULT: ExtraKey<Schema<GenerateContentReply>, LogprobsResult> =
+        ExtraKey::new(
+            GenerateContentReply(()),
+            &["candidates", "0", "logprobsResult"],
+        );
     /// Interactions `id`.
     pub const ID: ExtraKey<Schema<GeminiInteractions>, String> =
         ExtraKey::new(GeminiInteractions(()), &["id"]);
@@ -709,10 +728,11 @@ pub mod reply {
     pub const UPDATED: ExtraKey<Schema<GeminiInteractions>, String> =
         ExtraKey::new(GeminiInteractions(()), &["updated"]);
     /// Interactions `usage.input_tokens_by_modality`.
-    pub const INPUT_TOKENS_BY_MODALITY: ExtraKey<Schema<GeminiInteractions>, Vec<ModalityTokens>> = ExtraKey::new(
-        GeminiInteractions(()),
-        &["usage", "input_tokens_by_modality"],
-    );
+    pub const INPUT_TOKENS_BY_MODALITY: ExtraKey<Schema<GeminiInteractions>, Vec<ModalityTokens>> =
+        ExtraKey::new(
+            GeminiInteractions(()),
+            &["usage", "input_tokens_by_modality"],
+        );
     /// Interactions `usage.output_tokens_by_modality`.
     pub const OUTPUT_TOKENS_BY_MODALITY: ExtraKey<Schema<GeminiInteractions>, Vec<ModalityTokens>> =
         ExtraKey::new(

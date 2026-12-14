@@ -9,11 +9,11 @@
 //! unadvertised call on request).
 
 use futures::StreamExt;
+use rig::Model;
 use rig::agent::{AgentBuilder, MultiTurnStreamItem};
 use rig::completion::PromptError;
 use rig::effect::EffectFamily;
 use rig::run::{OutputMode, UnhandledInvalidToolCall};
-use rig::Model;
 use rig::test_utils::MockStreamEvent;
 use rig_cassette::agent::AgentReplayExt;
 use serde_json::json;
@@ -359,9 +359,9 @@ async fn delta_output_tool_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn delta_stop_on_arguments_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::keeping_stream_events();
-    let agent = AgentBuilder::new(Model::from_stream_turns([stream_turn(
-        delta_call("call-1", "add"),
-    )]))
+    let agent = AgentBuilder::new(Model::from_stream_turns([stream_turn(delta_call(
+        "call-1", "add",
+    ))]))
     .name("golden")
     .preamble(PREAMBLE)
     .tool(Add)

@@ -4,8 +4,7 @@ use std::sync::{Arc, Mutex};
 use futures::StreamExt;
 use rig_core::effect::{EffectId, HandlerKey};
 use rig_core::http_client::{
-    self, Bytes, HeaderMap, HeaderValue, HttpClientExt, Request, RequestBody,
-    Response, StatusCode,
+    self, Bytes, HeaderMap, HeaderValue, HttpClientExt, Request, RequestBody, Response, StatusCode,
 };
 use rig_core::serve::Serving;
 use rig_core::wasm_compat::{WasmBoxedStream, WasmCompatSend};
@@ -40,14 +39,20 @@ impl HttpClientExt for Scripted {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, http_client::Error>>>, http_client::Error>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = Result<
+            Response<WasmBoxedStream<'static, Result<Bytes, http_client::Error>>>,
+            http_client::Error,
+        >,
+    > + WasmCompatSend
+    + 'static {
         let chunks: Vec<Result<Bytes, http_client::Error>> = self
             .chunks
             .iter()
             .map(|chunk| Ok(Bytes::from(chunk.clone())))
             .collect();
-        let body: WasmBoxedStream<'static, Result<Bytes, http_client::Error>> = Box::pin(futures::stream::iter(chunks));
+        let body: WasmBoxedStream<'static, Result<Bytes, http_client::Error>> =
+            Box::pin(futures::stream::iter(chunks));
         let mut response = Response::new(body);
         *response.status_mut() = self.status;
         *response.headers_mut() = self.reply();
@@ -61,7 +66,10 @@ pub(crate) trait Checked: HttpClientExt {
     async fn checked<B: Into<RequestBody>>(
         &self,
         request: Request<B>,
-    ) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, http_client::Error>>>, http_client::Error> {
+    ) -> Result<
+        Response<WasmBoxedStream<'static, Result<Bytes, http_client::Error>>>,
+        http_client::Error,
+    > {
         http_client::reject_non_success(self.send(request.map(Into::into)).await?).await
     }
 
@@ -69,7 +77,10 @@ pub(crate) trait Checked: HttpClientExt {
     async fn streamed<B: Into<RequestBody>>(
         &self,
         mut request: Request<B>,
-    ) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, http_client::Error>>>, http_client::Error> {
+    ) -> Result<
+        Response<WasmBoxedStream<'static, Result<Bytes, http_client::Error>>>,
+        http_client::Error,
+    > {
         request
             .extensions_mut()
             .insert(rig_core::wire::Mode::Streaming);

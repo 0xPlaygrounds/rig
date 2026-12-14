@@ -176,12 +176,7 @@ fn three_refused_results_fail_the_run() {
     assert!(dir.is_some(), "a scratch project");
     let Some(dir) = dir else { return };
     let empty = || calls("c", TOOL, serde_json::json!({}));
-    let model = Model::from_stream_turns([
-        empty(),
-        empty(),
-        empty(),
-        reply("never asked for"),
-    ]);
+    let model = Model::from_stream_turns([empty(), empty(), empty(), reply("never asked for")]);
     let app = run(&dir, &model);
     assert!(app.is_some(), "the app starts");
     let Some(app) = app else { return };

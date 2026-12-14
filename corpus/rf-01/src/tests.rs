@@ -10,7 +10,7 @@ use rig_core::conversation::pairing;
 use rig_core::driver::{Exchange, Model, Opened, Opening, Transport};
 use rig_core::error::ProviderError;
 use rig_core::message::UserContent;
-use rig_core::test_utils::{MockRuntime, MockFrame, MockScript, MockTurn};
+use rig_core::test_utils::{MockFrame, MockRuntime, MockScript, MockTurn};
 use rig_core::tool::{ToolContext, ToolExecutionError};
 use rig_memory::recent::LastMessages;
 use tokio::sync::{Barrier, Notify};

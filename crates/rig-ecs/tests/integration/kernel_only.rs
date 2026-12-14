@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use bevy_ecs::message::Messages;
 use bevy_time::{Time, TimeUpdateStrategy, Virtual};
+use rig_core::Model;
 use rig_core::ProviderResponseError;
 use rig_core::catalog::Catalog;
 use rig_core::completion::{Message, Reasoning, Section, ToolDefinition};
@@ -25,9 +26,8 @@ use rig_core::operation::Completion;
 use rig_core::providers::registry::ConnectOptions;
 use rig_core::serve::ErasedHandler;
 use rig_core::serve::adapters::{ModelAdapter, ToolAdapter};
-use rig_core::Model;
 use rig_core::test_utils::{
-    MockRuntime, MockScript, MockError, MockStreamEvent, SilentStreamingClient,
+    MockError, MockRuntime, MockScript, MockStreamEvent, SilentStreamingClient,
 };
 use rig_ecs::effects::{Effects, Handler};
 use rig_ecs::prelude::*;
@@ -563,10 +563,8 @@ fn a_disabled_tool_or_section_gives_way_to_its_replacement() {
         .spawn(PromptSection::new(200, "rules", "the new rules"));
     let add = MockStreamEvent::tool_call("call-1", "add", serde_json::json!({ "a": 2, "b": 3 }));
     let end = MockStreamEvent::final_response_with_default_usage;
-    let model = Model::from_stream_turns([
-        vec![add, end()],
-        vec![MockStreamEvent::text("5"), end()],
-    ]);
+    let model =
+        Model::from_stream_turns([vec![add, end()], vec![MockStreamEvent::text("5"), end()]]);
     let agent = connected(&mut app, &model);
     assert!(agent.is_some(), "the built-in catalog lists the model");
     let Some(agent) = agent else { return };

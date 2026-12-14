@@ -51,8 +51,7 @@ fn name(world: &World) -> Option<String> {
 
 #[test]
 fn the_first_exchange_names_the_session_outside_the_conversation() {
-    let model =
-        Model::from_stream_turns([reply("Done."), reply("\"Fix Parser Bug.\"")]);
+    let model = Model::from_stream_turns([reply("Done."), reply("\"Fix Parser Bug.\"")]);
     let home = scratch_home("ho-auto-session-name-named");
     let id = SessionId::generate();
     let (mut app, wakes, agent) = app(&home, &id, &model);

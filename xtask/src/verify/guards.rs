@@ -118,7 +118,14 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
     findings.extend(super::extras::check(root)?);
     let files = super::execute::git_paths(
         root,
-        &["ls-files", "--cached", "--others", "--exclude-standard", "-z", "*.rs"],
+        &[
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "*.rs",
+        ],
     )
     .map_err(|error| error.to_string())?;
     for file in files {

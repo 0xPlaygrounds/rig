@@ -7,9 +7,9 @@ use async_channel::Sender;
 
 use bevy_tasks::futures_lite::stream;
 use bevy_tasks::{IoTaskPool, TaskPool};
+use rig_core::Model;
 use rig_core::completion::{CompletionResponse, Effort, Message, Usage};
 use rig_core::message::{AssistantContent, Origin as Made, Text};
-use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::Invocation;
 use rig_harness::host::exit::ExitPlugin;
@@ -1508,8 +1508,7 @@ fn a_held_start_holds_a_drivers_first_request() {
 /// lines counts its helper's helpers too.
 #[test]
 fn each_recorded_call_is_a_usage_line() {
-    let model =
-        Model::from_stream_turns([calls("c1", "wait", json!({})), reply("Done.")]);
+    let model = Model::from_stream_turns([calls("c1", "wait", json!({})), reply("Done.")]);
     let lines = Lines::default();
     let (input, requests) = JsonIn::channel();
     let invoked = Invocation {
@@ -1666,10 +1665,7 @@ fn ready_comes_first_when_a_restored_turn_resumes() {
 
 #[test]
 fn a_driver_sends_a_message_mid_turn_and_reads_the_answer() {
-    let model = Model::from_stream_turns([
-        calls("c1", "wait", json!({})),
-        reply("Both done."),
-    ]);
+    let model = Model::from_stream_turns([calls("c1", "wait", json!({})), reply("Both done.")]);
     let (mut app, wakes, lines, input) = json_run(&model, false);
     let text = "Fix the tests.";
     send(
@@ -1736,8 +1732,7 @@ fn a_driver_sends_a_message_mid_turn_and_reads_the_answer() {
 
 #[test]
 fn an_approval_is_answered_over_the_pipe_and_eof_ends_the_run() {
-    let model =
-        Model::from_stream_turns([calls("c1", "wait", json!({})), reply("ok")]);
+    let model = Model::from_stream_turns([calls("c1", "wait", json!({})), reply("ok")]);
     let (mut app, wakes, lines, input) = json_run(&model, true);
     send(
         &input,
@@ -2163,9 +2158,8 @@ fn a_run_refused_for_its_settings_never_waits_for_stdin() {
 fn a_kernel_failure_reads_the_same_in_exit_turn_end_and_its_notice() {
     // The kernel's reason for a reply with no message, which no notice
     // tells.
-    let empty = Model::from_stream_turns([vec![
-        MockStreamEvent::final_response_with_default_usage(),
-    ]]);
+    let empty =
+        Model::from_stream_turns([vec![MockStreamEvent::final_response_with_default_usage()]]);
     let parsed = one_shot("hi", None, &empty, true, |_| {}).1.parsed();
     let of = |kind: &str| parsed.iter().find(|line| at(line, "type") == kind);
     let why = "the model ended the turn without a message";
@@ -2658,14 +2652,12 @@ fn a_failed_turn_end_line_names_its_failure_class() {
 fn a_failed_plain_run_writes_its_reason_once() {
     // A tool nobody has is refused at each call; the turn fails once the
     // scripted model has no reply left, with a notice that wraps the reason.
-    let unknown = Model::from_stream_turns(
-        ["c1", "c2", "c3"].map(|id| calls(id, "bash", json!({}))),
-    );
+    let unknown =
+        Model::from_stream_turns(["c1", "c2", "c3"].map(|id| calls(id, "bash", json!({}))));
     // A reply without a message fails the turn, with no notice, after an
     // error the turn got over.
-    let empty = Model::from_stream_turns([vec![
-        MockStreamEvent::final_response_with_default_usage(),
-    ]]);
+    let empty =
+        Model::from_stream_turns([vec![MockStreamEvent::final_response_with_default_usage()]]);
     let earlier = "Compaction failed: the summary was cut";
     for (named, model, recovered) in [
         (None, out_of_credit(), false),
@@ -2933,8 +2925,7 @@ fn reply_to(app: &mut App, wakes: &Receiver<()>, lines: &Lines, id: &str) -> Val
 /// `deny` and `allow` is refused, and the call it gates does not run.
 #[test]
 fn several_choices_for_a_question_of_one_are_refused() {
-    let model =
-        Model::from_stream_turns([calls("c1", "wait", json!({})), reply("ok")]);
+    let model = Model::from_stream_turns([calls("c1", "wait", json!({})), reply("ok")]);
     let (mut app, wakes, lines, input) = json_run(&model, true);
     send(
         &input,

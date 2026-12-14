@@ -1,8 +1,8 @@
 use std::sync::mpsc::Receiver;
 
 use rig_basics::subagents::SubagentsPlugin;
-use rig_core::completion::CompletionRequest;
 use rig_core::Model;
+use rig_core::completion::CompletionRequest;
 use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::settings::Settings;
 use rig_harness_test_support::MemoryStore;
@@ -262,9 +262,7 @@ fn a_side_question_is_answered_beside_a_running_turn_and_kept_apart() {
     // Resumed, the side exchange is its own entry, and the main agent's
     // next request does not carry it.
     let main = Model::from_stream_turns([reply("Next.")]);
-    let side = Model::from_stream_turns(Vec::<
-        Vec<rig_core::test_utils::MockStreamEvent>,
-    >::new());
+    let side = Model::from_stream_turns(Vec::<Vec<rig_core::test_utils::MockStreamEvent>>::new());
     let (mut app, wakes, agent) = start(&store, &main, &side);
     let kept = side_entries(app.world(), agent);
     assert_eq!(kept.first(), entry.as_ref());

@@ -121,7 +121,13 @@ impl Bench {
         std::iter::from_fn(|| self.session.event()).collect()
     }
 
-    fn read(&mut self, frame: Recv<String, LiveLane>) -> (Poll<Result<ControlFlow<()>, rig_core::ProviderError>>, Vec<LiveEvent>) {
+    fn read(
+        &mut self,
+        frame: Recv<String, LiveLane>,
+    ) -> (
+        Poll<Result<ControlFlow<()>, rig_core::ProviderError>>,
+        Vec<LiveEvent>,
+    ) {
         self.link.script().inbound.push_back(frame);
         let turned = self.turn();
         (

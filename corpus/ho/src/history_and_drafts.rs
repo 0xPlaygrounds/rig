@@ -29,8 +29,8 @@ use rig_tui::ratatui::text::Line;
 use rig_tui::ratatui::widgets::Paragraph;
 use rig_tui::{
     AppKeyBindingsExt, Editor, HistorySystems, InputSystems, KeyBinding, KeyFocus, KeyInput,
-    KeyPress, KeyPressed, KeyScope, MainEditor, PanelCanvas, PendingInput, Placement, PromptHistory,
-    RequestRedraw, Theme, TuiPanel, TuiPlugin, TuiSystems,
+    KeyPress, KeyPressed, KeyScope, MainEditor, PanelCanvas, PendingInput, Placement,
+    PromptHistory, RequestRedraw, Theme, TuiPanel, TuiPlugin, TuiSystems,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

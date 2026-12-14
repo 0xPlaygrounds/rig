@@ -1,7 +1,6 @@
 use crate::agent::ResponseIdentity;
 use crate::agent::typed::TypedPromptResponse;
 use crate::run::response::{CompletionCall, PromptResponse};
-use rig_core::Model;
 use crate::{
     agent::{
         AgentBuilder,
@@ -15,12 +14,10 @@ use crate::{
         AssistantContent, CompletionRequest, FinishReason, Message, PromptError,
         StructuredOutputError, Usage,
     },
-    test_utils::{
-        MockAddTool, MockContextProbeTool, MockSubtractTool, MockTurn,
-        SessionId,
-    },
+    test_utils::{MockAddTool, MockContextProbeTool, MockSubtractTool, MockTurn, SessionId},
     tool::ToolContext,
 };
+use rig_core::Model;
 use rig_core::error::ProviderError;
 use rig_core::message::{ToolChoice, UserContent};
 use schemars::JsonSchema;
@@ -31,10 +28,9 @@ use serde_json::json;
 /// streamed one, so the response's finish reason must reach the guard.
 #[tokio::test]
 async fn blocking_prompt_rejects_an_empty_truncated_turn() {
-    let agent = AgentBuilder::new(Model::from_turns([MockTurn::from_contents(
-        [],
-    )
-    .with_finish_reason(FinishReason::Length)]))
+    let agent = AgentBuilder::new(Model::from_turns([
+        MockTurn::from_contents([]).with_finish_reason(FinishReason::Length)
+    ]))
     .build();
 
     let err = agent
@@ -853,10 +849,9 @@ fn completion_call_identity_round_trips() {
 /// success (an empty answer would pass for one).
 #[tokio::test]
 async fn a_failed_turn_without_an_answer_fails_the_run() {
-    let model = Model::from_turns([MockTurn::from_contents(Vec::new())
-        .with_finish_reason(rig_core::completion::FinishReason::Other(
-            "MALFORMED_FUNCTION_CALL".to_owned(),
-        ))]);
+    let model = Model::from_turns([MockTurn::from_contents(Vec::new()).with_finish_reason(
+        rig_core::completion::FinishReason::Other("MALFORMED_FUNCTION_CALL".to_owned()),
+    )]);
     let agent = AgentBuilder::new(model).build();
     let error = agent
         .prompt("hello")

@@ -169,9 +169,7 @@ fn rewrites_are_logged_restored_and_undone() {
     drop(app);
 
     // Restarted: the log is intact; with one kept, only the newest stays.
-    let idle = Model::from_stream_turns(Vec::<
-        Vec<rig_core::test_utils::MockStreamEvent>,
-    >::new());
+    let idle = Model::from_stream_turns(Vec::<Vec<rig_core::test_utils::MockStreamEvent>>::new());
     let (mut app, _, agent) = start(&store, &idle, "");
     app.update();
     assert_eq!(versions(&app, agent), kept);

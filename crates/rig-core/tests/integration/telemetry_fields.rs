@@ -13,7 +13,7 @@ use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use rig_core::completion::{CompletionRequest, GenerationOptions, ServiceTier};
 use rig_core::decision::{ChoiceOption, DecisionRequest, Question};
-use rig_core::http_client::{Error, DynHttpClient, HttpClientExt, RequestBody};
+use rig_core::http_client::{DynHttpClient, Error, HttpClientExt, RequestBody};
 use rig_core::providers::openai::OpenAIConfig;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -125,8 +125,9 @@ impl HttpClientExt for TelemetryHttp {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl std::future::Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>>
-    + Send
+    ) -> impl std::future::Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    > + Send
     + 'static {
         let replies = Arc::clone(&self.replies);
         async move {
@@ -135,7 +136,8 @@ impl HttpClientExt for TelemetryHttp {
                 .ok()
                 .and_then(|mut q| q.pop_front())
                 .unwrap_or((StatusCode::INTERNAL_SERVER_ERROR, Bytes::new()));
-            let stream: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(futures::stream::iter([Ok(body)]));
+            let stream: WasmBoxedStream<'static, Result<Bytes, Error>> =
+                Box::pin(futures::stream::iter([Ok(body)]));
             Ok(Response::builder()
                 .status(status)
                 .header("content-type", "application/json")

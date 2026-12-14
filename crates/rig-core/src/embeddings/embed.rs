@@ -14,9 +14,11 @@ use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 #[error("{0}")]
 pub struct EmbedError(
     #[cfg(not(target_family = "wasm"))]
-    #[from] Box<dyn std::error::Error + Send + Sync>,
+    #[from]
+    Box<dyn std::error::Error + Send + Sync>,
     #[cfg(target_family = "wasm")]
-    #[from] Box<dyn std::error::Error>,
+    #[from]
+    Box<dyn std::error::Error>,
 );
 
 impl EmbedError {

@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use rig_basics::compaction::CompactionPlugin;
-use rig_core::completion::Message as ChatMessage;
 use rig_core::Model;
+use rig_core::completion::Message as ChatMessage;
 use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::settings::Settings;
 use rig_harness_test_support::{
@@ -15,7 +15,11 @@ use super::*;
 /// The kernel and this plugin, without the default compaction, on a store
 /// in memory with `settings`; its agent answered by `model` with a
 /// `window`-token context window.
-fn start(model: &Model<MockScript, MockRuntime>, window: u32, settings: &str) -> (App, Receiver<()>, Entity) {
+fn start(
+    model: &Model<MockScript, MockRuntime>,
+    window: u32,
+    settings: &str,
+) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(Settings::from_toml(settings))
         .add_plugins((AgentPlugin, SessionLogPlugin, KeepLastCompactionPlugin))
@@ -58,8 +62,7 @@ fn owned(texts: &[&str]) -> Vec<String> {
 
 #[test]
 fn a_request_near_the_window_drops_the_oldest_turns_with_no_model_call() {
-    let model =
-        Model::from_stream_turns((1..=4).map(|turn| reply(&format!("A{turn}"))));
+    let model = Model::from_stream_turns((1..=4).map(|turn| reply(&format!("A{turn}"))));
     // No reserve and a one-token window: every request is over it.
     let (mut app, wakes, agent) = start(&model, 1, "[compaction]\nreserve_tokens = 0");
     for question in ["apples?", "bananas?", "cherries?", "dates?"] {
@@ -89,8 +92,7 @@ struct NoArgs {}
 
 #[test]
 fn the_tools_a_request_offers_count_toward_the_window() {
-    let model =
-        Model::from_stream_turns((1..=3).map(|turn| reply(&format!("A{turn}"))));
+    let model = Model::from_stream_turns((1..=3).map(|turn| reply(&format!("A{turn}"))));
     // The messages fit the window; with the tool's 5,000-token description
     // every request is over it.
     let (mut app, wakes, agent) = start(&model, 2_000, "[compaction]\nreserve_tokens = 0");
@@ -114,8 +116,7 @@ fn the_tools_a_request_offers_count_toward_the_window() {
 
 #[test]
 fn compact_drops_the_oldest_turns_now() {
-    let model =
-        Model::from_stream_turns((1..=3).map(|turn| reply(&format!("A{turn}"))));
+    let model = Model::from_stream_turns((1..=3).map(|turn| reply(&format!("A{turn}"))));
     // A window no request nears: only `/compact` drops.
     let (mut app, wakes, agent) = start(&model, 1_000_000, "");
     for question in ["Q1", "Q2", "Q3"] {

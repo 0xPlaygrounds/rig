@@ -150,9 +150,7 @@ async fn the_header_names_the_program_and_the_agent_refuses_another() {
         .expect("its own log replays");
 
     // Another hook stack, same spec: another program.
-    let other_hooks = AgentBuilder::new(Model::text("hi"))
-        .name("planner")
-        .build();
+    let other_hooks = AgentBuilder::new(Model::text("hi")).name("planner").build();
     let refusal = other_hooks
         .check_replayable(&log)
         .expect_err("a different hook stack is a different program");

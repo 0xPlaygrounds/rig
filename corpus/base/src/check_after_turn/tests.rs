@@ -39,7 +39,12 @@ fn writes(id: &str, root: &Path, content: &str) -> [Vec<MockStreamEvent>; 2] {
 /// Runs a user message to an agent in the project `root`, answered by
 /// `model`, until a notice has `until`, and a few frames more, in case
 /// anything else would start; returns the app.
-fn run(store: &MemoryStore, root: &Path, model: &Model<MockScript, MockRuntime>, until: &str) -> Option<App> {
+fn run(
+    store: &MemoryStore,
+    root: &Path,
+    model: &Model<MockScript, MockRuntime>,
+    until: &str,
+) -> Option<App> {
     let (mut app, wakes): (App, Receiver<()>) = app_on(store);
     app.insert_resource(ProjectRoot(root.to_path_buf()))
         .add_plugins((

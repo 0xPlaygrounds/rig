@@ -877,7 +877,12 @@ impl<P: Protocol<Down = Do>> Machine for Probe<P> {
     type Command = Do;
     type Event = Saw;
 
-    fn step(&mut self, now: Duration, input: Input<Do, P>, out: &mut Tx<P, Saw>) -> Result<ControlFlow<()>, ProviderError> {
+    fn step(
+        &mut self,
+        now: Duration,
+        input: Input<Do, P>,
+        out: &mut Tx<P, Saw>,
+    ) -> Result<ControlFlow<()>, ProviderError> {
         let (saw, plan) = match input {
             Input::Opened(_) => (Saw::Opened, self.setup.opened),
             Input::Command(plan) => (Saw::Command, plan),

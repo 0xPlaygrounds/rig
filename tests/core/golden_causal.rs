@@ -14,10 +14,10 @@
 use rig_cassette::agent::AgentReplayExt;
 use std::time::Duration;
 
+use rig::Model;
 use rig::agent::AgentBuilder;
 use rig::effect::{EffectFamily, EffectKind, HandlerKey};
 use rig::handlers::Handlers;
-use rig::Model;
 use rig::test_utils::{MockRuntime, MockScript, MockTurn};
 use rig::tool::RegisteredTool;
 use rig::tool::server::ToolServer;

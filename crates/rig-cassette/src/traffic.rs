@@ -59,8 +59,8 @@ use std::time::{Duration, Instant};
 use futures::Stream;
 pub(crate) use rig_core::http_client::RequestBody;
 use rig_core::http_client::{
-    self, Bytes, DynHttpClient, HeaderMap, HeaderValue, HttpClientExt, Request,
-    Response, StatusCode,
+    self, Bytes, DynHttpClient, HeaderMap, HeaderValue, HttpClientExt, Request, Response,
+    StatusCode,
 };
 use rig_core::serve::Serving;
 use rig_core::wasm_compat::{WasmBoxedStream, WasmCompatSend};
@@ -476,8 +476,13 @@ impl HttpClientExt for Recorded {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, http_client::Error>>>, http_client::Error>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = Result<
+            Response<WasmBoxedStream<'static, Result<Bytes, http_client::Error>>>,
+            http_client::Error,
+        >,
+    > + WasmCompatSend
+    + 'static {
         let req = uncompressed(req);
         let opening = Opening::of(&self.sink, &req);
         let streamed = streamed(&req);
@@ -487,10 +492,11 @@ impl HttpClientExt for Recorded {
             match sent.await {
                 Ok(response) => {
                     recording.response(&response, streamed);
-                    Ok(
-                        response
-                            .map(|body| -> WasmBoxedStream<'static, Result<Bytes, http_client::Error>> { Box::pin(Tapped { body, recording }) }),
-                    )
+                    Ok(response.map(
+                        |body| -> WasmBoxedStream<'static, Result<Bytes, http_client::Error>> {
+                            Box::pin(Tapped { body, recording })
+                        },
+                    ))
                 }
                 Err(error) => {
                     recording.failed(&error);

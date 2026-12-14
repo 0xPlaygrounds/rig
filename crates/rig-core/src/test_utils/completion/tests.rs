@@ -178,8 +178,7 @@ async fn a_priced_script_prices_its_usage_like_a_real_wire() {
     let usage = Usage::new()
         .input_tokens(1_000_000)
         .output_tokens(1_000_000);
-    let unary = Model::from_turns([MockTurn::text("hi").with_usage(usage)])
-        .priced_as(spec.clone());
+    let unary = Model::from_turns([MockTurn::text("hi").with_usage(usage)]).priced_as(spec.clone());
     let reply = unary
         .call(CompletionRequest::new("hello"))
         .await

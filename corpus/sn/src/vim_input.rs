@@ -240,7 +240,10 @@ fn take(key: &KeyEvent, mode: Mode, elsewhere: bool) -> Take {
 fn paste_clipboard(
     read: On<Insert<Done<Option<String>>>>,
     reads: Query<(&ClipboardPaste, &Done<Option<String>>)>,
-    (mut vim, input): (ResMut<Vim>, Option<Single<&mut rig_tui::Editor, With<MainEditor>>>),
+    (mut vim, input): (
+        ResMut<Vim>,
+        Option<Single<&mut rig_tui::Editor, With<MainEditor>>>,
+    ),
     shown: Option<Res<ShownAgent>>,
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
