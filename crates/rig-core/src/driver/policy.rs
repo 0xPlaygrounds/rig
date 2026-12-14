@@ -893,7 +893,8 @@ enum Stage<W: Wire> {
 
 /// Unified [`Reading`] executing a [`RequestPlan`] with canonical nesting:
 /// `Deadline ⊃ Permits ⊃ Fallback ⊃ Retry / StallResend ⊃ Hedge ⊃ Attempt`.
-struct PlannedReading<W: Wire, T: Transport<W>> {
+struct PlannedReading<W: Wire, T: Transport<W>, Save> {
+    save_rejection: Save,
     model: Model<W, T>,
     exchange: Exchange,
     call_span: tracing::Span,
@@ -923,6 +924,20 @@ impl<W: Wire, T: Transport<W>> Model<W, T> {
         request: <W::Op as Operation>::Request,
         exchange: Exchange,
     ) -> Result<Streamed<W::Op>, ProviderError> {
+        self.open_with(request, exchange, |_| {
+            |_: &mut <W::Op as Operation>::Fold| {}
+        })
+    }
+
+    pub(crate) fn open_with<F>(
+        &self,
+        request: <W::Op as Operation>::Request,
+        exchange: Exchange,
+        save_rejection: impl Fn(&<W::Op as Operation>::Fold) -> F + WasmCompatSend + 'static,
+    ) -> Result<Streamed<W::Op>, ProviderError>
+    where
+        F: FnOnce(&mut <W::Op as Operation>::Fold),
+    {
         let mode = exchange.mode;
         let describe = self.descriptor(&self.wire);
         let raw_request = if self.plan.fallback.is_some() {
@@ -951,6 +966,7 @@ impl<W: Wire, T: Transport<W>> Model<W, T> {
         let placeholder_fold = <W::Op as Operation>::fold(&request, &mut placeholder_call);
         let payload = self.wire.encode(request, mode)?;
         let reading = Box::new(PlannedReading {
+            save_rejection,
             model: self.clone(),
             exchange,
             call_span: span.clone(),
@@ -975,7 +991,13 @@ impl<W: Wire, T: Transport<W>> Model<W, T> {
     }
 }
 
-impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
+impl<W, T, Save, F> PlannedReading<W, T, Save>
+where
+    W: Wire,
+    T: Transport<W>,
+    Save: Fn(&<W::Op as Operation>::Fold) -> F,
+    F: FnOnce(&mut <W::Op as Operation>::Fold),
+{
     fn current_model_name(&self) -> String {
         if self.model_index == 0 {
             self.primary_model.clone()
@@ -1195,8 +1217,9 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
                     output.route = route;
                     output.request_id = request_id;
                 };
-                // The fold consumes the documents. Only the response and routing
-                // metadata escape a private unary attempt.
+                // Finalization consumes the fold. Publish its evidence only if
+                // policy selects this error, never from a losing attempt.
+                let save = (self.save_rejection)(&state.fold);
                 let result = state.conclude(&self.provider);
                 guard.finish(
                     self.model.clock.now(),
@@ -1207,7 +1230,12 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
                 let response = match result {
                     Ok(response) => response,
                     Err(_) if sibling.is_some() => return Poll::Pending,
-                    Err(error) => return self.reject(error, metadata),
+                    Err(error) => {
+                        return self.reject(error, |output| {
+                            metadata(output);
+                            save(&mut output.fold);
+                        });
+                    }
                 };
                 metadata(&mut self.placeholder_state);
                 self.placeholder_state.response = Some(response);
@@ -1326,7 +1354,13 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
     }
 }
 
-impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
+impl<W, T, Save, F> Reading<W::Op> for PlannedReading<W, T, Save>
+where
+    W: Wire,
+    T: Transport<W>,
+    Save: Fn(&<W::Op as Operation>::Fold) -> F + WasmCompatSend,
+    F: FnOnce(&mut <W::Op as Operation>::Fold),
+{
     fn poll_turn(
         &mut self,
         cx: &mut Context<'_>,

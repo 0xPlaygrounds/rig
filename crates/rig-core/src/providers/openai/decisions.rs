@@ -91,8 +91,7 @@ impl Decoder<Decide> for DecisionsDecoder {
     }
 
     fn decode(&mut self, event: Self::Event, out: Out<'_, Decide>) -> Result<Flow, ProviderError> {
-        let response = decode_response(&event)?;
-        Ok(out.end_json(event, response))
+        out.decode_json(event, decode_response)
     }
 }
 

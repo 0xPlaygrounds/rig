@@ -750,11 +750,22 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
     /// Step with `frames` already in hand, then with the link's end, up to
     /// the step that ends the reply, and fold it as a stream does. `raw` is the reply's whole document
     /// as a transport reports it; `Null` lets the reassembler's stand.
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn decode(
+        self,
+        frames: impl IntoIterator<Item = F>,
+        provider: &str,
+        raw: serde_json::Value,
+    ) -> Decoded<Op> {
+        self.decode_with(frames, provider, raw, |_| {})
+    }
+
+    fn decode_with(
         mut self,
         frames: impl IntoIterator<Item = F>,
         provider: &str,
         raw: serde_json::Value,
+        before_finish: impl FnOnce(&Op::Fold),
     ) -> Decoded<Op> {
         let mut out = Tx::default();
         let inputs = frames.into_iter().map(|frame| Input::Frame(Sole, frame));
@@ -763,6 +774,7 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
             Ok(ControlFlow::Continue(())) => None,
             ended => Some(ended.map(drop)),
         });
+        before_finish(&self.state.fold);
         settle(self.state, out.events, fed.unwrap_or(Ok(())), provider, raw)
     }
 }
@@ -931,10 +943,21 @@ pub(crate) fn decode_reply<W: Wire>(
     frames: impl IntoIterator<Item = W::Frame>,
     raw: serde_json::Value,
 ) -> Result<<W::Op as Operation>::Response, ProviderError> {
+    decode_reply_with(wire, request, mode, frames, raw, |_| {})
+}
+
+pub(crate) fn decode_reply_with<W: Wire>(
+    wire: &W,
+    request: &<W::Op as Operation>::Request,
+    mode: Mode,
+    frames: impl IntoIterator<Item = W::Frame>,
+    raw: serde_json::Value,
+    before_finish: impl FnOnce(&<W::Op as Operation>::Fold),
+) -> Result<<W::Op as Operation>::Response, ProviderError> {
     let describe = wire.describe();
     let fold = <W::Op as Operation>::fold(request, &mut Call::new(&describe, mode));
     Reply::new(fold, wire.decoder(), Some(wire.reassembler()))
-        .decode(frames, describe.name, raw)
+        .decode_with(frames, describe.name, raw, before_finish)
         .outcome
 }
 

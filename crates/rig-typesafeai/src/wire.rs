@@ -147,20 +147,21 @@ impl Decoder<Decide> for JevDecoder {
     }
 
     fn decode(&mut self, event: Self::Event, out: Out<'_, Decide>) -> Result<Flow, ProviderError> {
-        let reply: types::Reply =
-            serde_json::from_slice(&event).map_err(scrubbed_jev_json_error)?;
-        let response = DecisionResponse {
-            answers: reply
-                .answers
-                .into_iter()
-                .map(convert_answer)
-                .collect::<Result<_, _>>()?,
-            model: Some(reply.model),
-            usage: reply.usage,
-            extra: reply.extra,
-            provider_request_id: None,
-        };
-        Ok(out.end_json(event, response))
+        out.decode_json(event, |frame| {
+            let reply: types::Reply =
+                serde_json::from_slice(frame).map_err(scrubbed_jev_json_error)?;
+            Ok(DecisionResponse {
+                answers: reply
+                    .answers
+                    .into_iter()
+                    .map(convert_answer)
+                    .collect::<Result<_, _>>()?,
+                model: Some(reply.model),
+                usage: reply.usage,
+                extra: reply.extra,
+                provider_request_id: None,
+            })
+        })
     }
 }
 
@@ -247,7 +248,8 @@ impl Wire for JevConfig {
             .header(http::header::AUTHORIZATION, authorization)
             .body(Body::Bytes(serde_json::to_vec(&body)?))?;
         Ok(Encoded::new(request, Framing::Whole)
-            .with_request_id_header(Some("x-typesafe-request-id")))
+            .with_request_id_header(Some("x-typesafe-request-id"))
+            .with_scrubbed_error_body())
     }
 
     fn decoder(&self) -> Self::Decoder {
