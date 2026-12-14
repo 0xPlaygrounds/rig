@@ -644,6 +644,7 @@ fn every_error_kind_has_its_own_stable_code() {
         (ErrorKind::Url, "url"),
         (ErrorKind::Request, "request"),
         (ErrorKind::Response, "response"),
+        (ErrorKind::Truncated, "truncated"),
         (ErrorKind::Provider, "provider"),
         (ErrorKind::ProviderResponse, "provider_response"),
         (ErrorKind::Tool(ToolErrorKind::Timeout), "tool"),
