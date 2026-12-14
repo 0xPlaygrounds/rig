@@ -4,6 +4,7 @@
 
 use std::fmt;
 
+use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -11,9 +12,6 @@ use super::lookup::{self, closest_name};
 use super::row::{Row, known_fields};
 use super::{Catalog, CatalogError, KEYS, vendor_of};
 use crate::providers::registry::{Format, ProviderId};
-
-/// Object entries in file order, borrowing each value's JSON text.
-type Entries<'a> = indexmap::IndexMap<String, &'a RawValue>;
 
 /// The row keys a model the base catalog does not list must set, since an
 /// absent one reads as "the model does not": reason, call tools, or read
@@ -161,7 +159,7 @@ impl Catalog {
                 kind: OverrideErrorKind::InvalidValue(message),
             }])
         };
-        let sections: Entries<'_> =
+        let sections: IndexMap<String, &RawValue> =
             serde_json::from_str(json).map_err(|error| whole(error.to_string()))?;
         let mut errors = Vec::new();
         let mut error = |path: String, kind| errors.push(OverrideError { path, kind });
@@ -172,7 +170,7 @@ impl Catalog {
                 error(key.clone(), OverrideErrorKind::UnknownVendor { suggestion });
                 continue;
             };
-            let Ok(section) = serde_json::from_str::<Entries<'_>>(section.get()) else {
+            let Ok(section) = serde_json::from_str::<IndexMap<String, &RawValue>>(section.get()) else {
                 error(key.clone(), invalid("expected an object with `models`"));
                 continue;
             };
@@ -186,7 +184,7 @@ impl Catalog {
             let Some(models) = section.get("models") else {
                 continue;
             };
-            let Ok(models) = serde_json::from_str::<Entries<'_>>(models.get()) else {
+            let Ok(models) = serde_json::from_str::<IndexMap<String, &RawValue>>(models.get()) else {
                 error(
                     format!("{key}.models"),
                     invalid("expected an object of model ids"),
@@ -195,7 +193,7 @@ impl Catalog {
             };
             for (id, value) in &models {
                 let path = format!("{key}.models.{id}");
-                let Ok(fields) = serde_json::from_str::<Entries<'_>>(value.get()) else {
+                let Ok(fields) = serde_json::from_str::<IndexMap<String, &RawValue>>(value.get()) else {
                     error(path, invalid("expected an object"));
                     continue;
                 };
@@ -279,9 +277,9 @@ impl Catalog {
         #[derive(Deserialize)]
         struct Section<'a> {
             #[serde(borrow)]
-            models: Option<Entries<'a>>,
+            models: Option<IndexMap<String, &'a RawValue>>,
         }
-        let sections: Entries<'_> = serde_json::from_str(json)?;
+        let sections: IndexMap<String, &RawValue> = serde_json::from_str(json)?;
         let mut skipped = Vec::new();
         let mut skip = |path: String, reason| skipped.push(Skipped { path, reason });
         let mut catalog = Catalog::default();
@@ -346,7 +344,7 @@ fn invalid(message: &str) -> OverrideErrorKind {
 /// does not read there, then the same for each object below it. An object
 /// whose keys are free is not checked, but the objects below it are.
 fn unknown_fields(
-    object: &Entries<'_>,
+    object: &IndexMap<String, &RawValue>,
     path: &[String],
     report: &mut dyn FnMut(String, Option<&'static str>),
 ) -> Result<(), OverrideError> {
@@ -368,11 +366,11 @@ fn unknown_fields(
             report(at.join("."), closest_name(key, known.iter().copied()));
             continue;
         }
-        if let Ok(inner) = serde_json::from_str::<Entries<'_>>(value.get()) {
+        if let Ok(inner) = serde_json::from_str::<IndexMap<String, &RawValue>>(value.get()) {
             unknown_fields(&inner, &at, report)?;
         } else if let Ok(items) = serde_json::from_str::<Vec<&RawValue>>(value.get()) {
             for (index, item) in items.iter().enumerate() {
-                if let Ok(inner) = serde_json::from_str::<Entries<'_>>(item.get()) {
+                if let Ok(inner) = serde_json::from_str::<IndexMap<String, &RawValue>>(item.get()) {
                     let mut at = at.clone();
                     at.push(index.to_string());
                     unknown_fields(&inner, &at, report)?;

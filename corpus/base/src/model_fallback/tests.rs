@@ -8,7 +8,8 @@ use rig_core::operation::Completion;
 use rig_core::providers::registry::{ConnectError, ProviderId};
 use rig_core::serve::ErasedHandler;
 use rig_core::serve::adapters::ModelAdapter;
-use rig_core::test_utils::{MockCompletionModel, MockError, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockError, MockStreamEvent};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{Ended, app_on, deliver, log_ended, reply};
 
@@ -23,7 +24,7 @@ const FRAME: Duration = Duration::from_secs(4);
 struct Notices(Vec<String>);
 
 /// The vendor's models answer as `model` scripts.
-fn scripted(models: &mut Models, vendor: &str, model: &MockCompletionModel) {
+fn scripted(models: &mut Models, vendor: &str, model: &Model<MockScript, MockRuntime>) {
     let model = model.clone();
     let provider = move |spec: &ModelSpec,
                          _: &Catalog,
@@ -55,8 +56,8 @@ fn ask(app: &mut App, wakes: &Receiver<()>, agent: Entity, text: &str) -> Option
 
 #[test]
 fn an_overloaded_model_falls_back_and_comes_back_after_the_cooldown() {
-    let a = MockCompletionModel::from_stream_turns((0..10).map(|_| overloaded()));
-    let b = MockCompletionModel::from_stream_turns((0..3).map(|_| reply("ok")));
+    let a = Model::from_stream_turns((0..10).map(|_| overloaded()));
+    let b = Model::from_stream_turns((0..3).map(|_| reply("ok")));
     let mut models = Models::default();
     scripted(&mut models, "anthropic", &a);
     scripted(&mut models, "openai", &b);

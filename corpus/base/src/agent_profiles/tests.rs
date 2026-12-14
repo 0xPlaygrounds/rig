@@ -3,7 +3,8 @@ use std::sync::mpsc::Receiver;
 
 use rig_basics::subagents::SubagentsPlugin;
 use rig_core::completion::CompletionRequest;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::MemoryStore;
 use schemars::JsonSchema;
 use serde_json::json;
@@ -49,7 +50,7 @@ fn start(store: &MemoryStore) -> (App, Receiver<()>) {
 }
 
 /// The app's agent nothing spawned, answered by `model`.
-fn answered_by(app: &mut App, model: &MockCompletionModel) -> Entity {
+fn answered_by(app: &mut App, model: &Model<MockScript, MockRuntime>) -> Entity {
     let world = app.world_mut();
     let found = world
         .query_filtered::<Entity, (With<Agent>, Without<SpawnedBy>)>()
@@ -117,7 +118,7 @@ fn a_profile_applies_survives_a_restart_and_comes_off() {
     let store = MemoryStore::default();
     let (mut app, wakes) = start(&store);
     let model =
-        MockCompletionModel::from_stream_turns([calls("w1", "write", json!({})), reply("Looked.")]);
+        Model::from_stream_turns([calls("w1", "write", json!({})), reply("Looked.")]);
     let agent = answered_by(&mut app, &model);
     command_then_ask(&mut app, &wakes, agent, "profile reviewer");
 
@@ -135,7 +136,7 @@ fn a_profile_applies_survives_a_restart_and_comes_off() {
 
     // A restart brings the profile back, with its prompt section.
     let (mut app, wakes) = start(&store);
-    let model = MockCompletionModel::from_stream_turns([reply("Looked again.")]);
+    let model = Model::from_stream_turns([reply("Looked again.")]);
     let agent = answered_by(&mut app, &model);
     let applied = app.world().get::<AppliedProfile>(agent);
     let applied = applied.map(|applied| applied.name.as_str());
@@ -155,7 +156,7 @@ fn a_profile_applies_survives_a_restart_and_comes_off() {
 fn task_starts_a_subagent_as_a_profile() {
     let store = MemoryStore::default();
     let (mut app, wakes) = start(&store);
-    let model = MockCompletionModel::from_stream_turns([reply("Reviewed."), reply("Thanks.")]);
+    let model = Model::from_stream_turns([reply("Reviewed."), reply("Thanks.")]);
     let parent = answered_by(&mut app, &model);
 
     let unknown = json!({ "description": "Review", "prompt": "Review it.", "profile": "poet" });
@@ -193,7 +194,7 @@ fn a_profile_in_a_limited_run_keeps_its_tools_for_later_runs() {
     let store = MemoryStore::default();
     let (mut app, wakes) = start(&store);
     app.insert_resource(RunTools::new(["task", "read", "message", "wait"]));
-    let model = MockCompletionModel::from_stream_turns([reply("Reviewed."), reply("Thanks.")]);
+    let model = Model::from_stream_turns([reply("Reviewed."), reply("Thanks.")]);
     let parent = answered_by(&mut app, &model);
     let args = json!({ "description": "Review", "prompt": "Review it.", "profile": "reviewer" });
     start_call(app.world_mut(), parent, ("task", "t1"), args);

@@ -9,7 +9,7 @@
 //! # Ok::<(), rig_http::http_client::Error>(())
 //! ```
 
-use crate::http_client::{Error, NoBody, Request, Result};
+use crate::http_client::{Error, NoBody, Request};
 use crate::wasm_compat::{WasmBoxedStream, WasmCompatSend, WasmCompatSync};
 use bytes::Bytes;
 use futures::Sink;
@@ -73,7 +73,7 @@ pub trait WebSocketClientExt: Clone + WasmCompatSend + WasmCompatSync + 'static 
         &self,
         request: Request<NoBody>,
         options: ConnectOptions,
-    ) -> impl Future<Output = Result<WebSocket>> + WasmCompatSend;
+    ) -> impl Future<Output = Result<WebSocket, Error>> + WasmCompatSend;
 }
 
 /// One accepted websocket: what the handshake answered, and the socket as a
@@ -92,17 +92,14 @@ pub struct WebSocket {
     /// Its headers.
     pub headers: http::HeaderMap,
     /// The sending half.
-    pub sink: FrameSink,
+    #[cfg(not(target_family = "wasm"))]
+    pub sink: Pin<Box<dyn Sink<Frame, Error = Error> + Send>>,
+    /// The sending half.
+    #[cfg(target_family = "wasm")]
+    pub sink: Pin<Box<dyn Sink<Frame, Error = Error>>>,
     /// The reading half.
-    pub stream: WasmBoxedStream<'static, Result<Frame>>,
+    pub stream: WasmBoxedStream<'static, Result<Frame, Error>>,
 }
-
-/// The sending half of a [`WebSocket`].
-#[cfg(not(target_family = "wasm"))]
-pub type FrameSink = Pin<Box<dyn Sink<Frame, Error = Error> + Send>>;
-/// The sending half of a [`WebSocket`].
-#[cfg(target_family = "wasm")]
-pub type FrameSink = Pin<Box<dyn Sink<Frame, Error = Error>>>;
 
 /// A base URL that cannot be turned into a websocket URL.
 #[derive(Debug, thiserror::Error)]
@@ -112,7 +109,7 @@ pub struct InvalidWebSocketUrl(String);
 /// Appends `path` to a base URL, converting HTTP(S) to WS(S) and retaining
 /// existing WS(S) schemes, query, and fragment. Trims boundary slashes from the
 /// appended path. Returns an error for invalid URLs or unsupported schemes.
-pub fn websocket_url(base_url: &str, path: &str) -> Result<String> {
+pub fn websocket_url(base_url: &str, path: &str) -> Result<String, Error> {
     fn invalid(message: impl Into<String>) -> Error {
         Error::permanent(InvalidWebSocketUrl(message.into()))
     }

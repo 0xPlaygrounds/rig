@@ -167,8 +167,6 @@ pub struct HelixDBVectorStore {
     model: rig_core::DynModel<rig_core::operation::Embedding>,
 }
 
-pub type HelixDBFilter = Filter<serde_json::Value>;
-
 /// One `VectorSearch` hit, whose `score` is a cosine distance.
 #[derive(Deserialize, Serialize, Clone, Debug)]
 struct QueryResult {
@@ -186,7 +184,7 @@ impl QueryResult {
 
     fn matches(
         &self,
-        req: &rig_core::vector_store::VectorSearchRequest<HelixDBFilter>,
+        req: &rig_core::vector_store::VectorSearchRequest<Filter<serde_json::Value>>,
     ) -> Result<bool, VectorStoreError> {
         if req.threshold().is_some_and(|t| self.similarity() < t) {
             return Ok(false);
@@ -235,7 +233,7 @@ impl HelixDBVectorStore {
     /// zero. Errors when a filter needs a payload that is not valid JSON.
     async fn vector_search(
         &self,
-        req: &rig_core::vector_store::VectorSearchRequest<HelixDBFilter>,
+        req: &rig_core::vector_store::VectorSearchRequest<Filter<serde_json::Value>>,
     ) -> Result<Vec<QueryResult>, VectorStoreError> {
         let vector = self.model.embed_text(req.query()).await?.vec;
 
@@ -300,14 +298,14 @@ impl InsertDocuments for HelixDBVectorStore {
 }
 
 impl VectorStoreIndex for HelixDBVectorStore {
-    type Filter = HelixDBFilter;
+    type Filter = Filter<serde_json::Value>;
 
     /// Returns matches scored by cosine similarity, discarding hits below the
     /// threshold or rejected by the request filter. Filtering runs after
     /// HelixDB's limit, so it can return fewer than `samples` results.
     async fn top_n<T: for<'a> serde::Deserialize<'a> + WasmCompatSend>(
         &self,
-        req: rig_core::vector_store::VectorSearchRequest<HelixDBFilter>,
+        req: rig_core::vector_store::VectorSearchRequest<Self::Filter>,
     ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
         self.vector_search(&req)
             .await?
@@ -325,7 +323,7 @@ impl VectorStoreIndex for HelixDBVectorStore {
     /// Like `top_n` but returns only scores and ids.
     async fn top_n_ids(
         &self,
-        req: rig_core::vector_store::VectorSearchRequest<HelixDBFilter>,
+        req: rig_core::vector_store::VectorSearchRequest<Self::Filter>,
     ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
         Ok(self
             .vector_search(&req)

@@ -2,7 +2,8 @@ use super::ChatBot;
 use crate::AgentBuilder;
 use crate::agent::{AgentHook, HookAction, HookContext, ModelTurnFinished, RetryRequest};
 use rig_core::completion::Usage;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::MockStreamEvent;
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -48,7 +49,7 @@ impl AgentHook for RetryOnce {
 /// already on the terminal cannot be taken back.
 #[tokio::test]
 async fn an_answer_is_flushed_per_delta_and_a_retried_turn_is_marked() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::text("Hello"),
             MockStreamEvent::text(" world"),
@@ -93,7 +94,7 @@ async fn an_answer_is_flushed_per_delta_and_a_retried_turn_is_marked() {
 /// even with more answers scripted.
 #[tokio::test]
 async fn end_of_input_ends_the_chat() {
-    let model = MockCompletionModel::from_stream_turns((0..3).map(|i| {
+    let model = Model::from_stream_turns((0..3).map(|i| {
         [
             MockStreamEvent::text(format!("answer {i}")),
             MockStreamEvent::final_response(Usage::default()),
@@ -114,7 +115,7 @@ async fn end_of_input_ends_the_chat() {
 /// End of input before any prompt makes no request and is not an error.
 #[tokio::test]
 async fn end_of_input_before_a_prompt_ends_the_chat() {
-    let model = MockCompletionModel::from_stream_turns(Vec::<[MockStreamEvent; 0]>::new());
+    let model = Model::from_stream_turns(Vec::<[MockStreamEvent; 0]>::new());
     let agent = AgentBuilder::new(model.clone()).build();
 
     let mut input = &b""[..];
@@ -132,6 +133,6 @@ async fn end_of_input_before_a_prompt_ends_the_chat() {
 #[test]
 fn run_is_send() {
     fn assert_send<T: Send>(_: T) {}
-    let agent = AgentBuilder::new(MockCompletionModel::text("unused")).build();
+    let agent = AgentBuilder::new(Model::text("unused")).build();
     assert_send(ChatBot::new(agent).run());
 }

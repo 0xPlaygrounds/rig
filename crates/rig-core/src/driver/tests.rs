@@ -449,7 +449,7 @@ impl crate::http_client::HttpMiddleware for RefuseWithId {
         _exchange: crate::http_client::Exchange<'a>,
         _status: http::StatusCode,
         _headers: &'a http::HeaderMap,
-    ) -> crate::wasm_compat::WasmBoxedFuture<'a, crate::http_client::Result<()>> {
+    ) -> crate::wasm_compat::WasmBoxedFuture<'a, Result<(), crate::http_client::Error>> {
         let mut headers = http::HeaderMap::new();
         headers.insert("request-id", http::HeaderValue::from_static("req_mw"));
         Box::pin(async move {
@@ -513,9 +513,9 @@ async fn streamed_chunk_failures_obey_the_same_privacy_policy_after_output() {
 
 #[tokio::test]
 async fn a_scrubbed_chunk_error_does_not_inherit_the_opening_request_id() {
-    use crate::http_client::{self, BoxedStream, HttpClientExt, RequestBody, Response};
+    use crate::http_client::{Error, HttpClientExt, RequestBody, Response};
     use crate::test_utils::SequencedStreamingHttpClient;
-    use crate::wasm_compat::WasmCompatSend;
+    use crate::wasm_compat::{WasmBoxedStream, WasmCompatSend};
 
     #[derive(Clone)]
     struct WithOpeningId(SequencedStreamingHttpClient);
@@ -524,7 +524,7 @@ async fn a_scrubbed_chunk_error_does_not_inherit_the_opening_request_id() {
         fn send(
             &self,
             request: http::Request<RequestBody>,
-        ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
+        ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>> + WasmCompatSend + 'static
         {
             let reply = HttpClientExt::send(&self.0, request);
             async move {

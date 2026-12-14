@@ -49,7 +49,7 @@ use crate::runtime::STREAM_CHANNEL_CAPACITY;
 #[cfg(all(test, not(target_family = "wasm")))]
 use crate::runtime::TestControl;
 #[cfg(not(target_family = "wasm"))]
-use crate::runtime::{CancelOnDrop, Sender, spawn_stream};
+use crate::runtime::{CancelOnDrop, spawn_stream};
 use crate::runtime::{CancellationSignal, ConcurrencyGate};
 use crate::types::*;
 #[cfg(test)]
@@ -279,7 +279,7 @@ fn stream_infer(
     loaded: &LoadedModel,
     request: &CandleRequest,
     cancellation: &CancellationSignal,
-    sender: &Sender<GenerationEvent>,
+    sender: &tokio::sync::mpsc::Sender<Result<GenerationEvent, ProviderError>>,
 ) -> Result<(), CandleError> {
     let response = stream_generate(loaded, request, cancellation, |event| {
         #[cfg(test)]

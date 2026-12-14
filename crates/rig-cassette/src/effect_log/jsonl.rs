@@ -337,9 +337,6 @@ struct Known {
     given: Option<LogHeader>,
 }
 
-/// A completion request's history and tools as JSON text.
-type Texts = (Vec<Text>, Option<Text>);
-
 /// A message's (or the tools') JSON text and a hash of it, to compare and
 /// index by.
 #[derive(Clone, Debug)]
@@ -524,7 +521,7 @@ impl Known {
     fn note(
         &mut self,
         record: &Value,
-        texts: Option<Texts>,
+        texts: Option<(Vec<Text>, Option<Text>)>,
         sent: Option<&Arc<CompletionRequest>>,
     ) -> io::Result<()> {
         let id: EffectId = serde_json::from_value(record.get("id").cloned().unwrap_or_default())?;
@@ -732,7 +729,11 @@ impl Known {
     /// The record a continuation line stands for, from its base and the
     /// replies it refers to, and its request's history and tools as text,
     /// which the record holds too only when `whole`: a fold needs the text.
-    fn restore(&self, line: DeltaLine<Value>, whole: bool) -> io::Result<(Value, Texts)> {
+    fn restore(
+        &self,
+        line: DeltaLine<Value>,
+        whole: bool,
+    ) -> io::Result<(Value, (Vec<Text>, Option<Text>))> {
         let invalid = |what: String| io::Error::new(io::ErrorKind::InvalidData, what);
         let DeltaLine {
             id,

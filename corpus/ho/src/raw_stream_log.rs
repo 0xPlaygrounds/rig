@@ -23,11 +23,11 @@ use futures::StreamExt as _;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::effect::EffectId;
 use rig_harness::rig_core::http_client::{
-    self, BoxedStream, Bytes, DynHttpClient, HttpClientExt, Request, RequestBody, Response,
+    self, Bytes, DynHttpClient, HttpClientExt, Request, RequestBody, Response,
 };
 use rig_harness::rig_core::redact;
 use rig_harness::rig_core::serve::Serving;
-use rig_harness::rig_core::wasm_compat::WasmCompatSend;
+use rig_harness::rig_core::wasm_compat::{WasmBoxedStream, WasmCompatSend};
 use serde_json::{Value, json};
 
 #[cfg(test)]
@@ -376,7 +376,7 @@ impl Tap {
     }
 
     /// Records a chunk of the body, or its failure.
-    fn chunk(&self, chunk: &http_client::Result<Bytes>) {
+    fn chunk(&self, chunk: &Result<Bytes, http_client::Error>) {
         self.send(|| match chunk {
             Ok(bytes) => Entry::Chunk {
                 ms: self.ms(),
@@ -395,7 +395,7 @@ impl Tap {
     }
 
     /// Records the response, or the failure, a send ended with.
-    fn sent<B>(&self, sent: &http_client::Result<Response<B>>) {
+    fn sent<B>(&self, sent: &Result<Response<B>, http_client::Error>) {
         match sent {
             Ok(response) => self.response(response),
             Err(error) => self.send(|| self.error(error)),
@@ -414,7 +414,7 @@ impl HttpClientExt for Tee {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
+    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, http_client::Error>>>, http_client::Error>> + WasmCompatSend + 'static
     {
         let tap = match req.body() {
             RequestBody::Bytes(body) => Tap::begin(&self.recorded, &req, body),
@@ -425,7 +425,7 @@ impl HttpClientExt for Tee {
             let sent = sent.await;
             tap.sent(&sent);
             sent.map(|response| {
-                response.map(|body| -> BoxedStream {
+                response.map(|body| -> WasmBoxedStream<'static, Result<Bytes, http_client::Error>> {
                     Box::pin(body.inspect(move |chunk| tap.chunk(chunk)))
                 })
             })

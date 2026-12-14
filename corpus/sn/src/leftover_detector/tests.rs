@@ -2,7 +2,8 @@ use std::path::Path;
 use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::EditTool;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Ended, app_on, calls, connect, first_agent, log_ended, reply, say, scratch_home,
@@ -35,7 +36,7 @@ fn edit(id: &str, path: &Path, edits: &[(&str, &str)]) -> Vec<MockStreamEvent> {
 }
 
 /// Each request's text, as sent.
-fn sent(model: &MockCompletionModel) -> Vec<String> {
+fn sent(model: &Model<MockScript, MockRuntime>) -> Vec<String> {
     let requests = model.requests();
     let text = |request| serde_json::to_string(request).unwrap_or_default();
     requests.iter().map(text).collect()
@@ -60,7 +61,7 @@ fn added_leftovers_get_one_nudge_and_kept_ones_are_not_raised_again() {
     let lib = dir.join("lib.rs");
     assert!(std::fs::write(&lib, LIB).is_ok(), "lib.rs is written");
 
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         // Prompt 1: adds `dbg!(x);` at line 10 and `// TODO later` at 12.
         edit(
             "1",

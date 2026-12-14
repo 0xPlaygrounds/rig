@@ -30,11 +30,11 @@ use rig_harness::rig_core::catalog::Connector;
 use rig_harness::rig_core::effect::EffectId;
 use rig_harness::rig_core::error::ErrorReport;
 use rig_harness::rig_core::http_client::{
-    self, BoxedStream, DynHttpClient, HeaderValue, HttpClientExt, Request, RequestBody, Response,
+    self, Error, DynHttpClient, HeaderValue, HttpClientExt, Request, RequestBody, Response,
 };
 use rig_harness::rig_core::providers::registry::{ConnectOptions, Format};
 use rig_harness::rig_core::serve::Serving;
-use rig_harness::rig_core::wasm_compat::WasmCompatSend;
+use rig_harness::rig_core::wasm_compat::{WasmBoxedStream, WasmCompatSend};
 use rig_harness::rig_core::wire::Secret;
 use rig_harness::rig_ecs::retry::Verdict;
 use serde::Deserialize;
@@ -415,7 +415,7 @@ impl Rotating {
     async fn send_keyed(
         self,
         request: Request<RequestBody>,
-    ) -> http_client::Result<Response<BoxedStream>> {
+    ) -> Result<Response<WasmBoxedStream<'static, Result<http_client::Bytes, Error>>>, Error> {
         let serving = request.extensions().get::<Serving>();
         let call = serving.and_then(|serving| Some((serving.effect, serving.provider?)));
         let pool = call.and_then(|(effect, provider)| {
@@ -483,7 +483,7 @@ impl Rotating {
             if !matches!(failed, Some(Failed::Next)) {
                 let bytes = (!read.bytes.is_empty()).then_some(Ok(read.bytes));
                 let chunks = bytes.into_iter().chain(read.failure.map(Err));
-                let body: BoxedStream = Box::pin(futures::stream::iter(chunks));
+                let body: WasmBoxedStream<'static, Result<http_client::Bytes, Error>> = Box::pin(futures::stream::iter(chunks));
                 return Ok(reply.map(|()| body));
             }
         }
@@ -495,7 +495,7 @@ fn keyed(
     request: &Request<RequestBody>,
     stand_in: &str,
     key: &Secret,
-) -> http_client::Result<Request<RequestBody>> {
+) -> Result<Request<RequestBody>, Error> {
     let mut keyed = request.clone();
     let uri = request.uri().to_string();
     if uri.contains(stand_in) {
@@ -518,7 +518,7 @@ impl HttpClientExt for Rotating {
     fn send(
         &self,
         request: Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
+    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<http_client::Bytes, Error>>>, Error>> + WasmCompatSend + 'static
     {
         self.clone().send_keyed(request)
     }

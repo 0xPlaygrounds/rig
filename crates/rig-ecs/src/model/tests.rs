@@ -5,7 +5,7 @@ use rig_core::operation::Completion;
 use rig_core::providers::registry::ProviderId;
 use rig_core::serve::ErasedHandler;
 use rig_core::serve::adapters::ModelAdapter;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 
 use super::*;
 use crate::spawn::spawn_root;
@@ -20,7 +20,7 @@ fn counted(made: &Arc<AtomicUsize>) -> Option<Models> {
     let made = Arc::clone(made);
     connector.provide(id, move |spec: &ModelSpec, _: &Catalog, _: &Transport| {
         made.fetch_add(1, Ordering::SeqCst);
-        let model = MockCompletionModel::text("hi");
+        let model = Model::text("hi");
         Ok(ErasedHandler::new(ModelAdapter::<Completion>::new(
             spec.reference(),
             model,

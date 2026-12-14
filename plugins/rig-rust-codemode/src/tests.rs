@@ -1,7 +1,8 @@
 use std::path::Path;
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_ecs::prelude::*;
 use rig_harness::prelude::Home;
 use rig_harness_test_support::{MemoryStore, app_on, calls, connect, scratch_dir, start_call};
@@ -33,7 +34,7 @@ fn hold_echo(calls: Query<(Entity, &ToolRequest), ReadyToStart>, mut commands: C
     }
 }
 
-fn app(root: &Path, model: &MockCompletionModel) -> (App, Receiver<()>, Entity) {
+fn app(root: &Path, model: &Model<MockScript, MockRuntime>) -> (App, Receiver<()>, Entity) {
     let (mut app, wake) = app_on(&MemoryStore::default());
     app.insert_resource(RigHome(Home::at(root)))
         .add_plugins((AgentPlugin, SessionLogPlugin, RustCodeModePlugin))
@@ -70,8 +71,8 @@ fn run_until(app: &mut App, wakes: &Receiver<()>, done: impl Fn(&World) -> bool)
     }
 }
 
-fn no_model() -> MockCompletionModel {
-    MockCompletionModel::from_stream_turns(Vec::<Vec<rig_core::test_utils::MockStreamEvent>>::new())
+fn no_model() -> Model<MockScript, MockRuntime> {
+    Model::from_stream_turns(Vec::<Vec<rig_core::test_utils::MockStreamEvent>>::new())
 }
 
 /// The answer to a `run_rust` call of `args`: whether it succeeded, and its text.
@@ -209,7 +210,7 @@ fn stop_turn_ends_the_program_and_its_waiting_tool_call() {
         pid_file.to_string_lossy()
     );
     let model =
-        MockCompletionModel::from_stream_turns([calls("rust", RUN_RUST, json!({"code": code}))]);
+        Model::from_stream_turns([calls("rust", RUN_RUST, json!({"code": code}))]);
     let (mut app, wake, agent) = app(&root, &model);
     app.add_systems(AgentPass, hold_echo.in_set(Stage::Gate));
     app.finish();

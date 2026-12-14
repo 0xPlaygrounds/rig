@@ -83,16 +83,12 @@ pub enum PendingChange {
     Move(bool),
 }
 
-/// A message the agent accepted and has not sent yet, as the guide reads
-/// the inbox.
-type Inboxed<'a> = (Entity, &'a Effect, &'a Incoming, &'a ForAgent, &'a Decision);
-
-/// The inbox: accepted, not answered.
-type InboxFilter = (With<Started>, Without<Outcome>);
-
 /// The user's steering messages `agent` holds, oldest first, from the
 /// `inbox`.
-fn steering<'a>(agent: Entity, inbox: impl Iterator<Item = Inboxed<'a>>) -> Vec<(Entity, Pending)> {
+fn steering<'a>(
+    agent: Entity,
+    inbox: impl Iterator<Item = (Entity, &'a Effect, &'a Incoming, &'a ForAgent, &'a Decision)>,
+) -> Vec<(Entity, Pending)> {
     let mut held: Vec<_> = inbox
         .filter(|(_, _, message, to, decision)| {
             to.0 == agent && typed(message) && !decision.is_decided()
@@ -121,7 +117,18 @@ fn steer(text: &str) -> Pending {
 /// An agent's pending messages, for any front.
 #[derive(SystemParam)]
 pub struct PendingMessages<'w, 's> {
-    inbox: Query<'w, 's, Inboxed<'static>, InboxFilter>,
+    inbox: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static Effect,
+            &'static Incoming,
+            &'static ForAgent,
+            &'static Decision,
+        ),
+        (With<Started>, Without<Outcome>),
+    >,
     kept: Query<'w, 's, &'static Kept>,
 }
 
@@ -317,7 +324,10 @@ fn next_queued(
 /// again.
 fn edit(
     edit: On<EditPending>,
-    mut inbox: Query<(Entity, &Effect, &Incoming, &ForAgent, &mut Decision), InboxFilter>,
+    mut inbox: Query<
+        (Entity, &Effect, &Incoming, &ForAgent, &mut Decision),
+        (With<Started>, Without<Outcome>),
+    >,
     mut agents: Query<&mut Kept>,
 ) {
     let agent = edit.entity;

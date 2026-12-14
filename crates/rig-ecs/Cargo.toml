@@ -47,7 +47,7 @@ bevy_app = { workspace = true, features = ["web"] }
 uuid = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
-# The scripted model (`test_utils::MockCompletionModel`) the kernel-only
+# The scripted model (`Model<MockScript, MockRuntime>`) the kernel-only
 # test runs a turn on.
 rig-core = { path = "../rig-core", version = "0.48.0-rc.2", default-features = false, features = ["test-utils"] }
 # Catches the warnings Bevy logs, such as a command's on an entity gone.

@@ -3,13 +3,14 @@
 //! `store: false`), recording read, single-attempt no-retry semantics on 500,
 //! and scrubbed error `Display`/`Debug`.
 
+use rig_core::wasm_compat::WasmBoxedStream;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Result, ensure};
 use http::StatusCode;
-use rig_core::http_client::{self, HttpClientExt, Request, RequestBody};
+use rig_core::http_client::{self, Error, HttpClientExt, Request, RequestBody};
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::live_api::{
     ForkOverrides, LiveApiError, LiveApiErrorClass, MediaSession, MediaTransport, SipCredentials,
@@ -227,7 +228,7 @@ async fn live_http_requests_never_follow_redirects_and_scrub_transport_status_bo
             &self,
             _req: Request<RequestBody>,
         ) -> impl std::future::Future<
-            Output = http_client::Result<http::Response<http_client::BoxedStream>>,
+            Output = Result<http::Response<WasmBoxedStream<'static, Result<http_client::Bytes, Error>>>, Error>,
         > + Send
         + 'static {
             std::future::ready(Err(http_client::Error::non_success_with_details(

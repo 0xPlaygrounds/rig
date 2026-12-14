@@ -154,8 +154,6 @@ fn expected_arguments(shape: Shape) -> Vec<Value> {
     }
 }
 
-type InvocationLog = Arc<Mutex<Vec<String>>>;
-
 #[derive(Debug, thiserror::Error)]
 #[error("matrix tool failed")]
 struct MatrixToolError;
@@ -183,7 +181,7 @@ struct ValueArgs {
 macro_rules! impl_matrix_tool {
     ($ty:ident, $name:literal, $args:ty) => {
         #[derive(Clone)]
-        struct $ty(InvocationLog);
+        struct $ty(Arc<Mutex<Vec<String>>>);
 
         impl Tool for $ty {
             const NAME: &'static str = $name;
@@ -231,7 +229,7 @@ impl LifecycleWire {
     /// Run `cell` as a one-turn agent on `builder`, which holds the cell's
     /// model and any wire-specific options.
     pub async fn run_agent(&self, builder: AgentBuilder, cell: Cell) -> Observation {
-        let invocations = InvocationLog::default();
+        let invocations = Arc::new(Mutex::new(Vec::new()));
         let builder = builder
             .preamble(PREAMBLE)
             .parallel_tool_calls(cell.shape == Shape::Parallel)

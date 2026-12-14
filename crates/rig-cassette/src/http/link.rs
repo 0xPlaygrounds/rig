@@ -28,9 +28,9 @@ use std::time::{Duration, Instant};
 use axum::http;
 use futures::future::{BoxFuture, Either};
 use futures::{Sink, Stream};
-use rig_core::http_client::{Error, NoBody, Request, Result};
+use rig_core::http_client::{Error, NoBody, Request};
 use rig_core::ws_client::{
-    CloseFrame, ConnectOptions, Frame, FrameSink, WebSocket, WebSocketClientExt,
+    CloseFrame, ConnectOptions, Frame, WebSocket, WebSocketClientExt,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -576,9 +576,6 @@ fn fields(
     }
 }
 
-type Live =
-    dyn Fn(Request<NoBody>, ConnectOptions) -> BoxFuture<'static, Result<WebSocket>> + Send + Sync;
-
 /// The links of one cassette session: its sockets, its clock and its driver.
 /// As a websocket backend, recording dials the real upstream origin, whatever
 /// host the request names, and copies each message to the tape through the
@@ -598,7 +595,11 @@ struct Shared {
 enum Mode {
     Record {
         recorder: DirectRecorder,
-        live: Box<Live>,
+        live: Box<
+            dyn Fn(Request<NoBody>, ConnectOptions) -> BoxFuture<'static, Result<WebSocket, Error>>
+                + Send
+                + Sync,
+        >,
         /// The start of [`Links::drive`]: time zero.
         zero: OnceLock<Instant>,
     },
@@ -838,7 +839,7 @@ impl WebSocketClientExt for Links {
         &self,
         request: Request<NoBody>,
         options: ConnectOptions,
-    ) -> Result<WebSocket> {
+    ) -> Result<WebSocket, Error> {
         let links = self;
         match &links.0.mode {
             Mode::Record {
@@ -859,7 +860,7 @@ async fn replay(
     deck: &Arc<Mutex<Deck>>,
     request: Request<NoBody>,
     options: ConnectOptions,
-) -> Result<WebSocket> {
+) -> Result<WebSocket, Error> {
     use rig_core::session::Clock;
     let (parts, _) = request.into_parts();
     let scrubber = Scrubber::for_request(&parts.uri.to_string(), &parts.headers);
@@ -996,11 +997,11 @@ impl Taped {
 impl Sink<Frame> for Taped {
     type Error = Error;
 
-    fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         Poll::Ready(Ok(()))
     }
 
-    fn start_send(self: Pin<&mut Self>, frame: Frame) -> Result<()> {
+    fn start_send(self: Pin<&mut Self>, frame: Frame) -> Result<(), Error> {
         self.with(|deck, slot| {
             let played = match deck.players.get_mut(slot) {
                 Some((player, _)) => player.send(&frame),
@@ -1010,20 +1011,20 @@ impl Sink<Frame> for Taped {
         })
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         Poll::Ready(Ok(()))
     }
 }
 
 /// R2 and R3: the entries the driver released, in tape order.
 impl Stream for Taped {
-    type Item = Result<Frame>;
+    type Item = Result<Frame, Error>;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame>>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame, Error>>> {
         self.with(|deck, slot| {
             if !deck.driving {
                 let fault = deck.fault(LinkFault::Undriven("a taped socket"));
@@ -1074,11 +1075,13 @@ impl Stream for Taped {
 async fn record(
     links: &Links,
     recorder: &DirectRecorder,
-    live: &Live,
+    live: &(dyn Fn(Request<NoBody>, ConnectOptions) -> BoxFuture<'static, Result<WebSocket, Error>>
+          + Send
+          + Sync),
     zero: &OnceLock<Instant>,
     mut request: Request<NoBody>,
     options: ConnectOptions,
-) -> Result<WebSocket> {
+) -> Result<WebSocket, Error> {
     let invalid =
         |error: &dyn std::fmt::Display| Error::permanent(std::io::Error::other(error.to_string()));
     // The upstream origin, with the request's own path and query.
@@ -1336,7 +1339,7 @@ impl Taping {
     }
 
     /// A write the live socket failed refuses the recording.
-    fn wrote(&self, wrote: Poll<Result<()>>) -> Poll<Result<()>> {
+    fn wrote(&self, wrote: Poll<Result<(), Error>>) -> Poll<Result<(), Error>> {
         if matches!(wrote, Poll::Ready(Err(_))) {
             self.hold(Dir::Up, "error", Err("transport error"));
         }
@@ -1378,16 +1381,16 @@ struct Recording<H> {
     taping: Arc<Taping>,
 }
 
-impl Sink<Frame> for Recording<FrameSink> {
+impl Sink<Frame> for Recording<Pin<Box<dyn Sink<Frame, Error = Error> + Send>>> {
     type Error = Error;
 
-    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         let Self { half, taping } = self.get_mut();
         taping.wrote(half.as_mut().poll_ready(cx))
     }
 
     /// A refused frame is not forwarded, and one the socket did not take is not held.
-    fn start_send(mut self: Pin<&mut Self>, frame: Frame) -> Result<()> {
+    fn start_send(mut self: Pin<&mut Self>, frame: Frame) -> Result<(), Error> {
         let (kind, captured) = (kind(&frame), self.taping.capture(Dir::Up, &frame));
         let sent = match captured {
             Ok(_) => self.half.as_mut().start_send(frame).map_err(withheld),
@@ -1402,21 +1405,21 @@ impl Sink<Frame> for Recording<FrameSink> {
         sent
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         let Self { half, taping } = self.get_mut();
         taping.wrote(half.as_mut().poll_flush(cx))
     }
 
-    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         let Self { half, taping } = self.get_mut();
         taping.wrote(half.as_mut().poll_close(cx))
     }
 }
 
-impl Stream for Recording<Pin<Box<dyn Stream<Item = Result<Frame>> + Send>>> {
-    type Item = Result<Frame>;
+impl Stream for Recording<Pin<Box<dyn Stream<Item = Result<Frame, Error>> + Send>>> {
+    type Item = Result<Frame, Error>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame>>> {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame, Error>>> {
         let next = std::task::ready!(self.half.as_mut().poll_next(cx));
         let next = next.map(|next| next.map_err(withheld));
         // What the peer sent is the session's to read: a refusal fails the recording, not the read.

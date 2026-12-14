@@ -5,14 +5,13 @@
 //! socket or the timer fires, or when one link's poll made something ready
 //! for another.
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use rig_core::ProviderError;
 use rig_core::session::Clock;
+use rig_core::wasm_compat::WasmBoxedFuture;
 use str0m::RtcError;
 use str0m::error::{ProtoError, SctpError};
 use str0m::media::{Frequency, MediaTime, Pt};
@@ -33,17 +32,15 @@ const BUDGET: usize = 64;
 /// A clock behind a pointer: [`Clock`] itself cannot be one.
 pub(crate) trait Time: Send {
     fn now(&self) -> Duration;
-    fn wait(&self, at: Duration) -> Timer;
+    fn wait(&self, at: Duration) -> WasmBoxedFuture<'static, ()>;
 }
-
-pub(crate) type Timer = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 impl<C: Clock + Send> Time for C {
     fn now(&self) -> Duration {
         Clock::now(self)
     }
 
-    fn wait(&self, at: Duration) -> Timer {
+    fn wait(&self, at: Duration) -> WasmBoxedFuture<'static, ()> {
         Box::pin(self.wait_until(at))
     }
 }
@@ -113,7 +110,7 @@ pub(crate) struct Peer {
     base: Instant,
     latest: Instant,
     /// The timer armed, and the deadline it was armed for.
-    timer: Option<(Instant, Timer)>,
+    timer: Option<(Instant, WasmBoxedFuture<'static, ()>)>,
     fan: Arc<Fan>,
     fan_waker: Waker,
     /// The codecs agreed, each with its payload type.

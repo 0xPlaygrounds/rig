@@ -4,7 +4,8 @@ use std::time::Duration;
 use rig_core::catalog::{Compat, ModelSpec};
 use rig_core::message::{AssistantMessage, Message as Said, UserContent};
 use rig_core::providers::registry::ProviderId;
-use rig_core::test_utils::{MockCompletionModel, MockError, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockError, MockStreamEvent};
 use rig_harness::rig_ecs::effects::Handler;
 use rig_harness_test_support::{
     Collected, Ended, MemoryStore, app_on, collect, log_ended, reply, run_until, scripted_models,
@@ -47,8 +48,8 @@ impl Valve {
 /// prefill) or `test/b` (which does not), a `read` tool, the terminal view
 /// and the notices kept; each model's stream is held until `valve` opens.
 fn app(
-    a: &MockCompletionModel,
-    b: &MockCompletionModel,
+    a: &Model<MockScript, MockRuntime>,
+    b: &Model<MockScript, MockRuntime>,
     valve: &Arc<Valve>,
 ) -> (App, Entity, std::sync::mpsc::Receiver<()>) {
     let mut models = scripted_models([("test/a", a), ("test/b", b)]);
@@ -144,7 +145,7 @@ fn answers(world: &World, agent: Entity) -> Vec<AssistantMessage> {
 }
 
 /// The last message of `model`'s request `at`.
-fn last_sent(model: &MockCompletionModel, at: usize) -> Option<Said> {
+fn last_sent(model: &Model<MockScript, MockRuntime>, at: usize) -> Option<Said> {
     let requests = model.requests();
     requests
         .get(at)
@@ -181,14 +182,14 @@ fn a_prefill_starts_one_stored_reply_and_is_cleared_after_it() {
     let failed = vec![MockStreamEvent::Error(MockError::request(
         "the model broke",
     ))];
-    let a = MockCompletionModel::from_stream_turns([
+    let a = Model::from_stream_turns([
         reply(r#"a": 1}"#),
         read_then_done,
         reply("Done."),
         failed,
         reply(r#"x": 3}"#),
     ]);
-    let b = MockCompletionModel::from_stream_turns([reply("Sure: nothing")]);
+    let b = Model::from_stream_turns([reply("Sure: nothing")]);
     let valve = Arc::new(Valve::default());
     let (mut app, agent, wakes) = app(&a, &b, &valve);
 

@@ -1,10 +1,11 @@
 use super::*;
-use crate::test_utils::{MockCompletionModel, MockStreamEvent};
+use crate::Model;
+use crate::test_utils::MockStreamEvent;
 use futures::StreamExt;
 
 /// The stream a scripted reply opens.
 fn stream_of(events: Vec<MockStreamEvent>) -> Streamed<Completion> {
-    MockCompletionModel::from_stream_turns([events])
+    Model::from_stream_turns([events])
         .stream("hi")
         .expect("the stream opens")
 }

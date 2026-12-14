@@ -367,24 +367,15 @@ fn reload(
 #[derive(Component)]
 struct Recollection(Option<String>);
 
-/// The turns' model calls, as Prepare sees each once.
-type NewTurnCalls<'w, 's> = Query<
-    'w,
-    's,
-    (
-        &'static mut ModelRequest,
-        &'static CallOf,
-        &'static ForAgent,
-    ),
-    (Added<Admitted>, ModelCalls, With<TurnCall>),
->;
-
 /// Recalls the memories for the user's message the turn answers at its
 /// first request, and adds them to that message in each of its requests,
 /// only in what is sent; a cache point of the request ends before that
 /// message, so the block stays after the cached prefix.
 fn recall(
-    mut calls: NewTurnCalls,
+    mut calls: Query<
+        (&mut ModelRequest, &CallOf, &ForAgent),
+        (Added<Admitted>, ModelCalls, With<TurnCall>),
+    >,
     turns: Query<(&Turn, Option<&Recollection>)>,
     agents: Query<&Conversation>,
     memories: Res<Memories>,

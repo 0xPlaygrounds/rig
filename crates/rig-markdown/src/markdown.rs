@@ -230,7 +230,7 @@ impl<H: Highlight> Writer<'_, H> {
     /// current line.
     fn spans(&mut self) -> Option<&mut Vec<Span<'static>>> {
         match &mut self.table {
-            Some(table) => table.rows.last_mut()?.last_mut()?.last_mut(),
+            Some(table) => table.rows.last_mut()?.last_mut()?.lines.last_mut(),
             None => Some(&mut self.line),
         }
     }
@@ -417,7 +417,9 @@ impl<H: Highlight> Writer<'_, H> {
             }
             Tag::TableCell => {
                 if let Some(row) = self.table.as_mut().and_then(|table| table.rows.last_mut()) {
-                    row.push(vec![Vec::new()]);
+                    row.push(table::Cell {
+                        lines: vec![Vec::new()],
+                    });
                 }
             }
             _ => {}
@@ -515,7 +517,7 @@ impl<H: Highlight> Writer<'_, H> {
         match &mut self.table {
             Some(table) => {
                 if let Some(cell) = table.rows.last_mut().and_then(|row| row.last_mut()) {
-                    cell.push(Vec::new());
+                    cell.lines.push(Vec::new());
                 }
             }
             None => self.flush(),

@@ -8,7 +8,7 @@ use crate::request_identity;
 #[tokio::test]
 async fn responses() {
     const SCENARIO: &str = "request_identity_matrix/responses";
-    let slot = request_identity::Slot::default();
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
     let cell = slot.clone();
     with_xai_cassette("request_identity_matrix/responses", |client| async move {
         request_identity::run(

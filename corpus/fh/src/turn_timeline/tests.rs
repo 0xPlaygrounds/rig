@@ -4,7 +4,8 @@ use rig_basics::subagents::{SubagentsPlugin, TASK};
 use rig_core::catalog::{Catalog, Connector};
 use rig_core::effect::EffectKind;
 use rig_core::serve::{BeforeServe as Pass, Intercept};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::rig_ecs::effects::Handler;
 use rig_harness_test_support::MemoryStore;
@@ -80,7 +81,7 @@ impl Tool for Sleep {
 /// `model`, each of its requests slowed by [`FIRST_TOKEN`] when `slow`.
 fn agent_app(
     dir: &SessionPaths,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     slow: bool,
 ) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(&MemoryStore::default());
@@ -115,7 +116,7 @@ fn parallel_calls_overlap_and_the_turn_exports_and_survives_a_restart() {
         MockStreamEvent::tool_call("c2", "sleep", json!({ "seconds": 0.1 })),
         MockStreamEvent::final_response_with_default_usage(),
     ];
-    let model = MockCompletionModel::from_stream_turns([both, reply("Slept.")]);
+    let model = Model::from_stream_turns([both, reply("Slept.")]);
     let dir = session("turn-timeline-parallel");
     let (mut app, wakes, agent) = agent_app(&dir, &model, true);
     let reads = ToolOptions {
@@ -231,7 +232,7 @@ fn a_wait_on_the_user_and_a_subagent_nest_under_their_calls() {
     let task = json!({ "description": "Look", "prompt": "Look around." });
     // After the `task` call every reply is text, so which agent gets which
     // does not matter.
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("g1", "guarded", json!({})),
         calls("t1", TASK, task),
         reply("Started."),

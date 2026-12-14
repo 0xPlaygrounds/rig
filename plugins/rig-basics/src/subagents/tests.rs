@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex};
 use rig_core::catalog::{Catalog, Connector};
 use rig_core::completion::{CompletionResponse, Message, Usage};
 use rig_core::message::{AssistantContent, Origin, Text};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
@@ -53,7 +54,7 @@ struct Session {
 
 impl Session {
     /// A session on `store`; a new parent answered by `model`, when given.
-    fn new(store: &MemoryStore, model: Option<&MockCompletionModel>) -> Self {
+    fn new(store: &MemoryStore, model: Option<&Model<MockScript, MockRuntime>>) -> Self {
         Self::with(store, model, |_| {})
     }
 
@@ -61,7 +62,7 @@ impl Session {
     /// subagents plugin.
     fn with(
         store: &MemoryStore,
-        model: Option<&MockCompletionModel>,
+        model: Option<&Model<MockScript, MockRuntime>>,
         configure: impl FnOnce(&mut App),
     ) -> Self {
         let (mut app, wakes) = app_on(store);
@@ -148,7 +149,7 @@ impl Session {
     }
 
     /// Answers `agent`'s model calls by `model`.
-    fn answer_by(&mut self, agent: Entity, model: &MockCompletionModel) {
+    fn answer_by(&mut self, agent: Entity, model: &Model<MockScript, MockRuntime>) {
         if let Some(connection) = connect(model) {
             self.app.world_mut().entity_mut(agent).insert(connection);
         }
@@ -156,7 +157,7 @@ impl Session {
 
     /// Hold each model until the test chooses whose answer to deliver.
     fn scripted() -> Self {
-        let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+        let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
         Self::with(&MemoryStore::default(), Some(&model), |app| {
             app.init_resource::<AnswerInPlace>()
                 .add_systems(AgentPass, hold_or_answer.in_set(Stage::Gate));
@@ -226,7 +227,7 @@ impl Session {
 
 #[test]
 fn peers_agree_and_each_reports_as_it_is_done() {
-    let parent = MockCompletionModel::from_stream_turns([reply("Noted."), reply("Settled.")]);
+    let parent = Model::from_stream_turns([reply("Noted."), reply("Settled.")]);
     let mut session = Session::new(&MemoryStore::default(), Some(&parent));
     let section = PromptSection::new(PromptSection::ORDER_PROJECT, "project", "One-word names.");
     session.app.world_mut().spawn(section);
@@ -234,14 +235,14 @@ fn peers_agree_and_each_reports_as_it_is_done() {
     // The proposer asks, ends a turn while the critic owes it the answer,
     // and answers once that came; the critic waits for the proposal.
     let ask = json!({ "agent": session.short(b), "text": "How about Lumen?" });
-    let proposer = MockCompletionModel::from_stream_turns([
+    let proposer = Model::from_stream_turns([
         calls("m1", MESSAGE, ask),
         reply("Waiting for the critic."),
         reply("We agreed on Lumen."),
     ]);
     let wait = json!({ "agent": session.short(a) });
     let critic =
-        MockCompletionModel::from_stream_turns([calls("w1", WAIT, wait), reply("Lumen is good.")]);
+        Model::from_stream_turns([calls("w1", WAIT, wait), reply("Lumen is good.")]);
     session.answer_by(a, &proposer);
     session.answer_by(b, &critic);
     let parent_agent = session.parent;
@@ -331,7 +332,7 @@ fn slow(called: On<ToolCalled<LookArgs>>, mut open: ResMut<SlowCalls>) {
 
 #[test]
 fn a_subagents_question_is_a_message_and_only_its_final_answer_reports() {
-    let unread = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let unread = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let mut session = Session::new(&MemoryStore::default(), Some(&unread));
     let args = json!({ "description": "Fix", "prompt": "Fix the bug." });
     session.call(session.parent, TASK, "t1", args);
@@ -340,13 +341,13 @@ fn a_subagents_question_is_a_message_and_only_its_final_answer_reports() {
     // The subagent asks the parent which file, waits for the answer, and
     // reports once it is done.
     let ask = json!({ "agent": parent_id, "text": "Which file?" });
-    let child_model = MockCompletionModel::from_stream_turns([
+    let child_model = Model::from_stream_turns([
         calls("c1", MESSAGE, ask),
         calls("c2", WAIT, json!({ "agent": parent_id })),
         reply("Fixed src/lib.rs."),
     ]);
     let answer = json!({ "agent": child_id, "text": "Use src/lib.rs." });
-    let parent_model = MockCompletionModel::from_stream_turns([
+    let parent_model = Model::from_stream_turns([
         calls("p1", MESSAGE, answer),
         reply("Told it."),
         reply("Thanks."),
@@ -383,7 +384,7 @@ fn a_subagents_question_is_a_message_and_only_its_final_answer_reports() {
 
 #[test]
 fn a_correction_reaches_a_working_subagent_with_its_next_model_call() {
-    let parent = MockCompletionModel::from_stream_turns([reply("Noted.")]);
+    let parent = Model::from_stream_turns([reply("Noted.")]);
     let mut session = Session::with(&MemoryStore::default(), Some(&parent), |app| {
         app.init_resource::<SlowCalls>()
             .add_open_tool("slow", "Slow.", read_only(), slow);
@@ -391,7 +392,7 @@ fn a_correction_reaches_a_working_subagent_with_its_next_model_call() {
     let args = json!({ "description": "Build", "prompt": "Build it with plan A." });
     session.call(session.parent, TASK, "t1", args);
     let child = session.last_child(session.parent);
-    let child_model = MockCompletionModel::from_stream_turns([
+    let child_model = Model::from_stream_turns([
         calls("s1", "slow", json!({})),
         reply("Built with plan B."),
         reply("Built again."),
@@ -423,7 +424,7 @@ fn a_correction_reaches_a_working_subagent_with_its_next_model_call() {
 
 #[test]
 fn waking_a_direct_wait_does_not_license_a_cycle_through_another_peer() {
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let mut session = Session::new(&MemoryStore::default(), Some(&model));
     session
         .app
@@ -442,7 +443,7 @@ fn waking_a_direct_wait_does_not_license_a_cycle_through_another_peer() {
 
 #[test]
 fn ambiguous_short_ids_cannot_address_a_child() {
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let mut session = Session::new(&MemoryStore::default(), Some(&model));
     for suffix in ["a", "b"] {
         let request = SpawnSubagent {
@@ -471,7 +472,7 @@ fn requests_that_would_deadlock_are_refused_and_a_restart_answers_open_ones_as_i
     let store = MemoryStore::default();
     // Its turns are never read: every model call is held, and the session
     // stops before any is sent.
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let mut session = Session::new(&store, Some(&model));
     session
         .app
@@ -504,7 +505,7 @@ fn requests_that_would_deadlock_are_refused_and_a_restart_answers_open_ones_as_i
     // Each report is a note that starts no turn of the parent, which gets
     // a model only now and calls it for nothing.
     let mut session = Session::new(&store, None);
-    let unused = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let unused = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     session.answer_by(session.parent, &unused);
     for _ in 0..5 {
         session.app.update();
@@ -536,7 +537,7 @@ fn requests_that_would_deadlock_are_refused_and_a_restart_answers_open_ones_as_i
 fn stopping_an_idle_parent_stops_its_subagents_and_their_reports_start_nothing() {
     // The subagents' model calls are held, so they work until stopped; the
     // parent's model is never asked.
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let mut session = Session::new(&MemoryStore::default(), Some(&model));
     session
         .app
@@ -592,7 +593,7 @@ fn stopping_an_idle_parent_stops_its_subagents_and_their_reports_start_nothing()
 
 #[test]
 fn a_plugins_stop_that_reaches_a_subagent_ends_it_early_and_its_report_starts_nothing() {
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let mut session = Session::new(&MemoryStore::default(), Some(&model));
     session
         .app
@@ -627,7 +628,7 @@ fn a_plugins_stop_that_reaches_a_subagent_ends_it_early_and_its_report_starts_no
 /// subagent starts, and can start its own.
 #[test]
 fn a_task_subagents_subagents_subagent_starts() {
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let mut session = Session::new(&MemoryStore::default(), Some(&model));
     session
         .app
@@ -653,7 +654,7 @@ fn a_task_subagents_subagents_subagent_starts() {
 /// works at its parent's, unsaid.
 #[test]
 fn a_subagent_on_another_model_is_said_to_work_at_its_default_effort() {
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let builtin = |app: &mut App| {
         app.insert_resource(Models(Connector::new(Catalog::builtin().clone())));
     };
@@ -685,7 +686,7 @@ fn a_subagent_on_another_model_is_said_to_work_at_its_default_effort() {
 
 #[test]
 fn what_a_parent_knows_of_the_environment_goes_to_every_subagent_below_it() {
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let mut session = Session::new(&MemoryStore::default(), Some(&model));
     session
         .app
@@ -711,7 +712,7 @@ fn what_a_parent_knows_of_the_environment_goes_to_every_subagent_below_it() {
 
 #[test]
 fn task_directory_belongs_to_its_branch_and_cannot_be_replaced_below_it() {
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let store = MemoryStore::default();
     let services = |app: &mut App| {
         app.add_plugins(rig_harness::services::ServicesPlugin);
@@ -786,7 +787,7 @@ fn add_task_argument(world: &mut World, name: &str) {
 
 #[test]
 fn a_subagent_made_in_a_limited_run_keeps_its_parents_own_access() {
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let mut session = Session::new(&MemoryStore::default(), Some(&model));
     session
         .app
@@ -807,7 +808,7 @@ fn a_subagent_made_in_a_limited_run_keeps_its_parents_own_access() {
 
 /// A session whose `[subagents]` table is `settings`, with a tool `edit`
 /// besides `look`.
-fn with_defaults(model: &MockCompletionModel, settings: &str) -> Session {
+fn with_defaults(model: &Model<MockScript, MockRuntime>, settings: &str) -> Session {
     let settings = Settings::from_toml(settings);
     Session::with(&MemoryStore::default(), Some(model), |app| {
         app.add_open_tool("edit", "Edit.", ToolOptions::default(), look)
@@ -828,7 +829,7 @@ fn task_says(session: &mut Session, name: &str) -> String {
 
 #[test]
 fn a_task_naming_no_model_or_tools_gets_the_defaults_its_description_names() {
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let mut session = with_defaults(&model, "[subagents]\ntools = [\"look\"]");
     let tools_said = task_says(&mut session, "tools");
     assert!(
@@ -880,7 +881,7 @@ fn a_task_naming_no_model_or_tools_gets_the_defaults_its_description_names() {
 
 #[test]
 fn a_plugin_shapes_a_tasks_subagent_through_the_stages_and_the_record_shows_it() {
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let mut session = Session::new(&MemoryStore::default(), Some(&model));
     // A plugin's own `task` argument, `profile`, reaches the request, and
     // picks its tools and system prompt; the agent spawned gets the
@@ -1001,7 +1002,7 @@ fn a_gate_holds_spawns_until_a_slot_frees() {
             }
         }
     };
-    let model = MockCompletionModel::from_stream_turns((0..5).map(|_| reply("Done.")));
+    let model = Model::from_stream_turns((0..5).map(|_| reply("Done.")));
     let mut session = Session::new(&MemoryStore::default(), Some(&model));
     session.app.add_systems(
         AgentPass,
@@ -1063,7 +1064,7 @@ fn a_gate_holds_spawns_until_a_slot_frees() {
 
 #[test]
 fn a_helper_works_only_for_its_plugin_and_a_stopped_subagent_reports_why() {
-    let parent = MockCompletionModel::from_stream_turns([reply("Noted.")]);
+    let parent = Model::from_stream_turns([reply("Noted.")]);
     let mut session = Session::new(&MemoryStore::default(), Some(&parent));
     // A plugin spawns a helper of its own, with its own system prompt.
     let helping = SpawnSubagent::helper("pro")
@@ -1114,8 +1115,8 @@ fn a_helper_works_only_for_its_plugin_and_a_stopped_subagent_reports_why() {
         AgentPass,
         (budget.in_set(Stage::Gate), mark.in_set(Stage::Prepare)),
     );
-    let helper_model = MockCompletionModel::from_stream_turns([reply("Rust is good.")]);
-    let child_model = MockCompletionModel::from_stream_turns([vec![
+    let helper_model = Model::from_stream_turns([reply("Rust is good.")]);
+    let child_model = Model::from_stream_turns([vec![
         MockStreamEvent::text("Halfway there."),
         MockStreamEvent::tool_call("l1", "look", json!({})),
         MockStreamEvent::final_response_with_default_usage(),
@@ -1147,7 +1148,7 @@ struct HelperAnswers(Vec<Option<String>>);
 #[test]
 fn a_helper_for_one_job_retires_after_its_turn_and_is_not_restored() {
     let store = MemoryStore::default();
-    let parent = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let parent = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let mut session = Session::new(&store, Some(&parent));
     // The plugin reads the answer as the helper's turn ends.
     session.app.init_resource::<HelperAnswers>().add_observer(
@@ -1181,7 +1182,7 @@ fn a_helper_for_one_job_retires_after_its_turn_and_is_not_restored() {
         .get::<SpawnedAgent>(request)
         .map(|a| a.0);
     let helper = helper.unwrap_or(Entity::PLACEHOLDER);
-    let model = MockCompletionModel::from_stream_turns([reply("A short session.")]);
+    let model = Model::from_stream_turns([reply("A short session.")]);
     session.answer_by(helper, &model);
     run_until(&mut session.app, &session.wakes, |world| {
         world.get_entity(helper).is_err()
@@ -1215,12 +1216,12 @@ fn fork(session: &mut Session, agent: Entity) -> Entity {
 /// task the subagent was given is reported once, by the subagent.
 #[test]
 fn a_fork_of_a_working_subagent_never_reports_on_its_task() {
-    let parent_model = MockCompletionModel::from_stream_turns([reply("Noted."), reply("Noted.")]);
+    let parent_model = Model::from_stream_turns([reply("Noted."), reply("Noted.")]);
     let mut session = Session::new(&MemoryStore::default(), Some(&parent_model));
     let args = json!({ "description": "Kid", "prompt": "Reply ORIGINAL." });
     session.call(session.parent, TASK, "t1", args);
     let child = session.last_child(session.parent);
-    let child_model = MockCompletionModel::from_stream_turns([reply("ORIGINAL")]);
+    let child_model = Model::from_stream_turns([reply("ORIGINAL")]);
     session.answer_by(child, &child_model);
     let fork = fork(&mut session, child);
     let world = session.app.world();
@@ -1237,7 +1238,7 @@ fn a_fork_of_a_working_subagent_never_reports_on_its_task() {
     let owes = awaited.is_some_and(|awaited| fork_id.is_some_and(|id| awaited.contains(&id)));
     assert!(!owes, "the fork owes no report");
 
-    let fork_model = MockCompletionModel::from_stream_turns([reply("FORK")]);
+    let fork_model = Model::from_stream_turns([reply("FORK")]);
     session.answer_by(fork, &fork_model);
     let deliver = Deliver::new(fork, "Reply FORK now.", DeliveryMode::Queue);
     session.app.world_mut().trigger(deliver);
@@ -1255,7 +1256,7 @@ fn a_fork_of_a_working_subagent_never_reports_on_its_task() {
 /// A fork of a helper for one job goes on after its turn.
 #[test]
 fn a_fork_of_a_helper_for_one_job_is_not_retired() {
-    let parent = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let parent = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let mut session = Session::new(&MemoryStore::default(), Some(&parent));
     let job = SpawnSubagent::helper("summarizer")
         .brief("Sum up the session.")
@@ -1267,7 +1268,7 @@ fn a_fork_of_a_helper_for_one_job_is_not_retired() {
     let helper = session.app.world().get::<SpawnedAgent>(request);
     let helper = helper.map_or(Entity::PLACEHOLDER, |helper| helper.0);
     let fork = fork(&mut session, helper);
-    let model = MockCompletionModel::from_stream_turns([reply("Mine.")]);
+    let model = Model::from_stream_turns([reply("Mine.")]);
     session.answer_by(fork, &model);
     let deliver = Deliver::new(fork, "Go on.", DeliveryMode::Queue);
     session.app.world_mut().trigger(deliver);
@@ -1281,7 +1282,7 @@ fn a_fork_of_a_helper_for_one_job_is_not_retired() {
 #[test]
 fn a_quit_stops_every_subagent_and_each_report_reaches_the_parent_once_across_resumes() {
     let store = MemoryStore::default();
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let mut session = Session::new(&store, Some(&model));
     session
         .app
@@ -1452,7 +1453,7 @@ fn a_report_the_parents_log_failed_to_keep_reaches_it_once_after_the_restore() {
             text: "Fixed src/lib.rs.",
             torn,
         };
-        let model = MockCompletionModel::from_stream_turns([reply("Fixed src/lib.rs.")]);
+        let model = Model::from_stream_turns([reply("Fixed src/lib.rs.")]);
         let mut session = Session::with(&store, Some(&model), |app| {
             app.insert_resource(SessionStore::new(failing.clone()))
                 .init_resource::<Released>()
@@ -1489,7 +1490,7 @@ fn a_report_the_parents_log_failed_to_keep_reaches_it_once_after_the_restore() {
 #[test]
 fn a_restored_subagent_turn_a_plugin_stops_reports_as_a_note() {
     let store = MemoryStore::default();
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let mut session = Session::new(&store, Some(&model));
     session
         .app
@@ -1516,7 +1517,7 @@ fn a_restored_subagent_turn_a_plugin_stops_reports_as_a_note() {
         };
         app.add_systems(AgentPass, over_budget.in_set(Stage::Gate));
     });
-    let unused = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let unused = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     session.answer_by(session.parent, &unused);
     for _ in 0..5 {
         session.app.update();
@@ -1558,7 +1559,7 @@ fn hold_or_answer(
 fn a_subagent_that_waits_on_a_stopped_one_reports_as_stopped_after_a_quit_or_a_crash() {
     for crash in [false, true] {
         let store = MemoryStore::default();
-        let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+        let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
         let mut session = Session::with(&store, Some(&model), |app| {
             app.init_resource::<AnswerInPlace>()
                 .add_systems(AgentPass, hold_or_answer.in_set(Stage::Gate));
@@ -1610,7 +1611,7 @@ fn a_subagent_that_waits_on_a_stopped_one_reports_as_stopped_after_a_quit_or_a_c
 fn a_restored_subagent_whose_work_a_plugin_carries_on_is_not_stopped() {
     for claimed in [false, true] {
         let store = MemoryStore::default();
-        let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+        let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
         let mut session = Session::new(&store, Some(&model));
         session
             .app
@@ -1663,7 +1664,7 @@ fn a_restored_subagent_whose_work_a_plugin_carries_on_is_not_stopped() {
 #[test]
 fn a_peer_without_the_tools_to_reach_its_peers_is_not_told_to() {
     let store = MemoryStore::default();
-    let parent = MockCompletionModel::from_stream_turns([reply("Noted.")]);
+    let parent = Model::from_stream_turns([reply("Noted.")]);
     let mut session = Session::new(&store, Some(&parent));
     let restricted = ToolAccess::only([TASK, "look"]);
     session
@@ -1694,7 +1695,7 @@ fn a_peer_without_the_tools_to_reach_its_peers_is_not_told_to() {
 /// `message` and `wait`, as the kernel keeps it within its parent.
 #[test]
 fn a_peer_whose_parent_loses_the_tools_to_reach_peers_is_told_no_more() {
-    let parent = MockCompletionModel::from_stream_turns([reply("Noted.")]);
+    let parent = Model::from_stream_turns([reply("Noted.")]);
     let mut session = Session::new(&MemoryStore::default(), Some(&parent));
     let child = session.task("Propose");
     let role = |session: &mut Session| {
@@ -1717,7 +1718,7 @@ fn a_peer_whose_parent_loses_the_tools_to_reach_peers_is_told_no_more() {
 /// narrower access then takes away whole.
 #[test]
 fn peers_and_an_access_set_together_give_one_role_that_narrowing_removes() {
-    let parent = MockCompletionModel::from_stream_turns([reply("Noted.")]);
+    let parent = Model::from_stream_turns([reply("Noted.")]);
     let mut session = Session::new(&MemoryStore::default(), Some(&parent));
     let args = json!({ "description": "Lone", "prompt": "Work alone." });
     session.call(session.parent, TASK, "lone", args);
@@ -1748,16 +1749,16 @@ fn peers_and_an_access_set_together_give_one_role_that_narrowing_removes() {
 /// waits for after a restore.
 #[test]
 fn a_peers_request_is_named_by_its_asker() {
-    let parent = MockCompletionModel::from_stream_turns([reply("Noted."), reply("Noted.")]);
+    let parent = Model::from_stream_turns([reply("Noted."), reply("Noted.")]);
     let mut session = Session::new(&MemoryStore::default(), Some(&parent));
     let (a, b) = (session.task("Ask"), session.task("Answer"));
     let ask = json!({ "agent": session.short(b), "text": "Which name?" });
-    let asker = MockCompletionModel::from_stream_turns([
+    let asker = Model::from_stream_turns([
         calls("q1", MESSAGE, ask),
         reply("Asked."),
         reply("Answered."),
     ]);
-    let answerer = MockCompletionModel::from_stream_turns([reply("Lumen."), reply("Done.")]);
+    let answerer = Model::from_stream_turns([reply("Lumen."), reply("Done.")]);
     session.answer_by(a, &asker);
     session.answer_by(b, &answerer);
     run_until(&mut session.app, &session.wakes, |world| {

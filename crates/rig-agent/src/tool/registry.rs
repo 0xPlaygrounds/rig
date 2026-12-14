@@ -21,7 +21,7 @@ use rig_core::{
     error::{ErrorKind, ErrorReport},
     message::ToolName,
     tool::{
-        DynamicTool, LivenessFn, Tool, ToolContext, ToolEmbedding, ToolExecutionError, ToolResult,
+        DynamicTool, Tool, ToolContext, ToolEmbedding, ToolExecutionError, ToolLiveness, ToolResult,
         tool_definition,
     },
 };
@@ -37,7 +37,7 @@ pub struct RegisteredTool {
     embedding: Option<ToolEmbeddingDescriptor>,
     key: Key<ToolCallRequest>,
     handler: ErasedHandler,
-    liveness: Option<LivenessFn>,
+    liveness: ToolLiveness,
 }
 
 impl std::fmt::Debug for RegisteredTool {
@@ -61,7 +61,7 @@ impl RegisteredTool {
             definition,
             None,
             ErasedHandler::new(ToolAdapter::new(tool)),
-            None,
+            ToolLiveness::default(),
         )
     }
 
@@ -78,7 +78,7 @@ impl RegisteredTool {
             definition,
             embedding,
             ErasedHandler::new(adapter),
-            None,
+            ToolLiveness::default(),
         ))
     }
 
@@ -129,7 +129,7 @@ impl RegisteredTool {
             embedding,
             key: Key::new_unchecked(descriptor.key),
             handler: ErasedHandler::new(handler),
-            liveness: None,
+            liveness: ToolLiveness::default(),
         })
     }
 
@@ -143,7 +143,7 @@ impl RegisteredTool {
         definition: ToolDefinition,
         embedding: Option<ToolEmbeddingDescriptor>,
         handler: ErasedHandler,
-        liveness: Option<LivenessFn>,
+        liveness: ToolLiveness,
     ) -> Self {
         let key = Key::new_unchecked(tool_key(&definition.name));
         Self {
@@ -190,7 +190,7 @@ impl RegisteredTool {
 
     /// Whether the tool's owner still serves it (`true` without a probe).
     pub fn is_live(&self) -> bool {
-        self.liveness.as_ref().is_none_or(|probe| probe())
+        self.liveness.is_live()
     }
 
     /// Execute inline on a dispatch snapshot of inbound context. On completion,

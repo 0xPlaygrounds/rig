@@ -3,7 +3,7 @@ use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::ReadTool;
 use rig_basics::telemetry::effect_log::EffectLogPlugin;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness::harness_protocol::{Home, SessionId};
 use rig_harness_test_support::{
     Ended, ToolOutputs, app_in, calls, connect, first_agent, log_ended, log_tool_outputs, reply,
@@ -73,7 +73,7 @@ fn finds_the_failed_read_and_still_does_after_a_restart() {
     let missing = home.root().join("missing.txt");
 
     let (mut app, wakes, agent) = start(&home, &id);
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("c1", "read", serde_json::json!({ "path": present })),
         calls("c2", "read", serde_json::json!({ "path": missing })),
         reply("Read them."),

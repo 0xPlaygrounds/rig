@@ -1,4 +1,5 @@
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::MockStreamEvent;
 use rig_harness_test_support::{MemoryStore, app_on, hold_turn_calls, run_until, scripted_models};
 
 use super::*;
@@ -7,7 +8,7 @@ use rig_ecs::spawn::spawn;
 
 #[test]
 fn the_users_stop_cancels_the_build_only_on_an_idle_agent() {
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let models = scripted_models([("reload-main/m", &model)]);
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(models)
@@ -51,7 +52,7 @@ fn notices(world: &mut World) -> Vec<String> {
 /// the update and `/update cancel`, never `/reload`.
 #[test]
 fn a_queued_update_is_refused_and_cancelled_as_an_update() {
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(scripted_models([("reload-main/m", &model)]))
         .add_plugins((AgentPlugin, SessionLogPlugin, ReloadPlugin, UpdatePlugin))
@@ -113,7 +114,7 @@ pub(super) fn slash_commands(world: &mut World) -> Vec<String> {
 /// An app with `rebuild` whose agent runs a turn, so a queued rebuild
 /// waits, and the agent.
 pub(super) fn app_in_a_turn(rebuild: impl Plugin) -> (App, Entity) {
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(scripted_models([("reload-main/m", &model)]))
         .add_plugins((AgentPlugin, SessionLogPlugin, rebuild))

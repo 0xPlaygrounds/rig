@@ -20,11 +20,12 @@ use rig_agent::{
     completion::PromptError,
     tool::{Tool, ToolContext, ToolExecutionError, ToolSet},
 };
+use rig_core::Model;
 use rig_core::{
     completion::Message,
     effect::{EffectFamily, EffectKind, HandlerKey},
     error::ErrorKind,
-    test_utils::{MockCompletionModel, MockTurn},
+    test_utils::{MockRuntime, MockScript, MockTurn},
     wasm_compat::WasmBoxedStream,
 };
 use serde::Deserialize;
@@ -74,8 +75,8 @@ impl Tool for Slow {
     }
 }
 
-fn two_tool_calls_then_done() -> MockCompletionModel {
-    MockCompletionModel::from_turns([
+fn two_tool_calls_then_done() -> Model<MockScript, MockRuntime> {
+    Model::from_turns([
         MockTurn::from_contents([
             rig_core::message::AssistantContent::ToolCall(rig_core::message::ToolCall::from_wire(
                 "tc-1",
@@ -152,7 +153,7 @@ impl AgentHook for Boundary {
 async fn dispatch_boundary_hooks_see_ids_and_patch_effects() {
     let tool = Slow::default();
     let boundary = Boundary::default();
-    let agent = AgentBuilder::new(MockCompletionModel::from_turns([
+    let agent = AgentBuilder::new(Model::from_turns([
         MockTurn::tool_call("tc-1", "slow", json!({"delay_ms": 30, "tag": "original"})),
         MockTurn::text("done"),
     ]))
@@ -199,7 +200,7 @@ impl AgentHook for CancelCompletion {
 
 #[tokio::test]
 async fn a_cancelled_completion_dispatch_cancels_the_run_before_the_model() {
-    let model = MockCompletionModel::text("never");
+    let model = Model::text("never");
     let agent = AgentBuilder::new(model.clone())
         .add_hook(CancelCompletion)
         .build();
@@ -225,7 +226,7 @@ async fn selecting_an_unregistered_model_label_fails_at_bind_time() {
             HookAction::select("nope")
         }
     }
-    let model = MockCompletionModel::text("never");
+    let model = Model::text("never");
     let agent = AgentBuilder::new(model.clone())
         .add_hook(SelectMissing)
         .build();
@@ -260,7 +261,7 @@ async fn drain(
 
 #[tokio::test]
 async fn two_streams_polled_alternately_both_complete() {
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([
+    let agent = AgentBuilder::new(Model::from_stream_turns([
         streamed_text("one"),
         streamed_text("two"),
     ]))
@@ -343,7 +344,7 @@ async fn a_nested_agent_call_from_a_tool_is_served_by_the_driving_run() {
     // Script order: the outer turn calls the tool, the nested run takes the
     // next turn, the outer run's second turn ends it.
     let tool = Nested::default();
-    let agent = AgentBuilder::new(MockCompletionModel::from_turns([
+    let agent = AgentBuilder::new(Model::from_turns([
         MockTurn::from_contents([rig_core::message::AssistantContent::ToolCall(
             rig_core::message::ToolCall::from_wire(
                 "tc-1",
@@ -509,7 +510,7 @@ impl rig_core::vector_store::VectorStoreIndex for AlwaysSlow {
 #[tokio::test]
 async fn hook_sequence_with_tool_retrieval_when_a_hook_opts_in() {
     let sequence = Sequence::default();
-    let agent = AgentBuilder::new(MockCompletionModel::text("done"))
+    let agent = AgentBuilder::new(Model::text("done"))
         .retrieved_tools(1, AlwaysSlow, ToolSet::from_tools(vec![Slow::default()]))
         .add_hook(sequence.clone())
         .build();
@@ -549,7 +550,7 @@ impl AgentHook for ReplaceAnswer {
 
 #[tokio::test]
 async fn a_replacement_on_a_streamed_completion_is_what_the_run_keeps() {
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([streamed_text(
+    let agent = AgentBuilder::new(Model::from_stream_turns([streamed_text(
         "streamed",
     )]))
     .add_hook(ReplaceAnswer)
@@ -647,8 +648,8 @@ impl AgentHook for AsksTheModel {
 #[tokio::test]
 async fn a_hook_binds_a_run_scoped_view_and_dispatches_through_it() {
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let agent = AgentBuilder::new(MockCompletionModel::text("main answer"))
-        .model_route("side", MockCompletionModel::text("side answer"))
+    let agent = AgentBuilder::new(Model::text("main answer"))
+        .model_route("side", Model::text("side answer"))
         .build();
     let key = rig_core::effect::Key::new_unchecked(HandlerKey::from(format!(
         "{}/model:side",
@@ -690,7 +691,7 @@ async fn run_settled_fires_once_before_the_error_on_every_surface() {
     }
 
     let agent = |hook: Settles| {
-        let model = MockCompletionModel::from_turns([MockTurn::error("boom")]);
+        let model = Model::from_turns([MockTurn::error("boom")]);
         AgentBuilder::new(model).add_hook(hook).build()
     };
     // Blocking.
@@ -754,7 +755,7 @@ impl Tool for Boom {
 
 #[tokio::test]
 async fn a_tool_that_panics_fails_its_call_and_the_run_goes_on() {
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::tool_call("tc-1", "boom", json!({})),
         MockTurn::text("recovered"),
     ]);

@@ -20,8 +20,6 @@ use crate::providers::minimax::{Family as MiniMaxFamily, family as minimax_famil
 
 use super::wire::Chat;
 
-type Policy = OptionPolicy<Chat>;
-
 /// Parsed OpenAI model identifier for catalog-absent fallbacks, parsed once
 /// from the last `/`-separated segment.
 #[derive(Clone, Copy)]
@@ -629,9 +627,9 @@ fn model<'a>(chat: &'a Chat, request: &'a CompletionRequest) -> &'a str {
 
 // Each dialect's Chat Completions option policy (section 2.2 of
 // `TYPED_OPTIONS.md`), which its `Quirks::option_policy` names.
-pub(crate) static OPENAI: Policy =
+pub(crate) static OPENAI: OptionPolicy<Chat> =
     OptionPolicy(|c, r, f| openai(&c.facts, model(c, r), f, OpenAiRoute::Chat));
-pub(crate) static AZURE: Policy = OptionPolicy(|chat, request, fields| {
+pub(crate) static AZURE: OptionPolicy<Chat> = OptionPolicy(|chat, request, fields| {
     let dated = chat
         .provider
         .api_version
@@ -644,35 +642,35 @@ pub(crate) static AZURE: Policy = OptionPolicy(|chat, request, fields| {
         OpenAiRoute::Azure { dated },
     )
 });
-pub(crate) static OPENROUTER: Policy =
+pub(crate) static OPENROUTER: OptionPolicy<Chat> =
     OptionPolicy(|c, r, f| openrouter(&c.facts, model(c, r), f, Endpoint::ChatCompletions));
-pub(crate) static DEEPSEEK: Policy = OptionPolicy(|_, _, fields| deepseek(fields));
-pub(crate) static MISTRAL: Policy = OptionPolicy(|c, r, f| mistral(&c.facts, model(c, r), f));
-pub(crate) static GROQ: Policy =
+pub(crate) static DEEPSEEK: OptionPolicy<Chat> = OptionPolicy(|_, _, fields| deepseek(fields));
+pub(crate) static MISTRAL: OptionPolicy<Chat> = OptionPolicy(|c, r, f| mistral(&c.facts, model(c, r), f));
+pub(crate) static GROQ: OptionPolicy<Chat> =
     OptionPolicy(|c, r, f| groq(&c.facts, model(c, r), f, Endpoint::ChatCompletions));
-pub(crate) static XAI: Policy =
+pub(crate) static XAI: OptionPolicy<Chat> =
     OptionPolicy(|c, r, f| xai(&c.facts, model(c, r), f, Endpoint::ChatCompletions));
-pub(crate) static TOGETHER: Policy = OptionPolicy(|_, _, fields| together(fields));
-pub(crate) static VENICE: Policy = OptionPolicy(|c, r, f| venice(&c.facts, model(c, r), f));
-pub(crate) static MOONSHOT: Policy =
+pub(crate) static TOGETHER: OptionPolicy<Chat> = OptionPolicy(|_, _, fields| together(fields));
+pub(crate) static VENICE: OptionPolicy<Chat> = OptionPolicy(|c, r, f| venice(&c.facts, model(c, r), f));
+pub(crate) static MOONSHOT: OptionPolicy<Chat> =
     OptionPolicy(|c, r, f| moonshot(model(c, r), f, Endpoint::ChatCompletions));
-pub(crate) static ZAI: Policy = OptionPolicy(|c, r, f| zai(model(c, r), f));
-pub(crate) static LLAMACPP: Policy = OptionPolicy(|_, _, fields| llamacpp(fields));
-pub(crate) static OLLAMA: Policy = OptionPolicy(|_, _, fields| ollama(fields));
-pub(crate) static COHERE: Policy = OptionPolicy(|c, r, f| cohere(&c.facts, model(c, r), f));
-pub(crate) static PERPLEXITY: Policy = OptionPolicy(|c, r, f| perplexity(model(c, r), f));
-pub(crate) static MINIMAX: Policy =
+pub(crate) static ZAI: OptionPolicy<Chat> = OptionPolicy(|c, r, f| zai(model(c, r), f));
+pub(crate) static LLAMACPP: OptionPolicy<Chat> = OptionPolicy(|_, _, fields| llamacpp(fields));
+pub(crate) static OLLAMA: OptionPolicy<Chat> = OptionPolicy(|_, _, fields| ollama(fields));
+pub(crate) static COHERE: OptionPolicy<Chat> = OptionPolicy(|c, r, f| cohere(&c.facts, model(c, r), f));
+pub(crate) static PERPLEXITY: OptionPolicy<Chat> = OptionPolicy(|c, r, f| perplexity(model(c, r), f));
+pub(crate) static MINIMAX: OptionPolicy<Chat> =
     OptionPolicy(|c, r, f| minimax(model(c, r), f, Endpoint::ChatCompletions));
-pub(crate) static XIAOMIMIMO: Policy = OptionPolicy(|_, _, fields| xiaomimimo(fields));
-pub(crate) static MIRA: Policy =
+pub(crate) static XIAOMIMIMO: OptionPolicy<Chat> = OptionPolicy(|_, _, fields| xiaomimimo(fields));
+pub(crate) static MIRA: OptionPolicy<Chat> =
     OptionPolicy(|_, _, fields| refuse_all(fields, "Mira rejects every pass-through parameter"));
-pub(crate) static UNVERIFIED: Policy =
+pub(crate) static UNVERIFIED: OptionPolicy<Chat> =
     OptionPolicy(|_, _, fields| refuse_all(fields, "unverified for this provider"));
-pub(crate) static COPILOT: Policy =
+pub(crate) static COPILOT: OptionPolicy<Chat> =
     OptionPolicy(|_, _, fields| refuse_all(fields, "unverified for copilot"));
 /// A gateway's: no option mapping is known, so every option set but
 /// `cache_key` is refused, and `cache_key` is omitted from the request body.
-pub(crate) static GATEWAY: Policy = OptionPolicy(|_, _, fields| {
+pub(crate) static GATEWAY: OptionPolicy<Chat> = OptionPolicy(|_, _, fields| {
     refuse_all(
         fields,
         "no option mapping is known for this gateway; send it through `additional_params`",

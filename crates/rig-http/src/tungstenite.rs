@@ -10,7 +10,7 @@ pub use tokio_tungstenite;
 
 mod connection;
 
-use crate::http_client::{Error, NoBody, Request, Result};
+use crate::http_client::{Error, NoBody, Request};
 use crate::ws_client::{ConnectOptions, WebSocket, WebSocketClientExt};
 use std::time::Duration;
 use tokio_tungstenite::connect_async_with_config;
@@ -42,7 +42,7 @@ impl WebSocketClientExt for TungsteniteClient {
         &self,
         request: Request<NoBody>,
         options: ConnectOptions,
-    ) -> Result<WebSocket> {
+    ) -> Result<WebSocket, Error> {
         let request = client_request(request)?;
         let handle = crate::runtime::handle()?;
         let (socket, response) =
@@ -60,7 +60,7 @@ impl WebSocketClientExt for TungsteniteClient {
 
 /// Build a tungstenite handshake request, returning an error for an invalid URI.
 /// Caller headers, including authentication, override generated handshake headers.
-fn client_request(request: Request<NoBody>) -> Result<tungstenite::handshake::client::Request> {
+fn client_request(request: Request<NoBody>) -> Result<tungstenite::handshake::client::Request, Error> {
     let (parts, _) = request.into_parts();
     let mut request = parts
         .uri
@@ -81,7 +81,7 @@ struct ConnectTimeout(Duration);
 async fn handshake(
     request: tungstenite::handshake::client::Request,
     timeout: Option<Duration>,
-) -> Result<(connection::Socket, tungstenite::handshake::client::Response)> {
+) -> Result<(tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, tungstenite::handshake::client::Response), Error> {
     let connect = async {
         // No user-space write buffer and no send delay: a setting that
         // cannot be applied fails the connection.

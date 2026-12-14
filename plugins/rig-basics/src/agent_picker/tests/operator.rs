@@ -2,7 +2,7 @@ use super::{on, shown};
 use crate::agent_picker::{AgentPickerPlugin, Evidence, TeamFact, TeamLabel};
 use crate::subagents::{Awaiting, Awaits, Request};
 use rig_core::completion::Message;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_ecs::inbox::{Deliver, DeliveryMode};
 use rig_ecs::model::ModelChoice;
 use rig_ecs::prelude::{AgentId, App, Author, Conversation, Effect, Entity, ForAgent, RequestId};
@@ -46,7 +46,7 @@ fn agent(app: &mut App, id: &str) -> Entity {
 
 #[test]
 fn a_wait_appears_and_clears_without_closing_the_request_or_the_view() {
-    let model = MockCompletionModel::from_stream_turns([reply("unused")]);
+    let model = Model::from_stream_turns([reply("unused")]);
     let (mut app, _wakes) = on(&MemoryStore::default(), &model);
     terminal(&mut app);
     let lead = agent(&mut app, "lead");
@@ -93,7 +93,7 @@ fn a_wait_appears_and_clears_without_closing_the_request_or_the_view() {
 #[test]
 fn follow_an_artifact_check_history_and_send_only_to_its_auditor() {
     let model =
-        MockCompletionModel::from_stream_turns([reply("private finding"), reply("rechecked")]);
+        Model::from_stream_turns([reply("private finding"), reply("rechecked")]);
     let store = MemoryStore::default();
     let (mut app, wakes) = on(&store, &model);
     terminal(&mut app);

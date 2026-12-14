@@ -14,7 +14,8 @@ fn budget_retains_newest_contiguous_suffix_in_reading_order() {
 
 #[test]
 fn a_summary_is_kept_without_a_model_turn_and_errors_leave_no_entry() {
-    use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+    use rig_core::Model;
+    use rig_core::test_utils::MockStreamEvent;
     use rig_ecs::spawn::spawn_root;
     use rig_harness_test_support::{MemoryStore, app_on, connect, reply, run_until};
     for (events, success, cancel) in [
@@ -22,7 +23,7 @@ fn a_summary_is_kept_without_a_model_turn_and_errors_leave_no_entry() {
         (reply("must not be appended"), false, true),
         (vec![MockStreamEvent::error("offline")], false, false),
     ] {
-        let model = MockCompletionModel::from_stream_turns([events]);
+        let model = Model::from_stream_turns([events]);
         let connection = connect(&model);
         assert!(connection.is_some());
         let Some(connection) = connection else { return };
@@ -51,10 +52,10 @@ fn a_summary_is_kept_without_a_model_turn_and_errors_leave_no_entry() {
 
 #[test]
 fn r1_summary_without_a_live_conversation_does_not_open_a_turn() {
-    use rig_core::test_utils::MockCompletionModel;
+    use rig_core::Model;
     use rig_harness_test_support::{connect, reply};
 
-    let model = MockCompletionModel::from_stream_turns([reply("unused")]);
+    let model = Model::from_stream_turns([reply("unused")]);
     let mut world = World::new();
     let connection = connect(&model);
     assert!(connection.is_some());

@@ -42,13 +42,6 @@ use sha2::{Digest, Sha256};
 
 use super::completion::{CACHED_CONTENT, SYSTEM_INSTRUCTION, TOOL_CONFIG};
 
-/// Unix seconds.
-#[cfg(not(target_family = "wasm"))]
-pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
-/// Unix seconds (browser wasm: no `Send + Sync`, no threads).
-#[cfg(target_family = "wasm")]
-pub type Clock = Arc<dyn Fn() -> u64>;
-
 /// Seconds since the Unix epoch, also on the web.
 fn system_now() -> u64 {
     crate::now_ms() / 1000
@@ -335,7 +328,10 @@ pub struct CacheBook {
     /// Serializes cache creation, so a prefix is created once.
     pub(crate) create: Arc<futures::lock::Mutex<()>>,
     policy: AutoCache,
-    clock: Clock,
+    #[cfg(not(target_family = "wasm"))]
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    #[cfg(target_family = "wasm")]
+    clock: Arc<dyn Fn() -> u64>,
     pub(crate) display_prefix: Arc<str>,
 }
 

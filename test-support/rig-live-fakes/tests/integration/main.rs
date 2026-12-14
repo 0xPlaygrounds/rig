@@ -18,11 +18,11 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-pub type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-pub type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
 /// Fails with `what` unless `ok`.
-pub fn ensure(ok: bool, what: impl Display) -> Result {
+pub fn ensure(
+    ok: bool,
+    what: impl Display,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if ok {
         Ok(())
     } else {
@@ -31,18 +31,24 @@ pub fn ensure(ok: bool, what: impl Display) -> Result {
 }
 
 /// Guards a step that a broken fake would leave hanging.
-pub async fn within<F: Future>(future: F) -> Result<F::Output> {
+pub async fn within<F: Future>(
+    future: F,
+) -> Result<F::Output, Box<dyn std::error::Error + Send + Sync>> {
     tokio::time::timeout(Duration::from_secs(10), future)
         .await
         .map_err(|_| "timed out".into())
 }
 
-pub async fn connect(url: &str) -> Result<Ws> {
+pub async fn connect(
+    url: &str,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, Box<dyn std::error::Error + Send + Sync>> {
     Ok(within(tokio_tungstenite::connect_async(url)).await??.0)
 }
 
 /// The next message of a socket, with whether it came in a binary frame.
-pub async fn next(ws: &mut Ws) -> Result<(Value, bool)> {
+pub async fn next(
+    ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+) -> Result<(Value, bool), Box<dyn std::error::Error + Send + Sync>> {
     loop {
         match within(ws.next()).await?.ok_or("socket ended")?? {
             Message::Text(text) => return Ok((serde_json::from_str(text.as_str())?, false)),
@@ -53,7 +59,10 @@ pub async fn next(ws: &mut Ws) -> Result<(Value, bool)> {
     }
 }
 
-pub async fn send(ws: &mut Ws, value: Value) -> Result {
+pub async fn send(
+    ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+    value: Value,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(ws.send(Message::text(value.to_string())).await?)
 }
 

@@ -66,11 +66,13 @@ impl Limits {
     }
 }
 
-/// Whose budget a call counts in: its agent's, or `None` for a shared one.
-type Budget = Option<Entity>;
-
 /// A tool's calls in one budget.
-type Key = (Budget, String);
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Key {
+    /// `None` for a shared budget.
+    agent: Option<Entity>,
+    tool: String,
+}
 
 /// How many calls of each tool an agent made this session.
 #[derive(Component, Reflect, Default)]
@@ -187,7 +189,10 @@ fn limit(
         let Some(limit) = limits.0.get(tool) else {
             continue;
         };
-        let key = ((!limit.shared).then_some(agent), tool.to_owned());
+        let key = Key {
+            agent: (!limit.shared).then_some(agent),
+            tool: tool.to_owned(),
+        };
         let turn = of.map(|&CallOf(turn)| turn);
         let session = if limit.shared {
             Some(&shared.0)
@@ -308,7 +313,10 @@ fn show_limits(
     let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     let mut lines = vec!["Tool limits:".to_owned()];
     for (tool, limit) in &limits.0 {
-        let key = ((!limit.shared).then_some(args.agent), tool.clone());
+        let key = Key {
+            agent: (!limit.shared).then_some(args.agent),
+            tool: tool.clone(),
+        };
         let sessions = if limit.shared {
             Some(&shared.0)
         } else {
@@ -367,7 +375,7 @@ mod status {
             let Ok(&CallOf(turn)) = of.get(call) else {
                 continue;
             };
-            let tool = &wait.key.1;
+            let tool = &wait.key.tool;
             let text = match wait.until {
                 Some(until) => {
                     let left = until.saturating_sub(now).as_secs().max(1);

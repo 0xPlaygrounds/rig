@@ -42,7 +42,7 @@ use rig_core::{
     tool::{ToolContext, ToolOutput},
 };
 pub use rig_test_support::goldens::{
-    Answer, ApprovalLayer, Asks, CANCEL_ADD_DISPATCH, CANCEL_ADD_OUTCOME, CANCEL_ANSWER,
+    Answer, ApprovalLayer, ApprovalRequest, CANCEL_ADD_DISPATCH, CANCEL_ADD_OUTCOME, CANCEL_ANSWER,
     CancelAddDispatch, CancelAddOutcome, CancelAnswer, CancelStreamLayer, DENY_REASON,
     DONE_FEEDBACK, DemandDone, DenyAdd, DenyAddLayer, DenyAllLayer, EmbedPrompt, Hold, LATE_ROUTE,
     LOOKUP_ARGS, Lookup, LookupArgs, LookupBeforeRun, NESTING_TOOL_KEY, NEVER_KEY, NOTE_KEY,
@@ -482,7 +482,7 @@ pub fn layered(
     handler: rig_core::serve::ErasedHandler,
     program: &Program,
     at: LayerAt,
-    world: &Option<Asks>,
+    world: &Option<tokio::sync::mpsc::UnboundedSender<ApprovalRequest>>,
 ) -> rig_core::serve::ErasedHandler {
     let mut handler = handler;
     for spec in program.layers.iter().rev().filter(|spec| spec.at == at) {
@@ -827,7 +827,7 @@ pub struct Replay {
     /// answer forever (Matrix P's).
     pub reached: Option<std::sync::Arc<tokio::sync::Notify>>,
     /// The world a suspending layer asks (Matrix P).
-    pub world: Option<Asks>,
+    pub world: Option<tokio::sync::mpsc::UnboundedSender<ApprovalRequest>>,
     /// How every replayer of this replay compares requests (Matrix R).
     pub check: RequestCheck,
 }

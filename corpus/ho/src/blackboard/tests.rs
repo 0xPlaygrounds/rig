@@ -1,6 +1,7 @@
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use serde_json::json;
 
 use super::*;
@@ -24,7 +25,7 @@ fn app(store: &MemoryStore, models: Models) -> (App, Receiver<()>) {
 fn turn(
     app: &mut App,
     wakes: &Receiver<()>,
-    (agent, model): (Entity, &MockCompletionModel),
+    (agent, model): (Entity, &Model<MockScript, MockRuntime>),
     text: &str,
     requests: usize,
 ) {
@@ -35,7 +36,7 @@ fn turn(
     });
 }
 
-fn requests(model: &MockCompletionModel) -> Vec<String> {
+fn requests(model: &Model<MockScript, MockRuntime>) -> Vec<String> {
     let requests = model.requests();
     let sent = requests.iter().map(|request| format!("{request:?}"));
     sent.collect()
@@ -48,7 +49,7 @@ fn output(app: &App, id: &str) -> String {
 
 #[test]
 fn claims_are_refused_posts_reach_the_other_subscribers_and_the_board_is_restored() {
-    let a = MockCompletionModel::from_stream_turns([
+    let a = Model::from_stream_turns([
         calls(
             "a1",
             BOARD_POST,
@@ -57,7 +58,7 @@ fn claims_are_refused_posts_reach_the_other_subscribers_and_the_board_is_restore
         reply("posted"),
         reply("seen"),
     ]);
-    let b = MockCompletionModel::from_stream_turns([
+    let b = Model::from_stream_turns([
         calls("b1", BOARD_READ, json!({ "topic": "bugs" })),
         reply("nothing yet"),
         calls(

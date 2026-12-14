@@ -69,8 +69,6 @@ const LINK_REPLAY_ENV: &str = "RIG_CASSETTE_LINK_REPLAY";
 const DUMMY_API_KEY: &str = REDACTED;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-type PanicPayload = Box<dyn Any + Send + 'static>;
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum ReplayMatching {
     #[default]
@@ -1155,7 +1153,7 @@ impl ProviderCassette {
 
     /// Finalize after a successful test, preserving its original panic otherwise.
     /// A failed recording is kept under [`attempt_root`], never over the fixture.
-    pub async fn finish_after_test(self, test_result: Result<(), PanicPayload>) {
+    pub async fn finish_after_test(self, test_result: Result<(), Box<dyn Any + Send + 'static>>) {
         let _ = self
             .finish_after_test_result(test_result.map(Ok::<(), Infallible>))
             .await;
@@ -1165,7 +1163,7 @@ impl ProviderCassette {
     /// A failed recording is kept under [`attempt_root`], never over the fixture.
     pub async fn finish_after_test_result<E>(
         self,
-        test_result: Result<Result<(), E>, PanicPayload>,
+        test_result: Result<Result<(), E>, Box<dyn Any + Send + 'static>>,
     ) -> Result<(), E> {
         match test_result {
             Ok(Ok(())) => {

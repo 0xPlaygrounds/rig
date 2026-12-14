@@ -69,7 +69,11 @@ impl Hit {
 
     /// What tells it apart across searches.
     fn key(&self) -> MatchKey {
-        (self.agent, self.item().cloned(), self.nth)
+        MatchKey {
+            agent: self.agent,
+            item: self.item().cloned(),
+            nth: self.nth,
+        }
     }
 
     /// Where the view lights it.
@@ -180,7 +184,12 @@ enum Pressed {
 }
 
 /// What tells a match apart across searches.
-type MatchKey = (Entity, Option<TranscriptItem>, usize);
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MatchKey {
+    agent: Entity,
+    item: Option<TranscriptItem>,
+    nth: usize,
+}
 
 impl TranscriptSearch {
     fn new(back: Option<(Entity, Option<(TranscriptItem, usize)>)>) -> Self {
@@ -395,9 +404,6 @@ fn open(
     focus.0 = Some(commands.spawn(bar).id());
 }
 
-/// The main pane: the one the bar searches, lights and scrolls.
-type Main<'w, 's> = Single<'w, 's, (Entity, &'static mut TranscriptView), With<MainPane>>;
-
 /// What a search reads live: whether a conversation (its notes too), a
 /// reply streaming in, a running call's output or the agent shown changed
 /// since the last frame; the notices and the width are the view's.
@@ -477,7 +483,7 @@ fn search_now(world: &mut World, bar: Entity) {
 fn show_current(
     mut bars: Query<&mut TranscriptSearch>,
     shown: Res<ShownAgent>,
-    main: Main,
+    main: Single<(Entity, &mut TranscriptView), With<MainPane>>,
     mut redraw: MessageWriter<RequestRedraw>,
     mut commands: Commands,
 ) {
@@ -490,7 +496,11 @@ fn show_current(
 }
 
 /// Closes the open bar.
-fn close_bar(mut bars: Query<(Entity, &mut TranscriptSearch)>, main: Main, mut commands: Commands) {
+fn close_bar(
+    mut bars: Query<(Entity, &mut TranscriptSearch)>,
+    main: Single<(Entity, &mut TranscriptView), With<MainPane>>,
+    mut commands: Commands,
+) {
     let Ok((bar, mut search)) = bars.single_mut() else {
         return;
     };
@@ -551,7 +561,7 @@ fn follow(
     mut bars: Query<(Entity, &mut TranscriptSearch)>,
     focus: Res<KeyFocus>,
     changes: Changes,
-    main: Main,
+    main: Single<(Entity, &mut TranscriptView), With<MainPane>>,
     mut commands: Commands,
 ) {
     let Ok((bar, mut search)) = bars.single_mut() else {

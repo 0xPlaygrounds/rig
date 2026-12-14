@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use rig_basics::coding_tools::{ReadTool, WriteTool};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use serde_json::json;
 
 use super::*;
@@ -55,11 +55,11 @@ fn the_passing_candidate_is_applied_and_the_worktrees_go() {
         git(&repo, args);
     }
 
-    let main = MockCompletionModel::from_stream_turns([reply("unused")]);
+    let main = Model::from_stream_turns([reply("unused")]);
     let write = |path: &str, text: &str| rewrites("w1", path, text);
     // Candidate 1 first tries the project's own file, from its worktree
     // `.rig/best-of/<id>/1`.
-    let one = MockCompletionModel::from_stream_turns([
+    let one = Model::from_stream_turns([
         // A bare write: confinement refuses it before any read could.
         calls(
             "w1",
@@ -69,7 +69,7 @@ fn the_passing_candidate_is_applied_and_the_worktrees_go() {
         write("file.txt", "wrong\n"),
         reply("wrote wrong"),
     ]);
-    let two = MockCompletionModel::from_stream_turns([write("file.txt", "right\n"), reply("ok")]);
+    let two = Model::from_stream_turns([write("file.txt", "right\n"), reply("ok")]);
     let models = scripted_models([
         ("best-main/m", &main),
         ("best-one/m", &one),

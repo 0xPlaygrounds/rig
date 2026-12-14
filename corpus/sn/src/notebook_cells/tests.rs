@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use rig_basics::coding_tools::{EditTool, ReadTool};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Ended, ToolOutputs, app_on, calls, connect, first_agent, log_ended, log_tool_outputs, reply,
@@ -127,7 +127,7 @@ fn a_notebook_is_read_as_cells_and_edited_one_cell_at_a_time() {
     std::fs::write(&notebook, FIXTURE).ok();
     let original = parsed(&notebook);
 
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("c1", "read", json!({ "path": "analysis.ipynb" })),
         reply("Read it."),
         calls(

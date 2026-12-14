@@ -15,13 +15,13 @@
 //! then reloads.
 
 use rig_harness_protocol::fs;
+use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use rig_harness_protocol::launch::{Launch, Purpose};
 use rig_harness_protocol::{UPDATE_SAYS, shell_word};
 
-use super::Result;
 use super::project::RigSource;
 
 /// The crate `cargo install` installs the launcher from, also over a launcher
@@ -32,7 +32,7 @@ const PACKAGE: &str = "rig";
 /// does, when this launcher is not in a `bin` directory, as `cargo install`
 /// puts it, or the rig source cannot be told.
 pub fn update(launch: &Launch) -> ExitCode {
-    let install = (|| -> Result<Command> {
+    let install = (|| -> Result<Command, Box<dyn Error>> {
         // The checkout without the `..` of its compile-time path, as shown.
         let source = match RigSource::detect(launch.source.as_deref())? {
             RigSource::Local(checkout) => RigSource::Local(fs::canonicalize(checkout)?),
@@ -55,7 +55,7 @@ pub fn update(launch: &Launch) -> ExitCode {
 
 /// The directory `cargo install --root` takes for the launcher at
 /// `launcher`: the one above its `bin` directory.
-fn install_root(launcher: &Path) -> Result<PathBuf> {
+fn install_root(launcher: &Path) -> Result<PathBuf, Box<dyn Error>> {
     launcher
         .parent()
         .filter(|bin| bin.file_name().is_some_and(|name| name == "bin"))
@@ -166,7 +166,7 @@ fn shell_words(command: &Command) -> String {
 /// Starts the launcher at `next`'s path in this one's place, carrying on
 /// as `next` says ([`Launch::reexec`]), or on other systems as a child
 /// whose exit code it returns. Returns only on failure on unix.
-pub fn reexec(next: &Launch) -> Result<ExitCode> {
+pub fn reexec(next: &Launch) -> Result<ExitCode, Box<dyn Error>> {
     eprintln!("rig was updated; restarting on the new launcher.");
     let mut command = next.reexec();
     #[cfg(unix)]

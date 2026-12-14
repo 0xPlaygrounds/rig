@@ -174,14 +174,15 @@ struct Notes(usize);
 /// asked as a note, which starts no turn.
 #[test]
 fn a_failed_build_leaves_its_errors_as_a_note() {
-    use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+    use rig_core::Model;
+    use rig_core::test_utils::MockStreamEvent;
     use rig_harness_test_support::{MemoryStore, app_on, first_agent, run_until, scripted_models};
 
     use crate::reload::ReloadPlugin;
 
     let error = "error[E0425]: cannot find value `words` in this scope";
     let launcher = failing_launcher("failed", error);
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(scripted_models([("test/model", &model)]))
         .add_plugins((AgentPlugin, SessionLogPlugin, ReloadPlugin))
@@ -242,7 +243,8 @@ fn failed_update(name: &str, script: &str) -> Said {
 /// What a `rebuild` said whose launcher is the shell `script`, once it
 /// failed.
 fn failed_run(name: &str, rebuild: Rebuild, script: &str) -> Said {
-    use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+    use rig_core::Model;
+    use rig_core::test_utils::MockStreamEvent;
     use rig_harness_test_support::{MemoryStore, app_on, first_agent, run_until, scripted_models};
 
     use crate::reload::ReloadPlugin;
@@ -253,7 +255,7 @@ fn failed_run(name: &str, rebuild: Rebuild, script: &str) -> Said {
         .map(std::path::Path::to_path_buf)
         .unwrap_or_default();
     std::fs::write(&launcher, format!("#!/bin/sh\n{script}\n")).ok();
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(scripted_models([("test/model", &model)]))
         .insert_resource(RigHome(update_home(name)))
@@ -658,7 +660,8 @@ fn a_headless_run_whose_launcher_was_replaced_says_so_in_its_output() {
 /// What `/update cancel` said of an update whose `rig update` is the shell
 /// `script`, cancelled once it wrote `$0.started`.
 fn cancelled_update(name: &str, script: &str) -> Vec<String> {
-    use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+    use rig_core::Model;
+    use rig_core::test_utils::MockStreamEvent;
     use rig_harness_test_support::{MemoryStore, app_on, first_agent, scripted_models};
 
     use crate::reload::{CancelReload, ReloadPlugin};
@@ -669,7 +672,7 @@ fn cancelled_update(name: &str, script: &str) -> Vec<String> {
         .map(std::path::Path::to_path_buf)
         .unwrap_or_default();
     std::fs::write(&launcher, format!("#!/bin/sh\n{script}\n")).ok();
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let (mut app, _wakes) = app_on(&MemoryStore::default());
     app.insert_resource(scripted_models([("test/model", &model)]))
         .add_plugins((AgentPlugin, SessionLogPlugin, ReloadPlugin))

@@ -14,8 +14,9 @@ use crate::agent::hook::{AgentHook, HookContext};
 use crate::agent::{
     AgentBuilder, DispatchAction, DispatchEvent, InvalidToolCallAction, InvalidToolCallContext,
 };
+use rig_core::Model;
 use crate::test_utils::{
-    MockAddTool, MockCompletionModel, MockOperationArgs, MockStreamEvent, MockToolError,
+    MockAddTool, MockRuntime, MockScript, MockOperationArgs, MockStreamEvent, MockToolError,
 };
 use crate::tool::{Tool, ToolContext};
 
@@ -94,8 +95,8 @@ impl Tool for ObservedAdd {
     }
 }
 
-fn two_call_model(first: &str, second: &str) -> MockCompletionModel {
-    MockCompletionModel::from_stream_turns([
+fn two_call_model(first: &str, second: &str) -> Model<MockScript, MockRuntime> {
+    Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("part_1", first, serde_json::json!({"x": 1, "y": 2}))
                 .with_call_id("call_1"),
@@ -262,7 +263,7 @@ impl AgentHook for SkipEveryToolCall {
 /// start and a result, but no execution commit.
 #[tokio::test]
 async fn a_hook_skipped_call_reports_a_start_but_no_commit() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("part_1", "add", serde_json::json!({"x": 1, "y": 2}))
                 .with_call_id("call_1"),

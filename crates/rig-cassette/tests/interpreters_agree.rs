@@ -26,13 +26,14 @@ use rig_agent::{
     tool::{Tool, ToolContext, ToolExecutionError},
 };
 use rig_cassette::effect_log::EffectLogRecorder;
+use rig_core::Model;
 use rig_core::{
     completion::CompletionRequest,
     effect::{EffectKind, EffectRecord, ToolCallRequest},
-    test_utils::{MockCompletionModel, MockTurn},
+    test_utils::{MockRuntime, MockScript, MockTurn},
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[derive(Deserialize)]
 struct Args {
@@ -109,9 +110,9 @@ fn tool_name(index: u8) -> &'static str {
     if index == 0 { "alpha" } else { "beta" }
 }
 
-fn model_for(case: &Case) -> MockCompletionModel {
+fn model_for(case: &Case) -> Model<MockScript, MockRuntime> {
     let mut id = 0;
-    MockCompletionModel::from_turns(case.turns.iter().map(|turn| match turn {
+    Model::from_turns(case.turns.iter().map(|turn| match turn {
         Turn::Text(text) => MockTurn::text(text.clone()),
         Turn::Calls(calls) => MockTurn::from_contents(calls.iter().map(|(tool, n)| {
             id += 1;
@@ -130,9 +131,7 @@ fn model_for(case: &Case) -> MockCompletionModel {
 /// What one interpreter did: every effect it performed — the request as
 /// data (the tool context is not on the wire since format 5) — and what it
 /// got back, in the order it performed them.
-type Trace = Vec<(serde_json::Value, serde_json::Value)>;
-
-fn trace_of<'a>(records: impl IntoIterator<Item = &'a EffectRecord>) -> Trace {
+fn trace_of<'a>(records: impl IntoIterator<Item = &'a EffectRecord>) -> Vec<(Value, Value)> {
     records
         .into_iter()
         .map(|record| {
@@ -143,7 +142,7 @@ fn trace_of<'a>(records: impl IntoIterator<Item = &'a EffectRecord>) -> Trace {
         .collect()
 }
 
-async fn bus_interpreter(case: &Case) -> (String, Trace) {
+async fn bus_interpreter(case: &Case) -> (String, Vec<(Value, Value)>) {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::new();
     let agent = AgentBuilder::named_model("default", model_for(case))
         .tool(Alpha)
@@ -172,7 +171,7 @@ async fn bus_interpreter(case: &Case) -> (String, Trace) {
     (response.output(), trace_of(log.iter()))
 }
 
-async fn hand_interpreter(case: &Case) -> (String, Trace) {
+async fn hand_interpreter(case: &Case) -> (String, Vec<(Value, Value)>) {
     // The same program's bus — the same keys, the same handlers — driven
     // by hand: the model and the tools are reached through typed views,
     // never called directly, so the record is the bus's, as the engine's is.

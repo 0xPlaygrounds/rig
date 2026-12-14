@@ -9,7 +9,8 @@
 
 use super::*;
 use crate::agent::{AgentBuilder, AgentHook, CompletionCallEvent, HookAction, HookContext};
-use crate::test_utils::{MockAddTool, MockCompletionModel, MockSubtractTool, MockTurn};
+use rig_core::Model;
+use crate::test_utils::{MockAddTool, MockRuntime, MockScript, MockSubtractTool, MockTurn};
 use rig_core::completion::Document;
 use rig_core::message::ToolChoice;
 use serde_json::json;
@@ -39,14 +40,14 @@ impl AgentHook for GoldenPatchHook {
     }
 }
 
-fn golden_model() -> MockCompletionModel {
-    MockCompletionModel::from_turns([
+fn golden_model() -> Model<MockScript, MockRuntime> {
+    Model::from_turns([
         MockTurn::tool_call("tc1", "add", json!({"x": 2, "y": 3})),
         MockTurn::text("done"),
     ])
 }
 
-fn golden_agent(model: MockCompletionModel) -> Agent {
+fn golden_agent(model: Model<MockScript, MockRuntime>) -> Agent {
     AgentBuilder::new(model)
         .preamble("base preamble")
         .context("static context")

@@ -4,7 +4,8 @@ use rig_harness::rig_core::effect::{Answered, EffectRecord};
 use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
 use rig_harness::rig_core::message::ToolName;
 use rig_harness::rig_core::serde_json::json;
-use rig_harness::rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_harness::rig_core::Model;
+use rig_harness::rig_core::test_utils::MockStreamEvent;
 use rig_harness::rig_core::tool::{FileChange, Lines, ToolOutput, ToolResultContext};
 use rig_harness::rig_ecs::spawn::spawn_root;
 use rig_harness::rig_ecs::tools::ResultFilter;
@@ -66,7 +67,7 @@ fn a_session_meeting_secrets(redacting: bool) -> (String, String) {
         .map(|piece| MockStreamEvent::text(*piece))
         .collect();
     streamed.push(MockStreamEvent::final_response_with_default_usage());
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("s1", "shell", json!({ "command": printed })),
         calls("e1", "edit", json!({ "path": "notes.txt", "edits": edits })),
         streamed,
@@ -615,7 +616,7 @@ fn a_call_naming_a_placeholder_runs_with_its_secret() {
     // output leaves out.
     let key = "hunter2hunter2";
     let command = "printf %s ‹SECRET_1› > out.txt && cat out.txt";
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("s1", "shell", json!({ "command": command })),
         calls("s2", "shell", json!({ "command": "echo ‹SECRET_7›" })),
         calls("s3", "shell", json!({ "command": "echo ‹SECRET_2›" })),

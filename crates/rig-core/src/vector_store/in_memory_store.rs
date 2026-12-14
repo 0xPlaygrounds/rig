@@ -145,7 +145,7 @@ impl<D: Serialize> InMemoryVectorStore<D> {
         n: usize,
         filter: Option<&Filter<serde_json::Value>>,
         threshold: Option<f64>,
-    ) -> Result<EmbeddingRanking<'_, D>, VectorStoreError> {
+    ) -> Result<BinaryHeap<Reverse<RankingItem<'_, D>>>, VectorStoreError> {
         if n == 0 && filter.is_none() {
             return Ok(BinaryHeap::new());
         }
@@ -335,8 +335,6 @@ impl<D: Serialize> PartialOrd for RankingItem<'_, D> {
     }
 }
 
-type EmbeddingRanking<'a, D> = BinaryHeap<Reverse<RankingItem<'a, D>>>;
-
 /// Pending single-embedding candidate waiting for an 8-way batched dot product.
 struct Pending<'a, D> {
     id: &'a String,
@@ -353,7 +351,7 @@ struct BatchScorer<'p, 'a, D: Serialize> {
     prompt_magnitude: f64,
     n: usize,
     threshold: Option<f64>,
-    docs: EmbeddingRanking<'a, D>,
+    docs: BinaryHeap<Reverse<RankingItem<'a, D>>>,
     batch: [Option<Pending<'a, D>>; 8],
     len: usize,
 }
@@ -461,7 +459,7 @@ impl<'p, 'a, D: Serialize> BatchScorer<'p, 'a, D> {
         }
     }
 
-    fn finish(mut self) -> EmbeddingRanking<'a, D> {
+    fn finish(mut self) -> BinaryHeap<Reverse<RankingItem<'a, D>>> {
         let items = std::mem::take(&mut self.batch);
         let mut iter = items.into_iter().take(self.len).flatten();
         let pm = self.prompt_magnitude;

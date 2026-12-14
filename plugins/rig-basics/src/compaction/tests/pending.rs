@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rig_core::http_client::{self, BoxedStream, HttpClientExt, Request, RequestBody, Response};
-use rig_core::wasm_compat::WasmCompatSend;
+use rig_core::http_client::{self, Error, HttpClientExt, Request, RequestBody, Response};
+use rig_core::wasm_compat::{WasmBoxedStream, WasmCompatSend};
 
 use super::*;
 
@@ -38,7 +38,7 @@ impl HttpClientExt for PendingHttp {
     fn send(
         &self,
         _request: Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
+    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<http_client::Bytes, Error>>>, Error>> + WasmCompatSend + 'static
     {
         self.hang()
     }

@@ -14,7 +14,8 @@ use rig_core::operation::Completion;
 use rig_core::providers::registry::{ConnectError, ProviderId};
 use rig_core::serve::adapters::ModelAdapter;
 use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{Ended, app_on, calls, log_ended, reply, run_until};
 
@@ -71,7 +72,7 @@ impl Serve for Paced {
 
 /// The catalog with each member answered by its script when its waits
 /// say, all priced.
-fn members<const N: usize>(scripts: [(&str, &MockCompletionModel, Vec<Wait>); N]) -> Models {
+fn members<const N: usize>(scripts: [(&str, &Model<MockScript, MockRuntime>, Vec<Wait>); N]) -> Models {
     let mut connector = Connector::new(Catalog::builtin().clone());
     for (reference, model, waits) in scripts {
         let Some((vendor, id)) = reference.split_once('/') else {
@@ -211,12 +212,12 @@ fn last_reply(app: &App, agent: Entity) -> Option<(String, Option<String>)> {
 
 #[test]
 fn the_faster_member_answers_and_the_slower_are_cancelled_but_paid_for() {
-    let a = MockCompletionModel::from_stream_turns([reply("from A"), reply("from A")]);
-    let b = MockCompletionModel::from_stream_turns([
+    let a = Model::from_stream_turns([reply("from A"), reply("from A")]);
+    let b = Model::from_stream_turns([
         calls("c1", "probe", serde_json::json!({})),
         reply("from B"),
     ]);
-    let c = MockCompletionModel::from_stream_turns([reply("from C"), reply("from C")]);
+    let c = Model::from_stream_turns([reply("from C"), reply("from C")]);
     let slow = || vec![Wait::Never, Wait::Never];
     let models = members([
         (A, &a, slow()),
@@ -267,8 +268,8 @@ fn the_faster_member_answers_and_the_slower_are_cancelled_but_paid_for() {
 
 #[test]
 fn a_cancelled_request_is_estimated_with_the_tools_it_offered() {
-    let a = MockCompletionModel::from_stream_turns([reply("from A")]);
-    let b = MockCompletionModel::from_stream_turns([reply("from B")]);
+    let a = Model::from_stream_turns([reply("from A")]);
+    let b = Model::from_stream_turns([reply("from B")]);
     let models = members([(A, &a, vec![Wait::Never]), (B, &b, vec![Wait::Now])]);
     // A 4,000-token tool description, far above the messages' count.
     let (mut app, wakes, agent) = race_offering(models, &[A, B], &"word ".repeat(3_200));
@@ -291,11 +292,11 @@ fn tally(world: &World) -> RaceTally {
 
 #[test]
 fn a_member_that_fails_first_drops_out_and_both_failing_fails_once() {
-    let a = MockCompletionModel::from_stream_turns([
+    let a = Model::from_stream_turns([
         reply("from A"),
         vec![MockStreamEvent::error("A broke")],
     ]);
-    let b = MockCompletionModel::from_stream_turns([
+    let b = Model::from_stream_turns([
         vec![MockStreamEvent::error("B broke")],
         vec![MockStreamEvent::error("B broke")],
     ]);
@@ -350,8 +351,8 @@ fn a_member_that_fails_first_drops_out_and_both_failing_fails_once() {
 
 #[test]
 fn a_winner_that_fails_mid_stream_is_replaced_by_the_other_member_alone() {
-    let a = MockCompletionModel::from_stream_turns([reply("the whole answer from A")]);
-    let b = MockCompletionModel::from_stream_turns([vec![
+    let a = Model::from_stream_turns([reply("the whole answer from A")]);
+    let b = Model::from_stream_turns([vec![
         MockStreamEvent::text("partial"),
         MockStreamEvent::error("cut off"),
     ]]);

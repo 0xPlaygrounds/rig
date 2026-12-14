@@ -200,8 +200,6 @@ impl OutputLine {
     }
 }
 
-type Tag = fn(Vec<u8>) -> OutputLine;
-
 /// How often a waiting [`Process`] is checked.
 const POLL: Duration = Duration::from_millis(10);
 
@@ -254,7 +252,7 @@ impl Process {
             None if hold => Stdio::piped(),
             None => Stdio::null(),
         });
-        let mut pipes: Vec<(Box<dyn Read + Send>, Tag)> = Vec::new();
+        let mut pipes: Vec<(Box<dyn Read + Send>, fn(Vec<u8>) -> OutputLine)> = Vec::new();
         if how.merge_stderr {
             // One pipe for both keeps their order.
             let (reader, writer) = io::pipe()?;
@@ -355,7 +353,7 @@ fn forward_both(
     use std::os::fd::AsRawFd;
 
     let fds = [stdout.as_raw_fd(), stderr.as_raw_fd()];
-    let mut pipes: [(Box<dyn Read>, Tag, Vec<u8>, bool); 2] = [
+    let mut pipes: [(Box<dyn Read>, fn(Vec<u8>) -> OutputLine, Vec<u8>, bool); 2] = [
         (Box::new(stdout), OutputLine::Out, Vec::new(), true),
         (Box::new(stderr), OutputLine::Err, Vec::new(), true),
     ];
@@ -510,7 +508,7 @@ impl Process {
         // reading never ends.
         drop(command);
         let child = spawned?;
-        let (id, generation) = ledger().list(child.id(), grace);
+        let Key(id, generation) = ledger().list(child.id(), grace);
         let group = Group(Arc::new(AtomicU32::new(id)), generation);
         if let Some(calls) = &mut calls {
             calls.groups.retain(Group::running);
@@ -535,7 +533,7 @@ impl Process {
 
     /// What the ledger lists its group under.
     fn key(&self) -> Key {
-        (self.child.id(), self.group.1)
+        Key(self.child.id(), self.group.1)
     }
 
     /// Its stdin, for a process [started with its own
@@ -841,7 +839,8 @@ pub struct Group(Arc<AtomicU32>, u64);
 
 /// A group's id and the generation the ledger listed it under: the id of
 /// a group taken off the list may name another, the pair never does.
-type Key = (u32, u64);
+#[derive(Clone, Copy)]
+struct Key(u32, u64);
 
 impl Group {
     /// Kills the group (`SIGKILL`); elsewhere than unix, nothing.
@@ -862,7 +861,7 @@ impl Group {
 
     /// What the ledger lists it under, while its process runs.
     fn key(&self) -> Option<Key> {
-        Some((self.0.load(Ordering::SeqCst), self.1)).filter(|key| key.0 != 0)
+        Some(Key(self.0.load(Ordering::SeqCst), self.1)).filter(|key| key.0 != 0)
     }
 
     fn signal(&self, signal: Signal) {
@@ -1063,7 +1062,7 @@ fn ledger() -> MutexGuard<'static, Ledger> {
 impl Ledger {
     /// The group listed under `key`: none once it was taken off, also
     /// while its id lists a later group.
-    fn get(&mut self, (id, generation): Key) -> Option<&mut Listed> {
+    fn get(&mut self, Key(id, generation): Key) -> Option<&mut Listed> {
         let group = self.groups.get_mut(&id)?;
         (group.generation == generation).then_some(group)
     }
@@ -1080,7 +1079,7 @@ impl Ledger {
         if self.groups.insert(id, group).is_none() {
             self.write();
         }
-        (id, self.listed)
+        Key(id, self.listed)
     }
 
     /// The longest grace of the groups `ids`, at least [`STOP_GRACE`].
@@ -1092,7 +1091,7 @@ impl Ledger {
     /// The listed groups `pick` picks.
     fn ids(&self, pick: impl Fn(&Listed) -> bool) -> Vec<Key> {
         let picked = self.groups.iter().filter(|(_, group)| pick(group));
-        picked.map(|(&id, group)| (id, group.generation)).collect()
+        picked.map(|(&id, group)| Key(id, group.generation)).collect()
     }
 
     /// Marks those of `ids` listed as asked to stop, or no more.

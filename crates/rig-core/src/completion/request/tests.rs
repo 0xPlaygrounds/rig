@@ -7,7 +7,8 @@ use crate::message::AssistantContent;
 /// fill, as pi says `(no tool output)`.
 mod empty_lists_parse_and_are_rejected_when_sent {
     use crate::message::Message;
-    use crate::test_utils::{MockCompletionModel, MockTurn};
+    use crate::Model;
+    use crate::test_utils::MockTurn;
     use serde_json::json;
 
     #[test]
@@ -28,7 +29,7 @@ mod empty_lists_parse_and_are_rejected_when_sent {
         let message = serde_json::from_value::<Message>(json.clone()).expect("parses");
         assert_eq!(serde_json::to_value(&message).expect("serializes"), json);
 
-        let model = MockCompletionModel::from_turns([MockTurn::text("unreachable")]);
+        let model = Model::from_turns([MockTurn::text("unreachable")]);
         let error = model
             .call(super::CompletionRequest::new(message))
             .await
@@ -273,14 +274,15 @@ mod unknown_finish_reasons {
     use crate::completion::message::turn_failure;
     use crate::completion::{CompletionRequest, FinishReason};
     use crate::message::{AssistantContent, Message, StopReason};
-    use crate::test_utils::{MockCompletionModel, MockTurn};
+    use crate::Model;
+    use crate::test_utils::MockTurn;
 
     fn weird(turn: MockTurn) -> MockTurn {
         turn.with_finish_reason(FinishReason::Other("weird".to_owned()))
     }
 
     async fn turn(accept: bool, turn: MockTurn) -> (Message, Option<String>, bool) {
-        let model = MockCompletionModel::from_turns([turn, MockTurn::text("next")]);
+        let model = Model::from_turns([turn, MockTurn::text("next")]);
         let response = model
             .call(CompletionRequest::new("hi").accept_unknown_finish_reasons(accept))
             .await
@@ -587,11 +589,10 @@ mod generation_option_shortcuts {
 
     #[test]
     fn each_shortcut_equals_its_long_form() {
-        type Pair = (
+        let pairs: [(
             fn(CompletionRequest) -> CompletionRequest,
             fn(GenerationOptions) -> GenerationOptions,
-        );
-        let pairs: [Pair; 10] = [
+        ); 10] = [
             (|r| r.reasoning(Effort::High), |o| o.reasoning(Effort::High)),
             (
                 |r| r.reasoning(Reasoning::Budget { tokens: 512 }),

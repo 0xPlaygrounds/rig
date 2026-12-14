@@ -1,7 +1,7 @@
 use std::fs;
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness_test_support::{
     Ended, app_in, connect, deliver, first_agent, log_ended, reply, scratch_home,
@@ -56,7 +56,7 @@ fn three_exchanges(
 ) -> Option<(App, SessionId, Vec<PickItem>, Vec<String>)> {
     let id: SessionId = "1000-1".parse().ok()?;
     let model =
-        MockCompletionModel::from_stream_turns([reply(AGREED), reply(ROOT_CAUSE), reply("Done.")]);
+        Model::from_stream_turns([reply(AGREED), reply(ROOT_CAUSE), reply("Done.")]);
     let (mut app, wakes, agent) = start(home, &id, Some("main"))?;
     app.world_mut().entity_mut(agent).insert(connect(&model)?);
     send(&mut app, &wakes, agent, "How should read work?");

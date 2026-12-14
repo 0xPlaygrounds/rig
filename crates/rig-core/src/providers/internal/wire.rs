@@ -385,10 +385,6 @@ where
     }
 }
 
-/// The first value of each scanned key, in key order, as the frame's text;
-/// `None` when the object lacks the key.
-type Found<'a> = Vec<Option<&'a RawValue>>;
-
 /// `value` when it is a JSON string.
 fn text(value: Option<&RawValue>) -> Option<String> {
     serde_json::from_str(value?.get()).ok()
@@ -402,7 +398,7 @@ fn scan<'a>(
     data: &'a str,
     keys: &[&str],
     unique: bool,
-) -> Result<Option<Found<'a>>, serde_json::Error> {
+) -> Result<Option<Vec<Option<&'a RawValue>>>, serde_json::Error> {
     let mut json = serde_json::Deserializer::from_str(data);
     let scanned = if data
         .trim_start_matches([' ', '\t', '\n', '\r'])
@@ -426,7 +422,7 @@ fn scan<'a>(
 struct Scan<'k>(&'k [&'k str]);
 
 impl<'de, 'k> Visitor<'de> for Scan<'k> {
-    type Value = (Found<'de>, Option<&'k str>);
+    type Value = (Vec<Option<&'de RawValue>>, Option<&'k str>);
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("a JSON object")

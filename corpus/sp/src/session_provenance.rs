@@ -263,16 +263,29 @@ fn changed<T: PartialEq>(
 struct Ready;
 
 /// What the setup is read from.
-type SetupInputs<'w, 's> = (
-    Query<'w, 's, (&'static Name, &'static PluginSource)>,
-    Query<'w, 's, (&'static AgentId, &'static Connection), (With<Agent>, Without<SpawnedBy>)>,
-    Option<Res<'w, ProjectRoot>>,
-    Option<Res<'w, ProjectWorkspace>>,
-    Option<Res<'w, Processes>>,
-);
+#[derive(bevy_ecs::system::SystemParam)]
+struct SetupInputs<'w, 's> {
+    plugins: Query<'w, 's, (&'static Name, &'static PluginSource)>,
+    models: Query<
+        'w,
+        's,
+        (&'static AgentId, &'static Connection),
+        (With<Agent>, Without<SpawnedBy>),
+    >,
+    root: Option<Res<'w, ProjectRoot>>,
+    workspace: Option<Res<'w, ProjectWorkspace>>,
+    processes: Option<Res<'w, Processes>>,
+}
 
 /// The setup now.
-fn read_setup((plugins, models, root, workspace, processes): &SetupInputs) -> Setup {
+fn read_setup(inputs: &SetupInputs) -> Setup {
+    let SetupInputs {
+        plugins,
+        models,
+        root,
+        workspace,
+        processes,
+    } = inputs;
     let mut by_crate: BTreeMap<String, PluginVersion> = BTreeMap::new();
     for (name, source) in plugins {
         let entry = by_crate.entry(source.package.clone()).or_default();

@@ -24,36 +24,33 @@ use std::future::Future;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-type Link = Memory<ResponsesSocket>;
-type TestSession = ResponsesWebSocketSession<Manual>;
-
 /// A session over a memory link with an explicit event timeout, with the
 /// link and the clock the test moves.
-fn session_with_timeout(event_timeout: Option<Duration>) -> (TestSession, Link, Manual) {
-    let (link, clock) = (Link::default(), Manual::default());
+fn session_with_timeout(event_timeout: Option<Duration>) -> (ResponsesWebSocketSession<Manual>, Memory<ResponsesSocket>, Manual) {
+    let (link, clock) = (Memory::default(), Manual::default());
     // The HTTP transport is never used: a session borrows the wire only.
     let model = OpenAIConfig::new("test-key")
         .connect(RecordingHttpClient::new("{}"))
         .responses("gpt-4o");
     let (wire, opened) = (model.wire.clone(), link.folded());
-    let session = TestSession::from_opened(wire, opened, event_timeout, clock.clone());
+    let session = ResponsesWebSocketSession::from_opened(wire, opened, event_timeout, clock.clone());
     (session, link, clock)
 }
 
 /// A session over a memory link, with no event timeout.
-fn session() -> (TestSession, Link) {
+fn session() -> (ResponsesWebSocketSession<Manual>, Memory<ResponsesSocket>) {
     let (session, link, _) = session_with_timeout(None);
     (session, link)
 }
 
 /// Queue the server's events for the turn the test sends next.
-fn serve(link: &Link, turn: impl IntoIterator<Item = String>) {
+fn serve(link: &Memory<ResponsesSocket>, turn: impl IntoIterator<Item = String>) {
     let frames = turn.into_iter().map(|event| Recv::Frame(Sole, event));
     link.script().inbound.extend(frames);
 }
 
 /// Every text payload the session has handed to the link, in order.
-fn sent(link: &Link) -> Vec<String> {
+fn sent(link: &Memory<ResponsesSocket>) -> Vec<String> {
     let sent = link.script().sent.clone();
     sent.into_iter().map(|(Sole, frame)| frame).collect()
 }

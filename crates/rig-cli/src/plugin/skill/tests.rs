@@ -1,4 +1,4 @@
-use super::super::Result;
+use std::error::Error;
 use super::*;
 
 /// The same whether a home's first build is of its own project or of the
@@ -15,7 +15,7 @@ fn a_new_home_gets_the_skill_once_and_a_deleted_one_stays_deleted() {
         (safe_project(&home), home.project()),
     ] {
         fs::remove_dir_all(&root).ok();
-        let result = (|| -> Result<_> {
+        let result = (|| -> Result<_, Box<dyn Error>> {
             // Interrupted after skill write, before the first project directory exists:
             // retrying on the other build path preserves the skill without error, and
             // leaves no staging temp files beside SKILL.md. A pre-existing colliding

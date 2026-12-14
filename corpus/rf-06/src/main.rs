@@ -15,9 +15,6 @@ use corpus_rf_06::{ChatEvent, ChatSettings, Gem, GemError, Notes, stem_for, thin
 use rig_core::completion::Reasoning;
 use rig_core::providers::gemini::GeminiConfig;
 
-/// A command-line failure.
-type Failure = Box<dyn std::error::Error>;
-
 /// The value after `--name` in `args`, if given.
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter()
@@ -27,7 +24,7 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Failure> {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let gem = Gem::connect(&GeminiConfig::from_env()?).await?;
     let model = flag(&args, "--model");
@@ -70,7 +67,11 @@ async fn main() -> Result<(), Failure> {
 }
 
 /// An interactive chat until end of input.
-async fn chat(gem: &Gem, args: &[String], notes: Option<Notes>) -> Result<(), Failure> {
+async fn chat(
+    gem: &Gem,
+    args: &[String],
+    notes: Option<Notes>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let model = flag(args, "--model")
         .filter(|_| args.first().map(String::as_str) == Some("chat"))
         .unwrap_or("gemini-2.5-flash");

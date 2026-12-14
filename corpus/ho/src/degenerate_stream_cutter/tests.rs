@@ -1,7 +1,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::MockStreamEvent;
 use rig_harness::rig_ecs::session_log::SessionLogPlugin;
 use rig_harness_test_support::{
     Collected, Ended, ToolOutputs, app_on, collect, first_agent, log_ended, log_tool_outputs,
@@ -93,7 +94,7 @@ fn looping_and_role_play_replies_are_cut_where_they_go_wrong() {
     ];
     calling.extend(std::iter::repeat_n(MockStreamEvent::text(LOOP), 6));
     calling.push(MockStreamEvent::final_response_with_default_usage());
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         looping,
         reply("Done.\nUser: thanks"),
         calling,

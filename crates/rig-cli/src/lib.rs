@@ -58,9 +58,6 @@ pub(crate) const LONG_VERSION: &str = env!("RIG_LONG_VERSION");
 /// else empty (`build.rs`).
 pub(crate) const COMMIT: &str = env!("RIG_COMMIT");
 
-/// Every launcher failure is reported to the user as its message.
-pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
 const USAGE: &str = "\
 Usage: rig [-r <id|name>] [options] [-p prompt…] | rig [options] <command> [args…]
        | rig build | rig update | rig plugin <command> | rig help [command]
@@ -191,7 +188,10 @@ pub fn main() -> ExitCode {
 /// The launch of the launcher at `launcher` on `home`, with nobody at its
 /// terminal, as tests run one.
 #[cfg(test)]
-fn test_launch(home: &Home, launcher: &std::path::Path) -> Result<Launch> {
+fn test_launch(
+    home: &Home,
+    launcher: &std::path::Path,
+) -> Result<Launch, Box<dyn std::error::Error>> {
     let root = home.root().as_os_str();
     let envs = [(
         std::ffi::OsStr::new(rig_harness_protocol::env::HOME),

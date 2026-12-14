@@ -5,10 +5,11 @@ use rig_live_fakes::{Audio, Clock, Fake, Protocol, Script};
 use serde_json::json;
 use std::time::Duration;
 
-use crate::{Result, at, connect, ensure, kinds, next, send, within};
+use crate::{at, connect, ensure, kinds, next, send, within};
 
 #[tokio::test]
-async fn a_primary_socket_stamps_events_but_not_audio_until_closed() -> Result {
+async fn a_primary_socket_stamps_events_but_not_audio_until_closed(
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let script = Script::new()
         .expect_open(json!({"upgrade": "websocket", "path": "/v1/live/sessions"}))
         .expect(json!({"type": "session.start", "session": {"model": "model_a"}}))
@@ -53,7 +54,8 @@ async fn a_primary_socket_stamps_events_but_not_audio_until_closed() -> Result {
 }
 
 #[tokio::test]
-async fn a_sip_session_reflects_clock_stamped_audio_on_its_sideband() -> Result {
+async fn a_sip_session_reflects_clock_stamped_audio_on_its_sideband(
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let script = Script::new()
         .expect_open(json!({"method": "POST", "path": "/v1/live/sessions", "body": {"transport": {"type": "sip"}}}))
         .respond(200, json!({"session": {"id": "live_1"}, "transport": {"type": "sip"}}))
@@ -116,7 +118,8 @@ async fn a_sip_session_reflects_clock_stamped_audio_on_its_sideband() -> Result 
 }
 
 #[tokio::test]
-async fn every_gpt_live_control_command_and_server_event_scripts_end_to_end() -> Result {
+async fn every_gpt_live_control_command_and_server_event_scripts_end_to_end(
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let script = Script::new()
         .expect_open(json!({"upgrade": "websocket", "path": "/v1/live/sessions"}))
         .expect(json!({"type": "session.start"}))
@@ -272,7 +275,8 @@ async fn every_gpt_live_control_command_and_server_event_scripts_end_to_end() ->
 }
 
 #[tokio::test]
-async fn decisions_and_live_http_control_plane_endpoints_script_over_http() -> Result {
+async fn decisions_and_live_http_control_plane_endpoints_script_over_http(
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let script = Script::new()
         .expect_open(json!({"method": "POST", "path": "/v1/decisions", "body": {"model": "gpt-6-luna"}}))
         .respond(200, json!({"id": "dec_1", "answers": [{"question_id": "q1", "value": "LIGHT"}]}))

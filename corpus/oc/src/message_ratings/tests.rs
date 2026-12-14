@@ -3,7 +3,8 @@ use std::sync::mpsc::Receiver;
 
 use rig_core::catalog::ModelSpec;
 use rig_core::providers::registry::ProviderId;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::SessionId;
 use rig_harness_test_support::{
     Ended, MemoryStore, app_in, app_on, commit_message, deliver, first_agent, log_ended, press,
@@ -18,7 +19,7 @@ use super::*;
 fn start(
     home: &Home,
     id: &str,
-    models: &[(&str, &MockCompletionModel)],
+    models: &[(&str, &Model<MockScript, MockRuntime>)],
     model: &str,
 ) -> Option<(App, Receiver<()>, Entity)> {
     let id: SessionId = id.parse().ok()?;
@@ -72,8 +73,8 @@ fn picker(app: &mut App, wakes: &Receiver<()>, agent: Entity, line: &str) -> Opt
 
 /// A scripted model whose replies name `name` as their model, as a
 /// provider's own wire does.
-fn named(name: &str, turns: Vec<Vec<MockStreamEvent>>) -> MockCompletionModel {
-    let model = MockCompletionModel::from_stream_turns(turns);
+fn named(name: &str, turns: Vec<Vec<MockStreamEvent>>) -> Model<MockScript, MockRuntime> {
+    let model = Model::from_stream_turns(turns);
     match ProviderId::declare("fake") {
         Ok(vendor) => model.priced_as(ModelSpec::new(vendor, name)),
         Err(_) => model,

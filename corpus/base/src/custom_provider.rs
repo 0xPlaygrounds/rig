@@ -392,7 +392,7 @@ impl HttpMiddleware for Gateway {
         &'a self,
         _exchange: Exchange<'a>,
         headers: &'a mut HeaderMap,
-    ) -> WasmBoxedFuture<'a, http_client::Result<()>> {
+    ) -> WasmBoxedFuture<'a, Result<(), http_client::Error>> {
         Box::pin(async move {
             let failed = |why: String| http_client::Error::permanent(why);
             let key = self.key().await.map_err(failed)?;

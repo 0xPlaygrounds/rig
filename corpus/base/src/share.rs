@@ -145,15 +145,12 @@ impl Plugin for SharePlugin {
     }
 }
 
-/// The agents' `share` effects that did not settle yet.
-type InFlight<'w, 's> = Query<'w, 's, &'static ForAgent, (With<Upload>, Without<Settled>)>;
-
 /// `/share`: asks to publish the session, or publishes it at once under
 /// `--yes` when nobody can answer.
 fn share(
     In(args): In<CommandArgs>,
     agents: Query<(&Conversation, Option<&Name>, Option<&Shared>)>,
-    in_flight: InFlight,
+    in_flight: Query<&ForAgent, (With<Upload>, Without<Settled>)>,
     settings: Res<ShareSettings>,
     answerers: Answerers,
     invoked: Option<Res<Invoked>>,
@@ -221,7 +218,7 @@ fn share(
 fn unshare(
     In(args): In<CommandArgs>,
     agents: Query<&Shared>,
-    in_flight: InFlight,
+    in_flight: Query<&ForAgent, (With<Upload>, Without<Settled>)>,
     settings: Res<ShareSettings>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,

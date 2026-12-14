@@ -5,11 +5,12 @@ use rig_basics::models::ModelsPlugin;
 use rig_basics::subagents::SubagentsPlugin;
 use rig_core::completion::CompletionRequest;
 use rig_core::http_client::{
-    BoxedStream, Bytes, DynHttpClient, HttpClientExt, Request, RequestBody, Response, StatusCode,
+    Error, Bytes, DynHttpClient, HttpClientExt, Request, RequestBody, Response, StatusCode,
 };
 use rig_core::providers::registry::ConnectOptions;
-use rig_core::test_utils::MockCompletionModel;
-use rig_core::wasm_compat::WasmCompatSend;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
+use rig_core::wasm_compat::{WasmBoxedStream, WasmCompatSend};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Collected, Ended, app_on, calls, collect, first_agent, log_ended, reply, run_until,
@@ -41,8 +42,8 @@ temperature = "hot"
 fn start(
     store: &MemoryStore,
     home: &Home,
-    fast: &MockCompletionModel,
-    strong: &MockCompletionModel,
+    fast: &Model<MockScript, MockRuntime>,
+    strong: &Model<MockScript, MockRuntime>,
 ) -> (App, Receiver<()>, Entity) {
     let models = scripted_models([
         ("scripted/scripted-fast", fast),
@@ -118,8 +119,8 @@ fn each_request_gets_its_models_parameters() {
     std::fs::create_dir_all(&project).ok();
     std::fs::write(project.join(FILE), PROJECT).ok();
     let store = MemoryStore::default();
-    let fast = MockCompletionModel::from_stream_turns([reply("Fast.")]);
-    let strong = MockCompletionModel::from_stream_turns([reply("Strong."), reply("Cold.")]);
+    let fast = Model::from_stream_turns([reply("Fast.")]);
+    let strong = Model::from_stream_turns([reply("Strong."), reply("Cold.")]);
     let (mut app, wakes, agent) = start(&store, &home, &fast, &strong);
 
     let problems = &app.world().resource::<Collected<Notice>>().0;
@@ -176,7 +177,7 @@ fn each_request_gets_its_models_parameters() {
     // A restart keeps the override; a `task` subagent on the same model
     // gets the same parameters.
     let task = json!({ "description": "Look around", "prompt": "Look around the crate." });
-    let strong = MockCompletionModel::from_stream_turns([
+    let strong = Model::from_stream_turns([
         calls("t1", "task", task),
         reply("Done."),
         reply("Done."),
@@ -234,7 +235,7 @@ struct Seen(Arc<Mutex<Vec<(HeaderMap, Value)>>>);
 struct Refusing(Seen);
 
 impl Refusing {
-    fn refuse(&self, request: Request<RequestBody>) -> http_client::Result<Response<BoxedStream>> {
+    fn refuse(&self, request: Request<RequestBody>) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error> {
         let body = match request.body() {
             RequestBody::Bytes(body) => serde_json::from_slice(body).unwrap_or_default(),
             RequestBody::Multipart(_) => Default::default(),
@@ -245,7 +246,7 @@ impl Refusing {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(kept);
-        let body: BoxedStream = Box::pin(futures::stream::iter([Ok(Bytes::from_static(
+        let body: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(futures::stream::iter([Ok(Bytes::from_static(
             b"refused by the test",
         ))]));
         Response::builder()
@@ -259,7 +260,7 @@ impl HttpClientExt for Refusing {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
+    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>> + WasmCompatSend + 'static
     {
         std::future::ready(self.refuse(req))
     }

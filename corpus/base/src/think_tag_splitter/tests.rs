@@ -1,6 +1,7 @@
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::MockStreamEvent;
 use rig_harness::rig_ecs::session_log::SessionLogPlugin;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{Ended, app_on, connect, log_ended, reply, run_until};
@@ -47,7 +48,7 @@ fn ask(app: &mut App, wakes: &Receiver<()>, agent: Entity, turns: usize) {
 fn think_tags_stream_as_reasoning_and_stay_out_of_the_answer() {
     let store = MemoryStore::default();
     let (mut app, wakes) = start(&store);
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::text("<thi"),
             MockStreamEvent::text("nk>plan it</think>The answer"),

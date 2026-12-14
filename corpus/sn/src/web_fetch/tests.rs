@@ -3,7 +3,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::prelude::*;
 use rig_harness_test_support::{
@@ -97,7 +98,7 @@ fn body(output: &str) -> &str {
 fn app_with(
     name: &str,
     config: &str,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
 ) -> (App, std::sync::mpsc::Receiver<()>) {
     let home = scratch_home(name);
     std::fs::create_dir_all(home.root()).ok();
@@ -140,7 +141,7 @@ fn fetches_pages_as_clean_text_within_the_policy() {
         .collect();
     let (base, seen) = serve(long.clone());
     let fetch = |id: &str, args: serde_json::Value| calls(id, WEB_FETCH, args);
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         fetch("old", json!({ "url": format!("{base}/old") })),
         fetch("doc", json!({ "url": format!("{base}/doc") })),
         fetch("json", json!({ "url": format!("{base}/data.json") })),
@@ -223,7 +224,7 @@ fn fetches_pages_as_clean_text_within_the_policy() {
 #[test]
 fn asks_once_per_domain() {
     let fetch = |id: &str, url: &str| calls(id, WEB_FETCH, json!({ "url": url }));
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         fetch("first", "http://asked.invalid/a"),
         fetch("again", "http://asked.invalid/b"),
         reply("done"),

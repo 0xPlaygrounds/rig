@@ -3,6 +3,7 @@
 //! its own scope, a dropped streamed response (`Interrupted`), and zero
 //! header/key exposure or out-of-scope leakage.
 
+use rig_core::wasm_compat::WasmBoxedStream;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,7 +15,7 @@ use http::{Request, Response, StatusCode};
 use rig_core::completion::CompletionRequest;
 use rig_core::decision::{DecisionRequest, Question};
 use rig_core::driver::{Backoff, RetryPolicy};
-use rig_core::http_client::{BoxedStream, DynHttpClient, HttpClientExt, RequestBody};
+use rig_core::http_client::{Error, DynHttpClient, HttpClientExt, RequestBody};
 use rig_core::observer::{CallId, Observation, Observed, Observer, observing};
 use rig_core::providers::openai::OpenAIConfig;
 
@@ -112,7 +113,7 @@ impl HttpClientExt for ScriptedHttp {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl std::future::Future<Output = rig_core::http_client::Result<Response<BoxedStream>>>
+    ) -> impl std::future::Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>>
     + Send
     + 'static {
         let replies = Arc::clone(&self.replies);
@@ -125,7 +126,7 @@ impl HttpClientExt for ScriptedHttp {
             let is_sse = chunks
                 .first()
                 .is_some_and(|c| c.starts_with(b"event:") || c.starts_with(b"data:"));
-            let stream: BoxedStream = Box::pin(futures::stream::iter(chunks.into_iter().map(Ok)));
+            let stream: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(futures::stream::iter(chunks.into_iter().map(Ok)));
             let mut builder = Response::builder()
                 .status(status)
                 .header("x-provider-secret", "SECRET_RESP_HDR_CANARY");

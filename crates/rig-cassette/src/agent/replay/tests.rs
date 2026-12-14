@@ -25,13 +25,14 @@ use rig_core::serve::{
     adapters::{ModelAdapter, ToolAdapter},
 };
 
+use rig_core::Model;
 use rig_core::{
     completion::{CompletionRequest, Message},
     effect::{Answered, EffectFamily, EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerKey},
     error::{ErrorKind, ErrorReport},
     message::AssistantContent,
     streaming::{Item, Relayed, StreamEvent, StreamRecord},
-    test_utils::{MockCompletionModel, MockStreamEvent},
+    test_utils::MockStreamEvent,
     tool::{Tool, ToolContext, ToolExecutionError},
 };
 
@@ -56,7 +57,7 @@ async fn stored_float_calls_replay_with_their_native_items() {
             "model",
             ModelAdapter::new(
                 "mock",
-                MockCompletionModel::from_turns([MockTurn::from_content(block)]),
+                Model::from_turns([MockTurn::from_content(block)]),
             ),
         )
         .expect("register");
@@ -472,7 +473,7 @@ async fn recorder_captures_every_dispatch_and_the_replayer_answers_from_it() {
                 "model",
                 ModelAdapter::new(
                     "mock",
-                    MockCompletionModel::from_stream_turns([vec![
+                    Model::from_stream_turns([vec![
                         MockStreamEvent::text("streamed"),
                         MockStreamEvent::final_response_with_total_tokens(2),
                     ]]),
@@ -782,7 +783,7 @@ async fn a_stream_recorded_verbatim_replays_its_own_events() {
         handlers
             .register(
                 "model",
-                ModelAdapter::new("mock", MockCompletionModel::from_stream_turns([events()])),
+                ModelAdapter::new("mock", Model::from_stream_turns([events()])),
             )
             .expect("register");
         handlers.record_to(recorder.clone());
@@ -1001,7 +1002,7 @@ async fn a_streamed_error_record_replays_its_events_and_then_its_error() {
             "model",
             ModelAdapter::new(
                 "mock",
-                MockCompletionModel::from_stream_turns([vec![
+                Model::from_stream_turns([vec![
                     MockStreamEvent::text("hel"),
                     MockStreamEvent::text("lo"),
                     MockStreamEvent::final_response_with_default_usage(),

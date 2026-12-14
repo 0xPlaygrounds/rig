@@ -2,7 +2,8 @@ use rig_basics::coding_tools::{EditTool, ReadTool, ShellTool, WriteTool};
 use rig_basics::telemetry::usage::{SessionUsage, UsagePlugin};
 use rig_core::completion::CompletionRequest;
 use rig_core::effect::EffectKind;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::{
     Collected, MemoryStore, ToolOutputs, app_on, calls, collect, log_tool_outputs, reply,
     run_until, scratch_dir, scripted_models,
@@ -18,8 +19,8 @@ fn tool_names(request: Option<&CompletionRequest>) -> Vec<String> {
 }
 
 /// `turns`, each reporting `tokens` used.
-fn using(tokens: u64, turns: Vec<Vec<MockStreamEvent>>) -> MockCompletionModel {
-    MockCompletionModel::from_stream_turns(turns.into_iter().map(|mut turn| {
+fn using(tokens: u64, turns: Vec<Vec<MockStreamEvent>>) -> Model<MockScript, MockRuntime> {
+    Model::from_stream_turns(turns.into_iter().map(|mut turn| {
         turn.pop();
         turn.push(MockStreamEvent::final_response_with_total_tokens(tokens));
         turn
@@ -76,7 +77,7 @@ fn the_architect_plans_and_the_editor_edits() {
             reply("nothing to do"),
         ],
     );
-    let main = MockCompletionModel::from_stream_turns([reply("back to normal")]);
+    let main = Model::from_stream_turns([reply("back to normal")]);
     let models = [
         ("test/main", &main),
         ("test/architect", &architect),
@@ -107,7 +108,7 @@ fn the_architect_plans_and_the_editor_edits() {
     world.trigger(RunCommand::new(agent, "architect on".to_owned()));
     let asked = "Please rename it, ARCHITECT-ONLY-WORDS";
     world.trigger(Deliver::new(agent, asked, DeliveryMode::Queue));
-    let idle_after = |model: &MockCompletionModel, count: usize| {
+    let idle_after = |model: &Model<MockScript, MockRuntime>, count: usize| {
         let model = model.clone();
         move |world: &World| {
             model.request_count() == count && world.get::<ActiveTurn>(agent).is_none()

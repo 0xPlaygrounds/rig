@@ -6,7 +6,8 @@ use futures::FutureExt;
 
 use rig_core::catalog::{Catalog, Connector};
 use rig_core::effect::{Disposition, EffectKind, EffectRecord};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_ecs::prelude::*;
 use rig_harness_test_support::{MemoryStore, app_on, calls, connect, reply, run_until, start_call};
 use schemars::JsonSchema;
@@ -58,13 +59,13 @@ fn gate(calls: Query<(Entity, &ToolRequest), ReadyToStart>, mut commands: Comman
 
 /// An app with code mode, `look`, `touch` and `poke`, its gate, and an agent
 /// answered by `model`.
-fn app(model: &MockCompletionModel) -> (App, Receiver<()>, Entity) {
+fn app(model: &Model<MockScript, MockRuntime>) -> (App, Receiver<()>, Entity) {
     app_with(model, false)
 }
 
 /// [`app`], with [`Subagents`] when `agents`, marked after code mode is
 /// added, as a plugin added later would.
-fn app_with(model: &MockCompletionModel, agents: bool) -> (App, Receiver<()>, Entity) {
+fn app_with(model: &Model<MockScript, MockRuntime>, agents: bool) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(&MemoryStore::default());
     let options = |footprint| ToolOptions {
         footprint: Some(footprint),
@@ -148,7 +149,7 @@ fn heard(world: &World, agent: Entity, text: &str) -> bool {
 /// `call-tool`.
 #[test]
 fn with_subagents_the_description_offers_the_agent_functions() {
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let (mut app, _, _) = app_with(&model, true);
     let said = description(&mut app);
     for function in [
@@ -163,7 +164,7 @@ fn with_subagents_the_description_offers_the_agent_functions() {
 
 #[test]
 fn a_programs_tool_calls_are_gated_and_recorded_under_its_call() {
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let (mut app, wakes, agent) = app(&model);
     let code = r#"(define seen (call-tool "look")) (call-tool "poke") seen"#;
     let call = start_call(
@@ -213,7 +214,7 @@ fn a_programs_tool_calls_are_gated_and_recorded_under_its_call() {
 fn an_interrupt_ends_a_held_tool_call_of_a_program_and_its_hold() {
     let code = r#"(call-tool "touch")"#;
     let model =
-        MockCompletionModel::from_stream_turns([calls("s1", RUN_STEEL, json!({ "code": code }))]);
+        Model::from_stream_turns([calls("s1", RUN_STEEL, json!({ "code": code }))]);
     let (mut app, wakes, agent) = app(&model);
     app.world_mut()
         .trigger(Deliver::new(agent, "Touch it.", DeliveryMode::Queue));
@@ -258,7 +259,7 @@ fn wait(called: On<ToolCalled<NoArgs>>, cancels: Query<&CallCancel>, mut waits: 
 fn stopping_a_program_cancels_its_open_tool_call_as_its_parent_ended() {
     let code = r#"(call-tool "wait")"#;
     let model =
-        MockCompletionModel::from_stream_turns([calls("s1", RUN_STEEL, json!({ "code": code }))]);
+        Model::from_stream_turns([calls("s1", RUN_STEEL, json!({ "code": code }))]);
     let (mut app, wakes, agent) = app(&model);
     let reads = ToolOptions {
         footprint: Some(Touches::Reads(Scope::Anything)),
@@ -281,7 +282,7 @@ fn stopping_a_program_cancels_its_open_tool_call_as_its_parent_ended() {
 
 #[test]
 fn a_program_never_gives_an_agent_a_tool_its_parent_lacks() {
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let (mut app, wakes, agent) = app_with(&model, true);
     // As the drive test's intermediary: allowed `run_steel` and `look` only.
     let access = ToolAccess::only([RUN_STEEL, "look"]);
@@ -321,7 +322,7 @@ fn a_program_never_gives_an_agent_a_tool_its_parent_lacks() {
 /// connection: the catalog here connects nothing, so it has no other.
 #[test]
 fn a_programs_agent_shares_its_parents_connection() {
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let (mut app, wakes, agent) = app_with(&model, true);
     let code = json!({ "code": r#"(spawn-agent "leaf")"# });
     let call = start_call(app.world_mut(), agent, (RUN_STEEL, "s1"), code);
@@ -339,7 +340,7 @@ fn a_programs_agent_shares_its_parents_connection() {
 
 #[test]
 fn a_queued_job_whose_call_was_stopped_does_nothing() {
-    let model = MockCompletionModel::from_stream_turns([calls("t1", "touch", json!({}))]);
+    let model = Model::from_stream_turns([calls("t1", "touch", json!({}))]);
     let (mut app, wakes, agent) = app(&model);
     app.world_mut()
         .trigger(Deliver::new(agent, "Touch it.", DeliveryMode::Queue));
@@ -379,7 +380,7 @@ fn a_queued_job_whose_call_was_stopped_does_nothing() {
 
 #[test]
 fn a_reply_read_after_a_compaction_still_arrives_and_only_once() {
-    let model = MockCompletionModel::from_stream_turns([reply("Done.")]);
+    let model = Model::from_stream_turns([reply("Done.")]);
     let (mut app, wakes, agent) = app(&model);
     let id = app
         .world()
@@ -425,7 +426,7 @@ fn a_reply_read_after_a_compaction_still_arrives_and_only_once() {
 /// The output of the program `code` run with `limits` by a fresh app's
 /// agent, once it has one.
 fn ran_with(limits: crate::Limits, code: &str) -> String {
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let (mut app, wakes, agent) = app(&model);
     app.insert_resource(limits);
     ran_in(&mut app, &wakes, (agent, "s1"), code)
@@ -584,7 +585,7 @@ fn description(app: &mut App) -> String {
 /// description offers only `call-tool`.
 #[test]
 fn without_subagents_a_program_only_calls_tools() {
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let (mut app, wakes, agent) = app(&model);
     let code = r#"(define (looks n) (if (= n 0) '() (cons (call-tool "look") (looks (- n 1)))))
         (string-join (looks 2) ",")"#;

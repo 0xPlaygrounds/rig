@@ -2,7 +2,8 @@ mod operator;
 
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_ecs::AgentPlugin;
 use rig_ecs::commands::RunCommand;
 use rig_ecs::fork::{Ancestor, ForkedFrom};
@@ -189,7 +190,7 @@ fn a_grouped_idle_fork_does_not_leave_its_idle_child_under_another_root() {
 /// helper's that retired, Enter shows the agent that is selected on screen.
 #[test]
 fn enter_in_agents_shows_the_agent_selected_after_a_line_above_left() {
-    let model = MockCompletionModel::from_stream_turns([reply("unused")]);
+    let model = Model::from_stream_turns([reply("unused")]);
     let (mut app, _wakes) = on(&MemoryStore::default(), &model);
     app.insert_resource(TuiTestScreen::new(100, 30));
     tui_view(&mut app);
@@ -319,7 +320,7 @@ fn shown(app: &App) -> Option<Entity> {
 }
 
 /// An app on `store` with the agent picker, keeping how turns end.
-fn on(store: &MemoryStore, model: &MockCompletionModel) -> (App, Receiver<()>) {
+fn on(store: &MemoryStore, model: &Model<MockScript, MockRuntime>) -> (App, Receiver<()>) {
     let (mut app, wakes) = app_on(store);
     app.insert_resource(Settings::default())
         .insert_resource(scripted_models([("test/model", model)]))

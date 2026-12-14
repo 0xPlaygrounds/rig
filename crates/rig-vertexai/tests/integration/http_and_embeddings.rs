@@ -3,6 +3,7 @@
 //! `:predict` embeddings with pre-send dimension validation, and ADC-backed
 //! `GoogleTts`).
 
+use rig_core::wasm_compat::WasmBoxedStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -15,7 +16,7 @@ use rig_core::audio_generation::{AudioEncoding, AudioGenerationRequestBuilder};
 use rig_core::completion::CompletionRequest;
 use rig_core::driver::{Model, Signed};
 use rig_core::http_client::{
-    BoxedStream, Bytes, HeaderMap, HeaderValue, HttpClientExt, Request, RequestBody, Response,
+    Error, Bytes, HeaderMap, HeaderValue, HttpClientExt, Request, RequestBody, Response,
     StatusCode,
 };
 use rig_core::message::{Audio, AudioMediaType, DocumentSourceKind, Message, UserContent};
@@ -42,7 +43,7 @@ struct MockVertexHttp {
     calls: Arc<Mutex<Vec<CapturedCall>>>,
     count: Arc<AtomicUsize>,
     handler: Arc<
-        dyn Fn(usize, Request<RequestBody>) -> rig_core::http_client::Result<Response<BoxedStream>>
+        dyn Fn(usize, Request<RequestBody>) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>
             + Send
             + Sync,
     >,
@@ -53,7 +54,7 @@ impl MockVertexHttp {
         handler: impl Fn(
             usize,
             Request<RequestBody>,
-        ) -> rig_core::http_client::Result<Response<BoxedStream>>
+        ) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>
         + Send
         + Sync
         + 'static,
@@ -74,7 +75,7 @@ impl HttpClientExt for MockVertexHttp {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl std::future::Future<Output = rig_core::http_client::Result<Response<BoxedStream>>>
+    ) -> impl std::future::Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>>
     + Send
     + 'static {
         let calls = Arc::clone(&self.calls);
@@ -97,8 +98,8 @@ impl HttpClientExt for MockVertexHttp {
     }
 }
 
-fn json_ok(value: &Value) -> rig_core::http_client::Result<Response<BoxedStream>> {
-    let stream: BoxedStream = Box::pin(futures::stream::iter([Ok(Bytes::from(value.to_string()))]));
+fn json_ok(value: &Value) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error> {
+    let stream: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(futures::stream::iter([Ok(Bytes::from(value.to_string()))]));
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(http::header::CONTENT_TYPE, "application/json")
@@ -211,7 +212,7 @@ async fn vertex_generate_content_streams_sse_incrementally() -> Result<()> {
             .ok()
             .and_then(|mut g| g.take())
             .ok_or_else(|| rig_core::http_client::Error::permanent("consumed"))?;
-        let stream: BoxedStream = Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+        let stream: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(futures::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|chunk| (Ok(chunk), rx))
         }));
         Ok(Response::builder()

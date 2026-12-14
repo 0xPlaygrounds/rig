@@ -3,7 +3,8 @@ use std::sync::mpsc::Receiver;
 
 use rig_core::catalog::Catalog;
 use rig_core::completion::Usage;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::{
     Collected, Ended, MemoryStore, app_on, calls, collect, connect, first_agent, log_ended, reply,
     run_until, scratch_home,
@@ -34,7 +35,7 @@ fn seen(app: &App) -> Vec<String> {
 fn budgeted(
     name: &str,
     settings: &str,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
 ) -> (App, Receiver<()>, PathBuf) {
     budgeted_on(&MemoryStore::default(), name, settings, model)
 }
@@ -44,7 +45,7 @@ fn budgeted_on(
     store: &MemoryStore,
     name: &str,
     settings: &str,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
 ) -> (App, Receiver<()>, PathBuf) {
     let dir = scratch_home(&format!("rig-basics-budget-{name}"))
         .root()
@@ -107,7 +108,7 @@ fn stops_the_helper_and_refuses_the_next_call(
     handed: Limit,
     why: &str,
 ) {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("h0", HELPER, json!({ "task": "spend" })),
         reply("never sent"),
     ]);
@@ -155,7 +156,7 @@ fn stops_the_helper_and_refuses_the_next_call(
 /// root is.
 #[test]
 fn a_stopped_subagent_is_told_why() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("h0", HELPER, json!({ "task": "spend" })),
         reply("never sent"),
     ]);
@@ -220,7 +221,7 @@ fn a_dollar_budget_refuses_once_spent_and_is_kept_with_the_session() {
     let Ok(spec) = spec.map(|found| found.shared()) else {
         return;
     };
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![MockStreamEvent::text("one"), costly()],
         vec![MockStreamEvent::text("never sent"), costly()],
     ])
@@ -261,7 +262,7 @@ fn a_dollar_budget_refuses_once_spent_and_is_kept_with_the_session() {
 
 #[test]
 fn what_was_handed_down_holds_a_run_without_a_budget_of_its_own() {
-    let model = MockCompletionModel::from_stream_turns([reply("never sent")]);
+    let model = Model::from_stream_turns([reply("never sent")]);
     let (mut app, wakes, _) = budgeted("handed", "", &model);
     // Garbled variables allow nothing, as a child left nothing gets.
     let handed = handed_down(Some("NaN".to_owned()), Some("lots".to_owned()));
@@ -321,7 +322,7 @@ fn what_was_handed_down_holds_a_run_without_a_budget_of_its_own() {
 
 #[test]
 fn budget_sets_shows_and_removes_the_sessions_budget() {
-    let model = MockCompletionModel::from_stream_turns([reply("unused")]);
+    let model = Model::from_stream_turns([reply("unused")]);
     let (mut app, _wakes, _) = budgeted("command", "[budget]\nusd = 5.0", &model);
     assert_eq!(
         command(&mut app, "budget"),
@@ -385,7 +386,7 @@ fn shows_in_the_status_line(app: &App) {
 
 #[test]
 fn lowering_the_budget_below_what_was_spent_stops_the_running_helper() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("h0", HELPER, json!({ "task": "spend" })),
         reply("never sent"),
     ]);
@@ -431,7 +432,7 @@ fn stopped_calls_reach_the_budget(
     items: &[Relayed],
     streamed: Option<&str>,
 ) -> Option<(App, Receiver<()>, Entity)> {
-    let model = MockCompletionModel::from_stream_turns([reply("unused")]);
+    let model = Model::from_stream_turns([reply("unused")]);
     let (mut app, wakes, _) = budgeted(name, "[budget]\ntokens = 50", &model);
     let connection = stalling(items.to_vec())?;
     let agent = first_agent(app.world_mut())?;

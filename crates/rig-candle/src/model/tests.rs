@@ -76,9 +76,6 @@ async fn raw_completion(
     Ok(serde_json::from_value(response.raw)?)
 }
 
-#[cfg(not(target_family = "wasm"))]
-type ControlledModel = (CandleModel, Arc<TestControl>, ConcurrencyGate);
-
 struct TestTensor {
     dtype: Dtype,
     shape: Vec<usize>,
@@ -337,7 +334,10 @@ fn controlled_model(
     blocked: bool,
     panic_after_gate: bool,
     max_tokens: u64,
-) -> Result<ControlledModel, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<
+    (CandleModel, Arc<TestControl>, ConcurrencyGate),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
     let generation = GenerationConfig {
         temperature: 0.0,
         max_tokens,

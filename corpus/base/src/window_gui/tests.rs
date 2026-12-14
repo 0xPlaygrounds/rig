@@ -1,4 +1,4 @@
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness_test_support::MemoryStore;
 
 use super::*;
@@ -42,7 +42,7 @@ fn typing_in_the_input_box_reaches_the_agent_and_its_answer_the_transcript() {
     ));
     app.finish();
     app.update();
-    let model = MockCompletionModel::from_stream_turns([reply("hello")]);
+    let model = Model::from_stream_turns([reply("hello")]);
     let world = app.world_mut();
     let agent = world.resource::<ShownAgent>().0;
     if let (Some(agent), Some(connection)) = (agent, connect(&model)) {

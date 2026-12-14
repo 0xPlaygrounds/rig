@@ -59,7 +59,12 @@ pub enum VectorStoreError {
 
     /// Backend-specific datastore error.
     #[error("Datastore error: {0}")]
-    DatastoreError(#[from] crate::http_client::BoxError),
+    DatastoreError(
+        #[cfg(not(target_family = "wasm"))]
+        #[from] Box<dyn std::error::Error + Send + Sync>,
+        #[cfg(target_family = "wasm")]
+        #[from] Box<dyn std::error::Error>,
+    ),
 
     /// Filter construction or translation failed.
     #[error("Filter error: {0}")]

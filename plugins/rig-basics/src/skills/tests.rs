@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_ecs::prelude::*;
 use rig_harness::harness_protocol::Home;
 use rig_harness::services::{Project, ProjectRoot, RigHome};
@@ -151,7 +151,7 @@ fn a_skill_is_listed_and_sent_with_its_command() {
     assert!(std::fs::create_dir_all(dir.join(".git")).is_ok());
     let body = "---\nname: haiku\ndescription: Answer in a haiku.\n---\nWrite three lines.\n";
     assert!(skill(&dir.join(".agents/skills/haiku"), body).is_some());
-    let model = MockCompletionModel::from_stream_turns([reply("1")]);
+    let model = Model::from_stream_turns([reply("1")]);
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(ProjectRoot(dir.clone()))
         .insert_resource(RigHome(Home::at(scratch.join("home"))))

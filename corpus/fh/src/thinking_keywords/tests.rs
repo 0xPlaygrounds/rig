@@ -1,7 +1,8 @@
 use rig_core::catalog::{ModelSpec, ReasoningSupport};
 use rig_core::completion::CompletionRequest;
 use rig_core::providers::registry::ProviderId;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Collected, app_on, calls, collect, reply, run_until, scripted_models,
@@ -47,7 +48,7 @@ fn turn(
     app: &mut App,
     wakes: &std::sync::mpsc::Receiver<()>,
     (agent, text): (Entity, &str),
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     requests: usize,
 ) {
     app.world_mut()
@@ -63,7 +64,7 @@ fn reasoning(request: &CompletionRequest) -> Option<Reasoning> {
 
 #[test]
 fn a_keyword_raises_every_request_of_its_turn_only() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("r1", "read", json!({ "path": "src/main.rs" })),
         reply("It fails because of X."),
         reply("You're welcome."),
@@ -118,7 +119,7 @@ fn a_keyword_raises_every_request_of_its_turn_only() {
 
 #[test]
 fn a_model_without_reasoning_ignores_keywords_with_one_notice() {
-    let model = MockCompletionModel::from_stream_turns([reply("A."), reply("B.")]);
+    let model = Model::from_stream_turns([reply("A."), reply("B.")]);
     let (mut app, wakes, agent) = app(scripted_models([("test/plain", &model)]), "test/plain");
 
     turn(

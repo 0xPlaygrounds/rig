@@ -233,7 +233,7 @@ fn queue(
     mut queue: ResMut<TaskQueue>,
     ids: Query<&AgentId>,
     agents: Query<(Entity, &QueuedTask)>,
-    turns: RunningTurns,
+    turns: Query<(&TurnOf, &TurnUsage)>,
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
 ) {
@@ -339,11 +339,8 @@ fn show(commands: &mut Commands, agent: Entity) {
     });
 }
 
-/// What the running turns spent so far, by their agents.
-pub type RunningTurns<'w, 's> = Query<'w, 's, (&'static TurnOf, &'static TurnUsage)>;
-
 /// What the running turn of `agent`, if any, spent so far, in USD.
-pub fn live_cost(agent: Option<Entity>, turns: &RunningTurns) -> Option<f64> {
+pub fn live_cost(agent: Option<Entity>, turns: &Query<(&TurnOf, &TurnUsage)>) -> Option<f64> {
     let agent = agent?;
     let turn = turns.iter().find(|(turn, _)| turn.0 == agent);
     turn.map(|(_, spent)| spent.0.cost)

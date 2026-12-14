@@ -11,7 +11,9 @@ use crate::code::untabbed;
 use crate::wrap::wrap;
 
 /// A cell: its lines (a `<br>` starts another), each its spans.
-pub(super) type Cell = Vec<Vec<Span<'static>>>;
+pub(super) struct Cell {
+    pub(super) lines: Vec<Vec<Span<'static>>>,
+}
 
 /// A table being written: its rows of cells, the header's first.
 #[derive(Default)]
@@ -82,12 +84,13 @@ fn cell_width(cell: &Cell) -> usize {
         }
     };
     let line = |spans: &Vec<Span<'static>>| spans.iter().map(width).sum();
-    cell.iter().map(line).max().unwrap_or(0)
+    cell.lines.iter().map(line).max().unwrap_or(0)
 }
 
 /// The widest word of `cell`, at most [`LONGEST_WORD`].
 fn longest_word(cell: &Cell) -> usize {
     let words = cell
+        .lines
         .iter()
         .flatten()
         .flat_map(|span| span.content.split_whitespace());
@@ -130,7 +133,7 @@ fn fit(rows: &[Vec<Cell>], natural: &[usize], room: usize) -> Option<Vec<usize>>
 
 /// `cell`'s lines wrapped to `width`.
 fn wrapped(cell: Option<&Cell>, width: usize) -> Vec<Line<'static>> {
-    let lines = cell.into_iter().flatten();
+    let lines = cell.into_iter().flat_map(|cell| &cell.lines);
     let rows = lines.flat_map(|spans| {
         let borrowed: Vec<Span<'_>> = spans
             .iter()
@@ -210,7 +213,7 @@ fn records(
         .filter(|_| header_rows > 0)
         .map(|header| {
             let text = |cell: &Cell| {
-                let lines = cell.iter().map(|spans| {
+                let lines = cell.lines.iter().map(|spans| {
                     spans
                         .iter()
                         .map(|span| span.content.as_ref())

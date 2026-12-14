@@ -116,9 +116,6 @@ struct Snapshot {
     text: String,
 }
 
-/// What a snapshot found: `None` outside a git repository.
-type Taken = Done<Result<Option<Snap>, String>>;
-
 struct Snap {
     tree: String,
     reference: String,
@@ -133,9 +130,6 @@ struct Waiting;
 /// The tree an agent's turn left, being noted.
 #[derive(Component)]
 struct Settling(Entity);
-
-/// The tree a turn left: `None` outside a git repository.
-type Tree = Done<Result<Option<String>, String>>;
 
 /// Where git runs, and the session that names the refs.
 #[derive(SystemParam)]
@@ -252,8 +246,8 @@ fn start(
 
 /// Keeps the checkpoint a snapshot took, and lets the call go.
 fn taken(
-    done: On<Add<Taken>>,
-    jobs: Query<(&Snapshot, &Taken)>,
+    done: On<Add<Done<Result<Option<Snap>, String>>>>,
+    jobs: Query<(&Snapshot, &Done<Result<Option<Snap>, String>>)>,
     mut agents: Query<&mut Checkpoints>,
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
@@ -315,8 +309,8 @@ fn stopped(
 }
 
 fn settled(
-    done: On<Add<Tree>>,
-    jobs: Query<(&Settling, &Tree)>,
+    done: On<Add<Done<Result<Option<String>, String>>>>,
+    jobs: Query<(&Settling, &Done<Result<Option<String>, String>>)>,
     mut agents: Query<&mut Checkpoints>,
     mut commands: Commands,
 ) {

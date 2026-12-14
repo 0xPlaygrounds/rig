@@ -146,9 +146,6 @@ impl std::fmt::Debug for Answer {
     }
 }
 
-/// How a provider reads the answer in the headers and the body of a reply.
-type ReadAnswer = fn(&http::HeaderMap, &[u8]) -> Result<Answer, ProviderError>;
-
 enum Offered {
     Form(Request<MultipartForm>),
     Json(Request<Bytes>),
@@ -159,18 +156,18 @@ enum Offered {
 /// sends it.
 pub struct Offer {
     request: Offered,
-    read: ReadAnswer,
+    read: fn(&http::HeaderMap, &[u8]) -> Result<Answer, ProviderError>,
 }
 
 impl Offer {
     /// An offer posted as a multipart form.
-    pub(crate) fn form(request: Request<MultipartForm>, read: ReadAnswer) -> Self {
+    pub(crate) fn form(request: Request<MultipartForm>, read: fn(&http::HeaderMap, &[u8]) -> Result<Answer, ProviderError>) -> Self {
         let request = Offered::Form(request);
         Self { request, read }
     }
 
     /// An offer posted as a JSON body.
-    pub(crate) fn json(request: Request<Bytes>, read: ReadAnswer) -> Self {
+    pub(crate) fn json(request: Request<Bytes>, read: fn(&http::HeaderMap, &[u8]) -> Result<Answer, ProviderError>) -> Self {
         let request = Offered::Json(request);
         Self { request, read }
     }

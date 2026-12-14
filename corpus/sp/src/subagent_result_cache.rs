@@ -123,19 +123,12 @@ struct Watching {
     tainted: bool,
 }
 
-/// The agent a request asks for a subagent from.
-type Parent<'a> = (
-    Option<&'a ModelChoice>,
-    &'a ReasoningSetting,
-    &'a ToolAccess,
-);
-
 /// The key of `request` from `parent`'s settings, as
 /// `rig_basics::subagents` would settle them, or `None` when it is no task
 /// the cache takes or its tools are refused.
 fn key_of(
     request: &SpawnSubagent,
-    (model, &effort, access): Parent,
+    (model, &effort, access): (Option<&ModelChoice>, &ReasoningSetting, &ToolAccess),
     tools: &Query<&ToolDef>,
     models: &Models,
 ) -> Option<TaskKey> {
@@ -245,7 +238,11 @@ fn reuse(
         ),
     >,
     mut calls: Query<(&mut Decision, Option<&CallOf>), ToolCalls>,
-    (parents, tools, turns): (Query<Parent>, Query<&ToolDef>, Query<&Turn>),
+    (parents, tools, turns): (
+        Query<(Option<&ModelChoice>, &ReasoningSetting, &ToolAccess)>,
+        Query<&ToolDef>,
+        Query<&Turn>,
+    ),
     mut caches: Query<&mut SubagentCache>,
     (models, workspace, switch): (Res<Models>, Res<ProjectWorkspace>, Res<SubcacheSwitch>),
     mut commands: Commands,
@@ -313,16 +310,6 @@ fn watch_spawned(
     });
 }
 
-/// An effect of a watched subagent, settled.
-type Settling<'a> = (
-    &'a ForAgent,
-    Has<ModelRequest>,
-    Has<Incoming>,
-    Has<ToolRequest>,
-    Option<&'a Footprint>,
-    Option<&'a Published>,
-);
-
 /// Adds what each settled effect of a watched subagent read to what it
 /// watches: a model call is counted, a second message taints it, and a
 /// tool call that only read named paths adds the files it read with the
@@ -331,7 +318,14 @@ type Settling<'a> = (
 /// call taints it.
 fn watch_effect(
     settled: On<Add<Settled>>,
-    effects: Query<Settling>,
+    effects: Query<(
+        &ForAgent,
+        Has<ModelRequest>,
+        Has<Incoming>,
+        Has<ToolRequest>,
+        Option<&Footprint>,
+        Option<&Published>,
+    )>,
     mut watched: Query<&mut Watching>,
     workspace: Res<ProjectWorkspace>,
 ) {

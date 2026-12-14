@@ -261,21 +261,19 @@ impl PasteChips {
     }
 }
 
-/// Reads the clipboard's image into a directory: `None` when it holds
-/// none. [`clipboard::read_image`] unless a test gives another.
-pub type ReadImage = dyn Fn(&Launcher, &Path) -> io::Result<Option<PathBuf>> + Send + Sync;
-
 /// The clipboard's images, read on a thread of their own on Ctrl+V.
 #[derive(Resource)]
 pub struct ClipboardImages {
-    read: Arc<ReadImage>,
+    read: Arc<dyn Fn(&Launcher, &Path) -> io::Result<Option<PathBuf>> + Send + Sync>,
     sender: mpsc::Sender<io::Result<Option<PathBuf>>>,
     results: Mutex<mpsc::Receiver<io::Result<Option<PathBuf>>>>,
 }
 
 impl ClipboardImages {
-    /// Images read by `read`.
-    pub fn new(read: Arc<ReadImage>) -> Self {
+    /// `read` saves the clipboard image to a directory, returning `None` if there is none.
+    pub fn new(
+        read: Arc<dyn Fn(&Launcher, &Path) -> io::Result<Option<PathBuf>> + Send + Sync>,
+    ) -> Self {
         let (sender, results) = mpsc::channel();
         Self {
             read,

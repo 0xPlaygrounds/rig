@@ -6,7 +6,7 @@ use rig_agent::agent::{HookAction, MultiTurnStreamItem, RequestPatch, RetryReque
 
 use rig_agent::completion::{Message, PromptError};
 
-use rig_agent::completion::AssistantContent;
+use rig_agent::completion::{AssistantContent, FinishReason};
 
 use rig_agent::completion::ToolDefinition;
 
@@ -512,20 +512,16 @@ pub fn assert_embeddings_nonempty_and_consistent(embeddings: &[Embedding], expec
 // the metadata would not be provider-neutral.
 // ---------------------------------------------------------------------------
 
-/// One turn's termination as a hook sees it: why it stopped, and the effective
-/// output-token cap that attempt ran under.
-pub type ObservedTermination = (Option<rig_agent::completion::FinishReason>, Option<u64>);
-
 /// Records `ModelTurnFinished`'s normalized termination metadata for every
 /// accepted turn, naming no provider and touching no raw response type.
 #[derive(Clone, Debug, Default)]
 pub struct TurnTerminationProbe {
-    observations: std::sync::Arc<std::sync::Mutex<Vec<ObservedTermination>>>,
+    observations: std::sync::Arc<std::sync::Mutex<Vec<(Option<FinishReason>, Option<u64>)>>>,
 }
 
 impl TurnTerminationProbe {
-    /// Return a snapshot of the observed model-turn termination metadata.
-    pub fn observations(&self) -> Vec<ObservedTermination> {
+    /// Return each accepted turn's finish reason and effective output-token cap.
+    pub fn observations(&self) -> Vec<(Option<FinishReason>, Option<u64>)> {
         self.observations.lock().expect("observations").clone()
     }
 
@@ -1706,7 +1702,7 @@ impl rig_core::http_client::HttpMiddleware for WireProbe {
         &'a self,
         _exchange: rig_core::http_client::Exchange<'a>,
         headers: &'a mut rig_core::http_client::HeaderMap,
-    ) -> rig_core::wasm_compat::WasmBoxedFuture<'a, rig_core::http_client::Result<()>> {
+    ) -> rig_core::wasm_compat::WasmBoxedFuture<'a, Result<(), rig_core::http_client::Error>> {
         Box::pin(async move {
             self.header_phases
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1723,7 +1719,7 @@ impl rig_core::http_client::HttpMiddleware for WireProbe {
         _exchange: rig_core::http_client::Exchange<'a>,
         headers: &'a rig_core::http_client::HeaderMap,
         body: bytes::Bytes,
-    ) -> rig_core::wasm_compat::WasmBoxedFuture<'a, rig_core::http_client::Result<bytes::Bytes>>
+    ) -> rig_core::wasm_compat::WasmBoxedFuture<'a, Result<bytes::Bytes, rig_core::http_client::Error>>
     {
         Box::pin(async move {
             self.body_phases
@@ -1744,7 +1740,7 @@ impl rig_core::http_client::HttpMiddleware for WireProbe {
         _exchange: rig_core::http_client::Exchange<'a>,
         status: rig_core::http_client::StatusCode,
         _headers: &'a rig_core::http_client::HeaderMap,
-    ) -> rig_core::wasm_compat::WasmBoxedFuture<'a, rig_core::http_client::Result<()>> {
+    ) -> rig_core::wasm_compat::WasmBoxedFuture<'a, Result<(), rig_core::http_client::Error>> {
         Box::pin(async move {
             self.response_phases
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

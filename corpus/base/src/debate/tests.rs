@@ -1,4 +1,5 @@
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::settings::Settings;
 use rig_harness_test_support::MemoryStore;
 
@@ -7,10 +8,10 @@ use rig_harness_test_support::{app_on, reply, run_until, scripted_models};
 
 #[test]
 fn debaters_answer_each_other_and_the_judges_verdict_reaches_the_agent() {
-    let main = MockCompletionModel::from_stream_turns([reply("unused")]);
-    let pro = MockCompletionModel::from_stream_turns([reply("P1"), reply("P2")]);
-    let con = MockCompletionModel::from_stream_turns([reply("C1"), reply("C2")]);
-    let judge = MockCompletionModel::from_stream_turns([reply("Verdict: P")]);
+    let main = Model::from_stream_turns([reply("unused")]);
+    let pro = Model::from_stream_turns([reply("P1"), reply("P2")]);
+    let con = Model::from_stream_turns([reply("C1"), reply("C2")]);
+    let judge = Model::from_stream_turns([reply("Verdict: P")]);
     let models = scripted_models([
         ("debate-main/m", &main),
         ("debate-pro/m", &pro),
@@ -41,7 +42,7 @@ fn debaters_answer_each_other_and_the_judges_verdict_reaches_the_agent() {
         !world.entity(host).contains::<Debate>() && said(world).contains("Verdict: P")
     });
 
-    let asked = |model: &MockCompletionModel, at: usize| format!("{:?}", model.requests().get(at));
+    let asked = |model: &Model<MockScript, MockRuntime>, at: usize| format!("{:?}", model.requests().get(at));
     assert!(asked(&pro, 1).contains("C1"), "{}", asked(&pro, 1));
     assert!(asked(&con, 1).contains("P1"), "{}", asked(&con, 1));
     let judged = asked(&judge, 0);
@@ -66,7 +67,7 @@ fn hold_turn_calls(calls: Query<Entity, (ReadyToStart, With<TurnCall>)>, mut com
 #[test]
 fn a_plugin_ending_the_hosts_turn_alone_leaves_the_debate_running_and_the_users_stop_ends_it_once()
 {
-    let models = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let models = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let models = scripted_models([
         ("debate-pro/m", &models),
         ("debate-con/m", &models),

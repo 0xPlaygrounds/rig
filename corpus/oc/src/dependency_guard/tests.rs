@@ -2,7 +2,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use rig_basics::coding_tools::{EditTool, ShellTool};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness::rig_tools::process::Launcher;
 use rig_harness_test_support::{
     AnswerAsks, Answers, Ended, MemoryStore, ToolOutputs, app_on, calls, connect, first_agent,
@@ -53,7 +53,7 @@ fn log(dir: &Path) -> String {
 #[test]
 fn new_dependencies_wait_for_the_user_unless_the_policy_decides() {
     let dir = project();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         shell("c1", "cargo add serde_json"),
         edit("c2", "serde = \"1\"\n", "serde = \"1\"\nrand = \"0.8\"\n"),
         edit("c3", "serde = \"1\"", "serde = \"1.0.200\""),

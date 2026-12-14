@@ -1,7 +1,8 @@
 use std::path::Path;
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::harness_protocol::SessionId;
 use serde_json::json;
 
@@ -23,7 +24,7 @@ fn progress(world: &World) -> Option<(&ToolProgress, u32)> {
 
 /// An app whose model asks to run [`COMMAND`] and answers in text after,
 /// run until the command printed 3: its wakes, agent and the command's pid.
-fn running(model: &MockCompletionModel, name: &str) -> (App, Receiver<()>, Entity, u32) {
+fn running(model: &Model<MockScript, MockRuntime>, name: &str) -> (App, Receiver<()>, Entity, u32) {
     let home = scratch_home(name);
     let (mut app, wakes) = app_in(&home, &SessionId::generate());
     app.insert_resource(scripted_models([("test/model", model)]))
@@ -50,8 +51,8 @@ fn running(model: &MockCompletionModel, name: &str) -> (App, Receiver<()>, Entit
     (app, wakes, agent, pid)
 }
 
-fn script(model_says: &str) -> MockCompletionModel {
-    MockCompletionModel::from_stream_turns([
+fn script(model_says: &str) -> Model<MockScript, MockRuntime> {
+    Model::from_stream_turns([
         calls("c1", RUN, json!({ "command": COMMAND })),
         reply(model_says),
     ])

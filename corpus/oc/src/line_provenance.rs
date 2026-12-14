@@ -122,25 +122,18 @@ fn key(root: &Path, path: &Path) -> String {
     parts.join("/")
 }
 
-/// The agents, as a record names them and finds their prompt.
-type Agents<'w, 's> = Query<
-    'w,
-    's,
-    (
-        &'static AgentId,
-        Option<&'static Name>,
-        &'static Conversation,
-        Option<&'static SpawnedBy>,
-        Option<&'static ActiveTurn>,
-    ),
->;
-
 /// Logs what a settled tool call changed, with who made it and why.
 fn call_settled(
     settled: On<Add<Settled>>,
     calls: Query<(&ToolRequest, &Published, &ForAgent, &CallOf)>,
     turns: Query<&Turn>,
-    agents: Agents,
+    agents: Query<(
+        &AgentId,
+        Option<&Name>,
+        &Conversation,
+        Option<&SpawnedBy>,
+        Option<&ActiveTurn>,
+    )>,
     data: Option<Res<PluginData>>,
     root: Res<ProjectRoot>,
     session: Option<Res<SessionPaths>>,
@@ -196,7 +189,13 @@ fn call_settled(
 fn prompt(
     mut agent: Entity,
     mut first: MessageId,
-    agents: &Agents,
+    agents: &Query<(
+        &AgentId,
+        Option<&Name>,
+        &Conversation,
+        Option<&SpawnedBy>,
+        Option<&ActiveTurn>,
+    )>,
     turns: &Query<&Turn>,
 ) -> String {
     for _ in 0..64 {

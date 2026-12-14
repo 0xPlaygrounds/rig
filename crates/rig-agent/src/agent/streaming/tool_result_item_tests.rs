@@ -14,8 +14,9 @@ use tokio::sync::Notify;
 use super::MultiTurnStreamItem;
 use crate::agent::hook::{AgentHook, HookContext};
 use crate::agent::{AgentBuilder, DispatchAction, DispatchEvent, OutcomeAction, OutcomeEvent};
+use rig_core::Model;
 use crate::test_utils::{
-    MockAddTool, MockCompletionModel, MockOperationArgs, MockStreamEvent, MockToolError,
+    MockAddTool, MockRuntime, MockScript, MockOperationArgs, MockStreamEvent, MockToolError,
 };
 use crate::tool::{Tool, ToolContext, ToolOutput, ToolResult};
 
@@ -91,7 +92,7 @@ fixed_tool!(TextTool, "text", String, "[1, 2]".to_string());
 fixed_tool!(ObjectTool, "object", serde_json::Value, json!({"value": 3}));
 
 /// A model whose first turn calls `names` in order, as `call_1`, `call_2`...
-fn calls_model(names: &[&str]) -> MockCompletionModel {
+fn calls_model(names: &[&str]) -> Model<MockScript, MockRuntime> {
     let mut first: Vec<MockStreamEvent> = names
         .iter()
         .enumerate()
@@ -105,7 +106,7 @@ fn calls_model(names: &[&str]) -> MockCompletionModel {
         })
         .collect();
     first.push(MockStreamEvent::final_response_with_total_tokens(4));
-    MockCompletionModel::from_stream_turns([
+    Model::from_stream_turns([
         first,
         vec![
             MockStreamEvent::text("done"),

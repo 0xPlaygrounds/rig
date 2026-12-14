@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness_test_support::{
     Ended, MemoryStore, app_on, calls, connect, first_agent, log_ended, reply, run_until,
     scratch_home,
@@ -62,7 +62,7 @@ fn the_agent_reads_but_cannot_change_the_database() {
     assert!(dir.is_some(), "a scratch project");
     let Some(dir) = dir else { return };
     let query = |id, db, sql| calls(id, "db_query", json!({ "db": db, "sql": sql }));
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("schema", "db_schema", json!({ "db": "dev" })),
         calls(
             "table",

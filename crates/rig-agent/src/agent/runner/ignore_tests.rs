@@ -2,7 +2,8 @@
 //! fresh run and a resumed one.
 
 use futures::StreamExt;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent, MockTurn};
+use rig_core::Model;
+use rig_core::test_utils::{MockStreamEvent, MockTurn};
 use rig_core::wasm_compat::WasmBoxedStream;
 use serde_json::json;
 
@@ -39,7 +40,7 @@ async fn resumed_outputs(
         serde_json::from_str(&saved).map_err(|error| error.to_string())
     };
 
-    let unary = AgentBuilder::new(MockCompletionModel::from_turns([MockTurn::tool_call(
+    let unary = AgentBuilder::new(Model::from_turns([MockTurn::tool_call(
         "call-1",
         "multiply",
         json!({"x": 2, "y": 3}),
@@ -55,7 +56,7 @@ async fn resumed_outputs(
         Err(error) => Err(error),
     };
 
-    let streaming = AgentBuilder::new(MockCompletionModel::from_stream_turns([vec![
+    let streaming = AgentBuilder::new(Model::from_stream_turns([vec![
         MockStreamEvent::tool_call("call-1", "multiply", json!({"x": 2, "y": 3})),
         MockStreamEvent::final_response_with_default_usage(),
     ]]))
@@ -95,7 +96,7 @@ async fn a_call_renamed_after_its_start_keeps_its_streamed_name() {
     use rig_core::message::AssistantContent;
     use rig_core::streaming::{Item, PartKind, StreamEvent};
 
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([
+    let agent = AgentBuilder::new(Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call_name_delta("tool_1", "add"),
             MockStreamEvent::tool_call_arguments_delta("tool_1", "{\"x\":1,"),

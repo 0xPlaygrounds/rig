@@ -2,7 +2,8 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use rig_basics::telemetry::effect_log::{EffectLog, EffectLogPlugin};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::rig_core::tool::ToolOutput;
 use rig_harness_test_support::MemoryStore;
@@ -53,7 +54,7 @@ fn until_ended(app: &mut App, wakes: &Receiver<()>, before: usize) {
 }
 
 /// Each request `model` got, as JSON.
-fn sent(model: &MockCompletionModel) -> Vec<String> {
+fn sent(model: &Model<MockScript, MockRuntime>) -> Vec<String> {
     let requests = model.requests();
     let json = requests.iter().map(serde_json::to_string);
     json.map(Result::unwrap_or_default).collect()
@@ -90,8 +91,8 @@ fn compact_writes_the_template_keeps_the_last_exchanges_and_builds_on_the_last_s
         script.push(reply(&format!("answer {turn}")));
     }
     script.push(reply("answer 7"));
-    let model = MockCompletionModel::from_stream_turns(script);
-    let summarizer = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns(script);
+    let summarizer = Model::from_stream_turns([
         reply(&template("FIRST-SUMMARY")),
         reply(&template("UNUSED-SUMMARY")),
         reply(&template("SECOND-SUMMARY")),
@@ -228,9 +229,9 @@ fn compact_writes_the_template_keeps_the_last_exchanges_and_builds_on_the_last_s
 fn a_summary_without_its_headings_twice_falls_back_and_the_turn_goes_on() {
     let (mut app, wakes) = app_on(&MemoryStore::default());
     let summarizer =
-        MockCompletionModel::from_stream_turns([reply("Just some prose."), reply("More prose.")]);
+        Model::from_stream_turns([reply("Just some prose."), reply("More prose.")]);
     // The fallback is the default summary of the messages the plugin planned.
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply("## Goal\nThe default summary (DEFAULT-SUMMARY)."),
         reply("done"),
     ]);

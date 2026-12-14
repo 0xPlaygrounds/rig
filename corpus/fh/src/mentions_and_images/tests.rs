@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Collected, Ended, app_on, collect, first_agent, log_ended, reply, run_until, scratch_dir,
@@ -28,9 +29,9 @@ fn project(name: &str) -> PathBuf {
 
 /// The scripted models, `test/seeing` and `test/vision` reading images.
 fn models(
-    seeing: &MockCompletionModel,
-    blind: &MockCompletionModel,
-    vision: &MockCompletionModel,
+    seeing: &Model<MockScript, MockRuntime>,
+    blind: &Model<MockScript, MockRuntime>,
+    vision: &Model<MockScript, MockRuntime>,
 ) -> Models {
     let mut models = scripted_models([
         ("test/seeing", seeing),
@@ -120,8 +121,8 @@ fn warned_about_missing(app: &App) -> bool {
 #[test]
 fn mentions_go_with_the_message_as_sent() {
     let root = project("fh-mentions-seeing");
-    let seeing = MockCompletionModel::from_stream_turns([reply("on it")]);
-    let unused = MockCompletionModel::from_stream_turns(Vec::<
+    let seeing = Model::from_stream_turns([reply("on it")]);
+    let unused = Model::from_stream_turns(Vec::<
         Vec<rig_core::test_utils::MockStreamEvent>,
     >::new());
     let store = MemoryStore::default();
@@ -173,9 +174,9 @@ fn mentions_go_with_the_message_as_sent() {
 #[test]
 fn a_model_that_reads_no_images_gets_a_description() {
     let root = project("fh-mentions-blind");
-    let blind = MockCompletionModel::from_stream_turns([reply("on it")]);
-    let vision = MockCompletionModel::from_stream_turns([reply("a red error dialog")]);
-    let unused = MockCompletionModel::from_stream_turns(Vec::<
+    let blind = Model::from_stream_turns([reply("on it")]);
+    let vision = Model::from_stream_turns([reply("a red error dialog")]);
+    let unused = Model::from_stream_turns(Vec::<
         Vec<rig_core::test_utils::MockStreamEvent>,
     >::new());
     let store = MemoryStore::default();

@@ -1,7 +1,8 @@
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::MockStreamEvent;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{Ended, app_on, connect, first_agent, log_ended, reply, run_until};
 use schemars::JsonSchema;
@@ -85,7 +86,7 @@ fn read_calls(messages: &[std::sync::Arc<Message>]) -> Vec<String> {
 fn a_streamed_text_block_runs_as_a_real_tool_call() {
     let store = MemoryStore::default();
     let (mut app, wakes) = start(&store);
-    let model = MockCompletionModel::from_stream_turns([chunked_call(), reply("It says x.")]);
+    let model = Model::from_stream_turns([chunked_call(), reply("It says x.")]);
     // The catalog's DeepSeek model, flagged as calling no tools.
     let connection = connect(&model).map(|mut connection| {
         let mut spec = connection.spec.as_ref().clone();

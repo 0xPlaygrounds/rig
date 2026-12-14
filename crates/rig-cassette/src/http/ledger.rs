@@ -438,12 +438,9 @@ pub fn response_documents(body: &[u8]) -> Vec<Value> {
         .collect()
 }
 
-/// Headers that authorize a cleanup `DELETE` for one provider.
-pub type Credential = Vec<(String, String)>;
-
 /// The credential for `provider` from its usual environment variable, with
 /// the headers its delete endpoints need.
-pub fn credential_from_env(provider: &str) -> Option<Credential> {
+pub fn credential_from_env(provider: &str) -> Option<Vec<(String, String)>> {
     let key = |name: &str| std::env::var(name).ok().filter(|key| !key.is_empty());
     match provider {
         "openai" => {
@@ -514,7 +511,7 @@ pub fn outstanding(path: &Path) -> Vec<CreatedResource> {
 /// provider without one is left for a later pass.
 pub async fn clean_up(
     path: &Path,
-    credential: impl Fn(&str) -> Option<Credential>,
+    credential: impl Fn(&str) -> Option<Vec<(String, String)>>,
 ) -> CleanupReport {
     let client = rig_reqwest::reqwest::Client::builder()
         .no_proxy()

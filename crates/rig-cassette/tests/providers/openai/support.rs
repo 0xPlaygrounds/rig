@@ -664,22 +664,17 @@ pub(super) async fn openai_voice(
     (cassette, config, links)
 }
 
-/// How a call's offer is exchanged while recording: with the real origin's
-/// configuration and a client of its own, outside the cassette.
-pub(super) type Exchange =
-    fn(
-        OpenAIConfig,
-        rig::rig_reqwest::ReqwestClient,
-        String,
-    ) -> futures::future::BoxFuture<'static, Result<rig::live::Answer, rig::ProviderError>>;
-
 /// [`openai_voice`] for a cell that holds a call on a peer connection. A
 /// recording makes the real connection and offers it through `exchange`.
 pub(super) async fn openai_call(
     spec: CassetteSpec,
     rules: LinkRules,
     mode: rig_cassette::http::CassetteMode,
-    exchange: Exchange,
+    exchange: fn(
+        OpenAIConfig,
+        rig::rig_reqwest::ReqwestClient,
+        String,
+    ) -> futures::future::BoxFuture<'static, Result<rig::live::Answer, rig::ProviderError>>,
 ) -> (ProviderCassette, OpenAIConfig, Links) {
     let path = crate::cassettes::cassette_path("openai", spec.scenario());
     let (via, origin) = (
@@ -702,7 +697,11 @@ pub(super) async fn openai_call(
 pub(super) async fn with_openai_call_cassette<F, Fut>(
     spec: impl Into<CassetteSpec>,
     rules: LinkRules,
-    exchange: Exchange,
+    exchange: fn(
+        OpenAIConfig,
+        rig::rig_reqwest::ReqwestClient,
+        String,
+    ) -> futures::future::BoxFuture<'static, Result<rig::live::Answer, rig::ProviderError>>,
     test_body: F,
 ) where
     F: FnOnce(OpenAIConfig, Links) -> Fut,

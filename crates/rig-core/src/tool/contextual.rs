@@ -140,11 +140,20 @@ where
 /// Reports whether a tool's owner still serves it. Registries check lazily on
 /// reads or reconciliation; calls before retirement may fail with a transport
 /// error rather than `HandlerUnavailable`.
-#[cfg(not(target_family = "wasm"))]
-pub type LivenessFn = Arc<dyn Fn() -> bool + Send + Sync>;
-/// A liveness probe (browser wasm: no `Send + Sync`, no threads).
-#[cfg(target_family = "wasm")]
-pub type LivenessFn = Arc<dyn Fn() -> bool>;
+#[derive(Clone, Default)]
+pub struct ToolLiveness {
+    #[cfg(not(target_family = "wasm"))]
+    probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    #[cfg(target_family = "wasm")]
+    probe: Option<Arc<dyn Fn() -> bool>>,
+}
+
+impl ToolLiveness {
+    /// A tool without a probe is always live.
+    pub fn is_live(&self) -> bool {
+        self.probe.as_ref().is_none_or(|probe| probe())
+    }
+}
 
 /// A tool defined at runtime: its definition and a callback over JSON
 /// arguments. It is its own handler ([`Serve`](crate::serve::Serve)), keyed
@@ -169,7 +178,7 @@ pub struct DynamicTool {
             serde_json::Value,
         ) -> WasmBoxedFuture<'a, Result<ToolOutput, ToolExecutionError>>,
     >,
-    liveness: Option<LivenessFn>,
+    liveness: ToolLiveness,
 }
 
 impl DynamicTool {
@@ -215,7 +224,7 @@ impl DynamicTool {
         Self {
             definition: ToolDefinition::new(name, description, parameters),
             callback: Arc::new(callback),
-            liveness: None,
+            liveness: ToolLiveness::default(),
         }
     }
 
@@ -237,7 +246,7 @@ impl DynamicTool {
     where
         F: Fn() -> bool + WasmCompatSend + WasmCompatSync + 'static,
     {
-        self.liveness = Some(Arc::new(is_live));
+        self.liveness.probe = Some(Arc::new(is_live));
         self
     }
 
@@ -252,8 +261,8 @@ impl DynamicTool {
     }
 
     /// Consumes the tool into its definition, its erased handler, and its
-    /// optional liveness probe.
-    pub fn into_parts(self) -> (ToolDefinition, ErasedHandler, Option<LivenessFn>) {
+    /// liveness policy.
+    pub fn into_parts(self) -> (ToolDefinition, ErasedHandler, ToolLiveness) {
         let Self {
             definition,
             callback,
@@ -262,7 +271,7 @@ impl DynamicTool {
         let handler = ErasedHandler::new(Self {
             definition: definition.clone(),
             callback,
-            liveness: None,
+            liveness: ToolLiveness::default(),
         });
         (definition, handler, liveness)
     }
@@ -333,7 +342,7 @@ impl DynamicTool {
 
     /// Whether the tool's owner still serves it (`true` without a probe).
     pub fn is_live(&self) -> bool {
-        self.liveness.as_ref().is_none_or(|probe| probe())
+        self.liveness.is_live()
     }
 }
 

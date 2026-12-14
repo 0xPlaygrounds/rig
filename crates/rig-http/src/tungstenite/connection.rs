@@ -1,7 +1,7 @@
 //! The two halves of an accepted socket. The caller polls both itself, each
 //! poll in the runtime context of [`crate::runtime`].
 
-use crate::http_client::{Error, Result};
+use crate::http_client::Error;
 use crate::ws_client::{CloseFrame, Frame};
 use futures::{Sink, Stream};
 use std::pin::Pin;
@@ -15,12 +15,10 @@ use tokio_tungstenite::{
     tungstenite::{self, Message},
 };
 
-pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
 /// One socket behind both halves. Dropping the last half drops the
 /// transport; a poll that was cancelled leaves unread frames in the socket.
 struct Shared {
-    socket: Mutex<Socket>,
+    socket: Mutex<WebSocketStream<MaybeTlsStream<TcpStream>>>,
     handle: Handle,
     writers: Arc<Writers>,
     /// Pre-built waker for `writers`, reused across write polls so no `Arc`
@@ -50,7 +48,7 @@ impl Wake for Writers {
 impl Shared {
     /// One poll of the socket, in the runtime's context. The lock is held
     /// for that poll only, so a poisoned one guards nothing half-done.
-    fn poll<T>(&self, poll: impl FnOnce(Pin<&mut Socket>) -> T) -> T {
+    fn poll<T>(&self, poll: impl FnOnce(Pin<&mut WebSocketStream<MaybeTlsStream<TcpStream>>>) -> T) -> T {
         let _entered = self.handle.enter();
         let mut socket = self.socket.lock().unwrap_or_else(PoisonError::into_inner);
         poll(Pin::new(&mut socket))
@@ -78,7 +76,7 @@ impl Shared {
         &self,
         me: usize,
         cx: &mut Context<'_>,
-        poll: impl FnOnce(Pin<&mut Socket>, &mut Context<'_>) -> Poll<T>,
+        poll: impl FnOnce(Pin<&mut WebSocketStream<MaybeTlsStream<TcpStream>>>, &mut Context<'_>) -> Poll<T>,
     ) -> Poll<T> {
         let both = self.register(me, cx);
         let polled = self.poll(|socket| poll(socket, &mut Context::from_waker(both)));
@@ -104,7 +102,7 @@ pub(crate) struct Down {
 }
 
 /// `socket` as its two halves, polled in the context of `handle`.
-pub(crate) fn split(socket: Socket, handle: Handle) -> (Up, Down) {
+pub(crate) fn split(socket: WebSocketStream<MaybeTlsStream<TcpStream>>, handle: Handle) -> (Up, Down) {
     let socket = Mutex::new(socket);
     let writers: Arc<Writers> = Arc::default();
     let write_waker = Waker::from(writers.clone());
@@ -121,30 +119,30 @@ pub(crate) fn split(socket: Socket, handle: Handle) -> (Up, Down) {
 impl Sink<Frame> for Up {
     type Error = Error;
 
-    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         let ready = self.0.write(0, cx, |socket, cx| socket.poll_ready(cx));
         ready.map_err(super::from_tungstenite)
     }
 
-    fn start_send(self: Pin<&mut Self>, frame: Frame) -> Result<()> {
+    fn start_send(self: Pin<&mut Self>, frame: Frame) -> Result<(), Error> {
         let sent = self.0.poll(|socket| socket.start_send(into_message(frame)));
         sent.map_err(super::from_tungstenite)
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         let flushed = self.0.write(0, cx, |socket, cx| socket.poll_flush(cx));
         flushed.map_err(super::from_tungstenite)
     }
 
-    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         self.poll_flush(cx)
     }
 }
 
 impl Stream for Down {
-    type Item = Result<Frame>;
+    type Item = Result<Frame, Error>;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame>>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame, Error>>> {
         let this = self.get_mut();
         while this.closed.is_none() {
             let next = this.shared.poll(|socket| socket.poll_next(cx));

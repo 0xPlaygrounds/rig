@@ -13,7 +13,7 @@ macro_rules! history_survival_case {
         async fn $name() {
             const SCENARIO: &str = $scenario;
             let cell: $crate::history_survival::driver::Cell = $cell;
-            let observed: $crate::history_survival::driver::Observed = Default::default();
+            let observed = ::std::sync::Arc::new(::std::sync::Mutex::new(None));
             let capture = ::std::sync::Arc::clone(&observed);
             $wrapper(SCENARIO, |client| async move {
                 let observation =
@@ -34,7 +34,7 @@ macro_rules! history_survival_case {
         async fn $name() {
             const SCENARIO: &str = $scenario;
             let cell: $crate::history_survival::driver::Cell = $cell;
-            let observed: $crate::history_survival::driver::Observed = Default::default();
+            let observed = ::std::sync::Arc::new(::std::sync::Mutex::new(None));
             let capture = ::std::sync::Arc::clone(&observed);
             $wrapper(SCENARIO, |client| async move {
                 let observation =

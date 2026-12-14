@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness::watch::WatchPlugin;
 use rig_harness_test_support::MemoryStore;
 use serde_json::json;
@@ -44,7 +44,7 @@ fn a_skill_is_listed_loaded_once_per_turn_and_watched() {
     let home = scratch_home("corpus-skills");
     let root = home.root().to_path_buf();
     assert!(project(&root).is_some(), "the project is written");
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("1", LOAD_SKILL, json!({ "name": "release" })),
         calls("2", LOAD_SKILL, json!({ "name": "release" })),
         reply("done"),

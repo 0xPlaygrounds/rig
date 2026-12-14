@@ -8,7 +8,8 @@ use crate::catalog::Pricing;
 use crate::completion::CompletionRequest;
 use crate::effect::{Answered, EffectKind};
 use crate::serve::serve_inline;
-use crate::test_utils::{MockCompletionModel, RecordingHttpClient};
+use crate::Model;
+use crate::test_utils::RecordingHttpClient;
 
 /// A sign-in that serves nothing but names a plan for every model.
 struct Plan;
@@ -60,7 +61,7 @@ async fn a_declared_vendor_is_reached_through_its_provider_and_listed_first() {
 
     // A provider that sends no HTTP ignores the transport.
     connector.provide(corp, |spec: &ModelSpec, _: &Catalog, _: &Transport| {
-        Ok(adapted(spec, MockCompletionModel::text("from corp").into()))
+        Ok(adapted(spec, Model::text("from corp").into()))
     });
     assert!(connector.is_provided(corp));
     let (spec, handler) = connector
@@ -196,7 +197,7 @@ fn status_says_why_a_model_cannot_serve_an_agent() {
                 tried: vec![Cow::Owned(format!("{}_KEY", "CORP"))],
             }),
             "down" => Err(ConnectError::Provider("the gateway is down".to_owned())),
-            _ => Ok(adapted(spec, MockCompletionModel::text("ok").into())),
+            _ => Ok(adapted(spec, Model::text("ok").into())),
         },
     );
     let model = |id: &str| ModelSpec::new(corp, id).with_tools(true);
@@ -224,7 +225,7 @@ impl crate::http_client::HttpMiddleware for Served {
         &'a self,
         exchange: crate::http_client::Exchange<'a>,
         _headers: &'a mut crate::http_client::HeaderMap,
-    ) -> crate::wasm_compat::WasmBoxedFuture<'a, crate::http_client::Result<()>> {
+    ) -> crate::wasm_compat::WasmBoxedFuture<'a, Result<(), crate::http_client::Error>> {
         if let Ok(mut seen) = self.0.lock() {
             seen.push(exchange.extensions.get().cloned());
         }
@@ -296,7 +297,7 @@ impl SignIn for AccountOffers {
         Some(if spec.id == "unlisted" {
             Err(ConnectError::Provider("not offered".to_owned()))
         } else {
-            Ok(adapted(spec, MockCompletionModel::text("ok").into()))
+            Ok(adapted(spec, Model::text("ok").into()))
         })
     }
 
@@ -359,7 +360,7 @@ fn a_sign_in_reports_each_models_offer_and_only_offered_models_are_reachable() {
     );
 
     connector.provide(vendor, |spec: &ModelSpec, _: &Catalog, _: &Transport| {
-        Ok(adapted(spec, MockCompletionModel::text("direct").into()))
+        Ok(adapted(spec, Model::text("direct").into()))
     });
     assert_eq!(connector.reachable().len(), 3);
 }
@@ -381,7 +382,7 @@ fn a_registered_providers_models_are_checked_one_by_one() {
         vendor,
         |spec: &ModelSpec, _: &Catalog, _: &Transport| match spec.id.ends_with("down") {
             true => Err(ConnectError::Provider("its server is down".to_owned())),
-            false => Ok(adapted(spec, MockCompletionModel::text("ok").into())),
+            false => Ok(adapted(spec, Model::text("ok").into())),
         },
     );
     let reachable: Vec<String> = connector

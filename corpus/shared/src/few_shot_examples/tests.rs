@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::watch::WatchPlugin;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
@@ -42,7 +43,7 @@ fn say(app: &mut App, wakes: &Receiver<()>, agent: Entity, text: &str, turns: us
 
 /// The messages of request `index` to `model` but the system prompt,
 /// wherever the model's adapter keeps that.
-fn sent_messages(model: &MockCompletionModel, index: usize) -> Vec<Message> {
+fn sent_messages(model: &Model<MockScript, MockRuntime>, index: usize) -> Vec<Message> {
     let requests = model.requests();
     let history = requests
         .get(index)
@@ -78,7 +79,7 @@ fn a_fitting_example_goes_first_in_the_request_and_nowhere_else() {
     run_until(&mut app, &wakes, |world| {
         !world.resource::<Collected<FileChanges>>().0.is_empty()
     });
-    let model = MockCompletionModel::from_stream_turns([reply("Committed."), reply("Hi.")]);
+    let model = Model::from_stream_turns([reply("Committed."), reply("Hi.")]);
     let world = app.world_mut();
     let (agent, connection) = (first_agent(world), connect(&model));
     assert!(

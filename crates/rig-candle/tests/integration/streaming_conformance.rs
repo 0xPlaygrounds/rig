@@ -20,11 +20,9 @@ use rig_core::test_utils::streaming_conformance::{
     ProviderWireFixture, WireDriver, event_frame, fixtures::drain,
 };
 
-type CandleEvent = GenerationEvent;
-
 /// Replays scripted generation events as the local generator sends them.
 #[derive(Clone)]
-struct Scripted(std::sync::Arc<std::sync::Mutex<Vec<Result<CandleEvent, ProviderError>>>>);
+struct Scripted(std::sync::Arc<std::sync::Mutex<Vec<Result<GenerationEvent, ProviderError>>>>);
 
 impl Transport<Generation> for Scripted {
     fn send(
@@ -49,11 +47,11 @@ impl Transport<Generation> for Scripted {
 fn driver() -> WireDriver {
     WireDriver::new("candle", |chunks| {
         Box::pin(async move {
-            let events: Vec<Result<CandleEvent, ProviderError>> = chunks
+            let events: Vec<Result<GenerationEvent, ProviderError>> = chunks
                 .into_iter()
                 .map(|chunk| match chunk {
                     Ok(frame) => frame
-                        .downcast_event::<CandleEvent>()
+                        .downcast_event::<GenerationEvent>()
                         .cloned()
                         .ok_or_else(|| {
                             ProviderError::Provider(
@@ -96,11 +94,11 @@ fn terminal_response() -> CandleCompletionResponse {
 fn fixture() -> ProviderWireFixture {
     ProviderWireFixture {
         driver: driver(),
-        text_frames: vec![event_frame::<CandleEvent>(GenerationEvent::Text(
+        text_frames: vec![event_frame::<GenerationEvent>(GenerationEvent::Text(
             "hi".to_string(),
         ))],
         expected_texts: vec!["hi"],
-        tool_call_frames: vec![event_frame::<CandleEvent>(GenerationEvent::ToolCall(
+        tool_call_frames: vec![event_frame::<GenerationEvent>(GenerationEvent::ToolCall(
             ToolCall::new(
                 CallId::from_wire("call_1"),
                 ToolFunction::new(
@@ -113,7 +111,7 @@ fn fixture() -> ProviderWireFixture {
         // Local generation delivers tool calls whole after the buffered turn
         // is parsed; arguments never stream.
         partial_tool_call_frames: None,
-        terminal_frames: vec![event_frame::<CandleEvent>(GenerationEvent::Final(
+        terminal_frames: vec![event_frame::<GenerationEvent>(GenerationEvent::Final(
             terminal_response(),
         ))],
         // prompt 10 + generated 5.

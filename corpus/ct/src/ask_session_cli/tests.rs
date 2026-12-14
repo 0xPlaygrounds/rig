@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use rig_basics::telemetry::usage::UsagePlugin;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::harness_protocol::{Invocation, SessionDir};
 use rig_harness_test_support::{
     Ended, app_in, calls, first_agent, log_ended, reply, run_until, scratch_home, scripted_models,
@@ -32,7 +33,7 @@ fn fixture(home: &Home) -> (App, SessionDir) {
     let Ok((id, dir)) = home.new_session() else {
         return (App::new(), SessionDir::at(home.sessions()));
     };
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply("Read the readme."),
         reply("Looked at the tests."),
         reply("Found the slow test."),
@@ -74,7 +75,7 @@ fn fixture(home: &Home) -> (App, SessionDir) {
 }
 
 /// What `rig ask-session` with `args` did in `home`, its model scripted.
-fn ask(home: &Home, args: &[&str], model: &MockCompletionModel) -> AskRun {
+fn ask(home: &Home, args: &[&str], model: &Model<MockScript, MockRuntime>) -> AskRun {
     let Ok((id, _)) = home.new_session() else {
         return AskRun::default();
     };
@@ -120,8 +121,8 @@ fn files(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, Option<SystemTime>)> {
     files
 }
 
-fn asker() -> MockCompletionModel {
-    MockCompletionModel::from_stream_turns([
+fn asker() -> Model<MockScript, MockRuntime> {
+    Model::from_stream_turns([
         calls("s1", SEARCH, json!({ "query": "fixed timeout" })),
         reply(ANSWER),
     ])

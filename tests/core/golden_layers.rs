@@ -14,7 +14,8 @@ use rig::completion::PromptError;
 use rig::effect::EffectFamily;
 use rig::handlers::Handlers;
 use rig::serve::ErasedHandler;
-use rig::test_utils::{MockCompletionModel, MockStreamEvent, MockTurn};
+use rig::Model;
+use rig::test_utils::{MockRuntime, MockScript, MockStreamEvent, MockTurn};
 use rig_cassette::effect_log::EffectLog;
 use serde_json::json;
 
@@ -28,8 +29,8 @@ const TOOLS_PREAMBLE: &str = "You are a calculator here to help the user perform
 const BASIC_PREAMBLE: &str = "You are a concise assistant. Answer directly.";
 const ADD_PROMPT: &str = "Use the add tool to add 17 and 25, then reply with just the number.";
 
-fn calls_add_then_answers() -> MockCompletionModel {
-    MockCompletionModel::from_turns([
+fn calls_add_then_answers() -> Model<MockScript, MockRuntime> {
+    Model::from_turns([
         MockTurn::tool_call("call-1", "add", json!({"x": 17, "y": 25})),
         MockTurn::text("42"),
     ])
@@ -162,7 +163,7 @@ async fn replace_streamed_cancelled_effect_log_is_the_golden_fixture() {
     // answer with a cancel in `after`: the events were delivered, the
     // record holds the real answer and its events, and the run ends
     // cancelled.
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::text("stre"),
         MockStreamEvent::text("amed"),
         MockStreamEvent::final_response_with_total_tokens(2),

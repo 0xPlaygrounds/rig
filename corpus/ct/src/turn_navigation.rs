@@ -226,14 +226,18 @@ fn keep_drawn(
     }
 }
 
-/// The main pane and what it drew.
-type MainDrawn<'w, 's> = Query<'w, 's, (Entity, &'static DrawnTranscript), With<MainPane>>;
-
 /// The observer of a navigation key: scrolls the main pane, showing the
 /// agent shown, as `to` says, from the rows the last frame drew.
 fn jump(
     to: Jump,
-) -> impl FnMut(On<KeyPressed>, MainDrawn, Query<&Conversation>, Commands) + Send + Sync + 'static {
+) -> impl FnMut(
+    On<KeyPressed>,
+    Query<(Entity, &DrawnTranscript), With<MainPane>>,
+    Query<&Conversation>,
+    Commands,
+) + Send
++ Sync
++ 'static {
     move |pressed, panes, conversations, mut commands| {
         let (Some(agent), false, Ok((pane, drawn))) =
             (pressed.agent, pressed.released, panes.single())

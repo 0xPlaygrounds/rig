@@ -63,14 +63,12 @@ impl Machine for Relay {
     }
 }
 
-type Sent = Arc<Mutex<Vec<Frame>>>;
-
 /// What the machine is told of the handshake: its status and a header.
 const OPENED: &str = r#"Some(101) Some("req_1")"#;
 
 /// A socket that reads `frames`, then ends or stays open, and records what it is sent.
-fn socket(frames: Vec<Result<Frame, Error>>, ends: bool) -> (LinkSession<Relay>, Sent) {
-    let sent = Sent::default();
+fn socket(frames: Vec<Result<Frame, Error>>, ends: bool) -> (LinkSession<Relay>, Arc<Mutex<Vec<Frame>>>) {
+    let sent = Arc::new(Mutex::new(Vec::new()));
     let sink = futures::sink::unfold(sent.clone(), |sent, frame| async move {
         sent.lock().expect("lock").push(frame);
         Ok(sent)
@@ -91,7 +89,7 @@ fn socket(frames: Vec<Result<Frame, Error>>, ends: bool) -> (LinkSession<Relay>,
     (LinkSession::from_opened(Relay, opened(socket)), sent)
 }
 
-fn closes(sent: &Sent) -> Vec<Frame> {
+fn closes(sent: &Mutex<Vec<Frame>>) -> Vec<Frame> {
     let sent = sent.lock().expect("lock");
     let closes = sent.iter().filter(|frame| matches!(frame, Frame::Close(_)));
     closes.cloned().collect()

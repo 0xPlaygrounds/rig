@@ -374,7 +374,12 @@ mod option_matrix {
     };
     use super::no_silent_drop::{cohere, deepseek};
 
-    type Encode = Box<dyn Fn(CompletionRequest) -> Result<Value, ProviderError>>;
+    /// A wire, its request encoder and the expected cells for the options under test.
+    struct Row<T>(
+        &'static str,
+        Box<dyn Fn(CompletionRequest) -> Result<Value, ProviderError>>,
+        T,
+    );
 
     /// What one cell of the option mapping table says the wire does.
     enum Cell {
@@ -414,9 +419,9 @@ mod option_matrix {
     /// One row per wire, one cell per field of `one_field_each`, read from
     /// the option mapping table for the model each wire uses. The request has no tools and
     /// no preamble.
-    fn cells() -> Vec<(&'static str, Encode, [Cell; 8])> {
-        let mut rows: Vec<(&'static str, Encode, [Cell; 8])> = vec![
-            (
+    fn cells() -> Vec<Row<[Cell; 8]>> {
+        let mut rows = vec![
+            Row(
                 // 6.1, class A3 (`claude-opus-4-8`).
                 "anthropic",
                 Box::new(|r| encode(&anthropic(), r)),
@@ -433,7 +438,7 @@ mod option_matrix {
                     Merge(json!({"stop_sequences": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 // 6.3, `gpt-5.5`: 24 h cache only; `top_p` depends on an
                 // effective effort that is unverified, so it is refused.
                 "openai",
@@ -451,7 +456,7 @@ mod option_matrix {
                     Refuse,
                 ],
             ),
-            (
+            Row(
                 // 6.4 GC, `gemini-3-flash-preview`.
                 "gcp.gemini",
                 Box::new(|r| encode(&gemini(), r)),
@@ -468,7 +473,7 @@ mod option_matrix {
                     Merge(json!({"generationConfig": {"stopSequences": ["END"]}})),
                 ],
             ),
-            (
+            Row(
                 // 6.5, Claude Sonnet 5 (class A4).
                 "aws_bedrock",
                 Box::new(bedrock),
@@ -488,7 +493,7 @@ mod option_matrix {
                     Merge(json!({"inferenceConfig": {"stopSequences": ["END"]}})),
                 ],
             ),
-            (
+            Row(
                 // 6.2, an Anthropic upstream.
                 "openrouter",
                 Box::new(|r| encode(&openrouter(), r)),
@@ -503,7 +508,7 @@ mod option_matrix {
                     Merge(json!({"stop": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 // 6.2, the Compatibility route; Command A does not think.
                 "cohere",
                 Box::new(|r| encode(&cohere(), r)),
@@ -518,7 +523,7 @@ mod option_matrix {
                     Merge(json!({"stop": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 // 6.2.
                 "deepseek",
                 Box::new(|r| encode(&deepseek(), r)),
@@ -541,11 +546,17 @@ mod option_matrix {
         rows
     }
 
-    fn chat(dialect: &'static Dialect, model: &'static str) -> Encode {
+    fn chat(
+        dialect: &'static Dialect,
+        model: &'static str,
+    ) -> Box<dyn Fn(CompletionRequest) -> Result<Value, ProviderError>> {
         Box::new(move |r| encode(&Chat::new(OpenAIConfig::with_key(dialect, KEY), model), r))
     }
 
-    fn responses(dialect: &'static Dialect, model: &'static str) -> Encode {
+    fn responses(
+        dialect: &'static Dialect,
+        model: &'static str,
+    ) -> Box<dyn Fn(CompletionRequest) -> Result<Value, ProviderError>> {
         Box::new(move |r| {
             encode(
                 &Responses::new(OpenAIConfig::with_key(dialect, KEY), model),
@@ -554,7 +565,10 @@ mod option_matrix {
         })
     }
 
-    fn messages(dialect: &'static anthropic::Dialect, model: &'static str) -> Encode {
+    fn messages(
+        dialect: &'static anthropic::Dialect,
+        model: &'static str,
+    ) -> Box<dyn Fn(CompletionRequest) -> Result<Value, ProviderError>> {
         Box::new(move |r| {
             let wire = AnthropicModels::new(
                 anthropic::AnthropicConfig::with_key(dialect, KEY),
@@ -574,7 +588,7 @@ mod option_matrix {
     }
 
     /// 6.2: the Chat Completions dialects the rows above leave out.
-    fn chat_dialects() -> Vec<(&'static str, Encode, [Cell; 8])> {
+    fn chat_dialects() -> Vec<Row<[Cell; 8]>> {
         let openai_like = |reasoning: Cell, cache: Cell, tier: Cell, verbosity: Cell| {
             [
                 reasoning,
@@ -588,7 +602,7 @@ mod option_matrix {
             ]
         };
         vec![
-            (
+            Row(
                 // GPT-5.2 samples at its default effort `none`; a reasoning
                 // model takes no `stop`.
                 "openai",
@@ -604,7 +618,7 @@ mod option_matrix {
                     Refuse,
                 ],
             ),
-            (
+            Row(
                 // `gpt-5-mini` never samples.
                 "openai",
                 chat(&OPENAI, "gpt-5-mini"),
@@ -619,7 +633,7 @@ mod option_matrix {
                     Refuse,
                 ],
             ),
-            (
+            Row(
                 // A model that does not reason takes `stop`, and only
                 // `medium` verbosity.
                 "openai",
@@ -635,13 +649,13 @@ mod option_matrix {
                     Merge(json!({"stop": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 // rig's default `api-version` predates the newer fields.
                 "azure.openai",
                 chat(&AZURE, "prod-deployment"),
                 openai_like(Refuse, Refuse, Refuse, Refuse),
             ),
-            (
+            Row(
                 "groq",
                 chat(&GROQ, "qwen/qwen3.8-27b"),
                 openai_like(
@@ -651,7 +665,7 @@ mod option_matrix {
                     Refuse,
                 ),
             ),
-            (
+            Row(
                 "mistral",
                 chat(&MISTRAL, "mistral-medium-latest"),
                 [
@@ -665,7 +679,7 @@ mod option_matrix {
                     Merge(json!({"stop": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 "xai",
                 chat(&rig::providers::xai::DIALECT, "grok-4.7"),
                 [
@@ -679,7 +693,7 @@ mod option_matrix {
                     Refuse,
                 ],
             ),
-            (
+            Row(
                 "together",
                 chat(&TOGETHER, "deepseek-ai/DeepSeek-R1"),
                 [
@@ -693,7 +707,7 @@ mod option_matrix {
                     Merge(json!({"stop": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 "venice",
                 chat(&VENICE, "venice-uncensored"),
                 openai_like(
@@ -703,7 +717,7 @@ mod option_matrix {
                     Refuse,
                 ),
             ),
-            (
+            Row(
                 "moonshot",
                 chat(&MOONSHOT, "kimi-k3"),
                 [
@@ -717,7 +731,7 @@ mod option_matrix {
                     Merge(json!({"stop": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 "zai",
                 chat(&ZAI, "glm-5.2"),
                 [
@@ -731,7 +745,7 @@ mod option_matrix {
                     Merge(json!({"stop": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 "llamacpp",
                 chat(&LLAMACPP, "qwen3"),
                 openai_like(
@@ -741,7 +755,7 @@ mod option_matrix {
                     Refuse,
                 ),
             ),
-            (
+            Row(
                 "ollama",
                 chat(&OLLAMA, "qwen3:4b"),
                 [
@@ -755,7 +769,7 @@ mod option_matrix {
                     Merge(json!({"stop": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 "perplexity",
                 chat(&PERPLEXITY, "sonar-deep-research"),
                 [
@@ -769,7 +783,7 @@ mod option_matrix {
                     Merge(json!({"stop": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 // MiniMax M2 thinks always and takes no level.
                 "minimax",
                 chat(&MINIMAX, "MiniMax-M2.7"),
@@ -784,7 +798,7 @@ mod option_matrix {
                     Merge(json!({"stop": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 // MiMo fixes `top_p` while it thinks, which it does unless
                 // the request turns thinking off.
                 "xiaomimimo",
@@ -800,39 +814,39 @@ mod option_matrix {
                     Merge(json!({"stop": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 "copilot",
                 chat(&rig::providers::copilot::wire::DIALECT, "gpt-4.1"),
                 refused(),
             ),
-            (
+            Row(
                 "huggingface",
                 chat(&HUGGINGFACE, "meta-llama/Llama-3.3-70B-Instruct"),
                 refused(),
             ),
-            (
+            Row(
                 "hyperbolic",
                 chat(&HYPERBOLIC, "meta-llama/Llama-3.3-70B-Instruct"),
                 refused(),
             ),
-            (
+            Row(
                 "doubleword",
                 chat(&DOUBLEWORD, "Qwen/Qwen3-235B-A22B"),
                 refused(),
             ),
-            ("mira", chat(&MIRA, "claude-3.5-sonnet"), refused()),
+            Row("mira", chat(&MIRA, "claude-3.5-sonnet"), refused()),
         ]
     }
 
     /// 6.3: the Responses dialects the rows above leave out.
-    fn responses_dialects() -> Vec<(&'static str, Encode, [Cell; 8])> {
+    fn responses_dialects() -> Vec<Row<[Cell; 8]>> {
         let reasoning = || {
             Merge(
                 json!({"reasoning": {"effort": "high"}, "include": ["reasoning.encrypted_content"]}),
             )
         };
         vec![
-            (
+            Row(
                 "xai",
                 responses(&rig::providers::xai::DIALECT, "grok-4.7"),
                 [
@@ -846,7 +860,7 @@ mod option_matrix {
                     Refuse,
                 ],
             ),
-            (
+            Row(
                 "openrouter",
                 responses(&OPENROUTER, "anthropic/claude-sonnet-4.5"),
                 [
@@ -860,7 +874,7 @@ mod option_matrix {
                     Refuse,
                 ],
             ),
-            (
+            Row(
                 // The backend gets the ciphertext asked for on every request.
                 "chatgpt",
                 responses(&chatgpt::DIALECT, super::GPT_5_4),
@@ -875,7 +889,7 @@ mod option_matrix {
                     Refuse,
                 ],
             ),
-            (
+            Row(
                 "copilot",
                 responses(&rig::providers::copilot::wire::DIALECT, "gpt-5.3-codex"),
                 [
@@ -894,14 +908,14 @@ mod option_matrix {
     }
 
     /// 6.1: the Messages-format dialects.
-    fn messages_dialects() -> Vec<(&'static str, Encode, [Cell; 8])> {
+    fn messages_dialects() -> Vec<Row<[Cell; 8]>> {
         vec![
-            (
+            Row(
                 "zai",
                 messages(&anthropic::wire::ZAI, "glm-5"),
                 [Refuse, Omit, Refuse, Refuse, Refuse, Refuse, Refuse, Refuse],
             ),
-            (
+            Row(
                 // A short cache places a block marker on the last message.
                 "minimax",
                 messages(&anthropic::wire::MINIMAX, "MiniMax-M2.7"),
@@ -920,12 +934,12 @@ mod option_matrix {
                     Refuse,
                 ],
             ),
-            (
+            Row(
                 "moonshot",
                 messages(&anthropic::wire::MOONSHOT, "kimi-k3"),
                 [Refuse, Omit, Refuse, Refuse, Refuse, Refuse, Refuse, Refuse],
             ),
-            (
+            Row(
                 "xiaomimimo",
                 messages(&anthropic::wire::XIAOMIMIMO, "mimo-v2.5"),
                 [
@@ -944,9 +958,9 @@ mod option_matrix {
 
     /// 6.4 and 6.5: Interactions, a resumed interaction, Cohere's native API
     /// and Ollama's `/api/chat`.
-    fn other_wires() -> Vec<(&'static str, Encode, [Cell; 8])> {
+    fn other_wires() -> Vec<Row<[Cell; 8]>> {
         vec![
-            (
+            Row(
                 "gcp.gemini",
                 Box::new(|r| {
                     encode(
@@ -965,7 +979,7 @@ mod option_matrix {
                     Merge(json!({"generation_config": {"stop_sequences": ["END"]}})),
                 ],
             ),
-            (
+            Row(
                 // A resumed interaction sends no body; its baseline is `null`.
                 "gcp.gemini",
                 Box::new(|r| {
@@ -980,7 +994,7 @@ mod option_matrix {
                 }),
                 refused(),
             ),
-            (
+            Row(
                 "cohere",
                 Box::new(|r| {
                     encode(
@@ -1003,7 +1017,7 @@ mod option_matrix {
                     Merge(json!({"stop_sequences": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 "cohere",
                 Box::new(|r| {
                     encode(
@@ -1025,7 +1039,7 @@ mod option_matrix {
                     Merge(json!({"stop_sequences": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 "ollama",
                 Box::new(|r| {
                     encode(
@@ -1074,7 +1088,7 @@ mod option_matrix {
 
     #[test]
     fn every_option_alone_gives_its_section_6_cell() {
-        for (wire, encode, row) in cells() {
+        for Row(wire, encode, row) in cells() {
             let baseline = encode(request(GenerationOptions::default()))
                 .unwrap_or_else(|error| panic!("{wire}: the baseline encodes: {error}"));
             for ((field, options), cell) in one_field_each().into_iter().zip(row) {
@@ -1114,35 +1128,35 @@ mod option_matrix {
     #[test]
     fn a_cache_key_is_sent_where_the_provider_routes_by_one() {
         let routed = || Merge(json!({"prompt_cache_key": "agent-1"}));
-        let rows: Vec<(&str, Encode, Cell)> = vec![
-            (
+        let rows = vec![
+            Row(
                 "openai",
                 Box::new(|r| encode(&openai_responses(), r)),
                 routed(),
             ),
-            ("openai chat", chat(&OPENAI, "gpt-5.2"), routed()),
-            ("mistral", chat(&MISTRAL, "mistral-medium-latest"), routed()),
-            (
+            Row("openai chat", chat(&OPENAI, "gpt-5.2"), routed()),
+            Row("mistral", chat(&MISTRAL, "mistral-medium-latest"), routed()),
+            Row(
                 "xai",
                 chat(&rig::providers::xai::DIALECT, "grok-4.7"),
                 routed(),
             ),
-            (
+            Row(
                 "xai responses",
                 responses(&rig::providers::xai::DIALECT, "grok-4.7"),
                 routed(),
             ),
-            ("venice", chat(&VENICE, "venice-uncensored"), routed()),
-            ("moonshot", chat(&MOONSHOT, "kimi-k3"), routed()),
-            ("anthropic", Box::new(|r| encode(&anthropic(), r)), Omit),
-            ("openrouter", Box::new(|r| encode(&openrouter(), r)), Omit),
-            ("deepseek", Box::new(|r| encode(&deepseek(), r)), Omit),
-            ("gcp.gemini", Box::new(|r| encode(&gemini(), r)), Omit),
+            Row("venice", chat(&VENICE, "venice-uncensored"), routed()),
+            Row("moonshot", chat(&MOONSHOT, "kimi-k3"), routed()),
+            Row("anthropic", Box::new(|r| encode(&anthropic(), r)), Omit),
+            Row("openrouter", Box::new(|r| encode(&openrouter(), r)), Omit),
+            Row("deepseek", Box::new(|r| encode(&deepseek(), r)), Omit),
+            Row("gcp.gemini", Box::new(|r| encode(&gemini(), r)), Omit),
         ];
         let options = GenerationOptions::default()
             .on_unsupported(OnUnsupported::Error)
             .cache_key("agent-1");
-        for (wire, encode, cell) in rows {
+        for Row(wire, encode, cell) in rows {
             let baseline = encode(request(GenerationOptions::default()))
                 .unwrap_or_else(|error| panic!("{wire}: the baseline encodes: {error}"));
             let expected = match cell {
@@ -1604,7 +1618,11 @@ mod anthropic_extras_both_ways {
 
     /// The text fields read: stop reason and sequence, service tier and
     /// inference geography, then the cache writes.
-    type Fields = ([Option<String>; 4], Option<CacheCreation>);
+    #[derive(Debug, PartialEq, Eq)]
+    struct Fields {
+        text: [Option<String>; 4],
+        cache: Option<CacheCreation>,
+    }
 
     /// The fields of the unary and the streamed recording of one turn.
     async fn both_ways(model: &str, unary_scenario: &str, streamed_scenario: &str) -> [Fields; 2] {
@@ -1630,7 +1648,7 @@ mod anthropic_extras_both_ways {
             let cache = response
                 .extra(reply::CACHE_CREATION)
                 .expect("the field reads");
-            (text, cache)
+            Fields { text, cache }
         })
     }
 
@@ -1642,12 +1660,15 @@ mod anthropic_extras_both_ways {
             "raw_stream_capture_matrix/raw_exposes_stop_sequence",
         )
         .await;
-        let text = |fields: &Fields| fields.0.clone().map(|field| field.unwrap_or_default());
+        let text = from_stream
+            .text
+            .clone()
+            .map(|field| field.unwrap_or_default());
         assert_eq!(
-            text(&from_stream),
+            text,
             ["stop_sequence", "alpha", "standard", "not_available"]
         );
-        assert_eq!(from_stream.1, Some(CacheCreation::default()));
+        assert_eq!(from_stream.cache, Some(CacheCreation::default()));
         assert_eq!(from_stream, from_body);
 
         let [from_body, from_stream] = both_ways(
@@ -1656,7 +1677,7 @@ mod anthropic_extras_both_ways {
             "raw_stream_capture_matrix/terminal_raw_round_trips_for_thinking_stream",
         )
         .await;
-        let [stop_reason, _, _, inference_geo] = &from_stream.0;
+        let [stop_reason, _, _, inference_geo] = &from_stream.text;
         assert_eq!(stop_reason.as_deref(), Some("end_turn"));
         assert_eq!(inference_geo.as_deref(), Some("global"));
         assert_eq!(from_stream, from_body);

@@ -132,7 +132,7 @@ struct Registered<T> {
 
 enum CustomKind {
     Leaf(OnceLock<Option<Arc<str>>>),
-    Wrapped(ErasedInner),
+    Wrapped(Arc<dyn Handler>),
 }
 
 impl<T: Serve> Handler for Registered<T> {
@@ -229,17 +229,12 @@ impl Drop for Level {
 /// Implements `Send + Sync` on native targets, but not on WASM.
 #[derive(Clone)]
 pub struct ErasedHandler {
-    inner: ErasedInner,
+    inner: Arc<dyn Handler>,
     /// The handler's [key](Serve::key), read once.
     key: HandlerKey,
     /// Whether the handler [checks requests](Serve::checks_requests) itself.
     checks_requests: bool,
 }
-
-#[cfg(not(target_family = "wasm"))]
-type ErasedInner = Arc<dyn Handler + Send + Sync>;
-#[cfg(target_family = "wasm")]
-type ErasedInner = Arc<dyn Handler>;
 
 impl ErasedHandler {
     /// Erase `handler`. Reads only [`Serve::key`] and [`Serve::checks_requests`],

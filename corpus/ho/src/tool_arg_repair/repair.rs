@@ -4,14 +4,11 @@
 
 use serde_json::{Map, Number, Value};
 
-/// What was repaired, by kind, each once.
-pub(crate) type Kinds = Vec<&'static str>;
-
 /// `raw`, the argument text a model sent that is no JSON object, read as
 /// an object, with the kinds of repair that took; `None` when it cannot be
 /// read unambiguously.
-pub(crate) fn parse_broken(raw: &str) -> Option<(Map<String, Value>, Kinds)> {
-    let mut kinds = Kinds::new();
+pub(crate) fn parse_broken(raw: &str) -> Option<(Map<String, Value>, Vec<&'static str>)> {
+    let mut kinds = Vec::new();
     // An object sent as a JSON string, itself broken.
     let text = match serde_json::from_str::<Value>(raw) {
         Ok(Value::String(inner)) => {
@@ -38,7 +35,11 @@ pub(crate) fn parse_broken(raw: &str) -> Option<(Map<String, Value>, Kinds)> {
 
 /// Fits `arguments` to the JSON schema `schema` where a value has the
 /// wrong type and the fit is unambiguous, noting each kind in `kinds`.
-pub(crate) fn coerce(arguments: &mut Map<String, Value>, schema: &Value, kinds: &mut Kinds) {
+pub(crate) fn coerce(
+    arguments: &mut Map<String, Value>,
+    schema: &Value,
+    kinds: &mut Vec<&'static str>,
+) {
     let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
         return;
     };
@@ -72,7 +73,7 @@ fn is(value: &Value, kind: &str) -> bool {
     }
 }
 
-fn coerce_value(value: &mut Value, schema: &Value, kinds: &mut Kinds) {
+fn coerce_value(value: &mut Value, schema: &Value, kinds: &mut Vec<&'static str>) {
     let allowed = types(schema);
     if let Value::Object(inner) = value {
         coerce(inner, schema, kinds);
@@ -144,7 +145,7 @@ pub(crate) fn summary(schema: &Value) -> String {
     format!("{{{}}}", fields.join(", "))
 }
 
-fn note(kinds: &mut Kinds, kind: &'static str) {
+fn note(kinds: &mut Vec<&'static str>, kind: &'static str) {
     if !kinds.contains(&kind) {
         kinds.push(kind);
     }
@@ -154,7 +155,7 @@ fn note(kinds: &mut Kinds, kind: &'static str) {
 struct Parser {
     chars: Vec<char>,
     at: usize,
-    kinds: Kinds,
+    kinds: Vec<&'static str>,
 }
 
 /// How a container went on after a member.

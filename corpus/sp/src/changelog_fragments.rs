@@ -177,10 +177,6 @@ impl Before {
 #[derive(Component)]
 struct Writing(Entity);
 
-/// What writing a fragment did: the file written, or `None` when the
-/// turn's changes were undone.
-type Written = Result<Option<PathBuf>, String>;
-
 /// On the work a `/changelog` command does: the agent told how it went.
 #[derive(Component)]
 struct Job(Entity);
@@ -397,7 +393,7 @@ fn write_fragment(
     drafting: &Drafting,
     category: &str,
     line: &str,
-) -> Written {
+) -> Result<Option<PathBuf>, String> {
     if drafting
         .changed
         .iter()
@@ -430,8 +426,8 @@ fn is_back(workspace: &dyn Workspace, path: &Path, before: &Before) -> bool {
 /// Tells the user which fragment was written, or that the turn's changes
 /// were undone first.
 fn written(
-    done: On<Insert<Done<Written>>>,
-    works: Query<(&Writing, &Done<Written>)>,
+    done: On<Insert<Done<Result<Option<PathBuf>, String>>>>,
+    works: Query<(&Writing, &Done<Result<Option<PathBuf>, String>>)>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {

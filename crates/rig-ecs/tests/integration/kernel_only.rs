@@ -25,8 +25,9 @@ use rig_core::operation::Completion;
 use rig_core::providers::registry::ConnectOptions;
 use rig_core::serve::ErasedHandler;
 use rig_core::serve::adapters::{ModelAdapter, ToolAdapter};
+use rig_core::Model;
 use rig_core::test_utils::{
-    MockCompletionModel, MockError, MockStreamEvent, SilentStreamingClient,
+    MockRuntime, MockScript, MockError, MockStreamEvent, SilentStreamingClient,
 };
 use rig_ecs::effects::{Effects, Handler};
 use rig_ecs::prelude::*;
@@ -132,7 +133,7 @@ fn a_turn_ended(world: &mut World) -> bool {
 }
 
 /// `model` as the built-in catalog's DeepSeek model.
-fn connection(model: &MockCompletionModel) -> Option<Connection> {
+fn connection(model: &Model<MockScript, MockRuntime>) -> Option<Connection> {
     let spec = Catalog::builtin()
         .resolve("deepseek/deepseek-flash")
         .ok()?
@@ -148,7 +149,7 @@ fn connection(model: &MockCompletionModel) -> Option<Connection> {
 }
 
 /// An agent of `app` on `model`.
-fn connected(app: &mut App, model: &MockCompletionModel) -> Option<Entity> {
+fn connected(app: &mut App, model: &Model<MockScript, MockRuntime>) -> Option<Entity> {
     let connection = connection(model)?;
     Some(spawn_root(app.world_mut(), connection).id())
 }
@@ -191,12 +192,12 @@ fn agents(app: &mut App) -> Vec<(Entity, AgentId)> {
 fn one_turn(
     store: &MemoryStore,
     effects: Effects,
-) -> Option<(App, Entity, MockCompletionModel, u32)> {
+) -> Option<(App, Entity, Model<MockScript, MockRuntime>, u32)> {
     let (mut app, wakes) = kernel(store);
     app.insert_resource(effects);
     let calls = Arc::new(AtomicU32::new(0));
     app.add_tool(Add(calls.clone()));
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("call-1", "add", serde_json::json!({ "a": 2, "b": 3 })),
             MockStreamEvent::tool_call("call-2", "sub", serde_json::json!({})),
@@ -315,11 +316,11 @@ fn a_new_app_on_the_store_restores_the_conversation() {
 /// A kernel app on a model whose first call fails with an error worth
 /// retrying and whose second answers, on a clock that moves only when the
 /// test moves it. It ran until the failed call's [`Backoff`] began.
-fn backing_off() -> Option<(App, Receiver<()>, Entity, MockCompletionModel)> {
+fn backing_off() -> Option<(App, Receiver<()>, Entity, Model<MockScript, MockRuntime>)> {
     let (mut app, wakes) = kernel(&MemoryStore::default());
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
     let overloaded = ProviderResponseError::without_status("overloaded").with_transient(Some(true));
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![MockStreamEvent::Error(MockError::ProviderResponse(
             overloaded,
         ))],
@@ -381,7 +382,7 @@ fn a_plugins_unnamed_call_with_its_own_recovery_is_retried() {
     let (mut app, _wakes) = kernel(&MemoryStore::default());
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
     let overloaded = ProviderResponseError::without_status("overloaded").with_transient(Some(true));
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![MockStreamEvent::Error(MockError::ProviderResponse(
             overloaded,
         ))],
@@ -448,7 +449,7 @@ fn a_recovery_on_a_turns_own_call_does_not_reset_its_retries() {
             overloaded,
         ))]
     };
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         failed(),
         failed(),
         vec![
@@ -562,7 +563,7 @@ fn a_disabled_tool_or_section_gives_way_to_its_replacement() {
         .spawn(PromptSection::new(200, "rules", "the new rules"));
     let add = MockStreamEvent::tool_call("call-1", "add", serde_json::json!({ "a": 2, "b": 3 }));
     let end = MockStreamEvent::final_response_with_default_usage;
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![add, end()],
         vec![MockStreamEvent::text("5"), end()],
     ]);
@@ -598,8 +599,8 @@ fn a_plugin_reshapes_the_request_and_sends_the_turn_to_another_model() {
         ]
     };
     let (own, routed) = (
-        MockCompletionModel::from_stream_turns([answer()]),
-        MockCompletionModel::from_stream_turns([answer()]),
+        Model::from_stream_turns([answer()]),
+        Model::from_stream_turns([answer()]),
     );
     let route = connection(&routed);
     let reshape = move |mut calls: Query<&mut ModelRequest, (Added<Admitted>, With<TurnCall>)>| {
@@ -714,7 +715,7 @@ fn a_prepare_edit_of_a_request_is_attributed_and_never_saved() {
         AgentPass,
         (note.in_set(PrepareSystems::Edit), read.in_set(Stage::Gate)),
     );
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::text("5"),
         MockStreamEvent::final_response_with_default_usage(),
     ]]);
@@ -907,7 +908,7 @@ fn unknown_tools_get_filtered_feedback_and_fail_the_turn_on_the_third_call() {
     turns.push(reply(vec![MockStreamEvent::text("done")]));
     turns.push(reply(["1", "2", "3"].map(|id| call(id, "bash")).to_vec()));
     turns.extend(single(&["secret", "secret", "secret"]));
-    let model = MockCompletionModel::from_stream_turns(turns);
+    let model = Model::from_stream_turns(turns);
     let agent = connected(&mut app, &model);
     assert!(agent.is_some());
     let Some(agent) = agent else { return };
@@ -1006,7 +1007,7 @@ fn a_higher_unavailable_call_limit_lets_the_turn_go_on() {
         MockStreamEvent::text("done"),
         MockStreamEvent::final_response_with_default_usage(),
     ]);
-    let model = MockCompletionModel::from_stream_turns(turns);
+    let model = Model::from_stream_turns(turns);
     let agent = connected(&mut app, &model);
     assert!(agent.is_some());
     let Some(agent) = agent else { return };
@@ -1158,7 +1159,7 @@ fn hanging(cleanup: Cleanup) -> Option<(App, Receiver<()>, Entity, Arc<Seen>)> {
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
     let seen = Arc::new(Seen::default());
     app.add_tool(Hang(cleanup, seen.clone()));
-    let model = MockCompletionModel::from_stream_turns(["call-1", "call-2"].map(|id| {
+    let model = Model::from_stream_turns(["call-1", "call-2"].map(|id| {
         vec![
             MockStreamEvent::tool_call(id, "hang", serde_json::json!({})),
             MockStreamEvent::final_response_with_default_usage(),

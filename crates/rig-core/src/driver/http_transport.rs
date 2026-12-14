@@ -13,8 +13,8 @@ use futures::StreamExt;
 use super::{Exchange, Opened, Opening, Transport};
 use crate::error::ProviderError;
 use crate::http_client::framing::{Framer, Framing};
-use crate::http_client::{self, HttpClientExt, RequestBody};
-use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
+use crate::http_client::{self, Error, HttpClientExt, RequestBody};
+use crate::wasm_compat::{WasmBoxedStream, WasmCompatSend, WasmCompatSync};
 use crate::wire::{Body, Encoded, Mode, Wire, WireFrame};
 
 /// Request extension carrying an incremental byte limit on the response body
@@ -92,7 +92,7 @@ struct HttpExchange {
 impl HttpExchange {
     async fn reply(
         self,
-        response: http::Response<http_client::BoxedStream>,
+        response: http::Response<WasmBoxedStream<'static, Result<http_client::Bytes, Error>>>,
         streamed: Option<Framer>,
         provisional: Option<Arc<Mutex<Option<Box<ProviderError>>>>>,
     ) -> Opened<WireFrame> {
@@ -176,7 +176,7 @@ impl HttpExchange {
 
     async fn whole(
         &self,
-        body: http_client::BoxedStream,
+        body: WasmBoxedStream<'static, Result<http_client::Bytes, Error>>,
     ) -> Result<Opened<WireFrame>, ProviderError> {
         let bytes = match self.max_response_bytes {
             Some(limit) => {
@@ -206,7 +206,7 @@ impl HttpExchange {
 
 /// Drain each chunk before reading another. A failure is the last frame.
 fn framed(
-    body: http_client::BoxedStream,
+    body: WasmBoxedStream<'static, Result<http_client::Bytes, Error>>,
     mut framer: Framer,
     exchange: HttpExchange,
 ) -> Opened<WireFrame> {

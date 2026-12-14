@@ -4,7 +4,8 @@ use std::sync::mpsc::Receiver;
 use rig_basics::coding_tools::{EditTool, ReadTool, ShellTool, WriteTool};
 use rig_basics::subagents::{SubagentsPlugin, TASK};
 use rig_harness::rig_core::catalog::{Catalog, Connector};
-use rig_harness::rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_harness::rig_core::Model;
+use rig_harness::rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     ToolOutputs, answer_open, app_on, calls, connect, log_tool_outputs, reply, run_until,
@@ -18,7 +19,7 @@ use super::*;
 /// An app with the coding tools, subagents and permission modes, someone
 /// at it who answers questions, after its first frame, and an agent in
 /// `mode` on `model`.
-fn session(mode: PermissionMode, model: &MockCompletionModel) -> (App, Receiver<()>, Entity) {
+fn session(mode: PermissionMode, model: &Model<MockScript, MockRuntime>) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(Models(Connector::new(Catalog::default())))
         .add_plugins((AgentPlugin, SessionLogPlugin, SubagentsPlugin))
@@ -71,7 +72,7 @@ fn read_only_offers_and_runs_only_tools_that_read() {
     let dir = scratch("read-only");
     let file = dir.join("new.txt");
     let write = json!({ "path": file.display().to_string(), "content": "hi" });
-    let model = MockCompletionModel::from_stream_turns([calls("w1", "write", write), reply("Ok.")]);
+    let model = Model::from_stream_turns([calls("w1", "write", write), reply("Ok.")]);
     let (mut app, wakes, agent) = session(PermissionMode::ReadOnly, &model);
     tell(&mut app, agent, "Write a file.");
     run_until(&mut app, &wakes, |world| {
@@ -125,7 +126,7 @@ fn edits_runs_edits_and_asks_before_shell_also_for_a_subagent() {
     });
     let shell = json!({ "command": format!("touch {}", marker.display()) });
     // The subagent shares its parent's model: its first reply is the third.
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("e1", "edit", edit),
             MockStreamEvent::tool_call("s1", "shell", shell.clone()),

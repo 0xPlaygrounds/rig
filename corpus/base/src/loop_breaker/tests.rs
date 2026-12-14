@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness_test_support::MemoryStore;
 use serde_json::json;
 
@@ -64,7 +64,7 @@ fn repeated_calls_are_refused_then_stop_the_turn() {
     // Five identical calls, each in its own reply; the answer is never
     // asked for.
     let read = |id| calls(id, "read", json!({"path": "a.txt"}));
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         read("1"),
         read("2"),
         read("3"),

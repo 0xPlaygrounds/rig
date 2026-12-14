@@ -3,7 +3,8 @@ use std::io::Write as _;
 use std::path::PathBuf;
 
 use rig_basics::sessions::{NameSession, SessionsPlugin};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::MockStreamEvent;
 use rig_harness::harness_protocol::{Invocation, SessionId};
 use rig_harness::host::exit::ExitPlugin;
 use rig_harness::rig_memory::SessionMeta;
@@ -38,7 +39,7 @@ fn run(home: &Home, turns: &[&str], script: Vec<Vec<MockStreamEvent>>) -> (Sessi
         .new_session()
         .map(|(id, _)| id)
         .unwrap_or_else(|_| SessionId::generate());
-    let model = MockCompletionModel::from_stream_turns(script);
+    let model = Model::from_stream_turns(script);
     let (mut app, wakes) = app_in(home, &id);
     app.insert_resource(scripted_models([("test/model", &model)]))
         .add_plugins((AgentPlugin, SessionLogPlugin, SessionsPlugin))

@@ -2,12 +2,13 @@
 //! and WebSocket, task isolation, dropped-stream `Interrupted`, and zero
 //! header/key exposure.
 
+use rig_http::wasm_compat::WasmBoxedStream;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use futures::{SinkExt as _, StreamExt as _};
 use http::{Request, Response, StatusCode};
-use rig_http::http_client::{BoxedStream, HttpClientExt, NoBody, RequestBody, Result};
+use rig_http::http_client::{Error, HttpClientExt, NoBody, RequestBody};
 use rig_http::observer::{AttemptMeta, CallId, Observation, Observed, Observer, observing};
 use rig_http::ws_client::{CloseFrame, ConnectOptions, Frame, WebSocket, WebSocketClientExt};
 
@@ -98,11 +99,11 @@ impl HttpClientExt for StubHttp {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl std::future::Future<Output = Result<Response<BoxedStream>>> + Send + 'static {
+    ) -> impl std::future::Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>> + Send + 'static {
         let status = self.status;
         let chunks = self.chunks.clone();
         async move {
-            let stream: BoxedStream = Box::pin(futures::stream::iter(chunks.into_iter().map(Ok)));
+            let stream: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(futures::stream::iter(chunks.into_iter().map(Ok)));
             let resp = Response::builder()
                 .status(status)
                 .header("x-secret-response-header", "RESP_SECRET_CANARY")
@@ -122,7 +123,7 @@ impl WebSocketClientExt for StubWs {
         &self,
         _request: Request<NoBody>,
         _options: ConnectOptions,
-    ) -> impl std::future::Future<Output = Result<WebSocket>> + Send {
+    ) -> impl std::future::Future<Output = Result<WebSocket, Error>> + Send {
         let close_code = self.close_code;
         async move {
             let up = futures::sink::drain().sink_map_err(|never| match never {});

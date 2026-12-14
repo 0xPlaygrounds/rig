@@ -1860,16 +1860,18 @@ impl rig_core::serve::Intercept for ReplaceAddResultLayer {
     }
 }
 
-/// The world a suspending layer asks.
-pub type Asks = tokio::sync::mpsc::UnboundedSender<(
-    rig_core::effect::EffectId,
-    futures::channel::oneshot::Sender<rig_core::serve::BeforeServe>,
-)>;
+/// A suspended dispatch and the channel for its decision.
+pub struct ApprovalRequest {
+    /// The dispatch awaiting approval.
+    pub id: rig_core::effect::EffectId,
+    /// Send the decision to resume the layer.
+    pub decide: futures::channel::oneshot::Sender<rig_core::serve::BeforeServe>,
+}
 
 /// An approval gate: `before` sends the dispatch to the world and waits.
 pub struct ApprovalLayer {
     /// Channel carrying approval requests and their decision senders.
-    pub asks: Asks,
+    pub asks: tokio::sync::mpsc::UnboundedSender<ApprovalRequest>,
 }
 
 impl rig_core::serve::Intercept for ApprovalLayer {
@@ -1882,7 +1884,9 @@ impl rig_core::serve::Intercept for ApprovalLayer {
         _kind: &rig_core::effect::EffectKind,
     ) -> rig_core::serve::BeforeServe {
         let (decide, decided) = futures::channel::oneshot::channel();
-        self.asks.send((id, decide)).expect("the world listens");
+        self.asks
+            .send(ApprovalRequest { id, decide })
+            .expect("the world listens");
         match decided.await {
             Ok(decision) => decision,
             Err(futures::channel::oneshot::Canceled) => {
@@ -1909,11 +1913,14 @@ pub enum Answer {
 
 /// Spawn the world: answers as `answer` says; signals `reached` when it
 /// holds an answer forever.
-pub fn spawn_world(answer: Answer, reached: std::sync::Arc<tokio::sync::Notify>) -> Asks {
-    let (asks, mut asked): (Asks, _) = tokio::sync::mpsc::unbounded_channel();
+pub fn spawn_world(
+    answer: Answer,
+    reached: std::sync::Arc<tokio::sync::Notify>,
+) -> tokio::sync::mpsc::UnboundedSender<ApprovalRequest> {
+    let (asks, mut asked) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         let mut held = Vec::new();
-        while let Some((_, decide)) = asked.recv().await {
+        while let Some(ApprovalRequest { decide, .. }) = asked.recv().await {
             match answer {
                 Answer::Approve => {
                     let _ = decide.send(rig_core::serve::BeforeServe::Proceed);

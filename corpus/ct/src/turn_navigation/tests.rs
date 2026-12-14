@@ -1,6 +1,7 @@
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::MockStreamEvent;
 use rig_harness_test_support::{
     Ended, MemoryStore, app_on, calls, log_ended, press, reply, run_until, scripted_models,
     tui_view,
@@ -89,7 +90,7 @@ fn press_and_show(app: &mut App, keys: &str) {
 #[test]
 fn keys_jump_between_prompts_and_the_header_follows_the_top_row() {
     let script = (1..=5).flat_map(turn);
-    let model = MockCompletionModel::from_stream_turns(script);
+    let model = Model::from_stream_turns(script);
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(Settings::default())
         .insert_resource(scripted_models([("test/model", &model)]))

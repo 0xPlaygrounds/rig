@@ -39,8 +39,6 @@ impl Hasher for BucketHasher {
     }
 }
 
-type BucketMap = HashMap<u64, Vec<u32>, BuildHasherDefault<BucketHasher>>;
-
 /// Convert `vector` to `f32` once and pass it to `f`, staying on the stack
 /// up to [`INLINE_DIM`].
 fn with_f32<R>(vector: &[f64], dim: usize, f: impl FnOnce(&[f32]) -> R) -> R {
@@ -145,7 +143,7 @@ pub struct LSHIndex {
     lsh: LSH,
     interned: Vec<Interned>,
     by_id: HashMap<String, u32>,
-    tables: Vec<BucketMap>,
+    tables: Vec<HashMap<u64, Vec<u32>, BuildHasherDefault<BucketHasher>>>,
 }
 
 impl LSHIndex {
@@ -163,7 +161,7 @@ impl LSHIndex {
             lsh: LSH::new(dim, num_tables, num_hyperplanes),
             interned: Vec::new(),
             by_id: HashMap::new(),
-            tables: vec![BucketMap::default(); num_tables],
+            tables: vec![HashMap::default(); num_tables],
         }
     }
 

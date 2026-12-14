@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use rig_core::catalog::{Catalog, Connector};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::MemoryStore;
 use serde_json::json;
 
@@ -11,7 +12,7 @@ use rig_harness_test_support::{AnswerAsks, Answers, app_on, calls, connect, repl
 
 /// Each item's scripted model, by its title.
 #[derive(Resource, Default)]
-struct Scripts(HashMap<String, MockCompletionModel>);
+struct Scripts(HashMap<String, Model<MockScript, MockRuntime>>);
 
 /// Each item started, with where every item of its run stood then.
 #[derive(Resource, Default)]
@@ -80,7 +81,7 @@ fn items_run_in_order_fail_block_tick_the_file_and_a_rerun_carries_on() {
                 - [ ] three (after: 1, 2)\n- [ ] four\n";
     std::fs::write(&path, plan).ok();
 
-    let script = |turns: Vec<Vec<_>>| MockCompletionModel::from_stream_turns(turns);
+    let script = |turns: Vec<Vec<_>>| Model::from_stream_turns(turns);
     let fail = calls("f1", FAIL_ITEM, json!({ "reason": "no access" }));
     let mut scripts = Scripts::default();
     scripts

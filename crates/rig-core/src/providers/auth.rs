@@ -22,16 +22,12 @@ pub struct DeviceCodePrompt {
     pub user_code: String,
 }
 
-/// Device-code callback with thread-safety bounds outside browser WASM.
-/// Browser WASM authenticators do not invoke it.
-#[cfg(not(target_family = "wasm"))]
-pub(crate) type DeviceCodeCallback = dyn Fn(DeviceCodePrompt) + Send + Sync;
-#[cfg(target_family = "wasm")]
-pub(crate) type DeviceCodeCallback = dyn Fn(DeviceCodePrompt);
-
 /// Optional callback invoked when an OAuth device flow needs user action.
 #[derive(Clone, Default)]
-pub struct DeviceCodeHandler(pub(crate) Option<Arc<DeviceCodeCallback>>);
+pub struct DeviceCodeHandler(
+    #[cfg(not(target_family = "wasm"))] pub(crate) Option<Arc<dyn Fn(DeviceCodePrompt) + Send + Sync>>,
+    #[cfg(target_family = "wasm")] pub(crate) Option<Arc<dyn Fn(DeviceCodePrompt)>>,
+);
 
 impl DeviceCodeHandler {
     /// Wraps a device-code callback.
@@ -91,7 +87,12 @@ pub enum AuthError {
     },
     /// The [`TokenStore`] could not load or save a credential.
     #[error("token store failed: {0}")]
-    Store(#[source] crate::error::BoxError),
+    Store(
+        #[cfg(not(target_family = "wasm"))]
+        #[source] Box<dyn std::error::Error + Send + Sync>,
+        #[cfg(target_family = "wasm")]
+        #[source] Box<dyn std::error::Error>,
+    ),
 }
 
 /// The credential a signed-in request is sent with.

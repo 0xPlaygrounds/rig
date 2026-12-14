@@ -4,6 +4,7 @@
 //! byte limit), and Google Cloud Text-to-Speech (`GoogleTts` + `Signed` +
 //! `HttpCredentialSource` + `Observed` credential-blindness).
 
+use rig_core::wasm_compat::WasmBoxedStream;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, ensure};
@@ -13,7 +14,7 @@ use rig_core::audio_generation::{AudioEncoding, AudioGenerationRequestBuilder};
 use rig_core::driver::{Limits, Signed, StaticBearer};
 use rig_core::error::ProviderError;
 use rig_core::http_client::{
-    BoxedStream, DynHttpClient, HeaderMap, HeaderValue, HttpClientExt, Request, RequestBody,
+    Error, DynHttpClient, HeaderMap, HeaderValue, HttpClientExt, Request, RequestBody,
     Response, StatusCode,
 };
 use rig_core::providers::groq;
@@ -40,7 +41,7 @@ struct CapturedRequest {
 struct ScriptedHttp {
     captured: Arc<Mutex<Vec<CapturedRequest>>>,
     responder: Arc<
-        dyn Fn(Request<RequestBody>) -> rig_core::http_client::Result<Response<BoxedStream>>
+        dyn Fn(Request<RequestBody>) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>
             + Send
             + Sync,
     >,
@@ -48,7 +49,7 @@ struct ScriptedHttp {
 
 impl ScriptedHttp {
     fn new(
-        responder: impl Fn(Request<RequestBody>) -> rig_core::http_client::Result<Response<BoxedStream>>
+        responder: impl Fn(Request<RequestBody>) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>
         + Send
         + Sync
         + 'static,
@@ -71,7 +72,7 @@ impl HttpClientExt for ScriptedHttp {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl std::future::Future<Output = rig_core::http_client::Result<Response<BoxedStream>>>
+    ) -> impl std::future::Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>>
     + Send
     + 'static {
         let captured = Arc::clone(&self.captured);
@@ -108,9 +109,9 @@ impl HttpClientExt for ScriptedHttp {
     }
 }
 
-fn ok_json(value: &Value) -> rig_core::http_client::Result<Response<BoxedStream>> {
+fn ok_json(value: &Value) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error> {
     let bytes = Bytes::from(value.to_string());
-    let stream: BoxedStream = Box::pin(futures::stream::iter([Ok(bytes)]));
+    let stream: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(futures::stream::iter([Ok(bytes)]));
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(http::header::CONTENT_TYPE, "application/json")
@@ -132,7 +133,7 @@ async fn openai_tts_streams_pcm_incrementally_and_enforces_response_limit() -> R
             .ok()
             .and_then(|mut guard| guard.take())
             .ok_or_else(|| rig_core::http_client::Error::permanent("stream already consumed"))?;
-        let stream: BoxedStream = Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+        let stream: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(futures::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|chunk| (Ok(chunk), rx))
         }));
         Ok(Response::builder()
@@ -200,7 +201,7 @@ async fn openai_tts_streams_pcm_incrementally_and_enforces_response_limit() -> R
             .ok()
             .and_then(|mut guard| guard.take())
             .ok_or_else(|| rig_core::http_client::Error::permanent("stream already consumed"))?;
-        let stream: BoxedStream = Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+        let stream: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(futures::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|chunk| (Ok(chunk), rx))
         }));
         Ok(Response::builder()
@@ -381,7 +382,7 @@ async fn signed_transport_replaces_auth_keeps_observer_blind_and_speech_fails_cl
 
     // Empty HTTP 200 speech response must fail rather than returning empty audio.
     let empty_http = ScriptedHttp::new(|_req| {
-        let stream: BoxedStream = Box::pin(futures::stream::iter([Ok(Bytes::new())]));
+        let stream: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(futures::stream::iter([Ok(Bytes::new())]));
         Ok(Response::builder()
             .status(StatusCode::OK)
             .header(http::header::CONTENT_TYPE, "application/octet-stream")

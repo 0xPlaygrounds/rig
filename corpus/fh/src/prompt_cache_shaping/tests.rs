@@ -1,6 +1,7 @@
 use rig_core::completion::{CompletionRequest, Usage};
 use rig_core::providers::anthropic::{AnthropicConfig, Messages};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::MockStreamEvent;
 use rig_core::wire::{Body, Mode, Wire};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{Collected, Ended, app_on, collect, connect, log_ended, run_until};
@@ -72,7 +73,7 @@ fn marked_messages(body: &Value) -> Vec<usize> {
 
 #[test]
 fn requests_keep_their_prefix_and_breaks_are_named() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         answered(1000, 0),
         answered(1000, 500),
         answered(1000, 900),

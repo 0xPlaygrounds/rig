@@ -9,6 +9,7 @@
 //! each names the launcher version, so a new launcher rebuilds the agent.
 
 use std::collections::BTreeSet;
+use std::error::Error;
 use std::path::{Path, PathBuf};
 
 use rig_harness_protocol::Home;
@@ -16,7 +17,7 @@ use rig_harness_protocol::config::toml_edit::{Document, Item, TableLike, Value};
 use rig_harness_protocol::config::{BUILT_IN, Extra, Plugins, Source, built_in};
 use rig_harness_protocol::fs;
 
-use super::{LONG_VERSION, Result, VERSION};
+use super::{LONG_VERSION, VERSION};
 
 /// The terminal view, whose plugin alone needs rig-basics' `tui` feature.
 /// The other plugins of its crate are parts of it.
@@ -73,7 +74,7 @@ impl RigSource {
     /// is still there; else crates.io. A checkout in cargo's own cache
     /// (`cargo install --git`) does not count: cargo may delete it at any
     /// time.
-    pub fn detect(source: Option<&Path>) -> Result<Self> {
+    pub fn detect(source: Option<&Path>) -> Result<Self, Box<dyn Error>> {
         if let Some(checkout) = source.map(Path::to_path_buf) {
             if !is_checkout(&checkout) {
                 return Err(format!(
@@ -100,7 +101,7 @@ impl RigSource {
     /// Fails when this is crates.io and the launcher was built from
     /// `commit` (empty for none, a crates.io package): its generated agent
     /// needs that commit's crates, which crates.io's release may not be.
-    pub fn check(&self, commit: &str) -> Result<()> {
+    pub fn check(&self, commit: &str) -> Result<(), Box<dyn Error>> {
         if matches!(self, Self::Local(_)) || commit.is_empty() {
             return Ok(());
         }
@@ -148,7 +149,10 @@ pub fn crate_dir(checkout: &Path, name: &str) -> Option<PathBuf> {
 /// on, and what each of those that is a plugin crate depends on in turn.
 /// Without a checkout, [`CORE_CRATES`] and the crates of rig's plugins on.
 /// Fails when one of those crates' `Cargo.toml` cannot be read.
-pub fn rig_crates(plugins: &Plugins, source: &RigSource) -> Result<BTreeSet<String>> {
+pub fn rig_crates(
+    plugins: &Plugins,
+    source: &RigSource,
+) -> Result<BTreeSet<String>, Box<dyn Error>> {
     let mut used: BTreeSet<String> = CORE_CRATES.map(str::to_owned).into();
     let on = built_in_crates(plugins).into_iter().map(str::to_owned);
     let RigSource::Local(checkout) = source else {
@@ -183,7 +187,7 @@ pub struct Manifest {
 impl Manifest {
     /// The `Cargo.toml` of `directory`. The error names the file and says
     /// why: the operating system's error, or the TOML error.
-    pub fn read(directory: &Path) -> Result<Self> {
+    pub fn read(directory: &Path) -> Result<Self, Box<dyn Error>> {
         let file = directory.join("Cargo.toml");
         let text = fs::read_to_string(&file)?;
         let document = (Document::parse(text))
@@ -224,7 +228,7 @@ fn quoted_key(key: &str) -> String {
 /// The names of the dependencies the crate in `directory` always has: the
 /// keys of its `[dependencies]` tables, its target-specific ones included,
 /// without the optional ones.
-fn dependencies(directory: &Path) -> Result<Vec<String>> {
+fn dependencies(directory: &Path) -> Result<Vec<String>, Box<dyn Error>> {
     let manifest = Manifest::read(directory)?;
     let required = |item: &Item| item.get("optional").and_then(Item::as_bool) != Some(true);
     Ok((manifest.dependency_tables(&["dependencies"]).into_iter())
@@ -325,7 +329,7 @@ pub fn generate(
     plugins: &Plugins,
     source: &RigSource,
     before_write: impl FnOnce(),
-) -> Result<()> {
+) -> Result<(), Box<dyn Error>> {
     let target = home.target();
     let broken = [project, target.as_path()]
         .into_iter()
@@ -369,7 +373,7 @@ pub fn generate(
     Ok(())
 }
 
-fn manifest(home: &Home, plugins: &Plugins, source: &RigSource) -> Result<String> {
+fn manifest(home: &Home, plugins: &Plugins, source: &RigSource) -> Result<String, Box<dyn Error>> {
     // The path's `Debug` form escapes a line break, so the header, as
     // main.rs's, stays one line.
     let mut text = format!(
@@ -439,7 +443,7 @@ fn manifest(home: &Home, plugins: &Plugins, source: &RigSource) -> Result<String
 /// extras by path or git, and the path dependencies of extras by path) at
 /// opt-level 1 with line tables, so a rebuild stays quick and their
 /// backtraces keep file and line.
-fn profile(plugins: &Plugins, source: &RigSource) -> Result<String> {
+fn profile(plugins: &Plugins, source: &RigSource) -> Result<String, Box<dyn Error>> {
     let mut text = String::from(
         "\n[profile.dev]\ndebug = \"line-tables-only\"\n\
          \n[profile.dev.package.\"*\"]\nopt-level = 3\ndebug = false\n\
@@ -554,7 +558,7 @@ pub fn path_crates(directory: &Path, kinds: &[&str], new: &mut dyn FnMut(&str, &
 
 /// The dependency source of the rig crate `name`: its directory in the
 /// checkout, else this launcher's exact version on crates.io.
-fn rig_source(source: &RigSource, name: &str) -> Result<String> {
+fn rig_source(source: &RigSource, name: &str) -> Result<String, Box<dyn Error>> {
     Ok(match source {
         RigSource::Local(checkout) => {
             let directory = crate_dir(checkout, name).ok_or_else(|| {
@@ -636,7 +640,7 @@ fn cargo_config(home: &Home) -> String {
 }
 
 /// Writes `contents` to `path` unless it already holds them.
-pub fn write_if_changed(path: &Path, contents: &str) -> Result<()> {
+pub fn write_if_changed(path: &Path, contents: &str) -> Result<(), Box<dyn Error>> {
     if fs::read_to_string(path).is_ok_and(|current| current == contents) {
         return Ok(());
     }

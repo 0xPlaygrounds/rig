@@ -5,12 +5,13 @@ use rig_live_fakes::{Clock, Fake, Protocol, Script, ScriptError};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-use crate::{Result, ensure, kinds, within};
+use crate::{ensure, kinds, within};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 #[tokio::test]
-async fn an_event_stream_is_paced_by_the_clock_and_ends_at_the_next_request() -> Result {
+async fn an_event_stream_is_paced_by_the_clock_and_ends_at_the_next_request(
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let completed = json!({"type": "response.completed", "response": {"id": "resp_1"}});
     let script = Script::new()
         .expect_open(json!({"method": "POST", "path": "/v1/responses", "body": {"stream": true}}))
@@ -78,7 +79,8 @@ async fn an_event_stream_is_paced_by_the_clock_and_ends_at_the_next_request() ->
 }
 
 #[tokio::test]
-async fn line_breaks_in_an_event_stay_in_its_data_and_never_start_a_field() -> Result {
+async fn line_breaks_in_an_event_stay_in_its_data_and_never_start_a_field(
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let script = Script::new()
         .expect_open(json!({"method": "POST"}))
         .send([json!("a\rb\r\nc"), json!({"type": "x\nid: 1"})]);
@@ -101,7 +103,8 @@ async fn line_breaks_in_an_event_stay_in_its_data_and_never_start_a_field() -> R
 }
 
 #[tokio::test]
-async fn head_204_and_304_responses_carry_no_body() -> Result {
+async fn head_204_and_304_responses_carry_no_body(
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let body = json!({"a": 1});
     let script = Script::new()
         .expect_open(json!({"method": "HEAD"}))

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rig_agent::agent::AgentBuilder;
-use rig_agent::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_agent::tool::server::ToolServer;
 use rig_agent::tool::{DynamicTool, ToolContext};
 use rig_core::message::ToolName;
@@ -281,7 +281,7 @@ async fn resources_are_listed_read_and_given_as_agent_context() {
         [ResourceContents::TextResourceContents { text, .. }] if text == "docs memo: ship on Friday"
     ));
 
-    let model = MockCompletionModel::text("Friday.");
+    let model = Model::text("Friday.");
     let agent = AgentBuilder::new(model.clone())
         .dynamic_context_handler(4, connection.resource_context(uris))
         .build();

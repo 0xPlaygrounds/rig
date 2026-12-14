@@ -432,12 +432,13 @@ impl AgentBuilder {
     ///
     /// ```
     /// use rig_agent::AgentBuilder;
-    /// use rig_core::test_utils::{MockCompletionModel, MockTurn};
+    /// use rig_core::Model;
+    /// use rig_core::test_utils::MockTurn;
     /// use rig_memory::{MemoryStore, load};
     ///
     /// # tokio_test::block_on(async {
     /// let store = MemoryStore::default();
-    /// let model = MockCompletionModel::from_turns([MockTurn::text("Hi Alice!")]);
+    /// let model = Model::from_turns([MockTurn::text("Hi Alice!")]);
     /// let agent = AgentBuilder::new(model).memory(store.clone()).build();
     /// agent.prompt("I am Alice.").conversation("alice").await?;
     /// assert_eq!(load(&store, "alice")?.messages().len(), 2);

@@ -28,7 +28,7 @@ fn recording(app: &mut App, names: &[&str]) {
 }
 
 fn restricted_run(
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     tools: Option<&str>,
     access: ToolAccess,
 ) -> (App, Receiver<()>, Lines, Sender<Result<Vec<u8>, TooLarge>>) {
@@ -36,7 +36,7 @@ fn restricted_run(
 }
 
 fn restricted_run_with(
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     tools: Option<&str>,
     access: ToolAccess,
     configure: impl FnOnce(&mut App),
@@ -54,7 +54,7 @@ fn restricted_run_with(
 /// `access` after the first frame when given.
 fn restricted_on(
     store: &MemoryStore,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     tools: Option<&str>,
     access: Option<ToolAccess>,
     configure: impl FnOnce(&mut App),
@@ -97,7 +97,7 @@ fn cli_allowlists_filter_the_first_request_and_enforce_actual_dispatch() {
         (None, vec!["allowed", "denied"], "missing", false, false),
     ] {
         let model =
-            MockCompletionModel::from_stream_turns([calls("c1", called, json!({})), reply("done")]);
+            Model::from_stream_turns([calls("c1", called, json!({})), reply("done")]);
         let (mut app, wakes, lines, input) = restricted_run(&model, tools, ToolAccess::all());
         send(
             &input,
@@ -217,7 +217,7 @@ fn unknown_cli_tool_names_are_refused_before_any_model_call() {
 #[test]
 fn a_tool_a_later_plugin_registers_can_be_named() {
     let model =
-        MockCompletionModel::from_stream_turns([calls("c1", "late", json!({})), reply("done")]);
+        Model::from_stream_turns([calls("c1", "late", json!({})), reply("done")]);
     let (app, lines) = one_shot("Run it.", Some(MODEL), &model, true, |app| {
         app.add_plugins(LatePlugin);
         let flag = (TOOLS.to_owned(), Some("late".to_owned()));
@@ -273,7 +273,7 @@ fn actual_tui_policy_compaction_and_persistence_have_no_stage_conflicts() {
 fn policy_and_persistence_are_ordered_for_every_front() {
     for front in ["tui", FRONT, JSON] {
         for tools in [None, Some(""), Some("allowed")] {
-            let model = MockCompletionModel::from_stream_turns([
+            let model = Model::from_stream_turns([
                 calls("c1", "denied", json!({})),
                 reply("done"),
             ]);
@@ -474,7 +474,7 @@ fn delegated_subagents_obey_inherited_and_cli_limits() {
             "allowed,denied,task"
         };
         let parent_model = silent();
-        let child_model = MockCompletionModel::from_stream_turns([
+        let child_model = Model::from_stream_turns([
             calls("child-call", called, json!({})),
             reply("child done"),
         ]);
@@ -592,7 +592,7 @@ fn a_refused_tool_name_runs_nothing_of_a_resumed_session() {
         // A session that exited before its model call, or its write,
         // started.
         let first = match pending_tool {
-            true => MockCompletionModel::from_stream_turns([calls("c1", "write", json!({}))]),
+            true => Model::from_stream_turns([calls("c1", "write", json!({}))]),
             false => silent(),
         };
         let store = MemoryStore::default();
@@ -740,7 +740,7 @@ fn a_refused_tool_name_runs_nothing_of_a_resumed_session() {
 /// provider may use again: here two replies each ask for `c1`.
 #[test]
 fn a_calls_lines_name_it_by_its_place_in_the_reply() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("c1", "allowed", json!({})),
         calls("c1", "allowed", json!({})),
         reply("done"),
@@ -778,7 +778,7 @@ fn a_calls_lines_name_it_by_its_place_in_the_reply() {
 /// its model says a line, calls `read` (which reports progress), then
 /// answers.
 fn narrated_run(err: Option<Terminal>) -> (String, String) {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::text("Looking at the file first."),
             MockStreamEvent::tool_call(

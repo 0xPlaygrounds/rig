@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use rig_basics::coding_tools::{ReadTool, WriteTool};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{Ended, app_on, calls, connect, log_ended, reply, run_until};
 use serde_json::json;
@@ -60,7 +60,7 @@ fn protected_files_are_neither_read_nor_written_nor_found() {
         .add_observer(log_ended);
     app.finish();
     app.update();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("1", "read", json!({ "path": "./sub/../.env" })),
         calls(
             "2",

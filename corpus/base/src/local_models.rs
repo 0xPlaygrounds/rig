@@ -219,9 +219,6 @@ struct Found {
     tools: bool,
 }
 
-/// Each endpoint probed, with its models or why it did not answer.
-type Probed = Vec<(Endpoint, Result<Vec<Found>, String>)>;
-
 /// On a probe's entity while it runs.
 #[derive(Component)]
 struct Probe;
@@ -250,7 +247,7 @@ fn start_probe(commands: &mut Commands, config: &LocalModelsConfig, models: &Mod
     let endpoints = config.endpoints.clone();
     let http = client(models);
     let work = async move {
-        let mut probed = Probed::new();
+        let mut probed = Vec::new();
         for endpoint in endpoints {
             let found = match endpoint.server {
                 Server::Ollama => probe_ollama(&http, endpoint.base()).await,
@@ -375,8 +372,8 @@ async fn fetch(
 /// Takes a finished probe: marks each model available or not, lists the
 /// models in the catalog and points the `local` vendor at their servers.
 fn found(
-    done: On<Add<Done<Probed>>>,
-    mut probes: Query<&mut Done<Probed>>,
+    done: On<Add<Done<Vec<(Endpoint, Result<Vec<Found>, String>)>>>>,
+    mut probes: Query<&mut Done<Vec<(Endpoint, Result<Vec<Found>, String>)>>>,
     mut local: ResMut<LocalModels>,
     mut models: ResMut<Models>,
     mut commands: Commands,

@@ -12,7 +12,12 @@ use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 /// Failure extracting text for embedding.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub struct EmbedError(#[from] crate::http_client::BoxError);
+pub struct EmbedError(
+    #[cfg(not(target_family = "wasm"))]
+    #[from] Box<dyn std::error::Error + Send + Sync>,
+    #[cfg(target_family = "wasm")]
+    #[from] Box<dyn std::error::Error>,
+);
 
 impl EmbedError {
     pub fn new<E>(error: E) -> Self

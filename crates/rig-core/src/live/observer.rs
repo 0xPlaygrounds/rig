@@ -105,8 +105,6 @@ pub struct ObserverOptions {
     pub observe_audio: bool,
 }
 
-type FramePredicate = fn(&serde_json::Map<String, Value>) -> bool;
-
 struct FrameClass {
     is_audio: bool,
     is_startup: bool,
@@ -119,8 +117,8 @@ struct FrameClass {
 fn classify_frame(
     prefix: &str,
     frame: &str,
-    is_audio_frame: FramePredicate,
-    is_startup_frame: FramePredicate,
+    is_audio_frame: fn(&serde_json::Map<String, Value>) -> bool,
+    is_startup_frame: fn(&serde_json::Map<String, Value>) -> bool,
 ) -> FrameClass {
     let Ok(Value::Object(map)) = serde_json::from_str::<Value>(frame) else {
         return FrameClass {
@@ -166,8 +164,8 @@ pub(crate) struct LiveTap {
     observer: Arc<dyn LinkObserver>,
     options: ObserverOptions,
     prefix: &'static str,
-    is_audio_frame: FramePredicate,
-    is_startup_frame: FramePredicate,
+    is_audio_frame: fn(&serde_json::Map<String, Value>) -> bool,
+    is_startup_frame: fn(&serde_json::Map<String, Value>) -> bool,
     phase: StartupPhase,
     startup_settled: bool,
     saw_startup_frame: bool,
@@ -179,8 +177,8 @@ impl LiveTap {
         observer: Arc<dyn LinkObserver>,
         options: ObserverOptions,
         prefix: &'static str,
-        is_audio_frame: FramePredicate,
-        is_startup_frame: FramePredicate,
+        is_audio_frame: fn(&serde_json::Map<String, Value>) -> bool,
+        is_startup_frame: fn(&serde_json::Map<String, Value>) -> bool,
     ) -> Self {
         Self {
             observer,

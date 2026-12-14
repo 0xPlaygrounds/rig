@@ -11,6 +11,7 @@
 //! inherits a secret.
 
 use std::collections::BTreeSet;
+use std::error::Error;
 use std::fmt;
 use std::fs::File;
 use std::io::{IsTerminal, Read, Write};
@@ -25,7 +26,7 @@ use rig_harness_protocol::launch::{Launch, Purpose};
 use rig_harness_protocol::{AgentDescription, BUILD_SAYS, Home, RunDir, config, first_errors};
 
 use super::project::{self, Manifest, PACKAGE, RigSource, path_crates, workspace_dependency};
-use super::{BEVY_VERSION, COMMIT, LONG_VERSION, Result, locks};
+use super::{BEVY_VERSION, COMMIT, LONG_VERSION, locks};
 
 /// Whether a build that is already known gets staged again.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -184,7 +185,7 @@ pub fn compile(
             log.record(&warning);
         }
     }
-    let wanted = (|| -> Result<_> {
+    let wanted = (|| -> Result<_, Box<dyn Error>> {
         let plugins = config::chosen(home)?;
         local_crates(home, &plugins)?;
         Ok((plugins, RigSource::detect(launch.source.as_deref())?))
@@ -199,7 +200,11 @@ pub fn compile(
 }
 
 /// Records a build that succeeded, or fails `built` at [`FailedAt::Build`].
-fn recorded(mut log: BuildLog, built: Result<()>) -> std::result::Result<(), BuildFailure> {
+fn recorded(
+    mut log: BuildLog,
+    built: Result<(),
+    Box<dyn Error>>,
+) -> std::result::Result<(), BuildFailure> {
     match built {
         Ok(()) => {
             log.record("build succeeded");
@@ -217,7 +222,7 @@ fn compile_logged(
     plugins: &config::Plugins,
     source: &RigSource,
     log: &mut BuildLog,
-) -> Result<()> {
+) -> Result<(), Box<dyn Error>> {
     // A build that cannot be made, not a settings mistake: the previous
     // build still starts where a failed build lets it.
     source.check(COMMIT)?;
@@ -309,7 +314,7 @@ pub fn compile_safe(launch: &Launch, output: BuildOutput) -> std::result::Result
         Err(failure) => return Err(log.fail(FailedAt::Settings, &*failure)),
     };
     log.say("Building rig's default plugins for safe mode…");
-    let built = (|| -> Result<()> {
+    let built = (|| -> Result<(), Box<dyn Error>> {
         compile_logged(
             launch,
             &project::safe_project(home),
@@ -332,10 +337,10 @@ pub fn compile_safe(launch: &Launch, output: BuildOutput) -> std::result::Result
 
 /// Rejects aliased or dangling `project/` and `safe-project/` symlinks
 /// before recovery or generation touches either path.
-fn check_distinct_projects(home: &Home) -> Result<()> {
+fn check_distinct_projects(home: &Home) -> Result<(), Box<dyn Error>> {
     let project_dir = home.project();
     let safe_dir = project::safe_project(home);
-    let resolve = |path: &Path| -> Result<Option<PathBuf>> {
+    let resolve = |path: &Path| -> Result<Option<PathBuf>, Box<dyn Error>> {
         let Some(meta) = fs::optional(fs::symlink_metadata(path))? else {
             return Ok(None);
         };
@@ -374,7 +379,7 @@ fn check_distinct_projects(home: &Home) -> Result<()> {
 /// them back, then retires `kept-locks` to `kept-locks.old` before cleanup.
 /// Present entries replace destination files whole; absent entries remove
 /// stale lock files so an empty backup from a new home leaves none behind.
-fn recover_kept_locks(home: &Home) -> Result<()> {
+fn recover_kept_locks(home: &Home) -> Result<(), Box<dyn Error>> {
     let kept = home.root().join("kept-locks");
     let Some(meta) = fs::optional(fs::symlink_metadata(&kept))? else {
         return Ok(());
@@ -402,7 +407,7 @@ fn recover_kept_locks(home: &Home) -> Result<()> {
 
 /// Checks that every `[[plugins.extra]]` crate that is on and comes from a
 /// `path` has a `Cargo.toml` that reads, and says why when one does not.
-fn local_crates(home: &Home, plugins: &config::Plugins) -> Result<()> {
+fn local_crates(home: &Home, plugins: &config::Plugins) -> Result<(), Box<dyn Error>> {
     for extra in plugins.extras_on() {
         if let config::Source::Path(path) = &extra.source
             && let Err(why) = Manifest::read(path)
@@ -423,7 +428,7 @@ fn local_crates(home: &Home, plugins: &config::Plugins) -> Result<()> {
 /// retries a build that was rolled back. Run by an agent's `/reload`
 /// (`RIG_SESSION` set), it stages for that agent's launcher alone. The error
 /// of a failure rig explained is its [`BUILD_SAYS`] line, after the log's path.
-pub fn build(launch: &Launch) -> Result<()> {
+pub fn build(launch: &Launch) -> Result<(), Box<dyn Error>> {
     let home = &launch.home();
     let _lock = locks::hold_build_lock(home, BuildOutput::Live)?;
     let staged = match &launch.carry.session {
@@ -445,7 +450,7 @@ pub fn build(launch: &Launch) -> Result<()> {
 /// agent like [`build`] but stages nothing, and returns its report. Fails,
 /// as a start would refuse, when a table of the home's settings does not
 /// read as the plugin that reads it expects.
-pub fn check(launch: &Launch) -> Result<AgentDescription> {
+pub fn check(launch: &Launch) -> Result<AgentDescription, Box<dyn Error>> {
     let home = &launch.home();
     let _lock = locks::hold_build_lock(home, BuildOutput::Live)?;
     compile(
@@ -613,7 +618,7 @@ impl BuildLog {
     /// Runs `command`, cargo, whose stderr is piped, in a process group of
     /// its own ([`Build`]): passes its stderr on as it comes and logs each
     /// of its lines.
-    fn run(&mut self, command: Command) -> Result<ExitStatus> {
+    fn run(&mut self, command: Command) -> Result<ExitStatus, Box<dyn Error>> {
         let mut build = Build::spawn(command)?;
         self.pass_on(&mut build.child, false);
         Ok(build.child.wait()?)
@@ -816,7 +821,7 @@ impl BuildLog {
 /// for any launcher that differs from this one is older, so it goes. A
 /// good or staged build whose stamp cannot be read fails the build; a
 /// rejected stamp that cannot be read is warned of and counts as none.
-pub fn stage(launch: &Launch, staged: &Path, staging: Staging) -> Result<()> {
+pub fn stage(launch: &Launch, staged: &Path, staging: Staging) -> Result<(), Box<dyn Error>> {
     let home = &launch.home();
     let artifact = artifact(home);
     let built = stamp(&artifact)?;
@@ -910,7 +915,7 @@ const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// the request, has an empty one. Fails when the build exits with a
 /// failure, such as two plugins adding one command, or takes over
 /// [`DESCRIBE_TIMEOUT`].
-pub fn described(launch: &Launch, binary: &Path) -> Result<AgentDescription> {
+pub fn described(launch: &Launch, binary: &Path) -> Result<AgentDescription, Box<dyn Error>> {
     let home = &launch.home();
     if let Some(report) = good_report(home, binary)? {
         return Ok(report);
@@ -947,7 +952,11 @@ pub fn good_report(home: &Home, binary: &Path) -> std::io::Result<Option<AgentDe
 /// reach the user's sessions; it is killed after [`DESCRIBE_TIMEOUT`].
 /// With `settings` ([`env::DESCRIBE_SETTINGS`]) it reads that settings
 /// file, and fails when a start would refuse it.
-fn describe(launch: &Launch, binary: &Path, settings: Option<&Path>) -> Result<String> {
+fn describe(
+    launch: &Launch,
+    binary: &Path,
+    settings: Option<&Path>,
+) -> Result<String, Box<dyn Error>> {
     let run = launch.home().run(std::process::id());
     let scratch = run.path().join("describe");
     fs::remove_dir_all(&scratch).ok();
@@ -984,7 +993,11 @@ fn chunks(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
 /// failed, on one line and without Rust's backtrace hint. Its group is
 /// killed once it exits or the time is up, so nothing it started outlives
 /// it or holds its stderr.
-fn wait_described(mut command: Command, report: &Path, timeout: Duration) -> Result<String> {
+fn wait_described(
+    mut command: Command,
+    report: &Path,
+    timeout: Duration,
+) -> Result<String, Box<dyn Error>> {
     command.stderr(Stdio::piped());
     let mut build = Build::spawn(command)?;
     let child = &mut build.child;
@@ -1047,7 +1060,7 @@ fn wait_described(mut command: Command, report: &Path, timeout: Duration) -> Res
 
 /// Records `trial`, a build that stopped before it was ready, as rejected,
 /// so a start does not stage it again until something changes.
-pub fn reject(home: &Home, trial: &Path) -> Result<()> {
+pub fn reject(home: &Home, trial: &Path) -> Result<(), Box<dyn Error>> {
     fs::write(home.rejected(), stamp(trial)?)?;
     Ok(())
 }
@@ -1110,7 +1123,7 @@ fn check_bevy(
     rig_crates: &BTreeSet<String>,
     rig_version: &str,
     log: &mut BuildLog,
-) -> Result<()> {
+) -> Result<(), Box<dyn Error>> {
     let packages = tree(launch, dir, &[], log).map_err(|failure| {
         let held = log.log_held();
         let local = plugins.extras_on().filter_map(|extra| match &extra.source {
@@ -1398,7 +1411,11 @@ fn takes_bevy(wanted: &str) -> Option<bool> {
 /// the `rig_crates` the agent uses, such as rig-harness from crates.io
 /// beside the checkout's: its types would not be the agent's, which are at
 /// `rig_version`.
-fn check_rig(packages: &[String], rig_crates: &BTreeSet<String>, rig_version: &str) -> Result<()> {
+fn check_rig(
+    packages: &[String],
+    rig_crates: &BTreeSet<String>,
+    rig_version: &str,
+) -> Result<(), Box<dyn Error>> {
     for name in rig_crates {
         let mut copies: Vec<&str> = packages
             .iter()
@@ -1423,7 +1440,12 @@ fn check_rig(packages: &[String], rig_crates: &BTreeSet<String>, rig_version: &s
 /// The lines of `cargo tree` over the agent project in `dir` with `args`, one
 /// package per line, as `name vVERSION (source)`. `log` passes on cargo's
 /// progress and holds the rest ([`BuildLog::end_segment`]).
-fn tree(launch: &Launch, dir: &Path, args: &[&str], log: &mut BuildLog) -> Result<Vec<String>> {
+fn tree(
+    launch: &Launch,
+    dir: &Path,
+    args: &[&str],
+    log: &mut BuildLog,
+) -> Result<Vec<String>, Box<dyn Error>> {
     let mut command = cargo(launch, dir);
     command
         .args(["tree", "--prefix", "none", "--format", "{p}"])

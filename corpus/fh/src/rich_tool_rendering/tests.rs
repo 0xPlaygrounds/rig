@@ -5,7 +5,7 @@ use rig_basics::coding_tools::{EditTool, ShellTool};
 use rig_core::completion::{AssistantContent, Message};
 use rig_core::message::{CallId, ToolCall, ToolFunction, ToolName, ToolResult, UserContent};
 use rig_core::streaming::parse_partial_arguments;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_core::tool::ToolResultContext;
 use rig_harness::rig_ecs::session_log::SessionLogPlugin;
 use rig_harness_test_support::MemoryStore;
@@ -83,7 +83,7 @@ fn edits_read_as_diffs_and_commands_as_command_lines() {
     let source = "fn main() {\n    let a = 1;\n}\n";
     assert!(std::fs::write(dir.join("a.rs"), source).is_ok());
     let edits = json!([{ "old_text": "let a = 1;", "new_text": "let a = 2;" }]);
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("e1", "edit", json!({ "path": "a.rs", "edits": edits })),
         calls("s1", "shell", json!({ "command": "exit 3" })),
         calls("s2", "shell", json!({ "command": "seq 100000" })),

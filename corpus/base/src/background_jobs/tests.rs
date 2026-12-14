@@ -1,7 +1,8 @@
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::{Home, SessionId};
 use rig_harness::host::exit::ExitPlugin;
 use serde_json::json;
@@ -39,7 +40,7 @@ fn session(
     home: &Home,
     id: &SessionId,
     jobs: &str,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     processes: Processes,
 ) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_in(home, id);
@@ -77,7 +78,7 @@ fn a_finished_job_tells_its_idle_agent_and_none_outlives_the_app() {
     let start = |id: &str, command: &str| {
         MockStreamEvent::tool_call(id, "job_start", json!({ "command": command }))
     };
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             start("1", "sleep 0.5; echo finished $VIA"),
             start("2", LONG),
@@ -116,7 +117,7 @@ fn a_job_survives_a_reload_and_the_next_process_reports_its_exit() {
     let jobs = "notify_idle = true\nsurvive_reload = true";
     let home = scratch_home("background-jobs-reload");
     let id = SessionId::generate();
-    let before = MockCompletionModel::from_stream_turns([
+    let before = Model::from_stream_turns([
         calls("1", "job_start", json!({ "command": SLOW, "name": "slow" })),
         reply("started"),
     ]);
@@ -131,7 +132,7 @@ fn a_job_survives_a_reload_and_the_next_process_reports_its_exit() {
     drop(app);
     assert!(running(SLOW), "the job outlives the reloaded process");
 
-    let after = MockCompletionModel::from_stream_turns([reply("seen")]);
+    let after = Model::from_stream_turns([reply("seen")]);
     let (mut app, wakes, _) = session(&home, &id, jobs, &after, Processes::default());
     run_until(&mut app, &wakes, |world| {
         !world.resource::<Ended>().0.is_empty()

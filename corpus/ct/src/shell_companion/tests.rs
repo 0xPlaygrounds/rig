@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness::harness_protocol::{Invocation, SessionId};
 use rig_harness::host::exit::ExitPlugin;
 use rig_harness_test_support::{
@@ -12,9 +12,6 @@ use rig_harness_test_support::{
 
 use super::client::{Words, ask, parse, read_ask, suggest};
 use super::*;
-
-/// What a test's clients printed and how their requests ended.
-type Answered = (String, std::io::Result<Option<String>>);
 
 /// Every [`ShellReplied`].
 #[derive(Resource, Default)]
@@ -30,7 +27,10 @@ fn record(replied: On<ShellReplied>, mut log: ResMut<Replied>) {
 }
 
 /// Asks the session on `socket` from a thread of its own.
-fn client(socket: &Path, request: ShellAsk) -> mpsc::Receiver<Answered> {
+fn client(
+    socket: &Path,
+    request: ShellAsk,
+) -> mpsc::Receiver<(String, std::io::Result<Option<String>>)> {
     let (sender, answered) = mpsc::channel();
     let socket = socket.to_path_buf();
     std::thread::spawn(move || {
@@ -60,8 +60,8 @@ fn drive(app: &mut App, wakes: &mpsc::Receiver<()>, mut done: impl FnMut(&mut Ap
 fn wait_for(
     app: &mut App,
     wakes: &mpsc::Receiver<()>,
-    answered: &mpsc::Receiver<Answered>,
-) -> Answered {
+    answered: &mpsc::Receiver<(String, std::io::Result<Option<String>>)>,
+) -> (String, std::io::Result<Option<String>>) {
     let mut got = None;
     drive(app, wakes, |_| {
         got = got.take().or_else(|| answered.try_recv().ok());
@@ -133,7 +133,7 @@ fn shells_ask_the_running_session_one_at_a_time() {
     let state = project.join(".state");
     assert!(std::fs::create_dir_all(&state).is_ok());
     let marker = project.join("MARKER");
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("w1", "wait", serde_json::json!({})),
         reply("It failed because boom."),
         reply("one"),
@@ -297,7 +297,7 @@ fn without_a_session_a_one_shot_session_answers() {
         assert!(std::fs::write(state.join(name), text).is_ok());
     }
     assert!(std::fs::write(state.join("cwd"), home.root().display().to_string()).is_ok());
-    let model = MockCompletionModel::from_stream_turns([reply("false always fails.")]);
+    let model = Model::from_stream_turns([reply("false always fails.")]);
     let (mut app, wakes) = app_in(&home, &SessionId::generate());
     let arguments = ["--state", &state.display().to_string()]
         .map(str::to_owned)

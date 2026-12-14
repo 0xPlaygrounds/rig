@@ -26,14 +26,10 @@ pub struct Session {
     pub saved: BTreeMap<String, Value>,
     /// What reading it repaired or worked around.
     pub repairs: Vec<Repair>,
-    /// Where each log ended when the session was read or last saved, so a
+    /// Each log's lineage and next `seq` when read or last saved, so a
     /// save refuses a store that moved on.
-    pub(crate) ends: BTreeMap<String, End>,
+    pub(crate) ends: BTreeMap<String, (Lineage, u64)>,
 }
-
-/// Where a log ends: its lineage and the `seq` after its last record. A
-/// write or a rewrite of the log changes it.
-pub(crate) type End = (Lineage, u64);
 
 /// An agent as its log left it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -567,7 +563,7 @@ fn retired_ids<'a>(
 }
 
 /// Where each log of `folded` ends.
-pub(crate) fn ends(folded: &[Folded]) -> BTreeMap<String, End> {
+pub(crate) fn ends(folded: &[Folded]) -> BTreeMap<String, (Lineage, u64)> {
     let end = |log: &Folded| (log.name.clone(), (log.header.lineage, log.next_seq));
     folded.iter().map(end).collect()
 }

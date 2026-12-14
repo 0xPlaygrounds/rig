@@ -20,9 +20,9 @@ use futures::StreamExt as _;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use rig_agent::test_utils::MockHttpResponse;
 use rig_core::http_client::{
-    BoxedStream, DynHttpClient, HttpClientExt, Request, RequestBody, Response,
+    Error, DynHttpClient, HttpClientExt, Request, RequestBody, Response,
 };
-use rig_core::wasm_compat::WasmCompatSend;
+use rig_core::wasm_compat::{WasmBoxedStream, WasmCompatSend};
 use serde::Deserialize;
 
 #[cfg(test)]
@@ -364,7 +364,7 @@ pub fn frames(body: &[u8]) -> Vec<bytes::Bytes> {
 
 /// `entry` as a transport delivers it: a server-sent event stream arrives
 /// one event per chunk.
-fn reply(entry: Option<Entry>) -> rig_core::http_client::Result<Response<BoxedStream>> {
+fn reply(entry: Option<Entry>) -> Result<Response<WasmBoxedStream<'static, Result<bytes::Bytes, Error>>>, Error> {
     let entry = entry.ok_or_else(exhausted)?;
     let (status, body, headers) = entry.parts();
     let chunks = if entry.is_sse() {
@@ -372,7 +372,7 @@ fn reply(entry: Option<Entry>) -> rig_core::http_client::Result<Response<BoxedSt
     } else {
         vec![body]
     };
-    let chunks: BoxedStream = Box::pin(futures::stream::iter(chunks).then(|chunk| async move {
+    let chunks: WasmBoxedStream<'static, Result<bytes::Bytes, Error>> = Box::pin(futures::stream::iter(chunks).then(|chunk| async move {
         tokio::task::yield_now().await;
         Ok::<_, rig_core::http_client::Error>(chunk)
     }));
@@ -388,7 +388,7 @@ impl HttpClientExt for BankHttpClient {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl Future<Output = rig_core::http_client::Result<Response<BoxedStream>>>
+    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<bytes::Bytes, Error>>>, Error>>
     + WasmCompatSend
     + 'static {
         std::future::ready(reply(self.next()))

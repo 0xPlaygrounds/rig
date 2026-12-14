@@ -8,17 +8,18 @@
 
 use futures::StreamExt;
 
+use rig_core::Model;
 use crate::{
     agent::AgentBuilder,
-    test_utils::{MockCompletionModel, MockStreamEvent},
+    test_utils::{MockRuntime, MockScript, MockStreamEvent},
 };
 
-fn unary_model() -> MockCompletionModel {
-    MockCompletionModel::text("collected")
+fn unary_model() -> Model<MockScript, MockRuntime> {
+    Model::text("collected")
 }
 
-fn streaming_model() -> MockCompletionModel {
-    MockCompletionModel::from_stream_turns([[
+fn streaming_model() -> Model<MockScript, MockRuntime> {
+    Model::from_stream_turns([[
         MockStreamEvent::text("streamed"),
         MockStreamEvent::final_response(crate::completion::Usage::default()),
     ]])

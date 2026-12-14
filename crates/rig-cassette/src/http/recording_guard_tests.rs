@@ -67,7 +67,7 @@ impl Session {
     }
 }
 
-fn panic_message(payload: &PanicPayload) -> String {
+fn panic_message(payload: &dyn Any) -> String {
     payload
         .downcast_ref::<String>()
         .cloned()
@@ -105,13 +105,13 @@ async fn a_failed_recording_is_kept_as_an_attempt_and_its_state_is_cleaned_up() 
         .expect("recorded exchange");
 
     // The test body panicked after the provider created state.
-    let failure: PanicPayload = Box::new("the assertion after the call failed");
+    let failure: Box<dyn Any + Send + 'static> = Box::new("the assertion after the call failed");
     let resumed = AssertUnwindSafe(cassette.finish_after_test(Err(failure)))
         .catch_unwind()
         .await
         .expect_err("the test's panic is resumed");
     assert_eq!(
-        panic_message(&resumed),
+        panic_message(resumed.as_ref()),
         "the assertion after the call failed"
     );
 
@@ -171,7 +171,7 @@ async fn an_undeclared_quota_reply_is_refused_and_kept_as_an_attempt() {
         .catch_unwind()
         .await
         .expect_err("the recording is refused");
-    let message = panic_message(&refused);
+    let message = panic_message(refused.as_ref());
     assert!(message.contains("undeclared Quota failure"), "{message}");
     assert!(!session.fixture.exists());
     assert_eq!(session.attempt_files().len(), 1);
@@ -233,7 +233,7 @@ async fn a_declared_auth_failure_is_recorded() {
         .catch_unwind()
         .await
         .expect_err("an undeclared auth failure is refused");
-    assert!(panic_message(&refused).contains("undeclared Auth failure"));
+    assert!(panic_message(refused.as_ref()).contains("undeclared Auth failure"));
     assert!(!session.fixture.exists());
 }
 
@@ -275,7 +275,7 @@ async fn a_stored_response_is_recorded_only_when_the_session_deletes_it() {
         .catch_unwind()
         .await
         .expect_err("stored state is refused");
-    assert!(panic_message(&refused).contains("resp_kept"));
+    assert!(panic_message(refused.as_ref()).contains("resp_kept"));
     assert!(!session.fixture.exists());
 
     // `store: false`: recorded.

@@ -152,7 +152,7 @@ pub struct Coverage {
     /// What the last run found.
     pub last: Option<Checked>,
     /// The lines its tools changed that wait for a check, by file.
-    tracked: Tracked,
+    tracked: BTreeMap<String, Changed>,
     /// Follow-ups sent for the change being checked.
     rounds: u32,
     /// A follow-up that goes with the user's next message.
@@ -166,9 +166,6 @@ struct CoverageRun(Entity);
 /// On a message that carries a follow-up, and on the turn it went into.
 #[derive(Component)]
 struct FollowUp;
-
-/// The changed lines of each file, by the path the tools named.
-type Tracked = BTreeMap<String, Changed>;
 
 /// The lines an agent's tools changed in one file, and the file's text as
 /// they left it.
@@ -198,7 +195,7 @@ struct Ran {
     found: Checked,
     max_rounds: u32,
     /// The uncovered lines, by file, as the files are now.
-    left: Tracked,
+    left: BTreeMap<String, Changed>,
 }
 
 /// Each settled tool call of an agent that names what it writes moves the
@@ -332,11 +329,8 @@ struct Job {
     root: PathBuf,
     /// The session's local scratch directory, where the report goes.
     scratch: Option<PathBuf>,
-    tracked: Tracked,
+    tracked: BTreeMap<String, Changed>,
 }
-
-/// The changed lines of each source file, by tracked path and shown path.
-type Sources = Vec<(String, String, Changed)>;
 
 impl Job {
     /// Reads `coverage.toml`, runs the command (killed with its group if
@@ -351,7 +345,12 @@ impl Job {
         } = self;
         let ws = workspace.clone();
         let started = blocking(move || Ok(start(&*ws, &launcher, &root, scratch, tracked))).await;
-        let (config, sources, out, process) = match started {
+        let Started {
+            config,
+            sources,
+            out,
+            process,
+        } = match started {
             Ok(Ok(Some(started))) => started,
             Ok(Ok(None)) => return ran(Checked::Skipped, 1),
             Ok(Err(why)) => return ran(Checked::Failed(why), 1),
@@ -397,18 +396,19 @@ fn ran(found: Checked, max_rounds: u32) -> Ran {
     Ran {
         found,
         max_rounds,
-        left: Tracked::new(),
+        left: BTreeMap::new(),
     }
 }
 
 /// A started run: its settings, the lines it checks, its report's path
 /// and its process.
-type Started = (
-    CoverageConfig,
-    Sources,
-    PathBuf,
-    rig_harness::rig_tools::process::Process,
-);
+struct Started {
+    config: CoverageConfig,
+    /// Tracked path, displayed path, and changed lines of each source file.
+    sources: Vec<(String, String, Changed)>,
+    out: PathBuf,
+    process: rig_harness::rig_tools::process::Process,
+}
 
 /// Reads the settings, keeps the tracked lines of source files, and
 /// starts the command; `None` when there is nothing to check.
@@ -417,7 +417,7 @@ fn start(
     launcher: &rig_harness::rig_tools::process::Launcher,
     root: &Path,
     scratch: Option<PathBuf>,
-    tracked: Tracked,
+    tracked: BTreeMap<String, Changed>,
 ) -> Result<Option<Started>, String> {
     let Ok(text) = workspace.read_text(&root.join("coverage.toml")) else {
         return Ok(None);
@@ -433,7 +433,7 @@ fn start(
         .map(|glob| Pattern::new(glob).map_err(|error| format!("coverage.toml: {glob}: {error}")))
         .collect::<Result<Vec<_>, _>>()?;
     let canonical = workspace.canonical(root);
-    let sources: Sources = tracked
+    let sources: Vec<(String, String, Changed)> = tracked
         .into_iter()
         .filter_map(|(path, lines)| {
             let shown = relative(Path::new(&path), &canonical, root);
@@ -467,7 +467,12 @@ fn start(
     let process = workspace
         .spawn(launcher, Some(root), "sh".as_ref(), &args, how)
         .map_err(|error| format!("could not start the coverage command: {error}"))?;
-    Ok(Some((config, sources, out, process)))
+    Ok(Some(Started {
+        config,
+        sources,
+        out,
+        process,
+    }))
 }
 
 /// `path` relative to the project, as `/`-separated text.
@@ -506,9 +511,9 @@ fn compare(
     workspace: &dyn Workspace,
     out: &Path,
     format: ReportFormat,
-    sources: Sources,
-) -> (Checked, Tracked) {
-    let mut left = Tracked::new();
+    sources: Vec<(String, String, Changed)>,
+) -> (Checked, BTreeMap<String, Changed>) {
+    let mut left = BTreeMap::new();
     let Ok(report) = workspace.read_text(out) else {
         let why = format!("the command wrote no report at {}", out.display());
         return (Checked::Failed(why), left);

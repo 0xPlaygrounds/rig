@@ -25,7 +25,7 @@ use crate::driver::{Exchange, Opened, Opening, Transport};
 use crate::error::{LinkError, ProviderError};
 use crate::http_client::{NoBody, Request};
 use crate::ws_client::{
-    CloseFrame, ConnectOptions, Frame, FrameSink, WebSocket, WebSocketClientExt,
+    CloseFrame, ConnectOptions, Frame, WebSocket, WebSocketClientExt,
 };
 
 /// What each half tells the other about the two closes.
@@ -63,7 +63,10 @@ impl Closes {
 
 /// The sending half: text frames, and at most one close frame.
 struct Up {
-    sink: FrameSink,
+    #[cfg(not(target_family = "wasm"))]
+    sink: Pin<Box<dyn Sink<Frame, Error = crate::http_client::Error> + Send>>,
+    #[cfg(target_family = "wasm")]
+    sink: Pin<Box<dyn Sink<Frame, Error = crate::http_client::Error>>>,
     closes: Arc<Closes>,
     /// Once the sink's close began: the close frame it found owed and has not sent yet.
     owed: Option<Option<Frame>>,

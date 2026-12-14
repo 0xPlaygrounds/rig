@@ -1405,7 +1405,7 @@ pub struct ModelsReply {
 
 /// Reads a listing reply with the dialect's `model_listing` hook, or as
 /// the `{ "data": [...] }` envelope when the dialect has none.
-pub struct ModelsDecoder(Option<super::ModelCatalogue>);
+pub struct ModelsDecoder(Option<fn(serde_json::Value) -> crate::model::ModelList>);
 
 impl Decoder<ModelListing> for ModelsDecoder {
     type Event = ModelList;

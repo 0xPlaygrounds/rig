@@ -243,15 +243,6 @@ use crate::types::{CandleCompletionResponse, FinishReason};
 /// Maximum cached quantized weight clones retained per model for reuse across requests.
 const MAX_POOLED_WEIGHTS: usize = 4;
 
-type TokenDecodeStream<'a> = DecodeStream<
-    'a,
-    ModelWrapper,
-    NormalizerWrapper,
-    PreTokenizerWrapper,
-    PostProcessorWrapper,
-    DecoderWrapper,
->;
-
 enum GenerationStep {
     /// A token was sampled. Some token sequences need more IDs before they decode to valid UTF-8.
     Token(Option<String>),
@@ -261,7 +252,14 @@ enum GenerationStep {
 
 pub(crate) struct IncrementalTextDecoder<'a> {
     tokenizer: &'a Tokenizer,
-    stream: TokenDecodeStream<'a>,
+    stream: DecodeStream<
+        'a,
+        ModelWrapper,
+        NormalizerWrapper,
+        PreTokenizerWrapper,
+        PostProcessorWrapper,
+        DecoderWrapper,
+    >,
     token_ids: Vec<u32>,
     text: String,
     flushed: bool,

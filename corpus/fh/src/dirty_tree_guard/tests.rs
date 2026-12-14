@@ -4,7 +4,8 @@ use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::{EditTool, ReadTool};
 use rig_basics::subagents::SubagentsPlugin;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::SessionId;
 use rig_harness_test_support::{
     Ended, ToolOutputs, answer_open, app_in, calls, first_agent, log_ended, log_tool_outputs,
@@ -65,8 +66,8 @@ fn edit_call(id: &str, path: &Path) -> MockStreamEvent {
 /// guard; someone answers questions when `answerer`.
 fn start(
     dir: &Path,
-    parent: &MockCompletionModel,
-    sub: &MockCompletionModel,
+    parent: &Model<MockScript, MockRuntime>,
+    sub: &Model<MockScript, MockRuntime>,
     answerer: bool,
 ) -> (App, Receiver<()>) {
     let name = dir
@@ -127,7 +128,7 @@ fn the_first_edit_waits_for_the_users_choice() {
     // A read passes; the edit asks; Stash puts the user's change away.
     let dir = repo("fh-dirty-guard-stash");
     let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
-    let parent = MockCompletionModel::from_stream_turns([
+    let parent = Model::from_stream_turns([
         calls("1", "read", json!({ "path": a })),
         vec![
             edit_call("2", &b),
@@ -135,7 +136,7 @@ fn the_first_edit_waits_for_the_users_choice() {
         ],
         reply("done"),
     ]);
-    let sub = MockCompletionModel::from_stream_turns([reply("unused")]);
+    let sub = Model::from_stream_turns([reply("unused")]);
     let (mut app, wakes) = start(&dir, &parent, &sub, true);
     run_until(&mut app, &wakes, |world| asked(world) == 1);
     assert!(
@@ -166,7 +167,7 @@ fn the_first_edit_waits_for_the_users_choice() {
     let (c, d) = (dir.join("c.txt"), dir.join("d.txt"));
     let b = dir.join("b.txt");
     let task = json!({ "description": "edit d", "prompt": "Edit d.txt.", "model": SUB });
-    let parent = MockCompletionModel::from_stream_turns([
+    let parent = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("t", "task", task),
             edit_call("e1", &b),
@@ -176,7 +177,7 @@ fn the_first_edit_waits_for_the_users_choice() {
         reply("started"),
         reply("all done"),
     ]);
-    let sub = MockCompletionModel::from_stream_turns([
+    let sub = Model::from_stream_turns([
         vec![
             edit_call("s1", &d),
             MockStreamEvent::final_response_with_default_usage(),
@@ -203,14 +204,14 @@ fn the_first_edit_waits_for_the_users_choice() {
 fn a_run_nobody_answers_refuses_by_default() {
     let dir = repo("fh-dirty-guard-headless");
     let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
-    let parent = MockCompletionModel::from_stream_turns([
+    let parent = Model::from_stream_turns([
         vec![
             edit_call("1", &b),
             MockStreamEvent::final_response_with_default_usage(),
         ],
         reply("explained"),
     ]);
-    let sub = MockCompletionModel::from_stream_turns([reply("unused")]);
+    let sub = Model::from_stream_turns([reply("unused")]);
     let (mut app, wakes) = start(&dir, &parent, &sub, false);
     run_until(&mut app, &wakes, |world| {
         !world.resource::<Ended>().0.is_empty()

@@ -47,9 +47,7 @@ impl Plugin for EffectQueryPlugin {
 }
 
 /// The live agents' names by their ids.
-type Names = Arc<HashMap<String, String>>;
-
-fn names(agents: &Query<(&AgentId, &Name)>) -> Names {
+fn names(agents: &Query<(&AgentId, &Name)>) -> Arc<HashMap<String, String>> {
     let names = agents
         .iter()
         .map(|(id, name)| (id.0.clone(), name.as_str().to_owned()));

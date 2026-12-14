@@ -139,11 +139,6 @@ impl Runs for Downlink<Do> {
     }
 }
 
-type Closing<'c, P> = Pin<Box<dyn Future<Output = Result<Probe<P>, ProviderError>> + 'c>>;
-
-/// What an edge was handed: frames, lane ends and its close.
-type Edge = (Vec<(bool, bool)>, usize, Option<Option<u64>>);
-
 /// A session on the memory link, its dial, and what its machine reported.
 struct Real<'c, P: Runs> {
     kind: Kind,
@@ -156,7 +151,7 @@ struct Real<'c, P: Runs> {
     opened: Arc<AtomicBool>,
     again: Arc<AtomicBool>,
     session: Option<LinkSession<Probe<P>>>,
-    closing: Option<Closing<'c, P>>,
+    closing: Option<Pin<Box<dyn Future<Output = Result<Probe<P>, ProviderError>> + 'c>>>,
     /// The machine a close gave back.
     back: Option<Probe<P>>,
     seen: Vec<Saw>,
@@ -295,7 +290,7 @@ where
         }
     }
 
-    fn edge(&self) -> Edge {
+    fn edge(&self) -> (Vec<(bool, bool)>, usize, Option<Option<u64>>) {
         let script = self.memory.script();
         let closed = script.closed.as_ref();
         let closed = closed.map(|close| close.as_ref().map(|close| close.code));

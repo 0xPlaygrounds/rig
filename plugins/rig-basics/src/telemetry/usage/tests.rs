@@ -8,7 +8,8 @@ use rig_core::effect::{EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerK
 use rig_core::error::ErrorReport;
 use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
 use rig_core::streaming::{Item, Part, Relayed, StreamEvent};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::MockStreamEvent;
 use rig_ecs::effects::Handler;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{Ended, app_on, connect, log_ended, reply, run_until};
@@ -35,7 +36,7 @@ fn notices(world: &mut World) -> Vec<String> {
 
 #[test]
 fn spending_is_split_per_model_and_purpose_and_outlives_its_agent() {
-    let model = MockCompletionModel::from_stream_turns([reply("hi"), reply("a summary")]);
+    let model = Model::from_stream_turns([reply("hi"), reply("a summary")]);
     let store = MemoryStore::default();
     let (mut app, wakes) = start(&store);
     let Some(connection) = connect(&model) else {
@@ -209,7 +210,7 @@ fn route(mut calls: Query<&mut ModelRequest, (With<TurnCall>, Added<Admitted>)>,
 
 #[test]
 fn the_context_is_against_the_window_of_the_model_a_call_went_to() {
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::text("hi"),
         MockStreamEvent::final_response_with_total_tokens(500),
     ]]);
@@ -261,7 +262,7 @@ fn the_context_is_against_the_window_of_the_model_a_call_went_to() {
 /// its CallUsage says, as a reply's usage counts.
 #[test]
 fn a_superseded_call_counts_its_call_usage_under_the_model_it_went_to() {
-    let model = MockCompletionModel::from_stream_turns([reply("unused")]);
+    let model = Model::from_stream_turns([reply("unused")]);
     let store = MemoryStore::default();
     let (mut app, wakes) = start(&store);
     let Some(connection) = connect(&model) else {
@@ -306,7 +307,7 @@ fn stale_context_survives_restore_and_unreported_replies_for_each_agent() {
         ]
     };
     let model =
-        MockCompletionModel::from_stream_turns([reported(500), reply("no usage"), reported(700)]);
+        Model::from_stream_turns([reported(500), reply("no usage"), reported(700)]);
     let store = MemoryStore::default();
     let (mut app, wakes) = start(&store);
     let Some(connection) = connect(&model) else {
@@ -424,7 +425,7 @@ fn stale_context_survives_restore_and_unreported_replies_for_each_agent() {
 fn a_context_change_after_a_reply_in_the_same_pass_stays_stale() {
     let store = MemoryStore::default();
     let (mut app, wakes) = start(&store);
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::text("hi"),
         MockStreamEvent::final_response_with_total_tokens(500),
     ]]);
@@ -461,7 +462,7 @@ fn a_context_change_after_a_reply_in_the_same_pass_stays_stale() {
 fn the_meter_shows_unknown_until_the_stale_marker_is_removed() {
     let store = MemoryStore::default();
     let (mut app, _wakes) = start(&store);
-    let model = MockCompletionModel::from_stream_turns([reply("unused")]);
+    let model = Model::from_stream_turns([reply("unused")]);
     let Some(mut connection) = connect(&model) else {
         return;
     };
@@ -517,7 +518,7 @@ fn a_fork_starts_with_no_calls_and_the_context_it_copied() {
         .add_observer(log_ended);
     app.finish();
     app.update();
-    let model = MockCompletionModel::from_stream_turns([reply("hi"), reply("again")]);
+    let model = Model::from_stream_turns([reply("hi"), reply("again")]);
     let Some(mut connection) = connect(&model) else {
         return;
     };

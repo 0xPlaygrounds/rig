@@ -60,10 +60,6 @@ pub struct McpToolCall<'a> {
     pub context: &'a ToolContext,
 }
 
-/// Derives request `_meta` from one tool call; see [`McpTool::with_call_meta`].
-pub(crate) type CallMetaFn =
-    Arc<dyn Fn(&McpToolCall<'_>) -> Option<RequestMetaObject> + Send + Sync>;
-
 /// Default MCP tool-call deadline, overridable through [`McpTool::with_timeout`].
 pub const DEFAULT_MCP_TOOL_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -96,7 +92,8 @@ pub struct McpTool {
     /// Optional per-call deadline. Timeout triggers best-effort cancellation
     /// for requests with an acquired handle; `None` leaves calls unbounded.
     pub(crate) timeout: Option<Duration>,
-    pub(crate) call_meta: Option<CallMetaFn>,
+    pub(crate) call_meta:
+        Option<Arc<dyn Fn(&McpToolCall<'_>) -> Option<RequestMetaObject> + Send + Sync>>,
 }
 
 impl McpTool {

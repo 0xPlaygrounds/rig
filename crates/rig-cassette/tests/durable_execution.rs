@@ -28,10 +28,11 @@ use rig_agent::{
     tool::{Tool, ToolContext, ToolExecutionError},
 };
 use rig_cassette::effect_log::{EffectLog, EffectLogRecorder, EffectLogReplayer};
+use rig_core::Model;
 use rig_core::{
     completion::CompletionRequest,
     effect::{EffectFamily, ToolCallRequest},
-    test_utils::{MockCompletionModel, MockTurn},
+    test_utils::{MockRuntime, MockScript, MockTurn},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -96,8 +97,8 @@ fn tool_call_turn(id: &str, tag: &str) -> MockTurn {
 }
 
 /// Three turns: tool, tool, then the answer.
-fn script() -> MockCompletionModel {
-    MockCompletionModel::from_turns([
+fn script() -> Model<MockScript, MockRuntime> {
+    Model::from_turns([
         tool_call_turn("tc-1", "first"),
         tool_call_turn("tc-2", "second"),
         MockTurn::text("done"),
@@ -105,8 +106,8 @@ fn script() -> MockCompletionModel {
 }
 
 /// Two turns: two tool calls at once, then the answer.
-fn two_calls_script() -> MockCompletionModel {
-    MockCompletionModel::from_turns([
+fn two_calls_script() -> Model<MockScript, MockRuntime> {
+    Model::from_turns([
         MockTurn::from_contents([
             rig_core::message::AssistantContent::ToolCall(rig_core::message::ToolCall::from_wire(
                 "tc-1",
@@ -137,7 +138,7 @@ struct Scenario {
 }
 
 impl Scenario {
-    fn model(self) -> MockCompletionModel {
+    fn model(self) -> Model<MockScript, MockRuntime> {
         if self.two_calls {
             two_calls_script()
         } else {

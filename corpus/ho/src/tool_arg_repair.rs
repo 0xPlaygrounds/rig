@@ -216,11 +216,11 @@ fn schema<'a>(function: &ToolFunction, tools: &'a Query<&ToolDef>) -> Option<&'a
 fn repaired(
     function: &ToolFunction,
     tools: &Query<&ToolDef>,
-) -> Option<(Map<String, Value>, repair::Kinds)> {
+) -> Option<(Map<String, Value>, Vec<&'static str>)> {
     let schema = schema(function, tools).unwrap_or(&Value::Null);
     let (mut arguments, mut kinds) = match &function.invalid_arguments {
         Some(raw) => repair::parse_broken(raw)?,
-        None => (function.arguments.clone(), repair::Kinds::new()),
+        None => (function.arguments.clone(), Vec::new()),
     };
     repair::coerce(&mut arguments, schema, &mut kinds);
     (!kinds.is_empty()).then_some((arguments, kinds))

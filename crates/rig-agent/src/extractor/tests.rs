@@ -8,7 +8,8 @@ use serde_json::json;
 use super::*;
 use crate::agent::{HookAction, HookContext, OutcomeAction, OutcomeEvent, RetryRequest};
 use crate::completion::{PromptError, StructuredOutputError, Usage};
-use crate::test_utils::{MockCompletionModel, MockTurn};
+use rig_core::Model;
+use crate::test_utils::{MockRuntime, MockScript, MockTurn};
 use rig_core::message::{AssistantContent, ToolCall, ToolFunction};
 use rig_core::vector_store::{
     VectorSearchIdResult, VectorSearchRequest, VectorSearchResult, VectorStoreError,
@@ -25,7 +26,7 @@ fn usage(total_tokens: u64) -> Usage {
     Usage::new().total_tokens(total_tokens)
 }
 
-fn extractor(model: MockCompletionModel, retries: usize) -> Extractor<Person> {
+fn extractor(model: Model<MockScript, MockRuntime>, retries: usize) -> Extractor<Person> {
     ExtractorBuilder::new(model).retries(retries).build()
 }
 
@@ -133,7 +134,7 @@ impl AgentHook for SkipUnexpected {
 
 #[tokio::test]
 async fn extractor_dynamic_context_uses_the_agent_hook_lifecycle() {
-    let model = MockCompletionModel::from_turns([submit_turn("John")]);
+    let model = Model::from_turns([submit_turn("John")]);
     let probe = model.clone();
     let queries = Arc::new(Mutex::new(Vec::new()));
     let response = ExtractorBuilder::<Person>::new(model)
@@ -165,7 +166,7 @@ async fn extractor_dynamic_context_uses_the_agent_hook_lifecycle() {
 
 #[tokio::test]
 async fn usage_accumulates_across_failed_attempts() {
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::text("no submit call").with_usage(usage(10)),
         submit_turn("John").with_usage(usage(5)),
     ]);
@@ -185,7 +186,7 @@ async fn usage_accumulates_across_failed_attempts() {
 }
 
 async fn assert_billed_hook_termination_usage(case: &str, phase: StopFirstBilledResponseAt) {
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         submit_turn("ignored").with_usage(usage(10)),
         submit_turn("John").with_usage(usage(5)),
     ]);
@@ -228,7 +229,7 @@ async fn hook_termination_preserves_billed_usage_at_either_phase() {
 
 #[tokio::test]
 async fn unexpected_tool_call_preserves_usage_and_retries() {
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::tool_call("unknown", "unexpected", json!({})).with_usage(usage(10)),
         submit_turn("John").with_usage(usage(5)),
     ]);
@@ -248,7 +249,7 @@ async fn skip_hook_preserves_valid_submit_sibling() {
         tool_call("unknown", "unexpected", json!({})),
         tool_call("submit", SUBMIT_TOOL_NAME, json!({ "name": "John" })),
     ]);
-    let model = MockCompletionModel::from_turns([turn]);
+    let model = Model::from_turns([turn]);
 
     let response = ExtractorBuilder::<Person>::new(model)
         .add_hook(SkipUnexpected)
@@ -263,7 +264,7 @@ async fn skip_hook_preserves_valid_submit_sibling() {
 #[tokio::test]
 async fn exhausted_retries_return_last_error() {
     let model =
-        MockCompletionModel::from_turns([MockTurn::text("no submit call").with_usage(usage(10))]);
+        Model::from_turns([MockTurn::text("no submit call").with_usage(usage(10))]);
 
     let err = extractor(model, 0)
         .extract("John")
@@ -285,7 +286,7 @@ async fn exhausted_retries_return_last_error() {
 #[tokio::test]
 async fn exhausted_retries_return_error_from_final_attempt() {
     let model =
-        MockCompletionModel::from_turns([MockTurn::error("first"), MockTurn::error("second")]);
+        Model::from_turns([MockTurn::error("first"), MockTurn::error("second")]);
 
     let err = extractor(model, 1)
         .extract("John")

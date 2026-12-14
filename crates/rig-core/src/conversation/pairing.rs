@@ -297,7 +297,7 @@ pub struct Normalized {
 /// moves after the entries that answer them. A list [`repair`] leaves as it
 /// is comes back unchanged.
 pub fn normalize(entries: Vec<Entry>) -> Normalized {
-    let (messages, metas): (Vec<Message>, Vec<Meta>) = entries
+    let (messages, metas): (Vec<Message>, Vec<_>) = entries
         .into_iter()
         .map(|entry| {
             let message = Arc::unwrap_or_clone(entry.message);
@@ -350,9 +350,6 @@ pub fn normalize(entries: Vec<Entry>) -> Normalized {
         dropped: dropped.filter_map(|(_, (_, id, ..))| *id).collect(),
     }
 }
-
-/// An entry without its message: author, id, made-time and facts.
-type Meta = (Option<Author>, Option<MessageId>, Option<u64>, ResultFacts);
 
 /// Messages after pairing, with the first walk's repairs. Only normalization
 /// tracks the input indices each message holds anything of.

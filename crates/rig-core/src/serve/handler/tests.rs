@@ -182,7 +182,6 @@ fn writer_execution_outlives_its_final_until_the_owned_future_finishes() {
 fn an_observer_never_changes_what_the_consumer_receives() {
     use crate::message::{AssistantContent, DocumentSourceKind, Image};
 
-    type Shape = fn() -> Reply;
     fn terminal() -> Result<Relayed, ErrorReport> {
         Ok(Relayed::Done(Arc::new(CompletionResponse::new(
             vec![AssistantContent::text("body")],
@@ -197,7 +196,7 @@ fn an_observer_never_changes_what_the_consumer_receives() {
     fn items(items: Vec<Result<Relayed, ErrorReport>>) -> Reply {
         Reply::Stream(Box::pin(futures::stream::iter(items)))
     }
-    let shapes: [(&str, Shape); 6] = [
+    let shapes: [(&str, fn() -> Reply); 6] = [
         ("a completed response with an image", || {
             Reply::Outcome(Ok(Answered::Completion(
                 CompletionResponse::new(

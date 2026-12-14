@@ -4,7 +4,8 @@ use std::sync::mpsc::Receiver;
 use rig_basics::coding_tools::{ReadTool, WriteTool};
 use rig_basics::subagents::{SpawnSubagent, SubagentsPlugin};
 use rig_core::message::Message;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::harness_protocol::Invocation;
 use rig_harness::host::exit::ExitPlugin;
 use rig_harness::load;
@@ -55,7 +56,7 @@ fn start(
     home: &Home,
     id: &SessionId,
     root: &Path,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     counter: bool,
 ) -> (App, Receiver<()>) {
     let (mut app, wakes) = app_in(home, id);
@@ -111,7 +112,7 @@ fn a_bundle_moves_a_session_to_another_checkout() {
 
     // Project A: two turns edit `src/lib.rs`, a helper subagent answers,
     // and the counter plugin saves 3.
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         rewrites("w1", &path_a, "pub fn edited() {}\n"),
         reply("Edited."),
         calls("w2", "write", json!({ "path": path_a, "content": edited })),
@@ -277,7 +278,7 @@ fn a_bundle_moves_a_session_to_another_checkout() {
     // the agent has no model of its own (the default), and a read by the
     // remapped absolute path succeeds.
     let path_b = b.join("src/lib.rs").display().to_string();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("r1", "read", json!({ "path": path_b })),
         reply("It returns 3."),
     ]);

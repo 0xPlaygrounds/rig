@@ -76,7 +76,7 @@ mod middleware {
             &'a self,
             _exchange: Exchange<'a>,
             headers: &'a mut HeaderMap,
-        ) -> WasmBoxedFuture<'a, Result<()>> {
+        ) -> WasmBoxedFuture<'a, Result<(), Error>> {
             Box::pin(async move {
                 self.log("headers");
                 headers.append("x-tag", HeaderValue::from_static(self.tag));
@@ -89,7 +89,7 @@ mod middleware {
             _exchange: Exchange<'a>,
             headers: &'a HeaderMap,
             body: Bytes,
-        ) -> WasmBoxedFuture<'a, Result<Bytes>> {
+        ) -> WasmBoxedFuture<'a, Result<Bytes, Error>> {
             Box::pin(async move {
                 self.log("body");
                 // Every body hook sees the fully mutated headers: its own
@@ -112,7 +112,7 @@ mod middleware {
             _exchange: Exchange<'a>,
             status: StatusCode,
             _headers: &'a HeaderMap,
-        ) -> WasmBoxedFuture<'a, Result<()>> {
+        ) -> WasmBoxedFuture<'a, Result<(), Error>> {
             Box::pin(async move {
                 self.log(&format!("response:{}", status.as_u16()));
                 Ok(())
@@ -170,7 +170,7 @@ mod middleware {
             &'a self,
             _exchange: Exchange<'a>,
             _headers: &'a mut HeaderMap,
-        ) -> WasmBoxedFuture<'a, Result<()>> {
+        ) -> WasmBoxedFuture<'a, Result<(), Error>> {
             let fail = self.0 == "headers";
             Box::pin(async move {
                 if fail {
@@ -189,7 +189,7 @@ mod middleware {
             _exchange: Exchange<'a>,
             _status: StatusCode,
             _headers: &'a HeaderMap,
-        ) -> WasmBoxedFuture<'a, Result<()>> {
+        ) -> WasmBoxedFuture<'a, Result<(), Error>> {
             let fail = self.0 == "response";
             Box::pin(async move {
                 if fail {
@@ -241,7 +241,7 @@ mod middleware {
                 _exchange: Exchange<'a>,
                 status: StatusCode,
                 headers: &'a HeaderMap,
-            ) -> WasmBoxedFuture<'a, Result<()>> {
+            ) -> WasmBoxedFuture<'a, Result<(), Error>> {
                 Box::pin(async move {
                     let content_type = headers
                         .get(http::header::CONTENT_TYPE)
@@ -280,7 +280,7 @@ mod middleware {
             _exchange: Exchange<'a>,
             status: StatusCode,
             headers: &'a HeaderMap,
-        ) -> WasmBoxedFuture<'a, Result<()>> {
+        ) -> WasmBoxedFuture<'a, Result<(), Error>> {
             Box::pin(async move {
                 let wait = headers
                     .get(http::header::RETRY_AFTER)
@@ -333,7 +333,7 @@ mod middleware {
         fn send(
             &self,
             _req: Request<RequestBody>,
-        ) -> impl Future<Output = Result<Response<BoxedStream>>> + WasmCompatSend + 'static
+        ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>> + WasmCompatSend + 'static
         {
             std::future::ready(Err(crate::http_client::Error::transient(
                 std::io::Error::other("connection reset"),
@@ -380,7 +380,7 @@ mod middleware {
             &'a self,
             exchange: Exchange<'a>,
             _headers: &'a mut HeaderMap,
-        ) -> WasmBoxedFuture<'a, Result<()>> {
+        ) -> WasmBoxedFuture<'a, Result<(), Error>> {
             self.note("headers", exchange);
             Box::pin(async { Ok(()) })
         }
@@ -390,7 +390,7 @@ mod middleware {
             exchange: Exchange<'a>,
             _headers: &'a HeaderMap,
             body: Bytes,
-        ) -> WasmBoxedFuture<'a, Result<Bytes>> {
+        ) -> WasmBoxedFuture<'a, Result<Bytes, Error>> {
             self.note("body", exchange);
             Box::pin(async move { Ok(body) })
         }
@@ -400,7 +400,7 @@ mod middleware {
             exchange: Exchange<'a>,
             _status: StatusCode,
             _headers: &'a HeaderMap,
-        ) -> WasmBoxedFuture<'a, Result<()>> {
+        ) -> WasmBoxedFuture<'a, Result<(), Error>> {
             self.note("response", exchange);
             Box::pin(async { Ok(()) })
         }

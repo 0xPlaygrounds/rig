@@ -4,6 +4,7 @@
 //! first_byte_ms, duration_ms, token counts, and outcome — with ZERO prompt,
 //! answer, header, or body text anywhere in tracing output even at TRACE level.
 
+use rig_core::wasm_compat::WasmBoxedStream;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -12,7 +13,7 @@ use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use rig_core::completion::{CompletionRequest, GenerationOptions, ServiceTier};
 use rig_core::decision::{ChoiceOption, DecisionRequest, Question};
-use rig_core::http_client::{BoxedStream, DynHttpClient, HttpClientExt, RequestBody};
+use rig_core::http_client::{Error, DynHttpClient, HttpClientExt, RequestBody};
 use rig_core::providers::openai::OpenAIConfig;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -124,7 +125,7 @@ impl HttpClientExt for TelemetryHttp {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl std::future::Future<Output = rig_core::http_client::Result<Response<BoxedStream>>>
+    ) -> impl std::future::Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>>
     + Send
     + 'static {
         let replies = Arc::clone(&self.replies);
@@ -134,7 +135,7 @@ impl HttpClientExt for TelemetryHttp {
                 .ok()
                 .and_then(|mut q| q.pop_front())
                 .unwrap_or((StatusCode::INTERNAL_SERVER_ERROR, Bytes::new()));
-            let stream: BoxedStream = Box::pin(futures::stream::iter([Ok(body)]));
+            let stream: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(futures::stream::iter([Ok(body)]));
             Ok(Response::builder()
                 .status(status)
                 .header("content-type", "application/json")

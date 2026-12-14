@@ -8,7 +8,8 @@ use rig_core::ProviderResponseError;
 use rig_core::completion::{FinishReason, Message, Usage};
 use rig_core::conversation::Entry;
 use rig_core::message::{AssistantContent, AssistantMessage, CallId, ToolName};
-use rig_core::test_utils::{MockCompletionModel, MockError, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockError, MockStreamEvent};
 use rig_harness::services::ProjectRoot;
 use rig_harness::workspace::ProjectWorkspace;
 use rig_memory::CompactionSettings;
@@ -95,7 +96,7 @@ impl Workspace for Files {
 /// `messages` in its conversation.
 fn agent(
     app: &mut App,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     window: u32,
     messages: Vec<Message>,
 ) -> Option<Entity> {
@@ -159,7 +160,7 @@ fn notices(app: &App) -> Vec<String> {
 }
 
 /// Each request `model` got, as JSON.
-fn sent(model: &MockCompletionModel) -> Vec<String> {
+fn sent(model: &Model<MockScript, MockRuntime>) -> Vec<String> {
     model
         .requests()
         .iter()
@@ -210,7 +211,7 @@ fn a_second_compaction_updates_the_first_summary() {
                  ## Critical Context\n- Release code: ZX-4471";
     let second = "## Goal\nShip the parser.\n\n## Key Decisions\n- **Use sqlite**: one file.\n\n\
                   ## Critical Context\n- Release code: ZX-4471\n- Tests pass.";
-    let model = MockCompletionModel::from_stream_turns([reply(first), reply(second)]);
+    let model = Model::from_stream_turns([reply(first), reply(second)]);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     let mut messages = vec![Message::user("Read src/lib.rs")];
     messages.extend(read("1", "src/lib.rs", "pub fn parse() {}"));
@@ -289,7 +290,7 @@ fn a_tool_chain_near_the_window_compacts_mid_chain_and_finishes() {
             MockStreamEvent::final_response_with_default_usage(),
         ]
     };
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         call(0),
         call(1),
         call(2),
@@ -339,7 +340,7 @@ fn too_long() -> Vec<MockStreamEvent> {
 /// the turn's earlier part rather than sent again as it was.
 #[test]
 fn an_overflow_compacts_and_sends_the_request_again() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         too_long(),
         reply("## Goal\nAnswer the questions."),
         reply("## Original Request\nThe release of the parser."),
@@ -378,7 +379,7 @@ fn an_overflow_compacts_and_sends_the_request_again() {
 /// loop.
 #[test]
 fn an_overflow_recovers_once() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         too_long(),
         reply("## Goal\nAnswer the questions."),
         too_long(),
@@ -416,7 +417,7 @@ fn a_reply_cut_short_by_the_window_compacts_and_is_asked_again() {
         ]
     };
     for enabled in [true, false] {
-        let model = MockCompletionModel::from_stream_turns([
+        let model = Model::from_stream_turns([
             cut(),
             reply("## Goal\nAnswer the questions."),
             reply("done"),
@@ -455,7 +456,7 @@ fn reported_usage_triggers_a_compaction_before_the_next_request() {
         MockStreamEvent::final_response_with_total_tokens(24_000),
     ];
     for enabled in [true, false] {
-        let model = MockCompletionModel::from_stream_turns([
+        let model = Model::from_stream_turns([
             measured.clone(),
             reply("## Goal\nAnswer the questions."),
             reply("second answer"),
@@ -502,7 +503,7 @@ fn reported_usage_triggers_a_compaction_before_the_next_request() {
 /// crosses a 40k window's threshold before the next prompt.
 #[test]
 fn growth_after_a_reply_that_reports_nothing_is_counted() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::text("first answer"),
             MockStreamEvent::final_response_with_total_tokens(20_000),
@@ -549,7 +550,7 @@ fn a_failed_or_cut_summary_keeps_the_messages_and_says_why() {
         "Summarization failed: generation hit the token cap and the summary is incomplete";
     for (failure, why) in [(cut, truncated), (failed, "bad summary")] {
         let store = MemoryStore::default();
-        let model = MockCompletionModel::from_stream_turns([failure]);
+        let model = Model::from_stream_turns([failure]);
         let (mut app, wakes) = start_with(&store, 10, |_| {});
         let agent = agent(&mut app, &model, 200_000, turns(0, 4));
         assert!(agent.is_some(), "the catalog lists the model");
@@ -567,7 +568,7 @@ fn a_failed_or_cut_summary_keeps_the_messages_and_says_why() {
         );
         drop(app);
 
-        let model = MockCompletionModel::from_stream_turns([reply("Ready.")]);
+        let model = Model::from_stream_turns([reply("Ready.")]);
         let (mut resumed, wakes) = start_with(&store, 10, |_| {});
         let reopened = self::agent(&mut resumed, &model, 200_000, Vec::new());
         let Some(reopened) = reopened else {
@@ -659,7 +660,7 @@ fn stopped_by_user(app: &App) -> bool {
 /// left running, and the turn does not come back.
 #[test]
 fn stopping_the_turn_during_a_summary_cancels_the_compaction() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply("## Goal\nAnswer the questions."),
         reply("never asked"),
     ]);
@@ -710,7 +711,7 @@ fn split_turn() -> Vec<Message> {
 /// compaction: nothing is summarized.
 #[test]
 fn stopping_between_the_two_summaries_of_a_split_turn_cancels_the_compaction() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply("## Goal\nAnswer the questions."),
         reply("## Original Request\nThe last question."),
     ]);
@@ -756,7 +757,7 @@ fn stopping_between_the_two_summaries_of_a_split_turn_cancels_the_compaction() {
 #[test]
 fn a_stop_during_the_retry_wait_cancels_the_compaction() {
     let model =
-        MockCompletionModel::from_stream_turns([unavailable(), reply("## Goal\nNever asked.")]);
+        Model::from_stream_turns([unavailable(), reply("## Goal\nNever asked.")]);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     let agent = agent(&mut app, &model, 1_000_000, turns(0, 4));
     assert!(agent.is_some(), "the catalog lists the model");
@@ -816,7 +817,7 @@ fn resend_first_summary(
 /// and all, and the call sent again is retried like the first: it fails once and still goes in.
 #[test]
 fn a_summary_sent_again_mid_flight_is_taken_from_its_successor() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply("## Goal\nThe stale summary."),
         unavailable(),
         reply("## Goal\nThe fresh summary."),
@@ -853,7 +854,7 @@ fn a_summary_sent_again_mid_flight_is_taken_from_its_successor() {
 /// blanks replaces nothing and says why.
 #[test]
 fn a_held_summary_is_applied_as_reviewed_or_cancelled_and_a_blank_one_fails() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply("## Goal\nThe first draft."),
         reply("## Goal\nThe blanked draft."),
         reply("## Goal\nThe second draft."),
@@ -915,7 +916,7 @@ fn a_refused_request_whose_recovery_does_not_go_in_keeps_the_prompt() {
         let failed = vec![MockStreamEvent::Error(MockError::ProviderResponse(
             refused.clone(),
         ))];
-        let model = MockCompletionModel::from_stream_turns([too_long(), failed]);
+        let model = Model::from_stream_turns([too_long(), failed]);
         let keep = if nothing { 1_000_000 } else { 100 };
         let (mut app, wakes) = start_with(&MemoryStore::default(), keep, |app| {
             collect::<rig_ecs::inbox::Recalled>(app);
@@ -966,7 +967,7 @@ fn a_cancelled_or_failed_threshold_summary_sends_the_request_as_it_was() {
     let failed = vec![MockStreamEvent::Error(MockError::ProviderResponse(refused))];
     for (summary, cancel) in [(reply("## Goal\nAnswer."), true), (failed, false)] {
         // The answer is measured well under the window, so no compaction follows the run.
-        let model = MockCompletionModel::from_stream_turns([summary, measured("done", 100)]);
+        let model = Model::from_stream_turns([summary, measured("done", 100)]);
         let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |app| {
             if cancel {
                 app.add_systems(AgentPass, hold_for_review.in_set(ReviewSystems::Act));
@@ -1020,7 +1021,7 @@ fn overflow_recovery_follows_a_threshold_compaction_and_stops_when_disabled() {
         if !enabled {
             script.remove(0);
         }
-        let model = MockCompletionModel::from_stream_turns(script);
+        let model = Model::from_stream_turns(script);
         let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
         app.world_mut()
             .resource_mut::<CompactionDefault>()
@@ -1056,7 +1057,7 @@ fn overflow_recovery_follows_a_threshold_compaction_and_stops_when_disabled() {
 /// asks.
 #[test]
 fn a_turn_asks_for_the_output_room_its_input_leaves() {
-    let model = MockCompletionModel::from_stream_turns([reply("done")]);
+    let model = Model::from_stream_turns([reply("done")]);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     app.world_mut()
         .resource_mut::<CompactionDefault>()
@@ -1099,7 +1100,7 @@ fn what_compactions_replaced_stays_drawn_live_after_a_restart_and_in_a_fork() {
             .collect()
     };
     let store = MemoryStore::default();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply("## Goal\nCancelled."),
         reply("## Goal\nThe first summary."),
         reply("## Goal\nThe second summary."),
@@ -1252,7 +1253,7 @@ fn a_reply_cut_short_is_dropped_when_recovery_does_not_go_through() {
         ]
     };
     for cancel in [false, true] {
-        let model = MockCompletionModel::from_stream_turns([cut(), reply("## Goal\nAnswer.")]);
+        let model = Model::from_stream_turns([cut(), reply("## Goal\nAnswer.")]);
         let keep = if cancel { 100 } else { 1_000_000 };
         let (mut app, wakes) = start_with(&MemoryStore::default(), keep, |app| {
             if cancel {
@@ -1298,7 +1299,7 @@ fn a_prompt_counts_toward_the_recent_messages_kept() {
             reply("## Goal\nAnswer the questions."),
             measured("done", 100),
         ];
-        let model = MockCompletionModel::from_stream_turns(script);
+        let model = Model::from_stream_turns(script);
         let (mut app, wakes) = start_with(&MemoryStore::default(), keep, |_| {});
         let long = "word ".repeat(8_000);
         let asks = [format!("question 0: {long}"), format!("question 1: {long}")];
@@ -1335,7 +1336,7 @@ fn a_prompt_counts_toward_the_recent_messages_kept() {
 /// window: the summary goes before the prompt's request.
 #[test]
 fn a_measured_conversation_compacts_before_the_next_prompt() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply("## Goal\nAnswer the questions."),
         reply("done"),
     ]);
@@ -1373,7 +1374,7 @@ fn a_measured_conversation_compacts_before_the_next_prompt() {
 #[test]
 fn the_threshold_counts_the_request_as_it_is_sent() {
     let script = [reply("## Goal\nAnswer the questions."), reply("done")];
-    let model = MockCompletionModel::from_stream_turns(script);
+    let model = Model::from_stream_turns(script);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |app| {
         let long = |mut calls: Query<&mut ModelRequest, (Added<Admitted>, With<TurnCall>)>| {
             for mut call in &mut calls {
@@ -1435,7 +1436,7 @@ fn until_ended_with_retries(app: &mut App, wakes: &Receiver<()>, count: usize) {
 #[test]
 fn a_kept_tool_result_before_the_prompt_counts() {
     let model =
-        MockCompletionModel::from_stream_turns([reply("## Goal\nRead the file."), reply("done")]);
+        Model::from_stream_turns([reply("## Goal\nRead the file."), reply("done")]);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     let mut messages = turns(0, 2);
     messages.extend(read("1", "src/big.rs", &"x".repeat(100_000)));
@@ -1493,7 +1494,7 @@ fn stopping_a_cut_short_recovery_saves_none_of_the_reply() {
                 ..rig_core::test_utils::mock_final(Usage::new().output_tokens(10))
             },
         ));
-        let model = MockCompletionModel::from_stream_turns([
+        let model = Model::from_stream_turns([
             cut,
             reply("## Goal\nAnswer."),
             measured("done", 100),
@@ -1532,7 +1533,7 @@ fn stopping_a_cut_short_recovery_saves_none_of_the_reply() {
 #[test]
 fn messages_before_the_prompt_it_delivered_are_counted() {
     for inform in [false, true] {
-        let model = MockCompletionModel::from_stream_turns([
+        let model = Model::from_stream_turns([
             reply("## Goal\nRead it."),
             measured("done", 100),
         ]);
@@ -1572,7 +1573,7 @@ fn messages_before_the_prompt_it_delivered_are_counted() {
 /// compaction, and for a conversation within the keep a notice that is no failure.
 #[test]
 fn compact_with_nothing_to_summarize_says_why() {
-    let model = MockCompletionModel::from_stream_turns([reply("## Goal\nAnswer.")]);
+    let model = Model::from_stream_turns([reply("## Goal\nAnswer.")]);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     let compacted = agent(&mut app, &model, 1_000_000, turns(0, 4));
     let Some(compacted) = compacted else {
@@ -1592,7 +1593,7 @@ fn compact_with_nothing_to_summarize_says_why() {
         "{said:?}"
     );
 
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let (mut app, wakes) = start_with(&MemoryStore::default(), 1_000_000, |_| {});
     let agent = agent(&mut app, &model, 1_000_000, turns(0, 2));
     let Some(agent) = agent else {
@@ -1653,7 +1654,7 @@ fn a_summary_is_wrapped_by_the_adapters_once() {
         ),
     ];
     for (case, script) in scripts {
-        let model = MockCompletionModel::from_stream_turns(script);
+        let model = Model::from_stream_turns(script);
         let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |app| {
             app.init_resource::<Rewrapped>();
             app.add_systems(
@@ -1689,7 +1690,7 @@ fn a_summary_is_wrapped_by_the_adapters_once() {
 /// check returns once a recovery was tried.
 #[test]
 fn a_second_refusal_after_recovery_is_not_compacted_again() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         too_long(),
         reply("## Goal\nAnswer."),
         too_long(),
@@ -1728,7 +1729,7 @@ fn a_reply_cut_short_and_left_out_stays_in_the_saved_session() {
             ..rig_core::test_utils::mock_final(Usage::new().output_tokens(10))
         }),
     ];
-    let model = MockCompletionModel::from_stream_turns([cut, reply("The whole answer.")]);
+    let model = Model::from_stream_turns([cut, reply("The whole answer.")]);
     let store = MemoryStore::default();
     let (mut app, wakes) = start_with(&store, 1_000_000, |_| {});
     let agent = agent(&mut app, &model, 200_000, turns(0, 4));
@@ -1780,7 +1781,7 @@ fn a_reply_cut_short_and_left_out_stays_in_the_saved_session() {
 fn a_follow_up_queued_during_compact_keeps_its_file_attached_once() {
     let files = Arc::new(Files::default());
     files.put("note.txt", "NOTE_BODY");
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply("## Goal\nAnswer."),
         measured("It is a note.", 100),
     ]);
@@ -1848,7 +1849,7 @@ fn send_as_compaction_ends(
 /// compaction ends: the next request holds both, the queued one first.
 #[test]
 fn a_follow_up_queued_during_compact_goes_before_a_newer_prompt() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply("## Goal\nAnswer."),
         measured("Both answered.", 100),
         measured("Again.", 100),
@@ -1895,7 +1896,7 @@ fn a_follow_up_queued_during_compact_goes_before_a_newer_prompt() {
 /// reported of a 40k input limit compacts before the next request, though the window is 200k.
 #[test]
 fn a_model_whose_input_limit_is_below_its_window_compacts_before_it_overflows() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         measured("first answer", 30_000),
         reply("## Goal\nAnswer the questions."),
         measured("second answer", 100),
@@ -1926,8 +1927,8 @@ fn a_model_whose_input_limit_is_below_its_window_compacts_before_it_overflows() 
 /// routed afresh. Nothing goes to the agent's own model.
 #[test]
 fn a_rebuilt_call_keeps_its_route_and_a_new_call_is_still_routed() {
-    let own = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
-    let routed = MockCompletionModel::from_stream_turns([
+    let own = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let routed = Model::from_stream_turns([
         too_long(),
         reply("## Goal\nAnswer the questions."),
         unavailable(),
@@ -1986,7 +1987,7 @@ fn a_rebuilt_call_keeps_its_route_and_a_new_call_is_still_routed() {
 /// still queued, the image of one attached; nothing is handed back as text.
 #[test]
 fn messages_sent_during_compact_keep_their_priority_order_and_attachments() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply("## Goal\nAnswer."),
         measured("Steered.", 100),
         measured("Queued.", 100),
@@ -2076,7 +2077,7 @@ fn summary_retries_follow_the_retry_settings_and_leave_the_turns_budget() {
         max_retries: 1,
         ..rig_ecs::retry::RetryPolicy::DEFAULT
     };
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         rate_limited(),
         reply("## Goal\nAnswer the questions."),
         unavailable(),
@@ -2108,7 +2109,7 @@ fn summary_retries_follow_the_retry_settings_and_leave_the_turns_budget() {
     let live = entries(app.world(), agent);
     assert!(live.first().is_some_and(holds_summary), "{live:?}");
 
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         unavailable(),
         unavailable(),
         reply("## Goal\nToo late."),
@@ -2150,7 +2151,7 @@ fn a_cut_short_reply_with_a_tool_call_runs_no_tool_and_is_kept() {
             ..rig_core::test_utils::mock_final(Usage::new().output_tokens(10))
         }),
     ];
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         cut,
         reply("## Goal\nAnswer the questions."),
         measured("done", 100),
@@ -2201,7 +2202,7 @@ fn a_cut_short_reply_with_a_tool_call_runs_no_tool_and_is_kept() {
 #[test]
 fn new_user_input_allows_another_recovery_and_a_summary_does_not() {
     for steered in [false, true] {
-        let model = MockCompletionModel::from_stream_turns([
+        let model = Model::from_stream_turns([
             too_long(),
             reply("## Goal\nAnswer the questions."),
             too_long(),
@@ -2270,7 +2271,7 @@ fn new_user_input_allows_another_recovery_and_a_summary_does_not() {
 #[test]
 fn the_output_clamp_drops_the_usage_when_a_prefix_is_added() {
     for prefix in [false, true] {
-        let model = MockCompletionModel::from_stream_turns([reply("done")]);
+        let model = Model::from_stream_turns([reply("done")]);
         let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |app| {
             if prefix {
                 let few_shot =
@@ -2332,7 +2333,7 @@ fn a_second_reply_cut_short_after_compaction_fails_the_turn_and_runs_no_tool() {
             }),
         ]
     };
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         cut("call-one"),
         reply("## Goal\nAnswer the questions."),
         cut("call-two"),

@@ -10,7 +10,7 @@
 
 use crate::completion;
 use crate::completion::options::FinalBody;
-use crate::driver::{Model, Opened, Opening};
+use crate::driver::{Model, Opened, Opening, Reply};
 use crate::error::{EncodeError, ProviderError};
 use crate::http_client::{self, NoBody};
 use crate::json_utils::Lenient;
@@ -134,7 +134,7 @@ impl ResponsesWebSocketDoneEvent {
         self.response.str("id")
     }
 
-    fn frame(&self) -> Result<Classified, ProviderError> {
+    fn frame(&self) -> Result<WireEvent<ResponsesEvent>, ProviderError> {
         if !self.response.is_object() {
             return Err(ProviderError::Provider(
                 "OpenAI websocket turn ended with response.done before a terminal response body was available".to_owned(),
@@ -373,7 +373,7 @@ impl ResponsesReply {
     /// including its request ID when the error carries a provider response.
     pub fn response(self) -> Result<completion::CompletionResponse, ProviderError> {
         let _entered = self.span.enter();
-        let (reply, out) = self.folding?;
+        let Folding { reply, out } = self.folding?;
         crate::driver::settle(reply.state, out.events, Ok(()), &self.provider, Value::Null).outcome
     }
 
@@ -382,21 +382,19 @@ impl ResponsesReply {
     /// them when it failed.
     fn log_notes(self) {
         let _entered = self.span.enter();
-        if let Ok((mut reply, _)) = self.folding {
+        if let Ok(Folding { mut reply, .. }) = self.folding {
             reply.state.notes.drain(..).for_each(Note::log);
         }
     }
 }
 
-type Classified = WireEvent<ResponsesEvent>;
-
 /// The socket already classified the frame for the public event reader.
 struct SocketDecoder(ResponsesDecoder);
 
-impl Decoder<Completion, Classified> for SocketDecoder {
+impl Decoder<Completion, WireEvent<ResponsesEvent>> for SocketDecoder {
     type Event = ResponsesEvent;
 
-    fn classify(&self, frame: Classified) -> Classified {
+    fn classify(&self, frame: WireEvent<ResponsesEvent>) -> WireEvent<ResponsesEvent> {
         frame
     }
 
@@ -410,17 +408,17 @@ impl Decoder<Completion, Classified> for SocketDecoder {
 }
 
 /// One turn's reply machine, with what it emitted.
-type Folding = (
-    Box<crate::driver::Reply<Completion, Classified, SocketDecoder, document::Response>>,
-    Tx<Downlink<Classified>, Result<Item<StreamEvent>, ProviderError>>,
-);
+struct Folding {
+    reply: Box<Reply<Completion, WireEvent<ResponsesEvent>, SocketDecoder, document::Response>>,
+    out: Tx<Downlink<WireEvent<ResponsesEvent>>, Result<Item<StreamEvent>, ProviderError>>,
+}
 
 impl ResponsesReply {
     /// Step the reply with the frame of one event, or fail it with why the
     /// event fails the turn. Returns whether the frame ended the reply.
-    fn feed(&mut self, frame: Result<Classified, ProviderError>) -> bool {
+    fn feed(&mut self, frame: Result<WireEvent<ResponsesEvent>, ProviderError>) -> bool {
         let _entered = self.span.enter();
-        let Ok((reply, out)) = &mut self.folding else {
+        let Ok(Folding { reply, out }) = &mut self.folding else {
             return false;
         };
         match frame.and_then(|frame| reply.step(Duration::ZERO, Input::Frame(Sole, frame), out)) {
@@ -437,7 +435,7 @@ impl ResponsesReply {
     /// its own, on its reply or its error and on its span.
     fn identify(&mut self, request_id: Option<&String>) {
         match &mut self.folding {
-            Ok((reply, _)) if reply.state.request_id.is_none() => {
+            Ok(Folding { reply, .. }) if reply.state.request_id.is_none() => {
                 reply.state.request_id = request_id.cloned();
             }
             Ok(_) => {}
@@ -590,7 +588,7 @@ impl ResponsesTurns {
         &mut self,
         now: Duration,
         event: &ResponsesWebSocketEvent,
-        frame: Result<Classified, ProviderError>,
+        frame: Result<WireEvent<ResponsesEvent>, ProviderError>,
     ) -> Option<ResponsesReply> {
         let (reply, last_event) = self.flight.as_mut()?;
         // An id-less trailer can only precede the new turn's first event.
@@ -635,7 +633,10 @@ impl Machine for ResponsesTurns {
                 let document = self.wire.reassembler();
                 let reply = crate::driver::Reply::new(create.fold, decoder, Some(document));
                 let mut flight = ResponsesReply {
-                    folding: Ok((Box::new(reply), Default::default())),
+                    folding: Ok(Folding {
+                        reply: Box::new(reply),
+                        out: Tx::default(),
+                    }),
                     provider: self.wire.describe().name.to_owned(),
                     span: create.span,
                 };
@@ -962,7 +963,7 @@ fn provider_error_from_event(error: &ResponsesWebSocketErrorEvent) -> ProviderEr
 /// the reply. Keep the full classified frame for the document reassembler.
 fn parse_server_event(
     payload: &str,
-) -> Result<(ResponsesWebSocketEvent, Result<Classified, ProviderError>), ProviderError> {
+) -> Result<(ResponsesWebSocketEvent, Result<WireEvent<ResponsesEvent>, ProviderError>), ProviderError> {
     use ResponsesWebSocketEvent as Event;
     use serde::de::Error as _;
 

@@ -1,3 +1,5 @@
+use crate::http_client::Error as HttpError;
+use crate::wasm_compat::WasmBoxedStream;
 use super::*;
 use crate::kit::{Manual, Memory};
 use crate::link::Recv;
@@ -150,8 +152,6 @@ pub(crate) struct Replying(
     pub(crate) &'static str,
 );
 
-type Replied = crate::http_client::Result<http::Response<crate::http_client::BoxedStream>>;
-
 thread_local! {
     /// The last request a [`Replying`] was sent on this thread: its method
     /// and URI, its content type, and its JSON body or its form's text parts.
@@ -166,12 +166,12 @@ fn asked<T>(request: &Request<T>, body: Value) {
 }
 
 impl Replying {
-    fn reply(self) -> std::future::Ready<Replied> {
+    fn reply(self) -> std::future::Ready<Result<http::Response<WasmBoxedStream<'static, Result<Bytes, HttpError>>>, HttpError>> {
         let body = bytes::Bytes::from_static(self.2.as_bytes());
         let reply = http::Response::builder()
             .status(self.0)
             .header(http::header::LOCATION, self.1);
-        let body: crate::http_client::BoxedStream = Box::pin(futures::stream::iter([Ok(body)]));
+        let body: WasmBoxedStream<'static, Result<Bytes, HttpError>> = Box::pin(futures::stream::iter([Ok(body)]));
         std::future::ready(reply.body(body).map_err(Into::into))
     }
 }
@@ -180,7 +180,7 @@ impl crate::http_client::HttpClientExt for Replying {
     fn send(
         &self,
         sent: Request<crate::http_client::RequestBody>,
-    ) -> impl Future<Output = Replied> + Send + 'static {
+    ) -> impl Future<Output = Result<http::Response<WasmBoxedStream<'static, Result<Bytes, HttpError>>>, HttpError>> + Send + 'static {
         let text = |part: &crate::http_client::multipart::Part| match part.content() {
             crate::http_client::multipart::PartContent::Text(text) => text.clone().into(),
             crate::http_client::multipart::PartContent::Binary(_) => Value::Null,
@@ -555,12 +555,12 @@ fn alaw_event_silence_floor_and_pcm16_track_alignment_invariants() {
 
 #[test]
 fn lenient_fields_skip_wrong_shapes_but_reject_invalid_contents() {
-    type Object = OptObj<std::collections::BTreeMap<String, u64>>;
+    use std::collections::BTreeMap;
     assert!(matches!(
-        serde_json::from_str::<Object>(r#"[{"n":false}]"#),
+        serde_json::from_str::<OptObj<BTreeMap<String, u64>>>(r#"[{"n":false}]"#),
         Ok(OptObj(None))
     ));
-    assert!(serde_json::from_str::<Object>(r#"{"n":false}"#).is_err());
+    assert!(serde_json::from_str::<OptObj<BTreeMap<String, u64>>>(r#"{"n":false}"#).is_err());
     assert!(serde_json::from_str::<InlineList<u64>>("[1,2,false]").is_err());
     assert!(matches!(
         serde_json::from_str::<InlineList<OptU64>>("[-1,2.0,3]"),

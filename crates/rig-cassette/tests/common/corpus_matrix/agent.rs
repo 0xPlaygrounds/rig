@@ -108,7 +108,7 @@ fn expect_ending(result: Result<String, RunFailure>, ending: Ending, fixture: &s
 fn configure(
     mut builder: AgentBuilder,
     program: &Program,
-    settlement: Option<&super::reasoning::SettlementCapture>,
+    settlement: Option<&super::reasoning::RecordSettled>,
 ) -> AgentBuilder {
     builder = builder.name(OWNER);
     builder = match program.preamble {
@@ -145,7 +145,7 @@ fn configure(
     }
     if let Some(capture) = settlement {
         assert_eq!(program.hooks, &[corpus::Hook::RecordSettled]);
-        builder.add_hook(super::reasoning::RecordSettled(capture.clone()))
+        builder.add_hook(capture.clone())
     } else {
         corpus::with_program_hooks(builder, program)
     }
@@ -346,7 +346,7 @@ where
     T: rig::driver::Transport<W>,
 {
     let program = wire.program(cell);
-    let settlement: Option<super::reasoning::SettlementCapture> =
+    let settlement: Option<super::reasoning::RecordSettled> =
         (cell.reasoning == Some(super::cells::ReasoningCase::Capped)).then(Default::default);
     let recorder = if cell.events {
         rig_cassette::effect_log::EffectLogRecorder::keeping_stream_events()
@@ -400,11 +400,7 @@ where
         }
         super::reasoning::assert_log(cell, wire.thinking, &log);
         if let Some(capture) = settlement {
-            let settled = capture
-                .lock()
-                .expect("settlement capture")
-                .take()
-                .expect("the error settled");
+            let settled = capture.take();
             super::reasoning::assert_history(cell, &log, &settled.messages);
             let error = settled.error.expect("the capped run failed");
             assert!(

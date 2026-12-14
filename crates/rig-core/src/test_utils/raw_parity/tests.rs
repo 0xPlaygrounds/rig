@@ -1158,8 +1158,7 @@ async fn interactions_rebuilds_the_recorded_unary_interaction() {
 /// for different words, are rows by hand.
 #[test]
 fn every_recorded_pair_has_a_row() {
-    type Turns = BTreeMap<(String, String, String), (BTreeSet<String>, BTreeSet<String>)>;
-    let mut turns = Turns::new();
+    let mut turns: BTreeMap<_, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
     let providers = std::fs::read_dir(corpus()).unwrap_or_else(|error| panic!("{error}"));
     for provider in providers.flatten() {
         let name = provider.file_name().to_string_lossy().into_owned();

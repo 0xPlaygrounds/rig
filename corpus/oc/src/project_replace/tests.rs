@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness_test_support::{
     Ended, MemoryStore, ToolOutputs, app_on, calls, connect, first_agent, log_ended,
     log_tool_outputs, reply, run_until, say, scratch_home,
@@ -77,7 +77,7 @@ fn previews_applies_all_or_nothing_and_undoes() {
     });
     let again = json!({ "pattern": "new_name", "replacement": "newer_name" });
     let again_apply = json!({ "pattern": "new_name", "replacement": "newer_name", "apply": true });
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("p1", REPLACE_IN_FILES, rename),
         reply("Previewed."),
         calls("a1", REPLACE_IN_FILES, rename_apply),

@@ -2,7 +2,7 @@ use std::process::Command;
 
 use rig_basics::coding_tools::{ReadTool, WriteTool};
 use rig_basics::telemetry::usage::{AgentUsage, SessionUsage, UsagePlugin};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Ended, app_on, calls, log_ended, reply, run_until, scratch_dir, scripted_models,
@@ -26,13 +26,13 @@ fn repository() -> PathBuf {
 fn a_turn_that_changed_a_file_is_reviewed_once_and_the_agent_fixes_the_findings() {
     let dir = repository();
     let file = dir.join("a.txt").to_string_lossy().into_owned();
-    let main = MockCompletionModel::from_stream_turns([
+    let main = Model::from_stream_turns([
         calls("w1", "write", json!({ "path": file, "content": "x" })),
         reply("done"),
         calls("w2", "write", json!({ "path": file, "content": "x\n" })),
         reply("fixed"),
     ]);
-    let reviewer = MockCompletionModel::from_stream_turns([reply("a.txt lacks a newline")]);
+    let reviewer = Model::from_stream_turns([reply("a.txt lacks a newline")]);
 
     let (mut app, wakes) = app_on(&MemoryStore::default());
     let models = [("corpus/main", &main), ("corpus-review/gpt-x", &reviewer)];

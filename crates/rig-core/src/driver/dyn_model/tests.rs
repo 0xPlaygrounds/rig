@@ -10,8 +10,9 @@ use crate::completion::{CompletionRequest, Usage};
 use crate::message::AssistantContent;
 use crate::operation::Completion;
 use crate::streaming::StreamEvent;
+use crate::Model;
 use crate::test_utils::{
-    CapturedSpan, MockCompletionModel, MockStreamEvent, MockTurn, TraceCapture,
+    CapturedSpan, MockStreamEvent, MockTurn, TraceCapture,
 };
 
 /// Every span `body` opens, without ids.
@@ -69,7 +70,7 @@ fn stream_turn() -> Vec<MockStreamEvent> {
 #[test]
 fn an_erased_unary_call_matches_the_direct_call_and_its_span() {
     let _isolation = crate::test_utils::scoped_tracing_subscriber_guard_blocking();
-    let model = MockCompletionModel::from_turns([unary_turn(), unary_turn()]);
+    let model = Model::from_turns([unary_turn(), unary_turn()]);
     let dyn_model: DynModel<Completion> = model.clone().erase();
 
     let mut direct = None;
@@ -99,7 +100,7 @@ fn an_erased_unary_call_matches_the_direct_call_and_its_span() {
 #[test]
 fn an_erased_stream_yields_the_direct_stream_item_for_item() {
     let _isolation = crate::test_utils::scoped_tracing_subscriber_guard_blocking();
-    let model = MockCompletionModel::from_stream_turns([stream_turn(), stream_turn()]);
+    let model = Model::from_stream_turns([stream_turn(), stream_turn()]);
     let dyn_model = DynModel::from(model.clone());
 
     let mut direct = Vec::new();
@@ -138,7 +139,7 @@ fn an_erased_stream_yields_the_direct_stream_item_for_item() {
 
 #[test]
 fn an_erased_model_names_its_wire() {
-    let erased = MockCompletionModel::text("x").erase();
+    let erased = Model::text("x").erase();
     assert_eq!(erased.name(), crate::test_utils::MOCK_PROVIDER);
     assert_eq!(erased.id(), None);
     assert_eq!(
@@ -158,7 +159,7 @@ fn an_erased_call_on_a_borrowed_prompt_outlives_the_prompt() {
         future
     }
     let dyn_model: DynModel<Completion> =
-        MockCompletionModel::from_turns([MockTurn::text("hi")]).erase();
+        Model::from_turns([MockTurn::text("hi")]).erase();
     let future = {
         let prompt = String::from("Say hi.");
         spawnable(dyn_model.call(prompt.as_str()))

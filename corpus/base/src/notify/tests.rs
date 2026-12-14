@@ -2,7 +2,7 @@ use std::sync::Mutex;
 
 use bevy_time::TimeUpdateStrategy;
 use rig_core::catalog::{Catalog, Connector};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness::rig_ecs::spawn::spawn;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{app_on, connect, reply, run_until};
@@ -46,8 +46,8 @@ fn a_long_turn_and_an_unanswered_picker_notify_but_a_subagent_an_answered_questi
         .insert_resource(Notifier(recording.clone()))
         .add_plugins((AgentPlugin, SessionLogPlugin, NotifyPlugin));
     let (top, sub) = (
-        MockCompletionModel::from_stream_turns([reply("All done.\nmore")]),
-        MockCompletionModel::from_stream_turns([reply("Sub done.")]),
+        Model::from_stream_turns([reply("All done.\nmore")]),
+        Model::from_stream_turns([reply("Sub done.")]),
     );
     let lines = connect(&top).zip(connect(&sub));
     assert!(lines.is_some(), "the built-in catalog lists the model");

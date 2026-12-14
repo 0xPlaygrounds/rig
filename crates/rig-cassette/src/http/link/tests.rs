@@ -192,7 +192,7 @@ impl Cell {
     }
 
     /// Record against a peer that sends `frames` and then ends its stream.
-    async fn recording(frames: Vec<Result<Frame>>) -> (Self, Live) {
+    async fn recording(frames: Vec<Result<Frame, Error>>) -> (Self, Live) {
         let dir = assert_fs::TempDir::new().expect("scratch directory");
         let live = Live {
             frames: Arc::new(Mutex::new(frames)),
@@ -222,7 +222,7 @@ fn written(root: &std::path::Path) -> String {
 /// rejects the dial, never answers it, or fails every write.
 #[derive(Clone, Default)]
 struct Live {
-    frames: Arc<Mutex<Vec<Result<Frame>>>>,
+    frames: Arc<Mutex<Vec<Result<Frame, Error>>>>,
     forwarded: Arc<Mutex<Vec<Frame>>>,
     dialled: Arc<Mutex<Vec<String>>>,
     rejects: bool,
@@ -243,7 +243,7 @@ impl WebSocketClientExt for Live {
         &self,
         request: Request<NoBody>,
         _options: ConnectOptions,
-    ) -> Result<WebSocket> {
+    ) -> Result<WebSocket, Error> {
         lock(&self.dialled).push(request.uri().to_string());
         let mut headers = http::HeaderMap::new();
         headers.insert("x-request-id", http::HeaderValue::from_static("req_live"));
@@ -276,7 +276,7 @@ impl WebSocketClientExt for Live {
         // A sender whose receiver is gone fails its readiness and its hand-over.
         let (gone, _) = futures::channel::mpsc::channel(0);
         let gone = gone.sink_map_err(|error| Error::transient(std::io::Error::other(error)));
-        let sink: FrameSink = match self.broken {
+        let sink: Pin<Box<dyn Sink<Frame, Error = Error> + Send>> = match self.broken {
             true => Box::pin(gone),
             false => Box::pin(sink),
         };
@@ -296,11 +296,11 @@ impl WebSocketClientExt for Live {
 
 const CANARY: &str = "canary-of-no-known-key-shape-0123456789";
 
-async fn dial(links: &Links) -> Result<WebSocket> {
+async fn dial(links: &Links) -> Result<WebSocket, Error> {
     dial_within(links, None).await
 }
 
-async fn dial_within(links: &Links, timeout: Option<Duration>) -> Result<WebSocket> {
+async fn dial_within(links: &Links, timeout: Option<Duration>) -> Result<WebSocket, Error> {
     let request = Request::get("ws://replay.invalid/v1/socket")
         .header("authorization", format!("Bearer {CANARY}"));
     links
@@ -1151,7 +1151,7 @@ async fn a_reader_refuses_a_link_it_cannot_play() {
     );
 }
 
-fn peer() -> Vec<Result<Frame>> {
+fn peer() -> Vec<Result<Frame, Error>> {
     let bye = CloseFrame {
         code: 1000,
         reason: "see you".to_owned(),
@@ -1427,7 +1427,7 @@ async fn a_refused_or_incomplete_recording_leaves_structure_and_no_payload() {
         format!("exchange 1 entry {at}: down {kind} refused by {rule}")
     };
     let told = || Ok(text(json!({"type": "told", "said": "marker"}).to_string()));
-    let cases: Vec<(Vec<Frame>, Vec<Result<Frame>>, String)> = vec![
+    let cases: Vec<(Vec<Frame>, Vec<Result<Frame, Error>>, String)> = vec![
         (
             vec![text(
                 r#"{"type":"ask","said":"marker","keep":true,"keep":false}"#,

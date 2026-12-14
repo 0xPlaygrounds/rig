@@ -6,7 +6,8 @@ use rig_basics::telemetry::usage::{TurnUsage, UsagePlugin};
 use rig_core::completion::{FinishReason, Usage};
 use rig_core::message::{Message as Said, StopReason};
 use rig_core::operation::Finish;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::{
     Collected, Ended, MemoryStore, ToolOutputs, app_on, calls, collect, log_ended,
     log_tool_outputs, reply, run_until, scratch_dir, scripted_models, tui_view,
@@ -36,7 +37,7 @@ fn cut_text(text: &str) -> Vec<MockStreamEvent> {
 
 /// One turn asking `ask` of the scripted `model`, run to its end in a
 /// project at `root`.
-fn run_turn(model: &MockCompletionModel, root: PathBuf, ask: &str) -> (App, Entity) {
+fn run_turn(model: &Model<MockScript, MockRuntime>, root: PathBuf, ask: &str) -> (App, Entity) {
     let (mut app, wakes, agent) = start_turn(model, root, ask, |_| {});
     run_until(&mut app, &wakes, |world| {
         !world.resource::<Ended>().0.is_empty()
@@ -47,7 +48,7 @@ fn run_turn(model: &MockCompletionModel, root: PathBuf, ask: &str) -> (App, Enti
 /// One turn asking `ask` of the scripted `model` in a project at `root`,
 /// started in an app `with` changed first.
 fn start_turn(
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     root: PathBuf,
     ask: &str,
     with: impl FnOnce(&mut App),
@@ -114,7 +115,7 @@ fn text_of(answer: &AssistantMessage) -> String {
 
 #[test]
 fn a_cut_reply_is_continued_and_joined_at_the_seam() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         cut_text("The three steps are: 1. parse 2. val"),
         vec![
             MockStreamEvent::text("2. validate 3. emit."),
@@ -158,7 +159,7 @@ fn a_cut_reply_is_continued_and_joined_at_the_seam() {
 #[test]
 fn a_cut_write_is_never_run_and_asked_for_again() {
     let content = "line 1\nline 2\nline 3\n";
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             // A complete call before the cut one is kept and runs once.
             MockStreamEvent::tool_call("w0", "write", json!({ "path": "a.txt", "content": "a" })),
@@ -219,7 +220,7 @@ fn hold_continuations(
 
 #[test]
 fn a_stop_during_a_continuation_keeps_the_calls_it_carried_never_run() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("w0", "write", json!({ "path": "a.txt", "content": "a" })),
             MockStreamEvent::text("Now the long one"),
@@ -260,7 +261,7 @@ fn a_stop_during_a_continuation_keeps_the_calls_it_carried_never_run() {
 
 #[test]
 fn a_reply_cut_too_often_is_kept_with_a_notice() {
-    let model = MockCompletionModel::from_stream_turns(
+    let model = Model::from_stream_turns(
         ["alpha ", "bravo ", "charlie ", "delta "].map(cut_text),
     );
     let (app, agent) = run_turn(&model, scratch_dir("auto-continue-limit"), "Go on.");

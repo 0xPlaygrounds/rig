@@ -407,17 +407,6 @@ fn talk(
     notices.write(Notice::info(agent, text));
 }
 
-/// A subagent as `/subagents` shows it.
-type Listed<'a> = (
-    &'a AgentId,
-    Option<&'a AgentTitle>,
-    Option<&'a ModelChoice>,
-    &'a Conversation,
-    Option<&'a AgentUsage>,
-    Option<&'a FinishedAt>,
-    Has<ActiveTurn>,
-);
-
 /// How long ago `then`, in milliseconds since the Unix epoch, was.
 fn ago(then: u64) -> String {
     let secs = now_ms().saturating_sub(then) / 1000;
@@ -432,7 +421,18 @@ fn ago(then: u64) -> String {
 /// when it finished.
 fn list(
     In(args): In<CommandArgs>,
-    subagents: Query<Listed, With<Subtask>>,
+    subagents: Query<
+        (
+            &AgentId,
+            Option<&AgentTitle>,
+            Option<&ModelChoice>,
+            &Conversation,
+            Option<&AgentUsage>,
+            Option<&FinishedAt>,
+            Has<ActiveTurn>,
+        ),
+        With<Subtask>,
+    >,
     mut notices: MessageWriter<Notice>,
 ) {
     let mut rows: Vec<(u64, String)> = subagents

@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use corpus_rf_01::{InMemoryStore, SharedThread};
 use rig_agent::AgentBuilder;
+use rig_core::Model;
 use rig_core::message::Message;
-use rig_core::test_utils::{MockCompletionModel, MockTurn};
+use rig_core::test_utils::MockTurn;
 
 const THREAD: &str = "customer-7";
 
@@ -19,7 +20,7 @@ async fn main() {
         std::process::exit(2);
     }
     let turns = (1..=6).map(|n| MockTurn::text(format!("Support reply #{n}")));
-    let agent = AgentBuilder::new(MockCompletionModel::from_turns(turns)).build();
+    let agent = AgentBuilder::new(Model::from_turns(turns)).build();
     let store = InMemoryStore::with_latency(Duration::from_millis(20));
     let shared = Arc::new(SharedThread::new(agent, store.clone()));
 

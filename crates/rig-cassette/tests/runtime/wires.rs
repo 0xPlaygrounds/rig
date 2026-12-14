@@ -20,9 +20,7 @@ use crate::corpus_matrix::{Wire, cells, cells::ThinkingWire, corpus::TypedOption
 const KEY: &str = "bank";
 const BASE_URL: &str = "http://bank.invalid";
 
-pub(crate) type OpenAi = Wire<rig::Model<OpenAiWire>>;
-
-pub(crate) fn deepseek(http: DynHttpClient) -> OpenAi {
+pub(crate) fn deepseek(http: DynHttpClient) -> Wire<rig::Model<OpenAiWire>> {
     let client = OpenAiModels::new(
         OpenAIConfig::with_key(&DEEPSEEK, KEY).with_base_url(BASE_URL),
         http,
@@ -37,7 +35,7 @@ pub(crate) fn deepseek(http: DynHttpClient) -> OpenAi {
     }
 }
 
-pub(crate) fn doubleword(http: DynHttpClient) -> OpenAi {
+pub(crate) fn doubleword(http: DynHttpClient) -> Wire<rig::Model<OpenAiWire>> {
     let client = OpenAiModels::new(
         OpenAIConfig::with_key(&DOUBLEWORD, KEY).with_base_url(BASE_URL),
         http,
@@ -52,7 +50,7 @@ pub(crate) fn doubleword(http: DynHttpClient) -> OpenAi {
     }
 }
 
-pub(crate) fn venice(http: DynHttpClient) -> OpenAi {
+pub(crate) fn venice(http: DynHttpClient) -> Wire<rig::Model<OpenAiWire>> {
     let client = OpenAiModels::new(
         OpenAIConfig::with_key(&VENICE, KEY).with_base_url(BASE_URL),
         http,
@@ -79,7 +77,7 @@ pub(crate) fn openai_chat(http: DynHttpClient) -> Wire<rig::Model<Chat>> {
     }
 }
 
-pub(crate) fn openai_responses(http: DynHttpClient) -> OpenAi {
+pub(crate) fn openai_responses(http: DynHttpClient) -> Wire<rig::Model<OpenAiWire>> {
     let client = OpenAiModels::new(OpenAIConfig::new(KEY).with_base_url(BASE_URL), http);
     Wire {
         thinking: ThinkingWire::OpenAiResponses,
@@ -124,7 +122,7 @@ fn thinking_disabled() -> TypedOptions {
     TypedOptions::generation(GenerationOptions::default().reasoning(Reasoning::Off))
 }
 
-pub(crate) fn deepseek_flash(http: DynHttpClient) -> OpenAi {
+pub(crate) fn deepseek_flash(http: DynHttpClient) -> Wire<rig::Model<OpenAiWire>> {
     let client = OpenAiModels::new(
         OpenAIConfig::with_key(&DEEPSEEK, KEY).with_base_url(BASE_URL),
         http,
@@ -184,7 +182,7 @@ pub(crate) fn openai_chat_mini(http: DynHttpClient) -> Wire<rig::Model<Chat>> {
     }
 }
 
-pub(crate) fn openai_responses_mini(http: DynHttpClient) -> OpenAi {
+pub(crate) fn openai_responses_mini(http: DynHttpClient) -> Wire<rig::Model<OpenAiWire>> {
     let client = OpenAiModels::new(OpenAIConfig::new(KEY).with_base_url(BASE_URL), http);
     Wire {
         thinking: ThinkingWire::OpenAiResponses,
@@ -203,7 +201,7 @@ pub(crate) fn openai_chat_image(http: DynHttpClient) -> Wire<rig::Model<Chat>> {
     }
 }
 
-pub(crate) fn openai_responses_image(http: DynHttpClient) -> OpenAi {
+pub(crate) fn openai_responses_image(http: DynHttpClient) -> Wire<rig::Model<OpenAiWire>> {
     Wire {
         route: None,
         ..openai_responses(http)
@@ -224,7 +222,7 @@ pub(crate) fn anthropic_sonnet(
     }
 }
 
-pub(crate) fn deepseek_scripted(http: DynHttpClient) -> OpenAi {
+pub(crate) fn deepseek_scripted(http: DynHttpClient) -> Wire<rig::Model<OpenAiWire>> {
     Wire {
         route: None,
         ..deepseek(http)

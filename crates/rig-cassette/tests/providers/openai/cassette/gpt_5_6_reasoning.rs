@@ -62,7 +62,7 @@ async fn prompt_with_reasoning(
     model: &Model<OpenAiWire>,
     effort: Effort,
     options: ProviderOptions,
-) -> (CompletionResponse, Reasoning) {
+) -> (CompletionResponse, [Option<String>; 4]) {
     let request = CompletionRequest::new(PROMPT)
         .reasoning(effort)
         .provider_options(options);
@@ -76,12 +76,8 @@ async fn prompt_with_reasoning(
     (response, extras)
 }
 
-/// The effective reasoning a reply reports: effort, mode, context and
-/// summary.
-type Reasoning = [Option<String>; 4];
-
 /// The effective reasoning `response` reports.
-fn reasoning(response: &CompletionResponse) -> Reasoning {
+fn reasoning(response: &CompletionResponse) -> [Option<String>; 4] {
     [
         reply::REASONING_EFFORT,
         reply::REASONING_MODE,
@@ -92,7 +88,7 @@ fn reasoning(response: &CompletionResponse) -> Reasoning {
 }
 
 /// `extras` as text.
-fn reasoning_of(extras: &Reasoning) -> [Option<&str>; 4] {
+fn reasoning_of(extras: &[Option<String>; 4]) -> [Option<&str>; 4] {
     extras.each_ref().map(Option::as_deref)
 }
 

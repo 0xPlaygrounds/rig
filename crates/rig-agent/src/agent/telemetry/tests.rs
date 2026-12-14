@@ -7,8 +7,9 @@ use crate::agent::{
     HookAction, HookContext, RequestPatch,
 };
 use crate::completion::{CompletionRequest, Usage};
+use rig_core::Model;
 use crate::test_utils::{
-    CapturedSpan, MockAddTool, MockCompletionModel, MockStreamEvent, MockSubtractTool, MockTurn,
+    CapturedSpan, MockAddTool, MockStreamEvent, MockSubtractTool, MockTurn,
     TraceCapture,
 };
 use rig_core::effect::EffectKind;
@@ -57,12 +58,12 @@ async fn capture(
     let _default = tracing::subscriber::set_default(capture.subscriber());
     // Warm the driver under test so its callsites register with this subscriber.
     let warmup = if streaming {
-        MockCompletionModel::from_stream_turns([[
+        Model::from_stream_turns([[
             MockStreamEvent::text("warmup"),
             MockStreamEvent::final_response(Usage::default()),
         ]])
     } else {
-        MockCompletionModel::text("warmup")
+        Model::text("warmup")
     };
     drive(
         AgentBuilder::new(warmup).build().prompt("warmup"),
@@ -73,7 +74,7 @@ async fn capture(
     capture.clear();
 
     let model = if streaming {
-        MockCompletionModel::from_stream_turns([
+        Model::from_stream_turns([
             vec![
                 MockStreamEvent::tool_call("call-add", "add", json!({"x": 2, "y": 3})),
                 MockStreamEvent::final_response(Usage::default()),
@@ -84,7 +85,7 @@ async fn capture(
             ],
         ])
     } else {
-        MockCompletionModel::from_turns([
+        Model::from_turns([
             MockTurn::tool_call("call-add", "add", json!({"x": 2, "y": 3})),
             MockTurn::text("done"),
         ])

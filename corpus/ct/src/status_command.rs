@@ -267,17 +267,6 @@ fn reload_settings(
     }
 }
 
-/// The agents as [`observe`] reads them.
-type Observed<'a> = (
-    &'a Name,
-    &'a Conversation,
-    &'a LastUsage,
-    Option<&'a ModelChoice>,
-    Option<&'a Connection>,
-    Has<ActiveTurn>,
-    Has<ContextStale>,
-);
-
 /// Brings the [`StatusInput`] up to date, and wants a run when it changed.
 fn observe(
     (shown, root, paths, title, spending): (
@@ -287,7 +276,18 @@ fn observe(
         Option<Res<SessionTitle>>,
         Option<Res<SessionUsage>>,
     ),
-    agents: Query<Observed, With<Agent>>,
+    agents: Query<
+        (
+            &Name,
+            &Conversation,
+            &LastUsage,
+            Option<&ModelChoice>,
+            Option<&Connection>,
+            Has<ActiveTurn>,
+            Has<ContextStale>,
+        ),
+        With<Agent>,
+    >,
     mut input: ResMut<StatusInput>,
     mut runs: ResMut<Runs>,
 ) {

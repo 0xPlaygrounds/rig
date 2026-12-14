@@ -31,21 +31,20 @@ macro_rules! ok {
 const SERVICE: &str = "google.ai.generativelanguage.v1beta.GenerativeService";
 const STOP: i32 = proto::candidate::FinishReason::Stop as i32;
 
-/// One scripted reply: its messages, or a status that ends it.
-type Reply = Vec<Result<GenerateContentResponse, tonic::Status>>;
-
 /// The fake: answers each `GenerateContent`/`StreamGenerateContent` with the
 /// next scripted reply and records the request; answers `EmbedContent` with
 /// a vector whose first value is the number in the text.
 #[derive(Clone, Default)]
 struct Fake {
-    script: Arc<Mutex<VecDeque<Reply>>>,
+    script: Arc<Mutex<VecDeque<Vec<Result<GenerateContentResponse, tonic::Status>>>>>,
     seen: Arc<Mutex<Vec<GenerateContentRequest>>>,
     embeds: Arc<Mutex<Vec<EmbedContentRequest>>>,
 }
 
 impl Fake {
-    fn new(replies: impl IntoIterator<Item = Reply>) -> Self {
+    fn new(
+        replies: impl IntoIterator<Item = Vec<Result<GenerateContentResponse, tonic::Status>>>,
+    ) -> Self {
         let fake = Self::default();
         if let Ok(mut script) = fake.script.lock() {
             script.extend(replies);
@@ -53,7 +52,10 @@ impl Fake {
         fake
     }
 
-    fn next(&self, request: GenerateContentRequest) -> Reply {
+    fn next(
+        &self,
+        request: GenerateContentRequest,
+    ) -> Vec<Result<GenerateContentResponse, tonic::Status>> {
         if let Ok(mut seen) = self.seen.lock() {
             seen.push(request);
         }

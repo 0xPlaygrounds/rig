@@ -91,8 +91,6 @@ pub fn setup_for_a_call(model: &str) -> LiveSetup {
 }
 
 // Reply (None for the person), item and content index, in first-seen order.
-type Part = (Option<u64>, Option<String>, Option<u64>);
-
 /// What the scenario gave.
 #[derive(Debug, Default)]
 pub struct Told {
@@ -100,7 +98,7 @@ pub struct Told {
     pub model: String,
     /// What the provider heard the person say.
     pub heard: String,
-    parts: Vec<(Part, String)>,
+    parts: Vec<((Option<u64>, Option<String>, Option<u64>), String)>,
     /// Each reply by its number: how it ended, the bytes of audio emitted
     /// for it, and what it said.
     pub replies: Vec<(u64, Option<ReplyStatus>, usize, String)>,
@@ -143,7 +141,7 @@ impl Told {
     }
 
     /// A piece adds to its item's words; a whole transcript replaces them.
-    fn words(&mut self, key: Part, text: &str, done: bool) {
+    fn words(&mut self, key: (Option<u64>, Option<String>, Option<u64>), text: &str, done: bool) {
         let reply = key.0;
         match self.parts.iter_mut().find(|(at, _)| *at == key) {
             Some((_, words)) if done => text.clone_into(words),
@@ -456,7 +454,7 @@ impl WebSocketClientExt for Wrong {
         &self,
         request: Request<NoBody>,
         options: ConnectOptions,
-    ) -> rig::http_client::Result<WebSocket> {
+    ) -> Result<WebSocket, rig::http_client::Error> {
         let query = request.uri().query().unwrap_or_default();
         let track = query.starts_with("track=");
         let mut socket = self.backend.connect(request, options).await?;

@@ -2,7 +2,8 @@ use rig_basics::coding_tools::ReadTool;
 use rig_basics::subagents::SubagentsPlugin;
 use rig_basics::telemetry::effect_log::EffectLogPlugin;
 use rig_core::catalog::{Catalog, Connector};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::{app_in, connect, run_until, scratch_home};
 use serde_json::{Value, json};
 
@@ -23,7 +24,7 @@ fn says(text: &str) -> Vec<MockStreamEvent> {
 }
 
 /// `model`, pricing its replies as the catalog model [`connect`] names.
-fn priced(model: MockCompletionModel) -> MockCompletionModel {
+fn priced(model: Model<MockScript, MockRuntime>) -> Model<MockScript, MockRuntime> {
     match Catalog::builtin().resolve("deepseek/deepseek-flash") {
         Ok(spec) => model.priced_as(spec.shared()),
         Err(_) => model,
@@ -46,7 +47,7 @@ fn exports_the_saved_session_with_the_subagent_under_its_task_call() {
     // model of its own.
     let read = json!({ "path": notes.display().to_string() });
     let task = json!({ "description": "Find the answer", "prompt": "Answer briefly." });
-    let parent_model = priced(MockCompletionModel::from_stream_turns([
+    let parent_model = priced(Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("r1", "read", read),
             MockStreamEvent::tool_call("t1", "task", task),
@@ -55,7 +56,7 @@ fn exports_the_saved_session_with_the_subagent_under_its_task_call() {
         says("Waiting for the subagent."),
         says("Done."),
     ]));
-    let child_model = priced(MockCompletionModel::from_stream_turns([says("sub-answer")]));
+    let child_model = priced(Model::from_stream_turns([says("sub-answer")]));
     app.insert_resource(ProjectRoot(project.clone()))
         .insert_resource(Models(Connector::new(Catalog::default())));
     let child_connection = connect(&child_model);

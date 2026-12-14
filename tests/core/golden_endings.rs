@@ -5,7 +5,7 @@
 //! empty record. The run ends in `Cancelled` with the hook's reason.
 
 use rig::agent::AgentBuilder;
-use rig::test_utils::MockCompletionModel;
+use rig::Model;
 use rig_cassette::agent::AgentReplayExt;
 
 use super::cancelled_reason;
@@ -22,7 +22,7 @@ async fn stops_before_any_dispatch(
 ) -> rig_cassette::effect_log::EffectLog {
     let settled = RecordSettled::default();
     let recorder = rig_cassette::effect_log::EffectLogRecorder::new();
-    let agent = AgentBuilder::new(MockCompletionModel::text("never asked"))
+    let agent = AgentBuilder::new(Model::text("never asked"))
         .name("golden")
         .preamble("Use the add tool.")
         .tool(Add)
