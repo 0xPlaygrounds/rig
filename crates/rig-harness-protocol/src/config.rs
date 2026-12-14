@@ -244,6 +244,9 @@ in settings.toml, and /budget.";
             off rig_basics::subagents::SubagentsPlugin, "rig-basics", "Subagents", [], None,
                 "Subagents: the task, message and wait tools, with which the agent starts other \
 agents, messages them and waits on their reports. Adds the agent picker.";
+            off rig_basics::review_desk::ReviewDeskPlugin, "rig-basics", "Review desk", [], None,
+                "The evidence_review and trace_claim tools for joined, read-only reviews. Adds \
+Subagents.";
             off rig_steel::SteelPlugin, "rig-steel", "Steel programs", [], None,
                 "The run_steel tool: one Scheme program that makes several tool calls and \
 branches on their results; with Subagents on, it also runs agents.";

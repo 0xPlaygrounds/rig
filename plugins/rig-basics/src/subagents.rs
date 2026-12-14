@@ -31,7 +31,8 @@
 //! - A subagent's [`Lifecycle`] says whether it works, waits on an agent
 //!   that owes it a report, or finished.
 //! - `/agents` ([`AgentPickerPlugin`]) lists the agents and shows one.
-//!   `/team` follows live dependencies and retained message metadata.
+//!   `/team` shows the live team. `/team inspect` follows dependencies
+//!   and retained message metadata.
 //!   With the default `tui` feature, each agent's status line says its
 //!   name and the agents at work.
 //! - Subagents are told their role in prompt sections of their own

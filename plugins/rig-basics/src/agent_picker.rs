@@ -4,8 +4,9 @@
 //! `/agents <id>`, shows it and makes its top-level agent the session's
 //! current one (the harness's `CurrentAgent`), which a resumed session
 //! shows again. [`AgentPickerPlugin`] is off by default; the plugins that
-//! make more than one agent add it. `/team` inspects live work, retained
-//! message metadata and the [`TeamFact`]s other plugins publish.
+//! make more than one agent add it. `/team` shows a live overview in the
+//! terminal. `/team inspect` follows dependencies, retained message metadata
+//! and the [`TeamFact`]s other plugins publish.
 //!
 //! ```
 //! use rig_basics::agent_picker::{AgentColumn, ColumnOf};

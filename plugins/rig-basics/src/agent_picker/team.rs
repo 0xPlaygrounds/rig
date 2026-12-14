@@ -1,4 +1,4 @@
-//! `/team` projects live entities and retained conversations into pickers.
+//! `/team` shows the live organization. `/team inspect` opens detailed pickers.
 //!
 //! ```
 //! use rig_basics::agent_picker::{Evidence, TeamFact, TeamLabel};
@@ -14,6 +14,9 @@
 //!     }
 //! }
 //! ```
+
+#[cfg(feature = "tui")]
+mod overview;
 
 use super::show;
 use crate::subagents::{Awaiting, Awaits, Lifecycle, MESSAGE, Peers, Report, TASK, WAIT};
@@ -67,9 +70,11 @@ pub struct TeamFact {
 pub(super) fn add(app: &mut App) {
     app.add_command(
         "team",
-        "Inspect agents, dependencies and message history",
+        "Watch the live team; /team inspect opens dependencies and history",
         team,
     );
+    #[cfg(feature = "tui")]
+    overview::add(app);
     app.add_observer(navigate);
     let update = refresh
         .run_if(any_with_component::<View>)
@@ -109,6 +114,16 @@ struct Work {
     queued: Has<Waiting>,
     started: Has<Started>,
     answered: Has<Outcome>,
+}
+
+impl WorkItem<'_, '_> {
+    fn dependency(&self) -> Option<(Entity, Entity, bool)> {
+        let wait = self.waits.filter(|_| !self.answered)?;
+        let joined = self
+            .tool
+            .is_some_and(|t| t.call.function.name.as_str() == TASK);
+        Some((self.agent?.0, wait.0, joined))
+    }
 }
 
 #[derive(SystemParam)]
@@ -283,17 +298,14 @@ impl Sources<'_, '_> {
             }
             if let Some(of) = work.agent {
                 graph.link(me, of.0, "for", "ForAgent");
-                if let Some(wait) = work.waits.filter(|_| !work.answered) {
-                    let reason = if work
-                        .tool
-                        .is_some_and(|t| t.call.function.name.as_str() == TASK)
-                    {
-                        "join · final report"
-                    } else {
-                        "wait call"
-                    };
-                    graph.link(of.0, wait.0, reason, format!("Awaits · {id}"));
-                }
+            }
+            if let Some((from, to, joined)) = work.dependency() {
+                let reason = if joined {
+                    "join · final report"
+                } else {
+                    "wait call"
+                };
+                graph.link(from, to, reason, format!("Awaits · {id}"));
             }
             if let Some(parent) = work.effect.parent.and_then(|id| active.get(&id)) {
                 graph.link(*parent, me, "started", "Effect.parent · active cause");
@@ -496,7 +508,7 @@ impl Sources<'_, '_> {
 }
 
 /// Slots never change targets. Even a delayed pick on a disappeared row
-/// cannot select its replacement. A fresh `/team` drops retired slots.
+/// cannot select its replacement. A fresh inspector drops retired slots.
 #[derive(Component, Clone)]
 struct View {
     page: Page,
@@ -551,7 +563,29 @@ fn item(mut label: String) -> PickItem {
     }
 }
 
-fn team(In(args): In<NoArgs>, sources: Sources, mut commands: Commands) {
+fn team(
+    In(args): In<CommandArgs>,
+    sources: Sources,
+    #[cfg(feature = "tui")] screen: Option<Res<rig_tui::TerminalSize>>,
+    #[cfg(feature = "tui")] test: Option<Res<rig_tui::TuiTestScreen>>,
+    mut notices: MessageWriter<Notice>,
+    mut commands: Commands,
+) {
+    #[cfg(feature = "tui")]
+    if args.args.is_empty() && (test.is_some() || screen.is_some_and(|s| !s.0.is_empty())) {
+        overview::open(args.agent, &mut commands);
+        return;
+    }
+    if !args.args.is_empty() && args.args != "inspect" {
+        notices.write(Notice::error(
+            args.agent,
+            format!(
+                "Unknown team view {:?}. Use /team or /team inspect.",
+                args.args
+            ),
+        ));
+        return;
+    }
     View {
         page: Page::Team,
         back: Vec::new(),
@@ -589,7 +623,7 @@ fn navigate(
     if !sources.rows(view.page).1.contains_key(row) {
         notices.write(Notice::error(
             agent,
-            "This team selection is stale. Open /team again.",
+            "This team selection is stale. Open /team inspect again.",
         ));
         return;
     }

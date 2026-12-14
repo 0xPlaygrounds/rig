@@ -158,6 +158,32 @@ model again. A generic rate limit, sign-in problem, refusal or unclassified
 error does not trigger this switch. Without an eligible replacement the
 failure stands. This policy does not switch the main agent or helpers.
 
+### Review workflows
+
+Enable the optional Review desk with
+`rig plugin enable rig_basics::review_desk::ReviewDeskPlugin`. It adds
+Subagents and two tools for the main agent. If you restrict tools, include
+`read`, `task` and the workflow names you need. No code mode is required.
+
+Ask the main agent, for example, “Check this shortcut against `parser.rs`
+and `stream.rs`. Get independent readings and have someone try to break
+the proposal without seeing those reports.” The main agent gives each
+reader its question and the relative source paths to inspect.
+
+- `evidence_review` collects a baseline and, for a nonblank `comparison`,
+  a second reading in parallel. Only after all readings succeed do two
+  reviewers get both questions and the same `claim`. The contract reviewer
+  gets the reports. The challenger gets them only with `share_baseline: true`.
+- `trace_claim` takes one `question` containing the claim. A worker finds
+  a concrete example. A second gets that report and checks its assumptions.
+
+Each invocation runs at most two workers at once. They can use only `read`.
+The paths in the question are instructions, not a filesystem sandbox.
+Declared inputs show which reports were supplied, not what a worker used.
+A blocked or invalid report fails the action without dropping successful
+siblings. There is no automatic retry. The terminal summarizes successful
+reviews. Use `/agents` to see individual reports.
+
 ### Watching and stopping them
 
 `/agents` lists each agent's model, state, assigned directory and what it
@@ -165,8 +191,21 @@ and the agents below it spent. With the Activity plugin it shows open tool
 calls by name. Pick an agent to see its transcript and send it a correction
 or follow-up. Subagents and forks add the Agent picker in `/plugins`.
 
-`/team` opens the live dependency view. Filter by typing, press Enter to
-inspect a participant or follow a link and Right to see its evidence.
+Give the main agent a goal and any constraints. It can use an installed
+workflow, collect reports and handle follow-ups. A reusable workflow can
+be an ordinary [native plugin](../../crates/rig-harness/PLUGINS.md) in the
+agent's existing world. Review its source before enabling it. `/reload`
+rebuilds the agent after a policy change. New inputs to the same action
+need no reload. Native plugins run with the permissions of the process.
+
+In the terminal, `/team` opens a read-only overview. The tree shows who
+started whom. Live links show waits and public plugin relations separately.
+The view updates itself and switches to a compact tree when space is tight.
+Esc closes it without stopping work or switching conversations.
+
+For the optional detailed view, use `/team inspect`. Filter by typing,
+press Enter to inspect a participant or follow a link and Right to see
+its evidence.
 Select **Links** to filter all current edges by endpoint or relation.
 A pending request is not necessarily blocking the caller. A wait for a
 message and a join for a final report are different links. A parked agent
@@ -174,11 +213,12 @@ may have more than one outstanding request. Follow the links to see held
 work, then choose **Open live conversation** to steer the right worker.
 **History** shows metadata for retained messages, not when they were read.
 It cannot recover a discarded event or prove who saw an answer. A stale
-selection cannot open a replacement worker. Reopen `/team` to discard
+selection cannot open a replacement worker. Reopen `/team inspect` to discard
 stale rows. Plugin facts are public annotations, not permissions.
 
-Esc stops the shown agent's turn and the turns of every subagent below it,
-even when the shown agent is idle. Stopping follows who started whom.
+In the conversation, Esc stops the shown agent's turn and the turns of
+every subagent below it, even when the shown agent is idle. Stopping
+follows who started whom.
 
 In the effect log, a subagent's model calls name the call that gave it its
 work as their parent.

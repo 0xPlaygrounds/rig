@@ -316,6 +316,7 @@ Some of `rig-basics`' own optional plugins:
 | Plugin | Type path | Where it is described |
 | --- | --- | --- |
 | Subagents | `rig_basics::subagents::SubagentsPlugin` | [Subagents](tools.md#subagents) |
+| Review desk | `rig_basics::review_desk::ReviewDeskPlugin` | [Read-only review workflows](tools.md#review-workflows). Adds Subagents. |
 | Forks | `rig_basics::sessions::forks::ForksPlugin` | [Forks and rewind](sessions.md#forks-and-rewind) |
 | Redaction | `rig_basics::redact::RedactPlugin` | [Redaction](sessions.md#redaction) |
 | Budget | `rig_basics::budget::BudgetPlugin` | [Budget](terminal.md#budget) |

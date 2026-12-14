@@ -59,10 +59,14 @@ rig-harness's public API. Each plugin is its own name in `[plugins]` of
   Give `task` an existing local directory by absolute path in `cwd` to
   set the worker's `WorkDir`. Nested tasks inherit it. `/agents` shows
   assigned directories and live activity, including open tool names.
-  `/team` follows dependencies, open calls and retained message metadata.
+  `/team` shows a live, read-only team overview. Esc returns to chat.
+  `/team inspect` follows dependencies, open calls and retained message metadata.
   `join: true` waits for a final report. Each worker can use a different
   model. See [quota fallback](../../docs/agent/tools.md#choosing-models-and-handling-exhausted-quota)
   for explicit opt-in routes.
+- `review_desk`: `evidence_review` and `trace_claim` for the main agent
+  (`ReviewDeskPlugin`, off by default). Adds Subagents. Workers have only
+  `read`. See [review workflows](../../docs/agent/tools.md#review-workflows).
 
 In TUI, print and JSON runs, `--tools=read,write` limits that run to those
 tools, and `--tools=` leaves it none. Each agent keeps its own access within
@@ -112,7 +116,7 @@ from inside the agent. Each module is an area of the plugin tree:
 `rig plugin disable rig-basics/sessions` turns off every plugin of
 `sessions` in one line (`[plugins] off`), and `enable` brings each back as
 it was. `ApprovalPlugin`, `PreviewPlugin`, `HelpersPlugin`, `BudgetPlugin`, `SubagentsPlugin`,
-`EffectLogPlugin`, `DiagnosticsPlugin` and `RedactPlugin` are off by
+`ReviewDeskPlugin`, `EffectLogPlugin`, `DiagnosticsPlugin` and `RedactPlugin` are off by
 default. A plugin that needs another adds it when it is missing, as
 `SessionsPlugin` adds `SessionPickerPlugin`, `SubagentsPlugin` adds
 `ApprovalPlugin`, and `HelpersPlugin` and `BudgetPlugin` add `UsagePlugin`.

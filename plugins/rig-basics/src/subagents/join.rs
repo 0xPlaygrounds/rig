@@ -56,7 +56,7 @@ fn declare(
                     ChildOf(worker),
                     TeamFact {
                         from: worker,
-                        relation: "declared input".into(),
+                        relation: "declared input from".into(),
                         to: source,
                         source: format!("task · program {}", inputs.run),
                         evidence: Evidence::Declared,
