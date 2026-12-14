@@ -16,7 +16,7 @@ jobs:
       matrix:
         include:
           - group: synthesis
-            arms: 'ice salt moss'
+            arms: 'ice flint moss birch'
     runs-on: ubuntu-latest
     timeout-minutes: 32
     env:
@@ -60,25 +60,17 @@ jobs:
             cp "$study/cases.json" app/
             cp "$study/arms/$arm/lib.rs.in" candidate/lib.rs
             cp "$study/arms/$arm/app.rs.in" app/lib.rs
-            cp "$study/app/challenge.rs.in" app/challenge.rs
-            printf '\n[[bin]]\nname="challenge"\npath="challenge.rs"\n' >> app/Cargo.toml
-            if [[ -f "$study/arms/$arm/desk.rs.in" ]]; then
-              cp "$study/app/desk_main.rs.in" app/desk_main.rs
-              cp "$study/arms/$arm/desk.rs.in" app/desk.rs
-              printf '\n[[bin]]\nname="desk"\npath="desk_main.rs"\n' >> app/Cargo.toml
-              rustfmt --edition 2024 app/desk.rs || failed=1
-              printf '%s\0' app/desk.rs | "$measure" --top=0 > "$out/desk.tsv" || failed=1
-            fi
-            if [[ -f "$study/arms/$arm/vectors.rs.in" ]]; then
-              for f in vectors decisions governed; do
-                cp "$study/arms/$arm/$f.rs.in" "app/$f.rs"
-                printf '\npub mod %s;\n' "$f" >> app/lib.rs
-              done
-              for f in batch policy; do
-                cp "$study/app/$f.rs.in" "app/$f.rs"
-                printf '\n[[bin]]\nname="%s"\npath="%s.rs"\n' "$f" "$f" >> app/Cargo.toml
-              done
-            fi
+            cp "$study/port/timed.rs.in" port/timed.rs
+            printf '\npub mod timed;\n' >> port/lib.rs
+            cp "$study/app/race_trial.rs.in" app/race_trial.rs
+            cp "$study/arms/$arm/race.rs.in" app/race.rs
+            printf '\n[[bin]]\nname="race_trial"\npath="race_trial.rs"\n' >> app/Cargo.toml
+            for f in vectors decisions governed; do
+              cp "$study/arms/$arm/$f.rs.in" "app/$f.rs"
+              printf '\npub mod %s;\n' "$f" >> app/lib.rs
+            done
+            rustfmt --edition 2024 app/race.rs || failed=1
+            printf '%s\0' app/race.rs | "$measure" --top=0 > "$out/race.tsv" || failed=1
             rustfmt --edition 2024 candidate/lib.rs app/lib.rs || failed=1
             if [[ -f app/vectors.rs ]]; then
               printf '%s\0' candidate/lib.rs app/{lib,vectors,decisions,governed}.rs | "$measure" --top=0 > "$out/stage-10.tsv" || failed=1
@@ -89,26 +81,8 @@ jobs:
             printf '\n#[cfg(target_arch="wasm32")] mod labwasm;\n' >> app/lib.rs
             if ! cargo tree --edges normal --prefix none > "$out/deps.txt"; then failed=1; echo "::endgroup::"; continue; fi
             cp Cargo.lock "$out/"
-            if /usr/bin/time -f 'cold %e %M' -o "$out/time.txt" cargo build --locked --release -p application --bin trial > "$out/native.txt" 2>&1; then
-              stat -c %s target/release/trial > "$out/binary.txt"
-              if timeout 40s target/release/trial > "$out/run.txt" 2>&1; then echo "$arm native OK"; else echo "$arm native FAILED"; failed=1; fi
-              grep -E '^(MISS|SCORE|MEASURE)' "$out/run.txt" | cut -c1-160 | head -30 || true
-            else
-              echo "$arm failed to build"; tail -60 "$out/native.txt"; failed=1
-            fi
-            if ! timeout 100s cargo run --locked --release -p application --bin challenge > "$out/challenge.txt" 2>&1; then failed=1; tail -25 "$out/challenge.txt"; fi
-            grep -Fx "CHALLENGE misses=0" "$out/challenge.txt" || failed=1
-            if [[ -f app/desk.rs ]] && ! timeout 100s cargo run --locked --release -p application --bin desk > "$out/desk.txt" 2>&1; then failed=1; tail -35 "$out/desk.txt"; fi
-            if [[ -f app/vectors.rs ]]; then
-              for f in batch policy; do
-                if ! timeout 120s cargo run --locked --release -p application --bin "$f" >"$out/$f.txt" 2>&1; then failed=1; tail -25 "$out/$f.txt"; fi
-              done
-            fi
-            if cargo build --locked -p application --lib --release --target wasm32-unknown-unknown > "$out/wasm.txt" 2>&1; then
-              file=target/wasm32-unknown-unknown/release/application.wasm
-              stat -c %s "$file" >> "$out/binary.txt"
-              if timeout 15s node -e 'const mod=new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));const inst=new WebAssembly.Instance(mod,{});if(inst.exports.concierge_check()!==1)throw Error("smoke");console.log("wasm OK")' "$file" >> "$out/wasm.txt" 2>&1; then echo "$arm wasm OK"; else tail -15 "$out/wasm.txt"; failed=1; fi
-            else tail -40 "$out/wasm.txt"; failed=1; fi
+            if ! timeout 180s cargo run --locked --release -p application --bin race_trial > "$out/race.txt" 2>&1; then failed=1; tail -32 "$out/race.txt"; fi
+            [[ $(grep -c $'\tPASS$' "$out/race.txt") == 13 ]] || failed=1
             echo '::endgroup::'
           done
           exit "$failed"
@@ -127,7 +101,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [cache, providers]
+        case: [normal, ordered]
     runs-on: ubuntu-latest
     timeout-minutes: 27
     env:
@@ -150,7 +124,6 @@ jobs:
           mkdir "$RUNNER_TEMP/out"
           rustc -Vv
       - name: Compare request ownership and projections
-        if: matrix.case == 'cache'
         shell: bash
         run: |
           cd "$RUNNER_TEMP/incumbent"
@@ -159,50 +132,32 @@ jobs:
           tests=crates/rig-core/src/providers/gemini/caching/tests.rs
           cp "$study/cache_cost.rs.in" crates/rig-core/cache_cost.rs
           failed=0
-          for arm in base borrow projected; do
+          flags=()
+          filter=gemini::caching::tests
+          if [[ '${{ matrix.case }}' == ordered ]]; then
+            flags+=(--features serde_json/preserve_order,serde_json/arbitrary_precision,serde_json/float_roundtrip)
+            filter=first_cache_experiment
+          fi
+          for arm in base canonical hash join; do
             echo "::group::$arm"
             if [[ $arm != base ]]; then git apply --unidiff-zero "$study/$arm.patch"; fi
             cp "$tests" "$RUNNER_TEMP/original.rs"
             printf '\ninclude!(concat!(env!("CARGO_MANIFEST_DIR"),"/cache_cost.rs"));\n' >> "$tests"
-            if MATCHED_OUTPUT="$RUNNER_TEMP/$arm.jsonl" cargo test --locked -p rig-core --lib 'gemini::caching::tests' -- --nocapture --test-threads=1 >"$out/$arm.txt" 2>&1; then
-              test "$(wc -l < "$RUNNER_TEMP/$arm.jsonl")" -eq 29
-              test "$(grep -c 'CACHE_COST profile=' "$out/$arm.txt")" -eq 116
+            if MATCHED_OUTPUT="$RUNNER_TEMP/$arm.jsonl" cargo test --locked -p rig-core --lib "${flags[@]}" "$filter" -- --nocapture --test-threads=1 >"$out/$arm.txt" 2>&1; then
+              test "$(wc -l < "$RUNNER_TEMP/$arm.jsonl")" -eq 94
+              test "$(grep -c 'CACHE_COST profile=' "$out/$arm.txt")" -eq 376
+              for kind in parse digests cache_body stripped; do test "$(grep -c "stage=$kind " "$out/$arm.txt")" -eq 94; done
               grep -E 'CACHE_COST profile=(large|many)|test result:' "$out/$arm.txt"
               cmp "$RUNNER_TEMP/base.jsonl" "$RUNNER_TEMP/$arm.jsonl" || failed=1
             else tail -60 "$out/$arm.txt"; failed=1; fi
             cp "$RUNNER_TEMP/original.rs" "$tests"
             if [[ $arm != base ]]; then git apply -R --unidiff-zero "$study/$arm.patch"; fi
             git diff --exit-code --stat
-            echo '::endgroup::'
-          done
-          exit "$failed"
-      - name: Test replay declarations and option policies
-        if: matrix.case == 'providers'
-        shell: bash
-        run: |
-          cd "$RUNNER_TEMP/incumbent"
-          study="$GITHUB_WORKSPACE/.github/first/transfers"
-          out="$RUNNER_TEMP/out"
-          testfile=crates/rig-core/tests/vendor.rs
-          failed=0
-          cp "$study/temporal.rs.in" crates/rig-core/tests/temporal.rs
-          if ! timeout 300s cargo test --locked -p rig-core --features kit,test-utils --test temporal >"$out/temporal.txt" 2>&1; then tail -40 "$out/temporal.txt"; failed=1; fi
-          for arm in base uniform proof; do
-            echo "::group::$arm"
-            if [[ $arm != base ]]; then git apply --unidiff-zero "$study/$arm.patch"; fi
-            cp crates/rig-core/tests/integration/out_of_tree_decoder.rs "$testfile"
-            if ! cargo test --locked -p rig-core --test vendor >"$out/$arm.txt" 2>&1; then tail -65 "$out/$arm.txt"; failed=1; fi
-            if ! cargo test --locked -p rig-core --lib 'completion::options::tests' >"$out/$arm-options.txt" 2>&1; then tail -35 "$out/$arm-options.txt"; failed=1; fi
-            sed -i 's/Descriptor::new("vendor").replay(self)/Descriptor::new("vendor")/' "$testfile"
-            printf '\n#[test]\nfn missing_identity() { let model = Model::new(Vendor, Recorded(reply())); let e=model.check(&CompletionRequest::new("hi")).unwrap_err(); assert!(e.to_string().contains("replay target"), "{e}"); }\n' >> "$testfile"
-            if cargo test --locked -p rig-core --test vendor missing_identity >"$out/$arm-negative.txt" 2>&1; then
-              [[ $arm != proof ]] || failed=1
-            else
-              if [[ $arm != proof ]] || ! grep 'expected .*CompletionDescriptor' "$out/$arm-negative.txt"; then tail -48 "$out/$arm-negative.txt"; failed=1; fi
+            if [[ $arm == join && '${{ matrix.case }}' == normal ]]; then
+              git apply --unidiff-zero "$study/$arm.patch"
+              cargo fmt --all
+              git diff --no-ext-diff --no-textconv --diff-filter=M HEAD -- '*.rs' > "$out/integrated.patch"
             fi
-            rm "$testfile"
-            if [[ $arm != base ]]; then git apply -R --unidiff-zero "$study/$arm.patch"; fi
-            git diff --exit-code --stat
             echo '::endgroup::'
           done
           exit "$failed"

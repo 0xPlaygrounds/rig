@@ -1,0 +1,115 @@
+diff --git a/crates/rig-core/src/json_utils.rs b/crates/rig-core/src/json_utils.rs
+index 3e4ad7d17..cefb05630 100644
+--- a/crates/rig-core/src/json_utils.rs
++++ b/crates/rig-core/src/json_utils.rs
+@@ -165 +165 @@ pub(crate) fn serialize_sorted_object<'a, S: serde::Serializer, T: Serialize>(
+-struct CanonicalRef<'a>(&'a serde_json::Value);
++pub(crate) struct CanonicalRef<'a>(pub(crate) &'a serde_json::Value);
+diff --git a/crates/rig-core/src/providers/gemini/caching.rs b/crates/rig-core/src/providers/gemini/caching.rs
+index 338f73801..816e2920f 100644
+--- a/crates/rig-core/src/providers/gemini/caching.rs
++++ b/crates/rig-core/src/providers/gemini/caching.rs
+@@ -664,4 +664,2 @@ impl std::io::Write for HashCounter<'_> {
+-/// Write `value` in canonical sorted-key compact JSON directly into `hasher`
+-/// and return the compact JSON byte length of `value` with all
+-/// `"thoughtSignature"` object entries removed.
+-fn hash_canonical_and_count_scrubbed(hasher: &mut Sha256, value: &serde_json::Value) -> usize {
++/// Bytes removed from compact JSON by dropping all thought signatures.
++fn signature_bytes(value: &serde_json::Value) -> usize {
+@@ -669,48 +667,11 @@ fn hash_canonical_and_count_scrubbed(hasher: &mut Sha256, value: &serde_json::Va
+-        serde_json::Value::Object(map) => {
+-            hasher.update(b"{");
+-            let mut scrubbed_len = 2usize; // `{` + `}`
+-            let mut scrubbed_entries = 0usize;
+-            let mut write_entry = |idx: usize, key: &str, val: &serde_json::Value| {
+-                if idx > 0 {
+-                    hasher.update(b",");
+-                }
+-                let mut kc = HashCounter { hasher, len: 0 };
+-                let _ = serde_json::to_writer(&mut kc, key);
+-                let key_len = kc.len;
+-                hasher.update(b":");
+-                let val_scrubbed_len = hash_canonical_and_count_scrubbed(hasher, val);
+-                if key != "thoughtSignature" {
+-                    if scrubbed_entries > 0 {
+-                        scrubbed_len += 1;
+-                    }
+-                    scrubbed_len += key_len + 1 + val_scrubbed_len;
+-                    scrubbed_entries += 1;
+-                }
+-            };
+-            let sorted = map.len() <= 1
+-                || map
+-                    .keys()
+-                    .zip(map.keys().skip(1))
+-                    .all(|(left, right)| left <= right);
+-            if sorted {
+-                for (idx, (key, val)) in map.iter().enumerate() {
+-                    write_entry(idx, key, val);
+-                }
+-            } else {
+-                let mut entries: Vec<(&str, &serde_json::Value)> =
+-                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+-                entries.sort_unstable_by_key(|(a, _)| *a);
+-                for (idx, (key, val)) in entries.into_iter().enumerate() {
+-                    write_entry(idx, key, val);
+-                }
+-            }
+-            hasher.update(b"}");
+-            scrubbed_len
+-        }
+-        serde_json::Value::Array(items) => {
+-            hasher.update(b"[");
+-            let mut scrubbed_len = 2usize; // `[` + `]`
+-            for (idx, item) in items.iter().enumerate() {
+-                if idx > 0 {
+-                    hasher.update(b",");
+-                    scrubbed_len += 1;
++        serde_json::Value::Array(items) => items.iter().map(signature_bytes).sum(),
++        serde_json::Value::Object(fields) => fields
++            .iter()
++            .map(|(key, value)| {
++                if key == "thoughtSignature" {
++                    // Drop the whole entry, including one comma if it has siblings.
++                    br#""thoughtSignature":"#.len()
++                        + crate::json_utils::json_len(value)
++                        + usize::from(fields.len() > 1)
++                } else {
++                    signature_bytes(value)
+@@ -718,27 +679,3 @@ fn hash_canonical_and_count_scrubbed(hasher: &mut Sha256, value: &serde_json::Va
+-                scrubbed_len += hash_canonical_and_count_scrubbed(hasher, item);
+-            }
+-            hasher.update(b"]");
+-            scrubbed_len
+-        }
+-        serde_json::Value::Null => {
+-            hasher.update(b"null");
+-            4
+-        }
+-        serde_json::Value::Bool(true) => {
+-            hasher.update(b"true");
+-            4
+-        }
+-        serde_json::Value::Bool(false) => {
+-            hasher.update(b"false");
+-            5
+-        }
+-        serde_json::Value::Number(num) => {
+-            let mut hc = HashCounter { hasher, len: 0 };
+-            let _ = serde_json::to_writer(&mut hc, num);
+-            hc.len
+-        }
+-        serde_json::Value::String(text) => {
+-            let mut hc = HashCounter { hasher, len: 0 };
+-            let _ = serde_json::to_writer(&mut hc, text);
+-            hc.len
+-        }
++            })
++            .sum(),
++        _ => 0,
+@@ -758,2 +695,3 @@ fn digest(hasher: &mut Sha256, fragment: &str) -> u64 {
+-    let scrubbed_len = hash_canonical_and_count_scrubbed(hasher, &value);
+-    (scrubbed_len / 4) as u64
++    let mut hash = HashCounter { hasher, len: 0 };
++    let _ = serde_json::to_writer(&mut hash, &crate::json_utils::CanonicalRef(&value));
++    ((hash.len - signature_bytes(&value)) / 4) as u64

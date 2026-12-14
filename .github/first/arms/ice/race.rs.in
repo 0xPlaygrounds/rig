@@ -1,0 +1,134 @@
+use bench_port::timed::{Body, Call, Edge, Failure};
+use candidate::object;
+use futures::future::{Either, select};
+use serde::{Deserialize, Serialize};
+use std::pin::pin;
+
+#[derive(Serialize)]
+struct Request<'a> {
+    prompt: &'a str,
+    model: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Frame {
+    Id { id: String },
+    First { name: String, args: String },
+    More { args: String },
+    End { end: bool },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    x: i64,
+}
+
+enum Before {
+    Busy,
+    Failed(Failure),
+}
+
+impl Before {
+    fn failure(self) -> Failure {
+        match self {
+            Self::Busy => Failure::Unavailable,
+            Self::Failed(error) => error,
+        }
+    }
+}
+
+struct Start {
+    body: Body,
+    id: String,
+    name: String,
+    args: String,
+}
+
+async fn initial_frame(body: &mut Body) -> Result<Frame, Before> {
+    match body.pull().await {
+        Ok(Some(line)) => object(&line).ok_or(Before::Failed(Failure::Invalid)),
+        Ok(None) => Err(Before::Failed(Failure::Truncated)),
+        Err(503) => Err(Before::Busy),
+        Err(_) => Err(Before::Failed(Failure::Unavailable)),
+    }
+}
+
+async fn begin(mut body: Body) -> Result<Option<Start>, Before> {
+    let id = match initial_frame(&mut body).await? {
+        Frame::End { end: true } => return Ok(None),
+        Frame::Id { id } if !id.is_empty() => id,
+        _ => return Err(Before::Failed(Failure::Invalid)),
+    };
+    match initial_frame(&mut body).await? {
+        Frame::First { name, args } if !name.is_empty() => Ok(Some(Start {
+            body,
+            id,
+            name,
+            args,
+        })),
+        _ => Err(Before::Failed(Failure::Invalid)),
+    }
+}
+
+async fn choose(edge: &Edge, prompt: &str, hedge_at: u64) -> Result<Option<Start>, Failure> {
+    let open = |model: &str| {
+        serde_json::to_string(&Request { prompt, model })
+            .map(|request| edge.open(request))
+            .map_err(|_| Failure::Invalid)
+    };
+    let primary = pin!(begin(open("main")?));
+    match select(primary, pin!(edge.sleep_until(hedge_at))).await {
+        Either::Left((Err(Before::Busy), _)) => match begin(open("main")?).await {
+            Err(Before::Busy) => begin(open("backup")?).await.map_err(Before::failure),
+            result => result.map_err(Before::failure),
+        },
+        Either::Left((result, _)) => result.map_err(Before::failure),
+        Either::Right(((), pending)) => {
+            let hedge = pin!(begin(open("main")?));
+            match select(pending, hedge).await {
+                Either::Left((Ok(start), _)) | Either::Right((Ok(start), _)) => Ok(start),
+                Either::Left((Err(_), other)) => other.await.map_err(Before::failure),
+                Either::Right((Err(_), other)) => other.await.map_err(Before::failure),
+            }
+        }
+    }
+}
+
+async fn conversation(edge: &Edge, prompt: &str, hedge_at: u64) -> Result<Option<Call>, Failure> {
+    // The selection future, including any losing body, dies before display.
+    let Some(Start { mut body, id, name, mut args }) = choose(edge, prompt, hedge_at).await? else {
+        return Ok(None);
+    };
+    edge.show(&name, &args);
+    loop {
+        let line = body.pull().await.ok().flatten().ok_or(Failure::Truncated)?;
+        match object(&line) {
+            Some(Frame::More { args: part }) => {
+                edge.show(&name, &part);
+                args.push_str(&part);
+            }
+            Some(Frame::End { end: true }) => {
+                let Input { x } = object(&args).ok_or(Failure::Invalid)?;
+                return Ok(Some(Call { id, name, x }));
+            }
+            _ => return Err(Failure::Invalid),
+        }
+    }
+}
+
+pub async fn run(
+    edge: Edge,
+    prompt: &str,
+    hedge_ms: u64,
+    deadline_ms: u64,
+) -> Result<Option<Call>, Failure> {
+    let start = edge.now();
+    let deadline = pin!(edge.sleep_until(start.saturating_add(deadline_ms)));
+    let work = pin!(conversation(&edge, prompt, start.saturating_add(hedge_ms)));
+    match select(deadline, work).await {
+        Either::Left(_) => Err(Failure::Deadline),
+        Either::Right((result, _)) => result,
+    }
+}

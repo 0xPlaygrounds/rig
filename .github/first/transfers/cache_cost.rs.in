@@ -139,6 +139,17 @@ fn first_cache_experiment() {
         let body = format!(r#"{{{cached}"{key}":{{"parts":[]}},"other":{i},"contents":[{{"parts":[{{"text":"α{i}"}}]}},{{"parts":[{{"functionCall":{{"name":"f"}}}}]}}]}}"#);
         compare(&format!("variation{i}"), &body, 2, i % 3);
     }
+    let values = ["0", "null", "true", "-0.0", "1e999", "1.234567890123456", r#""a\\\"b""#, r#"[{"thoughtSignature":[1,2]}]"#];
+    for (i, key) in ["thoughtSignature",r#"thought\u0053ignature"#].iter().enumerate() {
+        for (j, value) in values.iter().enumerate() {
+            for (k, tail) in ["",r#", "z":1"#,r#", "a":1, "β":-0.00"#,r#", "a":2, "a":1, "z":1"#].iter().enumerate() {
+                let body=format!(r#"{{"systemInstruction":{{"{key}":{value}{tail}}},"contents":[{{"outer":[{{"{key}":{value}{tail}}}]}}]}}"#);
+                compare(&format!("sig{i}_{j}_{k}"),&body,1,1);
+            }
+        }
+    }
+    let large_signature=serde_json::json!({"contents":[{"parts":[{"thoughtSignature":"ABCD".repeat(16384),"text":"small"}]}]}).to_string();
+    compare("signed",&large_signature,1,0);
     let path = std::env::var_os("MATCHED_OUTPUT").expect("set MATCHED_OUTPUT for this arm");
     std::fs::write(path, records).expect("write same-job comparison records");
 }

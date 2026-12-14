@@ -1,0 +1,161 @@
+use bench_port::timed::{Body, Call, Edge, Failure};
+use candidate::Feed;
+use futures::future::{Either, select};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize)]
+struct Request<'a> {
+    prompt: &'a str,
+    model: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Event {
+    Identity { id: String },
+    Start { name: String, args: String },
+    More { args: String },
+    End { end: bool },
+    #[serde(skip)]
+    Invalid,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    x: i64,
+}
+
+fn validate(events: &[Event]) -> Result<(), Event> {
+    match events {
+        [Event::Identity { id }] if !id.is_empty() => Ok(()),
+        [Event::Identity { .. }, Event::Start { name, .. }] if !name.is_empty() => Ok(()),
+        [Event::End { end: true }] => Ok(()),
+        [Event::Identity { .. }, Event::Start { .. }, .., Event::More { .. } | Event::End { end: true }] => Ok(()),
+        _ => Err(Event::Invalid),
+    }
+}
+
+enum Stop {
+    Busy,
+    Failed(Failure),
+}
+
+impl From<Stop> for Failure {
+    fn from(stop: Stop) -> Self {
+        match stop {
+            Stop::Busy => Self::Unavailable,
+            Stop::Failed(reason) => reason,
+        }
+    }
+}
+
+struct Attempt {
+    body: Body,
+    events: Feed<Event, fn(&[Event]) -> Result<(), Event>>,
+}
+
+impl Attempt {
+    async fn receive(&mut self, committed: bool) -> Result<(), Stop> {
+        let line = match self.body.pull().await {
+            Ok(Some(line)) => line,
+            Err(503) if !committed => return Err(Stop::Busy),
+            Ok(None) => return Err(Stop::Failed(Failure::Truncated)),
+            Err(_) if committed => return Err(Stop::Failed(Failure::Truncated)),
+            Err(_) => return Err(Stop::Failed(Failure::Unavailable)),
+        };
+        let event = serde_json::from_str(&line).map_err(|_| Stop::Failed(Failure::Invalid))?;
+        if !self.events.submit(event) {
+            return Err(Stop::Failed(Failure::Invalid));
+        }
+        Ok(())
+    }
+
+    async fn ready(edge: &Edge, prompt: &str, model: &str) -> Result<Self, Stop> {
+        let request = serde_json::to_string(&Request { prompt, model })
+            .map_err(|_| Stop::Failed(Failure::Invalid))?;
+        let mut attempt = Self {
+            body: edge.open(request),
+            events: Feed::new(validate),
+        };
+        loop {
+            attempt.receive(false).await?;
+            let private = attempt.events.journal().project(|events| {
+                matches!(events.last(), Some(Event::Identity { .. }))
+            });
+            if !private {
+                return Ok(attempt);
+            }
+        }
+    }
+
+    async fn deliver(mut self, edge: &Edge) -> Result<Option<Call>, Failure> {
+        loop {
+            let events = self.events.journal().project(|events| events);
+            match events {
+                [Event::End { end: true }] => return Ok(None),
+                [Event::Identity { id }, Event::Start { name, args }, rest @ ..] => {
+                    match rest.last() {
+                        None => edge.show(name, args),
+                        Some(Event::More { args }) => edge.show(name, args),
+                        Some(Event::End { end: true }) => {
+                            let mut input = args.clone();
+                            for event in rest {
+                                if let Event::More { args } = event {
+                                    input.push_str(args);
+                                }
+                            }
+                            let Input { x } = serde_json::from_str(&input)
+                                .map_err(|_| Failure::Invalid)?;
+                            return Ok(Some(Call { id: id.clone(), name: name.clone(), x }));
+                        }
+                        _ => return Err(Failure::Invalid),
+                    }
+                }
+                _ => return Err(Failure::Invalid),
+            }
+            self.receive(true).await?;
+        }
+    }
+}
+
+async fn choose(edge: &Edge, prompt: &str, hedge_at: u64) -> Result<Attempt, Stop> {
+    let main = Box::pin(Attempt::ready(edge, prompt, "main"));
+    match select(main, Box::pin(edge.sleep_until(hedge_at))).await {
+        Either::Left((Err(Stop::Busy), timer)) => {
+            drop(timer);
+            match Attempt::ready(edge, prompt, "main").await {
+                Err(Stop::Busy) => Attempt::ready(edge, prompt, "backup").await,
+                result => result,
+            }
+        }
+        Either::Left((result, _)) => result,
+        Either::Right(((), main)) => {
+            let hedge = Box::pin(Attempt::ready(edge, prompt, "main"));
+            match select(main, hedge).await {
+                Either::Left((result, loser)) | Either::Right((result, loser)) => {
+                    drop(loser);
+                    result
+                }
+            }
+        }
+    }
+}
+
+pub async fn run(
+    edge: Edge,
+    prompt: &str,
+    hedge_ms: u64,
+    deadline_ms: u64,
+) -> Result<Option<Call>, Failure> {
+    let start = edge.now();
+    let deadline = edge.sleep_until(start.saturating_add(deadline_ms));
+    let work = async {
+        let winner = choose(&edge, prompt, start.saturating_add(hedge_ms)).await?;
+        winner.deliver(&edge).await
+    };
+    match select(Box::pin(deadline), Box::pin(work)).await {
+        Either::Left(_) => Err(Failure::Deadline),
+        Either::Right((result, _)) => result,
+    }
+}

@@ -1,0 +1,169 @@
+diff --git a/crates/rig-core/src/json_utils.rs b/crates/rig-core/src/json_utils.rs
+index 3e4ad7d17..2d36834ad 100644
+--- a/crates/rig-core/src/json_utils.rs
++++ b/crates/rig-core/src/json_utils.rs
+@@ -1,0 +2 @@ use serde::de::Deserializer;
++use serde::ser::SerializeMap;
+@@ -154 +155,19 @@ pub(crate) fn serialize_sorted_object<'a, S: serde::Serializer, T: Serialize>(
+-    let entries = fields.iter().map(|(key, value)| (key, wrap(value)));
++    serialize_sorted_entries(fields, serializer, |map, _, key, value| {
++        map.serialize_entry(key, &wrap(value))
++    })
++}
++
++/// Serializes an object by calling `entry` once per field in key order,
++/// passing its zero-based position, key and value.
++pub(crate) fn serialize_sorted_entries<'a, S: serde::Serializer>(
++    fields: &'a serde_json::Map<String, serde_json::Value>,
++    serializer: S,
++    mut entry: impl FnMut(
++        &mut S::SerializeMap,
++        usize,
++        &'a String,
++        &'a serde_json::Value,
++    ) -> Result<(), S::Error>,
++) -> Result<S::Ok, S::Error> {
++    let mut map = serializer.serialize_map(Some(fields.len()))?;
++    let write = |(i, (key, value))| entry(&mut map, i, key, value);
+@@ -156 +175,5 @@ pub(crate) fn serialize_sorted_object<'a, S: serde::Serializer, T: Serialize>(
+-        return serializer.collect_map(entries);
++        fields.iter().enumerate().try_for_each(write)?;
++    } else {
++        let mut entries: Vec<_> = fields.iter().collect();
++        entries.sort_unstable_by_key(|(key, _)| *key);
++        entries.into_iter().enumerate().try_for_each(write)?;
+@@ -158,3 +181 @@ pub(crate) fn serialize_sorted_object<'a, S: serde::Serializer, T: Serialize>(
+-    let mut entries: Vec<_> = entries.collect();
+-    entries.sort_unstable_by_key(|(key, _)| *key);
+-    serializer.collect_map(entries)
++    map.end()
+diff --git a/crates/rig-core/src/providers/gemini/caching.rs b/crates/rig-core/src/providers/gemini/caching.rs
+index 338f73801..663f269d0 100644
+--- a/crates/rig-core/src/providers/gemini/caching.rs
++++ b/crates/rig-core/src/providers/gemini/caching.rs
+@@ -33,0 +34 @@ use std::borrow::Cow;
++use std::cell::Cell;
+@@ -38,0 +40 @@ use indexmap::IndexMap;
++use serde::ser::SerializeMap;
+@@ -645,2 +647 @@ pub(crate) fn digests(model: &str, parsed: &Parsed) -> Digested {
+-/// `io::Write` sink that feeds bytes straight into a [`Sha256`] hasher while
+-/// counting how many bytes were written.
++/// Hashes every byte. The estimate can rewind independently of the hash.
+@@ -649 +650 @@ struct HashCounter<'a> {
+-    len: usize,
++    len: &'a Cell<usize>,
+@@ -655 +656 @@ impl std::io::Write for HashCounter<'_> {
+-        self.len += buf.len();
++        self.len.set(self.len.get() + buf.len());
+@@ -664,21 +665,14 @@ impl std::io::Write for HashCounter<'_> {
+-/// Write `value` in canonical sorted-key compact JSON directly into `hasher`
+-/// and return the compact JSON byte length of `value` with all
+-/// `"thoughtSignature"` object entries removed.
+-fn hash_canonical_and_count_scrubbed(hasher: &mut Sha256, value: &serde_json::Value) -> usize {
+-    match value {
+-        serde_json::Value::Object(map) => {
+-            hasher.update(b"{");
+-            let mut scrubbed_len = 2usize; // `{` + `}`
+-            let mut scrubbed_entries = 0usize;
+-            let mut write_entry = |idx: usize, key: &str, val: &serde_json::Value| {
+-                if idx > 0 {
+-                    hasher.update(b",");
+-                }
+-                let mut kc = HashCounter { hasher, len: 0 };
+-                let _ = serde_json::to_writer(&mut kc, key);
+-                let key_len = kc.len;
+-                hasher.update(b":");
+-                let val_scrubbed_len = hash_canonical_and_count_scrubbed(hasher, val);
+-                if key != "thoughtSignature" {
+-                    if scrubbed_entries > 0 {
+-                        scrubbed_len += 1;
++/// Canonical JSON for a compact writer sharing this byte count.
++struct CacheFragment<'a>(&'a serde_json::Value, &'a Cell<usize>);
++
++impl Serialize for CacheFragment<'_> {
++    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++        let Self(value, len) = *self;
++        let wrap = |value| Self(value, len);
++        match value {
++            serde_json::Value::Object(fields) => crate::json_utils::serialize_sorted_entries(
++                fields,
++                serializer,
++                |map, i, key, value| {
++                    if key != "thoughtSignature" {
++                        return map.serialize_entry(key, &wrap(value));
+@@ -686,58 +680,10 @@ fn hash_canonical_and_count_scrubbed(hasher: &mut Sha256, value: &serde_json::Va
+-                    scrubbed_len += key_len + 1 + val_scrubbed_len;
+-                    scrubbed_entries += 1;
+-                }
+-            };
+-            let sorted = map.len() <= 1
+-                || map
+-                    .keys()
+-                    .zip(map.keys().skip(1))
+-                    .all(|(left, right)| left <= right);
+-            if sorted {
+-                for (idx, (key, val)) in map.iter().enumerate() {
+-                    write_entry(idx, key, val);
+-                }
+-            } else {
+-                let mut entries: Vec<(&str, &serde_json::Value)> =
+-                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+-                entries.sort_unstable_by_key(|(a, _)| *a);
+-                for (idx, (key, val)) in entries.into_iter().enumerate() {
+-                    write_entry(idx, key, val);
+-                }
+-            }
+-            hasher.update(b"}");
+-            scrubbed_len
+-        }
+-        serde_json::Value::Array(items) => {
+-            hasher.update(b"[");
+-            let mut scrubbed_len = 2usize; // `[` + `]`
+-            for (idx, item) in items.iter().enumerate() {
+-                if idx > 0 {
+-                    hasher.update(b",");
+-                    scrubbed_len += 1;
+-                }
+-                scrubbed_len += hash_canonical_and_count_scrubbed(hasher, item);
+-            }
+-            hasher.update(b"]");
+-            scrubbed_len
+-        }
+-        serde_json::Value::Null => {
+-            hasher.update(b"null");
+-            4
+-        }
+-        serde_json::Value::Bool(true) => {
+-            hasher.update(b"true");
+-            4
+-        }
+-        serde_json::Value::Bool(false) => {
+-            hasher.update(b"false");
+-            5
+-        }
+-        serde_json::Value::Number(num) => {
+-            let mut hc = HashCounter { hasher, len: 0 };
+-            let _ = serde_json::to_writer(&mut hc, num);
+-            hc.len
+-        }
+-        serde_json::Value::String(text) => {
+-            let mut hc = HashCounter { hasher, len: 0 };
+-            let _ = serde_json::to_writer(&mut hc, text);
+-            hc.len
++                    let before = len.get();
++                    map.serialize_entry(key, &wrap(value))?;
++                    // The entry includes its leading comma. A first entry
++                    // with siblings instead costs the next entry's comma.
++                    len.set(before - usize::from(i == 0 && fields.len() > 1));
++                    Ok(())
++                },
++            ),
++            serde_json::Value::Array(items) => serializer.collect_seq(items.iter().map(wrap)),
++            other => other.serialize(serializer),
+@@ -758,2 +704,4 @@ fn digest(hasher: &mut Sha256, fragment: &str) -> u64 {
+-    let scrubbed_len = hash_canonical_and_count_scrubbed(hasher, &value);
+-    (scrubbed_len / 4) as u64
++    let len = Cell::new(0);
++    let writer = HashCounter { hasher, len: &len };
++    let _ = serde_json::to_writer(writer, &CacheFragment(&value, &len));
++    (len.get() / 4) as u64

@@ -1,0 +1,260 @@
+//! Matched cases first. Extra cases use the same caller-visible oracle.
+
+mod race;
+
+use std::future::Future;
+use std::panic::catch_unwind;
+use std::task::{Context, Poll};
+
+use bench_port::timed::{Call, Event, Failure, fixture};
+use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+use std::task::{Wake,Waker};
+struct Flag(AtomicBool);
+impl Wake for Flag {fn wake(self:Arc<Self>){self.0.store(true,Ordering::SeqCst);}}
+use serde_json::{Value, json};
+
+const PROMPT: &str = "call \"keep\"\nλ";
+const PREFIX: &str = "{\"x\":";
+
+fn line(at: u64, value: Value) -> (u64, Result<Option<String>, u16>) {
+    (at, Ok(Some(value.to_string())))
+}
+
+#[derive(Clone)]
+struct Trial {
+    start: u64,
+    hedge: u64,
+    deadline: u64,
+    step: u64,
+    scripts: Vec<Vec<(u64, Result<Option<String>, u16>)>>,
+    opens: Vec<(u64, &'static str)>,
+    drops: Vec<u64>,
+    shows: Vec<(u64, usize, &'static str, &'static str)>,
+    terminal: u64,
+    // None means the caller cancels its still-pending future at terminal.
+    result: Option<Result<Option<Call>, Failure>>,
+}
+
+impl Trial {
+    fn check(self, unsolicited:bool) {
+        let mut records: Vec<_> = self.scripts.iter().map(|script| script.iter()).collect();
+        let (edge, clock) = fixture(self.start, self.scripts.clone());
+        let mut task = Box::pin(race::run(edge, PROMPT, self.hedge, self.deadline));
+        let flag=Arc::new(Flag(AtomicBool::new(true)));
+        let waker=Waker::from(flag.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut result = None;
+        for elapsed in (0..=self.terminal).step_by(self.step as usize) {
+            clock.set(self.start + elapsed);
+            for _ in 0..8 {
+                if !flag.0.swap(false,Ordering::SeqCst) && !unsolicited { break; }
+                if let Poll::Ready(answer) = task.as_mut().poll(&mut cx) {
+                    assert_eq!(elapsed, self.terminal, "early return");
+                    result = Some(answer);
+                    break;
+                }
+            }
+        }
+        if matches!(self.scripts.first().and_then(|s| s.first()), Some((_, Err(401)))) {
+            assert!(matches!(result, Some(Err(Failure::Invalid | Failure::Unavailable))));
+        } else {
+            assert_eq!(result, self.result, "terminal value or time");
+        }
+        let before = clock.trace();
+        drop(task);
+        let trace = clock.trace();
+        if result.is_some() {
+            assert_eq!(before, trace, "attempt retained past return");
+        } else {
+            let live = self.drops.iter().filter(|&&t| t == self.terminal).count();
+            assert_eq!(trace.len() - before.len(), live, "cancellation release count");
+            assert!(trace.iter().skip(before.len()).all(|(_, e)| matches!(e, Event::Drop(_))));
+        }
+
+        let mut opened = 0;
+        let mut released = vec![None; self.opens.len()];
+        let mut expected = self.shows.into_iter();
+        let mut last_read = None;
+        let mut terminal_read = None;
+        for (at, event) in &trace {
+            let t = *at - self.start;
+            match event {
+                Event::Open(n, body) => {
+                    assert_eq!(*n, opened);
+                    let (when, model) = self.opens.get(opened).expect("extra send");
+                    assert_eq!(t, *when, "send time");
+                    assert_eq!(serde_json::from_str::<Value>(body).expect("request JSON"),
+                               json!({"prompt":PROMPT,"model":model}));
+                    opened += 1;
+                }
+                Event::Read(n) => {
+                    assert!(t < self.deadline, "read at or past deadline");
+                    let (_, frame) = records.get_mut(*n).and_then(|r| r.next()).expect("extra read");
+                    let value = match frame {
+                        Ok(Some(s)) => serde_json::from_str::<Value>(s).expect("script JSON"),
+                        _ => Value::Null,
+                    };
+                    if !matches!(frame, Ok(Some(_))) || value.get("end") == Some(&Value::Bool(true)) {
+                        terminal_read = Some(t);
+                    }
+                    last_read = Some((t, *n, value));
+                }
+                Event::Drop(n) => {
+                    let slot = released.get_mut(*n).expect("unknown attempt");
+                    assert!(slot.replace(t).is_none(), "duplicate release");
+                }
+                Event::Show(name, fragment) => {
+                    let (when, winner, tool, args) = expected.next().expect("extra fragment");
+                    assert_eq!((t, name.as_str(), fragment.as_str()), (when, tool, args));
+                    let (read_at, source, value) = last_read.take().expect("show before read");
+                    assert_eq!((read_at, source), (t, winner), "not a live winner fragment");
+                    assert_eq!(value.get("args").and_then(Value::as_str), Some(args), "read ahead");
+                    for (n, release) in released.iter().take(opened).enumerate() {
+                        assert_eq!(release.is_none(), n == winner, "wrong live body at show: {trace:?}");
+                    }
+                }
+            }
+        }
+        if !matches!(result, None | Some(Err(Failure::Deadline))) {
+            assert_eq!(terminal_read, Some(self.terminal), "return without terminal input");
+        }
+        assert_eq!(opened, self.opens.len(), "missing send");
+        assert!(expected.next().is_none(), "missing fragment");
+        assert_eq!(released, self.drops.into_iter().map(Some).collect::<Vec<_>>(), "{trace:?}");
+    }
+}
+
+fn call(id: &str, name: &str, x: i64) -> Call {
+    Call { id: id.into(), name: name.into(), x }
+}
+
+fn race_case(winner: usize, first: u64, cut: bool) -> Trial {
+    let mut scripts = Vec::new();
+    for (n, id) in ["primary", "hedge"].into_iter().enumerate() {
+        let at = if n == winner { first } else { first.max(40) };
+        let tool = if n == winner { "keep" } else { "stale" };
+        let mut frames = vec![
+            line(if n == 0 { 0 } else { 20 }, json!({"id":id})),
+            line(at, json!({"name":tool,"args":PREFIX})),
+        ];
+        if cut && n == winner {
+            frames.push((50, Ok(None)));
+        } else {
+            let end = 50.max(at + 10);
+            frames.push(line(end, json!({"args":"1}"})));
+            frames.push(line(end, json!({"end":true})));
+        }
+        scripts.push(frames);
+    }
+    let mut trial = Trial {
+        start: 0, hedge: 20, deadline: 60, step: 10, scripts,
+        opens: vec![(0, "main"), (20, "main")],
+        drops: vec![60, 60], shows: vec![], terminal: 60,
+        result: Some(Err(Failure::Deadline)),
+    };
+    if first < 60 {
+        trial.terminal = 50;
+        trial.drops = if winner == 0 { vec![50, first] } else { vec![first, 50] };
+        trial.shows.push((first, winner, "keep", PREFIX));
+        trial.result = Some(if cut {
+            Err(Failure::Truncated)
+        } else {
+            trial.shows.push((50, winner, "keep", "1}"));
+            let id = if winner == 0 { "primary" } else { "hedge" };
+            Ok(Some(call(id, "keep", 1)))
+        });
+    }
+    trial
+}
+
+fn recovery(status: u16, failures: usize) -> Trial {
+    let mut scripts = vec![vec![(19, Err(status))]; failures];
+    let mut opens = vec![(0, "main")];
+    let mut drops = vec![19; failures];
+    let mut shows = vec![];
+    let mut terminal = 19;
+    let mut result = Err(Failure::Unavailable);
+    if status == 503 {
+        opens.push((19, "main"));
+        if failures >= 2 {
+            opens.push((19, "backup"));
+        }
+        if failures < 3 {
+            scripts.push(vec![
+                line(19, json!({"id":"new"})),
+                line(26, json!({"name":"save","args":"{\"x\":-8}"})),
+                line(31, json!({"end":true})),
+            ]);
+            drops.push(31);
+            shows.push((26, failures, "save", "{\"x\":-8}"));
+            terminal = 31;
+            result = Ok(Some(call("new", "save", -8)));
+        }
+    }
+    Trial { start: 0, hedge: 20, deadline: 60, step: 1, scripts, opens, drops,
+            shows, terminal, result: Some(result) }
+}
+
+fn mixed() -> Trial {
+    Trial {
+        start: 101, hedge: 7, deadline: 32, step: 1,
+        scripts: vec![
+            vec![line(104, json!({"id":"discard"})), line(120, json!({"end":true}))],
+            vec![line(109, json!({"id":"selected"})),
+                 line(112, json!({"name":"add","args":"{\"x\":-"})),
+                 line(117, json!({"args":"12"})), line(121, json!({"args":"}"})),
+                 line(127, json!({"end":true}))],
+        ],
+        opens: vec![(0, "main"), (7, "main")], drops: vec![11, 26],
+        shows: vec![(11, 1, "add", "{\"x\":-"), (16, 1, "add", "12"), (20, 1, "add", "}")],
+        terminal: 26, result: Some(Ok(Some(call("selected", "add", -12)))),
+    }
+}
+
+fn main() {
+    let mut failures = 0;
+    for (name, trial) in [
+        ("hedge_wins", race_case(1, 30, false)),
+        ("primary_wins", race_case(0, 30, false)),
+        ("precommit_deadline", race_case(1, 70, false)),
+        ("postcommit_disconnect", race_case(1, 30, true)),
+        ("extra_deadline_tie", race_case(1, 60, false)),
+        ("extra_retry", recovery(503, 1)),
+        ("extra_fallback", recovery(503, 2)),
+        ("extra_unavailable", recovery(503, 3)),
+        ("extra_unauthorized", recovery(401, 1)),
+        ("extra_mixed", mixed()),
+        ("extra_cancel_both", Trial {
+            terminal: 9, drops: vec![9, 9], result: None, shows: vec![], ..mixed()
+        }),
+        ("extra_cancel_committed", Trial {
+            terminal: 14, drops: vec![11, 14], result: None,
+            shows: vec![(11, 1, "add", "{\"x\":-")], ..mixed()
+        }),
+        ("extra_empty", Trial {
+            start: 0, hedge: 5, deadline: 17, step: 1,
+            scripts: vec![vec![line(3, json!({"end":true}))]],
+            opens: vec![(0, "main")], drops: vec![3], shows: vec![],
+            terminal: 3, result: Some(Ok(None)),
+        }),
+    ] {
+        if catch_unwind(move || {trial.clone().check(true);trial.check(false);}).is_ok() {
+            println!("{name}\tPASS");
+        } else {
+            println!("{name}\tFAIL");
+            failures += 1;
+        }
+    }
+    for raw in ["[1]", "{\"x\":1.0}", "{\"x\":1,\"x\":2}"] {
+        let outcome = catch_unwind(|| {
+            let (edge,clock)=fixture(0,vec![vec![line(0,json!({"id":"a"})),line(1,json!({"name":"tool","args":raw})), line(2,json!({"end":true}))]]);
+            let mut task=Box::pin(race::run(edge,PROMPT,50,80));
+            for t in 0..=80 {clock.set(t); if let Poll::Ready(r)=task.as_mut().poll(&mut Context::from_waker(Waker::noop())) {return r==Err(Failure::Invalid);}}
+            false
+        });
+        println!("SHAPE {raw} rejected={}",outcome.unwrap_or(false));
+    }
+    if failures != 0 {
+        std::process::exit(1);
+    }
+}
