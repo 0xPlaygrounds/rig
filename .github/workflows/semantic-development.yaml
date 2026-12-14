@@ -32,6 +32,38 @@ jobs:
           cargo test --locked -p rig --no-default-features \
             --features rig-core/kit,typesafeai,test-utils,reqwest,rustls \
             --test immutable -- --nocapture --test-threads=1
+      - name: Test the bounded source candidate at the HTTP and offline decode boundary
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          probe=.github/semantic-probes/prefix
+          core=crates/rig-core
+          test ! -e "$core/src/wire/prefix.rs"
+          cp "$probe/prefix.rs" "$core/src/wire/prefix.rs"
+          printf '\nmod prefix;\npub use prefix::FramePrefix;\n' >> "$core/src/wire.rs"
+          cat "$probe/anthropic.rs" >> "$core/src/providers/anthropic/streaming/tests.rs"
+          cat "$probe/decisions.rs" >> "$core/tests/integration/decisions_http.rs"
+          cargo test --locked -p rig-core --lib --test integration -- \
+            rejected_probability_leaves_evidence_only_with_the_caller \
+            evidence_of_an_interrupted_tool_is_only_the_frames_read \
+            --test-threads=1 | tee "$RUNNER_TEMP/prefix.log"
+          test "$(grep -c '^test result: ok. 1 passed;' "$RUNNER_TEMP/prefix.log")" = 2
+
+      - name: Check validated document ownership on a separate checkout
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          tree="$RUNNER_TEMP/proof"
+          git worktree add --detach "$tree" HEAD
+          trap 'git worktree remove --force "$tree"' EXIT
+          cd "$tree"
+          git apply --unidiff-zero --index .github/semantic-probes/proof.patch
+          cargo test --locked -p rig-core --lib --test integration -- \
+            live_uses_the_http_contract_only_for_the_matching_delegation \
+            decisions_http:: --test-threads=1 | tee "$RUNNER_TEMP/proof.log"
+          grep -q 'live_uses_the_http_contract_only_for_the_matching_delegation .* ok' "$RUNNER_TEMP/proof.log"
+          grep -q 'mapped_answers_keep_the_original_aligned_json .* ok' "$RUNNER_TEMP/proof.log"
+          cargo test --locked -p rig-typesafeai --lib -- --test-threads=1
 
   compare:
     if: >-
