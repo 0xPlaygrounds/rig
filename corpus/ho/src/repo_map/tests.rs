@@ -3,7 +3,7 @@ use std::process::Command;
 use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::{EditTool, ReadTool};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness_test_support::{
     Ended, MemoryStore, ToolOutputs, app_on, calls, connect, first_agent, log_ended,
     log_tool_outputs, reply, run_until, scratch_dir,
@@ -64,7 +64,7 @@ fn the_map_is_in_the_prompt_ranked_by_work_and_kept_per_turn() {
     });
 
     let c = project.join("c.rs").to_string_lossy().into_owned();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("1", "read", json!({ "path": c })),
         calls(
             "2",

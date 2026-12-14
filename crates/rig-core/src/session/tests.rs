@@ -67,7 +67,7 @@ mod lanes {
             _now: Duration,
             input: Input<Ask, Two>,
             out: &mut Tx<Two, (L, u8)>,
-        ) -> Turn {
+        ) -> Result<ControlFlow<()>, ProviderError> {
             match input {
                 Input::Command(Ask::Send(lane, frame)) => out.send(lane, frame)?,
                 Input::Command(Ask::Until(lane, frame, at)) => out.send_until(lane, frame, at)?,
@@ -162,11 +162,15 @@ mod lanes {
         }
     }
 
-    fn ask(session: &mut LinkSession<Relay>, clock: &kit::Manual, ask: Ask) -> Turn {
+    fn ask(
+        session: &mut LinkSession<Relay>,
+        clock: &kit::Manual,
+        ask: Ask,
+    ) -> Result<ControlFlow<()>, ProviderError> {
         session.command(clock.now(), ask)
     }
 
-    fn link_error(turn: Turn) -> Option<LinkError> {
+    fn link_error(turn: Result<ControlFlow<()>, ProviderError>) -> Option<LinkError> {
         match turn {
             Err(ProviderError::Link(error)) => Some(error),
             _ => None,
@@ -495,7 +499,12 @@ mod lanes {
         type Command = ();
         type Event = ();
 
-        fn step(&mut self, now: Duration, input: Input<(), Two>, out: &mut Tx<Two, ()>) -> Turn {
+        fn step(
+            &mut self,
+            now: Duration,
+            input: Input<(), Two>,
+            out: &mut Tx<Two, ()>,
+        ) -> Result<ControlFlow<()>, ProviderError> {
             if let Input::Frame(..) = input {
                 out.send_until(L::B, 1, now + SEC / 2)?;
                 self.0.advance(SEC);
@@ -749,8 +758,7 @@ mod lanes {
         link.script()
             .inbound
             .push_back(Recv::Frame(crate::link::Sole, 4));
-        type Make = fn(&Memory<Downlink<u8>>) -> Opened<u8>;
-        let makes: [Make; 3] = [
+        let makes: [fn(&Memory<Downlink<u8>>) -> Opened<u8>; 3] = [
             |link| link.ordered(),
             |link| link.folded(),
             |link| link.opened(),
@@ -1048,7 +1056,12 @@ mod lanes {
         type Command = ();
         type Event = ();
 
-        fn step(&mut self, _now: Duration, input: Input<(), Two>, out: &mut Tx<Two, ()>) -> Turn {
+        fn step(
+            &mut self,
+            _now: Duration,
+            input: Input<(), Two>,
+            out: &mut Tx<Two, ()>,
+        ) -> Result<ControlFlow<()>, ProviderError> {
             let Input::Frame(_, frame) = input else {
                 return Ok(ControlFlow::Continue(()));
             };
@@ -1099,7 +1112,12 @@ mod lanes {
         type Command = ();
         type Event = ();
 
-        fn step(&mut self, _now: Duration, input: Input<(), Two>, out: &mut Tx<Two, ()>) -> Turn {
+        fn step(
+            &mut self,
+            _now: Duration,
+            input: Input<(), Two>,
+            out: &mut Tx<Two, ()>,
+        ) -> Result<ControlFlow<()>, ProviderError> {
             let Input::Lane(lane, LaneEvent::Opened) = input else {
                 return Ok(ControlFlow::Continue(()));
             };
@@ -1143,7 +1161,12 @@ mod lanes {
         type Command = ();
         type Event = ();
 
-        fn step(&mut self, _now: Duration, input: Input<(), Vast>, out: &mut Tx<Vast, ()>) -> Turn {
+        fn step(
+            &mut self,
+            _now: Duration,
+            input: Input<(), Vast>,
+            out: &mut Tx<Vast, ()>,
+        ) -> Result<ControlFlow<()>, ProviderError> {
             if let Input::Command(()) = input {
                 (0..3).for_each(|frame| out.datagram(frame));
             }
@@ -1177,8 +1200,7 @@ mod lanes {
         use futures::SinkExt;
         let now = clock();
         let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
-        type Ending = fn() -> Option<Result<Recv<u8, L>, ProviderError>>;
-        let ends: [Ending; 3] = [
+        let ends: [fn() -> Option<Result<Recv<u8, L>, ProviderError>>; 3] = [
             || None,
             || Some(Ok(Recv::Closed(None))),
             || Some(Err(ProviderError::Truncated)),
@@ -1218,7 +1240,12 @@ mod lanes {
         type Command = ();
         type Event = ();
 
-        fn step(&mut self, _now: Duration, input: Input<(), Two>, out: &mut Tx<Two, ()>) -> Turn {
+        fn step(
+            &mut self,
+            _now: Duration,
+            input: Input<(), Two>,
+            out: &mut Tx<Two, ()>,
+        ) -> Result<ControlFlow<()>, ProviderError> {
             if let Input::Closed(_) = input {
                 out.send(L::A, 1)?;
             }
@@ -1261,7 +1288,12 @@ mod lanes {
         type Command = u8;
         type Event = u8;
 
-        fn step(&mut self, now: Duration, input: Input<u8, One>, out: &mut Tx<One, u8>) -> Turn {
+        fn step(
+            &mut self,
+            now: Duration,
+            input: Input<u8, One>,
+            out: &mut Tx<One, u8>,
+        ) -> Result<ControlFlow<()>, ProviderError> {
             match input {
                 Input::Command(0) => out.send_until(L::B, APPEND, now + SEC)?,
                 Input::Command(1) => {
@@ -1448,7 +1480,7 @@ mod lanes {
             let wakes = Arc::new(Wakes(AtomicU64::new(0)));
             let waker = std::task::Waker::from(wakes.clone());
             let cx = &mut Context::from_waker(&waker);
-            let timed_out = |closed: Poll<Turn>| match closed {
+            let timed_out = |closed: Poll<Result<ControlFlow<()>, ProviderError>>| match closed {
                 Poll::Ready(turn) => link_error(turn) == Some(LinkError::CloseTimedOut(10 * SEC)),
                 Poll::Pending => false,
             };
@@ -1489,7 +1521,7 @@ mod lanes {
             _now: Duration,
             input: Input<u8, Two>,
             out: &mut Tx<Two, (u8, u32)>,
-        ) -> Turn {
+        ) -> Result<ControlFlow<()>, ProviderError> {
             match input {
                 Input::Command(frame) => {
                     out.send(L::N(u32::from(frame % 3)), frame)?;

@@ -1,4 +1,5 @@
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::MockStreamEvent;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::host::exit::ExitPlugin;
 use serde_json::json;
@@ -31,7 +32,7 @@ fn a_shell_is_driven_across_turns_and_dies_with_the_app() {
     // Calls wait on what the shell prints, not on a pause, which a loaded
     // machine can stretch: here a prompt alone on its line.
     let prompt_line = "(?m)^\\$ *$";
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         // Turn 1.
         calls(
             "open",

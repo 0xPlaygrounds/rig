@@ -4,7 +4,7 @@
 //!
 //! This is the seam an ECS schedule or a job system uses when it keeps
 //! `AgentRun` as *the* loop and only owns the IO around it: an erased
-//! [`ModelHandle`] over a local model, a [`ToolSet`] of
+//! `Handle<CompletionRequest>` over a local model, a [`ToolSet`] of
 //! [`DynamicTool`]s pinned into a [`ToolCatalog`], a run built from a
 //! [`RunSpec`], [`prepare_request`] for each `CallModel` step, and tool
 //! dispatch by name for each `CallTools` step. Exits non-zero on any
@@ -25,7 +25,7 @@ use rig_agent::run::{
     AgentRun, AgentRunStep, ModelTurn, PendingToolCall, PreparedRequest, RunSpec, prepare_request,
 };
 use rig_agent::tool::{ToolCatalog, ToolSet};
-use rig_agent::handlers::{Handlers, ModelHandle};
+use rig_agent::handlers::{Handle, Handlers};
 use rig_core::completion::{
     AssistantContent, CompletionRequest, CompletionResponse, ModelRef, Usage,
 };
@@ -128,7 +128,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Model::new(MockScript::new("fixture"), Scripted::default()),
         ),
     )?;
-    let model: ModelHandle = handlers.handle(&HandlerKey::from("model"))?;
+    let model: Handle<CompletionRequest> = handlers.handle(&HandlerKey::from("model"))?;
     assert_eq!(model.label().as_str(), "fixture");
 
     // 2. An erased tool set, pinned into a catalog for the turn.

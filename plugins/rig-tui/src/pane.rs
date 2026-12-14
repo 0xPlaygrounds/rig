@@ -97,23 +97,22 @@ pub enum TranscriptSource {
 /// Marks the transcript pane the keys scroll and select in while
 /// no other pane has the [`KeyFocus`](crate::KeyFocus): the default
 /// screen's. An app that builds its own screen marks its own.
-#[derive(Component, Clone, Copy, Debug, Default)]
-pub struct MainPane;
-
-/// The main transcript pane's view: what is selected and lit,
-/// and where it is. A system with it is skipped when there is no such
-/// pane, as in an app without the default screen.
+/// A system requiring a single such pane is skipped if none exists.
 ///
 /// ```no_run
 /// use rig_harness::prelude::*;
-/// use rig_tui::{MainTranscript, TranscriptItem};
+/// use rig_tui::{MainPane, TranscriptItem, TranscriptView};
 ///
-/// fn select_first(mut view: MainTranscript, conversations: Query<&Conversation>) {
+/// fn select_first(
+///     mut view: Single<&mut TranscriptView, With<MainPane>>,
+///     conversations: Query<&Conversation>,
+/// ) {
 ///     let first = conversations.iter().find_map(|conversation| conversation.id(0));
 ///     view.selected = first.map(TranscriptItem::Message);
 /// }
 /// ```
-pub type MainTranscript<'w, 's> = Single<'w, 's, &'static mut TranscriptView, With<MainPane>>;
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct MainPane;
 
 /// Binds the transcript's keys in a pane's own scope
 /// ([`KeyScope::Panel`]), on entities it owns: Up and Down scroll a row,

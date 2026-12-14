@@ -62,13 +62,13 @@ pub use engine::{Frame, FrameKind, ScriptError};
 pub use protocol::Protocol;
 pub use script::{Audio, Encoding, Script};
 
-use engine::{Engine, Outcome, Shared};
+use engine::{Engine, Shared};
 
 /// A running fake on `127.0.0.1`. Dropping it stops the script and its connections.
 pub struct Fake {
     addr: SocketAddr,
     shared: Arc<Shared>,
-    done: watch::Receiver<Outcome>,
+    done: watch::Receiver<Option<Result<(), ScriptError>>>,
     tasks: [AbortHandle; 2],
 }
 

@@ -24,8 +24,10 @@ use rig::agent::{
     OutcomeEvent, RetryRequest,
 };
 use rig::completion::Message;
+use rig::completion::PromptError;
 use rig::message::AssistantContent;
 use rig::tool::Tool;
+use rig::wasm_compat::WasmBoxedStream;
 use serde_json::Value;
 
 use super::super::support::with_ollama_cassette;
@@ -138,7 +140,9 @@ struct StreamedRun {
     output: Option<String>,
 }
 
-async fn drain(mut stream: rig::agent::StreamingResult) -> StreamedRun {
+async fn drain(
+    mut stream: WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
+) -> StreamedRun {
     let mut run = StreamedRun::default();
     while let Some(item) = stream.next().await {
         match item.expect("stream item should succeed") {

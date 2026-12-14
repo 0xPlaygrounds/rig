@@ -59,7 +59,7 @@ impl Transport<Generation> for Scripted {
 /// The stream the generation wire yields for scripted `events`.
 fn stream_from_events(
     events: Vec<GenerationEvent>,
-) -> Result<rig_core::streaming::CompletionStream, ProviderError> {
+) -> Result<rig_core::streaming::Streamed<rig_core::operation::Completion>, ProviderError> {
     rig_core::Model::new(
         scripted(),
         Scripted(Arc::new(std::sync::Mutex::new(events))),
@@ -75,9 +75,6 @@ async fn raw_completion(
     let response = generation(model).call(request).await?;
     Ok(serde_json::from_value(response.raw)?)
 }
-
-#[cfg(not(target_family = "wasm"))]
-type ControlledModel = (CandleModel, Arc<TestControl>, ConcurrencyGate);
 
 struct TestTensor {
     dtype: Dtype,
@@ -337,7 +334,10 @@ fn controlled_model(
     blocked: bool,
     panic_after_gate: bool,
     max_tokens: u64,
-) -> Result<ControlledModel, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<
+    (CandleModel, Arc<TestControl>, ConcurrencyGate),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
     let generation = GenerationConfig {
         temperature: 0.0,
         max_tokens,

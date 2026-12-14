@@ -283,24 +283,24 @@ fn report_problems(races: Res<RaceModels>, mut notices: MessageWriter<Notice>) {
     }
 }
 
-/// A model call as [`route`] finds it.
-type Routed<'a> = (
-    Entity,
-    &'a mut ModelRequest,
-    &'a Effect,
-    Option<&'a ForAgent>,
-    Option<&'a CallOf>,
-    Option<&'a Racer>,
-    Has<TurnCall>,
-);
-
 /// Routes each call admitted for a race model to a member: a racer to its
 /// own, a new turn call to the first member while a sibling call of the
 /// same turn goes to each other member, and any other call, such as a
 /// summary, to the first. Start fills the member's default options and fits
 /// the rest of the request to it.
 fn route(
-    mut calls: Query<Routed, (Added<Admitted>, ModelCalls)>,
+    mut calls: Query<
+        (
+            Entity,
+            &mut ModelRequest,
+            &Effect,
+            Option<&ForAgent>,
+            Option<&CallOf>,
+            Option<&Racer>,
+            Has<TurnCall>,
+        ),
+        (Added<Admitted>, ModelCalls),
+    >,
     agents: Query<&Connection>,
     races: Res<RaceModels>,
     models: Res<Models>,
@@ -396,14 +396,6 @@ fn estimate(request: &ModelRequest, sent: Option<&SentTo>) -> Option<CallUsage> 
     Some(CallUsage(usage))
 }
 
-/// A racer that streamed, as [`claim`] finds it.
-type Claimant<'a> = (
-    &'a Racer,
-    &'a CallOf,
-    Option<&'a StreamTiming>,
-    Option<&'a Started>,
-);
-
 /// The first racer of a race to stream content wins: it supersedes the
 /// others, each with what it was sent as its usage, which the kernel then
 /// cancels and never commits, and its time to first content is kept. A
@@ -412,7 +404,10 @@ type Claimant<'a> = (
 /// pass, still wins, so the others never run on unanswered.
 fn claim(
     mut deltas: MessageReader<StreamDelta>,
-    winners: Query<Claimant, (With<TurnCall>, Without<SupersededBy>)>,
+    winners: Query<
+        (&Racer, &CallOf, Option<&StreamTiming>, Option<&Started>),
+        (With<TurnCall>, Without<SupersededBy>),
+    >,
     racers: Query<
         (&Racer, &ModelRequest, Option<&SentTo>),
         (With<TurnCall>, Without<Settled>, Without<SupersededBy>),

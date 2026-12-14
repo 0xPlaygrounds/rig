@@ -1,6 +1,6 @@
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness::pick::PickPlugin;
 use rig_harness_test_support::{
     Ended, MemoryStore, advance, app_on, connect, first_agent, log_ended, reply, run_until,
@@ -69,7 +69,7 @@ fn history_skips_repeats_and_secrets_and_the_draft_survives_a_restart() {
     let store = MemoryStore::default();
     let (mut app, wakes) = start(&store, &home);
     let agent = first_agent(app.world_mut()).unwrap_or(Entity::PLACEHOLDER);
-    let model = MockCompletionModel::from_stream_turns((0..4).map(|_| reply("ok")));
+    let model = Model::from_stream_turns((0..4).map(|_| reply("ok")));
     if let Some(connection) = connect(&model) {
         let choice = ModelChoice(connection.spec.reference());
         app.world_mut()

@@ -344,7 +344,7 @@ impl Machine for Unattached {
         _: Duration,
         _: rig::session::Input<LiveInput, Self::Link>,
         _: &mut rig::session::Tx<Self::Link, LiveEvent>,
-    ) -> rig::session::Turn {
+    ) -> Result<ControlFlow<()>, ProviderError> {
         match *self {}
     }
 }

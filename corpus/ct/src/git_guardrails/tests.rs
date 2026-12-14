@@ -4,7 +4,8 @@ use std::sync::mpsc::Receiver;
 
 use rig_basics::approval::ALLOW;
 use rig_basics::coding_tools::{ShellTool, WriteTool};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::ask::AskPlugin;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness_test_support::{
@@ -67,7 +68,7 @@ fn repo(name: &str) -> (PathBuf, PathBuf) {
 fn start(
     name: &str,
     work: &Path,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     config: GitGuardConfig,
     answers: Option<Answers>,
 ) -> (App, Receiver<()>) {
@@ -132,7 +133,7 @@ fn shell(id: &str, command: &str) -> Vec<rig_core::test_utils::MockStreamEvent> 
 fn unsafe_git_is_refused_and_safe_git_runs() {
     let (remote, work) = repo("ct-git-guard-deny");
     let remote_main = git(&remote, &["rev-parse", "main"]);
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         shell("force", "git push --force origin main"),
         shell("sub-force", "cd sub && git push -f"),
         shell("alias", "true; (git -C sub pf origin HEAD:main)"),
@@ -200,10 +201,8 @@ fn unsafe_git_is_refused_and_safe_git_runs() {
 #[test]
 fn an_ask_rule_runs_once_the_user_allows() {
     let (_remote, work) = repo("ct-git-guard-ask");
-    let model = MockCompletionModel::from_stream_turns([
-        shell("amend", "git commit --amend -q -m z"),
-        reply("done"),
-    ]);
+    let model =
+        Model::from_stream_turns([shell("amend", "git commit --amend -q -m z"), reply("done")]);
     let mut config = GitGuardConfig::default();
     config.rules.rewrite_pushed = Level::Ask;
     let answers = Answers::new([Answer::choice(ALLOW)]);

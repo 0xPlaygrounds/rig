@@ -2278,16 +2278,18 @@ async fn live_pattern_and_null_filters_are_applied_after_candidate_search() -> a
     Ok(())
 }
 
-type SqliteExtensionFn =
-    unsafe extern "C" fn(*mut sqlite3, *mut *mut c_char, *const sqlite3_api_routines) -> i32;
-
 fn register_sqlite_vec_extension() {
     static REGISTER_SQLITE_VEC: Once = Once::new();
 
     REGISTER_SQLITE_VEC.call_once(|| unsafe {
-        sqlite3_auto_extension(Some(std::mem::transmute::<*const (), SqliteExtensionFn>(
-            sqlite3_vec_init as *const (),
-        )));
+        sqlite3_auto_extension(Some(std::mem::transmute::<
+            *const (),
+            unsafe extern "C" fn(
+                *mut sqlite3,
+                *mut *mut c_char,
+                *const sqlite3_api_routines,
+            ) -> i32,
+        >(sqlite3_vec_init as *const ())));
     });
 }
 

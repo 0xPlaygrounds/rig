@@ -1,9 +1,9 @@
 use std::path::Path;
 
 use corpus_shared::confirm_destructive::ConfirmDestructivePlugin;
+use rig_core::Model;
 use rig_core::effect::EffectKind;
 use rig_core::message::Message;
-use rig_core::test_utils::MockCompletionModel;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness_test_support::{
     AnswerAsks, Answers, Collected, Ended, ToolOutputs, app_in, calls, collect, connect,
@@ -73,7 +73,7 @@ fn rm_runs_as_trash_the_guard_judges_it_and_the_conversation_keeps_the_models_ca
     collect::<EffectRecorded>(&mut app);
     app.finish();
     app.update();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls(
             "c1",
             Shell::NAME,

@@ -52,18 +52,13 @@ pub struct ToolDef(pub Arc<ToolDefinition>);
 pub(crate) enum Serves {
     /// An ordinary tool: its effect handler runs each call.
     Handler(Handler),
-    /// An open tool: starts its calls ([`Open`]).
-    Open(Open),
+    /// An open tool: starts its calls with [`open`].
+    Open(fn(&mut World, Entity, Entity, Started) -> Result<(), ErrorReport>),
 }
 
-/// Starts the call `call` of the open tool `tool`, read from the call's
-/// own components: its arguments parsed into the tool's arguments type, it
-/// is [`Started`] and its [`ToolCalled`] triggered. Why it cannot start,
-/// such as arguments that do not fit, and it is not started.
-pub(crate) type Open = fn(&mut World, Entity, Entity, Started) -> Result<(), ErrorReport>;
-
-/// [`Open`] for the arguments type `A`. A call gone, or no tool call any
-/// more, is left alone.
+/// Parses the arguments of `call` as `A`, marks it [`Started`] and triggers
+/// [`ToolCalled`] for `tool`. Invalid arguments fail before the call starts.
+/// A call gone, or no longer a tool call, is left alone.
 fn open<A: DeserializeOwned + Send + Sync + 'static>(
     world: &mut World,
     tool: Entity,
@@ -543,7 +538,10 @@ pub(crate) enum ToolStart {
     /// The kernel runs `kind` through the handler.
     Run(Handler, EffectKind),
     /// The open call is started by its tool, the entity.
-    Open(Open, Entity),
+    Open(
+        fn(&mut World, Entity, Entity, Started) -> Result<(), ErrorReport>,
+        Entity,
+    ),
     /// Refused before it started.
     Refused(ErrorReport),
 }

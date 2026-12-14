@@ -236,18 +236,6 @@ impl InputLimit {
     }
 }
 
-/// A model call as [`record_usage`] reads it.
-type UsageCall<'a> = (
-    (&'a ModelRequest, &'a Effect, Option<&'a SentTo>),
-    (
-        Option<&'a Outcome>,
-        Option<&'a ReportedUsage>,
-        Option<&'a CallUsage>,
-    ),
-    (Option<&'a Streamed>, Has<StreamTiming>),
-    (Option<&'a ForAgent>, Option<&'a CallOf>, Has<TurnCall>),
-);
-
 /// Records the usage of the model call `E` targets, if `F` lets it through,
 /// as a [`Spent`] of its agent and turn, under the model it went to (where
 /// it was sent, else the call's own connection, else its agent's, else the
@@ -259,7 +247,15 @@ type UsageCall<'a> = (
 /// that reported its tokens sets its agent's [`InputLimit`].
 fn record_usage<E: EventPattern<Event: EntityEvent>, F: QueryFilter>(
     ended: On<E>,
-    calls: Query<UsageCall, F>,
+    calls: Query<
+        (
+            (&ModelRequest, &Effect, Option<&SentTo>),
+            (Option<&Outcome>, Option<&ReportedUsage>, Option<&CallUsage>),
+            (Option<&Streamed>, Has<StreamTiming>),
+            (Option<&ForAgent>, Option<&CallOf>, Has<TurnCall>),
+        ),
+        F,
+    >,
     agents: Query<Option<&Connection>>,
     mut stopped: ResMut<StoppedUsage>,
     mut commands: Commands,

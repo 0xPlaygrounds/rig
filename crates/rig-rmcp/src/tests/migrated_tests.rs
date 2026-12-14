@@ -699,9 +699,9 @@ async fn disconnected_directly_registered_mcp_tool_is_retired_on_dispatch() {
 #[tokio::test]
 async fn builder_rmcp_tools_thread_timeout_into_registered_tools() {
     use rig_agent::agent::AgentBuilder;
-    use rig_agent::test_utils::MockCompletionModel;
     use rig_agent::tool::DynamicTool;
     use rig_agent::tool::{ToolContext, ToolErrorKind};
+    use rig_core::Model;
     use rmcp::model::{
         CallToolRequestParams, CallToolResponse, ClientConfig, ErrorData, Implementation,
         ProtocolVersion, ServerCapabilities, ServerConfig, Tool,
@@ -753,7 +753,7 @@ async fn builder_rmcp_tools_thread_timeout_into_registered_tools() {
     assert_eq!(built.with_timeout(None).timeout, None);
 
     // Every requested tool is registered against the shared client...
-    let agent = AgentBuilder::new(MockCompletionModel::text("ok"))
+    let agent = AgentBuilder::new(Model::text("ok"))
         .dynamic_tools(
             [tool("a"), tool("b")]
                 .into_iter()
@@ -771,7 +771,7 @@ async fn builder_rmcp_tools_thread_timeout_into_registered_tools() {
     );
 
     // ...and the configured timeout actually bounds a hanging call.
-    let agent = AgentBuilder::new(MockCompletionModel::text("ok"))
+    let agent = AgentBuilder::new(Model::text("ok"))
         .dynamic_tools(vec![
             DynamicTool::try_from(
                 McpTool::new(tool("hang_forever"), &client)

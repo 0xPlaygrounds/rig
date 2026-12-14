@@ -54,13 +54,11 @@ impl fmt::Display for CancelReason {
     }
 }
 
-/// Called when the last [`CleanupGuard`] of a scope is dropped.
-type Released = Box<dyn Fn() + Send + Sync>;
-
 struct Inner {
     state: Mutex<State>,
     guards: AtomicUsize,
-    released: Option<Released>,
+    /// Called when the last [`CleanupGuard`] of a scope is dropped.
+    released: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -98,7 +96,7 @@ impl CancelScope {
         Self::with(Some(Box::new(released)))
     }
 
-    fn with(released: Option<Released>) -> Self {
+    fn with(released: Option<Box<dyn Fn() + Send + Sync>>) -> Self {
         Self(Arc::new(Inner {
             state: Mutex::new(State::default()),
             guards: AtomicUsize::new(0),

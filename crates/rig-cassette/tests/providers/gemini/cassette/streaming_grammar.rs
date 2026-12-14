@@ -15,6 +15,7 @@ use rig::completion::FinishReason;
 use rig::completion::{CompletionResponse, Effort};
 use rig::message::{AssistantContent, Reasoning, ToolCall, ToolResultContent, UserContent};
 use rig::message::{Message, ToolChoice};
+use rig::operation::Completion;
 use rig::providers::gemini;
 use rig::providers::gemini::extension::{InteractionStatus, ThinkingSummaries, reply};
 use rig::streaming::Item;
@@ -38,7 +39,7 @@ struct StreamRun {
     response: Option<CompletionResponse>,
 }
 
-async fn drain_stream(mut stream: rig::streaming::CompletionStream) -> StreamRun {
+async fn drain_stream(mut stream: rig::streaming::Streamed<Completion>) -> StreamRun {
     let mut run = StreamRun {
         text: String::new(),
         reasoning_blocks: Vec::new(),

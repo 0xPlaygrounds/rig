@@ -684,7 +684,7 @@ pub fn assert_prefix_stable(provider: &str, scenario: &str) {
     );
 
     let path = crate::cassettes::recorded_request_paths(provider, scenario);
-    let mut previous: Option<(String, Vec<cache_prefix::PrefixBlock>)> = None;
+    let mut previous: Option<(String, Vec<(&'static str, String)>)> = None;
     let mut compared = 0usize;
 
     for (index, ((request, _), request_path)) in interactions.iter().zip(path.iter()).enumerate() {

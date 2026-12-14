@@ -31,10 +31,6 @@ use rig_ecs::tasks::Wake;
 
 use super::{PROVIDER, TITLE};
 
-/// What the backend answered: the slugs the account may use, or why it
-/// could not be asked, as a request refused for it reports it.
-type Asked = Result<Arc<[String]>, ErrorReport>;
-
 /// How hard asking tries.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Pace {
@@ -89,7 +85,7 @@ enum Asking {
     #[default]
     NotYet,
     /// A fetch runs; each request waiting for it holds one of these.
-    Running(Vec<async_channel::Sender<Asked>>),
+    Running(Vec<async_channel::Sender<Result<Arc<[String]>, ErrorReport>>>),
     /// The account's models.
     Answered(Arc<[String]>),
     /// The last fetch failed, when, and how long the backend asked not to
@@ -128,7 +124,11 @@ impl Offered {
     /// The answer, if it came, or why the last fetch failed; asking starts
     /// on the IO pool if it had not, or if the failure is older than the
     /// [`Pace`]'s cooldown and the wait the backend asked for.
-    fn now(self: &Arc<Self>, auth: &Authenticator, http: &DynHttpClient) -> Option<Asked> {
+    fn now(
+        self: &Arc<Self>,
+        auth: &Authenticator,
+        http: &DynHttpClient,
+    ) -> Option<Result<Arc<[String]>, ErrorReport>> {
         let mut state = self.state();
         match &state.asked {
             Asking::Answered(listed) => Some(Ok(Arc::clone(listed))),
@@ -194,7 +194,11 @@ impl Offered {
     /// fetch failed, once the wait the backend asked for is over; the
     /// failure itself when that wait is longer than a model call would. A
     /// sign-in or sign-out meanwhile asks again for the new account.
-    async fn answer(self: &Arc<Self>, auth: &Authenticator, http: &DynHttpClient) -> Asked {
+    async fn answer(
+        self: &Arc<Self>,
+        auth: &Authenticator,
+        http: &DynHttpClient,
+    ) -> Result<Arc<[String]>, ErrorReport> {
         loop {
             let (sender, waiting) = async_channel::bounded(1);
             let left = {
@@ -261,7 +265,7 @@ impl Offered {
         self: &Arc<Self>,
         state: &mut State,
         (auth, http): (&Authenticator, &DynHttpClient),
-        waiting: Vec<async_channel::Sender<Asked>>,
+        waiting: Vec<async_channel::Sender<Result<Arc<[String]>, ErrorReport>>>,
         retries: bool,
     ) {
         state.asked = Asking::Running(waiting);
@@ -296,7 +300,7 @@ impl Offered {
 
     /// Keeps `asked`, unless a sign-in came since it was asked, and tells
     /// the requests waiting for it and the app.
-    fn answered(&self, epoch: u64, asked: Asked) {
+    fn answered(&self, epoch: u64, asked: Result<Arc<[String]>, ErrorReport>) {
         let waiting = {
             let mut state = self.state();
             if state.epoch != epoch {
@@ -330,7 +334,11 @@ impl Offered {
 
 /// The account's models, asked once within the list's deadline, which also
 /// covers a refresh of the credential that waits for other rig processes.
-async fn fetch(auth: &Authenticator, http: &DynHttpClient, deadline: Duration) -> Asked {
+async fn fetch(
+    auth: &Authenticator,
+    http: &DynHttpClient,
+    deadline: Duration,
+) -> Result<Arc<[String]>, ErrorReport> {
     let asked = timeout(deadline, async {
         match auth.auth_context(http).await {
             Ok(context) => account_models(&context, http)
@@ -387,7 +395,7 @@ impl Refusal {
 }
 
 /// Why `asked` refuses the model `slug`, if it does.
-fn refusal(asked: &Asked, slug: &str) -> Option<Refusal> {
+fn refusal(asked: &Result<Arc<[String]>, ErrorReport>, slug: &str) -> Option<Refusal> {
     match asked {
         Ok(listed) if listed.iter().any(|listed| listed == slug) => None,
         Ok(_) => Some(Refusal::NotOffered),

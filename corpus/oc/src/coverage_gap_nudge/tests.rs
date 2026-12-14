@@ -2,8 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::{EditTool, WriteTool};
+use rig_core::Model;
 use rig_core::message::{Message, UserContent as Content};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::clock::ClockPlugin;
 use rig_harness_test_support::{
     Collected, Ended, MemoryStore, app_on, calls, collect, connect, first_agent, log_ended, reply,
@@ -84,7 +85,7 @@ fn handle_zero(dir: &Path) -> Vec<MockStreamEvent> {
 
 /// An app on `dir` with the file tools and the plugin, its wakes, and its
 /// agent on `model`.
-fn app(dir: &Path, model: &MockCompletionModel) -> (App, Receiver<()>, Entity) {
+fn app(dir: &Path, model: &Model<MockScript, MockRuntime>) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(ProjectRoot(dir.to_path_buf()))
         .add_plugins((AgentPlugin, SessionLogPlugin, ClockPlugin))
@@ -151,7 +152,7 @@ fn uncovered_changed_lines_get_one_follow_up_and_the_users_lines_never_count() {
     let calc = dir.join("src/calc.rs").display().to_string();
     let wrap =
         [serde_json::json!({ "old_text": "    a + b\n", "new_text": "    a.wrapping_add(b)\n" })];
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         // Turn 1: line 12 changed, 16-18 added.
         handle_zero(&dir),
         reply("Done."),
@@ -239,7 +240,7 @@ fn failing_tests_are_listed_instead_of_lines() {
     assert!(dir.is_some(), "a scratch project");
     let Some(dir) = dir else { return };
     std::fs::write(dir.join("fail"), "").ok();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         handle_zero(&dir),
         reply("Done."),
         reply("I will look at calc::div."),
@@ -260,8 +261,7 @@ fn a_new_message_kills_the_running_command() {
     assert!(dir.is_some(), "a scratch project");
     let Some(dir) = dir else { return };
     std::fs::write(dir.join("slow"), "").ok();
-    let model =
-        MockCompletionModel::from_stream_turns([handle_zero(&dir), reply("Done."), reply("Sure.")]);
+    let model = Model::from_stream_turns([handle_zero(&dir), reply("Done."), reply("Sure.")]);
     let (mut app, wakes, agent) = app(&dir, &model);
 
     say(&mut app, agent, "Handle division by zero.");

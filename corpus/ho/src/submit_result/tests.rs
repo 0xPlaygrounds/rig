@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use rig_basics::coding_tools::ReadTool;
 use rig_basics::print::{HeadlessEnded, PrintPlugin};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::Invocation;
 use rig_harness::host::exit::ExitPlugin;
 use rig_harness_test_support::MemoryStore;
@@ -55,7 +56,7 @@ fn args() -> Option<Invocation> {
 
 /// `rig -p --schema out.json 'classify these failing tests'` in `dir`,
 /// answered by `model`, until it asked to exit.
-fn run(dir: &Path, model: &MockCompletionModel) -> Option<App> {
+fn run(dir: &Path, model: &Model<MockScript, MockRuntime>) -> Option<App> {
     let (mut app, wakes) = app_on(&MemoryStore::default());
     let args = args()?;
     let expected = Invocation {
@@ -106,7 +107,7 @@ fn a_valid_result_ends_the_turn_after_the_other_calls() {
         MockStreamEvent::tool_call("c3", "read", serde_json::json!({ "path": path })),
         MockStreamEvent::final_response_with_default_usage(),
     ];
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("c1", TOOL, serde_json::json!({})),
         both,
         reply("never asked for"),
@@ -146,7 +147,7 @@ fn two_text_answers_get_one_reminder_then_fail_the_run() {
     let dir = project("text");
     assert!(dir.is_some(), "a scratch project");
     let Some(dir) = dir else { return };
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply("They look flaky."),
         reply("Still flaky."),
         reply("never asked for"),
@@ -175,12 +176,7 @@ fn three_refused_results_fail_the_run() {
     assert!(dir.is_some(), "a scratch project");
     let Some(dir) = dir else { return };
     let empty = || calls("c", TOOL, serde_json::json!({}));
-    let model = MockCompletionModel::from_stream_turns([
-        empty(),
-        empty(),
-        empty(),
-        reply("never asked for"),
-    ]);
+    let model = Model::from_stream_turns([empty(), empty(), empty(), reply("never asked for")]);
     let app = run(&dir, &model);
     assert!(app.is_some(), "the app starts");
     let Some(app) = app else { return };

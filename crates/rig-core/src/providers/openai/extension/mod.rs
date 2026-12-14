@@ -21,7 +21,9 @@
 //! # let _ = request;
 //! ```
 
-use crate::completion::{MapOpt, Opt, OptionSchema, ProviderExtension, SHARED, Supports};
+use crate::completion::{
+    MapOptionKey, OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports,
+};
 
 pub mod chat;
 pub mod responses;
@@ -78,16 +80,17 @@ impl OptionSchema for OpenAiResponses {
 
 /// `store`: whether the provider keeps the response. On Responses, `false`
 /// also sends prior reasoning with its ciphertext instead of by reference.
-pub const STORE: Opt<OpenAiShared, bool> = Opt::new(OpenAiShared(()), &["store"]);
+pub const STORE: OptionKey<Schema<OpenAiShared>, bool> =
+    OptionKey::new(OpenAiShared(()), &["store"]);
 /// `metadata`: string pairs the provider keeps with the response.
-pub const METADATA: MapOpt<OpenAiShared, String, String> =
-    MapOpt::new(OpenAiShared(()), &["metadata"]);
+pub const METADATA: MapOptionKey<Schema<OpenAiShared>, String, String> =
+    MapOptionKey::new(OpenAiShared(()), &["metadata"]);
 /// `prompt_cache_key`: the key the provider routes cached prompts by.
-pub const PROMPT_CACHE_KEY: Opt<OpenAiShared, String> =
-    Opt::new(OpenAiShared(()), &["prompt_cache_key"]);
+pub const PROMPT_CACHE_KEY: OptionKey<Schema<OpenAiShared>, String> =
+    OptionKey::new(OpenAiShared(()), &["prompt_cache_key"]);
 /// `safety_identifier`: a stable, hashed id of the end user.
-pub const SAFETY_IDENTIFIER: Opt<OpenAiShared, String> =
-    Opt::new(OpenAiShared(()), &["safety_identifier"]);
+pub const SAFETY_IDENTIFIER: OptionKey<Schema<OpenAiShared>, String> =
+    OptionKey::new(OpenAiShared(()), &["safety_identifier"]);
 
 /// The reply fields both OpenAI routes return. Azure reads them on both
 /// as well.
@@ -126,52 +129,52 @@ pub mod reply {
         CompletionTokensDetails, ItemPhase, OpenAiChat, OpenAiReply, OpenAiResponsesReply,
         PromptTokensDetails,
     };
-    use crate::completion::Extra;
+    use crate::completion::{ExtraKey, Schema};
 
     /// `service_tier`: the tier that served the request.
-    pub const SERVICE_TIER: Extra<OpenAiReply, String> =
-        Extra::new(OpenAiReply(()), &["service_tier"]);
+    pub const SERVICE_TIER: ExtraKey<Schema<OpenAiReply>, String> =
+        ExtraKey::new(OpenAiReply(()), &["service_tier"]);
     /// `system_fingerprint` on Chat: the backend configuration's
     /// fingerprint.
-    pub const SYSTEM_FINGERPRINT: Extra<OpenAiChat, String> =
-        Extra::new(OpenAiChat(()), &["system_fingerprint"]);
+    pub const SYSTEM_FINGERPRINT: ExtraKey<Schema<OpenAiChat>, String> =
+        ExtraKey::new(OpenAiChat(()), &["system_fingerprint"]);
     /// `usage.prompt_tokens_details` on Chat.
-    pub const PROMPT_TOKENS_DETAILS: Extra<OpenAiChat, PromptTokensDetails> =
-        Extra::new(OpenAiChat(()), &["usage", "prompt_tokens_details"]);
+    pub const PROMPT_TOKENS_DETAILS: ExtraKey<Schema<OpenAiChat>, PromptTokensDetails> =
+        ExtraKey::new(OpenAiChat(()), &["usage", "prompt_tokens_details"]);
     /// `usage.completion_tokens_details` on Chat.
-    pub const COMPLETION_TOKENS_DETAILS: Extra<OpenAiChat, CompletionTokensDetails> =
-        Extra::new(OpenAiChat(()), &["usage", "completion_tokens_details"]);
+    pub const COMPLETION_TOKENS_DETAILS: ExtraKey<Schema<OpenAiChat>, CompletionTokensDetails> =
+        ExtraKey::new(OpenAiChat(()), &["usage", "completion_tokens_details"]);
     /// The first choice's `message.annotations` on Chat, such as URL
     /// citations.
-    pub const ANNOTATIONS: Extra<OpenAiChat, Vec<Value>> =
-        Extra::new(OpenAiChat(()), &["choices", "0", "message", "annotations"]);
+    pub const ANNOTATIONS: ExtraKey<Schema<OpenAiChat>, Vec<Value>> =
+        ExtraKey::new(OpenAiChat(()), &["choices", "0", "message", "annotations"]);
     /// `reasoning.effort` on Responses: the effort the model used.
-    pub const REASONING_EFFORT: Extra<OpenAiResponsesReply, String> =
-        Extra::new(OpenAiResponsesReply(()), &["reasoning", "effort"]);
+    pub const REASONING_EFFORT: ExtraKey<Schema<OpenAiResponsesReply>, String> =
+        ExtraKey::new(OpenAiResponsesReply(()), &["reasoning", "effort"]);
     /// `reasoning.summary` on Responses: `auto`, `concise` or `detailed`.
-    pub const REASONING_SUMMARY: Extra<OpenAiResponsesReply, String> =
-        Extra::new(OpenAiResponsesReply(()), &["reasoning", "summary"]);
+    pub const REASONING_SUMMARY: ExtraKey<Schema<OpenAiResponsesReply>, String> =
+        ExtraKey::new(OpenAiResponsesReply(()), &["reasoning", "summary"]);
     /// `reasoning.mode` on Responses: `standard` or `pro`.
-    pub const REASONING_MODE: Extra<OpenAiResponsesReply, String> =
-        Extra::new(OpenAiResponsesReply(()), &["reasoning", "mode"]);
+    pub const REASONING_MODE: ExtraKey<Schema<OpenAiResponsesReply>, String> =
+        ExtraKey::new(OpenAiResponsesReply(()), &["reasoning", "mode"]);
     /// `reasoning.context` on Responses: `auto`, `all_turns` or
     /// `current_turn`.
-    pub const REASONING_CONTEXT: Extra<OpenAiResponsesReply, String> =
-        Extra::new(OpenAiResponsesReply(()), &["reasoning", "context"]);
+    pub const REASONING_CONTEXT: ExtraKey<Schema<OpenAiResponsesReply>, String> =
+        ExtraKey::new(OpenAiResponsesReply(()), &["reasoning", "context"]);
     /// `prompt_cache_retention` on Responses: `in_memory` or `24h`.
-    pub const PROMPT_CACHE_RETENTION: Extra<OpenAiResponsesReply, String> =
-        Extra::new(OpenAiResponsesReply(()), &["prompt_cache_retention"]);
+    pub const PROMPT_CACHE_RETENTION: ExtraKey<Schema<OpenAiResponsesReply>, String> =
+        ExtraKey::new(OpenAiResponsesReply(()), &["prompt_cache_retention"]);
     /// `incomplete_details.reason` on Responses, such as
     /// `max_output_tokens`.
-    pub const INCOMPLETE_REASON: Extra<OpenAiResponsesReply, String> =
-        Extra::new(OpenAiResponsesReply(()), &["incomplete_details", "reason"]);
+    pub const INCOMPLETE_REASON: ExtraKey<Schema<OpenAiResponsesReply>, String> =
+        ExtraKey::new(OpenAiResponsesReply(()), &["incomplete_details", "reason"]);
     /// `billing.payer` on a unary Responses reply: who pays for it.
-    pub const BILLING_PAYER: Extra<OpenAiResponsesReply, String> =
-        Extra::new(OpenAiResponsesReply(()), &["billing", "payer"]);
+    pub const BILLING_PAYER: ExtraKey<Schema<OpenAiResponsesReply>, String> =
+        ExtraKey::new(OpenAiResponsesReply(()), &["billing", "payer"]);
     /// The `phase` of each `message` item in `output` on Responses, in
     /// order; `None` when the output holds no message.
-    pub const PHASES: Extra<OpenAiResponsesReply, Vec<ItemPhase>> =
-        Extra::with_codec(OpenAiResponsesReply(()), &["output"], phases);
+    pub const PHASES: ExtraKey<Schema<OpenAiResponsesReply>, Vec<ItemPhase>> =
+        ExtraKey::with_codec(OpenAiResponsesReply(()), &["output"], phases);
 
     fn phases(output: &Value) -> Result<Option<Vec<ItemPhase>>, serde_json::Error> {
         let Some(items) = output.as_array() else {

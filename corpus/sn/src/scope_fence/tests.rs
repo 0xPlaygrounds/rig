@@ -3,7 +3,8 @@ use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::{EditTool, WriteTool};
 use rig_basics::subagents::SubagentsPlugin;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Ended, ToolOutputs, app_on, calls, first_agent, log_ended, log_tool_outputs, reply, run_until,
@@ -32,8 +33,8 @@ fn project() -> PathBuf {
 fn start(
     store: &MemoryStore,
     dir: &Path,
-    parent: &MockCompletionModel,
-    sub: &MockCompletionModel,
+    parent: &Model<MockScript, MockRuntime>,
+    sub: &Model<MockScript, MockRuntime>,
 ) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(store);
     app.insert_resource(scripted_models([(PARENT, parent), (SUB, sub)]))
@@ -98,7 +99,7 @@ fn file_changes_outside_the_scope_are_refused_until_it_is_lifted() {
     let edit =
         json!({ "path": "src/parser/a.rs", "edits": [{ "old_text": "1", "new_text": "2" }] });
     let task = json!({ "description": "docs", "prompt": "Write docs/d.md.", "model": SUB });
-    let parent = MockCompletionModel::from_stream_turns([
+    let parent = Model::from_stream_turns([
         turn([
             MockStreamEvent::tool_call("e", "edit", edit),
             write("w1", "docs/b.md"),
@@ -114,8 +115,7 @@ fn file_changes_outside_the_scope_are_refused_until_it_is_lifted() {
         ),
         reply("wrote it"),
     ]);
-    let sub =
-        MockCompletionModel::from_stream_turns([turn([write("s", "docs/d.md")]), reply("refused")]);
+    let sub = Model::from_stream_turns([turn([write("s", "docs/d.md")]), reply("refused")]);
     let store = MemoryStore::default();
     let (mut app, wakes, agent) = start(&store, &dir, &parent, &sub);
     command(&mut app, agent, "scope src/parser");
@@ -152,7 +152,7 @@ fn file_changes_outside_the_scope_are_refused_until_it_is_lifted() {
     // The fence is saved with the session and comes back on resume.
     command(&mut app, agent, "scope src/parser");
     drop(app);
-    let parent = MockCompletionModel::from_stream_turns([
+    let parent = Model::from_stream_turns([
         calls("r", "write", json!({ "path": "docs/e.md", "content": "x" })),
         reply("refused again"),
     ]);

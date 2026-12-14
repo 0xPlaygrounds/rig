@@ -107,13 +107,6 @@ fn adapted(spec: &ModelSpec, model: crate::driver::DynModel<Completion>) -> Eras
     ErasedHandler::new(ModelAdapter::<Completion>::new(spec.reference(), model))
 }
 
-/// One wrapper of a [`Transport`], `Send` and `Sync` outside browser wasm.
-#[cfg(not(target_family = "wasm"))]
-type Wrapper = Arc<dyn Fn(DynHttpClient) -> DynHttpClient + Send + Sync>;
-/// One wrapper of a [`Transport`], which may hold browser values.
-#[cfg(target_family = "wasm")]
-type Wrapper = Arc<dyn Fn(DynHttpClient) -> DynHttpClient>;
-
 /// The wrappers a [`Connector`] applies to every HTTP client its models are
 /// reached through, in the order added: the first is closest to the
 /// network. Cloning is cheap.
@@ -130,7 +123,10 @@ type Wrapper = Arc<dyn Fn(DynHttpClient) -> DynHttpClient>;
 /// ```
 #[derive(Clone, Default)]
 pub struct Transport {
-    wrappers: Vec<Wrapper>,
+    #[cfg(not(target_family = "wasm"))]
+    wrappers: Vec<Arc<dyn Fn(DynHttpClient) -> DynHttpClient + Send + Sync>>,
+    #[cfg(target_family = "wasm")]
+    wrappers: Vec<Arc<dyn Fn(DynHttpClient) -> DynHttpClient>>,
 }
 
 impl Transport {

@@ -70,7 +70,7 @@ use crate::live::{
     admitted, closed, contains_token, decode, encode_audio_frame, filter_fragment, parse_object,
     send, send_mic_frame_until, send_typed, text,
 };
-use crate::session::{Input, Machine, Turn, Tx};
+use crate::session::{Input, Machine, Tx};
 
 mod types;
 pub use types::{
@@ -814,7 +814,7 @@ impl<W: LiveWire> Machine for GptLive<W> {
         now: Duration,
         input: Input<LiveInput<GptLiveControl>, W>,
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
-    ) -> Turn {
+    ) -> Result<ControlFlow<()>, ProviderError> {
         let turn = self.advance(now, input, out);
         self.replies.finish_turn(turn, out)
     }
@@ -849,7 +849,7 @@ impl<W: LiveWire> GptLive<W> {
         now: Duration,
         input: Input<LiveInput<GptLiveControl>, W>,
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
-    ) -> Turn {
+    ) -> Result<ControlFlow<()>, ProviderError> {
         let frame = match input {
             Input::Frame(_, frame) => frame,
             Input::Opened(_) => {
@@ -2147,7 +2147,7 @@ impl<W: LiveWire> GptLive<W> {
         now: Duration,
         input: LiveInput<GptLiveControl>,
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
-    ) -> Turn {
+    ) -> Result<ControlFlow<()>, ProviderError> {
         if !admitted(W::AUDIO, self.ready, &input, out)? {
             return Ok(ControlFlow::Continue(()));
         }

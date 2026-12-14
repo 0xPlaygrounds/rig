@@ -3,10 +3,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::StreamExt;
+use rig_core::Model;
 use rig_core::effect::{EffectKind, HandlerDescriptor};
 use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
 use rig_core::streaming::{Item, Relayed};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::ask::AskPlugin;
 use rig_harness::harness_protocol::{Home, SessionId};
 use rig_harness::prelude::*;
@@ -50,7 +51,7 @@ fn streamed(world: &World, agent: Entity, text: &str) -> bool {
 
 /// The agent's model, `model`, its call number `stall` (from 0) stalling
 /// after its text.
-fn use_model(world: &mut World, model: &MockCompletionModel, stall: Option<usize>) {
+fn use_model(world: &mut World, model: &Model<MockScript, MockRuntime>, stall: Option<usize>) {
     let agent = first_agent(world).unwrap_or(Entity::PLACEHOLDER);
     let Some(mut connection) = connect(model) else {
         return;
@@ -113,7 +114,7 @@ fn entry(world: &mut World) -> Option<Note> {
 }
 
 /// Every message of the `n`th model request, as JSON text.
-fn request(model: &MockCompletionModel, n: usize) -> String {
+fn request(model: &Model<MockScript, MockRuntime>, n: usize) -> String {
     let requests = model.requests();
     let history = requests.get(n).map(|request| &request.chat_history);
     serde_json::to_string(&history).unwrap_or_default()
@@ -132,7 +133,7 @@ fn a_killed_turn_continues_with_real_and_unknown_results() {
     let echo = format!("echo a > {}", file.display());
     let notes = home.root().join("notes.txt");
     let read = serde_json::json!({ "path": notes.display().to_string() });
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("c1", "read", read),
             MockStreamEvent::tool_call("c2", "shell", serde_json::json!({ "command": echo })),
@@ -207,10 +208,7 @@ fn a_killed_turn_continues_with_real_and_unknown_results() {
 fn a_streamed_turn_is_shown_and_discarded_after_a_torn_record() {
     let home = scratch_home("crash-resume-stream");
     let session = SessionId::generate();
-    let model = MockCompletionModel::from_stream_turns([
-        reply("Step one is done. Now"),
-        reply("Fresh start."),
-    ]);
+    let model = Model::from_stream_turns([reply("Step one is done. Now"), reply("Fresh start.")]);
 
     let (mut first, wakes) = app(&home, &session);
     use_model(first.world_mut(), &model, Some(0));
@@ -289,7 +287,7 @@ fn a_turn_killed_in_a_later_model_call_keeps_its_results_and_text() {
     let session = SessionId::generate();
     let file = home.root().join("b.txt");
     let echo = format!("echo b > {}", file.display());
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("c1", "shell", serde_json::json!({ "command": echo })),
             MockStreamEvent::final_response_with_default_usage(),

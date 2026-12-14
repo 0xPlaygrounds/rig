@@ -3,7 +3,8 @@ use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::EditTool;
 use rig_basics::subagents::SubagentsPlugin;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::MockStreamEvent;
 use rig_harness_test_support::{
     Collected, MemoryStore, app_on, calls, collect, reply, run_until, scratch_dir, scripted_models,
     tui_view,
@@ -165,8 +166,8 @@ fn thrashing_a_file_shows_churn_until_the_window_moves_on_and_survives_a_resume(
         reply("Still nothing."),
         reply("Nothing again."),
     ]);
-    let main = MockCompletionModel::from_stream_turns(script);
-    let sub = MockCompletionModel::from_stream_turns([
+    let main = Model::from_stream_turns(script);
+    let sub = Model::from_stream_turns([
         edit(
             "s1",
             "src/b.rs",
@@ -247,7 +248,7 @@ fn a_nudge_goes_with_the_first_request_of_an_episode_only() {
     let dir = project("sp-churn-monitor-nudge");
     let mut script = thrash();
     script.push(reply("Turn 3 done."));
-    let main = MockCompletionModel::from_stream_turns(script);
+    let main = Model::from_stream_turns(script);
     let models = scripted_models([(MAIN_MODEL, &main)]);
     let store = MemoryStore::default();
     let (mut app, wakes, agent) = start(&store, &dir, "[churn]\nnudge = true\n", models);

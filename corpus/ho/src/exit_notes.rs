@@ -135,15 +135,11 @@ impl Plugin for ExitNotesPlugin {
     }
 }
 
-/// The summary call in flight, if any.
-type InFlight<'w, 's> =
-    Query<'w, 's, &'static mut Decision, (With<NotesCall>, Without<Settled>, ModelCalls)>;
-
 /// `/notes-now`: writes the note without quitting.
 fn notes_now(
     In(args): In<CommandArgs>,
     notes: Res<SessionNotes>,
-    calls: InFlight,
+    calls: Query<&mut Decision, (With<NotesCall>, Without<Settled>, ModelCalls)>,
     agents: MainAgentQuery,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
@@ -214,7 +210,7 @@ fn hold_exit(
     notes: Res<SessionNotes>,
     agents: MainAgentQuery,
     mut leaving: ResMut<Leaving>,
-    mut calls: InFlight,
+    mut calls: Query<&mut Decision, (With<NotesCall>, Without<Settled>, ModelCalls)>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -255,7 +251,10 @@ fn hold_exit(
 }
 
 /// Esc, or `Skip`, on the status: the note goes without a summary.
-fn skip(_: On<Picked>, mut calls: InFlight) {
+fn skip(
+    _: On<Picked>,
+    mut calls: Query<&mut Decision, (With<NotesCall>, Without<Settled>, ModelCalls)>,
+) {
     for mut call in &mut calls {
         call.decide(
             Decider::plugin("ho-exit-notes"),
@@ -265,7 +264,11 @@ fn skip(_: On<Picked>, mut calls: InFlight) {
 }
 
 /// The wait is over: the note goes without a summary.
-fn time_out(due: On<Add<Due>>, holds: Query<(), With<NotesWait>>, mut calls: InFlight) {
+fn time_out(
+    due: On<Add<Due>>,
+    holds: Query<(), With<NotesWait>>,
+    mut calls: Query<&mut Decision, (With<NotesCall>, Without<Settled>, ModelCalls)>,
+) {
     if holds.contains(due.entity) {
         for mut call in &mut calls {
             call.decide(

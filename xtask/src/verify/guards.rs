@@ -83,8 +83,7 @@ pub(super) const WIRE_ROOTS: &[&str] = &[
     "crates/rig-vertexai/src",
 ];
 
-/// Run both guards, and the `extras-off-decode-path` guard, over the
-/// workspace at `root`.
+/// Run the typed-options, extras and standalone type guards at `root`.
 pub(crate) fn check(root: &Path) -> Result<(), String> {
     let mut findings = Vec::new();
     for file in COMPLETION_WIRE_FILES {
@@ -117,11 +116,63 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
         }
     }
     findings.extend(super::extras::check(root)?);
+    let files = super::execute::git_paths(
+        root,
+        &[
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "*.rs",
+        ],
+    )
+    .map_err(|error| error.to_string())?;
+    for file in files {
+        let path = root.join(&file);
+        let source = match std::fs::read_to_string(path) {
+            Ok(source) => source,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("{file}: {error}")),
+        };
+        let aliases = standalone_types(&file, &source)
+            .map_err(|error| format!("{file}:{}: {error}", error.span().start().line))?;
+        findings.extend(aliases);
+    }
     if findings.is_empty() {
         Ok(())
     } else {
         Err(findings.join("\n"))
     }
+}
+
+/// Inspect source items, including local and cfg-gated ones. Associated
+/// types have separate syn nodes. Macro expansions are not source items.
+pub(super) fn standalone_types(file: &str, source: &str) -> syn::Result<Vec<String>> {
+    struct Aliases<'a> {
+        file: &'a str,
+        findings: Vec<String>,
+    }
+    impl<'ast> Visit<'ast> for Aliases<'_> {
+        fn visit_item_type(&mut self, item: &'ast syn::ItemType) {
+            let name = &item.ident;
+            let line = name.span().start().line;
+            self.findings.push(format!(
+                "standalone-type: {}:{line}: use the underlying type instead of `{name}`",
+                self.file
+            ));
+            visit::visit_item_type(self, item);
+        }
+    }
+    if source.starts_with("// @generated") {
+        return Ok(Vec::new());
+    }
+    let mut aliases = Aliases {
+        file,
+        findings: Vec::new(),
+    };
+    aliases.visit_file(&syn::parse_file(source)?);
+    Ok(aliases.findings)
 }
 
 pub(super) fn is_test_file(relative: &str) -> bool {

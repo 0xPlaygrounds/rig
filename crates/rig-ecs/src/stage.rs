@@ -47,7 +47,7 @@ use bevy_app::prelude::*;
 use bevy_ecs::error::{BevyError, ErrorContext, ErrorHandler, FallbackErrorHandler};
 use bevy_ecs::lifecycle::HookContext;
 use bevy_ecs::prelude::*;
-use bevy_ecs::query::QueryData;
+use bevy_ecs::query::{ArchetypeFilter, QueryData, QueryFilter};
 use bevy_ecs::schedule::{InternedSystemSet, LogLevel, ScheduleBuildSettings, ScheduleLabel};
 use bevy_ecs::world::DeferredWorld;
 use bevy_log::tracing::Instrument;
@@ -66,7 +66,7 @@ use rig_core::{millis, now_ms};
 use web_time::SystemTime;
 
 use super::agent::{AgentId, CallOf, Calls, Conversation, Notice, Turn, TurnOf, TurnOutcome};
-use super::effects::{Effects, Handler, Ran};
+use super::effects::{Effects, Handler, HandlerOutput};
 use super::fork::{Forking, make_forks};
 use super::inbox::{Inboxes, Incoming, accept, carry_on_accepted, message_kind, settle_unsent};
 use super::requests::RequestOf;
@@ -667,60 +667,92 @@ pub struct EffectRecorded(pub EffectRecord);
 #[reflect(Component, Default)]
 pub struct Waiting;
 
-/// Effects about to start: admitted, not waiting, not started, unanswered,
-/// unheld, not superseded and not a restored call the kernel answers
-/// ([`Interrupted`]). A gate's filter.
-pub type ReadyToStart = (
-    With<Admitted>,
-    Without<Waiting>,
-    Without<Started>,
-    Without<Outcome>,
-    Without<Holds>,
-    Without<Settled>,
-    Without<SupersededBy>,
-    Without<Interrupted>,
-);
+/// A gate's filter. Matches [`Admitted`] effects without [`Waiting`],
+/// [`Started`], [`Outcome`], [`Holds`], [`Settled`], [`SupersededBy`] or
+/// [`Interrupted`].
+#[derive(QueryFilter)]
+pub struct ReadyToStart {
+    _admitted: With<Admitted>,
+    _waiting: Without<Waiting>,
+    _started: Without<Started>,
+    _outcome: Without<Outcome>,
+    _holds: Without<Holds>,
+    _settled: Without<Settled>,
+    _superseded_by: Without<SupersededBy>,
+    _interrupted: Without<Interrupted>,
+}
 
-/// Answered effects nothing holds, not settled yet. A reviewer's filter;
+/// A reviewer's filter. Matches [`Outcome`] without [`Holds`] or [`Settled`];
 /// it matches on every pass until Commit settles the effect, so a reviewer
 /// edits once, keeping a marker on what it edited.
-pub type ReadyToSettle = (With<Outcome>, Without<Holds>, Without<Settled>);
+#[derive(QueryFilter)]
+pub struct ReadyToSettle {
+    _outcome: With<Outcome>,
+    _holds: Without<Holds>,
+    _settled: Without<Settled>,
+}
 
-/// Tool calls ([`ToolRequest`]), so Bevy can see they are no other kind of
-/// effect: two queries of different kinds never conflict. Two queries in
-/// one system that write the same component must rule each other out like
-/// this, or the system panics when it is initialized.
-pub type ToolCalls = (
-    With<ToolRequest>,
-    Without<ModelRequest>,
-    Without<Incoming>,
-    Without<EffectRequest>,
-);
+/// Matches [`ToolRequest`] without [`ModelRequest`], [`Incoming`] or
+/// [`EffectRequest`]. These exclusions let Bevy prove that queries for
+/// different kinds of effects can write the same component in one system.
+#[derive(QueryFilter)]
+pub struct ToolCalls {
+    _tool_request: With<ToolRequest>,
+    _model_request: Without<ModelRequest>,
+    _incoming: Without<Incoming>,
+    _effect_request: Without<EffectRequest>,
+}
 
-/// Model calls whose request is built ([`ModelRequest`]).
-pub type ModelCalls = (
-    With<ModelRequest>,
-    Without<ToolRequest>,
-    Without<Incoming>,
-    Without<EffectRequest>,
-);
+/// Model calls whose request is built. Matches [`ModelRequest`] without
+/// [`ToolRequest`], [`Incoming`] or [`EffectRequest`].
+#[derive(QueryFilter)]
+pub struct ModelCalls {
+    _model_request: With<ModelRequest>,
+    _tool_request: Without<ToolRequest>,
+    _incoming: Without<Incoming>,
+    _effect_request: Without<EffectRequest>,
+}
 
-/// Messages on their way to an agent ([`Incoming`]).
-pub type IncomingMessages = (
-    With<Incoming>,
-    Without<ToolRequest>,
-    Without<ModelRequest>,
-    Without<EffectRequest>,
-);
+/// Messages on their way to an agent. Matches [`Incoming`] without
+/// [`ToolRequest`], [`ModelRequest`] or [`EffectRequest`].
+#[derive(QueryFilter)]
+pub struct IncomingMessages {
+    _incoming: With<Incoming>,
+    _tool_request: Without<ToolRequest>,
+    _model_request: Without<ModelRequest>,
+    _effect_request: Without<EffectRequest>,
+}
 
-/// Plugins' own effects ([`EffectRequest`]), such as a question. A system
-/// over one of them names its marker too, such as `With<Ask>`.
-pub type PluginEffects = (
-    With<EffectRequest>,
-    Without<ToolRequest>,
-    Without<ModelRequest>,
-    Without<Incoming>,
-);
+/// Plugins' own effects. Matches [`EffectRequest`] without [`ToolRequest`],
+/// [`ModelRequest`] or [`Incoming`]. A system for one kind of plugin effect
+/// also names its marker, such as `With<Ask>`.
+#[derive(QueryFilter)]
+pub struct PluginEffects {
+    _effect_request: With<EffectRequest>,
+    _tool_request: Without<ToolRequest>,
+    _model_request: Without<ModelRequest>,
+    _incoming: Without<Incoming>,
+}
+
+// Deriving QueryFilter computes IS_ARCHETYPAL but does not implement the
+// marker Bevy requires for exact iterator lengths. Check its precondition.
+const _: () = {
+    assert!(ReadyToStart::IS_ARCHETYPAL);
+    assert!(ReadyToSettle::IS_ARCHETYPAL);
+    assert!(ToolCalls::IS_ARCHETYPAL);
+    assert!(ModelCalls::IS_ARCHETYPAL);
+    assert!(IncomingMessages::IS_ARCHETYPAL);
+    assert!(PluginEffects::IS_ARCHETYPAL);
+    assert!(Due::IS_ARCHETYPAL);
+};
+
+impl ArchetypeFilter for ReadyToStart {}
+impl ArchetypeFilter for ReadyToSettle {}
+impl ArchetypeFilter for ToolCalls {}
+impl ArchetypeFilter for ModelCalls {}
+impl ArchetypeFilter for IncomingMessages {}
+impl ArchetypeFilter for PluginEffects {}
+impl ArchetypeFilter for Due {}
 
 /// How many passes a frame runs at most.
 const MAX_PASSES: usize = 16;
@@ -1254,16 +1286,6 @@ fn answer_unprepared(
     notices.write_batch(closed(&mut passes, failure, what));
 }
 
-/// The agents' conversations as Start marks calls on them, and saves them.
-type Saving<'w, 's> = ParamSet<
-    'w,
-    's,
-    (
-        Drain<'static, 'static>,
-        Query<'static, 'static, &'static mut Conversation>,
-    ),
->;
-
 /// Starts every admitted, unheld, unanswered, undecided effect, unless a
 /// Gate system failed this pass: an effect request with a handler is
 /// dispatched on the kernel's recorded path, a model call and a tool call
@@ -1280,7 +1302,8 @@ fn start(
     tools: ToolStarts,
     effects: Res<Effects>,
     wake: Res<Wake>,
-    (log, mut saving): (Res<SessionLog>, Saving),
+    log: Res<SessionLog>,
+    mut saving: ParamSet<(Drain, Query<&mut Conversation>)>,
     mut passes: ResMut<Passes>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
@@ -1455,14 +1478,14 @@ fn changes(tool: bool, footprint: Option<&Footprint>) -> bool {
 
 /// Puts what a handler's run left on its effect, unless it was answered
 /// meanwhile: what a tool published, then the outcome.
-fn answer(mut entity: EntityWorldMut, (outcome, published): Ran) {
+fn answer(mut entity: EntityWorldMut, output: HandlerOutput) {
     if entity.contains::<Outcome>() {
         return;
     }
-    if let Some(published) = published {
+    if let Some(published) = output.published {
         entity.insert(Published(published));
     }
-    entity.insert(Outcome(outcome));
+    entity.insert(Outcome(output.outcome));
 }
 
 /// An effect as Start finds it.
@@ -1491,11 +1514,12 @@ fn effect_pool() -> &'static AsyncComputeTaskPool {
 }
 
 /// The effects Commit settles: answered and unheld, or superseded.
-type Due = (
-    With<Effect>,
-    Without<Settled>,
-    Or<((With<Outcome>, Without<Holds>), With<SupersededBy>)>,
-);
+#[derive(QueryFilter)]
+struct Due {
+    _effect: With<Effect>,
+    _settled: Without<Settled>,
+    _answered_or_superseded: Or<((With<Outcome>, Without<Holds>), With<SupersededBy>)>,
+}
 
 /// Settles the answered effects nothing holds, and the superseded ones, in
 /// id order, unless a Review system failed this pass: cancels a handler

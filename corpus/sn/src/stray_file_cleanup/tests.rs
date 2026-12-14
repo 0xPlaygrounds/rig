@@ -2,7 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rig_basics::coding_tools::{EditTool, WriteTool};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::pick::PickPlugin;
 use rig_harness::rig_ecs::commands::CommandPlugin;
 use rig_harness_test_support::MemoryStore;
@@ -64,7 +65,7 @@ fn makes_files() -> Vec<MockStreamEvent> {
 /// answers when `answered`.
 fn after_a_turn(
     dir: &Path,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     answered: bool,
 ) -> (App, std::sync::mpsc::Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(&MemoryStore::default());
@@ -138,11 +139,7 @@ fn trashed(dir: &Path, name: &str) -> Option<PathBuf> {
 #[test]
 fn the_files_a_turn_created_are_offered_deleted_and_restored() {
     let dir = repository("picker");
-    let model = MockCompletionModel::from_stream_turns([
-        makes_files(),
-        reply("Found it."),
-        reply("Noted."),
-    ]);
+    let model = Model::from_stream_turns([makes_files(), reply("Found it."), reply("Noted.")]);
     let (mut app, wakes, agent) = after_a_turn(&dir, &model, true);
 
     let offer = picker_with::<StrayPicker>(app.world());
@@ -210,7 +207,7 @@ fn the_files_a_turn_created_are_offered_deleted_and_restored() {
 #[test]
 fn a_run_nobody_answers_deletes_nothing_and_prints_the_list() {
     let dir = repository("headless");
-    let model = MockCompletionModel::from_stream_turns([makes_files(), reply("Found it.")]);
+    let model = Model::from_stream_turns([makes_files(), reply("Found it.")]);
     let (mut app, _wakes, _) = after_a_turn(&dir, &model, false);
     assert!(pickers(app.world()).is_empty(), "nobody to ask");
     let printed: Vec<String> = app

@@ -10,6 +10,7 @@
 //! leaves a broken file. Plugin crates live outside every workspace, so
 //! making one never touches the rig repository or a project.
 
+use std::error::Error;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -21,7 +22,6 @@ use rig_harness_protocol::fs;
 use rig_harness_protocol::launch::Launch;
 use rig_harness_protocol::{Home, REFUSED_EXIT_CODE};
 
-use super::Result;
 use super::project::{
     CORE_CRATES, Manifest, PACKAGE, RigSource, crate_dir, foreign_rig_crate, quoted, quoted_path,
     rig_patch, rig_version,
@@ -82,7 +82,7 @@ pub const USAGE: &str =
 ";
 
 /// Runs `rig plugin` with `args`, the words after `plugin`.
-pub fn run(launch: &Launch, args: &[&str]) -> Result<ExitCode> {
+pub fn run(launch: &Launch, args: &[&str]) -> Result<ExitCode, Box<dyn Error>> {
     let home = &launch.home();
     let source = launch.source.as_deref();
     if args.iter().any(|arg| matches!(*arg, "--help" | "-h")) {
@@ -112,7 +112,7 @@ pub fn run(launch: &Launch, args: &[&str]) -> Result<ExitCode> {
 /// `rig plugin new <name>`: the crate `name` in `RIG_HOME/plugins/<name>`,
 /// with one plugin that adds `/<name>`, added to the home's
 /// `[[plugins.extra]]`.
-fn new(home: &Home, name: &str, source: Option<&Path>) -> Result<()> {
+fn new(home: &Home, name: &str, source: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let source = RigSource::detect(source)?;
     validate_name(name, &source)?;
     if let Some(extra) = (config::chosen(home)?.extra.iter()).find(|extra| extra.krate == name) {
@@ -187,7 +187,12 @@ fn new(home: &Home, name: &str, source: Option<&Path>) -> Result<()> {
 /// A flag that is unknown, without a value or given twice, not exactly one
 /// source, `--branch` or `--rev` without `--git` or both, a `--path` that
 /// does not resolve, and whatever [`add_extra`] refuses.
-fn add(home: &Home, type_path: &str, flags: &[&str], source: Option<&Path>) -> Result<()> {
+fn add(
+    home: &Home,
+    type_path: &str,
+    flags: &[&str],
+    source: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
     let mut given: Vec<(&str, &str)> = Vec::new();
     let mut words = flags.iter();
     while let Some(&flag) = words.next() {
@@ -283,9 +288,9 @@ fn add(home: &Home, type_path: &str, flags: &[&str], source: Option<&Path>) -> R
 /// # Errors
 ///
 /// When no table names `type_path`, or the file does not read without it.
-fn remove(home: &Home, type_path: &str) -> Result<()> {
+fn remove(home: &Home, type_path: &str) -> Result<(), Box<dyn Error>> {
     let path = home.settings();
-    let (_, directory) = config::edit(&path, |file| -> Result<_> {
+    let (_, directory) = config::edit(&path, |file| -> Result<_, Box<dyn Error>> {
         let mut plugins = file
             .document
             .get_mut("plugins")
@@ -456,12 +461,12 @@ fn add_extra(
     keys: &[(&str, String)],
     comment: &str,
     source: &RigSource,
-) -> Result<Extra> {
+) -> Result<Extra, Box<dyn Error>> {
     let plugin = (keys.iter())
         .find(|(key, _)| *key == "plugin")
         .map(|(_, plugin)| plugin.as_str())
         .unwrap_or_default();
-    let (_, added) = config::edit(&home.settings(), |file| -> Result<_> {
+    let (_, added) = config::edit(&home.settings(), |file| -> Result<_, Box<dyn Error>> {
         if self::extra(file, plugin) {
             return Err(format!(
                 "{} has `{plugin}` already; `rig plugin remove {plugin}` takes it out",
@@ -508,7 +513,7 @@ fn add_extra(
 ///
 /// When a comment, or a `#` in a string, is inside the braces: a `[key]`
 /// table would not keep it where it was written.
-fn uninline(file: &mut config::SettingsFile, key: &str) -> Result<()> {
+fn uninline(file: &mut config::SettingsFile, key: &str) -> Result<(), Box<dyn Error>> {
     let document = &mut file.document;
     let Some(inline) = document.get(key).and_then(Item::as_inline_table) else {
         return Ok(());
@@ -550,7 +555,7 @@ const SHOWS_RUNNING: &str = "/plugins shows what runs.";
 const PLUGINS_COMMAND: &str = "rig_basics::reload::plugins::PluginsPlugin";
 
 /// `rig plugin list`: prints [`listing`].
-fn list(home: &Home) -> Result<()> {
+fn list(home: &Home) -> Result<(), Box<dyn Error>> {
     print!("{}", listing(home)?);
     Ok(())
 }
@@ -562,7 +567,7 @@ fn list(home: &Home) -> Result<()> {
 /// off says so. A plugin of rig's ends with its default and whether the
 /// settings changed it, with a warning on an essential plugin turned off;
 /// an extra ends with where its crate comes from. [`TURNS_ON`] ends it.
-fn listing(home: &Home) -> Result<String> {
+fn listing(home: &Home) -> Result<String, Box<dyn Error>> {
     let chosen = config::chosen(home)?;
     let mut rigs = Vec::new();
     for built_in in BUILT_IN {
@@ -691,9 +696,9 @@ fn row(chosen: &Plugins, depth: usize, plugin: &str, about: &str) -> (String, Op
 /// else turns off a plugin that does not build here, which is how the
 /// settings' refusal of each says to fix it, even while the file holds
 /// other mistakes.
-fn enable(home: &Home, name: &str, on: bool) -> Result<()> {
+fn enable(home: &Home, name: &str, on: bool) -> Result<(), Box<dyn Error>> {
     let path = home.settings();
-    let (changed, forgot) = config::edit(&path, |file| -> Result<_> {
+    let (changed, forgot) = config::edit(&path, |file| -> Result<_, Box<dyn Error>> {
         if !on && let Err(failure) = config::plugins(file) {
             let plugin = built_in(name).is_some() || extra(file, name);
             let branch = holds_any(file, name);
@@ -830,7 +835,7 @@ fn manifest_string(manifest: &Manifest, keys: &[&str]) -> Option<String> {
 /// A name `rig plugin new` takes: a crate name in lowercase that is not
 /// the agent's own, one of its core crates or a crate of the rig checkout
 /// `source` names.
-fn validate_name(name: &str, source: &RigSource) -> Result<()> {
+fn validate_name(name: &str, source: &RigSource) -> Result<(), Box<dyn Error>> {
     let valid = name.starts_with(|c: char| c.is_ascii_lowercase())
         && name
             .chars()
@@ -931,7 +936,7 @@ fn lib_rs(name: &str, type_name: &str) -> String {
 /// there, has the package name its table gives, and its library is the
 /// crate the plugin type names. Whether the code builds is for
 /// [`check_build`] (`--build`) or `rig build` to say.
-fn check(home: &Home, source: Option<&Path>) -> Result<()> {
+fn check(home: &Home, source: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let chosen = config::chosen(home)?;
     let source = RigSource::detect(source)?;
     let problems: Vec<String> = (chosen.extras_on())
@@ -960,7 +965,7 @@ fn check(home: &Home, source: Option<&Path>) -> Result<()> {
 /// it. Fails, naming the plugins, when the build reports systems of one
 /// agent-loop stage that use the same data unordered, one writing it:
 /// which runs first would be chance.
-fn check_build(launch: &Launch) -> Result<()> {
+fn check_build(launch: &Launch) -> Result<(), Box<dyn Error>> {
     let report = super::build::check(launch)?;
     if !report.conflicts.is_empty() {
         return Err(format!(

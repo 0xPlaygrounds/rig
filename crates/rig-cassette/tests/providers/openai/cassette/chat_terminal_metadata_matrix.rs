@@ -56,8 +56,6 @@ struct Observation {
     raw: Value,
 }
 
-type SharedObservation = Arc<Mutex<Option<Observation>>>;
-
 fn params(cell: Cell) -> Value {
     match cell.shape {
         Shape::PlainTwo => json!({ "n": 2 }),
@@ -87,7 +85,11 @@ fn model_name(model: ModelVariant) -> &'static str {
     }
 }
 
-async fn run_cell(client: OpenAiCassette, cell: Cell, observed: SharedObservation) -> Result<()> {
+async fn run_cell(
+    client: OpenAiCassette,
+    cell: Cell,
+    observed: Arc<Mutex<Option<Observation>>>,
+) -> Result<()> {
     let model = client.openai.chat(model_name(cell.model));
     let mut builder = CompletionRequest::new(prompt(cell))
         .additional_params(params(cell))
@@ -212,7 +214,7 @@ fn assert_scrubbed_optional_string(scenario: &str, field: &str, actual: &Value, 
     }
 }
 
-fn assert_cell(scenario: &str, cell: Cell, observed: SharedObservation) {
+fn assert_cell(scenario: &str, cell: Cell, observed: Arc<Mutex<Option<Observation>>>) {
     let request = recorded_request(scenario);
     match cell.shape {
         Shape::PlainTwo => {

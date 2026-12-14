@@ -14,9 +14,10 @@ use rig_agent::{
     tool::{Tool, ToolContext, ToolExecutionError},
 };
 use rig_cassette::effect_log::EffectLogReplayer;
+use rig_core::Model;
 use rig_core::{
     effect::EffectFamily,
-    test_utils::{MockCompletionModel, MockTurn},
+    test_utils::{MockRuntime, MockScript, MockTurn},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -65,8 +66,8 @@ impl Tool for Slow {
     }
 }
 
-fn two_tool_calls_then_done() -> MockCompletionModel {
-    MockCompletionModel::from_turns([
+fn two_tool_calls_then_done() -> Model<MockScript, MockRuntime> {
+    Model::from_turns([
         MockTurn::from_contents([
             rig_core::message::AssistantContent::ToolCall(rig_core::message::ToolCall::from_wire(
                 "tc-1",

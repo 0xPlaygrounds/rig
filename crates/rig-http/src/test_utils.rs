@@ -10,8 +10,8 @@ use std::{
 use bytes::Bytes;
 
 use crate::{
-    http_client::{self, BoxedStream, HttpClientExt, Request, RequestBody, Response},
-    wasm_compat::WasmCompatSend,
+    http_client::{self, Error, HttpClientExt, Request, RequestBody, Response},
+    wasm_compat::{WasmBoxedStream, WasmCompatSend},
 };
 
 /// The reply a double gives when it has none scripted: the request reached a
@@ -29,8 +29,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn reply(
     status: http::StatusCode,
     headers: http::HeaderMap,
-    body: BoxedStream,
-) -> http_client::Result<Response<BoxedStream>> {
+    body: WasmBoxedStream<'static, Result<Bytes, Error>>,
+) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error> {
     let mut response = Response::builder()
         .status(status)
         .body(body)
@@ -40,7 +40,9 @@ fn reply(
 }
 
 /// An event-stream reply whose body is `body`.
-fn event_stream(body: BoxedStream) -> http_client::Result<Response<BoxedStream>> {
+fn event_stream(
+    body: WasmBoxedStream<'static, Result<Bytes, Error>>,
+) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error> {
     let mut headers = http::HeaderMap::new();
     headers.insert(
         http::header::CONTENT_TYPE,
@@ -50,7 +52,7 @@ fn event_stream(body: BoxedStream) -> http_client::Result<Response<BoxedStream>>
 }
 
 /// A body of the one chunk `bytes`.
-fn one_chunk(bytes: Bytes) -> BoxedStream {
+fn one_chunk(bytes: Bytes) -> WasmBoxedStream<'static, Result<Bytes, Error>> {
     Box::pin(futures::stream::iter([Ok(bytes)]))
 }
 
@@ -122,7 +124,9 @@ impl MockHttpResponse {
 
 impl MockHttpResponse {
     /// This reply as a response whose body is one chunk.
-    fn into_response(self) -> http_client::Result<Response<BoxedStream>> {
+    fn into_response(
+        self,
+    ) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error> {
         let (status, body, headers) = match self {
             Self::Success(body) => (http::StatusCode::OK, body, None),
             Self::SuccessWithHeaders(body, headers) => (http::StatusCode::OK, body, Some(headers)),
@@ -206,8 +210,10 @@ impl HttpClientExt for RecordingHttpClient {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    > + WasmCompatSend
+    + 'static {
         let response = lock(&self.response).clone();
         let (parts, body) = req.into_parts();
         self.record_request(parts.uri.to_string(), parts.headers, body_bytes(body));
@@ -250,8 +256,10 @@ impl HttpClientExt for SequencedHttpClient {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    > + WasmCompatSend
+    + 'static {
         let (parts, body) = req.into_parts();
         let body = match body {
             RequestBody::Bytes(bytes) => bytes,
@@ -278,8 +286,10 @@ impl HttpClientExt for MockStreamingClient {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    > + WasmCompatSend
+    + 'static {
         future::ready(event_stream(one_chunk(self.sse_bytes.clone())))
     }
 }
@@ -293,8 +303,10 @@ impl HttpClientExt for SilentStreamingClient {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    > + WasmCompatSend
+    + 'static {
         future::pending()
     }
 }
@@ -313,8 +325,10 @@ impl HttpClientExt for PacedStreamingClient {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    > + WasmCompatSend
+    + 'static {
         let (chunks, gap) = (self.chunks.clone(), self.gap);
         let byte_stream =
             futures::StreamExt::then(futures::stream::iter(chunks), move |chunk| async move {
@@ -356,8 +370,10 @@ impl HttpClientExt for HttpErrorStreamingClient {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    > + WasmCompatSend
+    + 'static {
         let body = one_chunk(self.body.clone().into());
         future::ready(reply(self.status, http::HeaderMap::new(), body))
     }
@@ -376,8 +392,10 @@ impl HttpClientExt for NonSuccessStreamingClient {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    > + WasmCompatSend
+    + 'static {
         let body = one_chunk(self.body.clone());
         future::ready(reply(self.status, self.headers.clone(), body))
     }
@@ -387,12 +405,12 @@ impl HttpClientExt for NonSuccessStreamingClient {
 /// chunks, once.
 #[derive(Debug, Clone, Default)]
 pub struct SequencedStreamingHttpClient {
-    chunks: Arc<Mutex<Option<Vec<http_client::Result<Bytes>>>>>,
+    chunks: Arc<Mutex<Option<Vec<Result<Bytes, Error>>>>>,
 }
 
 impl SequencedStreamingHttpClient {
     /// Create a streaming client from the chunks it should yield.
-    pub fn new(chunks: Vec<http_client::Result<Bytes>>) -> Self {
+    pub fn new(chunks: Vec<Result<Bytes, Error>>) -> Self {
         Self {
             chunks: Arc::new(Mutex::new(Some(chunks))),
         }
@@ -403,8 +421,10 @@ impl HttpClientExt for SequencedStreamingHttpClient {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+    > + WasmCompatSend
+    + 'static {
         future::ready(match lock(&self.chunks).take() {
             Some(chunks) => event_stream(Box::pin(futures::stream::iter(chunks))),
             None => reply(

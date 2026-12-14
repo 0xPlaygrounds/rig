@@ -28,9 +28,10 @@ fn index_with_filter_fields_selects_its_vector_field() -> anyhow::Result<()> {
 }
 
 /// A search's `$vectorSearch` stage body, and all its stages.
-type Searched = anyhow::Result<(Document, Vec<Document>)>;
-
-fn searched(params: SearchParams, threshold: Option<f64>) -> Searched {
+fn searched(
+    params: SearchParams,
+    threshold: Option<f64>,
+) -> anyhow::Result<(Document, Vec<Document>)> {
     let mut request = VectorSearchRequest::builder().query("q").samples(3);
     request = request.filter(MongoDbSearchFilter::eq("tenant", "a".into()));
     if let Some(threshold) = threshold {

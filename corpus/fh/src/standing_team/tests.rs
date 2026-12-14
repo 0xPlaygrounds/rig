@@ -2,7 +2,8 @@ use std::path::Path;
 use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::WriteTool;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::services::ServicesPlugin;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
@@ -60,7 +61,7 @@ fn settled(
 fn start(
     store: &MemoryStore,
     project: &Path,
-    [lead, backend, frontend]: [&MockCompletionModel; 3],
+    [lead, backend, frontend]: [&Model<MockScript, MockRuntime>; 3],
 ) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(store);
     app.insert_resource(ProjectRoot(project.to_owned()))
@@ -102,7 +103,7 @@ fn start(
 /// times in all and its turn ended.
 fn ask_lead(
     (app, wakes, lead): (&mut App, &Receiver<()>, Entity),
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     text: &str,
     requests: usize,
 ) {
@@ -114,7 +115,7 @@ fn ask_lead(
 }
 
 /// Each request `model` was sent, as JSON text.
-fn sent(model: &MockCompletionModel) -> Vec<String> {
+fn sent(model: &Model<MockScript, MockRuntime>) -> Vec<String> {
     let requests = model.requests();
     let text = |request| serde_json::to_string(request).unwrap_or_default();
     requests.iter().map(text).collect()
@@ -129,7 +130,7 @@ fn members_work_side_by_side_keep_their_memory_and_their_scope_across_a_resume()
     let project = scratch_home("standing-team-project").root().to_owned();
     std::fs::create_dir_all(&project).ok();
     std::fs::write(project.join("team.toml"), TEAM).ok();
-    let lead = MockCompletionModel::from_stream_turns([
+    let lead = Model::from_stream_turns([
         vec![
             delegate("d1", "backend", "Add a last_login column"),
             delegate("d2", "frontend", "Show last_login on the profile"),
@@ -144,7 +145,7 @@ fn members_work_side_by_side_keep_their_memory_and_their_scope_across_a_resume()
         ],
         reply("Backend may not."),
     ]);
-    let backend = MockCompletionModel::from_stream_turns([
+    let backend = Model::from_stream_turns([
         reply("Added users.last_login (timestamp)."),
         vec![
             MockStreamEvent::tool_call(
@@ -162,7 +163,7 @@ fn members_work_side_by_side_keep_their_memory_and_their_scope_across_a_resume()
         reply("web/ is not mine."),
         reply("Documented last_login."),
     ]);
-    let frontend = MockCompletionModel::from_stream_turns([reply("The profile shows last_login.")]);
+    let frontend = Model::from_stream_turns([reply("The profile shows last_login.")]);
     let store = MemoryStore::default();
     let (mut app, wakes, agent) = start(&store, &project, [&lead, &backend, &frontend]);
 
@@ -231,7 +232,7 @@ fn members_work_side_by_side_keep_their_memory_and_their_scope_across_a_resume()
     // A new app on the same session: the members come back with their
     // conversations, and the next assignment continues them.
     drop(app);
-    let lead = MockCompletionModel::from_stream_turns([
+    let lead = Model::from_stream_turns([
         calls(
             "d4",
             DELEGATE,
@@ -239,8 +240,8 @@ fn members_work_side_by_side_keep_their_memory_and_their_scope_across_a_resume()
         ),
         reply("Renamed."),
     ]);
-    let backend = MockCompletionModel::from_stream_turns([reply("Renamed to last_seen.")]);
-    let frontend = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let backend = Model::from_stream_turns([reply("Renamed to last_seen.")]);
+    let frontend = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let (mut resumed, wakes, agent) = start(&store, &project, [&lead, &backend, &frontend]);
     ask_lead(
         (&mut resumed, &wakes, agent),
@@ -270,15 +271,15 @@ fn a_member_hired_in_a_limited_run_keeps_the_leads_tools() {
     let project = scratch_home("standing-team-limited").root().to_owned();
     std::fs::create_dir_all(&project).ok();
     std::fs::write(project.join("team.toml"), TEAM).ok();
-    let lead = MockCompletionModel::from_stream_turns([
+    let lead = Model::from_stream_turns([
         vec![
             delegate("d1", "frontend", "Look at the client"),
             MockStreamEvent::final_response_with_default_usage(),
         ],
         reply("Done."),
     ]);
-    let frontend = MockCompletionModel::from_stream_turns([reply("Looked.")]);
-    let backend = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let frontend = Model::from_stream_turns([reply("Looked.")]);
+    let backend = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let store = MemoryStore::default();
     let (mut app, wakes, agent) = start(&store, &project, [&lead, &backend, &frontend]);
     app.insert_resource(RunTools::new([DELEGATE]));

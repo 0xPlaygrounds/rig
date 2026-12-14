@@ -1,8 +1,9 @@
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use rig_core::Model;
 use rig_core::completion::CompletionRequest;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::{
     Collected, Ended, MemoryStore, app_on, calls, collect, connect, first_agent, log_ended, reply,
     run_until,
@@ -118,7 +119,7 @@ impl Intercept for StrictProvider {
 
 /// `model` as the catalog's model `id`, behind `provider` when given.
 fn served(
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     id: &str,
     provider: Option<&StrictProvider>,
 ) -> Option<Connection> {
@@ -210,10 +211,7 @@ fn a_strict_model_gets_a_strict_schema_and_its_calls_are_mapped_back() {
 
     // The model calls `pick` with the flattened shape, as strict models do.
     let flattened = json!({"target": {"name": "home", "at": null}});
-    let model = MockCompletionModel::from_stream_turns([
-        calls("c1", "pick", flattened),
-        reply("Went home."),
-    ]);
+    let model = Model::from_stream_turns([calls("c1", "pick", flattened), reply("Went home.")]);
     let provider = StrictProvider::default();
     let strict = served(&model, "strict-model", Some(&provider));
     turn(&mut app, &wakes, agent, strict, 1);
@@ -272,7 +270,7 @@ fn a_strict_model_gets_a_strict_schema_and_its_calls_are_mapped_back() {
 
     // On a model no rule names, the request carries the declared schema,
     // the strict provider refuses it, and that is reported once.
-    let unused = MockCompletionModel::from_stream_turns([reply("unused")]);
+    let unused = Model::from_stream_turns([reply("unused")]);
     let plain = served(&unused, "plain-model", Some(&provider));
     turn(&mut app, &wakes, agent, plain, 2);
     let requests = provider.requests();
@@ -301,8 +299,7 @@ fn few_tools_sends_the_always_and_the_recent_ones_and_names_the_rest() {
     let (mut app, wakes, agent) = start(&store, &names);
     assert!(agent.is_some(), "an agent");
     let Some(agent) = agent else { return };
-    let model =
-        MockCompletionModel::from_stream_turns([calls("c1", "t5", json!({})), reply("done")]);
+    let model = Model::from_stream_turns([calls("c1", "t5", json!({})), reply("done")]);
     let few = served(&model, "few-model", None);
     turn(&mut app, &wakes, agent, few, 1);
 

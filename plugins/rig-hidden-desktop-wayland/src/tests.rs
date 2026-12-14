@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::MockStreamEvent;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::Message;
 use rig_harness::rig_core::conversation::Conversation;
@@ -736,7 +737,7 @@ fn screenshot_elision_keeps_newest_n_and_preserves_other_tools() {
 #[test]
 fn a_reply_gets_one_screen_action_and_privileged_calls_fail_closed() {
     let screenshot = || serde_json::json!({ "action": "screenshot" });
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("s1", SCREEN_TOOL, screenshot()),
             MockStreamEvent::tool_call("s2", SCREEN_TOOL, screenshot()),

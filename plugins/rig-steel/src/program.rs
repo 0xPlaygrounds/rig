@@ -218,7 +218,11 @@ fn options(value: Option<&SteelVal>, what: &str) -> Result<Map<String, Value>, S
 /// Binds the host functions in `engine`, each to one [`Host`] method; the
 /// agent functions refuse every call when the host has no agents.
 fn register_host_functions(engine: &mut Engine, host: &Arc<Host>) {
-    let functions: [(&'static str, bool, HostFunction); 4] = [
+    let functions: [(
+        &'static str,
+        bool,
+        fn(&Host, &[SteelVal]) -> Result<SteelVal, String>,
+    ); 4] = [
         ("spawn-agent", true, |host, args| match args {
             [name] => host.spawn_agent(name, None),
             [name, options] => host.spawn_agent(name, Some(options)),
@@ -253,10 +257,6 @@ fn register_host_functions(engine: &mut Engine, host: &Arc<Host>) {
         engine.register_value(name, SteelVal::anonymous_boxed_function(Arc::new(bound)));
     }
 }
-
-/// A host function: checks its Scheme arguments and makes one [`AgentCaller`]
-/// call.
-type HostFunction = fn(&Host, &[SteelVal]) -> Result<SteelVal, String>;
 
 /// One `run_steel` call's way to the host: the [`AgentCaller`] calls its
 /// program makes, as the calling agent.

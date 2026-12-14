@@ -8,13 +8,13 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    Codec, Codex, Opening, Wire, build_dynamic_tools, converse, dynamic_tool_result,
-    image_extension, turn_failure,
+    Codec, Codex, Opening, build_dynamic_tools, converse, dynamic_tool_result, image_extension,
+    turn_failure,
 };
 use crate::harness::{
     ContextSnapshot, Event, Harness, Listed, Outcome, Part, Prompt, Steer, failure,
 };
-use crate::rpc::RpcCodec;
+use crate::rpc::{RpcCodec, Wire};
 
 #[test]
 fn the_catalog_lists_the_shown_models_and_gives_none_of_them_tools() {
@@ -70,16 +70,13 @@ fn the_catalog_lists_the_shown_models_and_gives_none_of_them_tools() {
     assert!(Codex::new("You are not signed in.").is_none());
 }
 
-/// What the scripted program was sent, in order.
-type Received = Arc<Mutex<Vec<Value>>>;
-
 /// A scripted app server on the other end of `stream`. It answers a turn
 /// with a reasoning summary, an approval request for one of Rig's tools
 /// and for something else, a counted model call and a sentence; a turn
 /// whose text is `fail` fails, one whose text is `refuse` does not start,
 /// one whose text is `wait` goes on until it is steered, and one whose text
 /// is `exit` is the program's last.
-async fn server(stream: DuplexStream, received: Received, signed_in: bool) {
+async fn server(stream: DuplexStream, received: Arc<Mutex<Vec<Value>>>, signed_in: bool) {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -189,11 +186,11 @@ async fn server(stream: DuplexStream, received: Received, signed_in: bool) {
 /// what the server received.
 async fn conversation(prompts: &[&str], signed_in: bool) -> (Vec<Event>, Vec<Value>) {
     let (ours, theirs) = tokio::io::duplex(1 << 16);
-    let received = Received::default();
+    let received = Arc::<Mutex<Vec<Value>>>::default();
     let scripted = tokio::spawn(server(theirs, received.clone(), signed_in));
     let (reader, writer) = tokio::io::split(ours);
     let (events, mut reported) = mpsc::unbounded_channel();
-    let mut wire = Wire::new(reader, writer, events);
+    let mut wire = Wire::<_, _, Codec>::new(reader, writer, events);
     let (sender, prompted) = mpsc::unbounded_channel();
     for prompt in prompts {
         let _ = sender.send(Prompt {
@@ -380,11 +377,11 @@ fn token_usage_update_emits_runtime_model_context_window() {
 #[tokio::test]
 async fn a_steer_goes_into_the_running_turn_by_its_id() {
     let (ours, theirs) = tokio::io::duplex(1 << 16);
-    let received = Received::default();
+    let received = Arc::<Mutex<Vec<Value>>>::default();
     let scripted = tokio::spawn(server(theirs, received.clone(), true));
     let (reader, writer) = tokio::io::split(ours);
     let (events, mut reported) = mpsc::unbounded_channel();
-    let mut wire = Wire::new(reader, writer, events);
+    let mut wire = Wire::<_, _, Codec>::new(reader, writer, events);
     let (prompts, prompted) = mpsc::unbounded_channel();
     let _ = prompts.send(Prompt {
         parts: vec![Part::Text("wait".to_owned())],
@@ -435,11 +432,11 @@ async fn a_steer_goes_into_the_running_turn_by_its_id() {
 #[tokio::test]
 async fn a_saved_thread_is_resumed_and_a_stop_interrupts_the_turn_it_names() {
     let (ours, theirs) = tokio::io::duplex(1 << 16);
-    let received = Received::default();
+    let received = Arc::<Mutex<Vec<Value>>>::default();
     let scripted = tokio::spawn(server(theirs, received.clone(), true));
     let (reader, writer) = tokio::io::split(ours);
     let (events, mut reported) = mpsc::unbounded_channel();
-    let mut wire = Wire::new(reader, writer, events);
+    let mut wire = Wire::<_, _, Codec>::new(reader, writer, events);
     let (prompts, prompted) = mpsc::unbounded_channel();
     for text in ["one", "wait"] {
         let _ = prompts.send(Prompt {
@@ -516,11 +513,11 @@ async fn a_saved_thread_is_resumed_and_a_stop_interrupts_the_turn_it_names() {
 #[tokio::test]
 async fn a_prompt_that_was_stopped_before_it_came_is_stopped_once_the_program_has_it() {
     let (ours, theirs) = tokio::io::duplex(1 << 16);
-    let received = Received::default();
+    let received = Arc::<Mutex<Vec<Value>>>::default();
     let scripted = tokio::spawn(server(theirs, received.clone(), true));
     let (reader, writer) = tokio::io::split(ours);
     let (events, mut reported) = mpsc::unbounded_channel();
-    let mut wire = Wire::new(reader, writer, events);
+    let mut wire = Wire::<_, _, Codec>::new(reader, writer, events);
     let (prompts, prompted) = mpsc::unbounded_channel();
     let (stops, stopped) = mpsc::unbounded_channel();
     let opening = Opening {
@@ -682,7 +679,7 @@ async fn dynamic_tool_calls_run_in_parallel_and_reject_unknown_or_cancelled_call
     let (tool_map, dynamic_tools) = build_dynamic_tools(&tools);
 
     let (ours, theirs) = tokio::io::duplex(1 << 16);
-    let replies_seen = Received::default();
+    let replies_seen = Arc::<Mutex<Vec<Value>>>::default();
     let seen_copy = replies_seen.clone();
     let scripted = tokio::spawn(async move {
         let (reader, mut writer) = tokio::io::split(theirs);

@@ -103,9 +103,6 @@ pub struct Proposal {
     pub turn: u64,
 }
 
-/// What a piece of file work ends as: its result, or why it failed.
-type Worked<T> = Done<Result<T, String>>;
-
 /// The rules learned and dismissed, as read.
 #[derive(Clone, Debug, Default)]
 struct Known {
@@ -237,7 +234,7 @@ impl Files {
     }
 
     /// Runs `job` on the files: at once on this machine, else off the main
-    /// thread. It ends as a [`Worked`] on `entity`.
+    /// thread. It ends as a [`Done`] on `entity`.
     fn work<T: Send + Sync + 'static>(
         self,
         mut entity: EntityCommands,
@@ -290,8 +287,8 @@ fn classify(
 
 /// Asks the classifier, once the known rules are read.
 fn ask_classifier(
-    read: On<Insert<Worked<Known>>>,
-    readings: Query<(&Reading, &Worked<Known>)>,
+    read: On<Insert<Done<Result<Known, String>>>>,
+    readings: Query<(&Reading, &Done<Result<Known, String>>)>,
     (config, models): (Res<CorrectionLearnerConfig>, Res<Models>),
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
@@ -392,8 +389,8 @@ fn check(
 /// already: inline beside the work, in place of the one waiting, or, when
 /// nobody can answer, only logged.
 fn propose(
-    read: On<Insert<Worked<Known>>>,
-    checks: Query<(&Checking, &Worked<Known>)>,
+    read: On<Insert<Done<Result<Known, String>>>>,
+    checks: Query<(&Checking, &Done<Result<Known, String>>)>,
     mut waiting: Query<(&Proposal, &mut Decision), (With<Ask>, Without<Outcome>)>,
     answerers: Answerers,
     mut commands: Commands,
@@ -476,8 +473,8 @@ fn answered(
 /// Says how file work went and, after a change to the instruction file,
 /// tells the agent's model in a note.
 fn said(
-    done: On<Insert<Worked<String>>>,
-    works: Query<(&Saying, &Worked<String>)>,
+    done: On<Insert<Done<Result<String, String>>>>,
+    works: Query<(&Saying, &Done<Result<String, String>>)>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {

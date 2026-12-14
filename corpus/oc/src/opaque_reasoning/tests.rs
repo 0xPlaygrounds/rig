@@ -23,9 +23,6 @@ const B1: [&str; 2] = ["B1-sig-first-half.", "B1-sig-second-half"];
 const B2: &str = "B2-sig-the-provider-rejects";
 const SUMMARY: &str = "checking the file";
 
-/// What a fake provider answers each request body with.
-type Answer = Box<dyn FnMut(&str) -> (u16, String) + Send>;
-
 /// A fake provider on a local port, and the bodies of the requests it got.
 struct Fake {
     address: SocketAddr,
@@ -33,7 +30,7 @@ struct Fake {
 }
 
 impl Fake {
-    fn start(mut answer: Answer) -> Option<Self> {
+    fn start(mut answer: impl FnMut(&str) -> (u16, String) + Send + 'static) -> Option<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").ok()?;
         let address = listener.local_addr().ok()?;
         let bodies = Arc::new(Mutex::new(Vec::new()));
@@ -61,7 +58,7 @@ impl Fake {
 fn serve(
     mut stream: TcpStream,
     bodies: &Mutex<Vec<String>>,
-    answer: &mut Answer,
+    answer: &mut impl FnMut(&str) -> (u16, String),
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut length = 0;
@@ -152,7 +149,7 @@ fn text(text: &str) -> (Value, Vec<Value>) {
 
 /// The reasoning provider: rejects any request that carries [`B2`], and
 /// answers the others in order.
-fn thinker() -> Answer {
+fn thinker() -> impl FnMut(&str) -> (u16, String) {
     let read = (
         json!({"type": "tool_use", "id": "toolu_1", "name": "read", "input": {}}),
         vec![json!({"type": "input_json_delta", "partial_json": "{\"path\":\"notes.txt\"}"})],
@@ -168,18 +165,18 @@ fn thinker() -> Answer {
         messages_stream(&[text("Recovered.")], "end_turn"),
     ]
     .into();
-    Box::new(move |body| {
+    move |body| {
         if body.contains(B2) {
             let error = json!({"type": "error", "error": {"type": "invalid_request_error",
                 "message": "messages.7.content.0: Invalid `signature` in `thinking` block"}});
             return (400, error.to_string());
         }
         (200, replies.pop_front().unwrap_or_default())
-    })
+    }
 }
 
 /// A local Chat Completions model that takes reasoning back as text.
-fn local() -> Answer {
+fn local() -> impl FnMut(&str) -> (u16, String) {
     let chunk = |delta: Value, finish: Value| {
         json!({"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "plain",
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
@@ -192,7 +189,7 @@ fn local() -> Answer {
         ),
         chunk(json!({}), json!("stop")),
     );
-    Box::new(move |_| (200, stream.clone()))
+    move |_| (200, stream.clone())
 }
 
 /// The plugin's table: the reasoning provider and the local model.

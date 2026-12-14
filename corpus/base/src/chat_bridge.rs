@@ -203,20 +203,6 @@ fn answer_for_thread(bound: On<Insert<ChatThread>>, mut commands: Commands) {
     });
 }
 
-/// The questions not answered yet, for the agent each is about.
-type OpenAsks<'w, 's> = Query<
-    'w,
-    's,
-    (
-        Entity,
-        &'static Ask,
-        &'static ForAgent,
-        &'static Effect,
-        &'static Decision,
-    ),
-    (PluginEffects, Without<Outcome>, Without<Settled>),
->;
-
 /// Routes each message received: as the answer to its thread's oldest open
 /// question (a [`Pick`], as any front answers), to its thread's agent, or
 /// to a new agent when it mentions the bot.
@@ -224,7 +210,10 @@ fn receive(
     mut bridge: ResMut<ChatBridge>,
     settings: Res<ChatSettings>,
     threads: Query<(Entity, &ChatThread)>,
-    asks: OpenAsks,
+    asks: Query<
+        (Entity, &Ask, &ForAgent, &Effect, &Decision),
+        (PluginEffects, Without<Outcome>, Without<Settled>),
+    >,
     primaries: MainAgentQuery,
     mut spawner: Spawner,
     mut commands: Commands,

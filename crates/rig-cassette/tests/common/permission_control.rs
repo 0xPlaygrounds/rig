@@ -34,12 +34,12 @@ impl ScratchFile {
     }
 
     /// The `read_file_head` tool over this file.
-    pub fn head(&self) -> ReadFileHead {
+    pub fn head(&self) -> ReadLine<false> {
         ReadLine::new(self.path.clone())
     }
 
     /// The `read_file_tail` tool over this file.
-    pub fn tail(&self) -> ReadFileTail {
+    pub fn tail(&self) -> ReadLine<true> {
         ReadLine::new(self.path.clone())
     }
 }
@@ -63,9 +63,6 @@ pub struct ReadLine<const TAIL: bool> {
     path: PathBuf,
     empty_required: bool,
 }
-
-pub type ReadFileHead = ReadLine<false>;
-pub type ReadFileTail = ReadLine<true>;
 
 impl<const TAIL: bool> ReadLine<TAIL> {
     const COMMAND: &'static str = if TAIL { "tail" } else { "head" };

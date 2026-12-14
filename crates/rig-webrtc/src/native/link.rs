@@ -15,8 +15,6 @@ use rig_core::link::{Close, Dir, End, Lane, Link, Recv};
 use super::peer::Shared;
 use crate::{Audio, Error, Heard, Sent};
 
-type Polled<T> = Poll<Result<T, ProviderError>>;
-
 fn refuse<T>(lane: impl Lane, what: &'static str) -> Result<T, ProviderError> {
     Err(LinkError::unsupported_on(lane, what).into())
 }
@@ -86,7 +84,10 @@ impl Drop for Channel {
 struct ChannelLink<L>(Channel, PhantomData<fn(L)>);
 
 impl<L: Lane> Link<String, String, L> for ChannelLink<L> {
-    fn poll_recv(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Polled<Recv<String, L>> {
+    fn poll_recv(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Recv<String, L>, ProviderError>> {
         self.0.shared.poll(cx, |peer| {
             let state = &mut peer.stack.state;
             match state.message() {
@@ -97,7 +98,11 @@ impl<L: Lane> Link<String, String, L> for ChannelLink<L> {
         })
     }
 
-    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>, _lane: L) -> Polled<()> {
+    fn poll_ready(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        _lane: L,
+    ) -> Poll<Result<(), ProviderError>> {
         self.0.shared.poll(cx, |peer| {
             if peer.stack.state.ended || peer.stack.state.shut {
                 return Poll::Ready(Err(Error::Closed));
@@ -137,11 +142,15 @@ impl<L: Lane> Link<String, String, L> for ChannelLink<L> {
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Polled<()> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), ProviderError>> {
         self.0.shared.poll(cx, |_| Poll::Ready(Ok(())))
     }
 
-    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>, close: Option<&Close>) -> Polled<()> {
+    fn poll_close(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        close: Option<&Close>,
+    ) -> Poll<Result<(), ProviderError>> {
         self.0.shared.sound()?;
         plain(close)?;
         self.0.shared.poll(cx, |peer| {
@@ -178,14 +187,21 @@ impl Publish {
 }
 
 impl Link<Infallible, Audio, Sent> for Publish {
-    fn poll_recv(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Polled<Recv<Infallible, Sent>> {
+    fn poll_recv(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Recv<Infallible, Sent>, ProviderError>> {
         self.shared.poll(cx, |peer| match peer.stack.state.ended {
             true => Poll::Ready(Ok(Recv::Closed(None))),
             false => Poll::Pending,
         })
     }
 
-    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>, _lane: Sent) -> Polled<()> {
+    fn poll_ready(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        _lane: Sent,
+    ) -> Poll<Result<(), ProviderError>> {
         self.shared.poll(cx, |peer| match &peer.stack.state {
             state if state.ended => Poll::Ready(Err(Error::Closed)),
             // The stack drops media written before this in silence.
@@ -209,12 +225,16 @@ impl Link<Infallible, Audio, Sent> for Publish {
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Polled<()> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), ProviderError>> {
         self.shared.poll(cx, |_| Poll::Ready(Ok(())))
     }
 
     /// A track ends only with its connection: the link is let go of locally.
-    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>, close: Option<&Close>) -> Polled<()> {
+    fn poll_close(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        close: Option<&Close>,
+    ) -> Poll<Result<(), ProviderError>> {
         self.shared.sound()?;
         plain(close)?;
         self.shared.poll(cx, |_| Poll::Ready(Ok(())))
@@ -254,7 +274,10 @@ impl Drop for Subscribe {
 }
 
 impl Link<Audio, Infallible, Heard> for Subscribe {
-    fn poll_recv(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Polled<Recv<Audio, Heard>> {
+    fn poll_recv(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Recv<Audio, Heard>, ProviderError>> {
         let this = self.get_mut();
         this.shared.poll(cx, |peer| {
             let state = &mut peer.stack.state;
@@ -269,7 +292,11 @@ impl Link<Audio, Infallible, Heard> for Subscribe {
         })
     }
 
-    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>, _lane: Heard) -> Polled<()> {
+    fn poll_ready(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        _lane: Heard,
+    ) -> Poll<Result<(), ProviderError>> {
         self.shared.poll(cx, |_| Poll::Ready(Ok(())))
     }
 
@@ -298,12 +325,16 @@ impl Link<Audio, Infallible, Heard> for Subscribe {
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Polled<()> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), ProviderError>> {
         self.shared.poll(cx, |_| Poll::Ready(Ok(())))
     }
 
     /// A track ends only with its connection: the link is let go of locally.
-    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>, close: Option<&Close>) -> Polled<()> {
+    fn poll_close(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        close: Option<&Close>,
+    ) -> Poll<Result<(), ProviderError>> {
         self.shared.sound()?;
         plain(close)?;
         self.shared.poll(cx, |_| Poll::Ready(Ok(())))

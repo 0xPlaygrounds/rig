@@ -6,7 +6,7 @@ use super::*;
 /// A trailing tool exchange can leave nothing but the opening instruction to cut.
 #[test]
 fn pressure_from_the_first_result_keeps_the_short_prompt_verbatim() {
-    let model = MockCompletionModel::from_stream_turns([reply("done")]);
+    let model = Model::from_stream_turns([reply("done")]);
     let Some(connection) = connect(&model) else {
         return;
     };
@@ -51,7 +51,7 @@ fn a_repeated_split_updates_the_previous_checkpoint() {
 /// Bound each request, not the whole prefix: no message in the middle may disappear.
 #[test]
 fn a_large_split_turn_includes_its_middle_in_a_chunk() {
-    let model = MockCompletionModel::from_stream_turns([summary("done")]);
+    let model = Model::from_stream_turns([summary("done")]);
     let Some(connection) = connect(&model) else {
         return;
     };
@@ -93,8 +93,7 @@ fn a_large_split_turn_includes_its_middle_in_a_chunk() {
 /// An automatic recovery that would consume more space cannot replace the original.
 #[test]
 fn an_expanding_recovery_leaves_the_history_intact() {
-    let model =
-        MockCompletionModel::from_stream_turns([too_long(), summary(&"long ".repeat(2000))]);
+    let model = Model::from_stream_turns([too_long(), summary(&"long ".repeat(2000))]);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     let Some(agent) = agent(&mut app, &model, 200_000, turns(0, 4)) else {
         return;
@@ -151,7 +150,7 @@ fn leave_room(requests: &[CompletionRequest]) -> bool {
 #[test]
 fn a_history_over_one_request_is_summarized_in_chunks_and_spliced_once() {
     let script = ["S-ONE", "S-TWO", "S-THREE", "S-FOUR"].map(summary);
-    let model = MockCompletionModel::from_stream_turns(script);
+    let model = Model::from_stream_turns(script);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     let agent = agent(&mut app, &model, 17_000, turns(0, 60));
     assert!(agent.is_some(), "the catalog lists the model");
@@ -189,7 +188,7 @@ fn a_history_over_one_request_is_summarized_in_chunks_and_spliced_once() {
 fn a_chunk_refused_as_too_long_goes_again_shorter() {
     let mut script = vec![summary("S-ONE"), too_long()];
     script.extend(["S-TWO", "S-THREE", "S-FOUR", "S-FIVE", "S-SIX"].map(summary));
-    let model = MockCompletionModel::from_stream_turns(script);
+    let model = Model::from_stream_turns(script);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     let agent = agent(&mut app, &model, 17_000, turns(0, 60));
     assert!(agent.is_some(), "the catalog lists the model");
@@ -224,7 +223,7 @@ fn a_chunk_refused_as_too_long_goes_again_shorter() {
 /// half is nothing is not sent again; neither replaces anything.
 #[test]
 fn a_summary_refused_as_too_long_stops_shrinking() {
-    let always = MockCompletionModel::from_stream_turns((0..6).map(|_| too_long()));
+    let always = Model::from_stream_turns((0..6).map(|_| too_long()));
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     let agent = agent(&mut app, &always, 200_000, turns(0, 6));
     assert!(agent.is_some(), "the catalog lists the model");
@@ -247,7 +246,7 @@ fn a_summary_refused_as_too_long_stops_shrinking() {
     assert!(shrinking, "{sent:?}");
     assert_eq!(entries(app.world(), agent), before);
 
-    let tiny = MockCompletionModel::from_stream_turns((0..6).map(|_| too_long()));
+    let tiny = Model::from_stream_turns((0..6).map(|_| too_long()));
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     // Only "hi" is summarized, three tokens: halved once to one, then to nothing.
     let messages = vec![
@@ -291,7 +290,7 @@ enum Interrupt {
 fn a_compaction_interrupted_at_its_second_chunk_splices_nothing() {
     for interrupt in [Interrupt::Stop, Interrupt::Cancel, Interrupt::Edit] {
         let script = ["S-ONE", "S-TWO", "S-THREE", "S-FOUR"].map(summary);
-        let model = MockCompletionModel::from_stream_turns(script);
+        let model = Model::from_stream_turns(script);
         let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |app| {
             app.add_systems(AgentPass, hold_for_review.in_set(ReviewSystems::Act));
         });
@@ -353,7 +352,7 @@ fn a_compaction_interrupted_at_its_second_chunk_splices_nothing() {
 /// sends the request again, and the turn is answered.
 #[test]
 fn an_overflow_over_one_summary_request_recovers_in_chunks() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         too_long(),
         summary("S-ONE"),
         summary("S-TWO"),
@@ -389,7 +388,7 @@ fn an_overflow_over_one_summary_request_recovers_in_chunks() {
 /// prompt is not asked at all: `/compact` sends nothing, replaces nothing, and says why.
 #[test]
 fn a_window_with_no_room_for_the_conversation_sends_no_summary() {
-    let model = MockCompletionModel::from_stream_turns((0..200).map(|_| summary("S")));
+    let model = Model::from_stream_turns((0..200).map(|_| summary("S")));
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     let agent = agent(&mut app, &model, 8_192, turns(0, 60));
     assert!(agent.is_some(), "the catalog lists the model");
@@ -424,7 +423,7 @@ fn a_window_with_no_room_for_the_conversation_sends_no_summary() {
 fn a_chunk_refused_after_an_edit_is_not_sent_again() {
     let mut script = vec![summary("S-ONE"), too_long()];
     script.extend(["S-TWO", "S-THREE", "S-FOUR"].map(summary));
-    let model = MockCompletionModel::from_stream_turns(script);
+    let model = Model::from_stream_turns(script);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |app| {
         app.add_systems(AgentPass, hold_for_review.in_set(ReviewSystems::Act));
     });
@@ -471,7 +470,7 @@ fn an_overflow_on_a_trailing_giant_tool_result_summarizes_it_and_goes_again() {
     text.push_str("TAIL-CANARY\n");
     files.put("big.rs", &text);
     let arguments = serde_json::json!({ "path": "big.rs" });
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("call-0", "read", arguments),
             MockStreamEvent::final_response_with_default_usage(),

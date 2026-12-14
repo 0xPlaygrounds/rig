@@ -636,9 +636,6 @@ fn detect_size(weights: &[u8]) -> Result<PoseModelSize, CandleError> {
     Ok(size)
 }
 
-/// One item of a pose reply: a frame's event, or the failure that ends it.
-type PoseItem = Result<Step<PoseEstimation>, ProviderError>;
-
 impl Transport<Local<PoseEstimation>> for CandlePoseModel {
     /// Refuses a request without frames; each frame is answered as it is
     /// estimated. Unary and streamed calls run the same inference.
@@ -669,7 +666,8 @@ impl CandlePoseModel {
     async fn open(
         &self,
         request: PoseRequest,
-    ) -> Result<WasmBoxedStream<'static, PoseItem>, ProviderError> {
+    ) -> Result<WasmBoxedStream<'static, Result<Step<PoseEstimation>, ProviderError>>, ProviderError>
+    {
         let permit = self.state.concurrency.acquire().await?;
         let state = Arc::clone(&self.state);
         Ok(Box::pin(spawn_stream(
@@ -696,7 +694,8 @@ impl CandlePoseModel {
     async fn open(
         &self,
         request: PoseRequest,
-    ) -> Result<WasmBoxedStream<'static, PoseItem>, ProviderError> {
+    ) -> Result<WasmBoxedStream<'static, Result<Step<PoseEstimation>, ProviderError>>, ProviderError>
+    {
         let mut items = Vec::new();
         if let Err(error) = self
             .state

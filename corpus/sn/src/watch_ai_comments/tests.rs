@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::{EditTool, ShellTool};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Collected, Ended, ToolOutputs, app_on, calls, collect, connect, first_agent, log_ended,
@@ -22,7 +23,7 @@ fn count_turns(_: On<Add<TurnOf>>, mut turns: ResMut<Turns>) {
 
 /// An app with the real `edit` and `shell` tools and this
 /// plugin on the project `dir`, answered by `model`, and its agent.
-fn start(model: &MockCompletionModel, dir: &Path) -> (App, Receiver<()>, Entity) {
+fn start(model: &Model<MockScript, MockRuntime>, dir: &Path) -> (App, Receiver<()>, Entity) {
     let store = MemoryStore::default();
     let (mut app, wakes) = app_on(&store);
     app.insert_resource(ProjectRoot(dir.to_path_buf()))
@@ -104,7 +105,7 @@ fn saved_ai_comments_start_turns_once_and_are_taken_out() {
         ready.display(),
         go.display()
     );
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("a1", "edit", json!({ "path": "a.py", "edits": rename })),
         reply("Renamed."),
         calls("b1", "edit", json!({ "path": "b.py", "edits": touch })),
@@ -214,7 +215,7 @@ fn a_watch_that_cannot_start_keeps_no_run_going() {
     if std::fs::read_dir(&dir).is_ok() {
         return;
     }
-    let model = MockCompletionModel::from_stream_turns([reply("Hi.")]);
+    let model = Model::from_stream_turns([reply("Hi.")]);
     let (mut app, wakes, agent) = start(&model, &dir);
     app.world_mut()
         .trigger(Deliver::new(agent, "/watch on", DeliveryMode::Queue));

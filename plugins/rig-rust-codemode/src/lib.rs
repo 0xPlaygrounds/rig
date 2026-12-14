@@ -114,19 +114,16 @@ struct Run {
     agent: AgentId,
 }
 
-/// The services a run reads when it starts.
-type Services<'w> = (
-    Res<'w, RigHome>,
-    Res<'w, ProjectRoot>,
-    Res<'w, Processes>,
-    Res<'w, ShellOutput>,
-    Option<Res<'w, Scratch>>,
-);
-
 fn on_call(
     called: On<ToolCalled<RustArgs>>,
     caller: Res<AgentCaller>,
-    (home, root, processes, output, scratch): Services,
+    (home, root, processes, output, scratch): (
+        Res<RigHome>,
+        Res<ProjectRoot>,
+        Res<Processes>,
+        Res<ShellOutput>,
+        Option<Res<Scratch>>,
+    ),
     dirs: Query<&WorkDir>,
     wake: Res<Wake>,
     mut commands: Commands,

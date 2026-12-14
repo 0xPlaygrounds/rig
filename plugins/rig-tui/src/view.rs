@@ -116,7 +116,7 @@ pub enum CallItem {
 
 /// A transcript pane's view, as plugins read and steer it: on each
 /// [`TranscriptPane`] (the default screen's is the
-/// [`MainTranscript`](crate::MainTranscript)). A change to it draws the
+/// [`MainPane`](crate::MainPane)). A change to it draws the
 /// pane again.
 ///
 /// ```no_run

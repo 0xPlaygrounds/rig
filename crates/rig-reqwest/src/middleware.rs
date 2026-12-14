@@ -1,8 +1,8 @@
 //! The middleware client: a `reqwest_middleware` client the transport sends
 //! through.
 
-use rig_http::http_client::{BoxedStream, HttpClientExt, Request, RequestBody, Response, Result};
-use rig_http::wasm_compat::WasmCompatSend;
+use rig_http::http_client::{Bytes, HttpClientExt, Request, RequestBody, Response};
+use rig_http::wasm_compat::{WasmBoxedStream, WasmCompatSend};
 
 use super::{
     Error, Execute, Payload, from_reqwest, into_response, is_transient, multipart_form, send_with,
@@ -46,8 +46,11 @@ impl Execute for ReqwestMiddlewareClient {
     fn execute(
         &self,
         parts: http::request::Parts,
-        payload: Result<Payload>,
-    ) -> Result<impl Future<Output = Result<reqwest::Response>> + WasmCompatSend + 'static> {
+        payload: Result<Payload, Error>,
+    ) -> Result<
+        impl Future<Output = Result<reqwest::Response, Error>> + WasmCompatSend + 'static,
+        Error,
+    > {
         let no_redirects = parts
             .extensions
             .get::<rig_http::http_client::NoRedirects>()

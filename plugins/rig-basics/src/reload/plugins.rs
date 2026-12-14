@@ -907,17 +907,13 @@ fn unique(names: &mut [String], at: usize, extra: &Extra) {
     }
 }
 
-/// A plugin's own choice in settings.toml, and the branch of `[plugins]
-/// off` that keeps it off, if one does.
-type Choice = (bool, Option<String>);
-
-/// Whether this build runs a plugin, and the plugin that added it, if one
-/// did.
-type Runs<'a> = (bool, Option<&'a str>);
-
 /// The row of rig's plugin `built_in`, its own choice `on` and the branch
 /// keeping it off.
-fn built_in_row(built_in: &BuiltIn, (on, branch_off): Choice, (runs, by): Runs) -> Row {
+fn built_in_row(
+    built_in: &BuiltIn,
+    (on, branch_off): (bool, Option<String>),
+    (runs, by): (bool, Option<&str>),
+) -> Row {
     let runs_on = on && branch_off.is_none() || by.is_some();
     let mut state = if built_in.available() {
         state(on, branch_off.as_deref(), (runs, by))
@@ -986,7 +982,12 @@ fn extra_name(extra: &Extra, extras: &[Extra]) -> String {
 
 /// The row of the extra plugin `extra`, shown as `name`, its own choice
 /// `on` and the branch keeping it off.
-fn extra_row(extra: &Extra, name: String, (on, branch_off): Choice, (runs, by): Runs) -> Row {
+fn extra_row(
+    extra: &Extra,
+    name: String,
+    (on, branch_off): (bool, Option<String>),
+    (runs, by): (bool, Option<&str>),
+) -> Row {
     let about = format!(
         "{name}\nYour plugins · {}\n{}\n\n{}\n{}{}\nFrom {}.",
         place(&extra.krate, &extra.plugin),
@@ -1013,7 +1014,7 @@ fn extra_row(extra: &Extra, name: String, (on, branch_off): Choice, (runs, by): 
 /// branch `branch_off` whatever its own choice `on`, and whether that
 /// waits for the next reload because this build runs it or not. One
 /// another plugin added is on whatever settings.toml says.
-fn state(on: bool, branch_off: Option<&str>, (runs, by): Runs) -> String {
+fn state(on: bool, branch_off: Option<&str>, (runs, by): (bool, Option<&str>)) -> String {
     if let Some(by) = by {
         return format!("on, added by {by}");
     }
@@ -1056,7 +1057,7 @@ fn reload(on: bool, runs: bool) -> &'static str {
 fn states(
     default: Option<bool>,
     (on, branch_off): (bool, Option<&str>),
-    (runs, by): Runs,
+    (runs, by): (bool, Option<&str>),
 ) -> String {
     let word = |on: bool| if on { "on" } else { "off" };
     let mut parts = Vec::new();

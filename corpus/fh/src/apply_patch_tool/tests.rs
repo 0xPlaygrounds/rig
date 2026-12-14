@@ -2,7 +2,8 @@ use std::fs;
 use std::path::Path;
 
 use rig_basics::coding_tools::{EditTool, WriteTool};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::harness_protocol::SessionId;
 use rig_harness_test_support::{
     Ended, ToolOutputs, app_in, calls, first_agent, log_ended, log_tool_outputs, reply, run_until,
@@ -13,7 +14,7 @@ use serde_json::json;
 use super::*;
 
 /// The names of the tools the model's `n`-th request offered.
-fn offered(model: &MockCompletionModel, n: usize) -> Vec<String> {
+fn offered(model: &Model<MockScript, MockRuntime>, n: usize) -> Vec<String> {
     let requests = model.requests();
     let tools = requests.get(n).map(|request| request.tools.clone());
     let names = tools.unwrap_or_default().into_iter();
@@ -157,7 +158,7 @@ fn a_patch_model_gets_apply_patch_and_patches_apply_whole_or_not_at_all() {
     fs::write(dir.join("b.txt"), "bee\n").ok();
     fs::write(dir.join("c.txt"), "sea\n").ok();
 
-    let gpt = MockCompletionModel::from_stream_turns([
+    let gpt = Model::from_stream_turns([
         calls("p1", APPLY_PATCH, json!({ "input": PATCH })),
         calls("p2", APPLY_PATCH, json!({ "input": BROKEN })),
         calls("p3", APPLY_PATCH, json!({ "input": GUARDED })),
@@ -166,7 +167,7 @@ fn a_patch_model_gets_apply_patch_and_patches_apply_whole_or_not_at_all() {
         calls("p5", APPLY_PATCH, json!({ "input": FORBIDDEN })),
         reply("Done."),
     ]);
-    let claude = MockCompletionModel::from_stream_turns([reply("Hello.")]);
+    let claude = Model::from_stream_turns([reply("Hello.")]);
     let (mut app, wakes) = app_in(&home, &SessionId::generate());
     app.insert_resource(scripted_models([
         ("test/gpt-5-test", &gpt),

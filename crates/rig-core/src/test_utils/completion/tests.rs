@@ -8,7 +8,7 @@ use futures::StreamExt;
 
 #[tokio::test]
 async fn completion_consumes_scripted_turns_and_records_requests() {
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::text("first"),
         MockTurn::tool_call("tool_1", "calculator", serde_json::json!({"x": 1}))
             .with_call_id("call_1"),
@@ -41,7 +41,7 @@ async fn completion_consumes_scripted_turns_and_records_requests() {
 /// scripted end, so the response's `raw` is that end serialized.
 #[tokio::test]
 async fn stream_terminal_raw_is_the_scripted_terminal_serialized() {
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::text("hello"),
         MockStreamEvent::final_response(Usage {
             input_tokens: Some(1),
@@ -67,7 +67,7 @@ async fn stream_terminal_raw_is_the_scripted_terminal_serialized() {
 
 #[tokio::test]
 async fn missing_completion_turn_returns_provider_error() {
-    let model = MockCompletionModel::from_turns([]);
+    let model = Model::from_turns([]);
 
     let err = model
         .call(CompletionRequest::new("hello"))
@@ -83,7 +83,7 @@ async fn missing_completion_turn_returns_provider_error() {
 
 #[tokio::test]
 async fn stream_yields_scripted_events_and_records_requests() {
-    let model = MockCompletionModel::from_stream_turns([[
+    let model = Model::from_stream_turns([[
         MockStreamEvent::text("hel"),
         MockStreamEvent::text("lo"),
         MockStreamEvent::tool_call_name_delta("call_1", "calculator"),
@@ -124,7 +124,7 @@ async fn stream_yields_scripted_events_and_records_requests() {
 
 #[tokio::test]
 async fn stream_error_event_is_returned() {
-    let model = MockCompletionModel::from_stream_turns([[MockStreamEvent::error("boom")]]);
+    let model = Model::from_stream_turns([[MockStreamEvent::error("boom")]]);
     let mut stream = model
         .stream(CompletionRequest::new("stream"))
         .expect("stream should be created");
@@ -150,7 +150,7 @@ fn a_script_is_serde_in_and_serde_out() {
     let restored: Vec<MockTurn> = serde_json::from_str(&json).expect("turns deserialize");
     assert_eq!(restored, turns);
 
-    let model = MockCompletionModel::from_turns(restored);
+    let model = Model::from_turns(restored);
     assert_eq!(model.script(), turns);
 
     let stream_turns = vec![vec![
@@ -161,7 +161,7 @@ fn a_script_is_serde_in_and_serde_out() {
     let restored: Vec<Vec<MockStreamEvent>> =
         serde_json::from_str(&json).expect("stream turns deserialize");
     assert_eq!(restored, stream_turns);
-    let model = MockCompletionModel::from_stream_turns(restored);
+    let model = Model::from_stream_turns(restored);
     assert!(model.script().is_empty());
 }
 
@@ -178,8 +178,7 @@ async fn a_priced_script_prices_its_usage_like_a_real_wire() {
     let usage = Usage::new()
         .input_tokens(1_000_000)
         .output_tokens(1_000_000);
-    let unary = MockCompletionModel::from_turns([MockTurn::text("hi").with_usage(usage)])
-        .priced_as(spec.clone());
+    let unary = Model::from_turns([MockTurn::text("hi").with_usage(usage)]).priced_as(spec.clone());
     let reply = unary
         .call(CompletionRequest::new("hello"))
         .await
@@ -187,7 +186,7 @@ async fn a_priced_script_prices_its_usage_like_a_real_wire() {
     assert_eq!(reply.usage.cost.map(|cost| cost.total), Some(3.0));
     assert_eq!(reply.origin.provider.as_str(), "deepseek");
 
-    let streamed = MockCompletionModel::from_stream_turns([vec![
+    let streamed = Model::from_stream_turns([vec![
         MockStreamEvent::text("hi"),
         MockStreamEvent::final_response(usage),
     ]])
@@ -200,7 +199,7 @@ async fn a_priced_script_prices_its_usage_like_a_real_wire() {
         .expect("a streamed reply");
     assert_eq!(reply.usage.cost.map(|cost| cost.total), Some(3.0));
     // Unpriced, the same script states no cost.
-    let plain = MockCompletionModel::from_turns([MockTurn::text("hi").with_usage(usage)]);
+    let plain = Model::from_turns([MockTurn::text("hi").with_usage(usage)]);
     let reply = plain
         .call(CompletionRequest::new("hello"))
         .await

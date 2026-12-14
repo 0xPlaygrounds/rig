@@ -70,11 +70,11 @@ impl Sink<Frame> for MockSink {
 }
 
 struct MockStream {
-    rx: mpsc::UnboundedReceiver<rig_core::http_client::Result<Frame>>,
+    rx: mpsc::UnboundedReceiver<Result<Frame, rig_core::http_client::Error>>,
 }
 
 impl Stream for MockStream {
-    type Item = rig_core::http_client::Result<Frame>;
+    type Item = Result<Frame, rig_core::http_client::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.rx.poll_recv(cx)
@@ -103,7 +103,7 @@ impl Transport<LiveSocket> for ScriptedSocketTransport {
 fn make_socket_pair() -> (
     ScriptedSocketTransport,
     mpsc::UnboundedReceiver<Frame>,
-    mpsc::UnboundedSender<rig_core::http_client::Result<Frame>>,
+    mpsc::UnboundedSender<Result<Frame, rig_core::http_client::Error>>,
 ) {
     let (up_tx, up_rx) = mpsc::unbounded_channel();
     let (down_tx, down_rx) = mpsc::unbounded_channel();

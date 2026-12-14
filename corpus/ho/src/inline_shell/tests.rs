@@ -1,6 +1,7 @@
 use rig_basics::BasicCommandsPlugin;
+use rig_core::Model;
 use rig_core::completion::Message;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::{
     Collected, Ended, MemoryStore, app_on, collect, connect, log_ended, reply, run_until,
 };
@@ -9,7 +10,7 @@ use super::*;
 
 /// The text of the last message of the last request `model` got, if it is
 /// the user's.
-fn last_user_text(model: &MockCompletionModel) -> Option<String> {
+fn last_user_text(model: &Model<MockScript, MockRuntime>) -> Option<String> {
     let requests = model.requests();
     let Some(Message::User { content }) = requests
         .last()?
@@ -31,7 +32,7 @@ fn last_user_text(model: &MockCompletionModel) -> Option<String> {
 
 #[test]
 fn typed_commands_are_expanded_in_parallel_with_a_timeout() {
-    let model = MockCompletionModel::from_stream_turns([reply("Three."), reply("Seen.")]);
+    let model = Model::from_stream_turns([reply("Three."), reply("Seen.")]);
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(Settings::from_toml("[inline_shell]\ntimeout_secs = 0.2"))
         .insert_resource(ProjectRoot(env!("CARGO_MANIFEST_DIR").into()))

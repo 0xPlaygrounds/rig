@@ -11,7 +11,7 @@
 //! # let _ = request;
 //! ```
 
-use crate::completion::{Opt, OptionSchema, ProviderExtension, Supports};
+use crate::completion::{OptionKey, OptionSchema, ProviderExtension, Schema, Supports};
 use crate::providers::anthropic::extension::AnthropicReply;
 
 /// Z.AI's extension marker.
@@ -36,15 +36,16 @@ impl OptionSchema for ZaiChat {
 }
 
 /// `do_sample`: whether to sample; `false` decodes greedily.
-pub const DO_SAMPLE: Opt<ZaiChat, bool> = Opt::new(ZaiChat(()), &["do_sample"]);
+pub const DO_SAMPLE: OptionKey<Schema<ZaiChat>, bool> = OptionKey::new(ZaiChat(()), &["do_sample"]);
 /// `request_id`: the caller's id for the request.
-pub const REQUEST_ID: Opt<ZaiChat, String> = Opt::new(ZaiChat(()), &["request_id"]);
+pub const REQUEST_ID: OptionKey<Schema<ZaiChat>, String> =
+    OptionKey::new(ZaiChat(()), &["request_id"]);
 /// `user_id`: a stable id of the end user.
-pub const USER_ID: Opt<ZaiChat, String> = Opt::new(ZaiChat(()), &["user_id"]);
+pub const USER_ID: OptionKey<Schema<ZaiChat>, String> = OptionKey::new(ZaiChat(()), &["user_id"]);
 /// `thinking.clear_thinking`: whether earlier turns' thinking is dropped
 /// from context, sent beside the thinking type the generation options map.
-pub const CLEAR_THINKING: Opt<ZaiChat, bool> =
-    Opt::new(ZaiChat(()), &["thinking", "clear_thinking"]);
+pub const CLEAR_THINKING: OptionKey<Schema<ZaiChat>, bool> =
+    OptionKey::new(ZaiChat(()), &["thinking", "clear_thinking"]);
 
 impl Supports<AnthropicReply> for ZaiExt {
     const SECTION: &'static str = "anthropic.messages";
@@ -54,11 +55,12 @@ impl Supports<AnthropicReply> for ZaiExt {
 /// own on the OpenAI-format API.
 pub mod reply {
     use super::{ZaiChat, ZaiExt};
-    use crate::completion::{Extra, ExtraKey, On};
+    use crate::completion::{ExtraKey, On, Schema};
     use crate::providers::anthropic::extension::reply as anthropic;
 
     /// `request_id`: the request's id.
-    pub const REQUEST_ID: Extra<ZaiChat, String> = Extra::new(ZaiChat(()), &["request_id"]);
+    pub const REQUEST_ID: ExtraKey<Schema<ZaiChat>, String> =
+        ExtraKey::new(ZaiChat(()), &["request_id"]);
     /// Anthropic's [`STOP_REASON`](anthropic::STOP_REASON) on Z.AI.
     pub const STOP_REASON: ExtraKey<On<ZaiExt>, String> = anthropic::STOP_REASON.on();
     /// Anthropic's [`STOP_SEQUENCE`](anthropic::STOP_SEQUENCE) on Z.AI.

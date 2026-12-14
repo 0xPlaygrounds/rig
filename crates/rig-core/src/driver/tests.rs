@@ -24,15 +24,15 @@ use crate::test_utils::{
     RecordingHttpClient, SequencedHttpClient, SilentStreamingClient, TraceCapture,
 };
 use crate::wire::{
-    Body, Decoder, Descriptor, Encoded, Flow, Mode, Out, Wire, WireEvent, WireFrame,
+    Body, Decoder, Descriptor, Encoded, Flow, Mode, Operation, Out, Wire, WireEvent, WireFrame,
 };
 
 /// Fold one reply of `wire` over `http`.
 pub(crate) async fn call<W, H>(
     wire: &W,
     http: &H,
-    request: crate::wire::Request<W>,
-) -> Result<crate::wire::Response<W>, ProviderError>
+    request: <W::Op as Operation>::Request,
+) -> Result<<W::Op as Operation>::Response, ProviderError>
 where
     W: Wire,
     H: Transport<W>,
@@ -44,7 +44,7 @@ where
 pub(crate) fn stream<W, H>(
     wire: &W,
     http: &H,
-    request: crate::wire::Request<W>,
+    request: <W::Op as Operation>::Request,
 ) -> Result<Streamed<W::Op>, ProviderError>
 where
     W: Wire,
@@ -449,7 +449,7 @@ impl crate::http_client::HttpMiddleware for RefuseWithId {
         _exchange: crate::http_client::Exchange<'a>,
         _status: http::StatusCode,
         _headers: &'a http::HeaderMap,
-    ) -> crate::wasm_compat::WasmBoxedFuture<'a, crate::http_client::Result<()>> {
+    ) -> crate::wasm_compat::WasmBoxedFuture<'a, Result<(), crate::http_client::Error>> {
         let mut headers = http::HeaderMap::new();
         headers.insert("request-id", http::HeaderValue::from_static("req_mw"));
         Box::pin(async move {
@@ -513,9 +513,9 @@ async fn streamed_chunk_failures_obey_the_same_privacy_policy_after_output() {
 
 #[tokio::test]
 async fn a_scrubbed_chunk_error_does_not_inherit_the_opening_request_id() {
-    use crate::http_client::{self, BoxedStream, HttpClientExt, RequestBody, Response};
+    use crate::http_client::{Error, HttpClientExt, RequestBody, Response};
     use crate::test_utils::SequencedStreamingHttpClient;
-    use crate::wasm_compat::WasmCompatSend;
+    use crate::wasm_compat::{WasmBoxedStream, WasmCompatSend};
 
     #[derive(Clone)]
     struct WithOpeningId(SequencedStreamingHttpClient);
@@ -524,8 +524,10 @@ async fn a_scrubbed_chunk_error_does_not_inherit_the_opening_request_id() {
         fn send(
             &self,
             request: http::Request<RequestBody>,
-        ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
-        {
+        ) -> impl Future<
+            Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+        > + WasmCompatSend
+        + 'static {
             let reply = HttpClientExt::send(&self.0, request);
             async move {
                 let mut response = reply.await?;
@@ -594,11 +596,11 @@ async fn a_middleware_refusal_keeps_its_request_id() {
 fn fed_replies_keep_unknown_items_and_only_the_first_failure() {
     use crate::operation::ReplyFold;
     use crate::streaming::Item;
-    use crate::wire::{State, reply::Items};
+    use crate::wire::State;
 
     for queued in [false, true] {
         let state = State::<Completion>::new(ReplyFold::relayed("echo"));
-        let mut items = Items::<Completion>::new();
+        let mut items = std::collections::VecDeque::new();
         items.push_back(Ok(Item::Unknown(json!("first").into())));
         if queued {
             items.push_back(Err(ProviderError::Provider("first failure".into())));

@@ -1,7 +1,8 @@
 use std::sync::mpsc::Receiver;
 
 use rig_basics::telemetry::effect_log::EffectLogPlugin;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::rig_ecs::session_log::SessionStore;
 use rig_harness_test_support::{
@@ -56,7 +57,7 @@ fn home(name: &str) -> Home {
 fn start(
     home: &Home,
     session: &SessionId,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     passphrase: Option<&str>,
 ) -> (App, Receiver<()>) {
     let (mut app, wakes) = app_in(home, session);
@@ -175,8 +176,7 @@ fn a_sealed_session_resumes_with_its_key_only() {
     let key = Some("correct horse");
     let session = SessionId::generate();
     let dir = home.session(&session);
-    let model =
-        MockCompletionModel::from_stream_turns([calls("c1", "echo", json!({})), reply("noted")]);
+    let model = Model::from_stream_turns([calls("c1", "echo", json!({})), reply("noted")]);
     let (mut app, wakes) = start(&home, &session, &model, key);
     ask(&mut app, &wakes, &format!("Remember {MARKER}."));
     drop(app);
@@ -234,7 +234,7 @@ fn a_sealed_session_resumes_with_its_key_only() {
 fn a_run_without_a_key_refuses_and_keeps_nothing() {
     let home = home("fh18-no-key");
     let session = SessionId::generate();
-    let model = MockCompletionModel::from_stream_turns([reply("noted")]);
+    let model = Model::from_stream_turns([reply("noted")]);
     let (app, _) = start(&home, &session, &model, None);
     let why = refusal(&app, &home, &session);
     assert!(why.contains("no key"), "{why}");
@@ -250,7 +250,7 @@ fn a_plain_session_is_refused_until_migrate_seals_it() {
     let home = scratch_home("fh18-migrate");
     let session = SessionId::generate();
     let dir = home.session(&session);
-    let model = MockCompletionModel::from_stream_turns([reply("noted")]);
+    let model = Model::from_stream_turns([reply("noted")]);
     // Saved before encryption was on: plain.
     let (mut app, wakes) = start(&home, &session, &model, None);
     ask(&mut app, &wakes, &format!("Remember {MARKER}."));

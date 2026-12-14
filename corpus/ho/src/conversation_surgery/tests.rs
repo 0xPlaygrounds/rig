@@ -1,6 +1,7 @@
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::{
     Collected, Ended, MemoryStore, app_on, calls, collect, deliver, first_agent, log_ended, reply,
     run_until, scripted_models,
@@ -29,7 +30,10 @@ fn shell(called: On<ToolCalled<Command>>, mut commands: Commands) {
 
 /// The kernel and the plugin on `store`, with a `shell` tool, the agent
 /// answered by `model`.
-fn start(store: &MemoryStore, model: &MockCompletionModel) -> Option<(App, Receiver<()>, Entity)> {
+fn start(
+    store: &MemoryStore,
+    model: &Model<MockScript, MockRuntime>,
+) -> Option<(App, Receiver<()>, Entity)> {
     let (mut app, wakes) = app_on(store);
     app.insert_resource(scripted_models([("test/model", model)]))
         .add_plugins((AgentPlugin, SessionLogPlugin, ConversationSurgeryPlugin))
@@ -90,7 +94,7 @@ fn json<T: serde::Serialize>(value: &T) -> String {
 
 #[test]
 fn stub_and_drop_edit_the_logged_conversation_and_wait_for_the_turn() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls(
             "c1",
             "shell",
@@ -161,7 +165,7 @@ fn stub_and_drop_edit_the_logged_conversation_and_wait_for_the_turn() {
 
     // A restart brings the edited conversation back, and an edit waits
     // for the running turn.
-    let hangs = MockCompletionModel::from_stream_turns([calls(
+    let hangs = Model::from_stream_turns([calls(
         "c2",
         "shell",
         serde_json::json!({ "command": "hang" }),

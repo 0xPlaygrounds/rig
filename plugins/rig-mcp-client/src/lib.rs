@@ -666,10 +666,6 @@ fn gives_way(name: &str, scope: Scope) -> String {
     )
 }
 
-/// The message a stdio server's stdout refused, which ended its
-/// connection, if one did.
-type Refused = Arc<Mutex<Option<TooLarge>>>;
-
 /// How one server's process or endpoint is reached.
 struct Start {
     spec: ServerSpec,
@@ -740,19 +736,12 @@ impl Groups {
     }
 }
 
-/// A connection open, and the process it is to, which lives as long as
-/// this.
-type Reached = (McpConnection, Option<Process>);
-
-/// [`Reached`], with the server's tools.
-type Opened = (McpConnection, Vec<McpDefinition>, Option<Process>);
-
 impl Start {
     /// One connection to the server: `Ok` once it closed after answering;
     /// a message past the limit that ended it, at any point, is why it
     /// failed.
     async fn run(&self, outbox: &Outbox) -> Result<(), String> {
-        let refused = Refused::default();
+        let refused = Arc::<Mutex<Option<TooLarge>>>::default();
         let ran = self.connection(outbox, &refused).await;
         match *refused.lock().unwrap_or_else(PoisonError::into_inner) {
             Some(too_large) => Err(format!("the server sent a message of {too_large}")),
@@ -762,7 +751,11 @@ impl Start {
 
     /// [`Start::run`]'s connection. Every list of its tools is asked for
     /// here, one at a time, so no older list replaces a newer one.
-    async fn connection(&self, outbox: &Outbox, refused: &Refused) -> Result<(), String> {
+    async fn connection(
+        &self,
+        outbox: &Outbox,
+        refused: &Arc<Mutex<Option<TooLarge>>>,
+    ) -> Result<(), String> {
         let (changed, changes) = async_channel::bounded(1);
         let opened = async {
             let (connection, child) = self.open(outbox, Listener(changed), refused).await?;
@@ -779,7 +772,7 @@ impl Start {
                     break;
                 }
             }
-            Ok::<Opened, String>((connection, tools, child))
+            Ok::<_, String>((connection, tools, child))
         };
         let (connection, tools, child) = tokio::time::timeout(self.limit, opened)
             .await
@@ -813,8 +806,8 @@ impl Start {
         &self,
         outbox: &Outbox,
         client: Listener,
-        refused: &Refused,
-    ) -> Result<Reached, String> {
+        refused: &Arc<Mutex<Option<TooLarge>>>,
+    ) -> Result<(McpConnection, Option<Process>), String> {
         let (service, child) = match &self.spec {
             ServerSpec::Stdio {
                 command,

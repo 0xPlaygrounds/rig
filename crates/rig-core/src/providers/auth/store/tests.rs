@@ -194,7 +194,9 @@ async fn file_store_narrows_a_file_readable_by_others() -> anyhow::Result<()> {
 }
 
 /// The refusal `load("chatgpt")` answers with; an error when it loads.
-async fn refusal(store: &super::FileTokenStore) -> anyhow::Result<crate::error::BoxError> {
+async fn refusal(
+    store: &super::FileTokenStore,
+) -> anyhow::Result<Box<dyn std::error::Error + Send + Sync>> {
     match store.load("chatgpt").await {
         Ok(record) => Err(anyhow::anyhow!(
             "loaded {:?} bytes",

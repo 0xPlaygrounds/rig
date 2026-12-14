@@ -9,11 +9,12 @@
 //! unadvertised call on request).
 
 use futures::StreamExt;
+use rig::Model;
 use rig::agent::{AgentBuilder, MultiTurnStreamItem};
 use rig::completion::PromptError;
 use rig::effect::EffectFamily;
 use rig::run::{OutputMode, UnhandledInvalidToolCall};
-use rig::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig::test_utils::MockStreamEvent;
 use rig_cassette::agent::AgentReplayExt;
 use serde_json::json;
 
@@ -83,7 +84,7 @@ async fn streamed(
 #[tokio::test]
 async fn delta_baseline_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::keeping_stream_events();
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([
+    let agent = AgentBuilder::new(Model::from_stream_turns([
         stream_turn(delta_call("call-1", "add")),
         stream_turn(vec![MockStreamEvent::text(ANSWER)]),
     ]))
@@ -113,7 +114,7 @@ async fn delta_baseline_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn delta_retry_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::keeping_stream_events();
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([
+    let agent = AgentBuilder::new(Model::from_stream_turns([
         stream_turn(delta_call("call-1", "multiply")),
         stream_turn(delta_call("call-2", "add")),
         stream_turn(vec![MockStreamEvent::text(ANSWER)]),
@@ -146,7 +147,7 @@ async fn delta_retry_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn delta_retry_arguments_first_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::keeping_stream_events();
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([
+    let agent = AgentBuilder::new(Model::from_stream_turns([
         stream_turn(delta_call_arguments_first("call-1", "multiply")),
         stream_turn(delta_call_arguments_first("call-2", "add")),
         stream_turn(vec![MockStreamEvent::text(ANSWER)]),
@@ -179,7 +180,7 @@ async fn delta_retry_arguments_first_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn delta_repair_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::keeping_stream_events();
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([
+    let agent = AgentBuilder::new(Model::from_stream_turns([
         stream_turn(delta_call("call-1", "multiply")),
         stream_turn(vec![MockStreamEvent::text(ANSWER)]),
     ]))
@@ -210,7 +211,7 @@ async fn delta_repair_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn delta_skip_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::keeping_stream_events();
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([
+    let agent = AgentBuilder::new(Model::from_stream_turns([
         stream_turn(delta_call("call-1", "multiply")),
         stream_turn(vec![MockStreamEvent::text(ANSWER)]),
     ]))
@@ -237,7 +238,7 @@ async fn delta_skip_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn delta_ignore_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::keeping_stream_events();
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([
+    let agent = AgentBuilder::new(Model::from_stream_turns([
         stream_turn(delta_call("call-1", "multiply")),
         stream_turn(vec![MockStreamEvent::text(ANSWER)]),
     ]))
@@ -262,7 +263,7 @@ async fn delta_ignore_beside_valid_effect_log_is_the_golden_fixture() {
     let mut turn = delta_call("call-1", "multiply");
     turn.extend(delta_call("call-2", "add"));
     let recorder = rig_cassette::effect_log::EffectLogRecorder::keeping_stream_events();
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([
+    let agent = AgentBuilder::new(Model::from_stream_turns([
         stream_turn(turn),
         stream_turn(vec![MockStreamEvent::text(ANSWER)]),
     ]))
@@ -292,7 +293,7 @@ async fn delta_ignore_beside_valid_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn delta_fail_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::keeping_stream_events();
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([
+    let agent = AgentBuilder::new(Model::from_stream_turns([
         stream_turn(delta_call("call-1", "multiply")),
         stream_turn(vec![MockStreamEvent::text(ANSWER)]),
     ]))
@@ -318,7 +319,7 @@ async fn delta_fail_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn delta_output_tool_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::keeping_stream_events();
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([stream_turn(vec![
+    let agent = AgentBuilder::new(Model::from_stream_turns([stream_turn(vec![
         MockStreamEvent::tool_call_name_delta("call-1", "final_result"),
         MockStreamEvent::tool_call_arguments_delta(
             "call-1",
@@ -358,9 +359,9 @@ async fn delta_output_tool_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn delta_stop_on_arguments_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::keeping_stream_events();
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([stream_turn(
-        delta_call("call-1", "add"),
-    )]))
+    let agent = AgentBuilder::new(Model::from_stream_turns([stream_turn(delta_call(
+        "call-1", "add",
+    ))]))
     .name("golden")
     .preamble(PREAMBLE)
     .tool(Add)

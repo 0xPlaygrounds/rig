@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 
 use crate::agent::{
     AgentBuilder, AgentHook, HookAction, HookContext, RunSettled, RunStart, SettledOutcome,
@@ -34,7 +34,7 @@ impl AgentHook for Settled {
 #[tokio::test]
 async fn a_blocking_run_a_hook_stops_settles_with_the_error() {
     let settled = Settled::default();
-    let agent = AgentBuilder::new(MockCompletionModel::text("never asked"))
+    let agent = AgentBuilder::new(Model::text("never asked"))
         .add_hook(StopAtStart)
         .add_hook(settled.clone())
         .build();
@@ -87,7 +87,7 @@ async fn capped_reasoning_settlement_exposes_only_the_committed_prompt() {
 
     for streamed in [false, true] {
         let model = if streamed {
-            MockCompletionModel::from_stream_turns([[
+            Model::from_stream_turns([[
                 MockStreamEvent::reasoning("unfinished reasoning"),
                 MockStreamEvent::FinalResponse(Finish {
                     reason: Some(FinishReason::Length),
@@ -95,7 +95,7 @@ async fn capped_reasoning_settlement_exposes_only_the_committed_prompt() {
                 }),
             ]])
         } else {
-            MockCompletionModel::from_turns([MockTurn::from_content(AssistantContent::Reasoning(
+            Model::from_turns([MockTurn::from_content(AssistantContent::Reasoning(
                 Reasoning::new("unfinished reasoning"),
             ))
             .with_finish_reason(FinishReason::Length)])

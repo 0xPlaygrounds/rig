@@ -2,7 +2,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     AnswerAsks, Answers, Collected, Ended, app_on, calls, collect, connect, first_agent, log_ended,
@@ -17,12 +17,9 @@ const KEY: &str = "sk-test1234567890abcdef1234567890abcd";
 /// What the user asks.
 const ASKED: &str = "Which key does the environment hold?";
 
-/// The requests the stub server got: method, path and body.
-type Received = Arc<Mutex<Vec<(String, String, String)>>>;
-
 /// A paste server on 127.0.0.1 that records each request and answers
 /// `{"url":"http://x/1"}`; its URL.
-fn stub(received: &Received) -> Option<String> {
+fn stub(received: &Arc<Mutex<Vec<(String, String, String)>>>) -> Option<String> {
     let listener = TcpListener::bind("127.0.0.1:0").ok()?;
     let url = format!("http://{}/", listener.local_addr().ok()?);
     let received = Arc::clone(received);
@@ -87,7 +84,7 @@ fn share(app: &mut App, wakes: &std::sync::mpsc::Receiver<()>, agent: Entity) {
 
 #[test]
 fn share_posts_a_redacted_page_then_updates_the_same_one() {
-    let received = Received::default();
+    let received = Arc::default();
     let url = stub(&received).unwrap_or_default();
     assert!(!url.is_empty(), "the stub server listens");
     let settings = format!("[share]\ntarget = \"http\"\nurl = \"{url}\"\n");
@@ -123,7 +120,7 @@ fn share_posts_a_redacted_page_then_updates_the_same_one() {
     collect::<CopyToClipboard>(&mut app);
     app.finish();
     app.update();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("1", "env", serde_json::json!({})),
         reply("It holds an OpenAI key."),
     ]);

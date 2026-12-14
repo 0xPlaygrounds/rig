@@ -17,8 +17,6 @@ use super::*;
 use crate::completion::GenerateContent;
 use crate::proto;
 
-type Grpc = GeminiGrpcExt;
-
 /// The gRPC request for `options` under `policy`.
 fn encoded(
     options: ProviderOptions,
@@ -166,12 +164,12 @@ fn refused(result: Result<proto::GenerateContentRequest, ProviderError>) -> Stri
 #[test]
 fn store_and_labels_are_unsupported() {
     let store = encoded(
-        none().set(gemini::STORE.on::<Grpc>(), true),
+        none().set(gemini::STORE.on::<GeminiGrpcExt>(), true),
         OnUnsupported::Error,
     );
     assert_eq!(refused(store), "gemini-grpc.*.store");
     let labels = encoded(
-        none().insert(gemini::LABELS.on::<Grpc>(), "team", "rig"),
+        none().insert(gemini::LABELS.on::<GeminiGrpcExt>(), "team", "rig"),
         OnUnsupported::Error,
     );
     assert_eq!(refused(labels), "gemini-grpc.*.labels");
@@ -181,8 +179,8 @@ fn store_and_labels_are_unsupported() {
         "gemini-grpc.gemini.generate_content.safetySettings"
     );
     let ignored = none()
-        .set(gemini::STORE.on::<Grpc>(), true)
-        .insert(gemini::LABELS.on::<Grpc>(), "team", "rig")
+        .set(gemini::STORE.on::<GeminiGrpcExt>(), true)
+        .insert(gemini::LABELS.on::<GeminiGrpcExt>(), "team", "rig")
         .set(TOP_K, 40);
     let request = encoded(ignored, OnUnsupported::Ignore).expect("the refused fields are left out");
     assert_eq!(
@@ -226,8 +224,8 @@ async fn refusals_are_the_same_after_a_serde_round_trip() {
         (refused, sent, listed)
     };
     let request = CompletionRequest::new("hi")
-        .opt(gemini::STORE.on::<Grpc>(), true)
-        .insert_opt(gemini::LABELS.on::<Grpc>(), "team", "rig")
+        .opt(gemini::STORE.on::<GeminiGrpcExt>(), true)
+        .insert_opt(gemini::LABELS.on::<GeminiGrpcExt>(), "team", "rig")
         .push_opt(SAFETY_SETTINGS, jailbreak())
         .opt(TOP_K, 40);
     let value = serde_json::to_value(&request).expect("the request serializes");

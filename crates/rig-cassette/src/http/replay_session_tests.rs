@@ -65,7 +65,7 @@ async fn post_body(cassette: &ProviderCassette, body: serde_json::Value) -> Stat
         .status()
 }
 
-fn panic_message(payload: PanicPayload) -> String {
+fn panic_message(payload: Box<dyn Any + Send + 'static>) -> String {
     payload
         .downcast_ref::<String>()
         .cloned()

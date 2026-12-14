@@ -4,7 +4,7 @@ use std::process::Command;
 use std::sync::mpsc::Receiver;
 
 use rig_basics::models::ModelsPlugin;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::load;
 use rig_harness_test_support::{
@@ -140,8 +140,8 @@ fn the_setup_and_its_changes_are_recorded_resumed_and_never_sent() {
     assert!(fs::create_dir_all(&repo).is_ok());
     git(&repo, &["init", "-q", "-b", "main"]);
     let first = commit(&repo, "a.txt");
-    let a = MockCompletionModel::from_stream_turns([reply("Old session.")]);
-    let b = MockCompletionModel::from_stream_turns([reply("Done."), reply("Again.")]);
+    let a = Model::from_stream_turns([reply("Old session.")]);
+    let b = Model::from_stream_turns([reply("Done."), reply("Again.")]);
     let models = || scripted_models([("test/scripted-a", &a), ("test/scripted-b", &b)]);
     let at = (&home, repo.as_path());
 
@@ -251,8 +251,8 @@ fn a_model_chosen_as_the_session_exits_is_kept() {
     assert!(fs::create_dir_all(&repo).is_ok());
     git(&repo, &["init", "-q", "-b", "main"]);
     commit(&repo, "a.txt");
-    let a = MockCompletionModel::from_stream_turns([reply("Done.")]);
-    let b = MockCompletionModel::from_stream_turns(Vec::<Vec<_>>::new());
+    let a = Model::from_stream_turns([reply("Done.")]);
+    let b = Model::from_stream_turns(Vec::<Vec<_>>::new());
     let models = || scripted_models([("test/scripted-a", &a), ("test/scripted-b", &b)]);
     let at = (&home, repo.as_path());
 

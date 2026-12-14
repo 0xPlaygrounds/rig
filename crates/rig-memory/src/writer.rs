@@ -8,12 +8,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use rig_core::conversation::{Author, Change, ChangeRecord, Conversation, Lineage, MessageId};
 use serde_json::Value;
 
-use crate::blobs::{PutBlob, put_blob, read_blob, store_change};
+use crate::blobs::{put_blob, read_blob, store_change};
 use crate::fork::ForkPoint;
 use crate::format::{Header, LogLines, Meta, Out, SESSION, write};
-use crate::session::{
-    End, Fold, Folded, ends, fold_lines, log_lines, read_all, retired, session_of,
-};
+use crate::session::{Fold, Folded, ends, fold_lines, log_lines, read_all, retired, session_of};
 use crate::store::now;
 use crate::{LogWriteError, Repair, SavedAgent, Session, SessionError, Stamp, Store};
 use rig_core::now_ms;
@@ -96,7 +94,7 @@ impl Book {
     }
 
     /// Where each log in the store ends, with nothing of it left to write.
-    pub fn written(&self) -> impl Iterator<Item = (String, End)> + '_ {
+    pub fn written(&self) -> impl Iterator<Item = (String, (Lineage, u64))> + '_ {
         let written = self.logs.iter();
         let written = written.filter(|(_, log)| log.len > 0 && log.pending.is_empty());
         written.map(|(name, log)| (name.clone(), (log.lineage, log.next_seq)))
@@ -189,7 +187,7 @@ impl Book {
     /// blob through `put`.
     pub fn save(
         &mut self,
-        put: &mut PutBlob<'_>,
+        put: &mut dyn FnMut(String, Vec<u8>) -> io::Result<()>,
         name: &str,
         conversation: &mut Conversation,
     ) -> Vec<ChangeRecord> {
@@ -236,7 +234,7 @@ impl Book {
     /// [`Conversation::continue_log`] once flushed.
     pub fn stage(
         &mut self,
-        put: &mut PutBlob<'_>,
+        put: &mut dyn FnMut(String, Vec<u8>) -> io::Result<()>,
         name: &str,
         conversation: &Conversation,
     ) -> Option<(Lineage, u64)> {
@@ -275,7 +273,12 @@ impl Book {
 
     /// Queues `recorded`, its images stored as blobs, for the log `name`;
     /// whether it was queued.
-    fn queue(&mut self, put: &mut PutBlob<'_>, name: &str, recorded: &ChangeRecord) -> bool {
+    fn queue(
+        &mut self,
+        put: &mut dyn FnMut(String, Vec<u8>) -> io::Result<()>,
+        name: &str,
+        recorded: &ChangeRecord,
+    ) -> bool {
         let at = recorded.at.unwrap_or_default();
         self.queue_ref(put, name, &recorded.change, recorded.by.as_ref(), at)
     }
@@ -283,7 +286,7 @@ impl Book {
     /// Queues one change by reference, storing inline images as blobs.
     fn queue_ref(
         &mut self,
-        put: &mut PutBlob<'_>,
+        put: &mut dyn FnMut(String, Vec<u8>) -> io::Result<()>,
         name: &str,
         change: &Change,
         by: Option<&Author>,

@@ -127,7 +127,7 @@ pub(crate) struct Session {
     opening: Option<Opening>,
     /// The client's MCP servers it opened with, as rig runs them
     /// ([`running`]).
-    servers: Running,
+    servers: BTreeMap<String, Result<ServerSpec, String>>,
     /// Whether an opening was answered once: only the first says why no
     /// model can be reached.
     chose: bool,
@@ -415,16 +415,12 @@ pub(crate) fn install(app: &mut App) {
     app.world_mut().spawn(Answerer::default());
 }
 
-/// The client's MCP servers as rig runs them: each name rig gives one, with
-/// how it is reached.
-type Running = BTreeMap<String, Result<ServerSpec, String>>;
-
 /// The servers rig runs for the client's list `servers`: by name, the first
 /// of a name, as rig-mcp-client keeps it. The list's order and the order of
 /// a server's variables or headers start the same servers, so they are not
 /// part of it; a server's arguments keep their order.
-fn running(servers: &[acp::McpServer]) -> Running {
-    let mut running = Running::new();
+fn running(servers: &[acp::McpServer]) -> BTreeMap<String, Result<ServerSpec, String>> {
+    let mut running = BTreeMap::new();
     for (_, server) in servers.iter().filter_map(mcp_server) {
         running.entry(server.name).or_insert(server.spec);
     }

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::SystemTime;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_core::tool::{FileChange, FilesChanged, ToolContext};
 use rig_harness::clock::ClockPlugin;
 use rig_harness_test_support::{
@@ -135,17 +135,14 @@ fn writes_to_one_file_wait_for_its_lease_and_its_owner_hears_of_the_change() {
             serde_json::json!({ "path": path, "text": text }),
         )
     };
-    let a = MockCompletionModel::from_stream_turns([
+    let a = Model::from_stream_turns([
         write("a1", "x.txt", "A\n"),
         write("a2", "y.txt", "Y\n"),
         reply("A done"),
     ]);
-    let b = MockCompletionModel::from_stream_turns([
-        write("b1", "x.txt", "B1\nB2\nB3\n"),
-        reply("B done"),
-    ]);
-    let c = MockCompletionModel::from_stream_turns([write("c1", "x.txt", "C\n"), reply("C")]);
-    let d = MockCompletionModel::from_stream_turns([write("d1", "x.txt", "D\n"), reply("D")]);
+    let b = Model::from_stream_turns([write("b1", "x.txt", "B1\nB2\nB3\n"), reply("B done")]);
+    let c = Model::from_stream_turns([write("c1", "x.txt", "C\n"), reply("C")]);
+    let d = Model::from_stream_turns([write("d1", "x.txt", "D\n"), reply("D")]);
     let desk = Shared::default();
     // Only the lease holds B back; C and D would write at once if they ran.
     for text in ["B1\nB2\nB3\n", "C\n", "D\n"] {

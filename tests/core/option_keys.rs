@@ -5,7 +5,7 @@
 //! them the shared `"*"`. An overlap would let one key's value replace or
 //! nest inside another's.
 //!
-//! The keys are `pub const` items of type `Opt<S, _>` or `MapOpt<S, _, _>`,
+//! Request keys are `pub const` items of type `OptionKey` or `MapOptionKey`,
 //! so no type lists them. This guard walks the provider sources, reads each
 //! key's schema and path and each `impl Supports<S> for P` section, and
 //! checks every provider's keys pairwise. A section is a literal, `SHARED`,
@@ -13,7 +13,7 @@
 //! sources. A section it cannot resolve, or a schema a provider supports
 //! with no key, fails the guard.
 //!
-//! Reply keys, `pub const` items of type `Extra<S, _>`, read rather than
+//! Reply keys, `pub const` items of type `ExtraKey`, read rather than
 //! write, so they may overlap; each needs a literal path of non-empty
 //! segments and a schema some provider supports, and every provider reads
 //! some. Every schema is a witness only its own crate can make: a `Copy`
@@ -77,7 +77,7 @@ impl<'ast> Visit<'ast> for Declared {
                 "key `{name}` has an empty segment"
             );
             let key = Key { name, schema, path };
-            if kind == "Extra" {
+            if kind == "ExtraKey" {
                 self.extras.push(key);
             } else {
                 self.keys.push(key);
@@ -158,24 +158,35 @@ fn first_type_arg(arguments: &syn::PathArguments) -> Option<String> {
     })
 }
 
-/// The kind and schema of a key's type, `Opt<S, _>`, `MapOpt<S, _, _>` or
-/// `Extra<S, _>`.
+/// The kind and schema of a key declaration. An `On<P>` binding reuses
+/// a declaration checked at its original `Schema<S>` site.
 fn key_schema(ty: &syn::Type) -> Option<(String, String)> {
     let syn::Type::Path(path) = ty else {
         return None;
     };
     let last = path.path.segments.last()?;
     let kind = last.ident.to_string();
-    if !["Opt", "MapOpt", "Extra"].contains(&kind.as_str()) {
+    if !["OptionKey", "MapOptionKey", "ExtraKey"].contains(&kind.as_str()) {
         return None;
     }
-    Some((kind, first_type_arg(&last.arguments)?))
+    let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
+        return None;
+    };
+    let syn::GenericArgument::Type(syn::Type::Path(target)) = args.args.first()? else {
+        return None;
+    };
+    let target = target.path.segments.last()?;
+    if target.ident == "On" {
+        return None;
+    }
+    assert_eq!(target.ident, "Schema", "unexpected key target");
+    Some((kind, first_type_arg(&target.arguments)?))
 }
 
 /// The path array a key's constructor takes after its schema, as in
-/// `Opt::new(Schema(()), &["a", "b"])`, `Opt::with_codec(Schema(()),
-/// &["a"], encode)`, `MapOpt::new(Schema(()), &["a"])` or
-/// `Extra::with_codec(Schema(()), &["a"], decode)`.
+/// `OptionKey::new(Witness(()), &["a", "b"])`, `OptionKey::with_codec(Witness(()),
+/// &["a"], encode)`, `MapOptionKey::new(Witness(()), &["a"])` or
+/// `ExtraKey::with_codec(Witness(()), &["a"], decode)`.
 fn key_path(expr: &syn::Expr) -> Option<Vec<String>> {
     let syn::Expr::Call(call) = expr else {
         return None;

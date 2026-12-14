@@ -1,6 +1,6 @@
 //! Canonical streaming-grammar coverage for the OpenAI **chat-completions**
 //! wire (the compat family's canonical wire), asserted through the
-//! *normalized* path: the aggregated `choice` from `CompletionStream::finish`,
+//! *normalized* path: the aggregated `choice` from `Streamed::finish`,
 //! the terminal `CompletionResponse` record, usage, IDs, and finish reason — real
 //! recorded wire traffic, not synthetic chunks.
 //!
@@ -15,6 +15,7 @@ use futures::StreamExt;
 use rig::completion::CompletionResponse;
 use rig::completion::FinishReason;
 use rig::message::{AssistantContent, ToolCall};
+use rig::operation::Completion;
 use rig::providers::openai;
 use rig::streaming::Item;
 use rig::streaming::StreamEvent;
@@ -33,7 +34,7 @@ struct StreamRun {
     response: Option<CompletionResponse>,
 }
 
-async fn drain_stream(mut stream: rig::streaming::CompletionStream) -> StreamRun {
+async fn drain_stream(mut stream: rig::streaming::Streamed<Completion>) -> StreamRun {
     let mut run = StreamRun {
         text: String::new(),
         text_chunks: 0,

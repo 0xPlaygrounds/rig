@@ -9,7 +9,7 @@ use super::*;
 use crate::http_client::Error;
 use crate::kit::Manual;
 use crate::link::{Ordered, Protocol, Sole};
-use crate::session::{Input, LinkSession, Machine, Turn, Tx};
+use crate::session::{Input, LinkSession, Machine, Tx};
 
 struct Text;
 
@@ -39,7 +39,7 @@ impl Machine for Relay {
         _now: Duration,
         input: Input<Ask, Text>,
         out: &mut Tx<Text, String>,
-    ) -> Turn {
+    ) -> Result<ControlFlow<()>, ProviderError> {
         match input {
             Input::Command(Ask::Say(text)) => out.send(Sole, text.to_owned())?,
             Input::Command(Ask::Close(status)) => out.close(status),
@@ -63,14 +63,15 @@ impl Machine for Relay {
     }
 }
 
-type Sent = Arc<Mutex<Vec<Frame>>>;
-
 /// What the machine is told of the handshake: its status and a header.
 const OPENED: &str = r#"Some(101) Some("req_1")"#;
 
 /// A socket that reads `frames`, then ends or stays open, and records what it is sent.
-fn socket(frames: Vec<Result<Frame, Error>>, ends: bool) -> (LinkSession<Relay>, Sent) {
-    let sent = Sent::default();
+fn socket(
+    frames: Vec<Result<Frame, Error>>,
+    ends: bool,
+) -> (LinkSession<Relay>, Arc<Mutex<Vec<Frame>>>) {
+    let sent = Arc::new(Mutex::new(Vec::new()));
     let sink = futures::sink::unfold(sent.clone(), |sent, frame| async move {
         sent.lock().expect("lock").push(frame);
         Ok(sent)
@@ -91,7 +92,7 @@ fn socket(frames: Vec<Result<Frame, Error>>, ends: bool) -> (LinkSession<Relay>,
     (LinkSession::from_opened(Relay, opened(socket)), sent)
 }
 
-fn closes(sent: &Sent) -> Vec<Frame> {
+fn closes(sent: &Mutex<Vec<Frame>>) -> Vec<Frame> {
     let sent = sent.lock().expect("lock");
     let closes = sent.iter().filter(|frame| matches!(frame, Frame::Close(_)));
     closes.cloned().collect()
@@ -103,7 +104,10 @@ fn status(code: u16, reason: &str) -> CloseFrame {
 }
 
 /// The session's events after `turns` turns, and how the last turn went.
-fn turns(session: &mut LinkSession<Relay>, turns: usize) -> (Vec<String>, Turn) {
+fn turns(
+    session: &mut LinkSession<Relay>,
+    turns: usize,
+) -> (Vec<String>, Result<ControlFlow<()>, ProviderError>) {
     let clock = Manual::default();
     let mut last = Ok(ControlFlow::Continue(()));
     for _ in 0..turns {

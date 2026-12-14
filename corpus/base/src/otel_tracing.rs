@@ -372,25 +372,20 @@ fn end_turn(
     span.end();
 }
 
-/// A call as it is admitted: a model call or a tool call.
-type Calls<'w, 's> = Query<
-    'w,
-    's,
-    (&'static Effect, Option<&'static CallOf>, Has<ToolRequest>),
-    Or<(
-        With<ModelRequest>,
-        With<TurnCall>,
-        With<SideCall>,
-        With<ToolRequest>,
-    )>,
->;
-
 /// Opens a call's span as it is admitted, so calls refused before they
 /// start have one: under its turn's span, or a root span named after its
 /// purpose.
 fn start_call(
     admitted: On<Add<Admitted>>,
-    calls: Calls,
+    calls: Query<
+        (&Effect, Option<&CallOf>, Has<ToolRequest>),
+        Or<(
+            With<ModelRequest>,
+            With<TurnCall>,
+            With<SideCall>,
+            With<ToolRequest>,
+        )>,
+    >,
     turns: Query<(&Span, &Recovery)>,
     tracing: Res<Tracing>,
     mut commands: Commands,

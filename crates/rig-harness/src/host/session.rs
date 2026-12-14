@@ -84,13 +84,10 @@ impl Deref for SessionPaths {
 #[derive(Resource, Clone)]
 pub struct StoreOpener {
     /// How a store is opened.
-    open: Arc<OpenStore>,
+    open: Arc<dyn Fn(&SessionDir) -> Result<Arc<dyn Store>, SessionError> + Send + Sync>,
     /// The keys whose values a listing holds.
     listed: Arc<BTreeSet<String>>,
 }
-
-/// How [`StoreOpener`] opens a store.
-type OpenStore = dyn Fn(&SessionDir) -> Result<Arc<dyn Store>, SessionError> + Send + Sync;
 
 impl StoreOpener {
     /// Stores that `open` opens.

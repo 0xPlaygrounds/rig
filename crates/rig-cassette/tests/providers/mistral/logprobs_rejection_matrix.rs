@@ -37,15 +37,17 @@ struct Cell {
     model: Model,
 }
 
-type SharedError = Arc<Mutex<Option<String>>>;
-
 fn model_name(model: Model) -> &'static str {
     match model {
         Model::Ministral3b => "ministral-3b-latest",
     }
 }
 
-async fn run_cell(client: OpenAiModels, cell: Cell, observed: SharedError) -> Result<()> {
+async fn run_cell(
+    client: OpenAiModels,
+    cell: Cell,
+    observed: Arc<Mutex<Option<String>>>,
+) -> Result<()> {
     let model = client.completion(model_name(cell.model));
     let request = CompletionRequest::new("Reply with exactly: cobalt")
         .additional_params(json!({ "logprobs": true, "top_logprobs": 2 }))
@@ -83,7 +85,7 @@ fn recorded_response(scenario: &str) -> Value {
     crate::cassettes::recorded_json_response("mistral", scenario)
 }
 
-fn assert_cell(scenario: &str, cell: Cell, observed: SharedError) {
+fn assert_cell(scenario: &str, cell: Cell, observed: Arc<Mutex<Option<String>>>) {
     let request = recorded_request(scenario);
     assert_eq!(request["model"], model_name(cell.model), "{scenario}");
     assert_eq!(request["logprobs"], true, "{scenario}: request premise");
@@ -122,7 +124,7 @@ fn assert_cell(scenario: &str, cell: Cell, observed: SharedError) {
     );
 }
 
-async fn execute(scenario: &'static str, cell: Cell, observed: SharedError) {
+async fn execute(scenario: &'static str, cell: Cell, observed: Arc<Mutex<Option<String>>>) {
     assert_cell(scenario, cell, observed);
 }
 
@@ -133,7 +135,7 @@ async fn blocking_ministral_3b() -> Result<()> {
         transport: Transport::Blocking,
         model: Model::Ministral3b,
     };
-    let observed = SharedError::default();
+    let observed = Arc::new(Mutex::new(None));
     let capture = Arc::clone(&observed);
     with_mistral_cassette_result(
         "logprobs_rejection_matrix/blocking_ministral_3b",
@@ -151,7 +153,7 @@ async fn streaming_ministral_3b() -> Result<()> {
         transport: Transport::Streaming,
         model: Model::Ministral3b,
     };
-    let observed = SharedError::default();
+    let observed = Arc::new(Mutex::new(None));
     let capture = Arc::clone(&observed);
     with_mistral_cassette_result(
         "logprobs_rejection_matrix/streaming_ministral_3b",

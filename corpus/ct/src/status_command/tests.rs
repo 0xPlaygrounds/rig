@@ -5,7 +5,7 @@ use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use rig_basics::telemetry::usage::UsagePlugin;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::watch::WatchPlugin;
 use rig_harness_test_support::{
@@ -90,7 +90,7 @@ fn the_item_follows_the_session_through_slow_failing_and_replaced_scripts() {
     let script = dir.join("status.sh");
     write_script(&script, SCRIPT);
 
-    let model = MockCompletionModel::from_stream_turns([reply("hello")]);
+    let model = Model::from_stream_turns([reply("hello")]);
     let (mut app, wakes) = app_in(&home, &SessionId::generate());
     let setting = format!("{SECTION} = '{}'", script.display());
     // Where a run reads it from, and the plugin reads it again.

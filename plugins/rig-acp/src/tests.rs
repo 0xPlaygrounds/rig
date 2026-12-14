@@ -14,12 +14,13 @@ use std::time::{Duration, Instant, SystemTime};
 use agent_client_protocol::schema::{ProtocolVersion, v1 as acp};
 use agent_client_protocol::{Agent, Client, ConnectionTo};
 use rig_basics::approval::{ApprovalPlugin, ApprovalSystems, NeedsApproval};
+use rig_core::Model;
 use rig_core::catalog::{Catalog, ModelStatus, SignIn, Transport};
 use rig_core::operation::Completion;
 use rig_core::providers::registry::ConnectError;
 use rig_core::serve::ErasedHandler;
 use rig_core::serve::adapters::ModelAdapter;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::clock::WakeAt;
 use rig_harness::harness_protocol::Invocation;
 use rig_harness::host::pipes::Writer;
@@ -72,7 +73,7 @@ const HOLD: Duration = Duration::from_secs(2);
 /// A sign-in that serves [`HELD`] on `model`, checking until `until`.
 struct HeldSignIn {
     until: Instant,
-    model: MockCompletionModel,
+    model: Model<MockScript, MockRuntime>,
 }
 
 impl SignIn for HeldSignIn {
@@ -128,7 +129,7 @@ fn agent() {
         true => crate::session::FRONT,
         false => "acp",
     };
-    let script = |turns: Vec<Vec<_>>| MockCompletionModel::from_stream_turns(turns);
+    let script = |turns: Vec<Vec<_>>| Model::from_stream_turns(turns);
     let replies = script((0..32).map(|_| reply("scripted reply")).collect());
     let read = script(vec![
         calls("r1", "read", json!({ "path": "fixture.txt" })),

@@ -16,7 +16,7 @@
 use serde_json::Value;
 
 use crate::completion::{
-    MapOptionKey, On, Opt, OptionKey, OptionSchema, ProviderExtension, SHARED, Supports,
+    MapOptionKey, On, OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports,
 };
 use crate::providers::openai::extension::{
     self as openai, AudioOutput, Modality, OpenAiChat, OpenAiReply, Prediction, WebSearchOptions,
@@ -69,7 +69,8 @@ pub const WEB_SEARCH_OPTIONS: OptionKey<On<AzureExt>, WebSearchOptions> =
 /// `data_sources`: the data sources the model answers from
 /// (<https://learn.microsoft.com/en-us/azure/ai-foundry/openai/references/on-your-data>),
 /// each sent as given.
-pub const DATA_SOURCES: Opt<AzureChat, Vec<Value>> = Opt::new(AzureChat(()), &["data_sources"]);
+pub const DATA_SOURCES: OptionKey<Schema<AzureChat>, Vec<Value>> =
+    OptionKey::new(AzureChat(()), &["data_sources"]);
 
 impl Supports<OpenAiReply> for AzureExt {
     const SECTION: &'static str = SHARED;
@@ -82,7 +83,7 @@ pub mod reply {
     use serde_json::Value;
 
     use super::{AzureChat, AzureExt};
-    use crate::completion::{Extra, ExtraKey, On};
+    use crate::completion::{ExtraKey, On, Schema};
     use crate::providers::openai::extension::reply as openai;
     use crate::providers::openai::extension::{CompletionTokensDetails, PromptTokensDetails};
 
@@ -100,12 +101,12 @@ pub mod reply {
         openai::COMPLETION_TOKENS_DETAILS.on();
     /// `prompt_filter_results`: the content filter's verdicts on the
     /// prompt, one per prompt.
-    pub const PROMPT_FILTER_RESULTS: Extra<AzureChat, Vec<Value>> =
-        Extra::new(AzureChat(()), &["prompt_filter_results"]);
+    pub const PROMPT_FILTER_RESULTS: ExtraKey<Schema<AzureChat>, Vec<Value>> =
+        ExtraKey::new(AzureChat(()), &["prompt_filter_results"]);
     /// The first choice's `content_filter_results`: the content filter's
     /// verdict on it.
-    pub const CONTENT_FILTER_RESULTS: Extra<AzureChat, Value> =
-        Extra::new(AzureChat(()), &["choices", "0", "content_filter_results"]);
+    pub const CONTENT_FILTER_RESULTS: ExtraKey<Schema<AzureChat>, Value> =
+        ExtraKey::new(AzureChat(()), &["choices", "0", "content_filter_results"]);
 }
 
 #[cfg(test)]

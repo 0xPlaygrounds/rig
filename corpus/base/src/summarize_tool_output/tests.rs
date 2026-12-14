@@ -1,6 +1,7 @@
 use rig_basics::coding_tools::ShellTool;
 use rig_basics::telemetry::usage::{AgentUsage, UsagePlugin};
-use rig_core::test_utils::{MockCompletionModel, MockError, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockError, MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Ended, app_on, calls, connect, first_agent, log_ended, reply, run_until, scripted_models,
@@ -12,8 +13,8 @@ use super::*;
 /// `root`, whose outputs over 100 tokens `cheap` summarizes; the app and
 /// the agent's entity.
 fn run(
-    main: &MockCompletionModel,
-    cheap: &MockCompletionModel,
+    main: &Model<MockScript, MockRuntime>,
+    cheap: &Model<MockScript, MockRuntime>,
     root: &Path,
 ) -> Option<(App, Entity)> {
     run_on(
@@ -24,7 +25,11 @@ fn run(
 }
 
 /// [`run`], with the cheap model among `models`.
-fn run_on(main: &MockCompletionModel, models: Models, root: &Path) -> Option<(App, Entity)> {
+fn run_on(
+    main: &Model<MockScript, MockRuntime>,
+    models: Models,
+    root: &Path,
+) -> Option<(App, Entity)> {
     let store = MemoryStore::default();
     let (mut app, wakes) = app_on(&store);
     let settings =
@@ -54,15 +59,15 @@ fn run_on(main: &MockCompletionModel, models: Models, root: &Path) -> Option<(Ap
 }
 
 /// A main model that runs `command` in `shell` once, then answers.
-fn main_model(command: &str) -> MockCompletionModel {
-    MockCompletionModel::from_stream_turns([
+fn main_model(command: &str) -> Model<MockScript, MockRuntime> {
+    Model::from_stream_turns([
         calls("call-1", "shell", serde_json::json!({ "command": command })),
         reply("done"),
     ])
 }
 
 /// The main model's second request, as JSON.
-fn second_request(main: &MockCompletionModel) -> String {
+fn second_request(main: &Model<MockScript, MockRuntime>) -> String {
     let requests = main.requests();
     let second = requests.get(1);
     second
@@ -92,7 +97,7 @@ fn clean(dir: &Path) {
 #[test]
 fn a_big_output_is_saved_and_summarized_by_the_cheap_model() {
     let root = fresh("summarized");
-    let cheap = MockCompletionModel::from_stream_turns([reply("SUMMARY: 2000 lines, no errors")]);
+    let cheap = Model::from_stream_turns([reply("SUMMARY: 2000 lines, no errors")]);
     let main = main_model("seq 2000");
     let ran = run(&main, &cheap, &root);
     assert!(ran.is_some(), "an agent on the scripted model");
@@ -119,7 +124,7 @@ fn a_big_output_is_saved_and_summarized_by_the_cheap_model() {
 fn a_failed_summary_sends_the_head_and_tail() {
     let root = fresh("failed");
     let failure = vec![MockStreamEvent::Error(MockError::provider("down"))];
-    let cheap = MockCompletionModel::from_stream_turns([failure]);
+    let cheap = Model::from_stream_turns([failure]);
     let main = main_model("seq 3000");
     assert!(run(&main, &cheap, &root).is_some());
     let sent = second_request(&main);
@@ -135,7 +140,7 @@ fn a_failed_summary_sends_the_head_and_tail() {
 #[test]
 fn an_output_past_the_cheap_models_input_limit_is_cut_for_it() {
     let root = fresh("limited");
-    let cheap = MockCompletionModel::from_stream_turns([reply("SUMMARY: 5000 lines")]);
+    let cheap = Model::from_stream_turns([reply("SUMMARY: 5000 lines")]);
     let mut models = scripted_models([("corpus-summarizer/cheap", &cheap)]);
     let Ok(vendor) =
         rig_harness::rig_core::providers::registry::ProviderId::declare("corpus-summarizer")

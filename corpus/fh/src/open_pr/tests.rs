@@ -3,7 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use rig_basics::coding_tools::ShellTool;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness::settings::Settings;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
@@ -75,7 +75,7 @@ fn local_runner() -> Runner {
 /// says `until`. Returns the writer's prompt and the notices.
 fn session(dir: &Path, answers: Vec<Answer>, until: &str) -> (String, Vec<String>) {
     let work = dir.join("work");
-    let agent_model = MockCompletionModel::from_stream_turns([
+    let agent_model = Model::from_stream_turns([
         calls(
             "1",
             "shell",
@@ -93,7 +93,7 @@ fn session(dir: &Path, answers: Vec<Answer>, until: &str) -> (String, Vec<String
         "commit_message": "Add a.txt\n\nThe file the user asked for.",
         "body": "## Summary\nAdds a.txt.\n\n## Changes\n- a.txt\n\n## How it was tested\n- `test -f a.txt`: passed",
     });
-    let writer = MockCompletionModel::from_stream_turns([reply(&text.to_string())]);
+    let writer = Model::from_stream_turns([reply(&text.to_string())]);
     let settings = format!(
         "[open-pr]\nmodel = \"corpus-scripted/writer\"\ngh = \"{}\"",
         dir.join("gh").display()

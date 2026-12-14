@@ -1,6 +1,7 @@
 use bevy_time::TimeUpdateStrategy;
+use rig_core::Model;
 use rig_core::completion::{CompletionRequest, Message, Usage};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::MockStreamEvent;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Collected, Ended, app_on, calls, collect, connect, log_ended, run_until,
@@ -35,7 +36,7 @@ fn a_turns_call_shows_its_speed_and_a_plugins_call_only_counts() {
     let arguments = serde_json::json!({ "path": "src/a/rather/long/path/to/a/file.rs" });
     let estimate = (arguments.to_string().len() / 4) as u64;
     let summary = calls("c1", "read", arguments);
-    let model = MockCompletionModel::from_stream_turns([turn, summary]);
+    let model = Model::from_stream_turns([turn, summary]);
     let Some(connection) = connect(&model) else {
         return;
     };

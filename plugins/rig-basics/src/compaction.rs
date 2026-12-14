@@ -481,13 +481,14 @@ impl Summarizing {
 }
 
 /// An agent as compacting reads it.
-type Compacting = (
-    &'static Conversation,
-    Option<&'static Connection>,
-    &'static LastUsage,
-    Option<&'static ContextStale>,
-    Option<&'static ReasoningSetting>,
-);
+#[derive(bevy_ecs::query::QueryData)]
+struct Compacting {
+    conversation: &'static Conversation,
+    connection: Option<&'static Connection>,
+    last: &'static LastUsage,
+    stale: Option<&'static ContextStale>,
+    reasoning: Option<&'static ReasoningSetting>,
+}
 
 /// Spawns the summary call `summarizing` of `agent` on `turn` to `spec`, by `route` when that is
 /// not the agent's own model, holding `hold` when it is a turn's call; the call, when it started.
@@ -601,7 +602,14 @@ fn compact_near_the_window(
 ) {
     let settings = default.0;
     for (call, mut model, Adapted(connection), &CallOf(turn), &ForAgent(agent)) in &mut calls {
-        let Ok((conversation, _, last, stale, reasoning)) = agents.get(agent) else {
+        let Ok(CompactingItem {
+            conversation,
+            last,
+            stale,
+            reasoning,
+            ..
+        }) = agents.get(agent)
+        else {
             continue;
         };
         let (prompt, tried) = turns.get(turn).unwrap_or_default();
@@ -740,13 +748,19 @@ fn on_compact(
     mut notices: MessageWriter<Notice>,
 ) {
     let agent = compact.entity;
-    let Ok(((conversation, connection, _, _, reasoning), busy)) = agents.get(agent) else {
+    let Ok((agent_data, busy)) = agents.get(agent) else {
         return;
     };
     if busy {
         notices.write(Notice::turn_running(agent));
         return;
     }
+    let CompactingItem {
+        conversation,
+        connection,
+        reasoning,
+        ..
+    } = agent_data;
     let Some(connection) = connection else {
         notices.write(Notice::no_model(agent));
         return;
@@ -855,7 +869,12 @@ fn recover_from_overflow(
             }
             continue;
         }
-        let Ok((conversation, .., reasoning)) = agents.get(agent) else {
+        let Ok(CompactingItem {
+            conversation,
+            reasoning,
+            ..
+        }) = agents.get(agent)
+        else {
             continue;
         };
         commands.entity(turn).try_insert(Tried {

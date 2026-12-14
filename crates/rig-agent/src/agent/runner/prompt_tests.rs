@@ -14,12 +14,10 @@ use crate::{
         AssistantContent, CompletionRequest, FinishReason, Message, PromptError,
         StructuredOutputError, Usage,
     },
-    test_utils::{
-        MockAddTool, MockCompletionModel, MockContextProbeTool, MockSubtractTool, MockTurn,
-        SessionId,
-    },
+    test_utils::{MockAddTool, MockContextProbeTool, MockSubtractTool, MockTurn, SessionId},
     tool::ToolContext,
 };
+use rig_core::Model;
 use rig_core::error::ProviderError;
 use rig_core::message::{ToolChoice, UserContent};
 use schemars::JsonSchema;
@@ -30,10 +28,9 @@ use serde_json::json;
 /// streamed one, so the response's finish reason must reach the guard.
 #[tokio::test]
 async fn blocking_prompt_rejects_an_empty_truncated_turn() {
-    let agent = AgentBuilder::new(MockCompletionModel::from_turns([MockTurn::from_contents(
-        [],
-    )
-    .with_finish_reason(FinishReason::Length)]))
+    let agent = AgentBuilder::new(Model::from_turns([
+        MockTurn::from_contents([]).with_finish_reason(FinishReason::Length)
+    ]))
     .build();
 
     let err = agent
@@ -51,7 +48,7 @@ async fn blocking_prompt_rejects_an_empty_truncated_turn() {
 /// The blocking surface also rejects a reasoning-only truncated turn.
 #[tokio::test]
 async fn blocking_prompt_rejects_a_reasoning_only_truncated_turn() {
-    let agent = AgentBuilder::new(MockCompletionModel::from_turns([MockTurn::from_content(
+    let agent = AgentBuilder::new(Model::from_turns([MockTurn::from_content(
         AssistantContent::Reasoning(rig_core::message::Reasoning::new(
             "thinking, never answering",
         )),
@@ -387,7 +384,7 @@ async fn typed_prompt_response_preserves_completion_calls() {
     let turn = MockTurn::text(r#"{"value":"ok"}"#).with_usage(call_usage);
     let raw = turn.raw().expect("a scripted turn has a document");
     // The failed attempt finished no call, so it leaves no mark on the usage.
-    let model = MockCompletionModel::from_turns([MockTurn::error("down"), turn]);
+    let model = Model::from_turns([MockTurn::error("down"), turn]);
     let agent = AgentBuilder::new(model).build();
 
     let response = agent
@@ -423,7 +420,7 @@ struct Address {
 
 #[tokio::test]
 async fn typed_prompt_counts_deserialization_failures_but_not_unbilled_retries() {
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::text(r#"{"value":"invalid"}"#).with_usage(usage(1, 2)),
         MockTurn::error("down"),
         MockTurn::text(r#"{"value":"127.0.0.1"}"#).with_usage(usage(3, 4)),
@@ -443,7 +440,7 @@ async fn typed_prompt_counts_deserialization_failures_but_not_unbilled_retries()
 #[tokio::test]
 async fn typed_prompt_deserialization_error_keeps_the_model_output() {
     let output = r#"{"value": "not an address"}"#;
-    let model = MockCompletionModel::from_turns([MockTurn::text(output)]);
+    let model = Model::from_turns([MockTurn::text(output)]);
     let agent = AgentBuilder::new(model).build();
 
     let error = agent
@@ -515,7 +512,7 @@ fn history_contains_tool_call(history: &[Message], tool_name: &str) -> bool {
 
 #[tokio::test]
 async fn unknown_tool_call_fails_before_non_streaming_second_request() {
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::tool_call("tool_call_1", "default_api", json!({"x": 1, "y": 2})),
         MockTurn::text("should not be requested"),
     ]);
@@ -551,7 +548,7 @@ async fn unknown_tool_call_fails_before_non_streaming_second_request() {
 /// rounds; both must observe the same injected value, not just the first.
 #[tokio::test]
 async fn tool_context_persists_across_multiple_rounds() {
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::tool_call("c1", "context_probe", json!({})),
         MockTurn::tool_call("c2", "context_probe", json!({})),
         MockTurn::text("done"),
@@ -578,7 +575,7 @@ async fn tool_context_persists_across_multiple_rounds() {
 
 #[tokio::test]
 async fn disallowed_specific_tool_call_fails_before_non_streaming_second_request() {
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::tool_call("tool_call_1", "subtract", json!({"x": 3, "y": 1})),
         MockTurn::text("should not be requested"),
     ]);
@@ -620,7 +617,7 @@ async fn disallowed_specific_tool_call_fails_before_non_streaming_second_request
 
 #[tokio::test]
 async fn tool_choice_none_rejects_non_streaming_tool_call() {
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::tool_call("tool_call_1", "add", json!({"x": 1, "y": 2})),
         MockTurn::text("should not be requested"),
     ]);
@@ -656,7 +653,7 @@ async fn tool_choice_none_rejects_non_streaming_tool_call() {
 
 #[tokio::test]
 async fn typed_prompt_invalid_tool_call_hook_can_repair_tool_name() {
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::tool_call("tool_call_1", "default_api", json!({"x": 2, "y": 3})),
         MockTurn::text(r#"{"value":"repaired"}"#),
     ]);
@@ -679,7 +676,7 @@ async fn typed_prompt_invalid_tool_call_hook_can_repair_tool_name() {
 
 #[tokio::test]
 async fn typed_prompt_invalid_tool_call_hook_can_retry_and_parse_response() {
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::tool_call("tool_call_1", "default_api", json!({"x": 2, "y": 3})),
         MockTurn::text(r#"{"value":"retried"}"#),
     ]);
@@ -705,7 +702,7 @@ async fn typed_prompt_invalid_tool_call_hook_can_retry_and_parse_response() {
 
 #[tokio::test]
 async fn invalid_specific_tool_choice_fails_before_non_streaming_provider_request() {
-    let model = MockCompletionModel::text("should not be requested");
+    let model = Model::text("should not be requested");
     let recorded = model.clone();
     let agent = AgentBuilder::new(model)
         .tool(MockAddTool)
@@ -746,7 +743,7 @@ async fn prompt_request_stops_cleanly_on_empty_terminal_turn() {
     let second_turn = MockTurn::text("").with_usage(second_call_usage);
     let first_raw = first_turn.raw().expect("a scripted turn has a document");
     let second_raw = second_turn.raw().expect("a scripted turn has a document");
-    let model = MockCompletionModel::from_turns([first_turn, second_turn]);
+    let model = Model::from_turns([first_turn, second_turn]);
     let agent = AgentBuilder::new(model.clone()).tool(MockAddTool).build();
 
     let response = agent
@@ -852,10 +849,9 @@ fn completion_call_identity_round_trips() {
 /// success (an empty answer would pass for one).
 #[tokio::test]
 async fn a_failed_turn_without_an_answer_fails_the_run() {
-    let model = MockCompletionModel::from_turns([MockTurn::from_contents(Vec::new())
-        .with_finish_reason(rig_core::completion::FinishReason::Other(
-            "MALFORMED_FUNCTION_CALL".to_owned(),
-        ))]);
+    let model = Model::from_turns([MockTurn::from_contents(Vec::new()).with_finish_reason(
+        rig_core::completion::FinishReason::Other("MALFORMED_FUNCTION_CALL".to_owned()),
+    )]);
     let agent = AgentBuilder::new(model).build();
     let error = agent
         .prompt("hello")
@@ -887,7 +883,7 @@ fn replays_assistant_text(request: &CompletionRequest, text: &str) -> bool {
 /// run, naming the reason, as replay would leave the turn out.
 #[tokio::test]
 async fn an_answer_with_an_unknown_finish_reason_fails_the_run_by_default() {
-    let model = MockCompletionModel::from_turns([unknown_finish(MockTurn::text("answer"))]);
+    let model = Model::from_turns([unknown_finish(MockTurn::text("answer"))]);
     let agent = AgentBuilder::new(model).build();
     let error = agent
         .prompt("hello")
@@ -899,7 +895,7 @@ async fn an_answer_with_an_unknown_finish_reason_fails_the_run_by_default() {
 /// Accepted, the answer succeeds and the next run replays it.
 #[tokio::test]
 async fn an_accepted_unknown_finish_reason_answers_and_replays() {
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         unknown_finish(MockTurn::text("answer")),
         MockTurn::text("again"),
     ]);
@@ -928,7 +924,7 @@ async fn an_accepted_unknown_finish_reason_answers_and_replays() {
 /// A run can accept unknown reasons where its agent does not.
 #[tokio::test]
 async fn a_run_accepts_unknown_finish_reasons_on_its_own() {
-    let model = MockCompletionModel::from_turns([unknown_finish(MockTurn::text("answer"))]);
+    let model = Model::from_turns([unknown_finish(MockTurn::text("answer"))]);
     let agent = AgentBuilder::new(model).build();
     let answer = agent
         .prompt("hello")
@@ -944,7 +940,7 @@ async fn a_run_accepts_unknown_finish_reasons_on_its_own() {
 async fn a_sans_io_run_from_the_agent_spec_accepts_unknown_finish_reasons() {
     use crate::run::{AgentRun, AgentRunStep, ModelTurn, PreparedRequest, prepare_request};
 
-    let model = MockCompletionModel::from_turns([unknown_finish(MockTurn::text("answer"))]);
+    let model = Model::from_turns([unknown_finish(MockTurn::text("answer"))]);
     let agent = AgentBuilder::new(model.clone())
         .accept_unknown_finish_reasons(true)
         .build();
@@ -991,7 +987,7 @@ async fn a_sans_io_run_from_the_agent_spec_accepts_unknown_finish_reasons() {
 #[tokio::test]
 async fn calls_with_an_unknown_finish_reason_run_only_when_accepted() {
     for accept in [false, true] {
-        let model = MockCompletionModel::from_turns([
+        let model = Model::from_turns([
             unknown_finish(MockTurn::tool_call(
                 "call_1",
                 "add",
@@ -1068,7 +1064,7 @@ impl AgentHook for PatchChoiceThenSkip {
 /// (`tool_choice_none_rejects_non_streaming_tool_call`).
 #[tokio::test]
 async fn a_turn_patched_to_tool_choice_none_rejects_a_skip() -> anyhow::Result<()> {
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::tool_call("tool_call_1", "add", json!({"x": 1, "y": 2})),
         MockTurn::text("the skip was accepted"),
     ]);
@@ -1093,7 +1089,7 @@ async fn a_turn_patched_to_tool_choice_none_rejects_a_skip() -> anyhow::Result<(
 /// tools, so a Skip of an unknown call is valid and the run continues.
 #[tokio::test]
 async fn a_turn_patched_away_from_tool_choice_none_accepts_a_skip() -> anyhow::Result<()> {
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::tool_call("tool_call_1", "default_api", json!({"x": 1, "y": 2})),
         MockTurn::text("done"),
     ]);
@@ -1119,7 +1115,7 @@ async fn a_turn_patched_away_from_tool_choice_none_accepts_a_skip() -> anyhow::R
 /// not the run-level default it was patched from.
 #[tokio::test]
 async fn invalid_tool_call_context_reports_the_patched_tool_choice() -> anyhow::Result<()> {
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::tool_call("tool_call_1", "default_api", json!({"x": 1, "y": 2})),
         MockTurn::text("done"),
     ]);

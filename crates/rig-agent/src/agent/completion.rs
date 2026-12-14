@@ -10,8 +10,8 @@
 
 use super::hook::{HookStack, RequestPatch};
 use super::runner::AgentRunner;
-use super::typed::TypedRun;
-use crate::handlers::{Handlers, ModelHandle};
+use super::typed::TypedOutput;
+use crate::handlers::{Handle, Handlers};
 use crate::run::{AgentRun, spec::RunSpec};
 use crate::{
     completion::{CompletionRequest, Message, PromptError, ToolDefinition},
@@ -20,7 +20,7 @@ use crate::{
 };
 use rig_core::completion::ModelRef;
 use rig_core::effect::{HandlerDescriptor, HandlerKey, Key, RetrieveQuery};
-use rig_core::error::ProviderError;
+use rig_core::error::{ErrorReport, ProviderError};
 use rig_core::wasm_compat::WasmCompatSend;
 use std::sync::{
     Arc,
@@ -33,7 +33,7 @@ use super::UNKNOWN_AGENT_NAME;
 /// tool names advertised to the provider for this turn.
 pub(crate) struct PreparedCompletionRequest {
     /// The typed view the request is dispatched to.
-    pub(crate) model: ModelHandle,
+    pub(crate) model: Handle<CompletionRequest>,
     /// Exact implementations behind this turn's provider definitions.
     pub(crate) tool_snapshot: Arc<ToolCatalog>,
     /// The turn's tool policy, fed back to the run with the response.
@@ -57,7 +57,7 @@ pub(crate) fn retrieval_query(prompt: &Message, history: &[Arc<Message>]) -> Opt
 pub(crate) async fn build_prepared_completion_request(
     runner: &crate::agent::AgentRunner,
     ctx: &crate::agent::HookContext,
-    model: &ModelHandle,
+    model: &Handle<CompletionRequest>,
     prompt: Arc<Message>,
     chat_history: &[Arc<Message>],
     committed_output_tool: Option<&str>,
@@ -177,7 +177,7 @@ pub(crate) struct AgentConfig {
     /// as the values sharing it.
     pub(crate) anonymous_model: Option<Arc<AnonymousModel>>,
     /// Where runs load their conversation from and save it to.
-    pub(crate) memory: Option<super::memory::Memory>,
+    pub(crate) memory: Option<Arc<dyn super::memory::Persist>>,
     /// The log of [`memory`](Self::memory) runs use; the agent's name, or
     /// `agent`, when `None`.
     pub(crate) conversation: Option<String>,
@@ -211,7 +211,7 @@ impl Drop for AnonymousModel {
 /// Log a registration under a key this agent minted that the table refused:
 /// the key changed family.
 #[track_caller]
-pub(crate) fn register_generated(registered: Result<(), rig_core::error::ErrorReport>) {
+pub(crate) fn register_generated(registered: Result<(), ErrorReport>) {
     if let Err(report) = registered {
         let caller = std::panic::Location::caller();
         tracing::error!(%report, %caller, "a generated key changed family; the registration was refused");
@@ -254,7 +254,7 @@ impl AgentConfig {
     }
 
     /// Bind the default model's typed view.
-    pub(crate) fn model_handle(&self) -> Result<ModelHandle, rig_core::error::ErrorReport> {
+    pub(crate) fn model_handle(&self) -> Result<Handle<CompletionRequest>, ErrorReport> {
         self.handlers.bind(&self.model_key)
     }
 
@@ -280,7 +280,7 @@ impl AgentConfig {
     pub(crate) fn model_by_ref(
         &self,
         label: &ModelRef,
-    ) -> Result<ModelHandle, rig_core::error::ErrorReport> {
+    ) -> Result<Handle<CompletionRequest>, ErrorReport> {
         self.handlers.bind(&self.model_key_for(label.as_str()))
     }
 
@@ -586,11 +586,11 @@ impl Agent {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn prompt_typed<T>(&self, prompt: impl Into<Message>) -> TypedRun<T>
+    pub fn prompt_typed<T>(&self, prompt: impl Into<Message>) -> AgentRunner<TypedOutput<T>>
     where
         T: JsonSchema + DeserializeOwned + WasmCompatSend,
     {
-        TypedRun::native(self, prompt)
+        AgentRunner::native(self, prompt)
     }
 }
 

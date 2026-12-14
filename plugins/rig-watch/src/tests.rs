@@ -1,6 +1,7 @@
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::{
     MemoryStore, app_on, calls, connect, pass_wall_clock, reply, run_until, scratch_dir,
 };
@@ -129,7 +130,10 @@ fn a_call_with_a_watch_that_cannot_be_taken_changes_nothing_and_done_ends_it() {
 
 /// The kernel and the plugin on `store`, after the first frame restored the
 /// session, with its one agent answered by `model`.
-fn start(store: &MemoryStore, model: &MockCompletionModel) -> (App, Receiver<()>, Entity) {
+fn start(
+    store: &MemoryStore,
+    model: &Model<MockScript, MockRuntime>,
+) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(store);
     app.add_plugins((AgentPlugin, SessionLogPlugin, WatchPlugin));
     app.finish();
@@ -150,7 +154,7 @@ fn settle(
     app: &mut App,
     wakes: &Receiver<()>,
     agent: Entity,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     requests: usize,
 ) {
     run_until(app, wakes, |world| {
@@ -173,7 +177,7 @@ fn an_idle_agent_is_woken_by_the_file_it_watches_also_after_a_restart() {
     let report = report.to_string_lossy();
     let store = MemoryStore::default();
     let arming = json!({ "add": [{ "label": "report", "kind": "exists", "path": &*report }] });
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("call-1", NAME, arming),
         reply("Armed."),
         reply("Seen."),

@@ -10,14 +10,14 @@ fn root() -> PathBuf {
 }
 
 /// The plan for `paths` over this checkout.
-fn planned(paths: &[&str]) -> Plan {
+fn planned(paths: &[&str]) -> BTreeMap<String, Scope> {
     planned_with(paths, |_| Err(invalid("unexpected comparison"))).0
 }
 
 fn planned_with(
     paths: &[&str],
-    read_pair: impl Fn(&str) -> Result<(String, String)>,
-) -> (Plan, Vec<String>) {
+    read_pair: impl Fn(&str) -> Result<(String, String), Error>,
+) -> (BTreeMap<String, Scope>, Vec<String>) {
     let (graph, files) = checkout();
     let paths = paths.iter().map(|p| (*p).to_owned()).collect();
     plan(&root(), graph, &checks::all(), files, &paths, read_pair).unwrap()
@@ -46,7 +46,7 @@ fn checkout() -> &'static (Graph, Vec<String>) {
     })
 }
 
-fn packages<'a>(plan: &'a Plan, id: &str) -> &'a BTreeMap<String, Features> {
+fn packages<'a>(plan: &'a BTreeMap<String, Scope>, id: &str) -> &'a BTreeMap<String, Features> {
     match plan.get(id) {
         Some(Scope::Packages(packages)) => packages,
         other => panic!("{id}: {other:?}"),
@@ -264,7 +264,7 @@ fn a_file_library_code_compiles_in_changes_that_package_and_its_dependents() {
     assert!(!tests.contains_key("rig-test-support"), "{tests:?}");
 }
 
-fn lock_plan(lockfiles: Result<(String, String)>) -> (Plan, Vec<String>) {
+fn lock_plan(lockfiles: Result<(String, String), Error>) -> (BTreeMap<String, Scope>, Vec<String>) {
     let root = Path::new("/repo");
     let graph = Graph::from_metadata(&serde_json::json!({"packages": [
         {"name": "member", "manifest_path": "/repo/member/Cargo.toml"},
@@ -396,7 +396,7 @@ fn an_unusable_lockfile_comparison_runs_every_check_in_full() {
     }
 }
 
-fn root_manifest(base: &str, current: &str) -> (Plan, Vec<String>) {
+fn root_manifest(base: &str, current: &str) -> (BTreeMap<String, Scope>, Vec<String>) {
     planned_with(&["Cargo.toml"], |_| {
         Ok((base.to_owned(), current.to_owned()))
     })

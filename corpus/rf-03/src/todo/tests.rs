@@ -1,7 +1,8 @@
 use std::sync::mpsc::Receiver;
 
 use rig_basics::sessions::SessionsPlugin;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::MockStreamEvent;
 use rig_harness::harness_protocol::{Home, SessionId};
 use rig_harness::rig_ecs::spawn::spawn;
 use rig_harness_test_support::{
@@ -71,7 +72,7 @@ fn the_checklist_and_goal_survive_a_restart_and_a_crash_and_are_read_without_an_
     let home = scratch_home("rf-03-restart");
     let id = SessionId::generate();
     let (mut app, wakes, agent) = resumed(&home, &id);
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         adds(&[("1", "parse"), ("2", "check"), ("3", "emit")]),
         calls("4", TODO_TOOL, json!({ "action": "done", "id": 1 })),
         reply("Parsing is done."),
@@ -164,7 +165,7 @@ fn a_call_a_restart_cut_short_is_not_applied_again() {
     let (mut app, wakes) = app_on(&store);
     app.add_systems(AgentPass, hold_todo_outcomes.in_set(Stage::Review));
     let (mut app, agent) = start(app);
-    let model = MockCompletionModel::from_stream_turns([adds(&[("1", "parse")])]);
+    let model = Model::from_stream_turns([adds(&[("1", "parse")])]);
     let found = agent.zip(connect(&model));
     assert!(found.is_some(), "an agent and the catalog's model");
     let Some((agent, connection)) = found else {

@@ -64,7 +64,10 @@ fn every_encode_error_constructor_classifies_as_request_building() {
         .uri("http://bad host")
         .body(())
         .expect_err("bad uri");
-    let boxed: BoxError = Box::new(std::io::Error::other("io"));
+    #[cfg(not(target_family = "wasm"))]
+    let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::other("io"));
+    #[cfg(target_family = "wasm")]
+    let boxed: Box<dyn std::error::Error> = Box::new(std::io::Error::other("io"));
     let cases: Vec<(&str, EncodeError)> = vec![
         ("request", EncodeError::request("no endpoint")),
         ("from json", json.into()),

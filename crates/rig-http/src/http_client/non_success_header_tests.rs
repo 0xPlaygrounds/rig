@@ -21,11 +21,11 @@ fn non_success_headers_absent_when_not_captured() {
     assert!(error.non_success_headers().is_some_and(HeaderMap::is_empty));
 }
 
-fn body(chunks: Vec<Result<Bytes>>) -> BoxedStream {
+fn body(chunks: Vec<Result<Bytes, Error>>) -> WasmBoxedStream<'static, Result<Bytes, Error>> {
     Box::pin(futures::stream::iter(chunks))
 }
 
-fn error_of(chunks: Vec<Result<Bytes>>) -> Error {
+fn error_of(chunks: Vec<Result<Bytes, Error>>) -> Error {
     let mut headers = HeaderMap::new();
     headers.insert("request-id", HeaderValue::from_static("bounded"));
     futures::executor::block_on(into_status_error(

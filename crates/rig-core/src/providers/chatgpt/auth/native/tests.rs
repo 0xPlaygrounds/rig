@@ -3,11 +3,11 @@ use super::{
     extract_expiration_timestamp, format_refresh_error, poll_device_authorization,
     should_reauthenticate_after_refresh,
 };
-use crate::error::BoxError;
+use crate::http_client::Error;
 use crate::providers::auth::{AuthError, DeviceCodeHandler, MemoryTokenStore, TokenStore};
 use crate::providers::chatgpt::auth::{AuthSource, Authenticator, STORE_KEY};
 use crate::test_utils::{MockHttpResponse, RecordingHttpClient, SequencedHttpClient};
-use crate::wasm_compat::WasmBoxedFuture;
+use crate::wasm_compat::{WasmBoxedFuture, WasmBoxedStream};
 use http::StatusCode;
 use std::sync::Arc;
 
@@ -190,7 +190,10 @@ async fn refresh_keeps_rotated_tokens_in_the_store() -> anyhow::Result<()> {
 struct Turns(std::sync::Mutex<std::collections::VecDeque<Option<String>>>);
 
 impl TokenStore for Turns {
-    fn load<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, BoxError>> {
+    fn load<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> WasmBoxedFuture<'a, Result<Option<String>, Box<dyn std::error::Error + Send + Sync>>> {
         let next = self
             .0
             .lock()
@@ -200,11 +203,18 @@ impl TokenStore for Turns {
         Box::pin(async move { Ok(next) })
     }
 
-    fn save<'a>(&'a self, _: &'a str, _: &'a str) -> WasmBoxedFuture<'a, Result<(), BoxError>> {
+    fn save<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+    ) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
         Box::pin(async { Err("the vault is read-only".into()) })
     }
 
-    fn delete<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<(), BoxError>> {
+    fn delete<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -315,15 +325,25 @@ async fn a_sign_in_the_store_cannot_keep_fails() {
 struct LockedVault;
 
 impl TokenStore for LockedVault {
-    fn load<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, BoxError>> {
+    fn load<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> WasmBoxedFuture<'a, Result<Option<String>, Box<dyn std::error::Error + Send + Sync>>> {
         Box::pin(async { Err("the vault is locked".into()) })
     }
 
-    fn save<'a>(&'a self, _: &'a str, _: &'a str) -> WasmBoxedFuture<'a, Result<(), BoxError>> {
+    fn save<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+    ) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
         Box::pin(async { Err("the vault is locked".into()) })
     }
 
-    fn delete<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<(), BoxError>> {
+    fn delete<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
         Box::pin(async { Err("the vault is locked".into()) })
     }
 }
@@ -641,11 +661,15 @@ impl crate::http_client::HttpClientExt for OkWithStatus {
         &self,
         _req: http::Request<crate::http_client::RequestBody>,
     ) -> impl Future<
-        Output = crate::http_client::Result<http::Response<crate::http_client::BoxedStream>>,
+        Output = Result<
+            http::Response<WasmBoxedStream<'static, Result<bytes::Bytes, Error>>>,
+            Error,
+        >,
     > + crate::wasm_compat::WasmCompatSend
     + 'static {
         let body = bytes::Bytes::from_static(self.1.as_bytes());
-        let body: crate::http_client::BoxedStream = Box::pin(futures::stream::iter([Ok(body)]));
+        let body: WasmBoxedStream<'static, Result<bytes::Bytes, Error>> =
+            Box::pin(futures::stream::iter([Ok(body)]));
         std::future::ready(
             http::Response::builder()
                 .status(self.0)

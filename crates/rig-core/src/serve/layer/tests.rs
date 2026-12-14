@@ -75,15 +75,12 @@ impl Serve for Streamer {
     }
 }
 
-type Before = Box<dyn Fn(&EffectKind) -> BeforeServe + Send + Sync>;
-type After = Box<dyn Fn(&Result<Answered, ErrorReport>) -> AfterServe + Send + Sync>;
-
 /// Records what it saw, in order, and decides as configured.
 struct Policy {
     name: &'static str,
     seen: Arc<Mutex<Vec<String>>>,
-    before: Before,
-    after: After,
+    before: Box<dyn Fn(&EffectKind) -> BeforeServe + Send + Sync>,
+    after: Box<dyn Fn(&Result<Answered, ErrorReport>) -> AfterServe + Send + Sync>,
 }
 
 impl Policy {

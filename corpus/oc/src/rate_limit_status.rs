@@ -20,10 +20,10 @@ use rig_harness::rig_core::catalog::Connector;
 use rig_harness::rig_core::effect::EffectId;
 use rig_harness::rig_core::error::{self, RateLimits};
 use rig_harness::rig_core::http_client::{
-    self, BoxedStream, DynHttpClient, HeaderMap, HttpClientExt, Request, RequestBody, Response,
+    self, DynHttpClient, Error, HeaderMap, HttpClientExt, Request, RequestBody, Response,
 };
 use rig_harness::rig_core::serve::Serving;
-use rig_harness::rig_core::wasm_compat::WasmCompatSend;
+use rig_harness::rig_core::wasm_compat::{WasmBoxedStream, WasmCompatSend};
 
 // The test drives the status item, which only the terminal view has.
 #[cfg(all(test, feature = "tui"))]
@@ -234,7 +234,7 @@ impl Observing {
     async fn observe(
         self,
         request: Request<RequestBody>,
-    ) -> http_client::Result<Response<BoxedStream>> {
+    ) -> Result<Response<WasmBoxedStream<'static, Result<http_client::Bytes, Error>>>, Error> {
         let effect = request.extensions().get::<Serving>().map(|s| s.effect);
         let key = key_of(request.headers());
         let reply = self.inner.send(request).await;
@@ -251,8 +251,13 @@ impl HttpClientExt for Observing {
     fn send(
         &self,
         request: Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = Result<
+            Response<WasmBoxedStream<'static, Result<http_client::Bytes, Error>>>,
+            Error,
+        >,
+    > + WasmCompatSend
+    + 'static {
         self.clone().observe(request)
     }
 }

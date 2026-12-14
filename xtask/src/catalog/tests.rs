@@ -76,7 +76,7 @@ fn models_dev() -> serde_json::Value {
 fn sync_keeps_rigs_providers_and_every_field_of_their_rows() {
     let rows = generate(&models_dev(), &json!({})).expect("generates");
     assert_eq!(
-        rows.keys().collect::<Vec<_>>(),
+        rows.vendors.keys().collect::<Vec<_>>(),
         [
             "anthropic",
             "aws_bedrock",
@@ -91,7 +91,7 @@ fn sync_keeps_rigs_providers_and_every_field_of_their_rows() {
     if let Some(row) = row.as_object_mut() {
         row.retain(|candidate, _| candidate != "id");
     }
-    let claude = serde_json::Value::Object(rows["anthropic"]["claude-x-1"].clone());
+    let claude = serde_json::Value::Object(rows.vendors["anthropic"]["claude-x-1"].clone());
     assert_eq!(
         claude, row,
         "every field but the id, which is the row's key"
@@ -117,7 +117,7 @@ fn a_row_reached_through_an_api_rig_serves_elsewhere_is_left_out() {
     }}});
     let rows = generate(&models_dev, &json!({})).expect("generates");
     assert_eq!(
-        rows["opencode"].keys().collect::<Vec<_>>(),
+        rows.vendors["opencode"].keys().collect::<Vec<_>>(),
         ["claude-x", "glm-x"]
     );
 }
@@ -135,13 +135,13 @@ fn a_reviewed_row_merges_over_models_dev_and_drops_its_review_keys() {
         }}
     });
     let rows = generate(&models_dev(), &review).expect("generates");
-    let claude = &rows["anthropic"]["claude-x-1"];
+    let claude = &rows.vendors["anthropic"]["claude-x-1"];
     assert_eq!(
         claude["limit"],
         json!({"context": 200000, "input": 180000, "output": 128000})
     );
     assert_eq!(claude.get("source"), None);
-    let copy = &rows["anthropic"]["claude-x-0"];
+    let copy = &rows.vendors["anthropic"]["claude-x-0"];
     assert_eq!(copy["name"], "Claude X 0");
     assert_eq!(
         copy["limit"], claude["limit"],
@@ -156,9 +156,9 @@ fn rows_whose_canonical_id_is_an_anthropic_model_take_its_facts() {
         "vertexai": {"models": {"claude-x-1@default": {"rig": {"binds_context": false}}}}
     });
     let rows = generate(&models_dev(), &review).expect("generates");
-    let claude = &rows["anthropic"]["claude-x-1"];
+    let claude = &rows.vendors["anthropic"]["claude-x-1"];
 
-    let bedrock = &rows["aws_bedrock"]["us.anthropic.claude-x-1-v1:0"];
+    let bedrock = &rows.vendors["aws_bedrock"]["us.anthropic.claude-x-1-v1:0"];
     assert_eq!(
         bedrock["canonical_model_id"], "anthropic/claude-x-1-20260101",
         "the canonical id is kept"
@@ -169,7 +169,7 @@ fn rows_whose_canonical_id_is_an_anthropic_model_take_its_facts() {
     );
     assert_eq!(facts(bedrock), facts(claude));
 
-    let openrouter = &rows["openrouter"]["anthropic/claude-x.1"];
+    let openrouter = &rows.vendors["openrouter"]["anthropic/claude-x.1"];
     assert_eq!(facts(openrouter), facts(claude));
     assert_eq!(
         openrouter["reasoning_options"],
@@ -181,7 +181,7 @@ fn rows_whose_canonical_id_is_an_anthropic_model_take_its_facts() {
         "OpenRouter keeps its own reasoning options, as it translates them"
     );
 
-    let vertex = &rows["vertexai"]["claude-x-1@default"];
+    let vertex = &rows.vendors["vertexai"]["claude-x-1@default"];
     assert_eq!(vertex["reasoning_options"], claude["reasoning_options"]);
     assert_eq!(
         facts(vertex),
@@ -194,7 +194,7 @@ fn rows_whose_canonical_id_is_an_anthropic_model_take_its_facts() {
         ("aws_bedrock", "amazon.nova-pro-v1:0"),
         ("copilot", "claude-x.1"),
     ] {
-        assert_eq!(rows[vendor][id].get("rig"), None, "{vendor}/{id}");
+        assert_eq!(rows.vendors[vendor][id].get("rig"), None, "{vendor}/{id}");
     }
 }
 
@@ -249,7 +249,7 @@ fn a_reviewed_reasoning_control_reaches_the_row() {
         }}}
     });
     let rows = generate(&models_dev(), &review).expect("generates");
-    let claude = &rows["anthropic"]["claude-x-1"];
+    let claude = &rows.vendors["anthropic"]["claude-x-1"];
     assert_eq!(claude["reasoning_options"], json!([]));
     assert_eq!(facts(claude), json!({"reasoning_control": "none"}));
 }
@@ -261,7 +261,7 @@ fn a_reviewed_format_reaches_the_row() {
     });
     let rows = generate(&models_dev(), &review).expect("generates");
     assert_eq!(
-        rows["anthropic"]["claude-x-1"]["rig"],
+        rows.vendors["anthropic"]["claude-x-1"]["rig"],
         json!({"format": "anthropic"})
     );
 }
@@ -269,7 +269,7 @@ fn a_reviewed_format_reaches_the_row() {
 #[test]
 fn a_gateway_that_translates_reasoning_takes_every_effort_and_a_budget() {
     let rows = generate(&models_dev(), &json!({})).expect("generates");
-    let openrouter = &rows["openrouter"];
+    let openrouter = &rows.vendors["openrouter"];
     assert_eq!(
         openrouter["openai/gpt-x"]["reasoning_options"],
         json!([{"type": "effort", "values": ["minimal", "low", "medium", "high", "xhigh", "max"]}]),
@@ -305,11 +305,11 @@ fn rows_whose_canonical_id_is_an_openai_model_take_its_sampling_rule() {
     });
     let rows = generate(&models_dev(), &review).expect("generates");
     assert_eq!(
-        rows["copilot"]["gpt-x"]["rig"],
+        rows.vendors["copilot"]["gpt-x"]["rig"],
         json!({"sampling": "reasoning_off", "reasoning_default": "medium"})
     );
     assert_eq!(
-        rows["azure.openai"]["gpt-x"]["rig"],
+        rows.vendors["azure.openai"]["gpt-x"]["rig"],
         json!({"cache": ["short"], "sampling": "reasoning_off", "reasoning_default": "medium"}),
         "the row's own facts stay, and only the sampling rule joins them"
     );
@@ -327,7 +327,7 @@ fn a_mirror_vendor_lists_every_reviewed_row_of_its_origin() {
         "gemini-grpc": {"models": {"gemini-x": {"limit": {"output": 64}}}}
     });
     let rows = generate(&models_dev, &review).expect("generates");
-    let mirrored = &rows["gemini-grpc"]["gemini-x"];
+    let mirrored = &rows.vendors["gemini-grpc"]["gemini-x"];
     assert_eq!(mirrored["cost"], json!({"input": 1, "output": 2}));
     assert_eq!(facts(mirrored), json!({"reasoning_default": "high"}));
     assert_eq!(
@@ -355,7 +355,7 @@ fn the_keys_the_review_and_joins_set_are_pinned() {
     });
     let rows = generate(&models_dev(), &review).expect("generates");
     let pinned = |vendor: &str, id: &str| {
-        rows[vendor][id]
+        rows.vendors[vendor][id]
             .get("rig")
             .and_then(|facts| facts.get("pinned"))
             .cloned()
@@ -402,7 +402,7 @@ fn the_keys_the_review_and_joins_set_are_pinned() {
     ] {
         assert_eq!(pinned(vendor, id), None, "{vendor}/{id}");
     }
-    assert_eq!(rows["copilot"]["claude-x.1"].get("rig"), None);
+    assert_eq!(rows.vendors["copilot"]["claude-x.1"].get("rig"), None);
 
     let mut again = rows.clone();
     pin(&mut again, &read_rows(&review).expect("rows"));
@@ -441,7 +441,10 @@ fn a_review_of_a_model_models_dev_dropped_needs_its_facts() {
     assert!(error.contains("claude-gone"), "{error}");
     let review = json!({"anthropic": {"models": {"claude-gone": {"name": "Claude Gone"}}}});
     let rows = generate(&models_dev(), &review).expect("generates");
-    assert_eq!(rows["anthropic"]["claude-gone"]["name"], "Claude Gone");
+    assert_eq!(
+        rows.vendors["anthropic"]["claude-gone"]["name"],
+        "Claude Gone"
+    );
 }
 
 /// A models.dev-shaped document holding the one row `id` of `provider`.
@@ -1146,7 +1149,7 @@ fn a_new_or_changed_review_row_needs_a_source() {
     };
     let unsourced = format!(
         "# rows without a source\n{} venice/old\n",
-        guard::fingerprint(&review(json!({}))["venice"]["old"])
+        guard::fingerprint(&review(json!({})).vendors["venice"]["old"])
     );
     for (extra, refused) in [
         (json!({}), None),
@@ -1292,7 +1295,7 @@ fn the_reading_is_rig_cores() {
         let mut read = 0;
         for spec in catalog.iter() {
             let (vendor, id) = (spec.provider.vendor(), &spec.id);
-            let row = rows.get(vendor).and_then(|models| models.get(id));
+            let row = rows.row(vendor, id);
             let guard = row.map(guard::reading);
             let rig_core = rig_core_reading(spec);
             if guard.is_none() || guard != rig_core {
@@ -1305,7 +1308,10 @@ fn the_reading_is_rig_cores() {
         assert_eq!(differ, Vec::<String>::new());
         assert_eq!(
             read,
-            rows.values().map(|models| models.len()).sum::<usize>()
+            rows.vendors
+                .values()
+                .map(|models| models.len())
+                .sum::<usize>()
         );
     }
 }

@@ -133,7 +133,12 @@ impl fmt::Debug for Watch {
 /// compare by it, so a file is changed when they see it changed: also one
 /// moved in for another of the same name, or edited while the system's
 /// events about it went unheard.
-type Mark = (u64, Option<SystemTime>, Option<ContentHash>);
+#[derive(PartialEq, Eq)]
+struct Mark {
+    size: u64,
+    modified: Option<SystemTime>,
+    hash: Option<ContentHash>,
+}
 
 /// What one listing found under the paths it was asked about: each file
 /// with its [`Mark`], and the paths it could not look into.
@@ -189,7 +194,11 @@ fn mark<W: Workspace + ?Sized>(workspace: &W, path: &Path) -> io::Result<Option<
                 Some(_) => None,
                 None => Some(content_hash(&workspace.read(path, MAX_FILE_BYTES)?.bytes)),
             };
-            Ok(Some((size, modified, hash)))
+            Ok(Some(Mark {
+                size,
+                modified,
+                hash,
+            }))
         }
         Stat::Dir | Stat::Other | Stat::Missing => Ok(None),
     }
@@ -449,10 +458,15 @@ fn notified_every(root: &Path, rec: bool, listing: Listing, every: Duration) -> 
 /// Which directory a path is: where the system tells it, its device,
 /// inode and birth time, so one put in its place is another even when it
 /// reuses the inode.
-#[cfg(unix)]
-type Identity = (u64, u64, Option<std::time::SystemTime>);
-#[cfg(not(unix))]
-type Identity = ();
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Identity {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(unix)]
+    created: Option<SystemTime>,
+}
 
 /// The [`Identity`] of what is at `path`; none when nothing is.
 fn identity(path: &Path) -> io::Result<Option<Identity>> {
@@ -465,11 +479,17 @@ fn identity(path: &Path) -> io::Result<Option<Identity>> {
 #[cfg(unix)]
 fn identity_of(meta: &fs::Metadata) -> Identity {
     use std::os::unix::fs::MetadataExt as _;
-    (meta.dev(), meta.ino(), meta.created().ok())
+    Identity {
+        device: meta.dev(),
+        inode: meta.ino(),
+        created: meta.created().ok(),
+    }
 }
 
 #[cfg(not(unix))]
-fn identity_of(_: &fs::Metadata) -> Identity {}
+fn identity_of(_: &fs::Metadata) -> Identity {
+    Identity {}
+}
 
 /// The system's watch of a directory, which watches that directory and not
 /// its path: one moved or made in its place is unheard until armed again.

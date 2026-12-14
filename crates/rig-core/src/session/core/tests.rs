@@ -84,7 +84,12 @@ impl Machine for Plan {
     type Command = Do;
     type Event = ();
 
-    fn step(&mut self, now: Duration, input: Input<Do, Wire2>, out: &mut Tx<Wire2, ()>) -> Turn {
+    fn step(
+        &mut self,
+        now: Duration,
+        input: Input<Do, Wire2>,
+        out: &mut Tx<Wire2, ()>,
+    ) -> Result<ControlFlow<()>, ProviderError> {
         let (saw, todo) = match input {
             Input::Opened(_) => (Saw::Opened, None),
             Input::Frame(_, frame) => (Saw::Frame(frame), None),
@@ -256,7 +261,7 @@ struct Sess {
     machine: Plan,
     tx: Tx<Wire2, ()>,
     phase: Phase<Fake>,
-    timer: Timer<Fake>,
+    timer: Option<(At, At)>,
     ticks: Ticks,
 }
 
@@ -284,7 +289,7 @@ impl Sess {
 }
 
 enum Out {
-    Turn(Poll<Turn>),
+    Turn(Poll<Result<ControlFlow<()>, ProviderError>>),
     Closed(Poll<Result<Settled, ProviderError>>),
 }
 
@@ -292,7 +297,7 @@ enum Out {
 const CAP: usize = 2_000;
 
 /// Perform what the core says on the fake edge, as the real driver does on a real one.
-fn drive(s: &mut Sess, w: &mut World, mut resume: Resume<Plan, Fake>) -> Out {
+fn drive(s: &mut Sess, w: &mut World, mut resume: Resume<Wire2, Fake>) -> Out {
     for _ in 0..CAP {
         let now = at(w.now);
         let bound = s.tx.close.bound(s.tx.lanes.limits.stuck);
@@ -409,7 +414,7 @@ fn drive(s: &mut Sess, w: &mut World, mut resume: Resume<Plan, Fake>) -> Out {
     Out::Turn(Poll::Pending)
 }
 
-fn turn(s: &mut Sess, w: &mut World) -> Poll<Turn> {
+fn turn(s: &mut Sess, w: &mut World) -> Poll<Result<ControlFlow<()>, ProviderError>> {
     match drive(s, w, Resume::Turn) {
         Out::Turn(turn) => turn,
         Out::Closed(ended) => ended.map_ok(|_| ControlFlow::Break(())),
@@ -445,10 +450,14 @@ fn open(wire: Wire<Fake>, stuck: Option<u64>, budget: usize) -> (Sess, World) {
     (session, world)
 }
 
-const CONTINUE: Poll<Turn> = Poll::Ready(Ok(ControlFlow::Continue(())));
-const BROKE: Poll<Turn> = Poll::Ready(Ok(ControlFlow::Break(())));
+const CONTINUE: Poll<Result<ControlFlow<()>, ProviderError>> =
+    Poll::Ready(Ok(ControlFlow::Continue(())));
+const BROKE: Poll<Result<ControlFlow<()>, ProviderError>> = Poll::Ready(Ok(ControlFlow::Break(())));
 
-fn is(turn: &Poll<Turn>, want: &Poll<Turn>) -> bool {
+fn is(
+    turn: &Poll<Result<ControlFlow<()>, ProviderError>>,
+    want: &Poll<Result<ControlFlow<()>, ProviderError>>,
+) -> bool {
     match (turn, want) {
         (Poll::Pending, Poll::Pending) => true,
         (Poll::Ready(Ok(flow)), Poll::Ready(Ok(want))) => flow == want,
@@ -456,7 +465,7 @@ fn is(turn: &Poll<Turn>, want: &Poll<Turn>) -> bool {
     }
 }
 
-fn timed_out(turn: &Poll<Turn>) -> bool {
+fn timed_out(turn: &Poll<Result<ControlFlow<()>, ProviderError>>) -> bool {
     matches!(
         turn,
         Poll::Ready(Err(ProviderError::Link(LinkError::CloseTimedOut(_))))
@@ -1182,15 +1191,14 @@ fn a_session_is_no_larger_and_a_decision_is_small() {
             _: Duration,
             _: Input<Self::Command, Self::Link>,
             _: &mut Tx<Self::Link, ()>,
-        ) -> Turn {
+        ) -> Result<ControlFlow<()>, ProviderError> {
             Ok(ControlFlow::Continue(()))
         }
     }
-    type Real = crate::session::Real<Big>;
     let session = std::mem::size_of::<crate::session::LinkSession<Big>>();
     let tx = std::mem::size_of::<Tx<Downlink<serde_json::Value>, ()>>();
-    let act = std::mem::size_of::<Act<'_, Big, Real>>();
-    let resume = std::mem::size_of::<Resume<Big, Real>>();
+    let act = std::mem::size_of::<Act<'_, <Big as Machine>::Link, crate::session::Real<Big>>>();
+    let resume = std::mem::size_of::<Resume<<Big as Machine>::Link, crate::session::Real<Big>>>();
     println!("SIZE session {session} tx {tx} act {act} resume {resume}");
     // Before the core a plain reply's session was 736 bytes.
     assert!(session <= 736, "session {session}, tx {tx}");

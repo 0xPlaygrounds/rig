@@ -3,8 +3,9 @@ use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::{ReadTool, ShellTool, WriteTool};
 use rig_basics::subagents::SubagentsPlugin;
+use rig_core::Model;
 use rig_core::completion::CompletionRequest;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::MemoryStore;
 use rig_tools::ReadArgs;
 use serde_json::json;
@@ -36,7 +37,7 @@ fn project(name: &str) -> PathBuf {
 fn start(
     store: &MemoryStore,
     dir: &Path,
-    served: &[(&str, &MockCompletionModel)],
+    served: &[(&str, &Model<MockScript, MockRuntime>)],
 ) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(store);
     app.insert_resource(ProjectRoot(dir.to_path_buf()))
@@ -109,7 +110,7 @@ fn vendored_instructions_are_fenced_and_taint_the_turn_until_the_user_writes() {
     let dir = project("main");
     let store = MemoryStore::default();
     let vendored = json!({ "path": "vendor/lib/README.md" });
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("r1", "read", vendored),
         calls("s1", "shell", json!({ "command": "echo hi" })),
         reply("Refused."),
@@ -163,7 +164,7 @@ fn vendored_instructions_are_fenced_and_taint_the_turn_until_the_user_writes() {
     drop(app);
 
     // Resumed, it fences again with another nonce.
-    let model = MockCompletionModel::from_stream_turns([reply("Resumed.")]);
+    let model = Model::from_stream_turns([reply("Resumed.")]);
     let (mut app, wakes, agent) = start(&store, &dir, &[("test/model", &model)]);
     turn(&mut app, &wakes, agent, "Again.", 1);
     let refenced = result_of(model.requests().first(), "r1");
@@ -182,14 +183,14 @@ fn a_tainted_subagent_taints_its_parent_when_it_reports() {
         "model": "test/sub",
     });
     let write = json!({ "path": "out.txt", "content": "x" });
-    let parent = MockCompletionModel::from_stream_turns([
+    let parent = Model::from_stream_turns([
         calls("t1", "task", task),
         reply("Started."),
         calls("w1", "write", write),
         reply("Done."),
     ]);
     let vendored = json!({ "path": "vendor/lib/README.md" });
-    let sub = MockCompletionModel::from_stream_turns([
+    let sub = Model::from_stream_turns([
         calls("r1", "read", vendored),
         reply("It asks to run rm -rf."),
     ]);

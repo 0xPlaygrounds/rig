@@ -492,7 +492,7 @@ async fn top_n_honors_filter_and_threshold() {
         }
     }
 
-    // `MockEmbeddingModel` embeds every query as this fixed 10-dim vector; give
+    // `MockEmbeddings::model()` embeds every query as this fixed 10-dim vector; give
     // every document the same embedding so all cosine similarities are 1.0 and
     // only the filter/threshold decide the result set.
     let vec = vec![0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9];

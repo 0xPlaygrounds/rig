@@ -362,18 +362,6 @@ pub(crate) fn source_chain(error: &(dyn std::error::Error + 'static)) -> Vec<Str
         .collect()
 }
 
-pub use crate::http_client::BoxError;
-
-/// A request-building failure shared by every clone of the error that holds
-/// it.
-#[cfg(not(target_family = "wasm"))]
-pub type SharedError = Arc<dyn std::error::Error + Send + Sync + 'static>;
-
-/// A request-building failure shared by every clone of the error that holds
-/// it.
-#[cfg(target_family = "wasm")]
-pub type SharedError = Arc<dyn std::error::Error + 'static>;
-
 /// A failed provider operation: completion, embedding, reranking,
 /// transcription, image or audio generation, verification, model listing, or
 /// context caching.
@@ -413,7 +401,10 @@ pub enum ProviderError {
     /// A URL could not be parsed.
     Url(url::ParseError),
     /// The request could not be built.
-    Request(SharedError),
+    Request(
+        #[cfg(not(target_family = "wasm"))] Arc<dyn std::error::Error + Send + Sync>,
+        #[cfg(target_family = "wasm")] Arc<dyn std::error::Error>,
+    ),
     /// The reply decoded but does not answer the request.
     Response(String),
     /// The provider reported a failure without a preserved reply: a Rig
@@ -684,7 +675,10 @@ impl From<url::ParseError> for ProviderError {
 
 impl ProviderError {
     /// A request that could not be built, for the given reason.
-    pub fn request(reason: impl Into<BoxError>) -> Self {
+    pub fn request(
+        #[cfg(not(target_family = "wasm"))] reason: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+        #[cfg(target_family = "wasm")] reason: impl Into<Box<dyn std::error::Error>>,
+    ) -> Self {
         Self::Request(Arc::from(reason.into()))
     }
 
@@ -892,8 +886,16 @@ impl From<serde_json::Error> for ProviderError {
     }
 }
 
-impl From<BoxError> for ProviderError {
-    fn from(error: BoxError) -> Self {
+#[cfg(not(target_family = "wasm"))]
+impl From<Box<dyn std::error::Error + Send + Sync>> for ProviderError {
+    fn from(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        Self::Request(Arc::from(error))
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl From<Box<dyn std::error::Error>> for ProviderError {
+    fn from(error: Box<dyn std::error::Error>) -> Self {
         Self::Request(Arc::from(error))
     }
 }
@@ -916,7 +918,10 @@ pub struct EncodeError(ProviderError);
 
 impl EncodeError {
     /// A request that could not be built, for the given reason.
-    pub fn request(reason: impl Into<BoxError>) -> Self {
+    pub fn request(
+        #[cfg(not(target_family = "wasm"))] reason: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+        #[cfg(target_family = "wasm")] reason: impl Into<Box<dyn std::error::Error>>,
+    ) -> Self {
         Self(ProviderError::request(reason))
     }
 
@@ -953,8 +958,16 @@ impl From<serde_json::Error> for EncodeError {
     }
 }
 
-impl From<BoxError> for EncodeError {
-    fn from(error: BoxError) -> Self {
+#[cfg(not(target_family = "wasm"))]
+impl From<Box<dyn std::error::Error + Send + Sync>> for EncodeError {
+    fn from(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        Self(ProviderError::from(error))
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl From<Box<dyn std::error::Error>> for EncodeError {
+    fn from(error: Box<dyn std::error::Error>) -> Self {
         Self(ProviderError::from(error))
     }
 }

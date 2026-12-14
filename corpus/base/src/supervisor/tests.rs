@@ -1,6 +1,7 @@
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::clock::ClockPlugin;
 use rig_harness_test_support::MemoryStore;
 use schemars::JsonSchema;
@@ -32,7 +33,11 @@ impl Session {
     /// A worker on `test/worker`, given a supervisor by `typed` (a
     /// `/supervise` naming `model=test/supervisor`), then asked to fix the
     /// parser.
-    fn new(worker: &MockCompletionModel, supervisor: &MockCompletionModel, typed: &str) -> Self {
+    fn new(
+        worker: &Model<MockScript, MockRuntime>,
+        supervisor: &Model<MockScript, MockRuntime>,
+        typed: &str,
+    ) -> Self {
         let (mut app, wakes) = app_on(&MemoryStore::default());
         let read = |called: On<ToolCalled<ReadArgs>>, mut reads: ResMut<Reads>| {
             reads.0.push((called.call, called.args.path.clone()));
@@ -93,8 +98,8 @@ impl Session {
 }
 
 /// A worker that reads three files, then answers.
-fn reader() -> MockCompletionModel {
-    MockCompletionModel::from_stream_turns([
+fn reader() -> Model<MockScript, MockRuntime> {
+    Model::from_stream_turns([
         calls("r1", "read", json!({ "path": "src/parser.rs" })),
         calls("r2", "read", json!({ "path": "src/lexer.rs" })),
         calls("r3", "read", json!({ "path": "tests/parser.rs" })),
@@ -103,8 +108,8 @@ fn reader() -> MockCompletionModel {
 }
 
 /// A supervisor that gives one verdict, then closes its turn.
-fn judge(verdict: serde_json::Value) -> MockCompletionModel {
-    MockCompletionModel::from_stream_turns([calls("v1", VERDICT, verdict), reply("Done.")])
+fn judge(verdict: serde_json::Value) -> Model<MockScript, MockRuntime> {
+    Model::from_stream_turns([calls("v1", VERDICT, verdict), reply("Done.")])
 }
 
 /// Whether `worker` accepted a steering message saying `text`.

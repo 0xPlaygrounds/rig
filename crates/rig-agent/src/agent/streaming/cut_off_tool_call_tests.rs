@@ -17,8 +17,9 @@ use super::MultiTurnStreamItem;
 use crate::agent::hook::{AgentHook, HookContext};
 use crate::agent::{AgentBuilder, AgentRunner, InvalidToolCallAction, InvalidToolCallContext};
 use crate::run::OutputMode;
-use crate::test_utils::{MockCompletionModel, MockStreamEvent, mock_final};
+use crate::test_utils::{MockRuntime, MockScript, MockStreamEvent, mock_final};
 use crate::tool::{Tool, ToolContext, ToolExecutionError};
+use rig_core::Model;
 use rig_core::structured_output::OUTPUT_TOOL_NAME;
 
 const ID: &str = "call_1";
@@ -103,8 +104,8 @@ fn cut_turn(tool: &str, cut: Cut) -> Vec<MockStreamEvent> {
 
 /// A reply that ends at the output limit inside a `write_file` call, then
 /// a reply that answers.
-fn model(cut: Cut) -> MockCompletionModel {
-    MockCompletionModel::from_stream_turns([
+fn model(cut: Cut) -> Model<MockScript, MockRuntime> {
+    Model::from_stream_turns([
         cut_turn("write_file", cut),
         vec![
             MockStreamEvent::text("split it"),
@@ -265,7 +266,7 @@ struct Note {
 async fn a_cut_output_tool_call_is_never_the_answer() {
     for cut in CUTS {
         let whole = json!({"_path": "a.rs", "_content": "done"});
-        let model = MockCompletionModel::from_stream_turns([
+        let model = Model::from_stream_turns([
             cut_turn(OUTPUT_TOOL_NAME, cut),
             vec![
                 MockStreamEvent::tool_call("call_2", OUTPUT_TOOL_NAME, whole),
@@ -321,7 +322,7 @@ impl AgentHook for Offered {
 #[tokio::test]
 async fn a_cut_call_to_an_unknown_tool_is_answered_as_cut_off() {
     for cut in CUTS {
-        let model = MockCompletionModel::from_stream_turns([
+        let model = Model::from_stream_turns([
             cut_turn("delete_everything", cut),
             vec![
                 MockStreamEvent::text("split it"),
@@ -377,7 +378,7 @@ async fn two_cut_calls_with_an_unknown_tool_are_both_answered_as_cut_off() {
             reason: Some(FinishReason::Length),
             ..mock_final(Usage::default())
         }));
-        let model = MockCompletionModel::from_stream_turns([
+        let model = Model::from_stream_turns([
             cut,
             vec![
                 MockStreamEvent::text("split it"),
@@ -484,7 +485,7 @@ async fn two_cut_unknown_calls_the_later_without_arguments_are_answered_as_cut_o
             reason: Some(FinishReason::Length),
             ..mock_final(Usage::default())
         }));
-        let model = MockCompletionModel::from_stream_turns([
+        let model = Model::from_stream_turns([
             cut,
             vec![
                 MockStreamEvent::text("split it"),

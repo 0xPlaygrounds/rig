@@ -3,8 +3,9 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 use rig_basics::approval::{ALLOW, ApprovalPlugin, ApprovalSystems, Approved};
+use rig_core::Model;
 use rig_core::completion::{Cost, Usage};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::MockStreamEvent;
 use rig_core::tool::{ToolErrorKind, ToolOutput};
 use rig_harness::ask::AskPlugin;
 use rig_harness::harness_protocol::Invocation;
@@ -217,7 +218,7 @@ struct Run {
 /// Two turns, two probes (the second failing, after an approval), four
 /// scripted replies with fixed usage, scraped during and after.
 fn scripted_run() -> Result<Run, String> {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("c1", "probe", json!({ "ok": true })),
             finish(100, 10, 40),

@@ -8,7 +8,7 @@ fn old_home(test: &str) -> Home {
 }
 
 /// `rig plugin` with `args` on `home`.
-fn run(home: &Home, args: &[&str]) -> Result<ExitCode> {
+fn run(home: &Home, args: &[&str]) -> Result<ExitCode, Box<dyn Error>> {
     super::run(
         &crate::test_launch(home, Path::new("/opt/rig/bin/rig"))?,
         args,
@@ -21,7 +21,7 @@ const COMMENTED: &str = "# My rig.\n[tui] # the view\n# keep this\n\n# Plugins I
 #[test]
 fn enable_and_disable_keep_the_users_comments_and_undo_each_other() {
     let home = old_home("comments");
-    let result = (|| -> Result<_> {
+    let result = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(home.root())?;
         fs::write(home.settings(), COMMENTED)?;
         run(&home, &["enable", MCP])?;
@@ -58,7 +58,7 @@ fn disabling_a_plugin_that_does_not_build_here_fixes_the_file() {
     let home = old_home("unavailable-off");
     let elsewhere = BUILT_IN.iter().find(|built_in| !built_in.available());
     if let Some(elsewhere) = elsewhere {
-        let result = (|| -> Result<_> {
+        let result = (|| -> Result<_, Box<dyn Error>> {
             fs::create_dir_all(home.root())?;
             let on = format!("[plugins]\nenable = [\"{}\"]\n", elsewhere.plugin);
             fs::write(home.settings(), on)?;
@@ -73,7 +73,7 @@ fn disabling_a_plugin_that_does_not_build_here_fixes_the_file() {
 #[test]
 fn a_new_plugin_crate_is_an_extra_of_the_home() {
     let home = old_home("new");
-    let result = (|| -> Result<_> {
+    let result = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(home.root())?;
         fs::write(home.settings(), COMMENTED)?;
         run(&home, &["new", "word-count"])?;
@@ -145,7 +145,7 @@ fn missing_or_unknown_plugin_commands_are_refused_without_creating_a_home() {
 fn enabling_an_unknown_type_does_not_change_the_file() {
     let home = old_home("unknown");
     let original = "# An older home.\n";
-    let result = (|| -> Result<_> {
+    let result = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(home.root())?;
         fs::write(home.settings(), original)?;
         let failure = run(&home, &["enable", "rig_mcp_client::UnknownPlugin"])
@@ -273,7 +273,7 @@ fn a_plugin_whose_manifest_cannot_be_read_is_refused_with_why() {
 #[test]
 fn the_list_is_a_tree_of_crates_areas_and_plugins_rigs_before_the_users() {
     let home = old_home("list");
-    let result = (|| -> Result<_> {
+    let result = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(home.root())?;
         let without = listing(&home)?;
         run(&home, &["new", "hello"])?;
@@ -328,7 +328,7 @@ fn the_list_is_a_tree_of_crates_areas_and_plugins_rigs_before_the_users() {
 }
 
 /// A plugin crate `name` with the library `library`, in `directory`.
-fn plugin_crate(directory: &Path, name: &str) -> Result<()> {
+fn plugin_crate(directory: &Path, name: &str) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(directory.join("src"))?;
     fs::write(
         directory.join("Cargo.toml"),
@@ -408,7 +408,7 @@ fn add_writes_the_table_of_each_source_and_keeps_the_comments() {
             Source::Version("0.2".to_owned()),
         ),
     ];
-    let result = (|| -> Result<_> {
+    let result = (|| -> Result<_, Box<dyn Error>> {
         made?;
         let mut found = Vec::new();
         for (flags, _, _) in &cases {
@@ -454,7 +454,7 @@ fn add_then_remove_leaves_the_file_as_it_was() {
                  # Charts, from crates.io.\n[[plugins.extra]]\ncrate = \"viz\"\n\
                  version = \"1\" # pinned\nplugin = \"viz::VizPlugin\"\n\n# The end.\n";
     let with_plugins = format!("{COMMENTED}{other}");
-    let result = (|| -> Result<_> {
+    let result = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(home.root())?;
         let mut after = Vec::new();
         for original in [with_plugins.as_str(), COMMENTED] {
@@ -482,7 +482,7 @@ fn add_then_remove_leaves_the_file_as_it_was() {
 #[test]
 fn remove_takes_out_one_table_and_its_name_and_keeps_the_crate() {
     let home = old_home("remove");
-    let result = (|| -> Result<_> {
+    let result = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(home.root())?;
         fs::write(home.settings(), COMMENTED)?;
         run(&home, &["new", "hello"])?;
@@ -550,7 +550,7 @@ fn add_and_remove_refuse_out_loud_without_changing_the_file() {
         ),
         (&["add", "my_save", "--version", "1"], "crate-qualified"),
     ];
-    let result = (|| -> Result<_> {
+    let result = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(home.root())?;
         fs::write(home.settings(), &original)?;
         run(&home, &["add", SAVE, "--version", "0.2"])?;
@@ -595,7 +595,7 @@ fn remove_keeps_the_comments_past_a_blank_line() {
         (format!("{kept}{save}"), kept.to_owned()),
         (first, "# My settings.\n\n[tui]\n".to_owned()),
     ];
-    let result = (|| -> Result<_> {
+    let result = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(home.root())?;
         let mut after = Vec::new();
         for (original, _) in &cases {
@@ -616,7 +616,7 @@ fn remove_keeps_the_comments_past_a_blank_line() {
 #[test]
 fn add_to_an_inline_plugins_table_keeps_the_plugin() {
     let home = old_home("inline");
-    let result = (|| -> Result<_> {
+    let result = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(home.root())?;
         fs::write(
             home.settings(),
@@ -653,7 +653,7 @@ fn add_refuses_an_inline_plugins_table_with_comments_inside() {
         "plugins = {\n  # quiet in CI\n  disable = [\"rig_basics::welcome::WelcomePlugin\"],\n}\n",
         "plugins = {\n  disable = [\"rig_basics::welcome::WelcomePlugin\"],\n  # the end\n}\n",
     ];
-    let result = (|| -> Result<_> {
+    let result = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(home.root())?;
         let mut found = Vec::new();
         for original in cases {
@@ -680,7 +680,7 @@ fn add_refuses_an_inline_plugins_table_with_comments_inside() {
 #[test]
 fn a_branch_turns_off_in_one_line_and_an_unknown_one_is_taken_out() {
     let home = old_home("branch");
-    let result = (|| -> Result<_> {
+    let result = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(home.root())?;
         fs::write(home.settings(), COMMENTED)?;
         run(&home, &["disable", "rig-basics/sessions"])?;
@@ -719,7 +719,7 @@ fn a_branch_turns_off_in_one_line_and_an_unknown_one_is_taken_out() {
 fn removing_a_crates_last_plugin_takes_its_branches_out_of_off() {
     let home = old_home("remove-off");
     let other = "reactor_save::store::StorePlugin";
-    let result = (|| -> Result<_> {
+    let result = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(home.root())?;
         fs::write(home.settings(), COMMENTED)?;
         for plugin in [SAVE, other] {
@@ -753,7 +753,7 @@ fn a_name_in_the_wrong_list_is_taken_out_by_the_fix_its_refusal_names() {
         "[plugins]\nenable = [\"rig-basics\"]\n".to_owned(),
         format!("[plugins]\noff = [\"{SKILLS}\"]\n"),
     ];
-    let result = (|| -> Result<_> {
+    let result = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(home.root())?;
         let mut fixed = Vec::new();
         for (case, name) in cases
@@ -788,7 +788,7 @@ fn the_list_says_plugins_can_turn_on_others_and_where_to_see_what_runs() {
         ),
         ("off = [\"rig-basics/reload\"]\n", false),
     ];
-    let listed = (|| -> Result<Vec<String>> {
+    let listed = (|| -> Result<Vec<String>, Box<dyn Error>> {
         fs::create_dir_all(home.root())?;
         let mut listed = Vec::new();
         for (settings, _) in cases {
@@ -811,7 +811,7 @@ fn the_list_says_plugins_can_turn_on_others_and_where_to_see_what_runs() {
 #[test]
 fn the_list_shows_every_branch_in_off() {
     let home = old_home("list-off");
-    let result = (|| -> Result<_> {
+    let result = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(home.root())?;
         fs::write(
             home.settings(),

@@ -1091,16 +1091,14 @@ pub(super) fn decision_route(frame: &str) -> Option<GptLiveFrame<'_>> {
 
 // Keep all members until the event kind determines which keys matter. Raw
 // payloads preserve repeated distribution members for the Decisions decoder.
-type Envelope<'a> = Members<&'a RawValue>;
-
-fn repeated(obj: &Envelope<'_>, keys: &[&str]) -> bool {
+fn repeated(obj: &Members<&RawValue>, keys: &[&str]) -> bool {
     keys.iter().any(|&key| {
         let mut matches = obj.0.iter().filter(|(name, _)| name == key);
         matches.nth(1).is_some()
     })
 }
 
-fn field<'a>(obj: &Envelope<'a>, key: &str) -> Option<&'a RawValue> {
+fn field<'a>(obj: &Members<&'a RawValue>, key: &str) -> Option<&'a RawValue> {
     obj.0
         .iter()
         .rev()
@@ -1111,7 +1109,7 @@ fn raw_string(value: &RawValue) -> Option<String> {
     serde_json::from_str(value.get()).ok()
 }
 
-fn non_empty_str(obj: &Envelope<'_>, key: &str) -> Option<String> {
+fn non_empty_str(obj: &Members<&RawValue>, key: &str) -> Option<String> {
     raw_string(field(obj, key)?).filter(|s| !s.is_empty())
 }
 
@@ -1124,14 +1122,15 @@ const SOURCE_FIELDS: &[&str] = &[
 ];
 
 fn decode_decision_source(
-    outer: &Envelope<'_>,
-    inner: Option<&Envelope<'_>>,
+    outer: &Members<&RawValue>,
+    inner: Option<&Members<&RawValue>>,
 ) -> Option<DecisionSource> {
     if repeated(outer, SOURCE_FIELDS) || inner.is_some_and(|obj| repeated(obj, SOURCE_FIELDS)) {
         return None;
     }
     let lookup = |key: &str| field(outer, key).or_else(|| field(inner?, key));
-    if let Some(src) = lookup("source").and_then(|s| serde_json::from_str::<Envelope>(s.get()).ok())
+    if let Some(src) =
+        lookup("source").and_then(|s| serde_json::from_str::<Members<&RawValue>>(s.get()).ok())
     {
         if repeated(&src, &["type", "event", "event_id"]) {
             return None;
@@ -1169,12 +1168,13 @@ fn classify_decision_source(kind: &str, event: String) -> Option<DecisionSource>
     }
 }
 
-fn decode_decision_failure(id: DecisionId, obj: &Envelope<'_>) -> DecodedDecision {
+fn decode_decision_failure(id: DecisionId, obj: &Members<&RawValue>) -> DecodedDecision {
     let invalid = |id| DecodedDecision::decode_error(id, "ambiguous decision failure");
     if repeated(obj, &["error"]) {
         return invalid(id);
     }
-    let error = field(obj, "error").and_then(|e| serde_json::from_str::<Envelope>(e.get()).ok());
+    let error =
+        field(obj, "error").and_then(|e| serde_json::from_str::<Members<&RawValue>>(e.get()).ok());
     let diagnostic = |key| {
         for level in error.iter().chain(std::iter::once(obj)) {
             if repeated(level, &[key]) {
@@ -1221,7 +1221,7 @@ pub(super) fn decode_decision_frame<'a>(
     questions: impl FnOnce(&str) -> Option<&'a [Question]>,
 ) -> DecodedDecision {
     let invalid = || DecodedDecision::decode_error(DecisionId::default(), "invalid decision event");
-    let Ok(outer) = serde_json::from_str::<Envelope>(frame) else {
+    let Ok(outer) = serde_json::from_str::<Members<&RawValue>>(frame) else {
         return invalid();
     };
     if repeated(&outer, &["event", "type", "delegation_id", "event_id"]) {
@@ -1230,7 +1230,10 @@ pub(super) fn decode_decision_frame<'a>(
     let event = field(&outer, "event")
         .map(RawValue::get)
         .filter(|s| s.starts_with('{'));
-    let Ok(inner) = event.map(serde_json::from_str::<Envelope>).transpose() else {
+    let Ok(inner) = event
+        .map(serde_json::from_str::<Members<&RawValue>>)
+        .transpose()
+    else {
         return invalid();
     };
     let inner = inner.as_ref();

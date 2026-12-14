@@ -33,6 +33,7 @@
 //! the agent's process, and a launcher that replaces this one, get the
 //! answers.
 
+use std::error::Error;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -51,7 +52,7 @@ use rig_harness_protocol::{
 
 use super::build::{self, BuildFailure, BuildOutput, FailedAt, Staging};
 use super::update;
-use super::{LONG_VERSION, Result, locks};
+use super::{LONG_VERSION, locks};
 
 pub(crate) mod stop;
 
@@ -90,7 +91,7 @@ pub fn safe_flag(mut args: Vec<String>) -> (bool, Vec<String>) {
 /// plugins alone ([`build::compile_safe`]) until a `/reload`; after a
 /// reload re-executed from safe mode, it also builds the user's plugins
 /// and starts that build as a trial that rolls back to the safe build.
-pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> {
+pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode, Box<dyn Error>> {
     let home = &launch.home();
     let terminal = launch.terminal;
     // Before the build, the command line as the last build reads it; the
@@ -343,7 +344,7 @@ fn run_agent(
     headless: bool,
     mut claimed: Claimed,
     mut running: Running,
-) -> Result<Ended> {
+) -> Result<Ended, Box<dyn Error>> {
     let home = &launch.home();
     let installed = Stamp::of(&launch.launcher)?;
     // The secrets asked for are kept with the launch, for every restart and
@@ -431,7 +432,7 @@ fn run_agent(
         // unpromoted trial is staged again by the next start's build.
         let mut started = false;
         let mut promoting = false;
-        let mut promoted: Result<()> = Ok(());
+        let mut promoted: Result<(), Box<dyn Error>> = Ok(());
         let mut exited = None;
         // When the launcher began to wait for the lock, and whether it said so.
         let mut waiting: Option<(std::time::Instant, bool)> = None;
@@ -990,7 +991,11 @@ fn is_format(c: char) -> bool {
 /// the session named, else a new one. A build `/reload` staged for it goes
 /// with the switch. When the target cannot be run, the current session
 /// carries on, told why.
-fn switch(home: &Home, mut current: Claimed, target: Start) -> Result<(Claimed, Option<String>)> {
+fn switch(
+    home: &Home,
+    mut current: Claimed,
+    target: Start,
+) -> Result<(Claimed, Option<String>), Box<dyn Error>> {
     let _lock = locks::hold_build_lock(home, BuildOutput::Live)?;
     let here = current.directory.clone();
     match claim(home, target, here.as_deref()) {
@@ -1032,7 +1037,7 @@ impl Claimed {
     /// Persists any deferred working directory update while this launcher
     /// holds the session lock. A session its agent removed meanwhile, as a
     /// plugin's command that keeps none does, is left removed.
-    fn commit_working_directory(&mut self, home: &Home) -> Result<()> {
+    fn commit_working_directory(&mut self, home: &Home) -> Result<(), Box<dyn Error>> {
         if let (Some(directory), Some(lock)) = (self.pending_directory.as_deref(), &self.lock) {
             home.session(&self.id)
                 .set_working_directory_locked(lock, directory)?;
@@ -1089,7 +1094,11 @@ impl Drop for Claimed {
 /// The session to run for `start` from the working directory `here`, held
 /// locked, and the line the agent shows about it. Call it holding
 /// [`locks::hold_build_lock`].
-fn claim(home: &Home, start: Start, here: Option<&Path>) -> Result<(Claimed, Option<String>)> {
+fn claim(
+    home: &Home,
+    start: Start,
+    here: Option<&Path>,
+) -> Result<(Claimed, Option<String>), Box<dyn Error>> {
     let (id, lock, notice, reason) = match start {
         Start::Resume(id) => {
             let session = home.session(&id);
@@ -1229,7 +1238,7 @@ impl Drop for TypeAhead {
 /// and the mode is given back, echo included, whatever the answer. After a
 /// signal it writes nothing more: the terminal may be closed or paused, and
 /// the launcher's closing output is bounded ([`stop::bounded`]).
-fn ask_secret(launch: &Launch, secret: &DescribedSecret) -> Result<Option<String>> {
+fn ask_secret(launch: &Launch, secret: &DescribedSecret) -> Result<Option<String>, Box<dyn Error>> {
     let mut stderr = std::io::stderr();
     write!(stderr, "{} ({}): ", secret.help, secret.name)?;
     stderr.flush()?;
@@ -1288,7 +1297,7 @@ fn rebuild(
     session: Option<&SessionId>,
     output: BuildOutput,
     print: bool,
-) -> Result<Option<BuildFailure>> {
+) -> Result<Option<BuildFailure>, Box<dyn Error>> {
     let home = &launch.home();
     let first_run = first_run(home);
     let header = if first_run {
@@ -1352,7 +1361,7 @@ fn say_passed_over(home: &Home, staged: &Path) {
 /// # Errors
 ///
 /// When a build's stamp cannot be read or the build cannot be copied.
-fn stage_built(launch: &Launch, session: &SessionId) -> Result<()> {
+fn stage_built(launch: &Launch, session: &SessionId) -> Result<(), Box<dyn Error>> {
     let home = &launch.home();
     let staged = home.staged_for(session);
     build::stage(launch, &staged, startup_staging(first_run(home)))?;
@@ -1461,7 +1470,7 @@ fn staged_build(staged: &Path) -> std::io::Result<Option<bool>> {
 /// # Errors
 ///
 /// When no such build exists, or a build cannot be looked at.
-fn candidate(launch: &Launch, built: bool) -> Result<AgentDescription> {
+fn candidate(launch: &Launch, built: bool) -> Result<AgentDescription, Box<dyn Error>> {
     let home = &launch.home();
     let staged = home.staged();
     let good = home.good();
@@ -1493,7 +1502,7 @@ fn select(
     session: &SessionId,
     run: &RunDir,
     current: Option<BuildRef>,
-) -> Result<Running> {
+) -> Result<Running, Box<dyn Error>> {
     let home = &launch.home();
     let good = build::stamp_if_any(&home.good())?;
     let held_before = match current {
@@ -1565,7 +1574,7 @@ fn starts_a_program(path: &Path) -> std::io::Result<bool> {
 }
 
 /// The good build, held in `run`; `None` when there is none.
-fn hold_good(launch: &Launch, run: &RunDir) -> Result<Option<BuildRef>> {
+fn hold_good(launch: &Launch, run: &RunDir) -> Result<Option<BuildRef>, Box<dyn Error>> {
     let held = held(run)?;
     let good = launch.home().good();
     Ok(
@@ -1587,7 +1596,7 @@ fn start_safe(
     run: &RunDir,
     reloaded: bool,
     output: BuildOutput,
-) -> Result<(Option<BuildFailure>, Running)> {
+) -> Result<(Option<BuildFailure>, Running), Box<dyn Error>> {
     let staged = launch.home().staged_for(session);
     let failure = reloaded
         .then(|| build::compile(launch, &staged, Staging::Always, output, None).err())
@@ -1602,7 +1611,11 @@ fn start_safe(
 /// [`select`] for a safe start of `session`: the safe build
 /// ([`build::safe`]), held in `run`, or a build staged for `session` as a
 /// trial rolling back to it.
-fn select_safe(launch: &Launch, session: &SessionId, run: &RunDir) -> Result<Running> {
+fn select_safe(
+    launch: &Launch,
+    session: &SessionId,
+    run: &RunDir,
+) -> Result<Running, Box<dyn Error>> {
     let held = held(run)?;
     build::hold(&build::safe(&launch.home()), &held)?;
     let safe = BuildRef::new(launch, held, Role::Safe);
@@ -1611,7 +1624,7 @@ fn select_safe(launch: &Launch, session: &SessionId, run: &RunDir) -> Result<Run
 
 /// A path in `run` for a build to hold, which no other build of this
 /// launcher has.
-fn held(run: &RunDir) -> Result<PathBuf> {
+fn held(run: &RunDir) -> Result<PathBuf, Box<dyn Error>> {
     static HELD: AtomicU32 = AtomicU32::new(0);
     let builds = locks::builds(run);
     fs::create_dir_all(&builds)?;
@@ -1621,7 +1634,7 @@ fn held(run: &RunDir) -> Result<PathBuf> {
 /// Makes `build`, a trial that is ready, the good build as its
 /// [`Role::Trial`] says, when the build lock is free. Returns whether it
 /// was done; once done, the build is [`Role::Proven`].
-fn promote(home: &Home, build: &mut BuildRef) -> Result<bool> {
+fn promote(home: &Home, build: &mut BuildRef) -> Result<bool, Box<dyn Error>> {
     let Some(_lock) = locks::try_build_lock(home)? else {
         return Ok(false);
     };

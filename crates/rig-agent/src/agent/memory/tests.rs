@@ -3,9 +3,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 
+use rig_core::Model;
 use rig_core::completion::Message;
 use rig_core::completion::Usage;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent, MockTurn};
+use rig_core::test_utils::{MockStreamEvent, MockTurn};
 use rig_memory::{AsyncStore, Files, LogWriteError, MemoryStore, SessionError, Store, load};
 
 use crate::agent::stream_to_stdout;
@@ -105,7 +106,7 @@ impl AsyncStore for Remote {
 
 fn agent(store: impl AsyncStore + Send + Sync + 'static, replies: &[&str]) -> Agent {
     let turns = replies.iter().map(|reply| MockTurn::text(*reply));
-    AgentBuilder::new(MockCompletionModel::from_turns(turns))
+    AgentBuilder::new(Model::from_turns(turns))
         .memory(store)
         .build()
 }
@@ -125,7 +126,7 @@ fn kept(store: &MemoryStore, log: &str) -> Vec<String> {
 async fn a_conversation_goes_on_across_runs_and_agents() {
     for remote in [false, true] {
         let store = Remote::default();
-        let model = MockCompletionModel::from_turns([
+        let model = Model::from_turns([
             MockTurn::text("Hi Alice!"),
             MockTurn::text("You are Alice."),
         ]);
@@ -182,7 +183,7 @@ async fn a_failed_save_fails_the_run_and_a_failed_load_calls_no_model() {
 
     store.failing.store(false, Ordering::SeqCst);
     store.unreadable.store(true, Ordering::SeqCst);
-    let model = MockCompletionModel::text("never asked");
+    let model = Model::text("never asked");
     let unread = AgentBuilder::new(model.clone()).memory(store).build();
     let failed = unread.prompt("hello").await;
     assert!(
@@ -208,7 +209,7 @@ impl AgentHook for Overtaken {
 async fn of_two_runs_on_one_log_the_one_that_saves_second_is_refused() {
     let store = MemoryStore::default();
     let first = agent(store.clone(), &["first to finish"]);
-    let overtaken = AgentBuilder::new(MockCompletionModel::text("second to finish"))
+    let overtaken = AgentBuilder::new(Model::text("second to finish"))
         .memory(store.clone())
         .add_hook(Overtaken(first))
         .build();
@@ -247,7 +248,7 @@ async fn a_cancelled_run_saves_nothing() {
     let saved = agent(store.clone(), &["kept"]);
     saved.prompt("first").await.expect("a saved turn");
 
-    let stopped = AgentBuilder::new(MockCompletionModel::text("never kept"))
+    let stopped = AgentBuilder::new(Model::text("never kept"))
         .memory(store.clone())
         .add_hook(StopTheTurn)
         .build();
@@ -280,7 +281,7 @@ async fn explicit_history_bypasses_the_store() {
 #[tokio::test]
 async fn a_streamed_run_is_kept_before_its_final_response() {
     let store = MemoryStore::default();
-    let model = MockCompletionModel::from_stream_turns([[
+    let model = Model::from_stream_turns([[
         MockStreamEvent::text("streamed"),
         MockStreamEvent::final_response(Usage::default()),
     ]]);
@@ -340,7 +341,7 @@ async fn an_arc_dyn_store_keeps_the_conversation() {
 /// the run before any model call is paid for.
 #[tokio::test]
 async fn a_name_that_is_no_log_name_fails_the_run_before_the_model_call() {
-    let model = MockCompletionModel::text("never asked");
+    let model = Model::text("never asked");
     let named = AgentBuilder::new(model.clone())
         .name("team/alice")
         .memory(MemoryStore::default())

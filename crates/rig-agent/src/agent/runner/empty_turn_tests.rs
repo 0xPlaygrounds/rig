@@ -9,8 +9,9 @@ use crate::{
     agent::{AgentBuilder, AgentHook, DispatchAction, DispatchEvent, HookContext},
     completion::Message,
     extractor::ExtractorBuilder,
-    test_utils::{MockCompletionModel, MockStreamEvent, MockTurn},
+    test_utils::{MockStreamEvent, MockTurn},
 };
+use rig_core::Model;
 
 /// Clears the history of every completion it sees: the one way an agent
 /// request reaches the model with no messages.
@@ -66,7 +67,7 @@ fn cases() -> Vec<(Message, Vec<Message>, bool, &'static str)> {
 #[tokio::test]
 async fn a_streamed_run_rejects_each_empty_piece_before_the_provider() {
     for (prompt, history, clear, expected) in cases() {
-        let model = MockCompletionModel::from_stream_turns([[
+        let model = Model::from_stream_turns([[
             MockStreamEvent::text("unreachable"),
             MockStreamEvent::final_response(crate::completion::Usage::default()),
         ]]);
@@ -92,7 +93,7 @@ async fn a_streamed_run_rejects_each_empty_piece_before_the_provider() {
 
 #[tokio::test]
 async fn an_extraction_rejects_empty_input_before_the_provider() {
-    let model = MockCompletionModel::from_turns([MockTurn::text("unreachable")]);
+    let model = Model::from_turns([MockTurn::text("unreachable")]);
     let extractor = ExtractorBuilder::<serde_json::Value>::new(model.clone()).build();
     let error = extractor
         .extract(parsed(json!({"role": "user", "content": []})))

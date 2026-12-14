@@ -42,6 +42,7 @@ use rig_harness::rig_core::http_client::{self, Exchange, HeaderMap, HttpMiddlewa
 use rig_harness::rig_core::serve::Serving;
 use rig_harness::rig_core::wasm_compat::WasmBoxedFuture;
 use serde_json::{Map, Value};
+use toml::Spanned;
 
 #[cfg(test)]
 mod tests;
@@ -207,10 +208,6 @@ impl std::fmt::Display for Source {
     }
 }
 
-/// The parameters a model's requests get, flattened, each with where it
-/// came from (several for an `extra_body` key merged from several).
-pub type Effective = BTreeMap<String, (Value, Vec<Source>)>;
-
 /// Where the files are, and what they held when last read.
 #[derive(SystemParam)]
 struct Sources<'w> {
@@ -285,12 +282,13 @@ fn load(mut sources: Sources, mut notices: MessageWriter<Notice>) {
 /// table with a value that does not fit is left out; text that is no TOML
 /// leaves out the file.
 fn parse(text: &str) -> (Vec<Table>, Vec<String>) {
-    type Raw = BTreeMap<String, toml::Spanned<BTreeMap<String, toml::Spanned<toml::Value>>>>;
     let line = |at: usize| {
         let before = text.get(..at).unwrap_or(text);
         before.matches('\n').count().saturating_add(1)
     };
-    let raw: Raw = match toml::from_str(text) {
+    let parsed: Result<BTreeMap<String, Spanned<BTreeMap<String, Spanned<toml::Value>>>>, _> =
+        toml::from_str(text);
+    let raw = match parsed {
         Ok(raw) => raw,
         Err(error) => {
             let at = error.span().map_or(1, |span| line(span.start));
@@ -405,7 +403,11 @@ fn specificity(key: &str, reference: &str, id: &str) -> Option<usize> {
 /// The parameters the model `reference` (`vendor/id`) gets, with their
 /// sources: the files' matching tables, least specific first, then the
 /// session's overrides.
-fn effective(files: &Files, overrides: &ParamOverrides, reference: &str) -> Effective {
+fn effective(
+    files: &Files,
+    overrides: &ParamOverrides,
+    reference: &str,
+) -> BTreeMap<String, (Value, Vec<Source>)> {
     let id = reference.split_once('/').map_or(reference, |(_, id)| id);
     let mut layers: Vec<(Source, BTreeMap<String, Value>)> = Vec::new();
     for file in files.both() {
@@ -429,7 +431,7 @@ fn effective(files: &Files, overrides: &ParamOverrides, reference: &str) -> Effe
             .filter_map(|(name, text)| Some((name.clone(), serde_json::from_str(text).ok()?)));
         layers.push((Source::Session, values.collect()));
     }
-    let mut effective = Effective::new();
+    let mut effective: BTreeMap<String, (Value, Vec<Source>)> = BTreeMap::new();
     for (source, values) in layers {
         for (name, value) in values {
             match effective.get_mut(&name) {
@@ -464,7 +466,10 @@ fn merge(base: &mut Value, over: Value) {
 }
 
 /// Puts `params` on `call`, its headers aside, which it returns.
-fn put(call: &mut ModelRequest, params: &Effective) -> Vec<(String, String)> {
+fn put(
+    call: &mut ModelRequest,
+    params: &BTreeMap<String, (Value, Vec<Source>)>,
+) -> Vec<(String, String)> {
     let request = std::sync::Arc::make_mut(&mut call.request);
     let mut headers = Vec::new();
     for (name, (value, _)) in params {
@@ -509,7 +514,7 @@ fn put(call: &mut ModelRequest, params: &Effective) -> Vec<(String, String)> {
 fn leave_out(
     request: &mut CompletionRequest,
     option: &str,
-    params: &Effective,
+    params: &BTreeMap<String, (Value, Vec<Source>)>,
 ) -> Option<&'static str> {
     let name = KNOWN
         .into_iter()
@@ -762,7 +767,11 @@ fn params(
 
 /// What `/params` shows: each known parameter, set or not, then each
 /// header and `extra_body` key.
-fn show(reference: &str, params: &Effective, max_output: Option<u32>) -> String {
+fn show(
+    reference: &str,
+    params: &BTreeMap<String, (Value, Vec<Source>)>,
+    max_output: Option<u32>,
+) -> String {
     let mut lines = vec![format!("Request parameters for {reference}:")];
     let sources = |sources: &[Source]| {
         let named: Vec<String> = sources.iter().map(ToString::to_string).collect();
@@ -802,7 +811,7 @@ impl HttpMiddleware for WithHeaders {
         &'a self,
         exchange: Exchange<'a>,
         headers: &'a mut HeaderMap,
-    ) -> WasmBoxedFuture<'a, http_client::Result<()>> {
+    ) -> WasmBoxedFuture<'a, Result<(), http_client::Error>> {
         let serving = exchange.extensions.get::<Serving>().map(|s| s.effect);
         let table = serving.and_then(|effect| self.0.lock().get(&effect).cloned());
         for (name, value) in table.into_iter().flatten() {

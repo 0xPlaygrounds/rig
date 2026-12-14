@@ -1,19 +1,20 @@
 use std::sync::mpsc::Receiver;
 
+use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector, ModelSpec, Transport};
 use rig_core::message::Message;
 use rig_core::operation::Completion;
 use rig_core::providers::registry::ProviderId;
 use rig_core::serve::ErasedHandler;
 use rig_core::serve::adapters::ModelAdapter;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::MemoryStore;
 
 use super::*;
 use rig_harness_test_support::{app_on, reply, run_until};
 
 /// Models `test/a` and `test/b`, answered by `a` and `b`.
-fn models(a: MockCompletionModel, b: MockCompletionModel) -> Models {
+fn models(a: Model<MockScript, MockRuntime>, b: Model<MockScript, MockRuntime>) -> Models {
     let mut connector = Connector::new(Catalog::default());
     if let Ok(vendor) = ProviderId::declare("test") {
         for id in ["a", "b"] {
@@ -80,8 +81,8 @@ fn command(app: &mut App, agent: Entity, line: &str) -> String {
 #[test]
 fn a_retried_turn_answers_on_another_model_and_the_old_answer_can_be_picked() {
     let store = MemoryStore::default();
-    let a = MockCompletionModel::from_stream_turns([reply("answer A")]);
-    let b = MockCompletionModel::from_stream_turns([reply("answer B")]);
+    let a = Model::from_stream_turns([reply("answer A")]);
+    let b = Model::from_stream_turns([reply("answer B")]);
     let (mut app, wakes, agent) = start(&store, models(a, b));
     app.world_mut()
         .entity_mut(agent)
@@ -126,7 +127,7 @@ fn a_retried_turn_answers_on_another_model_and_the_old_answer_can_be_picked() {
     drop(app);
 
     // The swap and the alternatives are kept with the session.
-    let idle = MockCompletionModel::from_stream_turns(Vec::<Vec<_>>::new());
+    let idle = Model::from_stream_turns(Vec::<Vec<_>>::new());
     let (mut app, _wakes, agent) = start(&store, models(idle.clone(), idle));
     assert_eq!(last_answer(app.world(), agent), "answer A");
     assert_eq!(asked(app.world(), agent), 1);

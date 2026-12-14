@@ -1,7 +1,8 @@
 use std::sync::mpsc::Receiver;
 
 use rig_basics::subagents::{SubagentsPlugin, TASK};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::rig_memory::Session as Saved;
 use rig_harness_test_support::{
     Collected, MemoryStore, ToolOutputs, app_on, calls, collect, log_tool_outputs, press, reply,
@@ -69,7 +70,7 @@ struct Session {
 }
 
 impl Session {
-    fn new(store: &MemoryStore, models: &[(&str, &MockCompletionModel)]) -> Self {
+    fn new(store: &MemoryStore, models: &[(&str, &Model<MockScript, MockRuntime>)]) -> Self {
         let fresh = store.logs().unwrap_or_default().is_empty();
         let (mut app, wakes) = app_on(store);
         let reads = ToolOptions {
@@ -166,7 +167,7 @@ fn idle(world: &World) -> bool {
 }
 
 /// What `model` read in its request `n` (from 0).
-fn read_by(model: &MockCompletionModel, n: usize) -> String {
+fn read_by(model: &Model<MockScript, MockRuntime>, n: usize) -> String {
     let request = model.requests().into_iter().nth(n);
     request.map_or_else(String::new, |request| {
         json!(request.chat_history).to_string()
@@ -198,7 +199,7 @@ fn a_finished_subagent_is_listed_talked_to_followed_up_and_resumed() {
         let args = json!({ "description": title, "prompt": title, "model": model });
         MockStreamEvent::tool_call(id, TASK, args)
     };
-    let main = MockCompletionModel::from_stream_turns([
+    let main = Model::from_stream_turns([
         vec![
             task("t1", TASK_TITLE, SUB),
             task("t2", "check the logs", SIB),
@@ -210,7 +211,7 @@ fn a_finished_subagent_is_listed_talked_to_followed_up_and_resumed() {
         follow_up("f1", "what's the timeout?"),
         reply("The timeout is 30."),
     ]);
-    let sub = MockCompletionModel::from_stream_turns([
+    let sub = Model::from_stream_turns([
         calls("r1", "read", json!({ "path": "db.toml" })),
         reply("config in db.toml"),
         reply("Line 2 sets pool_size = 8."),
@@ -218,7 +219,7 @@ fn a_finished_subagent_is_listed_talked_to_followed_up_and_resumed() {
     ]);
     // The sibling's report waits on a `hold` until the parent read the
     // first, as each report comes on its own.
-    let sib = MockCompletionModel::from_stream_turns([
+    let sib = Model::from_stream_turns([
         follow_up("s1", "what did you find?"),
         calls("h1", "hold", json!({})),
         reply("Nothing from the logs."),
@@ -285,8 +286,8 @@ fn a_finished_subagent_is_listed_talked_to_followed_up_and_resumed() {
     assert_eq!(saved_messages(&store, &id), kept);
 
     // After a restart, `/talk <id>` still works, from what it read.
-    let main = MockCompletionModel::from_stream_turns([reply("unused")]);
-    let sub = MockCompletionModel::from_stream_turns([reply("Still here.")]);
+    let main = Model::from_stream_turns([reply("unused")]);
+    let sub = Model::from_stream_turns([reply("Still here.")]);
     let mut resumed = Session::new(&store, &[(MAIN, &main), (SUB, &sub)]);
     let subagent = resumed.subagent().map(|(agent, _)| agent);
     assert!(subagent.is_some(), "no subagent after resume");
@@ -306,7 +307,7 @@ fn a_finished_subagent_is_listed_talked_to_followed_up_and_resumed() {
 /// is answered, and gets its own reply.
 #[test]
 fn messages_from_the_user_and_the_parent_are_answered_one_at_a_time() {
-    let main = MockCompletionModel::from_stream_turns([
+    let main = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call(
                 "t1",
@@ -322,7 +323,7 @@ fn messages_from_the_user_and_the_parent_are_answered_one_at_a_time() {
         follow_up("f2", "and the pool size?"),
         reply("The pool is 8."),
     ]);
-    let sub = MockCompletionModel::from_stream_turns([
+    let sub = Model::from_stream_turns([
         calls("r1", "read", json!({ "path": "db.toml" })),
         reply("config in db.toml"),
         calls("h1", "hold", json!({})),

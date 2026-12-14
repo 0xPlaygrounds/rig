@@ -1,6 +1,7 @@
 use std::sync::mpsc::Receiver;
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::rig_ecs::session_log::SessionLogPlugin;
 use rig_harness_test_support::{
@@ -98,7 +99,7 @@ fn comment_on(
 }
 
 /// The texts of the last user message `model` was sent.
-fn last_user_message(model: &MockCompletionModel) -> Vec<String> {
+fn last_user_message(model: &Model<MockScript, MockRuntime>) -> Vec<String> {
     let requests = model.requests();
     let history = requests.last().map(|request| request.chat_history.clone());
     let last = history
@@ -121,12 +122,8 @@ fn last_user_message(model: &MockCompletionModel) -> Vec<String> {
 
 #[test]
 fn comments_go_with_the_next_message() {
-    let model = MockCompletionModel::from_stream_turns([
-        reply(PLAN),
-        reply(NEXT),
-        reply("Revised."),
-        reply("Noted."),
-    ]);
+    let model =
+        Model::from_stream_turns([reply(PLAN), reply(NEXT), reply("Revised."), reply("Noted.")]);
     let home = scratch_home("ct-reply-review-comments");
     let (mut app, wakes) = app_in(&home, &SessionId::generate());
     app.add_plugins((AgentPlugin, SessionLogPlugin, ReviewCommentsPlugin))

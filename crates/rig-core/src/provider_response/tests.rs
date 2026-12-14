@@ -32,13 +32,13 @@ fn scrubbed_wait_fits_the_reply_and_cannot_wrap() {
 /// (gRPC/SDK) transport, and a transport that reported the reply as an error.
 #[test]
 fn funnel_preserves_status_and_body() {
-    type E = crate::error::ProviderError;
+    use crate::error::ProviderError;
     let body = r#"{"error":{"message":"boom"}}"#;
 
     // Non-success status -> ProviderResponse, with status + body recoverable.
-    let err = E::from_http_response(StatusCode::SERVICE_UNAVAILABLE, body);
+    let err = ProviderError::from_http_response(StatusCode::SERVICE_UNAVAILABLE, body);
     assert!(
-        matches!(err, E::ProviderResponse(_)),
+        matches!(err, ProviderError::ProviderResponse(_)),
         "a provider's reply is a ProviderResponse",
     );
     assert_eq!(
@@ -61,7 +61,7 @@ fn funnel_preserves_status_and_body() {
 
     // A provider error envelope returned with a 2xx status -> ProviderResponse,
     // preserving the (success) status so callers can still see it.
-    let err = E::from_http_response(StatusCode::OK, body);
+    let err = ProviderError::from_http_response(StatusCode::OK, body);
     assert_eq!(
         err.provider_response_status(),
         Some(StatusCode::OK),
@@ -70,7 +70,7 @@ fn funnel_preserves_status_and_body() {
     assert_eq!(err.provider_response_body(), Some(body));
 
     // No HTTP status available (gRPC/SDK) -> ProviderResponse with status None.
-    let err = E::from_provider_body(body);
+    let err = ProviderError::from_provider_body(body);
     assert_eq!(
         err.provider_response_status(),
         None,
@@ -79,15 +79,15 @@ fn funnel_preserves_status_and_body() {
     assert_eq!(err.provider_response_body(), Some(body));
 
     // Empty-body asymmetry: the body is `Some("")` but JSON parses to `Ok(None)`.
-    let err = E::from_provider_body("");
+    let err = ProviderError::from_provider_body("");
     assert_eq!(err.provider_response_body(), Some(""));
     assert!(err.provider_response_json().expect("ok").is_none());
     // A plain-text body is kept, and reading it as JSON fails.
-    let err = E::from_provider_body("not json");
+    let err = ProviderError::from_provider_body("not json");
     assert_eq!(err.provider_response_body(), Some("not json"));
     assert!(err.provider_response_json().is_err());
     // A rig diagnostic is not a provider's reply.
-    let err = E::Provider("internal diagnostic".to_string());
+    let err = ProviderError::Provider("internal diagnostic".to_string());
     assert_eq!(err.provider_response_body(), None);
     assert_eq!(err.provider_response_status(), None);
     assert_eq!(err.provider_response_json().expect("no body"), None);
@@ -95,12 +95,14 @@ fn funnel_preserves_status_and_body() {
     // A transport that reported the reply as an error routes through the
     // same funnel: status, body and headers -> ProviderResponse; no
     // response at all stays a transport error, with no status.
-    let err = E::from_transport_error(crate::http_client::Error::InvalidStatusCodeWithDetails {
-        status: StatusCode::TOO_MANY_REQUESTS,
-        body: body.to_string(),
-        headers: retry_after_headers(),
-    });
-    assert!(matches!(err, E::ProviderResponse(_)));
+    let err = ProviderError::from_transport_error(
+        crate::http_client::Error::InvalidStatusCodeWithDetails {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            body: body.to_string(),
+            headers: retry_after_headers(),
+        },
+    );
+    assert!(matches!(err, ProviderError::ProviderResponse(_)));
     assert_eq!(err.provider_response_body(), Some(body));
     assert_eq!(
         err.provider_response_headers()
@@ -108,25 +110,25 @@ fn funnel_preserves_status_and_body() {
             .and_then(|value| value.to_str().ok()),
         Some("20"),
     );
-    let err = E::from_transport_error(crate::http_client::Error::StreamEnded);
-    assert!(matches!(err, E::Http(_)));
+    let err = ProviderError::from_transport_error(crate::http_client::Error::StreamEnded);
+    assert!(matches!(err, ProviderError::Http(_)));
     assert_eq!(err.provider_response_status(), None);
     // The `?` conversion is the same route.
-    let err: E = crate::http_client::Error::non_success_with_details(
+    let err: ProviderError = crate::http_client::Error::non_success_with_details(
         StatusCode::NOT_FOUND,
         http::HeaderMap::new(),
         body.to_string(),
     )
     .into();
-    assert!(matches!(err, E::ProviderResponse(_)));
+    assert!(matches!(err, ProviderError::ProviderResponse(_)));
 
     // Headers are only present when a capture path
     // preserved them. The status+body funnels never have any...
     for err in [
-        E::from_http_response(StatusCode::TOO_MANY_REQUESTS, body),
-        E::from_http_response(StatusCode::OK, body),
-        E::from_provider_body(body),
-        E::from_http_response(StatusCode::TOO_MANY_REQUESTS, body)
+        ProviderError::from_http_response(StatusCode::TOO_MANY_REQUESTS, body),
+        ProviderError::from_http_response(StatusCode::OK, body),
+        ProviderError::from_provider_body(body),
+        ProviderError::from_http_response(StatusCode::TOO_MANY_REQUESTS, body)
             .with_provider_request_id(Some("req_abc".to_string())),
     ] {
         assert!(
@@ -142,9 +144,9 @@ fn funnel_preserves_status_and_body() {
     // ...but a preserved response carries headers once attached, so
     // `Retry-After` stays readable on a 429 whether or not the provider
     // reported a request id.
-    let without_id = E::from_http_response(StatusCode::TOO_MANY_REQUESTS, body)
+    let without_id = ProviderError::from_http_response(StatusCode::TOO_MANY_REQUESTS, body)
         .with_response_headers(Some(retry_after_headers()));
-    let with_id = E::from_http_response(StatusCode::TOO_MANY_REQUESTS, body)
+    let with_id = ProviderError::from_http_response(StatusCode::TOO_MANY_REQUESTS, body)
         .with_provider_request_id(Some("req_abc".to_string()))
         .with_response_headers(Some(retry_after_headers()));
 

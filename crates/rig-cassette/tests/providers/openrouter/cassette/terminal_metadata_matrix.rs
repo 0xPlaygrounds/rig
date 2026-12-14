@@ -60,8 +60,6 @@ struct Observation {
     raw: Value,
 }
 
-type SharedObservation = Arc<Mutex<Option<Observation>>>;
-
 /// The raw keys no typed option covers.
 fn params(cell: Cell) -> Option<Value> {
     match cell.shape {
@@ -94,7 +92,11 @@ fn model_name(model: ModelVariant) -> &'static str {
     }
 }
 
-async fn run_cell(client: OpenAiModels, cell: Cell, observed: SharedObservation) -> Result<()> {
+async fn run_cell(
+    client: OpenAiModels,
+    cell: Cell,
+    observed: Arc<Mutex<Option<Observation>>>,
+) -> Result<()> {
     let model = client.completion(model_name(cell.model));
     let mut builder = CompletionRequest::new(prompt(cell))
         .provider_options(super::super::support::pinned_order(&["OpenAI"]))
@@ -218,7 +220,7 @@ fn recorded_envelope(chunks: &[Value]) -> Value {
     Value::Object(accumulated)
 }
 
-fn assert_cell(scenario: &str, cell: Cell, observed: SharedObservation) {
+fn assert_cell(scenario: &str, cell: Cell, observed: Arc<Mutex<Option<Observation>>>) {
     let request = recorded_request(scenario);
     match cell.shape {
         Shape::PlainOne => {

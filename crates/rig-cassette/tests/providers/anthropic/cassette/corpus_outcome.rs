@@ -17,6 +17,7 @@ use rig::error::ErrorKind;
 use rig::providers::anthropic::completion::CLAUDE_SONNET_4_6;
 use rig::streaming::Item;
 use rig::streaming::StreamEvent;
+use rig::wasm_compat::WasmBoxedStream;
 use rig_cassette::agent::AgentReplayExt;
 
 use super::super::support::{with_anthropic_cassette, with_anthropic_cassette_bogus_key};
@@ -29,7 +30,9 @@ pub(super) const NOTE_PREAMBLE: &str =
     "You are a note-taking assistant. Use the write_note tool to save notes.";
 pub(super) const NOTE_PROMPT: &str = "Save a note titled 'Rust' whose body is a 400-word essay on the history of the Rust programming language, then reply with just the word saved.";
 
-async fn final_output(stream: &mut rig::agent::StreamingResult) -> String {
+async fn final_output(
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
+) -> String {
     let mut output = None;
     while let Some(item) = stream.next().await {
         if let MultiTurnStreamItem::FinalResponse(response) = item.expect("the stream yields") {

@@ -15,7 +15,9 @@
 
 use std::collections::BTreeMap;
 
-use rig_core::completion::{MapOpt, On, Opt, OptionKey, OptionSchema, ProviderExtension, Supports};
+use rig_core::completion::{
+    MapOptionKey, On, OptionKey, OptionSchema, ProviderExtension, Schema, Supports,
+};
 use rig_core::providers::gemini::extension::{
     self as gemini, CandidateCount, GenerateContentReply, GenerationConfig, HarmBlockThreshold,
     HarmCategory, ImageConfig, MediaResolution, ResponseModality, SpeechConfig,
@@ -79,19 +81,21 @@ impl OptionSchema for Vertex {
 }
 
 /// `generationConfig.routingConfig`: how Vertex AI picks the model.
-pub const ROUTING: Opt<Vertex, RoutingConfig> =
-    Opt::new(Vertex(()), &["generationConfig", "routingConfig"]);
+pub const ROUTING: OptionKey<Schema<Vertex>, RoutingConfig> =
+    OptionKey::new(Vertex(()), &["generationConfig", "routingConfig"]);
 /// `generationConfig.audioTimestamp`: read timestamps in audio inputs.
-pub const AUDIO_TIMESTAMP: Opt<Vertex, bool> =
-    Opt::new(Vertex(()), &["generationConfig", "audioTimestamp"]);
+pub const AUDIO_TIMESTAMP: OptionKey<Schema<Vertex>, bool> =
+    OptionKey::new(Vertex(()), &["generationConfig", "audioTimestamp"]);
 /// `safetySettings`, which take the place of the `null` sent otherwise.
-pub const SAFETY_SETTINGS: Opt<Vertex, Vec<VertexSafetySetting>> =
-    Opt::new(Vertex(()), &["safetySettings"]);
+pub const SAFETY_SETTINGS: OptionKey<Schema<Vertex>, Vec<VertexSafetySetting>> =
+    OptionKey::new(Vertex(()), &["safetySettings"]);
 /// `labels`: user metadata Vertex AI reports billing by.
-pub const LABELS: MapOpt<Vertex, String, String> = MapOpt::new(Vertex(()), &["labels"]);
+pub const LABELS: MapOptionKey<Schema<Vertex>, String, String> =
+    MapOptionKey::new(Vertex(()), &["labels"]);
 /// `modelArmorConfig`: the Model Armor templates that screen the prompt and
 /// the reply.
-pub const MODEL_ARMOR: Opt<Vertex, ModelArmorConfig> = Opt::new(Vertex(()), &["modelArmorConfig"]);
+pub const MODEL_ARMOR: OptionKey<Schema<Vertex>, ModelArmorConfig> =
+    OptionKey::new(Vertex(()), &["modelArmorConfig"]);
 
 /// How Vertex AI picks the model that answers.
 #[non_exhaustive]
@@ -214,7 +218,7 @@ impl Supports<GenerateContentReply> for VertexExt {
 /// [`VertexExt`], and Vertex AI's own. A candidate key reads the first
 /// candidate, the one rig reads.
 pub mod reply {
-    use rig_core::completion::{Extra, ExtraKey, On};
+    use rig_core::completion::{ExtraKey, On, Schema};
     use rig_core::providers::gemini::extension::reply as gemini;
     use rig_core::providers::gemini::extension::{
         GroundingMetadata, LogprobsResult, ModalityTokenCount, PromptFeedback, SafetyRating,
@@ -228,10 +232,11 @@ pub mod reply {
     /// Gemini's [`RESPONSE_ID`](gemini::RESPONSE_ID) on Vertex AI.
     pub const RESPONSE_ID: ExtraKey<On<VertexExt>, String> = gemini::RESPONSE_ID.on();
     /// `createTime`, an RFC 3339 timestamp.
-    pub const CREATE_TIME: Extra<Vertex, String> = Extra::new(Vertex(()), &["createTime"]);
+    pub const CREATE_TIME: ExtraKey<Schema<Vertex>, String> =
+        ExtraKey::new(Vertex(()), &["createTime"]);
     /// `usageMetadata.trafficType`, such as `ON_DEMAND`.
-    pub const TRAFFIC_TYPE: Extra<Vertex, String> =
-        Extra::new(Vertex(()), &["usageMetadata", "trafficType"]);
+    pub const TRAFFIC_TYPE: ExtraKey<Schema<Vertex>, String> =
+        ExtraKey::new(Vertex(()), &["usageMetadata", "trafficType"]);
     /// Gemini's [`PROMPT_TOKENS_DETAILS`](gemini::PROMPT_TOKENS_DETAILS) on
     /// Vertex AI.
     pub const PROMPT_TOKENS_DETAILS: ExtraKey<On<VertexExt>, Vec<ModalityTokenCount>> =
@@ -257,7 +262,7 @@ pub mod reply {
     /// Gemini's [`FINISH_MESSAGE`](gemini::FINISH_MESSAGE) on Vertex AI.
     pub const FINISH_MESSAGE: ExtraKey<On<VertexExt>, String> = gemini::FINISH_MESSAGE.on();
     /// `citationMetadata.citations` of the candidate.
-    pub const CITATIONS: Extra<Vertex, Vec<VertexCitation>> = Extra::new(
+    pub const CITATIONS: ExtraKey<Schema<Vertex>, Vec<VertexCitation>> = ExtraKey::new(
         Vertex(()),
         &["candidates", "0", "citationMetadata", "citations"],
     );

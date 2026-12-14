@@ -3,10 +3,11 @@ use std::path::{Path, PathBuf};
 
 use rig_basics::subagents::{SubagentsPlugin, TASK};
 use rig_basics::telemetry::effect_log::EffectLogPlugin;
+use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector, ModelSpec, Pricing};
 use rig_core::completion::{Cost, Usage};
 use rig_core::providers::registry::ProviderId;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::{Invocation, SessionDir, SessionId};
 use rig_harness::rig_ecs::StopTurnsOnExit;
 use rig_harness_test_support::{
@@ -69,7 +70,7 @@ fn session(
     home: &Home,
     project: &Path,
     day: &str,
-    model: (&str, &MockCompletionModel),
+    model: (&str, &Model<MockScript, MockRuntime>),
     turns: usize,
 ) -> (App, SessionDir) {
     let Ok((id, dir)) = home.new_session() else {
@@ -176,7 +177,7 @@ fn reports_saved_sessions_by_model_project_and_day() {
     std::fs::create_dir_all(&p2).ok();
 
     // S1: P1, m-a, two requests with a tool call between, priced.
-    let s1 = MockCompletionModel::from_stream_turns([
+    let s1 = Model::from_stream_turns([
         call("c1", "noop", json!({}), Some(0.01)),
         answer("Done.", Some(0.01)),
     ]);
@@ -185,7 +186,7 @@ fn reports_saved_sessions_by_model_project_and_day() {
     // S2: P1, m-b, a `task` subagent: the parent asks three times, the
     // subagent once; whichever gets which text reply, the sums are these.
     let task = json!({ "description": "Look", "prompt": "Look around." });
-    let s2 = MockCompletionModel::from_stream_turns([
+    let s2 = Model::from_stream_turns([
         call("t1", TASK, task, Some(0.02)),
         answer("Started.", Some(0.02)),
         answer("Nothing here.", Some(0.02)),
@@ -193,7 +194,7 @@ fn reports_saved_sessions_by_model_project_and_day() {
     ]);
     let (open, s2_dir) = session(&home, &p1, "2026-10-09", ("test/m-b", &s2), 3);
     // S3: P2, m-a, one request saved without a price.
-    let s3 = MockCompletionModel::from_stream_turns([answer("Hi.", None)]);
+    let s3 = Model::from_stream_turns([answer("Hi.", None)]);
     let (s3, s3_dir) = session(&home, &p2, "2026-10-10", ("test/m-a", &s3), 1);
     drop(s3);
     let before = files(s2_dir.path());

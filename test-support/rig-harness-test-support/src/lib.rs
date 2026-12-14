@@ -13,18 +13,19 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use bevy_time::TimeUpdateStrategy;
+use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector, ModelSpec, Transport};
 use rig_core::effect::EffectId;
 use rig_core::http_client::{
-    self, BoxedStream, DynHttpClient, HttpClientExt, Method, Request, RequestBody, Response, Uri,
+    self, DynHttpClient, Error, HttpClientExt, Method, Request, RequestBody, Response, Uri,
 };
 use rig_core::message::{Message as ChatMessage, ToolFunction, ToolName};
 use rig_core::operation::Completion;
 use rig_core::providers::registry::{ConnectError, ProviderId};
 use rig_core::serve::ErasedHandler;
 use rig_core::serve::adapters::ModelAdapter;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
-use rig_core::wasm_compat::WasmCompatSend;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
+use rig_core::wasm_compat::{WasmBoxedStream, WasmCompatSend};
 use rig_ecs::effects::Handler;
 use rig_ecs::prelude::*;
 use rig_ecs::session_log::SessionStore;
@@ -150,7 +151,7 @@ pub fn hold_turn_calls(
 }
 
 /// `model` as the catalog's DeepSeek model.
-pub fn connect(model: &MockCompletionModel) -> Option<Connection> {
+pub fn connect(model: &Model<MockScript, MockRuntime>) -> Option<Connection> {
     let spec = Catalog::builtin()
         .resolve("deepseek/deepseek-flash")
         .ok()?
@@ -170,11 +171,11 @@ pub fn connect(model: &MockCompletionModel) -> Option<Connection> {
 /// so a model a test adds itself reaches no network either. A test that
 /// fakes HTTP wraps the connector's client again with its own.
 pub fn scripted_models<'a>(
-    served: impl IntoIterator<Item = (&'a str, &'a MockCompletionModel)>,
+    served: impl IntoIterator<Item = (&'a str, &'a Model<MockScript, MockRuntime>)>,
 ) -> Models {
     let mut connector = Connector::new(Catalog::default());
     connector.wrap_http(|_| DynHttpClient::new(Offline));
-    let mut vendors: HashMap<&str, (ProviderId, Vec<(String, MockCompletionModel)>)> =
+    let mut vendors: HashMap<&str, (ProviderId, Vec<(String, Model<MockScript, MockRuntime>)>)> =
         HashMap::new();
     for (reference, model) in served {
         let Some((vendor, name)) = reference.split_once('/') else {
@@ -214,7 +215,7 @@ pub struct Offline;
 impl Offline {
     /// The refusal of a request to `uri` with `method`. The query is left
     /// out, as some providers put the key there.
-    fn refuse<T>(method: &Method, uri: &Uri) -> http_client::Result<T> {
+    fn refuse<T>(method: &Method, uri: &Uri) -> Result<T, Error> {
         let host = uri.host().unwrap_or_default();
         let port = uri
             .port_u16()
@@ -230,8 +231,13 @@ impl HttpClientExt for Offline {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = Result<
+            Response<WasmBoxedStream<'static, Result<http_client::Bytes, Error>>>,
+            Error,
+        >,
+    > + WasmCompatSend
+    + 'static {
         std::future::ready(Self::refuse(req.method(), req.uri()))
     }
 }

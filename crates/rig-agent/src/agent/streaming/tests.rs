@@ -13,11 +13,13 @@ use crate::completion::{CompletionRequest, FinishReason, PromptError, ToolDefini
 use crate::run::{AgentRun, AgentRunStep};
 use crate::streaming::{Item, StreamEvent};
 use crate::test_utils::{
-    CapturedSpan, Counted, MockAddTool, MockCompletionModel, MockContextProbeTool, MockStreamEvent,
-    MockSubtractTool, SessionId, TraceCapture, drive_to_final_response, mock_final,
+    CapturedSpan, Counted, MockAddTool, MockContextProbeTool, MockRuntime, MockScript,
+    MockStreamEvent, MockSubtractTool, SessionId, TraceCapture, drive_to_final_response,
+    mock_final,
 };
 use crate::tool::ToolContext;
 use futures::{StreamExt, TryStreamExt};
+use rig_core::Model;
 use rig_core::message::{AssistantContent, Message, ToolChoice, ToolResultContent, UserContent};
 use rig_core::operation::Finish;
 use rig_core::providers::anthropic;
@@ -29,7 +31,7 @@ use std::time::Duration;
 
 #[tokio::test]
 async fn stream_to_stdout_returns_the_final_response() {
-    let model = MockCompletionModel::from_stream_turns([[
+    let model = Model::from_stream_turns([[
         MockStreamEvent::text("done"),
         MockStreamEvent::final_response(Usage::default()),
     ]]);
@@ -46,7 +48,7 @@ async fn stream_to_stdout_returns_the_final_response() {
 
 #[tokio::test]
 async fn text_only_stream_without_terminal_record_is_rejected_as_truncated() {
-    let model = MockCompletionModel::from_stream_turns([[MockStreamEvent::text("partial answer")]]);
+    let model = Model::from_stream_turns([[MockStreamEvent::text("partial answer")]]);
     let agent = Arc::new(AgentBuilder::new(model.clone()).build());
 
     let mut stream = agent.prompt("go").stream();
@@ -284,8 +286,8 @@ fn arithmetic_tool_definition(name: &str, description: &str) -> ToolDefinition {
     }
 }
 
-fn streaming_tool_then_text_model() -> MockCompletionModel {
-    MockCompletionModel::from_stream_turns([
+fn streaming_tool_then_text_model() -> Model<MockScript, MockRuntime> {
+    Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("tool_call_1", "add", serde_json::json!({"x": 1, "y": 2}))
                 .with_call_id("call_1"),
@@ -321,7 +323,7 @@ fn usage(input_tokens: u64, output_tokens: u64) -> Usage {
 
 #[tokio::test]
 async fn execution_commit_items_are_not_emitted_when_run_commit_fails() {
-    let runner = AgentBuilder::new(MockCompletionModel::from_turns([]))
+    let runner = AgentBuilder::new(Model::from_turns([]))
         .build()
         .prompt("go");
     let tool_snapshot = Arc::new(runner.tool_server_handle.snapshot_with_dynamic(&[]));
@@ -414,7 +416,7 @@ async fn assert_stream_usage_recorded_on_chat_spans(
     // unregistered callsites first-register against this subscriber, then
     // (2) rebuild the interest cache to heal callsites a foreign thread
     // already poisoned.
-    let warmup_model = MockCompletionModel::from_stream_turns([[
+    let warmup_model = Model::from_stream_turns([[
         MockStreamEvent::text("warmup"),
         MockStreamEvent::final_response(Usage::default()),
     ]]);
@@ -536,7 +538,7 @@ async fn capture_stream_message_telemetry(
     let spans = TraceCapture::default();
     let _default = tracing::subscriber::set_default(spans.subscriber());
 
-    let warmup_model = MockCompletionModel::from_stream_turns([[
+    let warmup_model = Model::from_stream_turns([[
         MockStreamEvent::text("warmup"),
         MockStreamEvent::final_response(Usage::default()),
     ]]);
@@ -554,7 +556,7 @@ async fn capture_stream_message_telemetry(
     tracing::callsite::rebuild_interest_cache();
     spans.clear();
 
-    let model = MockCompletionModel::from_stream_turns([[
+    let model = Model::from_stream_turns([[
         MockStreamEvent::text("stream response secret"),
         MockStreamEvent::final_response(Usage::default()),
     ]]);
@@ -591,7 +593,7 @@ async fn capture_unary_message_telemetry(
     let spans = TraceCapture::default();
     let _default = tracing::subscriber::set_default(spans.subscriber());
 
-    let warmup_agent = crate::agent::AgentBuilder::new(MockCompletionModel::text("warmup")).build();
+    let warmup_agent = crate::agent::AgentBuilder::new(Model::text("warmup")).build();
     warmup_agent
         .prompt("warmup")
         .await
@@ -599,7 +601,7 @@ async fn capture_unary_message_telemetry(
     tracing::callsite::rebuild_interest_cache();
     spans.clear();
 
-    let model = MockCompletionModel::text("blocking response secret");
+    let model = Model::text("blocking response secret");
     let recorded_model = model.clone();
     let builder = AgentBuilder::new(model).preamble("blocking system secret");
     let agent = if record_telemetry_content {
@@ -743,12 +745,12 @@ async fn streamed_run_records_its_completion_once_at_the_end() {
     let _isolation = crate::test_utils::scoped_tracing_subscriber_guard().await;
     let spans = TraceCapture::default();
     let _default = tracing::subscriber::set_default(spans.subscriber());
-    let warmup = AgentBuilder::new(MockCompletionModel::text("warmup")).build();
+    let warmup = AgentBuilder::new(Model::text("warmup")).build();
     warmup.prompt("warmup").await.expect("warmup prompt");
     tracing::callsite::rebuild_interest_cache();
 
     let one_turn = || {
-        MockCompletionModel::from_stream_turns([[
+        Model::from_stream_turns([[
             MockStreamEvent::text("streamed answer"),
             MockStreamEvent::final_response(Usage::default()),
         ]])
@@ -789,7 +791,7 @@ async fn streaming_rejected_message_telemetry_does_not_record_output() {
     let spans = TraceCapture::default();
     let _default = tracing::subscriber::set_default(spans.subscriber());
 
-    let warmup_model = MockCompletionModel::from_stream_turns([[
+    let warmup_model = Model::from_stream_turns([[
         MockStreamEvent::text("warmup"),
         MockStreamEvent::final_response(Usage::default()),
     ]]);
@@ -807,7 +809,7 @@ async fn streaming_rejected_message_telemetry_does_not_record_output() {
     tracing::callsite::rebuild_interest_cache();
     spans.clear();
 
-    let model = MockCompletionModel::from_stream_turns([[
+    let model = Model::from_stream_turns([[
         MockStreamEvent::text("rejected stream output secret"),
         MockStreamEvent::tool_call(
             "tool_call_1",
@@ -947,7 +949,7 @@ fn final_response_serializes_completion_calls_with_missing_usage() {
 /// fragments, joined, read as the arguments the call ended with.
 #[tokio::test]
 async fn a_streamed_run_reads_back_item_by_item() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::reasoning_delta("rejected"),
             MockStreamEvent::final_response_with_total_tokens(1),
@@ -1028,13 +1030,9 @@ async fn a_streamed_run_reads_back_item_by_item() {
     );
 }
 
-fn streaming_final_only_model() -> MockCompletionModel {
-    MockCompletionModel::from_stream_turns([[MockStreamEvent::final_response_with_total_tokens(1)]])
+fn streaming_final_only_model() -> Model<MockScript, MockRuntime> {
+    Model::from_stream_turns([[MockStreamEvent::final_response_with_total_tokens(1)]])
 }
-
-/// A recorded tool-call delta: its part's position, the tool it names, and the fragment.
-type RecordedToolCallDelta = (usize, String, String);
-type RecordedReasoningDelta = (usize, String, String);
 
 #[derive(Clone)]
 struct RepairDefaultApiHook;
@@ -1083,13 +1081,14 @@ impl AgentHook for SkipDefaultApiHook {
 
 #[derive(Clone, Default)]
 struct RecordingToolCallDeltaHook {
-    deltas: Arc<Mutex<Vec<RecordedToolCallDelta>>>,
+    /// Each part's position, the tool it names, and the fragment.
+    deltas: Arc<Mutex<Vec<(usize, String, String)>>>,
     /// Stop the run at the first delta instead of continuing.
     stop: bool,
 }
 
 impl RecordingToolCallDeltaHook {
-    fn observed(&self) -> Vec<RecordedToolCallDelta> {
+    fn observed(&self) -> Vec<(usize, String, String)> {
         self.deltas
             .lock()
             .expect("tool call delta hook records mutex was poisoned")
@@ -1144,11 +1143,11 @@ impl AgentHook for RecordingTextDeltaHook {
 
 #[derive(Clone, Default)]
 struct RecordingReasoningDeltaHook {
-    deltas: Arc<Mutex<Vec<RecordedReasoningDelta>>>,
+    deltas: Arc<Mutex<Vec<(usize, String, String)>>>,
 }
 
 impl RecordingReasoningDeltaHook {
-    fn observed(&self) -> Vec<RecordedReasoningDelta> {
+    fn observed(&self) -> Vec<(usize, String, String)> {
         self.deltas
             .lock()
             .expect("reasoning delta hook records mutex was poisoned")
@@ -1181,7 +1180,7 @@ struct TerminatingReasoningDeltaHook {
 }
 
 impl TerminatingReasoningDeltaHook {
-    fn observed(&self) -> Vec<RecordedReasoningDelta> {
+    fn observed(&self) -> Vec<(usize, String, String)> {
         self.recorder.observed()
     }
 }
@@ -1221,7 +1220,7 @@ impl AgentHook for RetryFirstReasoningTurnHook {
 /// tools, exactly like the blocking path.
 #[tokio::test]
 async fn tool_context_reaches_tool_through_streaming_loop() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("tool_call_1", "context_probe", serde_json::json!({}))
                 .with_call_id("call_1"),
@@ -1255,7 +1254,7 @@ async fn tool_context_reaches_tool_through_streaming_loop() {
 
 #[tokio::test]
 async fn invalid_tool_call_hook_can_repair_streaming_tool_name() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call(
                 "tool_call_1",
@@ -1316,7 +1315,7 @@ async fn invalid_tool_call_hook_can_repair_streaming_tool_name() {
 #[tokio::test]
 async fn invalid_tool_call_hook_skip_emits_streaming_tool_result() {
     let add_calls = Arc::new(AtomicU32::new(0));
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call(
                 "tool_call_1",
@@ -1406,7 +1405,7 @@ async fn invalid_tool_call_hook_skip_emits_streaming_tool_result() {
 #[tokio::test]
 async fn invalid_tool_call_hook_retries_mixed_streaming_turn_without_executing_valid_call() {
     let add_calls = Arc::new(AtomicU32::new(0));
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::text("checking "),
             MockStreamEvent::tool_call("tool_call_1", "add", serde_json::json!({"x": 2, "y": 3}))
@@ -1527,7 +1526,7 @@ async fn invalid_tool_call_hook_retries_mixed_streaming_turn_without_executing_v
 #[tokio::test]
 async fn invalid_tool_call_hook_skips_mixed_streaming_turn_without_executing_valid_call() {
     let add_calls = Arc::new(AtomicU32::new(0));
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::text("checking "),
             MockStreamEvent::tool_call("tool_call_1", "add", serde_json::json!({"x": 2, "y": 3}))
@@ -1657,7 +1656,7 @@ async fn invalid_tool_call_hook_skips_mixed_streaming_turn_without_executing_val
 
 #[tokio::test]
 async fn invalid_completed_tool_call_skip_preserves_streaming_reasoning_history() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::text("checking "),
             MockStreamEvent::reasoning("reasoned step").with_reasoning_id("rs_1"),
@@ -1709,7 +1708,7 @@ async fn invalid_completed_tool_call_skip_preserves_streaming_reasoning_history(
 async fn invalid_tool_call_delta_retry_uses_structured_tool_feedback() {
     let delta_hook = RecordingToolCallDeltaHook::default();
     let add_calls = Arc::new(AtomicU32::new(0));
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::text("checking "),
             MockStreamEvent::reasoning_delta_with_id("rs_1", "diagnostic reason"),
@@ -1848,7 +1847,7 @@ async fn invalid_tool_call_delta_retry_uses_structured_tool_feedback() {
 #[tokio::test]
 async fn invalid_tool_call_delta_retry_resets_streaming_text_delta_state() {
     let text_hook = RecordingTextDeltaHook::default();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::text("stale "),
             MockStreamEvent::tool_call_arguments_delta("tool_call_1", r#"{"x":2,"y":3}"#),
@@ -1886,7 +1885,7 @@ async fn invalid_tool_call_delta_retry_resets_streaming_text_delta_state() {
 async fn invalid_tool_call_delta_skip_uses_structured_tool_feedback() {
     let delta_hook = RecordingToolCallDeltaHook::default();
     let add_calls = Arc::new(AtomicU32::new(0));
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::text("checking "),
             MockStreamEvent::tool_call("tool_call_0", "add", serde_json::json!({"x": 1, "y": 2}))
@@ -2024,7 +2023,7 @@ async fn invalid_tool_call_delta_skip_uses_structured_tool_feedback() {
 async fn multiple_valid_streaming_tool_calls_execute_after_batch_validation() {
     let add_calls = Arc::new(AtomicU32::new(0));
     let subtract_calls = Arc::new(AtomicU32::new(0));
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("tool_call_1", "add", serde_json::json!({"x": 1, "y": 2}))
                 .with_call_id("call_1"),
@@ -2093,7 +2092,7 @@ async fn multiple_valid_streaming_tool_calls_execute_after_batch_validation() {
 
 #[tokio::test]
 async fn disallowed_specific_tool_call_fails_before_streaming_second_request() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call(
                 "tool_call_1",
@@ -2161,7 +2160,7 @@ async fn disallowed_specific_tool_call_fails_before_streaming_second_request() {
 
 #[tokio::test]
 async fn tool_call_fragments_before_the_name_stream_once_the_call_is_named() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call_arguments_delta("tool_1", "{\"x\":1,"),
             MockStreamEvent::tool_call_name_delta("tool_1", "add"),
@@ -2222,7 +2221,7 @@ async fn tool_call_fragments_before_the_name_stream_once_the_call_is_named() {
 
 #[tokio::test]
 async fn stream_prompt_observes_interleaved_reasoning_deltas_before_unchanged_emit() {
-    let model = MockCompletionModel::from_stream_turns([[
+    let model = Model::from_stream_turns([[
         MockStreamEvent::reasoning_delta("first "),
         MockStreamEvent::reasoning_delta_with_id("rs_b", "beta"),
         MockStreamEvent::reasoning_delta("second"),
@@ -2290,7 +2289,7 @@ async fn stream_prompt_observes_interleaved_reasoning_deltas_before_unchanged_em
 
 #[tokio::test]
 async fn stream_prompt_reasoning_delta_stop_prevents_emit_and_later_hook_dispatch() {
-    let model = MockCompletionModel::from_stream_turns([[
+    let model = Model::from_stream_turns([[
         MockStreamEvent::reasoning_delta_with_id("rs_1", "blocked"),
         MockStreamEvent::reasoning_delta_with_id("rs_1", "later"),
         MockStreamEvent::final_response_with_total_tokens(2),
@@ -2340,7 +2339,7 @@ async fn stream_prompt_reasoning_delta_stop_prevents_emit_and_later_hook_dispatc
 
 #[tokio::test]
 async fn stream_prompt_reasoning_delta_hook_observes_retried_turns_as_provisional() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         [
             MockStreamEvent::reasoning_delta("rejected"),
             MockStreamEvent::final_response_with_total_tokens(1),
@@ -2386,7 +2385,7 @@ async fn stream_prompt_reasoning_delta_hook_observes_retried_turns_as_provisiona
 
 #[tokio::test]
 async fn stream_prompt_emits_tool_call_deltas_after_hook_continue() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call_name_delta("tool_1", "add"),
             MockStreamEvent::tool_call_arguments_delta("tool_1", "{\"x\":1,"),
@@ -2435,7 +2434,7 @@ async fn stream_prompt_emits_tool_call_deltas_after_hook_continue() {
 
 #[tokio::test]
 async fn stream_prompt_tool_call_deltas_hook_termination_prevents_delta_emit() {
-    let model = MockCompletionModel::from_stream_turns([[
+    let model = Model::from_stream_turns([[
         MockStreamEvent::tool_call_name_delta("tool_1", "add"),
         MockStreamEvent::tool_call_arguments_delta("tool_1", "{\"x\":1}"),
         MockStreamEvent::final_response_with_total_tokens(3),
@@ -2491,7 +2490,7 @@ async fn stream_prompt_tool_call_deltas_hook_termination_prevents_delta_emit() {
 #[tokio::test(flavor = "current_thread")]
 async fn stream_prompt_records_single_call_usage_on_chat_span_under_outer_span() {
     let call_usage = usage(10, 2);
-    let model = MockCompletionModel::from_stream_turns([[
+    let model = Model::from_stream_turns([[
         MockStreamEvent::text("done"),
         MockStreamEvent::final_response(call_usage),
     ]]);
@@ -2504,7 +2503,7 @@ async fn stream_prompt_records_single_call_usage_on_chat_span_under_outer_span()
 async fn stream_prompt_records_multi_turn_usage_on_chat_spans_under_outer_span() {
     let first_call_usage = usage(10, 2);
     let second_call_usage = usage(25, 5);
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("tool_call_1", "add", serde_json::json!({"x": 1, "y": 2}))
                 .with_call_id("call_1"),
@@ -2558,11 +2557,10 @@ async fn final_response_can_remain_empty_for_truly_textless_turns() {
 /// a provider cannot be made to emit an exactly-empty `MAX_TOKENS` turn.
 #[tokio::test]
 async fn empty_turn_truncated_at_max_tokens_is_an_error_not_an_empty_answer() {
-    let model =
-        MockCompletionModel::from_stream_turns([[MockStreamEvent::FinalResponse(Finish {
-            reason: Some(FinishReason::Length),
-            ..mock_final(Usage::default())
-        })]]);
+    let model = Model::from_stream_turns([[MockStreamEvent::FinalResponse(Finish {
+        reason: Some(FinishReason::Length),
+        ..mock_final(Usage::default())
+    })]]);
     let agent = AgentBuilder::new(model).build();
 
     let mut stream = agent.prompt("write a long essay").stream();
@@ -2604,7 +2602,7 @@ async fn empty_turn_truncated_at_max_tokens_is_an_error_not_an_empty_answer() {
 /// answer: only a turn that delivered nothing is an error.
 #[tokio::test]
 async fn partial_output_truncated_at_max_tokens_stays_a_valid_answer() {
-    let model = MockCompletionModel::from_stream_turns([[
+    let model = Model::from_stream_turns([[
         MockStreamEvent::Text("a partial ans".to_string()),
         MockStreamEvent::FinalResponse(Finish {
             reason: Some(FinishReason::Length),
@@ -2648,11 +2646,10 @@ async fn partial_output_truncated_at_max_tokens_stays_a_valid_answer() {
 /// A content-filtered turn that delivered nothing fails like a truncated one.
 #[tokio::test]
 async fn empty_content_filtered_turn_is_an_error_not_an_empty_answer() {
-    let model =
-        MockCompletionModel::from_stream_turns([[MockStreamEvent::FinalResponse(Finish {
-            reason: Some(FinishReason::ContentFilter),
-            ..mock_final(Usage::default())
-        })]]);
+    let model = Model::from_stream_turns([[MockStreamEvent::FinalResponse(Finish {
+        reason: Some(FinishReason::ContentFilter),
+        ..mock_final(Usage::default())
+    })]]);
     let agent = AgentBuilder::new(model).build();
 
     let mut stream = agent.prompt("something the filter rejects").stream();
@@ -2690,11 +2687,10 @@ async fn empty_content_filtered_turn_is_an_error_not_an_empty_answer() {
 /// turn ending in one fails the run instead of finishing with `""`.
 #[tokio::test]
 async fn empty_turn_with_an_unknown_finish_reason_fails_the_run() {
-    let model =
-        MockCompletionModel::from_stream_turns([[MockStreamEvent::FinalResponse(Finish {
-            reason: Some(FinishReason::Other("PROVIDER_SPECIFIC".to_string())),
-            ..mock_final(Usage::default())
-        })]]);
+    let model = Model::from_stream_turns([[MockStreamEvent::FinalResponse(Finish {
+        reason: Some(FinishReason::Other("PROVIDER_SPECIFIC".to_string())),
+        ..mock_final(Usage::default())
+    })]]);
     let agent = AgentBuilder::new(model).build();
 
     let mut stream = agent.prompt("say nothing").stream();
@@ -2727,7 +2723,7 @@ async fn empty_turn_with_an_unknown_finish_reason_fails_the_run() {
 /// not an answer, since providers count thinking tokens against the cap.
 #[tokio::test]
 async fn reasoning_only_turn_truncated_at_max_tokens_is_an_error() {
-    let model = MockCompletionModel::from_stream_turns([[
+    let model = Model::from_stream_turns([[
         MockStreamEvent::reasoning("thinking hard and never reaching an answer"),
         MockStreamEvent::FinalResponse(Finish {
             reason: Some(FinishReason::Length),
@@ -2764,7 +2760,7 @@ async fn reasoning_only_turn_truncated_at_max_tokens_is_an_error() {
 /// A reasoning-only turn stopped by a content filter fails the same way.
 #[tokio::test]
 async fn reasoning_only_turn_content_filtered_is_an_error() {
-    let model = MockCompletionModel::from_stream_turns([[
+    let model = Model::from_stream_turns([[
         MockStreamEvent::reasoning("considering something the filter rejects"),
         MockStreamEvent::FinalResponse(Finish {
             reason: Some(FinishReason::ContentFilter),
@@ -2806,7 +2802,7 @@ async fn reasoning_only_turn_content_filtered_is_an_error() {
 /// answer.
 #[tokio::test]
 async fn reasoning_then_text_truncated_stays_a_valid_answer() {
-    let model = MockCompletionModel::from_stream_turns([[
+    let model = Model::from_stream_turns([[
         MockStreamEvent::reasoning("weighing the options"),
         MockStreamEvent::Text("the answer so f".to_string()),
         MockStreamEvent::FinalResponse(Finish {
@@ -2847,7 +2843,7 @@ async fn reasoning_then_text_truncated_stays_a_valid_answer() {
 /// push (CONTRACT §4).
 #[tokio::test]
 async fn partial_reasoning_reaches_the_consumer_when_the_truncated_turn_errors() {
-    let model = MockCompletionModel::from_stream_turns([[
+    let model = Model::from_stream_turns([[
         MockStreamEvent::reasoning("partial thinking worth keeping"),
         MockStreamEvent::FinalResponse(Finish {
             reason: Some(FinishReason::Length),
@@ -3102,7 +3098,7 @@ async fn run_channel_try_next_drains_from_a_tick_loop() {
 /// closes without a final response.
 #[tokio::test]
 async fn run_channel_reports_stream_errors_on_the_future() {
-    let model = MockCompletionModel::text("unused");
+    let model = Model::text("unused");
     let agent = AgentBuilder::new(model).build();
 
     let (run, events) = agent.prompt("budget of zero").max_turns(0).run_channel();
@@ -3123,7 +3119,7 @@ async fn a_stream_starts_on_first_poll_under_its_construction_span() {
     let spans = TraceCapture::default();
     let _default = tracing::subscriber::set_default(spans.subscriber());
     let agent = || {
-        AgentBuilder::new(MockCompletionModel::from_stream_turns([[
+        AgentBuilder::new(Model::from_stream_turns([[
             MockStreamEvent::text("done"),
             MockStreamEvent::final_response(Usage::default()),
         ]]))
@@ -3165,12 +3161,12 @@ async fn a_blocking_run_belongs_to_the_span_it_was_started_in() {
     let spans = TraceCapture::default();
     let _default = tracing::subscriber::set_default(spans.subscriber());
 
-    let warmup_agent = AgentBuilder::new(MockCompletionModel::text("warmup")).build();
+    let warmup_agent = AgentBuilder::new(Model::text("warmup")).build();
     warmup_agent.prompt("warmup").await.expect("warmup");
     tracing::callsite::rebuild_interest_cache();
     spans.clear();
 
-    let agent = AgentBuilder::new(MockCompletionModel::text("done")).build();
+    let agent = AgentBuilder::new(Model::text("done")).build();
     let outer_span = tracing::info_span!("outer");
     let run = outer_span.in_scope(|| agent.prompt("go").run());
     let response = tokio::spawn(run)
@@ -3196,7 +3192,9 @@ async fn a_blocking_run_belongs_to_the_span_it_was_started_in() {
 
 /// The argument fragments a streamed run forwarded, and the error that
 /// ended it, if any.
-async fn forwarded_arguments(mut stream: StreamingResult) -> (Vec<String>, Option<PromptError>) {
+async fn forwarded_arguments(
+    mut stream: WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
+) -> (Vec<String>, Option<PromptError>) {
     let mut arguments = Vec::new();
     while let Some(item) = stream.next().await {
         match item {
@@ -3214,7 +3212,7 @@ async fn forwarded_arguments(mut stream: StreamingResult) -> (Vec<String>, Optio
 
 #[tokio::test]
 async fn stream_prompt_emits_tool_call_deltas_without_hook() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call_name_delta("tool_1", "add"),
             MockStreamEvent::tool_call_arguments_delta("tool_1", "{\"x\":1,"),
@@ -3239,7 +3237,7 @@ async fn stream_prompt_emits_tool_call_deltas_without_hook() {
 /// its own part, and both execute once the turn ends.
 #[tokio::test]
 async fn interleaved_tool_calls_stream_under_their_own_parts() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call_name_delta("tool_1", "add"),
             MockStreamEvent::tool_call_name_delta("tool_2", "add"),
@@ -3300,7 +3298,7 @@ async fn interleaved_tool_calls_stream_under_their_own_parts() {
 
 #[tokio::test]
 async fn unknown_tool_call_name_delta_fails_before_streaming_delta_hook_or_emit() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call_name_delta("tool_1", "default_api"),
             MockStreamEvent::tool_call_arguments_delta("tool_1", "{\"x\":1}"),
@@ -3343,7 +3341,7 @@ async fn unknown_tool_call_name_delta_fails_before_streaming_delta_hook_or_emit(
 
 #[tokio::test]
 async fn tool_call_args_delta_before_unknown_name_fails_before_hook_or_emit() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call_arguments_delta("tool_1", "{\"x\":1}"),
             MockStreamEvent::tool_call_name_delta("tool_1", "default_api"),
@@ -3383,7 +3381,7 @@ async fn tool_call_args_delta_before_unknown_name_fails_before_hook_or_emit() {
 
 #[tokio::test]
 async fn tool_choice_none_holds_args_then_rejects_name_without_emit() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call_arguments_delta("tool_1", "{\"x\":1}"),
             MockStreamEvent::tool_call_name_delta("tool_1", "add"),
@@ -3430,7 +3428,7 @@ async fn tool_choice_none_holds_args_then_rejects_name_without_emit() {
 /// and fragments under the repaired name, then executes.
 #[tokio::test]
 async fn a_repaired_call_streams_its_held_fragments_under_the_repaired_name() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call_name_delta("tool_1", "default_api"),
             MockStreamEvent::tool_call_arguments_delta("tool_1", "{\"x\":1,"),
@@ -3495,7 +3493,7 @@ async fn a_repaired_call_streams_its_held_fragments_under_the_repaired_name() {
 #[tokio::test]
 async fn a_streamed_answer_with_an_unknown_finish_reason_needs_acceptance() {
     for accept in [false, true] {
-        let model = MockCompletionModel::from_stream_turns([[
+        let model = Model::from_stream_turns([[
             MockStreamEvent::text("answer"),
             MockStreamEvent::FinalResponse(Finish {
                 reason: Some(FinishReason::Other("weird".to_string())),
@@ -3537,7 +3535,7 @@ async fn a_streamed_answer_with_an_unknown_finish_reason_needs_acceptance() {
 /// of a call to the registered `add` is rejected.
 #[tokio::test]
 async fn a_streamed_turn_patched_to_tool_choice_none_rejects_a_skip() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("tool_1", "add", serde_json::json!({"x": 1, "y": 2})),
             MockStreamEvent::final_response_with_total_tokens(4),
@@ -3570,7 +3568,7 @@ async fn a_streamed_turn_patched_to_tool_choice_none_rejects_a_skip() {
 /// sent with: an agent-level `ToolChoice::None` patched to `Required`.
 #[tokio::test]
 async fn the_streamed_invalid_call_context_reports_the_patched_tool_choice() {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("tool_1", "default_api", serde_json::json!({"x": 1})),
             MockStreamEvent::final_response_with_total_tokens(4),
@@ -3695,8 +3693,8 @@ fn assert_stream_projects_history(ledger: &StreamedToolLedger) {
     );
 }
 
-fn mixed_valid_and_invalid_tool_turn_model() -> MockCompletionModel {
-    MockCompletionModel::from_stream_turns([
+fn mixed_valid_and_invalid_tool_turn_model() -> Model<MockScript, MockRuntime> {
+    Model::from_stream_turns([
         vec![
             MockStreamEvent::text("checking "),
             MockStreamEvent::tool_call("tool_call_1", "add", serde_json::json!({"x": 2, "y": 3}))
@@ -3792,7 +3790,7 @@ async fn a_preresolved_result_streams_exactly_once() {
     let saved = serde_json::to_string(&run).expect("run serializes");
     let restored: AgentRun = serde_json::from_str(&saved).expect("run restores");
 
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([[
+    let agent = AgentBuilder::new(Model::from_stream_turns([[
         MockStreamEvent::text("continued"),
         MockStreamEvent::final_response_with_total_tokens(6),
     ]]))
@@ -3868,7 +3866,7 @@ async fn a_run_resumed_mid_batch_announces_the_calls_it_answers() {
     let saved = serde_json::to_string(&run).expect("run serializes");
     let restored: AgentRun = serde_json::from_str(&saved).expect("run restores");
 
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([[
+    let agent = AgentBuilder::new(Model::from_stream_turns([[
         MockStreamEvent::text("continued"),
         MockStreamEvent::final_response_with_total_tokens(6),
     ]]))
@@ -3950,7 +3948,7 @@ async fn a_repeated_call_id_tags_the_result_whose_body_ran() {
     ));
     run.advertise_tools(1, vec![arithmetic_tool_definition("add", "Add").into()]);
 
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([[
+    let agent = AgentBuilder::new(Model::from_stream_turns([[
         MockStreamEvent::text("continued"),
         MockStreamEvent::final_response_with_total_tokens(6),
     ]]))

@@ -17,8 +17,6 @@ use crate::providers::minimax::{Family as MiniMaxFamily, family as minimax_famil
 
 use super::wire::Messages;
 
-type Policy = OptionPolicy<Messages>;
-
 /// The models fast mode runs on.
 const FAST_MODELS: &[&str] = &[
     super::completion::CLAUDE_FABLE_5_2,
@@ -189,18 +187,18 @@ fn stop_sequences(stop: &[String]) -> Mapping {
 
 // Each Messages-format dialect's option policy, which its
 // `Quirks::option_policy` names.
-pub(super) static ANTHROPIC: Policy = OptionPolicy(anthropic);
-pub(super) static MINIMAX: Policy = OptionPolicy(|wire, request, fields| {
+pub(super) static ANTHROPIC: OptionPolicy<Messages> = OptionPolicy(anthropic);
+pub(super) static MINIMAX: OptionPolicy<Messages> = OptionPolicy(|wire, request, fields| {
     minimax(request.model.as_deref().unwrap_or(&wire.model), fields)
 });
-pub(super) static XIAOMIMIMO: Policy =
+pub(super) static XIAOMIMIMO: OptionPolicy<Messages> =
     OptionPolicy(|_, request, fields| xiaomimimo(request, declares_tools(request), fields));
-pub(super) static OLLAMA: Policy = OptionPolicy(|_, _, fields| ollama(fields));
-pub(super) static IMPLICIT_CACHE: Policy =
+pub(super) static OLLAMA: OptionPolicy<Messages> = OptionPolicy(|_, _, fields| ollama(fields));
+pub(super) static IMPLICIT_CACHE: OptionPolicy<Messages> =
     OptionPolicy(|_, _, fields| implicit_cache_gateway(fields));
 /// A gateway's: no option mapping is known, so every option set but
 /// `cache_key` is refused, and `cache_key` is omitted from the request body.
-pub(super) static GATEWAY: Policy = OptionPolicy(|_, _, fields| {
+pub(super) static GATEWAY: OptionPolicy<Messages> = OptionPolicy(|_, _, fields| {
     crate::providers::internal::refuse_all(
         fields,
         "no option mapping is known for this Messages-format provider",

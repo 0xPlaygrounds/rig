@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::WriteTool;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Collected, Ended, app_on, calls, collect, connect, first_agent, log_ended, reply, run_until,
@@ -38,7 +39,12 @@ fn writes(id: &str, root: &Path, content: &str) -> [Vec<MockStreamEvent>; 2] {
 /// Runs a user message to an agent in the project `root`, answered by
 /// `model`, until a notice has `until`, and a few frames more, in case
 /// anything else would start; returns the app.
-fn run(store: &MemoryStore, root: &Path, model: &MockCompletionModel, until: &str) -> Option<App> {
+fn run(
+    store: &MemoryStore,
+    root: &Path,
+    model: &Model<MockScript, MockRuntime>,
+    until: &str,
+) -> Option<App> {
     let (mut app, wakes): (App, Receiver<()>) = app_on(store);
     app.insert_resource(ProjectRoot(root.to_path_buf()))
         .add_plugins((
@@ -74,7 +80,7 @@ fn a_failing_check_starts_a_fix_turn_until_it_passes() {
     let Some(dir) = dir else { return };
     let [bad, done] = writes("1", &dir, "bad");
     let [good, fixed] = writes("2", &dir, "ok");
-    let model = MockCompletionModel::from_stream_turns([bad, done, good, fixed]);
+    let model = Model::from_stream_turns([bad, done, good, fixed]);
     let app = run(&MemoryStore::default(), &dir, &model, "checks passed");
     assert!(app.is_some(), "the app starts");
     let Some(app) = app else { return };
@@ -108,7 +114,7 @@ fn a_check_that_keeps_failing_stops_after_max_rounds() {
     assert!(dir.is_some(), "a scratch project");
     let Some(dir) = dir else { return };
     let script = (1..=3).flat_map(|turn| writes(&turn.to_string(), &dir, "x"));
-    let model = MockCompletionModel::from_stream_turns(script);
+    let model = Model::from_stream_turns(script);
     let app = run(&MemoryStore::default(), &dir, &model, "still failing");
     assert!(app.is_some(), "the app starts");
     let Some(app) = app else { return };

@@ -1,8 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use rig_core::Model;
 use rig_core::message::{Message, ToolResultContent};
-use rig_core::test_utils::MockCompletionModel;
 use rig_harness_test_support::{
     Collected, Ended, app_in, collect, first_agent, log_ended, reply, run_until, scratch_home,
     scripted_models,
@@ -187,7 +187,7 @@ fn imports_resumes_and_reimports() {
     );
 
     // Resumed, it continues on the current model with a valid request.
-    let model = MockCompletionModel::from_stream_turns([reply("Done.")]);
+    let model = Model::from_stream_turns([reply("Done.")]);
     {
         let (mut resumed, wakes) = app_in(&home, &first.session);
         resumed

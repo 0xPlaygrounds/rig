@@ -51,7 +51,7 @@ use super::UNKNOWN_AGENT_NAME;
 /// events the medium adds.
 ///
 /// `O` is what `.await` recovers: `()` for the raw [`PromptResponse`], or a
-/// [`TypedOutput`](super::TypedOutput) for a [`TypedRun`](super::TypedRun).
+/// [`TypedOutput`](super::TypedOutput) for a typed run.
 #[derive(Clone)]
 #[must_use = "a run does nothing until awaited or driven"]
 pub struct AgentRunner<O = ()> {
@@ -177,7 +177,7 @@ impl<O> AgentRunner<O> {
 
     /// The store and log this run keeps its conversation in: none without a
     /// store, or with an explicit [`history`](AgentRunner::history).
-    pub(crate) fn memory_log(&self) -> Option<(super::memory::Memory, String)> {
+    pub(crate) fn memory_log(&self) -> Option<(Arc<dyn super::memory::Persist>, String)> {
         let memory = self
             .config
             .memory

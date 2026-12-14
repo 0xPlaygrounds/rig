@@ -385,9 +385,6 @@ mod plugin {
         }
     }
 
-    /// `(context_window, max_input_tokens, max_output_tokens)`.
-    type Limits = (Option<u32>, Option<u32>, Option<u32>);
-
     /// Normalizes or populates reasoning effort capabilities for bridged
     /// models so `/effort` offers the levels each harness actually takes.
     pub(super) fn enrich_reasoning(
@@ -465,7 +462,11 @@ mod plugin {
         spec
     }
 
-    fn catalog_limits(catalog: &Catalog, vendor: &str, id: &str) -> Option<Limits> {
+    fn catalog_limits(
+        catalog: &Catalog,
+        vendor: &str,
+        id: &str,
+    ) -> Option<(Option<u32>, Option<u32>, Option<u32>)> {
         let found = catalog
             .iter()
             .find(|spec| spec.provider.vendor() == vendor && spec.id == id)?;
@@ -476,7 +477,11 @@ mod plugin {
         ))
     }
 
-    fn lookup_limits(catalog: &Catalog, vendor: Vendor, id: &str) -> Option<Limits> {
+    fn lookup_limits(
+        catalog: &Catalog,
+        vendor: Vendor,
+        id: &str,
+    ) -> Option<(Option<u32>, Option<u32>, Option<u32>)> {
         match vendor {
             Vendor::ClaudeCode | Vendor::Codex => None,
             Vendor::Copilot => catalog_limits(catalog, "copilot", id),

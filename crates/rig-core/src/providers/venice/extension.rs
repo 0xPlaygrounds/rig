@@ -14,7 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::completion::{Opt, OptionSchema, ProviderExtension, SHARED, Supports};
+use crate::completion::{OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports};
 
 /// Venice's extension marker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,54 +39,55 @@ impl OptionSchema for VeniceShared {
 }
 
 /// `prompt_cache_key`: the prompt-cache routing key.
-pub const PROMPT_CACHE_KEY: Opt<VeniceShared, String> =
-    Opt::new(VeniceShared(()), &["prompt_cache_key"]);
+pub const PROMPT_CACHE_KEY: OptionKey<Schema<VeniceShared>, String> =
+    OptionKey::new(VeniceShared(()), &["prompt_cache_key"]);
 /// `venice_parameters.character_slug`: a public character to converse
 /// with, by slug.
-pub const CHARACTER_SLUG: Opt<VeniceShared, String> =
-    Opt::new(VeniceShared(()), &["venice_parameters", "character_slug"]);
+pub const CHARACTER_SLUG: OptionKey<Schema<VeniceShared>, String> =
+    OptionKey::new(VeniceShared(()), &["venice_parameters", "character_slug"]);
 /// `venice_parameters.strip_thinking_response`: strip `<think>` blocks
 /// from the reply.
-pub const STRIP_THINKING_RESPONSE: Opt<VeniceShared, bool> = Opt::new(
+pub const STRIP_THINKING_RESPONSE: OptionKey<Schema<VeniceShared>, bool> = OptionKey::new(
     VeniceShared(()),
     &["venice_parameters", "strip_thinking_response"],
 );
 /// `venice_parameters.enable_web_search`: the web-search mode.
-pub const ENABLE_WEB_SEARCH: Opt<VeniceShared, WebSearchMode> = Opt::new(
+pub const ENABLE_WEB_SEARCH: OptionKey<Schema<VeniceShared>, WebSearchMode> = OptionKey::new(
     VeniceShared(()),
     &["venice_parameters", "enable_web_search"],
 );
 /// `venice_parameters.enable_web_scraping`: scrape URLs found in the
 /// prompt.
-pub const ENABLE_WEB_SCRAPING: Opt<VeniceShared, bool> = Opt::new(
+pub const ENABLE_WEB_SCRAPING: OptionKey<Schema<VeniceShared>, bool> = OptionKey::new(
     VeniceShared(()),
     &["venice_parameters", "enable_web_scraping"],
 );
 /// `venice_parameters.enable_x_search`: use xAI's own search on Grok
 /// models.
-pub const ENABLE_X_SEARCH: Opt<VeniceShared, bool> =
-    Opt::new(VeniceShared(()), &["venice_parameters", "enable_x_search"]);
+pub const ENABLE_X_SEARCH: OptionKey<Schema<VeniceShared>, bool> =
+    OptionKey::new(VeniceShared(()), &["venice_parameters", "enable_x_search"]);
 /// `venice_parameters.enable_web_citations`: cite sources as `[REF]`
 /// markers.
-pub const ENABLE_WEB_CITATIONS: Opt<VeniceShared, bool> = Opt::new(
+pub const ENABLE_WEB_CITATIONS: OptionKey<Schema<VeniceShared>, bool> = OptionKey::new(
     VeniceShared(()),
     &["venice_parameters", "enable_web_citations"],
 );
 /// `venice_parameters.include_search_results_in_stream`: stream the search
 /// results too.
-pub const INCLUDE_SEARCH_RESULTS_IN_STREAM: Opt<VeniceShared, bool> = Opt::new(
+pub const INCLUDE_SEARCH_RESULTS_IN_STREAM: OptionKey<Schema<VeniceShared>, bool> = OptionKey::new(
     VeniceShared(()),
     &["venice_parameters", "include_search_results_in_stream"],
 );
 /// `venice_parameters.return_search_results_as_documents`: return the
 /// search results as tool-call documents.
-pub const RETURN_SEARCH_RESULTS_AS_DOCUMENTS: Opt<VeniceShared, bool> = Opt::new(
-    VeniceShared(()),
-    &["venice_parameters", "return_search_results_as_documents"],
-);
+pub const RETURN_SEARCH_RESULTS_AS_DOCUMENTS: OptionKey<Schema<VeniceShared>, bool> =
+    OptionKey::new(
+        VeniceShared(()),
+        &["venice_parameters", "return_search_results_as_documents"],
+    );
 /// `venice_parameters.include_venice_system_prompt`: include Venice's
 /// default system prompt.
-pub const INCLUDE_VENICE_SYSTEM_PROMPT: Opt<VeniceShared, bool> = Opt::new(
+pub const INCLUDE_VENICE_SYSTEM_PROMPT: OptionKey<Schema<VeniceShared>, bool> = OptionKey::new(
     VeniceShared(()),
     &["venice_parameters", "include_venice_system_prompt"],
 );
@@ -162,13 +163,14 @@ pub struct VeniceCost {
 /// Venice's reply keys.
 pub mod reply {
     use super::{VeniceCost, VeniceParametersEcho, VeniceShared};
-    use crate::completion::Extra;
+    use crate::completion::{ExtraKey, Schema};
 
     /// `venice_parameters`: the parameters Venice applied, echoed.
-    pub const VENICE_PARAMETERS: Extra<VeniceShared, VeniceParametersEcho> =
-        Extra::new(VeniceShared(()), &["venice_parameters"]);
+    pub const VENICE_PARAMETERS: ExtraKey<Schema<VeniceShared>, VeniceParametersEcho> =
+        ExtraKey::new(VeniceShared(()), &["venice_parameters"]);
     /// `cost`: what the request cost.
-    pub const COST: Extra<VeniceShared, VeniceCost> = Extra::new(VeniceShared(()), &["cost"]);
+    pub const COST: ExtraKey<Schema<VeniceShared>, VeniceCost> =
+        ExtraKey::new(VeniceShared(()), &["cost"]);
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@
 //! Only edges between workspace packages are followed. Target-specific
 //! dependencies count as live on every target, so a selection is never
 //! narrower than any platform's.
-use super::{Result, invalid};
+use super::{Error, invalid};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -56,9 +56,6 @@ impl Package {
     }
 }
 
-/// What a package compiles: each live workspace package and its features.
-pub(super) type Resolved = BTreeMap<usize, BTreeSet<String>>;
-
 #[derive(Debug)]
 pub(super) struct Graph {
     pub(super) packages: Vec<Package>,
@@ -74,7 +71,7 @@ pub(super) enum Features {
 }
 
 impl Graph {
-    pub(super) fn from_metadata(metadata: &Value) -> Result<Self> {
+    pub(super) fn from_metadata(metadata: &Value) -> Result<Self, Error> {
         let raw = metadata["packages"]
             .as_array()
             .ok_or_else(|| invalid("cargo metadata has no packages"))?;
@@ -87,7 +84,7 @@ impl Graph {
                     .map(Path::to_path_buf)
                     .ok_or_else(|| invalid("a package without a manifest path"))
             })
-            .collect::<Result<_>>()?;
+            .collect::<Result<_, Error>>()?;
         let mut packages = Vec::new();
         for (p, dir) in raw.iter().zip(&dirs) {
             let name = p["name"]
@@ -198,12 +195,17 @@ impl Graph {
 
     /// What `root` compiles with `features`, and with its dev-dependencies
     /// when `tests` (its test targets are built).
-    pub(super) fn resolve(&self, root: usize, features: &Features, tests: bool) -> Resolved {
+    pub(super) fn resolve(
+        &self,
+        root: usize,
+        features: &Features,
+        tests: bool,
+    ) -> BTreeMap<usize, BTreeSet<String>> {
         let mut state = Resolve {
             graph: self,
             root,
             tests,
-            enabled: Resolved::new(),
+            enabled: BTreeMap::new(),
             deps_on: BTreeSet::new(),
             queue: VecDeque::new(),
         };
@@ -430,7 +432,7 @@ struct Resolve<'a> {
     graph: &'a Graph,
     root: usize,
     tests: bool,
-    enabled: Resolved,
+    enabled: BTreeMap<usize, BTreeSet<String>>,
     deps_on: BTreeSet<(usize, String)>,
     queue: VecDeque<Event>,
 }

@@ -211,9 +211,6 @@ pub struct Observation {
     pub tool_calls: usize,
 }
 
-/// Shared slot the cell body fills and the post-cassette assertion reads.
-pub type Observed = Arc<std::sync::Mutex<Option<Observation>>>;
-
 /// Continue the ported history on the target wire.
 pub async fn run(
     model: impl Into<rig_core::DynModel<rig_core::operation::Completion>>,

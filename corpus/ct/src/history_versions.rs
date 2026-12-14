@@ -115,19 +115,16 @@ pub struct ConvVersions {
 #[derive(Component, Debug)]
 pub struct Shadow(Chat);
 
-/// An agent as recording reads it.
-type Recording<'a> = (
-    Entity,
-    Ref<'a, Conversation>,
-    &'a mut ConvVersions,
-    Option<&'a mut Shadow>,
-);
-
 /// Folds each agent's saved changes into its shadow, keeping a version of
 /// each that is not an append.
 fn record(
     mut committed: MessageReader<ConversationChanged>,
-    mut agents: Query<Recording>,
+    mut agents: Query<(
+        Entity,
+        Ref<Conversation>,
+        &mut ConvVersions,
+        Option<&mut Shadow>,
+    )>,
     mut commands: Commands,
 ) {
     let mut changes: HashMap<Entity, Vec<&ChangeRecord>> = HashMap::new();

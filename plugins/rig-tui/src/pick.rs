@@ -507,10 +507,6 @@ fn carried(choosing: PickerInput, old: &Ask, new: &Ask) -> PickerInput {
     }
 }
 
-/// The pickers and questions shown, with what the user did in them: one at
-/// most.
-pub(crate) type Showing<'w, 's> = Query<'w, 's, (Entity, &'static mut PickerInput)>;
-
 /// Keeps the queue of pickers and questions in the order they came, and
 /// the first one shown: a new one waits, one closed or answered elsewhere
 /// leaves, a changed question's successor takes its place with what the
@@ -522,7 +518,7 @@ pub(crate) fn queue_choices(
     (pickers, filled): (Query<Entity, Added<Picker>>, Query<(), Changed<Picker>>),
     asks: Query<(Entity, &Effect, &Ask), Added<Ask>>,
     (superseded, every_ask): (Query<(&Ask, &SupersededBy)>, Query<&Ask>),
-    mut showing: Showing,
+    mut showing: Query<(Entity, &mut PickerInput)>,
     choices: Choices,
     mut commands: Commands,
 ) {
@@ -719,7 +715,7 @@ pub(crate) fn take_down(shown: Entity, commands: &mut Commands) {
 pub(crate) fn show_first(
     view: &TuiView,
     choices: &Choices,
-    (showing, input): (&Showing, &mut Editor),
+    (showing, input): (&Query<(Entity, &mut PickerInput)>, &mut Editor),
     commands: &mut Commands,
 ) {
     for (entity, shown) in showing {

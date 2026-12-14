@@ -63,9 +63,6 @@ impl std::fmt::Display for Fact {
     }
 }
 
-/// The distinct facts of one body.
-pub(crate) type Facts = BTreeSet<Fact>;
-
 /// One recorded exchange: its request (`when`) and reply (`then`).
 #[derive(Debug, Deserialize)]
 pub(crate) struct Interaction {
@@ -184,9 +181,9 @@ pub(crate) fn path_template(path: &str) -> String {
 /// The facts of a request body: one per object of a JSON body, or the one
 /// fact `$ <kind>` of a body that is empty, binary, multipart (its sorted
 /// field names) or text.
-pub(crate) fn request_facts(request: &Exchange) -> Facts {
+pub(crate) fn request_facts(request: &Exchange) -> BTreeSet<Fact> {
     let root = |object: String| {
-        Facts::from([Fact {
+        BTreeSet::from([Fact {
             path: "$".to_owned(),
             object,
         }])
@@ -217,8 +214,8 @@ pub(crate) fn request_facts(request: &Exchange) -> Facts {
 
 /// Every object of `value` as a [`Fact`], and the root as one when it is not
 /// an object. The string value of a key in `keep` survives.
-pub(crate) fn facts(value: &Value, keep: &[&str]) -> Facts {
-    let mut out = Facts::new();
+pub(crate) fn facts(value: &Value, keep: &[&str]) -> BTreeSet<Fact> {
+    let mut out = BTreeSet::new();
     if !value.is_object() {
         out.insert(Fact {
             path: "$".to_owned(),
@@ -229,7 +226,7 @@ pub(crate) fn facts(value: &Value, keep: &[&str]) -> Facts {
     out
 }
 
-fn walk_facts(out: &mut Facts, path: String, value: &Value, keep: &[&str]) {
+fn walk_facts(out: &mut BTreeSet<Fact>, path: String, value: &Value, keep: &[&str]) {
     match value {
         Value::Array(items) => {
             let path = format!("{path}[]");

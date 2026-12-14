@@ -6,11 +6,12 @@ use std::borrow::Cow;
 use corpus_ho::exit_notes::{ExitNotesPlugin, NotesCall};
 use rig_basics::BasicCommandsPlugin;
 use rig_basics::telemetry::effect_log::EffectLogPlugin;
+use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector, ModelSpec, Transport};
 use rig_core::operation::Completion;
 use rig_core::providers::registry::{ConnectError, ProviderId};
 use rig_core::serve::adapters::ModelAdapter;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::{Home, Invocation, SessionId};
 use rig_harness::host::exit::ExitPlugin;
 use rig_harness_test_support::{
@@ -111,10 +112,10 @@ fn record(
     home: &Home,
     id: &SessionId,
     path: &str,
-    to: fn(&MockCompletionModel) -> Option<Connection>,
+    to: fn(&Model<MockScript, MockRuntime>) -> Option<Connection>,
     quit_in: Option<&std::path::Path>,
 ) -> Vec<serde_json::Value> {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls(
             "call-1",
             "write",
@@ -179,7 +180,7 @@ fn a_recorded_session_replays_without_model_or_tools_and_a_changed_prompt_diverg
 
     // `--replay=DIR`, on a model that has no reply: the same conversation,
     // with no model call and no write, in a session that is gone after.
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let (mut app, wakes) = app_in(&home, &replay_id);
     app.insert_resource(Invoked {
         args: Invocation {
@@ -253,7 +254,7 @@ fn keyless() -> Option<Models> {
 }
 
 /// `model` as [`KEYLESS`], as if its key were there.
-fn keyed(model: &MockCompletionModel) -> Option<Connection> {
+fn keyed(model: &Model<MockScript, MockRuntime>) -> Option<Connection> {
     let spec = keyless()?.0.catalog().resolve(KEYLESS).ok()?.shared();
     let handler = ModelAdapter::<Completion>::new(spec.reference(), model.clone());
     Some(Connection {
@@ -356,7 +357,7 @@ fn a_session_quit_under_exit_notes_replays_its_summary_call() {
         "{summarized:?}"
     );
 
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let (mut app, wakes) = app_in(&home, &replay_id);
     let dir = home
         .session(&recorded_id)
@@ -435,7 +436,7 @@ fn replays_its_exit(name: &str, number: &str, failed: ExitReason) {
     let home = scratch_home(&format!("session-replay-{name}"));
     let id = |id: String| id.parse().unwrap_or_else(|_| SessionId::generate());
     let (recorded_id, replay_id) = (id(format!("{number}-1")), id(format!("{number}-2")));
-    let model = MockCompletionModel::from_stream_turns([reply("done")]);
+    let model = Model::from_stream_turns([reply("done")]);
     let (mut app, wakes) = app_in(&home, &recorded_id);
     with_agents(&mut app, connect(&model));
     app.add_plugins((EffectLogPlugin, ExitPlugin));
@@ -459,7 +460,7 @@ fn replays_its_exit(name: &str, number: &str, failed: ExitReason) {
     // The effect log is written at the end of the frame.
     app.update();
 
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let (mut app, wakes) = app_in(&home, &replay_id);
     let dir = home.session(&recorded_id).path().to_string_lossy().into();
     app.insert_resource(Invoked {
@@ -504,7 +505,7 @@ fn a_killed_session_replays_without_starting_an_exit_summary() {
     let recorded = record(&home, &recorded_id, &file.to_string_lossy(), connect, None);
     std::fs::remove_file(&file).ok();
 
-    let model = MockCompletionModel::from_stream_turns([reply(SUMMARY)]);
+    let model = Model::from_stream_turns([reply(SUMMARY)]);
     let (mut app, wakes) = app_in(&home, &replay_id);
     let dir = home.session(&recorded_id).path().to_string_lossy().into();
     app.insert_resource(Invoked {
@@ -557,7 +558,7 @@ fn a_recorded_call_is_answered_before_a_guard_decides_it() {
     let recorded = record(&home, &id, &file.to_string_lossy(), connect, None);
     std::fs::remove_file(&file).ok();
     let source = recorded_source(home.session(&id).path());
-    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let (mut app, wakes) = app_on(&MemoryStore::default());
     with_agents(&mut app, connect(&model));
     if let Ok(source) = source {
@@ -608,7 +609,11 @@ const SUBAGENT_ID: &str = "sub-1";
 
 /// The kernel, the subagents and the write tool, as [`with_agents`] has
 /// them: the primary agent on `main`, every subagent on `sub`.
-fn with_subagents(app: &mut App, main: &MockCompletionModel, sub: &MockCompletionModel) {
+fn with_subagents(
+    app: &mut App,
+    main: &Model<MockScript, MockRuntime>,
+    sub: &Model<MockScript, MockRuntime>,
+) {
     with_agents(app, None);
     app.insert_resource(Models(Connector::new(Catalog::default())));
     let (main, sub) = (connect(main), connect(sub));
@@ -646,7 +651,7 @@ fn a_session_that_waits_on_a_subagent_replays_whole() {
     let home = scratch_home("session-replay-subagent");
     let id = |id: &str| id.parse().unwrap_or_else(|_| SessionId::generate());
     let (recorded_id, replay_id) = (id("4-1"), id("4-2"));
-    let main = MockCompletionModel::from_stream_turns([
+    let main = Model::from_stream_turns([
         calls(
             "c1",
             rig_basics::subagents::TASK,
@@ -659,7 +664,7 @@ fn a_session_that_waits_on_a_subagent_replays_whole() {
         ),
         reply("It said ok."),
     ]);
-    let sub = MockCompletionModel::from_stream_turns([reply("ok")]);
+    let sub = Model::from_stream_turns([reply("ok")]);
     let (mut app, wakes) = app_in(&home, &recorded_id);
     with_subagents(&mut app, &main, &sub);
     app.add_plugins(EffectLogPlugin)
@@ -686,8 +691,8 @@ fn a_session_that_waits_on_a_subagent_replays_whole() {
     let recorded_dir = home.session(&recorded_id).path().to_owned();
 
     let (empty, none) = (
-        MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()),
-        MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()),
+        Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()),
+        Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()),
     );
     let (mut app, wakes) = app_in(&home, &replay_id);
     app.insert_resource(Invoked {

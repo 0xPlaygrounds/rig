@@ -83,7 +83,7 @@ fn resume_named(test: &str, name: &str, other: &str) -> Option<(Option<String>, 
     let root = std::env::temp_dir().join(format!("rig-resume-{test}-{}", std::process::id()));
     fs::remove_dir_all(&root).ok();
     let home = Home::at(&root);
-    let named = |name: &str| -> Result<SessionId> {
+    let named = |name: &str| -> Result<SessionId, Box<dyn Error>> {
         let (id, session) = home.new_session()?;
         session.mark_saved()?;
         // Written raw, as a name file from anywhere may hold it.
@@ -469,7 +469,7 @@ printf 'rig-describe 1\\ncommand\\tstats\\t-\\theadless\\tsession\\tCount\\n' > 
     let home = builds("report", describe, "exit 0");
     let run = RunDir::at(home.runs().join("report"));
     let session = SessionId::generate();
-    let read = (|| -> Result<_> {
+    let read = (|| -> Result<_, Box<dyn Error>> {
         let staged = select(&at(&home, Path::new(NO_LAUNCHER))?, &session, &run, None)?;
         let again = build::described(
             &at(&home, Path::new(NO_LAUNCHER))?,
@@ -638,7 +638,7 @@ fn a_resumed_session_whose_directory_cannot_be_read_is_refused() {
 fn a_refused_switch_goes_back_to_the_session_it_left() {
     let home = builds("switch-back", "", "");
     let back = locks::hold_run(&home).and_then(|run| {
-        let saved = || -> Result<SessionId> {
+        let saved = || -> Result<SessionId, Box<dyn Error>> {
             let (id, session) = home.new_session()?;
             session.mark_saved()?;
             Ok(id)
@@ -861,7 +861,7 @@ fn a_trial_stopped_by_a_heard_ctrl_c_is_not_rejected() {
 /// Writes an agent's log holding a user message where the default store
 /// keeps it, `logs/<agent>.jsonl`, as a session whose saved marker could
 /// not be written has it.
-fn log_a_conversation(session: &rig_harness_protocol::SessionDir) -> Result<()> {
+fn log_a_conversation(session: &rig_harness_protocol::SessionDir) -> Result<(), Box<dyn Error>> {
     let logs = session.path().join("logs");
     fs::create_dir_all(&logs)?;
     let log = r#"{"seq":0,"n":3,"t":1700000000000,"type":"header","format":"rig-session/2","log":"0a589d65-24d0-42bc-ae72-da7e134a17a6","lineage":1}
@@ -941,7 +941,7 @@ const REPLACE_LAUNCHER: &str =
 fn reloaded(test: &str, reload: Reload) -> Option<(Ended, PathBuf, SessionId, SessionId, bool)> {
     let home = builds(&format!("replaced-{test}"), "", "");
     let ran = locks::hold_run(&home).and_then(|run| {
-        let session = |saved: bool| -> Result<SessionId> {
+        let session = |saved: bool| -> Result<SessionId, Box<dyn Error>> {
             let (id, session) = home.new_session()?;
             if saved {
                 session.mark_saved()?;
@@ -1111,7 +1111,7 @@ fn a_reload_after_the_launcher_was_replaced_restarts_on_the_new_one() {
 /// its command line names, and its first start goes on with what the
 /// launcher before it handed on ([`carry_on`]).
 #[cfg(unix)]
-fn as_reexecuted(home: &Home, next: &Launch, run: &RunDir) -> Result<Ended> {
+fn as_reexecuted(home: &Home, next: &Launch, run: &RunDir) -> Result<Ended, Box<dyn Error>> {
     let command = next.reexec();
     let mut launch = Launch::from_parts(
         Path::new(command.get_program()),
@@ -1151,7 +1151,7 @@ fn as_reexecuted(home: &Home, next: &Launch, run: &RunDir) -> Result<Ended> {
 fn a_refused_switch_on_the_new_launcher_goes_back_to_the_session_it_left() {
     let home = builds("replaced-switch-back", "", "");
     let back = locks::hold_run(&home).and_then(|run| {
-        let saved = || -> Result<SessionId> {
+        let saved = || -> Result<SessionId, Box<dyn Error>> {
             let (id, session) = home.new_session()?;
             session.mark_saved()?;
             Ok(id)
@@ -1211,7 +1211,7 @@ fn a_refused_switch_on_the_new_launcher_goes_back_to_the_session_it_left() {
 /// The warnings each start of a run of `home` got, one start per item,
 /// from an agent that reloads once and then exits.
 #[cfg(unix)]
-fn warned(home: &Home) -> Result<Vec<Vec<String>>> {
+fn warned(home: &Home) -> Result<Vec<Vec<String>>, Box<dyn Error>> {
     let log = || sh("printf '%s\\n---\\n' \"$RIG_WARNING\" >> \"$RIG_HOME/warned\"");
     let agent = fake_agent::script(&[
         &[log(), Step::Ready, Step::End(AgentEnd::Reload)],
@@ -1356,7 +1356,7 @@ fn a_rolled_back_first_start_still_warns_of_a_0_46_home() {
 
 /// Writes `body` as an executable shell script at `path`.
 #[cfg(unix)]
-fn script(path: &Path, body: &str) -> Result<()> {
+fn script(path: &Path, body: &str) -> Result<(), Box<dyn Error>> {
     use std::os::unix::fs::PermissionsExt;
 
     fs::write(path, format!("#!/bin/sh\n{body}\n"))?;
@@ -1374,7 +1374,7 @@ fn a_launcher_runs_the_build_it_read_its_command_line_against() {
     let home = builds("one-build", &describing("staged"), &describing("good"));
     let (a, b) = (SessionId::generate(), SessionId::generate());
     let [run_a, run_b] = ["a", "b"].map(|run| RunDir::at(home.runs().join(run)));
-    let ran = (|| -> Result<_> {
+    let ran = (|| -> Result<_, Box<dyn Error>> {
         // B selects after A read the staged build.
         let a_staged = select(&at(&home, Path::new(NO_LAUNCHER))?, &a, &run_a, None)?;
         let _b = select(&at(&home, Path::new(NO_LAUNCHER))?, &b, &run_b, None)?;
@@ -1516,7 +1516,7 @@ cp {newer} \"$RIG_HOME/bin/newer\" && mv \"$RIG_HOME/bin/newer\" \"$RIG_HOME/bin
 /// Returns how long the run took, and the agent's exit code if the run ended
 /// without a launcher error.
 #[cfg(unix)]
-fn promote_blocked(home: &Home, then: &str) -> (Duration, Result<ExitCode>) {
+fn promote_blocked(home: &Home, then: &str) -> (Duration, Result<ExitCode, Box<dyn Error>>) {
     let started = std::time::Instant::now();
     let ended = locks::hold_run(home).and_then(|run| {
         fs::create_dir_all(home.bin().join("good.tmp").join("x"))?;
@@ -1655,7 +1655,7 @@ fn a_signal_ends_the_wait_to_promote_a_ready_trial() {
 #[test]
 fn two_launchers_starting_after_rig_build_both_run_the_new_build() {
     let home = builds("both-new", "", &describing("old"));
-    let ran = (|| -> Result<_> {
+    let ran = (|| -> Result<_, Box<dyn Error>> {
         fs::remove_file(home.staged())?;
         let artifact = build::artifact(&home);
         if let Some(target) = artifact.parent() {
@@ -1779,7 +1779,7 @@ fn run_once(
     start: Start,
     invocation: &Invocation,
     headless: bool,
-) -> Result<(Ended, String)> {
+) -> Result<(Ended, String), Box<dyn Error>> {
     let run = locks::hold_run(home)?;
     fs::optional(fs::remove_file(home.staged()))?;
     fs::optional(fs::remove_file(home.root().join("fake-agent-starts")))?;
@@ -1877,8 +1877,8 @@ fn an_earlier_start_s_record_is_not_read_for_the_next() {
 #[test]
 fn an_agent_killed_after_asking_to_switch_switches_nothing() {
     let home = builds("killed-switch", "", "");
-    let ran = (|| -> Result<_> {
-        let saved = || -> Result<SessionId> {
+    let ran = (|| -> Result<_, Box<dyn Error>> {
+        let saved = || -> Result<SessionId, Box<dyn Error>> {
             let (id, session) = home.new_session()?;
             session.mark_saved()?;
             Ok(id)
@@ -2266,7 +2266,7 @@ fn a_signal_at_a_secret_prompt_puts_the_terminal_back_and_ends_the_launcher() {
         // The first start takes the screen, stages a build that asks for a
         // secret, and reloads; the restart asks for it.
         let home = builds("secret-signal", "", "");
-        let ended = (|| -> Result<Ended> {
+        let ended = (|| -> Result<Ended, Box<dyn Error>> {
             fs::remove_file(home.staged())?;
             let asks = home.bin().join("asks");
             script(
@@ -2453,7 +2453,11 @@ fn only_a_first_word_safe_starts_safe_mode() {
 /// ([`as_reexecuted`]), which finds the reload's staged build as `rig
 /// build` left it.
 #[cfg(unix)]
-fn safe_reload(name: &str, ready: bool, replace: bool) -> Result<(String, String, String, bool)> {
+fn safe_reload(
+    name: &str,
+    ready: bool,
+    replace: bool,
+) -> Result<(String, String, String, bool), Box<dyn Error>> {
     let home = builds(name, "", "");
     let ran = locks::hold_run(&home).and_then(|run| {
         let (session, saved) = home.new_session()?;
@@ -2585,7 +2589,7 @@ fn a_reload_re_executed_from_safe_mode_builds_the_users_plugins_again() {
         script(&build::safe(&home), &describing("safe"))?;
         let launch = at(&home, Path::new(NO_LAUNCHER))?;
         let session = SessionId::generate();
-        let start = |reloaded: bool| -> Result<_> {
+        let start = |reloaded: bool| -> Result<_, Box<dyn Error>> {
             fs::optional(fs::remove_file(home.build_log()))?;
             let (failure, running) =
                 start_safe(&launch, &session, run.dir(), reloaded, BuildOutput::LogOnly)?;
@@ -2617,7 +2621,7 @@ fn a_safe_sessions_resume_hint_keeps_safe_mode() {
     let root = std::env::temp_dir().join(format!("rig-safe-resume-{}", std::process::id()));
     fs::remove_dir_all(&root).ok();
     let home = Home::at(&root);
-    let command = (|| -> Result<_> {
+    let command = (|| -> Result<_, Box<dyn Error>> {
         let (id, session) = home.new_session()?;
         session.mark_saved()?;
         fs::write(session.path().join("name"), "work")?;
@@ -2632,7 +2636,11 @@ fn a_safe_sessions_resume_hint_keeps_safe_mode() {
 /// `RIG_SOURCE` whose cargo build fails immediately, so `run()` falls back
 /// to the preinstalled build without compiling a real agent.
 #[cfg(unix)]
-fn launch_with_stub_build(home: &Home, here: Option<&Path>, agent: &str) -> Result<Launch> {
+fn launch_with_stub_build(
+    home: &Home,
+    here: Option<&Path>,
+    agent: &str,
+) -> Result<Launch, Box<dyn Error>> {
     use std::os::unix::fs::PermissionsExt;
 
     fs::create_dir_all(home.bin())?;
@@ -2670,7 +2678,7 @@ fn a_refused_cli_resume_leaves_the_saved_sessions_cwd_untouched() {
     let home = Home::at(&root);
     let (gone, here) = (root.join("gone"), root.join("here"));
     let agent = "[ -n \"$RIG_DESCRIBE\" ] && { printf 'rig-describe 1\\n' > \"$RIG_DESCRIBE\"; exit 0; }\nexit 0";
-    let outcome = (|| -> Result<_> {
+    let outcome = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(&here)?;
         let (id, session) = home.new_session()?;
         session.mark_saved()?;
@@ -2700,7 +2708,7 @@ fn an_advisory_resume_scan_never_refuses_a_valid_option_value() {
     let home = Home::at(&root);
     let here = root.join("here");
     let agent = "[ -n \"$RIG_DESCRIBE\" ] && { printf 'rig-describe 1\\nflag\\tnote\\tTEXT\\tAdd a note\\n' > \"$RIG_DESCRIBE\"; exit 0; }\nexit 0";
-    let outcome = (|| -> Result<_> {
+    let outcome = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(&here)?;
         let launch = launch_with_stub_build(&home, Some(&here), agent)?;
         let args = vec!["--note".to_owned(), "--resume=nonexistent".to_owned()];
@@ -2720,7 +2728,7 @@ fn a_resume_of_a_vanished_session_does_not_recreate_its_directory() {
     fs::remove_dir_all(&root).ok();
     let home = Home::at(&root);
     let here = root.join("here");
-    let outcome = (|| -> Result<_> {
+    let outcome = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(&here)?;
         let (id, session) = home.new_session()?;
         session.mark_saved()?;
@@ -2742,7 +2750,7 @@ fn a_resume_of_a_locked_session_fails_without_creating_a_new_directory() {
     let home = Home::at(&root);
     let here = root.join("here");
     let agent = "[ -n \"$RIG_DESCRIBE\" ] && { printf 'rig-describe 1\\n' > \"$RIG_DESCRIBE\"; exit 0; }\nexit 0";
-    let outcome = (|| -> Result<_> {
+    let outcome = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(&here)?;
         let (id, session) = home.new_session()?;
         session.mark_saved()?;
@@ -2787,7 +2795,7 @@ fn a_resume_refused_by_agent_or_failed_to_spawn_leaves_cwd_untouched() {
          printf 'refused\\nno piped input\\n' > \"$RIG_RUN/end\"\n\
          exit {REFUSED_EXIT_CODE}"
     );
-    let outcome = (|| -> Result<_> {
+    let outcome = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(&here)?;
         let (id, session) = home.new_session()?;
         session.mark_saved()?;
@@ -2861,7 +2869,7 @@ fn a_new_session_says_where_it_runs_at_once() {
     fs::remove_dir_all(&root).ok();
     let home = Home::at(&root);
     let here = root.join("here");
-    let outcome = (|| -> Result<_> {
+    let outcome = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(&here)?;
         let (claimed, _) = claim(&home, Start::New, Some(&here))?;
         let saved = home.session(&claimed.id).saved_directory()?;
@@ -2890,9 +2898,9 @@ fn a_resumed_session_its_agent_removed_is_not_recreated() {
     let (gone, here) = (root.join("gone"), root.join("here"));
     let agent = "[ -n \"$RIG_DESCRIBE\" ] && { printf 'rig-describe 1\\n' > \"$RIG_DESCRIBE\"; exit 0; }\n\
                  rm -rf \"$RIG_HOME/sessions/$RIG_SESSION\"\nexit 0";
-    let outcome = (|| -> Result<_> {
+    let outcome = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(&here)?;
-        let saved = || -> Result<_> {
+        let saved = || -> Result<_, Box<dyn Error>> {
             let (id, session) = home.new_session()?;
             session.mark_saved()?;
             session.set_working_directory(&gone)?;
@@ -2956,12 +2964,12 @@ fn a_resume_only_the_last_report_reads_is_not_refused_for_a_locked_session() {
     let home = Home::at(&root);
     let here = root.join("here");
     let agent = "[ -n \"$RIG_DESCRIBE\" ] && { printf 'rig-describe 1\\nflag\\tnote\\tTEXT\\tAdd a note\\n' > \"$RIG_DESCRIBE\"; exit 0; }\nexit 0";
-    let outcome = (|| -> Result<_> {
+    let outcome = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(&here)?;
         let (id, session) = home.new_session()?;
         session.mark_saved()?;
         let _lock = session.hold_existing()?.ok_or("held elsewhere")?;
-        let sessions = || -> Result<Vec<String>> {
+        let sessions = || -> Result<Vec<String>, Box<dyn Error>> {
             Ok(fs::read_dir(home.sessions())?
                 .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
                 .collect())
@@ -3047,7 +3055,7 @@ fn a_refused_resume_after_a_newer_build_leaves_the_staged_build() {
         "{}\n: > \"$RIG_RUN/ready\"\necho new >> \"$RIG_HOME/ran\"\nexit 0",
         describe("flag\\tnote\\tTEXT\\tAdd a note\\n")
     );
-    let outcome = (|| -> Result<_> {
+    let outcome = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(&here)?;
         fs::create_dir_all(root.join("bin"))?;
         let artifact = build::artifact(&home);
@@ -3077,7 +3085,7 @@ fn a_refused_resume_after_a_newer_build_leaves_the_staged_build() {
         let (id, session) = home.new_session()?;
         session.mark_saved()?;
         let _lock = session.hold_existing()?.ok_or("held elsewhere")?;
-        let sessions = || -> Result<Vec<String>> {
+        let sessions = || -> Result<Vec<String>, Box<dyn Error>> {
             Ok(fs::read_dir(home.sessions())?
                 .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
                 .collect())

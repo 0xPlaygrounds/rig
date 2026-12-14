@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use rig_basics::coding_tools::{EditTool, ReadTool};
+use rig_core::Model;
 use rig_core::completion::CompletionRequest;
-use rig_core::test_utils::MockCompletionModel;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Ended, app_on, calls, connect, first_agent, log_ended, reply, run_until,
@@ -60,7 +60,7 @@ fn superseded_reads_go_out_as_stubs_and_stay_whole_in_the_conversation() {
     let (a, b) = (a.to_string_lossy(), b.to_string_lossy());
     let edit = json!({ "path": b, "edits": [{ "old_text": "B-BODY", "new_text": "B-NEW" }] });
     let failed = json!({ "path": a, "edits": [{ "old_text": "NOT-THERE", "new_text": "x" }] });
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("r1", "read", json!({ "path": a })),
         calls("r2", "read", json!({ "path": a })),
         calls("e2", "edit", failed),

@@ -1,11 +1,12 @@
 use rig_basics::BasicCommandsPlugin;
+use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector, ModelSpec, Transport};
 use rig_core::completion::Message;
 use rig_core::operation::Completion;
 use rig_core::providers::registry::ProviderId;
 use rig_core::serve::ErasedHandler;
 use rig_core::serve::adapters::ModelAdapter;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::watch::WatchPlugin;
 use rig_harness_test_support::MemoryStore;
 
@@ -14,7 +15,7 @@ use rig_harness_test_support::{Ended, app_on, connect, log_ended, reply, run_unt
 
 /// The text of the last message of the last request `model` got, if it is
 /// the user's.
-fn last_user_text(model: &MockCompletionModel) -> Option<String> {
+fn last_user_text(model: &Model<MockScript, MockRuntime>) -> Option<String> {
     let requests = model.requests();
     let Some(Message::User { content }) = requests
         .last()?
@@ -35,7 +36,7 @@ fn last_user_text(model: &MockCompletionModel) -> Option<String> {
 }
 
 /// The catalog, with `templates/big`, answered by `big`.
-fn models_with(big: &MockCompletionModel) -> Option<Models> {
+fn models_with(big: &Model<MockScript, MockRuntime>) -> Option<Models> {
     let vendor = ProviderId::declare("templates").ok()?;
     let mut connector = Connector::default();
     connector
@@ -73,8 +74,8 @@ fn a_template_is_a_command_that_sends_its_expansion() {
         "---\ndescription: Review a file\n---\nReview $1 for bugs.\n",
     );
 
-    let model = MockCompletionModel::from_stream_turns([reply("No bugs.")]);
-    let big = MockCompletionModel::from_stream_turns([reply("They are scopes.")]);
+    let model = Model::from_stream_turns([reply("No bugs.")]);
+    let big = Model::from_stream_turns([reply("They are scopes.")]);
     let store = MemoryStore::default();
     let (mut app, wakes) = app_on(&store);
     if let Some(models) = models_with(&big) {

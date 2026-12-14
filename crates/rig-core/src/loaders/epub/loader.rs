@@ -37,8 +37,6 @@ pub struct EpubFileLoader<'a, T, P = RawTextProcessor> {
     _processor: PhantomData<P>,
 }
 
-type EpubLoaded = Result<(PathBuf, EpubDoc<BufReader<File>>), EpubLoaderError>;
-
 impl<'a, P> EpubFileLoader<'a, Result<PathBuf, EpubLoaderError>, P> {
     /// Loads each EPUB during iteration, yielding document-loading errors.
     ///
@@ -79,7 +77,9 @@ impl<'a, P> EpubFileLoader<'a, Result<PathBuf, EpubLoaderError>, P> {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn load_with_path(self) -> EpubFileLoader<'a, EpubLoaded, P> {
+    pub fn load_with_path(
+        self,
+    ) -> EpubFileLoader<'a, Result<(PathBuf, EpubDoc<BufReader<File>>), EpubLoaderError>, P> {
         EpubFileLoader {
             iterator: Box::new(self.iterator.map(Loadable::load_with_path)),
             _processor: PhantomData,
@@ -178,7 +178,6 @@ where
     }
 }
 
-type ByChapter = (PathBuf, Vec<(usize, Result<String, EpubLoaderError>)>);
 impl<'a, P: TextProcessor> EpubFileLoader<'a, (PathBuf, EpubDoc<BufReader<File>>), P> {
     /// Pairs each path with zero-based indices and chapter-processing results.
     /// Indices count available chapter texts, not skipped source entries.
@@ -199,7 +198,9 @@ impl<'a, P: TextProcessor> EpubFileLoader<'a, (PathBuf, EpubDoc<BufReader<File>>
     /// # Ok(())
     /// # }
     /// ```
-    pub fn by_chapter(self) -> EpubFileLoader<'a, ByChapter, P> {
+    pub fn by_chapter(
+        self,
+    ) -> EpubFileLoader<'a, (PathBuf, Vec<(usize, Result<String, EpubLoaderError>)>), P> {
         EpubFileLoader {
             iterator: Box::new(
                 self.iterator
@@ -210,7 +211,7 @@ impl<'a, P: TextProcessor> EpubFileLoader<'a, (PathBuf, EpubDoc<BufReader<File>>
     }
 }
 
-impl<'a, P> EpubFileLoader<'a, ByChapter, P>
+impl<'a, P> EpubFileLoader<'a, (PathBuf, Vec<(usize, Result<String, EpubLoaderError>)>), P>
 where
     P: TextProcessor,
 {

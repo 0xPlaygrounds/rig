@@ -47,7 +47,7 @@ fn answer(
 
 fn review(root: &Path, plan: &str, dependencies: Value, blind: bool) {
     let code = format!("{plan}\n{}", include_str!("../../examples/teams/run.rs"));
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls(
             "rust",
             RUN_RUST,
@@ -151,17 +151,17 @@ fn guest_delegates_to_different_providers_and_only_the_exhausted_worker_switches
         let right = rig_host::delegate_on("muse/other", "right", "Review.")?;
         println!("{} / {right}", left.join().map_err(|_| "lost left")??);
     "#;
-    let parent = MockCompletionModel::from_stream_turns([
+    let parent = Model::from_stream_turns([
         calls("rust", RUN_RUST, json!({"code":code})),
         reply("Done."),
     ]);
     let quota = rig_core::ProviderResponseError::without_status("spent")
         .with_code(Some("quota_exceeded".into()));
-    let primary = MockCompletionModel::from_stream_turns([vec![MockStreamEvent::Error(
+    let primary = Model::from_stream_turns([vec![MockStreamEvent::Error(
         MockError::ProviderResponse(quota),
     )]]);
-    let fallback = MockCompletionModel::from_stream_turns([reply("replacement")]);
-    let other = MockCompletionModel::from_stream_turns([reply("original")]);
+    let fallback = Model::from_stream_turns([reply("replacement")]);
+    let other = Model::from_stream_turns([reply("original")]);
     let (mut app, wake) = app_on(&MemoryStore::default());
     app.insert_resource(RigHome(Home::at(&root)))
         .insert_resource(scripted_models([

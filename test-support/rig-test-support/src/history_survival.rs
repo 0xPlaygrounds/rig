@@ -24,7 +24,7 @@ pub mod driver;
 pub mod portability;
 pub mod sessions;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rig_agent::agent::AgentBuilder;
 use rig_cassette::http::ledger::response_documents;
@@ -471,20 +471,19 @@ pub enum Leg {
 /// Every value a request carries, indexed by the slot it occupies (the kind
 /// of value that slot holds and the leg of the pairing), with the anchors of
 /// the owners that carry it.
-pub type Slots = std::collections::BTreeMap<
-    (&'static str, Leg),
-    std::collections::BTreeMap<String, BTreeSet<Option<String>>>,
->;
-
-/// Every value a request carries, indexed by the slot it occupies: the kind
-/// of value that slot holds and the leg of the pairing.
-pub fn request_slots(request: &Value) -> Slots {
+pub fn request_slots(
+    request: &Value,
+) -> BTreeMap<(&'static str, Leg), BTreeMap<String, BTreeSet<Option<String>>>> {
     let mut slots = std::collections::BTreeMap::new();
     collect_slots(None, request, &mut slots);
     slots
 }
 
-fn collect_slots(parent_key: Option<&str>, value: &Value, slots: &mut Slots) {
+fn collect_slots(
+    parent_key: Option<&str>,
+    value: &Value,
+    slots: &mut BTreeMap<(&'static str, Leg), BTreeMap<String, BTreeSet<Option<String>>>>,
+) {
     match value {
         Value::Object(object) => {
             let kind_of = object.get("type").and_then(Value::as_str);

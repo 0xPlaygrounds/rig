@@ -8,7 +8,7 @@ use std::time::Duration;
 use rig_core::ProviderError;
 use rig_core::link::{Lane, LaneEvent};
 use rig_core::live::MIC_STALE;
-use rig_core::session::{Input, Machine, Turn, Tx};
+use rig_core::session::{Input, Machine, Tx};
 
 use crate::{Audio, Heard, Published, Sent, Subscribed};
 
@@ -16,7 +16,9 @@ use crate::{Audio, Heard, Published, Sent, Subscribed};
 /// and a close with a status, which a peer connection cannot carry, fails it.
 /// A session that offers a frame to the ended link is not asked: the link
 /// refuses the frame first, and the session fails with `Error::Closed`.
-fn ended<P: rig_core::link::Protocol, C>(input: Input<C, P>) -> Turn {
+fn ended<P: rig_core::link::Protocol, C>(
+    input: Input<C, P>,
+) -> Result<ControlFlow<()>, ProviderError> {
     match input {
         Input::Closed(None) => Ok(ControlFlow::Break(())),
         Input::Closed(Some(status)) => Err(ProviderError::Response(status.reason)),
@@ -40,7 +42,7 @@ impl Machine for Microphone {
         now: Duration,
         input: Input<Audio, Published>,
         out: &mut Tx<Published, Infallible>,
-    ) -> Turn {
+    ) -> Result<ControlFlow<()>, ProviderError> {
         match input {
             Input::Command(frame) => {
                 out.send_until(Sent::MAIN, frame, now.saturating_add(MIC_STALE))?;
@@ -90,7 +92,7 @@ impl Machine for Speaker {
         _: Duration,
         input: Input<Hush, Subscribed>,
         out: &mut Tx<Subscribed, Audio>,
-    ) -> Turn {
+    ) -> Result<ControlFlow<()>, ProviderError> {
         match input {
             Input::Frame(_, frame) => out.emit(frame)?,
             Input::Lane(_, LaneEvent::Opened) if self.owed => self.stop(out)?,

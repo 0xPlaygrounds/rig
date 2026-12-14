@@ -31,7 +31,7 @@ pub use crate::client::gemini::Gemini;
 pub use crate::client::gemini_caching::Caching;
 pub use audio_generation::{GEMINI_3_8_FLASH_LITE_TTS, GEMINI_3_8_FLASH_TTS};
 pub use cached_content::{CacheExpiry, CachedContent, CachedContents, NewCachedContent};
-pub use caching::{AutoCache, CacheBook, CacheEvent, CacheReport, Clock, CreatedCache, Lease};
+pub use caching::{AutoCache, CacheBook, CacheEvent, CacheReport, CreatedCache, Lease};
 pub use completion::ThoughtReplay;
 pub use embedding::{EMBEDDING_001, EMBEDDING_004};
 pub use image_generation::{

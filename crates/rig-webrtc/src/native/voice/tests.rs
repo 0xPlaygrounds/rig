@@ -22,7 +22,7 @@ impl Machine for Events {
         _: Duration,
         input: Input<String, LiveChannel>,
         out: &mut Tx<LiveChannel, String>,
-    ) -> Turn {
+    ) -> Result<ControlFlow<()>, ProviderError> {
         match input {
             Input::Command(text) => out.send(LiveLane::Control, text)?,
             Input::Frame(_, text) => out.emit(text)?,
@@ -36,7 +36,10 @@ fn frame(time: u64) -> Audio {
     Audio::new(Codec::Pcmu, time, vec![0xff; 160])
 }
 
-fn turn<M: Machine>(session: &mut LinkSession<M>, clock: &Manual) -> Poll<Turn> {
+fn turn<M: Machine>(
+    session: &mut LinkSession<M>,
+    clock: &Manual,
+) -> Poll<Result<ControlFlow<()>, ProviderError>> {
     session.poll_turn(&mut Context::from_waker(Waker::noop()), clock)
 }
 

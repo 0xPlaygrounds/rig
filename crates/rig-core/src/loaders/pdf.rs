@@ -218,7 +218,6 @@ impl<'a> PdfFileLoader<'a, Document> {
     }
 }
 
-type ByPage = (PathBuf, Vec<(usize, Result<String, PdfLoaderError>)>);
 impl<'a> PdfFileLoader<'a, (PathBuf, Document)> {
     /// Pairs each source path with zero-based page numbers and extraction results.
     ///
@@ -243,7 +242,9 @@ impl<'a> PdfFileLoader<'a, (PathBuf, Document)> {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn by_page(self) -> PdfFileLoader<'a, ByPage> {
+    pub fn by_page(
+        self,
+    ) -> PdfFileLoader<'a, (PathBuf, Vec<(usize, Result<String, PdfLoaderError>)>)> {
         PdfFileLoader {
             iterator: Box::new(
                 self.iterator
@@ -253,7 +254,7 @@ impl<'a> PdfFileLoader<'a, (PathBuf, Document)> {
     }
 }
 
-impl<'a> PdfFileLoader<'a, ByPage> {
+impl<'a> PdfFileLoader<'a, (PathBuf, Vec<(usize, Result<String, PdfLoaderError>)>)> {
     /// Drops failed pages while retaining each document's path and original
     /// zero-based page numbers. Documents with no successful pages remain.
     ///

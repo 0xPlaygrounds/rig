@@ -41,9 +41,6 @@ use rig_ecs::stage::{EffectRecorded, Outcome};
 use rig_ecs::tools::ToolRequest;
 use rig_ecs::turn::{ModelRequest, SentTo};
 
-/// An item's rows (or lines) within a part.
-pub(crate) type Marks = Vec<(TranscriptItem, Range<usize>)>;
-
 /// What the view knows of the effects that settled, in this run and, once
 /// [`PastEffects`] brought them, before it: how long each tool call ran,
 /// by its agent and [`CallRef`]; and which calls each effect started,
@@ -66,11 +63,8 @@ pub(crate) struct CallFacts {
     /// The calls under each tool call of an agent that started any, by the
     /// agent's id, as the settled effects say: worked out when first asked
     /// for after a change, not every frame.
-    children: Mutex<HashMap<String, Arc<CallsUnder>>>,
+    children: Mutex<HashMap<String, Arc<BTreeMap<CallRef, Vec<ChildCall>>>>>,
 }
-
-/// The calls under each tool call that started any, by the call.
-pub(crate) type CallsUnder = BTreeMap<CallRef, Vec<ChildCall>>;
 
 impl CallFacts {
     /// How long the call `at` of the agent with the id `agent` ran, as far
@@ -140,7 +134,7 @@ impl CallFacts {
                     .find_map(|tree| tree.parents.get(&effect).copied());
             }
         }
-        let mut live = CallsUnder::new();
+        let mut live = BTreeMap::new();
         for parent in above {
             let starts_any = trees.iter().any(|tree| tree.children.contains_key(&parent));
             match tool_call(&trees, parent) {
@@ -158,13 +152,13 @@ impl CallFacts {
     }
 
     /// What [`Self::children`] works out from the settled effects alone.
-    fn settled_children(&self, agent: &str) -> Arc<CallsUnder> {
+    fn settled_children(&self, agent: &str) -> Arc<BTreeMap<CallRef, Vec<ChildCall>>> {
         let mut known = self.children.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(found) = known.get(agent) {
             return Arc::clone(found);
         }
         let trees = [&self.past.calls, &self.run.calls];
-        let mut found = CallsUnder::new();
+        let mut found = BTreeMap::new();
         for parent in trees.iter().flat_map(|tree| tree.children.keys()) {
             match tool_call(&trees, *parent) {
                 Some((of, call)) if **of == *agent && !found.contains_key(call) => {
@@ -234,11 +228,11 @@ fn tool_call<'a>(trees: &[&'a CallTree], id: EffectId) -> Option<&'a (Arc<str>, 
 /// them, those of the tool calls a live effect is under.
 #[derive(Default)]
 pub(crate) struct ChildCalls {
-    settled: Arc<CallsUnder>,
-    live: CallsUnder,
+    settled: Arc<BTreeMap<CallRef, Vec<ChildCall>>>,
+    live: BTreeMap<CallRef, Vec<ChildCall>>,
     /// What the settled effects say of each agent the drawn one was
     /// forked from, by its id.
-    inherited: Vec<(String, Arc<CallsUnder>)>,
+    inherited: Vec<(String, Arc<BTreeMap<CallRef, Vec<ChildCall>>>)>,
 }
 
 impl ChildCalls {
@@ -875,7 +869,7 @@ impl Cached {
 pub(crate) struct Wrapped {
     rows: Vec<Line<'static>>,
     continues: Vec<Option<RowWrap>>,
-    marks: Marks,
+    marks: Vec<(TranscriptItem, Range<usize>)>,
     /// The lines with code, by the rows they wrapped to, top to bottom.
     code: Vec<(Range<usize>, LookLine)>,
     width: usize,
@@ -1577,9 +1571,9 @@ fn message_lines(
     (entry, at): (&ShownEntry<'_>, usize),
     (previous, next): (Option<&Message>, Option<&ShownEntry<'_>>),
     (look, width): (&Look<'_>, usize),
-) -> (Vec<LookLine>, Marks) {
+) -> (Vec<LookLine>, Vec<(TranscriptItem, Range<usize>)>) {
     let mut lines = Vec::new();
-    let mut marks = Marks::new();
+    let mut marks = Vec::new();
     look.renderers.at(Place::Message {
         index: at,
         block: 0,
@@ -1589,7 +1583,9 @@ fn message_lines(
     // turn it cut off.
     let note = entry.stop;
     let inside = look.inside(at);
-    let inside_before = |item: usize, lines: &mut Vec<LookLine>, marks: &mut Marks| {
+    let inside_before = |item: usize,
+                         lines: &mut Vec<LookLine>,
+                         marks: &mut Vec<(TranscriptItem, Range<usize>)>| {
         for (_, inside) in inside.iter().filter(|(before, _)| *before == item) {
             match inside {
                 Inside::Notice(at, notice) => notice_lines((*at, notice), lines, marks),
@@ -1775,7 +1771,7 @@ fn message_lines(
 fn content_lines(
     (id, index, block, assistant): (Option<MessageId>, usize, RenderContent, bool),
     look: &Look<'_>,
-    (lines, marks): (&mut Vec<LookLine>, &mut Marks),
+    (lines, marks): (&mut Vec<LookLine>, &mut Vec<(TranscriptItem, Range<usize>)>),
 ) {
     let content = ContentRender {
         message: id,
@@ -1817,7 +1813,7 @@ fn delivered_lines(
 pub(crate) fn notice_lines(
     (at, notice): (usize, &ShownNotice),
     lines: &mut Vec<LookLine>,
-    marks: &mut Marks,
+    marks: &mut Vec<(TranscriptItem, Range<usize>)>,
 ) {
     let style = match notice.level {
         NoticeLevel::Info => Style::new().fg(Color::Magenta),

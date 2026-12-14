@@ -10,8 +10,8 @@
 //! ```
 
 pub use crate::agent::{
-    Agent, AgentBuilder, AgentHook, HookAction, HookContext, ModelHandle, ModelRef, ModelSelection,
-    MultiTurnStreamItem, RunEvents, StreamingResult,
+    Agent, AgentBuilder, AgentHook, HookAction, HookContext, ModelRef, ModelSelection,
+    MultiTurnStreamItem, RunEvents,
 };
 pub use crate::completion::{Message, PromptError, StructuredOutputError};
 pub use crate::tool::{Tool, ToolSet};

@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use rig_basics::coding_tools::ReadTool;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::watch::WatchPlugin;
 use rig_harness_test_support::{
     Collected, Ended, MemoryStore, ToolOutputs, app_on, calls, collect, connect, log_ended,
@@ -51,7 +52,7 @@ fn has_tool(world: &World, name: &str) -> bool {
 }
 
 /// The tool names of the model's request `index`.
-fn offered(model: &MockCompletionModel, index: usize) -> Vec<String> {
+fn offered(model: &Model<MockScript, MockRuntime>, index: usize) -> Vec<String> {
     let requests = model.requests();
     let tools = requests.get(index).map(|request| request.tools.clone());
     let tools = tools.unwrap_or_default();
@@ -68,7 +69,7 @@ fn scripts_are_tools_that_come_and_go_with_their_files() {
     let tools = root.join(".rig").join("tools");
     assert!(script(&tools, "greet.sh", GREET).is_some());
     assert!(script(&tools, "read.sh", READ).is_some());
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("1", "greet", json!({ "who": "x" })),
         reply("greeted"),
         calls("3", "shout", json!({ "text": "hi" })),

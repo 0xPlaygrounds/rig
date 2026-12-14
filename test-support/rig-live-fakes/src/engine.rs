@@ -101,8 +101,6 @@ pub enum ScriptError {
     Stopped,
 }
 
-pub(crate) type Outcome = Option<Result<(), ScriptError>>;
-
 /// What connections hand the engine.
 pub(crate) enum Inbound {
     /// A connection the engine can send on, always before that connection's frames,
@@ -341,7 +339,7 @@ impl Engine {
 
     /// Plays the script, publishes the outcome, then keeps taking frames in without
     /// recording them, so clients are never blocked and sockets opened later stay open.
-    pub(crate) async fn run(mut self, done: watch::Sender<Outcome>) {
+    pub(crate) async fn run(mut self, done: watch::Sender<Option<Result<(), ScriptError>>>) {
         let steps = std::mem::take(&mut self.script.steps);
         let mut outcome = Ok(());
         for (index, step) in steps.iter().enumerate() {

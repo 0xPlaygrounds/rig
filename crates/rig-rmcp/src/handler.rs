@@ -24,7 +24,6 @@ use rig_core::message::EmptyToolName;
 use rig_core::tool::{DynamicTool, ManagedToolSink, ManagedToolToken};
 
 use crate::connection::list_tools;
-use crate::native::CallMetaFn;
 use crate::{
     DEFAULT_MCP_REFRESH_TIMEOUT, DEFAULT_MCP_TOOL_TIMEOUT, McpClientError, McpConnection, McpTool,
     McpToolCall,
@@ -55,7 +54,7 @@ pub struct McpClientHandler<S> {
     sink: S,
     /// Per-call timeout for registered tools, initially [`DEFAULT_MCP_TOOL_TIMEOUT`].
     timeout: Option<Duration>,
-    call_meta: Option<CallMetaFn>,
+    call_meta: Option<Arc<dyn Fn(&McpToolCall<'_>) -> Option<RequestMetaObject> + Send + Sync>>,
     /// Deadline for initial and list-changed tool-list fetches.
     refresh_timeout: Duration,
     /// Tracks the exact registry generation installed for each tool. Refreshes

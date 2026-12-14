@@ -59,8 +59,6 @@ struct Observation {
     finish_reason: Value,
 }
 
-type SharedObservation = Arc<Mutex<Option<Observation>>>;
-
 fn options(cell: Cell) -> rig::completion::ProviderOptions {
     let logprobs = rig::completion::ProviderOptions::new().set(LOGPROBS, true);
     match cell.top {
@@ -93,7 +91,11 @@ fn model_name(model: ModelVariant) -> &'static str {
     }
 }
 
-async fn run_cell(client: OpenAiCassette, cell: Cell, observed: SharedObservation) -> Result<()> {
+async fn run_cell(
+    client: OpenAiCassette,
+    cell: Cell,
+    observed: Arc<Mutex<Option<Observation>>>,
+) -> Result<()> {
     let model = client.openai.chat(model_name(cell.model));
     let request = CompletionRequest::new(prompt(cell))
         .provider_options(options(cell))
@@ -205,7 +207,7 @@ fn recorded_stream_chunks(scenario: &str) -> Vec<Value> {
     crate::cassettes::recorded_sse_json_frames("openai", scenario)
 }
 
-fn assert_cell(scenario: &str, cell: Cell, observed: SharedObservation) {
+fn assert_cell(scenario: &str, cell: Cell, observed: Arc<Mutex<Option<Observation>>>) {
     let request = recorded_request(scenario);
     assert_eq!(request["logprobs"], true, "{scenario}: request premise");
     match cell.top {

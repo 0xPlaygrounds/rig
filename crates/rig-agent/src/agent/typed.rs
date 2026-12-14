@@ -65,7 +65,7 @@ impl<T> TypedPromptResponse<T> {
     }
 }
 
-/// How a [`TypedRun`] recovers `T` from the accepted [`PromptResponse`].
+/// How a typed run recovers `T` from the accepted [`PromptResponse`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputSource {
     /// Parse the model's final text; tolerate prose or fences around the JSON.
@@ -75,7 +75,7 @@ enum OutputSource {
     OutputTool,
 }
 
-/// The typed-output state of a [`TypedRun`]: how `T` is recovered from the
+/// The typed-output state of an [`AgentRunner`]: how `T` is recovered from the
 /// accepted response and how many failed attempts are retried.
 #[derive(Debug)]
 pub struct TypedOutput<T> {
@@ -90,9 +90,7 @@ pub struct TypedOutput<T> {
 /// a [`TypedPromptResponse<T>`]. With a [`retries`](AgentRunner::retries) budget, a
 /// failed attempt (run error, empty output, unparseable output) is retried
 /// from scratch; usage accumulates across attempts.
-pub type TypedRun<T> = AgentRunner<TypedOutput<T>>;
-
-impl<T> TypedRun<T>
+impl<T> AgentRunner<TypedOutput<T>>
 where
     T: JsonSchema + DeserializeOwned + WasmCompatSend,
 {
@@ -235,7 +233,7 @@ fn deserialization_error(output: &str, error: serde_json::Error) -> StructuredOu
     }
 }
 
-impl<T> IntoFuture for TypedRun<T>
+impl<T> IntoFuture for AgentRunner<TypedOutput<T>>
 where
     T: JsonSchema + DeserializeOwned + WasmCompatSend + 'static,
 {

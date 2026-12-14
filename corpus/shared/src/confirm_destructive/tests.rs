@@ -2,8 +2,9 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::ShellTool;
+use rig_core::Model;
 use rig_core::completion::{CompletionRequest, Message};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::MemoryStore;
 use serde_json::json;
 
@@ -17,7 +18,7 @@ use rig_harness_test_support::{
 /// `model`.
 fn start(
     store: &MemoryStore,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     answers: Option<Answers>,
 ) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(store);
@@ -51,9 +52,9 @@ fn workspace(name: &str) -> PathBuf {
 }
 
 /// One reply removing `dir/build/` and echoing `ok`, then a final answer.
-fn model(dir: &std::path::Path) -> MockCompletionModel {
+fn model(dir: &std::path::Path) -> Model<MockScript, MockRuntime> {
     let remove = format!("rm -rf {}/build/", dir.display());
-    MockCompletionModel::from_stream_turns([
+    Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("c1", "shell", json!({ "command": remove })),
             MockStreamEvent::tool_call("c2", "shell", json!({ "command": "echo ok" })),

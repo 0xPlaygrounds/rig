@@ -25,9 +25,6 @@ impl Bounded {
     }
 }
 
-/// A label set: names and values, the `session` label left to rendering.
-pub type Labels = Vec<(&'static str, String)>;
-
 /// A metric family: its name, type and help.
 struct Family {
     name: &'static str,
@@ -174,9 +171,9 @@ struct Histogram {
 #[derive(Default)]
 pub struct Registry {
     session: String,
-    counters: BTreeMap<(&'static str, Labels), f64>,
-    histograms: BTreeMap<(&'static str, Labels), Histogram>,
-    gauges: BTreeMap<(&'static str, Labels), f64>,
+    counters: BTreeMap<(&'static str, Vec<(&'static str, String)>), f64>,
+    histograms: BTreeMap<(&'static str, Vec<(&'static str, String)>), Histogram>,
+    gauges: BTreeMap<(&'static str, Vec<(&'static str, String)>), f64>,
     /// Each agent's last activity, by its label.
     activity: BTreeMap<String, SystemTime>,
     labels: BTreeMap<&'static str, Bounded>,
@@ -194,12 +191,17 @@ impl Registry {
     }
 
     /// Adds `by` to the counter `name` with `labels`.
-    pub fn add(&mut self, name: &'static str, labels: Labels, by: f64) {
+    pub fn add(&mut self, name: &'static str, labels: Vec<(&'static str, String)>, by: f64) {
         *self.counters.entry((name, labels)).or_default() += by;
     }
 
     /// Observes `seconds` in the histogram `name` with `labels`.
-    pub fn observe(&mut self, name: &'static str, labels: Labels, seconds: f64) {
+    pub fn observe(
+        &mut self,
+        name: &'static str,
+        labels: Vec<(&'static str, String)>,
+        seconds: f64,
+    ) {
         let bounds = buckets(name);
         let histogram = self.histograms.entry((name, labels)).or_default();
         histogram.cumulative.resize(bounds.len(), 0);
@@ -213,7 +215,10 @@ impl Registry {
     }
 
     /// Replaces every gauge with `gauges`.
-    pub fn set_gauges(&mut self, gauges: impl IntoIterator<Item = ((&'static str, Labels), f64)>) {
+    pub fn set_gauges(
+        &mut self,
+        gauges: impl IntoIterator<Item = ((&'static str, Vec<(&'static str, String)>), f64)>,
+    ) {
         self.gauges = gauges.into_iter().collect();
     }
 
@@ -270,7 +275,7 @@ impl Registry {
         &self,
         out: &mut String,
         name: &str,
-        labels: &Labels,
+        labels: &[(&'static str, String)],
         le: Option<String>,
         value: f64,
     ) {

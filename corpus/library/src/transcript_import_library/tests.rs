@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
+use rig_core::Model;
 use rig_core::conversation::Author;
 use rig_core::message::{AssistantContent, Message, UserContent};
-use rig_core::test_utils::MockCompletionModel;
 use rig_harness::prelude::{AgentPlugin, Deliver, DeliveryMode, World};
 use rig_harness::rig_ecs::session_log::SessionLogPlugin;
 use rig_harness_protocol::{Home, SessionDir, SessionId};
@@ -270,7 +270,7 @@ fn the_harness_resumes_it_with_the_whole_history() {
     assert!(id.is_ok(), "{id:?}");
     let Ok(id) = id else { return };
 
-    let model = MockCompletionModel::from_stream_turns(vec![reply("Implementing the LRU.")]);
+    let model = Model::from_stream_turns(vec![reply("Implementing the LRU.")]);
     let (mut app, wakes) = app_in(&home, &id);
     app.insert_resource(scripted_models([("test/main", &model)]))
         .add_plugins((AgentPlugin, SessionLogPlugin))

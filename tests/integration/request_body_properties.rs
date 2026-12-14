@@ -53,13 +53,11 @@ struct Route {
     credential: Option<&'static str>,
 }
 
-type Encode = Box<dyn Fn(&str, CompletionRequest) -> (Option<ModelSpec>, Outcome) + Send + Sync>;
-
 /// One wire and dialect.
 struct Encoder {
     name: String,
     route: Option<Route>,
-    encode: Encode,
+    encode: Box<dyn Fn(&str, CompletionRequest) -> (Option<ModelSpec>, Outcome) + Send + Sync>,
 }
 
 fn http(encoded: &Encoded) -> Sent {

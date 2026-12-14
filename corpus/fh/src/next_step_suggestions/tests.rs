@@ -1,7 +1,8 @@
 use std::sync::mpsc::Receiver;
 
+use rig_core::Model;
 use rig_core::effect::Disposition;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::pick::PickPlugin;
 use rig_harness_test_support::{
@@ -39,8 +40,8 @@ fn hold_first<F: bevy_ecs::query::QueryFilter>(
 /// `test/suggester`, as the terminal view's run has it, and the agent.
 fn start(
     name: &str,
-    agent_model: &MockCompletionModel,
-    suggester: &MockCompletionModel,
+    agent_model: &Model<MockScript, MockRuntime>,
+    suggester: &Model<MockScript, MockRuntime>,
 ) -> (App, Receiver<()>, Entity) {
     let home = scratch_home(name);
     let (mut app, wakes) = app_in(&home, &SessionId::generate());
@@ -111,9 +112,8 @@ fn press(app: &mut App, agent: Entity, label: &str) {
 
 #[test]
 fn alt_2_sends_the_second_suggestion_as_the_users_next_message() {
-    let agent_model =
-        MockCompletionModel::from_stream_turns([reply("Fixed the parser."), reply("Done.")]);
-    let suggester = MockCompletionModel::from_stream_turns([
+    let agent_model = Model::from_stream_turns([reply("Fixed the parser."), reply("Done.")]);
+    let suggester = Model::from_stream_turns([
         reply("1. run the full test suite\n2. update CHANGELOG\n3. add a regression test"),
         reply("commit it"),
     ]);
@@ -174,9 +174,8 @@ fn alt_2_sends_the_second_suggestion_as_the_users_next_message() {
 
 #[test]
 fn a_message_sent_first_cancels_the_suggesting_call() {
-    let agent_model =
-        MockCompletionModel::from_stream_turns([reply("Fixed the parser."), reply("Ok.")]);
-    let suggester = MockCompletionModel::from_stream_turns([reply("run the lexer tests")]);
+    let agent_model = Model::from_stream_turns([reply("Fixed the parser."), reply("Ok.")]);
+    let suggester = Model::from_stream_turns([reply("run the lexer tests")]);
     let (mut app, wakes, agent) = start("fh-suggest-cancel", &agent_model, &suggester);
     app.add_systems(
         AgentPass,
@@ -216,8 +215,8 @@ fn a_message_sent_first_cancels_the_suggesting_call() {
 
 #[test]
 fn an_interrupted_turn_gets_no_suggestions() {
-    let agent_model = MockCompletionModel::from_stream_turns([reply("Fixed the parser.")]);
-    let suggester = MockCompletionModel::from_stream_turns([reply("run the tests")]);
+    let agent_model = Model::from_stream_turns([reply("Fixed the parser.")]);
+    let suggester = Model::from_stream_turns([reply("run the tests")]);
     let (mut app, wakes, agent) = start("fh-suggest-interrupt", &agent_model, &suggester);
     app.add_systems(AgentPass, hold_first::<With<TurnCall>>.in_set(Stage::Gate));
     let typed = Deliver::new(agent, "fix the parser", DeliveryMode::Steer);

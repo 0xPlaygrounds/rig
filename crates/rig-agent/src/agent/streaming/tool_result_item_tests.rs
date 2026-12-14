@@ -15,14 +15,15 @@ use super::MultiTurnStreamItem;
 use crate::agent::hook::{AgentHook, HookContext};
 use crate::agent::{AgentBuilder, DispatchAction, DispatchEvent, OutcomeAction, OutcomeEvent};
 use crate::test_utils::{
-    MockAddTool, MockCompletionModel, MockOperationArgs, MockStreamEvent, MockToolError,
+    MockAddTool, MockOperationArgs, MockRuntime, MockScript, MockStreamEvent, MockToolError,
 };
 use crate::tool::{Tool, ToolContext, ToolOutput, ToolResult};
+use rig_core::Model;
 
 /// One reported item: call id, tool name, its content, index and count.
-type Seen = (String, String, Vec<ToolResultContent>, usize, usize);
-
-fn seen(item: &MultiTurnStreamItem) -> Option<Seen> {
+fn seen(
+    item: &MultiTurnStreamItem,
+) -> Option<(String, String, Vec<ToolResultContent>, usize, usize)> {
     match item {
         MultiTurnStreamItem::ToolResultItem {
             tool_result,
@@ -91,7 +92,7 @@ fixed_tool!(TextTool, "text", String, "[1, 2]".to_string());
 fixed_tool!(ObjectTool, "object", serde_json::Value, json!({"value": 3}));
 
 /// A model whose first turn calls `names` in order, as `call_1`, `call_2`...
-fn calls_model(names: &[&str]) -> MockCompletionModel {
+fn calls_model(names: &[&str]) -> Model<MockScript, MockRuntime> {
     let mut first: Vec<MockStreamEvent> = names
         .iter()
         .enumerate()
@@ -105,7 +106,7 @@ fn calls_model(names: &[&str]) -> MockCompletionModel {
         })
         .collect();
     first.push(MockStreamEvent::final_response_with_total_tokens(4));
-    MockCompletionModel::from_stream_turns([
+    Model::from_stream_turns([
         first,
         vec![
             MockStreamEvent::text("done"),
@@ -149,7 +150,7 @@ async fn a_finished_tools_output_reaches_the_consumer_while_its_sibling_still_ru
     );
 
     let (one, two) = (id("call_1"), id("call_2"));
-    let reported: Vec<Seen> = items.iter().filter_map(seen).collect();
+    let reported: Vec<_> = items.iter().filter_map(seen).collect();
     assert_eq!(
         reported,
         [

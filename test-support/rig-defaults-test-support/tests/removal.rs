@@ -17,7 +17,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use bevy_ecs::schedule::{ScheduleBuildWarning, ScheduleBuilt, ScheduleLabel};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::MockStreamEvent;
 use rig_defaults_test_support::DEFAULTS;
 use rig_ecs::session_log::SessionRestored;
 use rig_harness::harness_protocol::Invocation;
@@ -82,7 +83,7 @@ const PROMPT: &str = "Read it.";
 fn connect_first(added: On<Add<Agent>>, mut commands: Commands) {
     let read = serde_json::json!({ "path": format!("{}/Cargo.toml", env!("CARGO_MANIFEST_DIR")) });
     let end = MockStreamEvent::final_response_with_default_usage;
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![MockStreamEvent::tool_call("call-1", "read", read), end()],
         vec![MockStreamEvent::text("read"), end()],
     ]);

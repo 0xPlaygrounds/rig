@@ -1,4 +1,4 @@
-//! Streaming helpers for [`MockCompletionModel`](super::MockCompletionModel):
+//! Streaming helpers for `Model<MockScript, MockRuntime>`:
 //! the script a mock reply is written from, and the decoder that writes it
 //! through the completion writer, as a wire's decoder does.
 
@@ -42,7 +42,7 @@ pub fn mock_final_with_total_tokens(total_tokens: u64) -> Finish {
     })
 }
 
-/// Scripted streaming event yielded by [`MockCompletionModel`](super::MockCompletionModel).
+/// Scripted streaming event yielded by `Model<MockScript, MockRuntime>`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum MockStreamEvent {
     /// Text chunk.

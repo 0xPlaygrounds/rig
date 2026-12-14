@@ -558,13 +558,10 @@ impl Spot {
     }
 }
 
-/// An image in the transcript: the item drawing it and its place there.
-type At = (TranscriptItem, usize);
-
 /// What the terminal shows, as this plugin placed it.
 #[derive(Resource, Default)]
 struct Placed {
-    spots: HashMap<At, Spot>,
+    spots: HashMap<(TranscriptItem, usize), Spot>,
     /// The images the terminal holds (kitty keeps them by id).
     sent: Vec<u64>,
     /// The screen they were placed on.
@@ -580,7 +577,7 @@ fn wanted(
     conversation: &Conversation,
     drawn: &DrawnTranscript,
     frame: &TuiFrame,
-) -> HashMap<At, (Spot, Arc<Decoded>)> {
+) -> HashMap<(TranscriptItem, usize), (Spot, Arc<Decoded>)> {
     let on_screen = drawn.on_screen();
     let mut wanted = HashMap::new();
     for (item, rows) in drawn.items() {
@@ -620,7 +617,7 @@ fn image_id(key: u64) -> u32 {
 }
 
 /// A kitty placement id for an image in the transcript.
-fn placement_id(at: &At) -> u32 {
+fn placement_id(at: &(TranscriptItem, usize)) -> u32 {
     let mut hasher = DefaultHasher::new();
     at.hash(&mut hasher);
     (hasher.finish() as u32).max(1)
@@ -754,12 +751,12 @@ fn in_cells(protocol: Protocol, decoded: &Decoded, spot: &Spot, cell: (u16, u16)
 /// the rest are placed.
 fn writes(
     placed: &mut Placed,
-    wanted: HashMap<At, (Spot, Arc<Decoded>)>,
+    wanted: HashMap<(TranscriptItem, usize), (Spot, Arc<Decoded>)>,
     protocol: Protocol,
     graphics: &TerminalGraphics,
 ) -> (String, Vec<Rect>) {
     let (mut out, mut repaint) = (String::new(), Vec::new());
-    let gone: Vec<(At, Spot)> = placed
+    let gone: Vec<((TranscriptItem, usize), Spot)> = placed
         .spots
         .iter()
         .filter(|(at, spot)| wanted.get(*at).map(|(want, _)| want) != Some(*spot))

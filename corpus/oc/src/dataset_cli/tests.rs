@@ -4,7 +4,8 @@ use std::time::SystemTime;
 
 use rig_basics::coding_tools::ReadTool;
 use rig_basics::telemetry::effect_log::EffectLogPlugin;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::harness_protocol::Invocation;
 use rig_harness_test_support::{
     Ended, app_in, calls, first_agent, log_ended, reply, run_until, scratch_home, scripted_models,
@@ -29,7 +30,7 @@ fn slow(_: On<ToolCalled<Value>>) {}
 fn session(
     home: &Home,
     project: &Path,
-    model: (&str, &MockCompletionModel),
+    model: (&str, &Model<MockScript, MockRuntime>),
     steps: &[Step],
 ) -> String {
     let Ok((id, dir)) = home.new_session() else {
@@ -135,7 +136,7 @@ fn exports_the_matching_sessions_as_chat_lines() {
     std::fs::write(&notes, "the notes").ok();
 
     let read = json!({ "path": notes.display().to_string() });
-    let a_model = MockCompletionModel::from_stream_turns([
+    let a_model = Model::from_stream_turns([
         calls("r1", "read", read),
         reply("Read it."),
         reply("Two."),
@@ -151,14 +152,14 @@ fn exports_the_matching_sessions_as_chat_lines() {
             Step::Say("Once more."),
         ],
     );
-    let b_model = MockCompletionModel::from_stream_turns([reply("Only.")]);
+    let b_model = Model::from_stream_turns([reply("Only.")]);
     let b = session(
         &home,
         &project,
         ("fake/fake-b", &b_model),
         &[Step::Say("Hi.")],
     );
-    let c_model = MockCompletionModel::from_stream_turns([
+    let c_model = Model::from_stream_turns([
         reply("Logged in."),
         calls("s1", "slow", json!({})),
         reply("Fine."),

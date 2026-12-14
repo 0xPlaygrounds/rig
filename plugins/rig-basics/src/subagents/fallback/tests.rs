@@ -1,7 +1,8 @@
 use std::sync::mpsc::Receiver;
 
+use rig_core::Model;
 use rig_core::ProviderResponseError;
-use rig_core::test_utils::{MockCompletionModel, MockError, MockStreamEvent};
+use rig_core::test_utils::{MockError, MockStreamEvent};
 use rig_harness_test_support::{
     Collected, Ended, MemoryStore, app_on, calls, collect, log_ended, reply, run_until, say,
     scripted_models,
@@ -77,14 +78,14 @@ fn task_with(models: Models, configure: impl FnOnce(&mut App)) -> (App, Receiver
 
 #[test]
 fn quota_switches_only_the_remaining_calls_of_the_task_turn() {
-    let lead = MockCompletionModel::from_stream_turns([reply("noted")]);
-    let primary = MockCompletionModel::from_stream_turns([
+    let lead = Model::from_stream_turns([reply("noted")]);
+    let primary = Model::from_stream_turns([
         calls("one", "write", serde_json::json!({"value":"first"})),
         quota(false),
         reply("back"),
     ]);
-    let second = MockCompletionModel::from_stream_turns([quota(false)]);
-    let third = MockCompletionModel::from_stream_turns([
+    let second = Model::from_stream_turns([quota(false)]);
+    let third = Model::from_stream_turns([
         calls("two", "write", serde_json::json!({"value":"second"})),
         reply("checked"),
     ]);
@@ -134,9 +135,9 @@ fn quota_switches_only_the_remaining_calls_of_the_task_turn() {
 
 #[test]
 fn even_a_quota_code_cannot_override_a_refusal() {
-    let lead = MockCompletionModel::from_stream_turns([reply("noted")]);
-    let primary = MockCompletionModel::from_stream_turns([quota(true)]);
-    let other = MockCompletionModel::from_stream_turns([reply("unexpected")]);
+    let lead = Model::from_stream_turns([reply("noted")]);
+    let primary = Model::from_stream_turns([quota(true)]);
+    let other = Model::from_stream_turns([reply("unexpected")]);
     let (app, _, _) = task(scripted_models([
         ("codex/parent", &lead),
         ("claude-code/primary", &primary),
@@ -170,11 +171,11 @@ fn only_explicit_bridge_routes_and_spent_quota_qualify() {
 
 #[test]
 fn changing_primary_does_not_splice_two_quota_routes() {
-    let lead = MockCompletionModel::from_stream_turns([reply("noted")]);
-    let primary = MockCompletionModel::from_stream_turns([quota(false)]);
-    let second = MockCompletionModel::from_stream_turns([quota(false)]);
-    let changed = MockCompletionModel::from_stream_turns([reply("changed")]);
-    let wrong = MockCompletionModel::from_stream_turns([reply("wrong")]);
+    let lead = Model::from_stream_turns([reply("noted")]);
+    let primary = Model::from_stream_turns([quota(false)]);
+    let second = Model::from_stream_turns([quota(false)]);
+    let changed = Model::from_stream_turns([reply("changed")]);
+    let wrong = Model::from_stream_turns([reply("wrong")]);
     let models = scripted_models([
         ("codex/parent", &lead),
         ("claude-code/primary", &primary),

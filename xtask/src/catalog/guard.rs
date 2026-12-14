@@ -331,7 +331,7 @@ fn controls(reasoning: &Reasoning) -> String {
 /// copies with `from` when that one does, each with a source of its own. A
 /// key a join sets is no answer.
 fn answer(review: &Rows, vendor: &str, id: &str, path: &str) -> Option<String> {
-    let row = review.get(vendor)?.get(id)?;
+    let row = review.row(vendor, id)?;
     let answering = match sets(row, path) {
         true => source(row),
         false => origin(review, row)
@@ -344,7 +344,7 @@ fn answer(review: &Rows, vendor: &str, id: &str, path: &str) -> Option<String> {
 /// The review row a review row copies with `from`, when it is reviewed.
 fn origin<'a>(review: &'a Rows, row: &Map<String, Value>) -> Option<&'a Map<String, Value>> {
     let (vendor, id) = row.get("from")?.as_str()?.split_once('/')?;
-    review.get(vendor)?.get(id)
+    review.row(vendor, id)
 }
 
 /// Whether a review row sets the value at the dotted `path`: the value
@@ -415,28 +415,24 @@ pub(super) struct Comparison {
 pub(super) fn compare(old: &Rows, new: &Rows, review: &Rows, models_dev: &Rows) -> Comparison {
     let mut comparison = Comparison::default();
     fn ids(rows: &Rows) -> BTreeSet<(&str, &str)> {
-        rows.iter()
+        rows.vendors
+            .iter()
             .flat_map(|(vendor, models)| {
                 models.keys().map(move |id| (vendor.as_str(), id.as_str()))
             })
             .collect()
     }
-    fn row<'a>(rows: &'a Rows, vendor: &str, id: &str) -> Option<&'a Map<String, Value>> {
-        rows.get(vendor)?.get(id)
-    }
     let (before, after) = (ids(old), ids(new));
     for &(vendor, id) in before.union(&after) {
         let key = format!("{vendor}/{id}");
-        let (was, now) = match (row(old, vendor, id), row(new, vendor, id)) {
+        let (was, now) = match (old.row(vendor, id), new.row(vendor, id)) {
             (Some(was), Some(now)) => (was, now),
             (Some(_), None) => {
                 comparison.removed.push(key);
                 continue;
             }
             (None, Some(_)) => {
-                let reviewed = review
-                    .get(vendor)
-                    .is_some_and(|models| models.contains_key(id));
+                let reviewed = review.row(vendor, id).is_some();
                 comparison.added.push((key, reviewed));
                 continue;
             }
@@ -614,9 +610,9 @@ fn count(
 /// with models.dev's own value: an object's values part by part, and a
 /// `from` row's own values.
 fn reviewed_facts(comparison: &mut Comparison, review: &Rows, models_dev: &Rows) {
-    for (vendor, models) in review {
+    for (vendor, models) in &review.vendors {
         for (id, reviewed) in models {
-            let Some(upstream) = models_dev.get(vendor).and_then(|models| models.get(id)) else {
+            let Some(upstream) = models_dev.row(vendor, id) else {
                 continue;
             };
             for (key, value) in reviewed {
@@ -809,7 +805,7 @@ pub(super) fn provenance(review: &Rows, unsourced: &str) -> Result<(), String> {
         }
     }
     let mut errors = Vec::new();
-    for (vendor, models) in review {
+    for (vendor, models) in &review.vendors {
         for (id, row) in models {
             let key = format!("{vendor}/{id}");
             let facts: Vec<&str> = SOURCED

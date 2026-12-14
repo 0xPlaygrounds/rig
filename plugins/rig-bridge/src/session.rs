@@ -155,7 +155,12 @@ pub(crate) struct Bridge {
     signals: Option<mpsc::UnboundedSender<BridgeSignal>>,
 }
 
-type Flown = (u64, Setup, Vec<Arc<Message>>, mpsc::UnboundedSender<Wrote>);
+struct Flown {
+    number: u64,
+    setup: Setup,
+    history: Vec<Arc<Message>>,
+    written: mpsc::UnboundedSender<Wrote>,
+}
 
 /// A request being answered, until it is dropped.
 struct Flight<'a>(&'a Bridge, u64);
@@ -164,7 +169,7 @@ impl Drop for Flight<'_> {
     fn drop(&mut self) {
         lock(&self.0.flights)
             .1
-            .retain(|(number, ..)| *number != self.1);
+            .retain(|flight| flight.number != self.1);
         self.0.landed.notify_waiters();
     }
 }
@@ -235,11 +240,11 @@ impl Bridge {
         history: &[Arc<Message>],
         out: &mpsc::UnboundedSender<Wrote>,
     ) -> Flight<'_> {
-        let earlier = |(_, set_up, flown, written): &Flown| {
-            written.is_closed()
-                && set_up.fits(setup, true)
-                && flown.len() < history.len()
-                && history_matches(flown, history)
+        let earlier = |flight: &Flown| {
+            flight.written.is_closed()
+                && flight.setup.fits(setup, true)
+                && flight.history.len() < history.len()
+                && history_matches(&flight.history, history)
         };
         let landed = async {
             loop {
@@ -256,9 +261,12 @@ impl Bridge {
         let mut flights = lock(&self.flights);
         flights.0 = flights.0.wrapping_add(1);
         let number = flights.0;
-        flights
-            .1
-            .push((number, setup.clone(), history.to_vec(), out.clone()));
+        flights.1.push(Flown {
+            number,
+            setup: setup.clone(),
+            history: history.to_vec(),
+            written: out.clone(),
+        });
         Flight(self, number)
     }
 

@@ -28,7 +28,7 @@ fn built(name: &str, body: &str) -> Home {
 }
 
 /// Stages `home`'s last build to `staged` as `rig build` does ([`stage`]).
-fn stage_on(home: &Home, staged: &Path, staging: Staging) -> Result<()> {
+fn stage_on(home: &Home, staged: &Path, staging: Staging) -> Result<(), Box<dyn Error>> {
     stage(
         &crate::test_launch(home, Path::new("/opt/rig/bin/rig"))?,
         staged,
@@ -1129,7 +1129,7 @@ fn a_safe_build_is_reused_only_from_crates_io_while_it_describes_itself() {
     fs::remove_dir_all(&root).ok();
     let home = Home::at(&root);
     let describing = "#!/bin/sh\n[ -n \"$RIG_DESCRIBE\" ] || exit 0\nprintf 'rig-describe 1\\n' > \"$RIG_DESCRIBE\"\n";
-    let current = (|| -> Result<Vec<bool>> {
+    let current = (|| -> Result<Vec<bool>, Box<dyn Error>> {
         let launch = crate::test_launch(&home, Path::new("/opt/rig/bin/rig"))?;
         let checkout = RigSource::Local(root.clone());
         fs::create_dir_all(home.bin())?;
@@ -1163,7 +1163,7 @@ fn an_older_stopped_safe_build_leaves_the_projects_lock_files_for_the_next_build
     let root = std::env::temp_dir().join(format!("rig-safe-locks-{}", std::process::id()));
     fs::remove_dir_all(&root).ok();
     let home = Home::at(&root);
-    let after = (|| -> Result<_> {
+    let after = (|| -> Result<_, Box<dyn Error>> {
         let kept = home.root().join("kept-locks");
         fs::create_dir_all(&kept)?;
         fs::create_dir_all(home.root().join("kept-locks.old"))?;
@@ -1200,7 +1200,7 @@ fn an_older_stopped_safe_build_leaves_the_projects_lock_files_for_the_next_build
 fn recover_kept_locks_handles_missing_project_empty_backup_and_failure() {
     let root = std::env::temp_dir().join(format!("rig-recover-edges-{}", std::process::id()));
     fs::remove_dir_all(&root).ok();
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<(), Box<dyn Error>> {
         // 1. Populated kept-locks with project/ absent creates project/ and restores both files.
         let h1 = Home::at(root.join("missing-project"));
         fs::create_dir_all(h1.root().join("kept-locks"))?;
@@ -1371,7 +1371,7 @@ fn a_safe_build_logs_apart_from_build_log() {
     let root = std::env::temp_dir().join(format!("rig-safe-log-{}", std::process::id()));
     fs::remove_dir_all(&root).ok();
     let home = Home::at(&root);
-    let logs = (|| -> Result<_> {
+    let logs = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(home.root())?;
         fs::write(home.build_log(), "the broken build's output\n")?;
         let mut launch = crate::test_launch(&home, Path::new("/opt/rig/bin/rig"))?;

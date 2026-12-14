@@ -4,7 +4,8 @@ use std::path::Path;
 use std::sync::mpsc::Receiver;
 
 use rig_basics::sessions::SessionsPlugin;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::pick::PickPlugin;
 use rig_harness::rig_core::message::Message;
 use rig_harness::rig_ecs::commands::CommandPlugin;
@@ -34,7 +35,7 @@ fn saved_session(home: &Home, project: &Path, ask: &str) -> SessionId {
         project.to_string_lossy().as_bytes(),
     )
     .ok();
-    let model = MockCompletionModel::from_stream_turns([reply("Done.")]);
+    let model = Model::from_stream_turns([reply("Done.")]);
     app.insert_resource(scripted_models([(MODEL, &model)]))
         .insert_resource(ProjectRoot(project.to_owned()))
         .add_plugins((
@@ -72,7 +73,7 @@ fn talk(app: &mut App, wakes: &Receiver<()>, ask: &str) {
 fn at_terminal(
     home: &Home,
     project: &Path,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
 ) -> (App, Receiver<()>, Option<Entity>) {
     let (mut app, wakes) = app_in(home, &SessionId::generate());
     app.insert_resource(scripted_models([(MODEL, model)]))
@@ -183,7 +184,7 @@ fn lists_filters_and_resumes_recent_sessions_without_writing() {
     assert_eq!(saved, 13);
 
     // The screen: the 8 newest of this project, newest first.
-    let model = MockCompletionModel::from_stream_turns([reply("Fine.")]);
+    let model = Model::from_stream_turns([reply("Fine.")]);
     let (mut app, _wakes, screen) = at_terminal(&home, &project, &model);
     let rows = labels(&app, screen);
     let newest: Vec<String> = (WORDS.iter().rev().take(7))
@@ -255,7 +256,7 @@ fn lists_filters_and_resumes_recent_sessions_without_writing() {
     assert_eq!(home.saved_sessions().len(), saved);
 
     // Enter on the session open elsewhere: read it only, then back.
-    let model = MockCompletionModel::from_stream_turns([reply("Fine.")]);
+    let model = Model::from_stream_turns([reply("Fine.")]);
     let (mut app, wakes, screen) = at_terminal(&home, &project, &model);
     assert!(screen.is_some());
     press(&mut app, "down down down enter");
@@ -293,7 +294,7 @@ fn lists_filters_and_resumes_recent_sessions_without_writing() {
 
     // The launcher then runs the session picked: its messages go with the
     // next prompt.
-    let model = MockCompletionModel::from_stream_turns([reply("Again.")]);
+    let model = Model::from_stream_turns([reply("Again.")]);
     let (mut app, wakes) = app_in(&home, &yak);
     app.insert_resource(scripted_models([(MODEL, &model)]))
         .insert_resource(ProjectRoot(project.clone()))
@@ -319,7 +320,7 @@ fn lists_filters_and_resumes_recent_sessions_without_writing() {
 
     // With no saved session, the input comes first.
     let empty = scratch_home("sp-recent-sessions-start-empty");
-    let model = MockCompletionModel::from_stream_turns([reply("Fine.")]);
+    let model = Model::from_stream_turns([reply("Fine.")]);
     let (app, _wakes, screen) = at_terminal(&empty, &project, &model);
     assert_eq!(screen, None);
     drop(app);
@@ -333,7 +334,7 @@ fn lists_filters_and_resumes_recent_sessions_without_writing() {
 fn the_turns_listed_follow_the_branch_switched_to() {
     let home = scratch_home("recent-switch");
     let (mut app, wakes) = app_in(&home, &SessionId::generate());
-    let model = MockCompletionModel::from_stream_turns([reply("1."), reply("2."), reply("3.")]);
+    let model = Model::from_stream_turns([reply("1."), reply("2."), reply("3.")]);
     app.insert_resource(scripted_models([(MODEL, &model)]))
         .add_plugins((AgentPlugin, SessionLogPlugin, RecentSessionsPlugin))
         .add_plugins(CurrentAgentPlugin)

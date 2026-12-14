@@ -39,9 +39,7 @@ struct Assessment<R = ChoiceAnswer<Route>, U = ScoreAnswer<Urgency>, C = Predica
     clarification: C,
 }
 
-type AssessmentQuery = Assessment<Choice<Route>, Score<Urgency>, Predicate>;
-
-impl AssessmentQuery {
+impl Assessment<Choice<Route>, Score<Urgency>, Predicate> {
     fn new() -> Result<Self, ProviderError> {
         Ok(Self {
             route: Choice::<Route>::new(
@@ -151,7 +149,7 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    let questions = AssessmentQuery::new()?;
+    let questions = Assessment::new()?;
     let mut history = VecDeque::<Turn>::new();
     println!("Hosted workspace support demo. /reset clears history; /quit exits.");
     println!("Jev reports decisions and distributions; --agent adds gpt-5.6-sol replies.");

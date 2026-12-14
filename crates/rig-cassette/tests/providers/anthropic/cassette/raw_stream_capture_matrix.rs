@@ -23,6 +23,7 @@ use rig_test_support::cassette_models::AnthropicModels;
 use futures::StreamExt;
 use rig::completion::{FinishReason, ToolDefinition};
 use rig::message::ToolChoice;
+use rig::operation::Completion;
 use rig::providers::anthropic;
 use rig::streaming::StreamEvent;
 use serde_json::{Value, json};
@@ -102,7 +103,7 @@ struct Streamed {
     terminal: CompletionResponse,
 }
 
-async fn drain_stream(mut stream: rig::streaming::CompletionStream) -> Streamed {
+async fn drain_stream(mut stream: rig::streaming::Streamed<Completion>) -> Streamed {
     let mut items = Vec::new();
     while let Some(item) = stream.next().await {
         items.push(item.expect("stream item should succeed"));

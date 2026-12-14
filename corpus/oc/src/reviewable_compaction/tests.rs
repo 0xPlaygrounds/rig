@@ -1,7 +1,8 @@
 use std::sync::mpsc::Receiver;
 
+use rig_core::Model;
 use rig_core::completion::{CompletionRequest, Message};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::pick::PickPlugin;
 use rig_harness::rig_memory::LogRecord;
 use rig_harness_test_support::{
@@ -16,7 +17,7 @@ use super::*;
 /// agent answered by `model`.
 fn start(
     store: &MemoryStore,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     answers: Vec<Answer>,
 ) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(store);
@@ -77,7 +78,7 @@ fn messages(app: &App, agent: Entity) -> Vec<Message> {
 #[test]
 fn a_reviewed_compaction_is_edited_and_saved() {
     let store = MemoryStore::default();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         reply("SUMMARY v1"),
         reply("SUMMARY v2"),
         reply("Answer after compaction."),
@@ -127,10 +128,7 @@ fn a_reviewed_compaction_is_edited_and_saved() {
     drop(app);
 
     // Reloaded: the same request, and the log keeps the first message.
-    let model = MockCompletionModel::from_stream_turns([
-        reply("Answer after reload."),
-        reply("SUMMARY v3"),
-    ]);
+    let model = Model::from_stream_turns([reply("Answer after reload."), reply("SUMMARY v3")]);
     let (mut app, wakes, agent) = start(&store, &model, vec![Answer::choice("cancel")]);
     say(&mut app, &wakes, agent, "Q14: after reload");
     let (all, first) = shape(model.requests().first());
@@ -171,10 +169,7 @@ fn a_failed_editor_keeps_the_summary_and_says_why() {
     use rig_tui::TerminalExit;
 
     let store = MemoryStore::default();
-    let model = MockCompletionModel::from_stream_turns([
-        reply("SUMMARY v1"),
-        reply("Answer after compaction."),
-    ]);
+    let model = Model::from_stream_turns([reply("SUMMARY v1"), reply("Answer after compaction.")]);
     let answers = vec![Answer::choice("editor"), Answer::choice("accept")];
     let (mut app, wakes, agent) = start(&store, &model, answers);
     let home = scratch_home("oc-reviewable-editor");

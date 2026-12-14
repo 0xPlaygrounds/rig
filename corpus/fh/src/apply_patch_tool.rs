@@ -187,9 +187,6 @@ struct Checking {
     effect: EffectId,
 }
 
-/// What checking a patch found: the plan, or why it does not apply.
-type Checked = Result<Plan, String>;
-
 /// On an `apply_patch` call carried out: its member calls, one `write` per
 /// file written and one `delete` per file deleted, gated together, and
 /// what each answered.
@@ -260,8 +257,8 @@ fn start_patch(
 /// Fails a patch that does not apply, and spawns a member call per file of
 /// one that does, for the gates to judge each as its own.
 fn checked(
-    done: On<Insert<Done<Checked>>>,
-    mut checks: Query<(&Checking, &mut Done<Checked>)>,
+    done: On<Insert<Done<Result<Plan, String>>>>,
+    mut checks: Query<(&Checking, &mut Done<Result<Plan, String>>)>,
     turns: Query<&CallOf>,
     mut calls: Query<&mut Decision, ToolCalls>,
     mut commands: Commands,

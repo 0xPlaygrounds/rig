@@ -43,7 +43,7 @@ use crate::live::{
     admitted, closed, decode, encode_audio_frame, merged, parse_object, send, send_mic_frame,
     send_typed, text, validate_extra_object, validate_named_voice, validate_tool_object_schema,
 };
-use crate::session::{Input, Machine, Turn, Tx};
+use crate::session::{Input, Machine, Tx};
 
 /// Gemini Live–specific events emitted inside [`LiveEvent::Native`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1035,7 +1035,7 @@ impl Machine for GeminiLive {
         now: Duration,
         input: Input<LiveInput, LiveSocket>,
         out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
-    ) -> Turn {
+    ) -> Result<ControlFlow<()>, ProviderError> {
         let turn = self.advance(now, input, out);
         self.replies.finish_turn(turn, out)
     }
@@ -1082,7 +1082,7 @@ impl GeminiLive {
         now: Duration,
         input: Input<LiveInput, LiveSocket>,
         out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
-    ) -> Turn {
+    ) -> Result<ControlFlow<()>, ProviderError> {
         let frame = match input {
             Input::Frame(_, frame) => {
                 self.last_activity = Some(now);
@@ -1366,7 +1366,7 @@ impl GeminiLive {
         now: Duration,
         input: LiveInput,
         out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
-    ) -> Turn {
+    ) -> Result<ControlFlow<()>, ProviderError> {
         // When pre-roll buffering is enabled, accept microphone audio before
         // `setupComplete` and retain the newest `pre_roll_cap` bytes until ready.
         if !self.ready

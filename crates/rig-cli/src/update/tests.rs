@@ -11,7 +11,7 @@ use rig_harness_protocol::launch::AbsPath;
 use super::*;
 
 /// The launch of the launcher at `launcher`, on a home of its own.
-fn at(launcher: &Path) -> Result<Launch> {
+fn at(launcher: &Path) -> Result<Launch, Box<dyn Error>> {
     crate::test_launch(&Home::at("/home/user/.rig"), launcher)
 }
 

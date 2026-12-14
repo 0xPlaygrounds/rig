@@ -9,9 +9,11 @@
 
 use futures::StreamExt;
 use rig::agent::{AgentBuilder, MultiTurnStreamItem};
+use rig::completion::PromptError;
 use rig::effect::{EffectFamily, EffectKind, HandlerKey};
 use rig::handlers::Handlers;
 use rig::providers::anthropic::completion::CLAUDE_SONNET_4_6;
+use rig::wasm_compat::WasmBoxedStream;
 use rig_cassette::agent::AgentReplayExt;
 use rig_test_support::cassette_models::AnthropicModels;
 
@@ -55,7 +57,9 @@ const PLAIN: Host = Host {
     with_tool: false,
 };
 
-async fn final_output(stream: &mut rig::agent::StreamingResult) -> String {
+async fn final_output(
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
+) -> String {
     let mut output = None;
     while let Some(item) = stream.next().await {
         if let MultiTurnStreamItem::FinalResponse(response) = item.expect("the stream yields") {

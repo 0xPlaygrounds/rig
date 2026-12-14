@@ -181,8 +181,8 @@ impl From<reqwest::Client> for ReqwestClient {
 
 use bytes::Bytes;
 use rig_http::http_client::{
-    BoxedStream, DynHttpClient, Error, HttpClientExt, MultipartForm, Request, RequestBody,
-    Response, Result, multipart::PartContent, retryable_status,
+    DynHttpClient, Error, HttpClientExt, MultipartForm, Request, RequestBody, Response,
+    multipart::PartContent, retryable_status,
 };
 use rig_http::wasm_compat::*;
 use std::sync::Arc;
@@ -259,7 +259,9 @@ fn response_head(response: &mut reqwest::Response) -> http::response::Builder {
 
 /// `response` as a transport-agnostic response whose body streams with the
 /// request's reactor context. Every status is a response.
-async fn into_response(mut response: reqwest::Response) -> Result<Response<BoxedStream>> {
+async fn into_response(
+    mut response: reqwest::Response,
+) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error> {
     let res = response_head(&mut response);
 
     use futures::StreamExt;
@@ -268,7 +270,7 @@ async fn into_response(mut response: reqwest::Response) -> Result<Response<Boxed
         .map(|chunk| chunk.map_err(from_reqwest));
     #[cfg(not(target_family = "wasm"))]
     let stream = rig_http::runtime::bind_stream(stream)?;
-    let stream: BoxedStream = Box::pin(stream);
+    let stream: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(stream);
     res.body(stream).map_err(Error::Protocol)
 }
 
@@ -284,7 +286,7 @@ struct InvalidPartContentType {
 /// Render a [`MultipartForm`] as a `reqwest::multipart::Form`.
 ///
 /// Returns an error when a part has a content type reqwest rejects.
-pub fn multipart_form(value: MultipartForm) -> Result<reqwest::multipart::Form> {
+pub fn multipart_form(value: MultipartForm) -> Result<reqwest::multipart::Form, Error> {
     let mut form = reqwest::multipart::Form::new();
 
     for part in value.into_parts() {
@@ -334,16 +336,22 @@ trait Execute: WasmCompatSend + WasmCompatSync {
     fn execute(
         &self,
         parts: http::request::Parts,
-        payload: Result<Payload>,
-    ) -> Result<impl Future<Output = Result<reqwest::Response>> + WasmCompatSend + 'static>;
+        payload: Result<Payload, Error>,
+    ) -> Result<
+        impl Future<Output = Result<reqwest::Response, Error>> + WasmCompatSend + 'static,
+        Error,
+    >;
 }
 
 impl Execute for ReqwestClient {
     fn execute(
         &self,
         parts: http::request::Parts,
-        payload: Result<Payload>,
-    ) -> Result<impl Future<Output = Result<reqwest::Response>> + WasmCompatSend + 'static> {
+        payload: Result<Payload, Error>,
+    ) -> Result<
+        impl Future<Output = Result<reqwest::Response, Error>> + WasmCompatSend + 'static,
+        Error,
+    > {
         let client = match &self.0 {
             Built::Shared(client) | Built::Client(client) => client,
             Built::Failed(error) => return Err(unbuilt(error)),
@@ -399,7 +407,7 @@ async fn follow_redirects(
     client: Arc<reqwest::Client>,
     request: reqwest::Request,
     mut body: Option<Bytes>,
-) -> Result<reqwest::Response> {
+) -> Result<reqwest::Response, Error> {
     use http::header::{
         ACCEPT, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, LOCATION, RANGE, REFERER,
         TRANSFER_ENCODING, USER_AGENT,
@@ -466,12 +474,12 @@ async fn follow_redirects(
 fn send_with<C, T, F>(
     client: &C,
     parts: http::request::Parts,
-    payload: Result<Payload>,
+    payload: Result<Payload, Error>,
     convert: impl FnOnce(reqwest::Response) -> F + WasmCompatSend + 'static,
-) -> impl Future<Output = Result<T>> + WasmCompatSend + 'static
+) -> impl Future<Output = Result<T, Error>> + WasmCompatSend + 'static
 where
     C: Execute,
-    F: Future<Output = Result<T>> + WasmCompatSend,
+    F: Future<Output = Result<T, Error>> + WasmCompatSend,
 {
     let sent = client.execute(parts, payload);
     async move {
@@ -490,8 +498,10 @@ macro_rules! http_client_ext {
             fn send(
                 &self,
                 req: Request<RequestBody>,
-            ) -> impl Future<Output = Result<Response<BoxedStream>>> + WasmCompatSend + 'static
-            {
+            ) -> impl Future<
+                Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+            > + WasmCompatSend
+            + 'static {
                 let (parts, body) = req.into_parts();
                 // Reject invalid MIME types locally rather than sending incomplete metadata.
                 let payload = match body {

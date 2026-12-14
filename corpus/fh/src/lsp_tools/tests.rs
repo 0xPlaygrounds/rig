@@ -1,6 +1,7 @@
 use std::io::{BufRead, BufReader, Write};
 
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::MockStreamEvent;
 use rig_harness::host::exit::ExitPlugin;
 use rig_harness::services::ServicesPlugin;
 use rig_harness_test_support::MemoryStore;
@@ -217,7 +218,7 @@ fn a_fake_server_answers_follows_edits_restarts_and_shuts_down() {
         MockStreamEvent::final_response_with_default_usage(),
     ];
     let fix = json!({ "path": "a.rs", "edits": [{ "old_text": "\"one\"", "new_text": "1" }] });
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         both,
         calls("c3", "edit", fix),
         calls("c4", "lsp_diagnostics", json!({ "path": "a.rs" })),

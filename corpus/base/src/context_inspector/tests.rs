@@ -1,5 +1,5 @@
 use corpus_shared::few_shot_examples::FewShotExamplesPlugin;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::load;
 use rig_harness::watch::WatchPlugin;
@@ -79,7 +79,7 @@ fn why_shows_sections_examples_and_tools_and_full_writes_the_request() {
     run_until(&mut app, &wakes, |world| {
         !world.resource::<Collected<FileChanges>>().0.is_empty()
     });
-    let model = MockCompletionModel::from_stream_turns([reply("Committed.")]);
+    let model = Model::from_stream_turns([reply("Committed.")]);
     let world = app.world_mut();
     let (agent, connection) = (first_agent(world), connect(&model));
     assert!(

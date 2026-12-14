@@ -14,8 +14,8 @@ fn the_sweep_removes_the_unsaved_sessions_of_gone_launchers() {
     let root = std::env::temp_dir().join(format!("rig-sweep-{}", std::process::id()));
     fs::remove_dir_all(&root).ok();
     let home = Home::at(&root);
-    let left = (|| -> Result<_> {
-        let session = || -> Result<(SessionId, File)> {
+    let left = (|| -> Result<_, Box<dyn Error>> {
+        let session = || -> Result<(SessionId, File), Box<dyn Error>> {
             let (id, _) = home.new_session()?;
             let lock = home.session(&id).hold()?.ok_or("held elsewhere")?;
             Ok((id, lock))
@@ -72,13 +72,13 @@ fn the_sweep_ends_the_jobs_gone_launchers_left() {
 #[test]
 fn a_short_wait_for_the_build_lock_is_quiet() {
     let path = std::env::temp_dir().join(format!("rig-build-lock-{}", std::process::id()));
-    let held = || -> Result<File> {
+    let held = || -> Result<File, Box<dyn Error>> {
         let held = lock_file(&path, true)?;
         held.lock()?;
         Ok(held)
     };
     let quiet = std::time::Duration::from_secs(30);
-    let short = (|| -> Result<bool> {
+    let short = (|| -> Result<bool, Box<dyn Error>> {
         let other = held()?;
         let release = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -90,7 +90,7 @@ fn a_short_wait_for_the_build_lock_is_quiet() {
         Ok(said)
     })();
     // Released only once the wait said so.
-    let long = (|| -> Result<bool> {
+    let long = (|| -> Result<bool, Box<dyn Error>> {
         let other = held()?;
         let mut said = false;
         take(&lock_file(&path, true)?, std::time::Duration::ZERO, || {
@@ -118,7 +118,7 @@ fn the_sweep_goes_on_past_a_run_directory_it_cannot_remove() {
     let home = Home::at(&root);
     let stuck = home.run(u32::MAX - 9);
     let locked = stuck.path().join("locked");
-    let swept = (|| -> Result<_> {
+    let swept = (|| -> Result<_, Box<dyn Error>> {
         fs::create_dir_all(&locked)?;
         fs::write(locked.join("file"), "x")?;
         let (killed, _) = home.new_session()?;
@@ -152,7 +152,7 @@ fn the_sweep_holds_a_sessions_lock_and_never_makes_one() {
     let root = std::env::temp_dir().join(format!("rig-sweep-locked-{}", std::process::id()));
     fs::remove_dir_all(&root).ok();
     let home = Home::at(&root);
-    let left = (|| -> Result<_> {
+    let left = (|| -> Result<_, Box<dyn Error>> {
         let (killed, _, lock) = home.claim_new_session()?;
         drop(lock);
         let (running, _, _held) = home.claim_new_session()?;

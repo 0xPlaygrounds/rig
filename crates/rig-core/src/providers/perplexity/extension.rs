@@ -46,27 +46,27 @@ pub mod reply {
     use serde_json::Value;
 
     use super::{PerplexityCost, PerplexityReply, SearchResult};
-    use crate::completion::Extra;
+    use crate::completion::{ExtraKey, Schema};
 
     /// `citations`: the URLs the answer cites, in citation order.
-    pub const CITATIONS: Extra<PerplexityReply, Vec<String>> =
-        Extra::new(PerplexityReply(()), &["citations"]);
+    pub const CITATIONS: ExtraKey<Schema<PerplexityReply>, Vec<String>> =
+        ExtraKey::new(PerplexityReply(()), &["citations"]);
     /// `search_results`: the search results the answer drew on.
-    pub const SEARCH_RESULTS: Extra<PerplexityReply, Vec<SearchResult>> =
-        Extra::new(PerplexityReply(()), &["search_results"]);
+    pub const SEARCH_RESULTS: ExtraKey<Schema<PerplexityReply>, Vec<SearchResult>> =
+        ExtraKey::new(PerplexityReply(()), &["search_results"]);
     /// `images`: the images the search returned.
-    pub const IMAGES: Extra<PerplexityReply, Vec<Value>> =
-        Extra::new(PerplexityReply(()), &["images"]);
+    pub const IMAGES: ExtraKey<Schema<PerplexityReply>, Vec<Value>> =
+        ExtraKey::new(PerplexityReply(()), &["images"]);
     /// `related_questions`: follow-up questions Perplexity suggests.
-    pub const RELATED_QUESTIONS: Extra<PerplexityReply, Vec<String>> =
-        Extra::new(PerplexityReply(()), &["related_questions"]);
+    pub const RELATED_QUESTIONS: ExtraKey<Schema<PerplexityReply>, Vec<String>> =
+        ExtraKey::new(PerplexityReply(()), &["related_questions"]);
     /// `usage.cost`: what the request cost.
-    pub const COST: Extra<PerplexityReply, PerplexityCost> =
-        Extra::new(PerplexityReply(()), &["usage", "cost"]);
+    pub const COST: ExtraKey<Schema<PerplexityReply>, PerplexityCost> =
+        ExtraKey::new(PerplexityReply(()), &["usage", "cost"]);
     /// `usage.search_context_size`: how much search context went into the
     /// prompt.
-    pub const SEARCH_CONTEXT_SIZE: Extra<PerplexityReply, String> =
-        Extra::new(PerplexityReply(()), &["usage", "search_context_size"]);
+    pub const SEARCH_CONTEXT_SIZE: ExtraKey<Schema<PerplexityReply>, String> =
+        ExtraKey::new(PerplexityReply(()), &["usage", "search_context_size"]);
 }
 
 /// One search result.

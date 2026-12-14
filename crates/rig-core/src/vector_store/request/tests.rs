@@ -1,40 +1,38 @@
 use super::{Filter, SearchFilter, SqlCondition};
 use serde_json::json;
 
-type F = Filter<serde_json::Value>;
-
 #[test]
 fn gt_and_lt_compare_the_named_field() {
     let doc = json!({ "price": 10, "text": "banana" });
-    assert!(F::gt("price", json!(5)).satisfies(&doc));
-    assert!(!F::gt("price", json!(10)).satisfies(&doc));
-    assert!(F::lt("price", json!(20)).satisfies(&doc));
-    assert!(!F::lt("price", json!(10)).satisfies(&doc));
+    assert!(Filter::gt("price", json!(5)).satisfies(&doc));
+    assert!(!Filter::gt("price", json!(10)).satisfies(&doc));
+    assert!(Filter::lt("price", json!(20)).satisfies(&doc));
+    assert!(!Filter::lt("price", json!(10)).satisfies(&doc));
     // Missing / non-comparable fields never satisfy an ordering filter.
-    assert!(!F::gt("missing", json!(1)).satisfies(&doc));
-    assert!(!F::gt("text", json!(1)).satisfies(&doc));
+    assert!(!Filter::gt("missing", json!(1)).satisfies(&doc));
+    assert!(!Filter::gt("text", json!(1)).satisfies(&doc));
 }
 
 #[test]
 fn mixed_integer_and_float_operands_compare_exactly() {
     let big = json!({"n": 9_007_199_254_740_993_u64, "max": u64::MAX, "neg": -3});
-    assert!(!F::eq("n", json!(9_007_199_254_740_992.0)).satisfies(&big));
-    assert!(F::gt("n", json!(9_007_199_254_740_992.0)).satisfies(&big));
-    assert!(F::lt("max", json!(18_446_744_073_709_551_616.0)).satisfies(&big));
-    assert!(F::gt("neg", json!(-3.5)).satisfies(&big));
-    assert!(F::eq("neg", json!(-3.0)).satisfies(&big));
+    assert!(!Filter::eq("n", json!(9_007_199_254_740_992.0)).satisfies(&big));
+    assert!(Filter::gt("n", json!(9_007_199_254_740_992.0)).satisfies(&big));
+    assert!(Filter::lt("max", json!(18_446_744_073_709_551_616.0)).satisfies(&big));
+    assert!(Filter::gt("neg", json!(-3.5)).satisfies(&big));
+    assert!(Filter::eq("neg", json!(-3.0)).satisfies(&big));
 }
 
 #[test]
 fn and_or_combine_leaf_filters() {
     let doc = json!({ "category": "fruit", "price": 10 });
-    let both = F::eq("category", json!("fruit")).and(F::gt("price", json!(5)));
+    let both = Filter::eq("category", json!("fruit")).and(Filter::gt("price", json!(5)));
     assert!(both.satisfies(&doc));
 
-    let missing_branch = F::eq("category", json!("fruit")).and(F::gt("price", json!(50)));
+    let missing_branch = Filter::eq("category", json!("fruit")).and(Filter::gt("price", json!(50)));
     assert!(!missing_branch.satisfies(&doc));
 
-    let either = F::eq("category", json!("veg")).or(F::lt("price", json!(50)));
+    let either = Filter::eq("category", json!("veg")).or(Filter::lt("price", json!(50)));
     assert!(either.satisfies(&doc));
 }
 

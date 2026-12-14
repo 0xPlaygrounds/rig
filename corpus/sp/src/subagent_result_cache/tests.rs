@@ -3,7 +3,8 @@ use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::{ReadTool, ShellTool};
 use rig_basics::subagents::{SubagentsPlugin, TASK};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::{
     Collected, MemoryStore, ToolOutputs, app_on, calls, collect, log_tool_outputs, reply,
     run_until, scratch_dir, scripted_models,
@@ -27,15 +28,15 @@ struct Session {
     app: App,
     wakes: Receiver<()>,
     main: Entity,
-    main_model: MockCompletionModel,
+    main_model: Model<MockScript, MockRuntime>,
 }
 
 impl Session {
     fn new(
         store: &MemoryStore,
         project: &Path,
-        main: MockCompletionModel,
-        sub: &MockCompletionModel,
+        main: Model<MockScript, MockRuntime>,
+        sub: &Model<MockScript, MockRuntime>,
     ) -> Self {
         let fresh = store.logs().unwrap_or_default().is_empty();
         let (mut app, wakes) = app_on(store);
@@ -179,10 +180,9 @@ fn a_repeated_read_only_task_is_answered_from_its_record_while_its_inputs_hold()
         asks("t5", BUILD, true),
         asks("t6", BUILD, true),
     ];
-    let main = MockCompletionModel::from_stream_turns(script.concat());
-    let sub = MockCompletionModel::from_stream_turns(
-        [finds(1), finds(3), finds(4), builds(5), builds(6)].concat(),
-    );
+    let main = Model::from_stream_turns(script.concat());
+    let sub =
+        Model::from_stream_turns([finds(1), finds(3), finds(4), builds(5), builds(6)].concat());
     let mut session = Session::new(&store, &dir, main, &sub);
 
     session.ask("Where is the config loaded?", 3);
@@ -249,10 +249,8 @@ fn a_repeated_read_only_task_is_answered_from_its_record_while_its_inputs_hold()
     );
     drop(session);
 
-    let main = MockCompletionModel::from_stream_turns(
-        [asks("t7", FIND, false), asks("t8", FIND, true)].concat(),
-    );
-    let sub = MockCompletionModel::from_stream_turns(finds(8));
+    let main = Model::from_stream_turns([asks("t7", FIND, false), asks("t8", FIND, true)].concat());
+    let sub = Model::from_stream_turns(finds(8));
     let mut session = Session::new(&store, &dir, main, &sub);
     session.ask("After the restart?", 2);
     assert_eq!(sub.requests().len(), 0, "the record holds after a restart");
@@ -299,16 +297,16 @@ fn an_answer_from_a_limited_run_is_not_reused_once_the_tools_are_back() {
     for tools in [Value::Null, json!(["read"])] {
         let dir = project("limited");
         let store = MemoryStore::default();
-        let main = MockCompletionModel::from_stream_turns(asks_with("t1", &tools));
-        let sub = MockCompletionModel::from_stream_turns([reply("I cannot message you.")]);
+        let main = Model::from_stream_turns(asks_with("t1", &tools));
+        let sub = Model::from_stream_turns([reply("I cannot message you.")]);
         let mut session = Session::new(&store, &dir, main, &sub);
         session.app.insert_resource(RunTools::new([TASK, "read"]));
         session.ask("Where is the config loaded?", 3);
         assert_eq!(sub.requests().len(), 1, "{tools}");
         drop(session);
 
-        let main = MockCompletionModel::from_stream_turns(asks_with("t2", &tools));
-        let sub = MockCompletionModel::from_stream_turns(finds(2));
+        let main = Model::from_stream_turns(asks_with("t2", &tools));
+        let sub = Model::from_stream_turns(finds(2));
         let mut session = Session::new(&store, &dir, main, &sub);
         let answer = answer_to(&mut session, "And with every tool?", "t2");
         assert!(answer.starts_with("Started subagent"), "{tools}: {answer}");
@@ -319,14 +317,14 @@ fn an_answer_from_a_limited_run_is_not_reused_once_the_tools_are_back() {
 #[test]
 fn a_list_task_refuses_is_never_answered_from_a_record() {
     let dir = project("refused");
-    let main = MockCompletionModel::from_stream_turns(
+    let main = Model::from_stream_turns(
         [
             asks_with("t1", &json!(["read"])),
             asks_with("t2", &json!(["read", "shell"])),
         ]
         .concat(),
     );
-    let sub = MockCompletionModel::from_stream_turns([reply("src/config.rs:12")]);
+    let sub = Model::from_stream_turns([reply("src/config.rs:12")]);
     let mut session = Session::new(&MemoryStore::default(), &dir, main, &sub);
     let keeps = ToolAccess::only([TASK, "read"]);
     session

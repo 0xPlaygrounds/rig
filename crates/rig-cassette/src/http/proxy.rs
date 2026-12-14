@@ -37,8 +37,8 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::Response;
 use axum::{Router, routing::any};
 use futures::{StreamExt, stream};
-use rig_core::http_client::{self, BoxedStream, DynHttpClient, HttpClientExt, RequestBody};
-use rig_core::wasm_compat::WasmCompatSend;
+use rig_core::http_client::{self, DynHttpClient, Error, HttpClientExt, RequestBody};
+use rig_core::wasm_compat::{WasmBoxedStream, WasmCompatSend};
 use rig_reqwest::reqwest;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -171,9 +171,9 @@ impl Handing {
 /// while the provider sends nothing, such as after its final frame on a
 /// connection it keeps open.
 fn drained(
-    mut body: BoxedStream,
+    mut body: WasmBoxedStream<'static, Result<Bytes, Error>>,
     handing: Handing,
-) -> impl futures::Stream<Item = http_client::Result<Bytes>> {
+) -> impl futures::Stream<Item = Result<Bytes, Error>> {
     let (sender, receiver) = mpsc::channel(16);
     let ends_with_client = handing == Handing::Frames;
     tokio::spawn(async move {
@@ -283,8 +283,12 @@ impl HttpClientExt for Raw {
     fn send(
         &self,
         req: http_client::Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<http_client::Response<BoxedStream>>>
-    + WasmCompatSend
+    ) -> impl Future<
+        Output = Result<
+            http_client::Response<WasmBoxedStream<'static, Result<Bytes, Error>>>,
+            Error,
+        >,
+    > + WasmCompatSend
     + 'static {
         let (parts, body) = req.into_parts();
         let request = self.request(parts);
@@ -297,7 +301,7 @@ impl HttpClientExt for Raw {
         async move {
             let mut response = request?.send().await.map_err(rig_reqwest::from_reqwest)?;
             let head = head(&mut response);
-            let body: BoxedStream = Box::pin(
+            let body: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(
                 response
                     .bytes_stream()
                     .map(|chunk| chunk.map_err(rig_reqwest::from_reqwest)),
@@ -320,8 +324,12 @@ impl HttpClientExt for ReadWhole {
     fn send(
         &self,
         req: http_client::Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<http_client::Response<BoxedStream>>>
-    + WasmCompatSend
+    ) -> impl Future<
+        Output = Result<
+            http_client::Response<WasmBoxedStream<'static, Result<Bytes, Error>>>,
+            Error,
+        >,
+    > + WasmCompatSend
     + 'static {
         let streamed = traffic::streamed(&req);
         let sent = self.0.send(req);
@@ -344,7 +352,8 @@ impl HttpClientExt for ReadWhole {
                 }
             }
             let chunks = std::iter::once(Ok(read.into())).chain(failure.map(Err));
-            let body: BoxedStream = Box::pin(stream::iter(chunks));
+            let body: WasmBoxedStream<'static, Result<Bytes, Error>> =
+                Box::pin(stream::iter(chunks));
             Ok(http_client::Response::from_parts(parts, body))
         }
     }

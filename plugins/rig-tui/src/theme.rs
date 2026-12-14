@@ -24,16 +24,14 @@ use ratatui::widgets::{Block, Padding};
 
 /// The background assumed when the terminal does not say its own, and a
 /// light one's.
-const DARK: Rgb = (0x1c, 0x1c, 0x1c);
-const LIGHT: Rgb = (0xfa, 0xfa, 0xfa);
+const DARK: (u8, u8, u8) = (0x1c, 0x1c, 0x1c);
+const LIGHT: (u8, u8, u8) = (0xfa, 0xfa, 0xfa);
 
 #[derive(Clone, Copy)]
 enum Tint {
     Gray(f32),
-    Hue(Rgb, f32),
+    Hue((u8, u8, u8), f32),
 }
-
-type Rgb = (u8, u8, u8);
 
 /// The view's colors, a resource. Plugins' looks and panels may use them
 /// too, such as [`added`](Self::added) behind a line a tool added, or
@@ -82,7 +80,7 @@ pub struct Theme {
     /// draw, and looks mark with bold, underline and reverse instead.
     pub plain: bool,
     /// The terminal's background, which [`shade`](Self::shade) leans from.
-    background: Rgb,
+    background: (u8, u8, u8),
     /// Whether the terminal shows 24-bit color.
     truecolor: bool,
 }
@@ -98,7 +96,7 @@ impl Default for Theme {
 impl Theme {
     /// The colors on a terminal whose background is `background`, in
     /// 24-bit color or the nearest of 256.
-    pub fn on(background: Rgb, truecolor: bool) -> Self {
+    pub fn on(background: (u8, u8, u8), truecolor: bool) -> Self {
         let dark = lightness(background) < 0.5;
         let contrast = if dark { (0xff, 0xff, 0xff) } else { (0, 0, 0) };
         let role = |tint: Tint, dark_256: u8, light_256: u8| {
@@ -242,7 +240,7 @@ fn truecolor() -> bool {
 }
 
 /// `from` moved `by` (0 to 1) of the way to `to`.
-fn mix(from: Rgb, to: Rgb, by: f32) -> Rgb {
+fn mix(from: (u8, u8, u8), to: (u8, u8, u8), by: f32) -> (u8, u8, u8) {
     let channel = |from: u8, to: u8| {
         let mixed = f32::from(from) + (f32::from(to) - f32::from(from)) * by;
         mixed.round().clamp(0.0, 255.0) as u8
@@ -255,7 +253,7 @@ fn mix(from: Rgb, to: Rgb, by: f32) -> Rgb {
 }
 
 /// How light `rgb` looks, from 0 to 1.
-fn lightness((r, g, b): Rgb) -> f32 {
+fn lightness((r, g, b): (u8, u8, u8)) -> f32 {
     (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)) / 255.0
 }
 

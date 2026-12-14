@@ -27,7 +27,7 @@ pub use context::{
     Caused, ContextValue, Produced, PublishedContext, ToolContext, ToolContextError,
     ToolResultContext,
 };
-pub use contextual::{DynamicTool, LivenessFn, Tool, ToolEmbedding, tool_definition, tool_name};
+pub use contextual::{DynamicTool, Tool, ToolEmbedding, ToolLiveness, tool_definition, tool_name};
 pub use decode::decode_args;
 pub use facts::{
     ChangeKind, ContentHash, ExitStatus, FileChange, FileRead, FileState, FilesChanged, FilesRead,

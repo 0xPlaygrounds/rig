@@ -1,8 +1,8 @@
 use std::sync::mpsc::Receiver;
 
 use rig_basics::telemetry::usage::{AgentUsage, UsagePlugin};
+use rig_core::Model;
 use rig_core::completion::Message;
-use rig_core::test_utils::MockCompletionModel;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Ended, app_on, commit_message, connect, log_ended, reply, run_until,
@@ -37,10 +37,7 @@ fn start(store: &MemoryStore) -> (App, Receiver<()>) {
 fn handoff_now_starts_a_fresh_agent_from_the_brief_alone() {
     let store = MemoryStore::default();
     let (mut app, wakes) = start(&store);
-    let model = MockCompletionModel::from_stream_turns([
-        reply("Brief: files x.rs; goal API"),
-        reply("On it."),
-    ]);
+    let model = Model::from_stream_turns([reply("Brief: files x.rs; goal API"), reply("On it.")]);
     let connection = connect(&model);
     assert!(connection.is_some(), "the catalog lists the model");
     let Some(connection) = connection else {

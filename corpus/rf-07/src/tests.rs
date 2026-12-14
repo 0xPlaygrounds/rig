@@ -1,7 +1,6 @@
 use super::*;
-use rig_core::test_utils::{
-    MockCompletionModel, MockError, MockStreamEvent, mock_final_with_total_tokens,
-};
+use rig_core::Model;
+use rig_core::test_utils::{MockError, MockStreamEvent, mock_final_with_total_tokens};
 use serde_json::json;
 
 /// `assert!` for a test that returns a `Result`.
@@ -88,7 +87,7 @@ async fn a_recorded_run_replays_forks_and_refuses_from_its_files()
 -> Result<(), Box<dyn std::error::Error>> {
     // Record: four streamed turns, three rows written, a secret in a row.
     let original = scratch("original")?;
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         call("c1", &format!("alice OPENAI_API_KEY={KEY}"), 10),
         call("c2", "bob", 20),
         call("c3", "carol", 30),
@@ -133,8 +132,7 @@ async fn a_recorded_run_replays_forks_and_refuses_from_its_files()
     // the original untouched.
     let before = files(&original)?;
     let forked = scratch("forked")?;
-    let other =
-        MockCompletionModel::from_stream_turns([call("d3", "dave", 300), text("forked", 400)]);
+    let other = Model::from_stream_turns([call("d3", "dave", 300), text("forked", 400)]);
     let ending = fork(
         &program(),
         &original,
@@ -166,8 +164,7 @@ async fn a_recorded_run_replays_forks_and_refuses_from_its_files()
     broken.push(MockStreamEvent::Error(MockError::provider(
         "upstream reset",
     )));
-    let model =
-        MockCompletionModel::from_stream_turns([call("e1", "a", 10), call("e2", "b", 20), broken]);
+    let model = Model::from_stream_turns([call("e1", "a", 10), call("e2", "b", 20), broken]);
     let ending = record(&program(), model, Rows::default(), &failing, false).await?;
     check!(matches!(&ending, Ending::Error(error) if error.contains("upstream reset")));
     check_eq!(replay(&program(), &failing, 2).await?, Verdict::Identical);

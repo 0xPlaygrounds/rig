@@ -11,7 +11,7 @@
 use bytes::Bytes;
 use http::{Extensions, HeaderMap, Method, StatusCode, Uri};
 
-use super::Result;
+use super::Error;
 use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync};
 
 /// The request a hook runs for: its method, URI and extensions, which carry
@@ -51,7 +51,7 @@ pub trait HttpMiddleware: WasmCompatSend + WasmCompatSync {
         &'a self,
         _exchange: Exchange<'a>,
         _headers: &'a mut HeaderMap,
-    ) -> WasmBoxedFuture<'a, Result<()>> {
+    ) -> WasmBoxedFuture<'a, Result<(), Error>> {
         Box::pin(async { Ok(()) })
     }
 
@@ -66,7 +66,7 @@ pub trait HttpMiddleware: WasmCompatSend + WasmCompatSync {
         _exchange: Exchange<'a>,
         _headers: &'a HeaderMap,
         body: Bytes,
-    ) -> WasmBoxedFuture<'a, Result<Bytes>> {
+    ) -> WasmBoxedFuture<'a, Result<Bytes, Error>> {
         Box::pin(async move { Ok(body) })
     }
 
@@ -82,7 +82,7 @@ pub trait HttpMiddleware: WasmCompatSend + WasmCompatSync {
         _exchange: Exchange<'a>,
         _status: StatusCode,
         _headers: &'a HeaderMap,
-    ) -> WasmBoxedFuture<'a, Result<()>> {
+    ) -> WasmBoxedFuture<'a, Result<(), Error>> {
         Box::pin(async { Ok(()) })
     }
 }

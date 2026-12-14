@@ -3,7 +3,8 @@ use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::{ReadTool, ShellTool};
 use rig_basics::subagents::{SubagentsPlugin, TASK};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::Home;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
@@ -38,8 +39,8 @@ fn shell_started(
 fn session(
     home: &Home,
     root: &Path,
-    main: &MockCompletionModel,
-    sub: &MockCompletionModel,
+    main: &Model<MockScript, MockRuntime>,
+    sub: &Model<MockScript, MockRuntime>,
 ) -> (App, Receiver<()>, Entity) {
     session_on(&MemoryStore::default(), home, root, main, sub)
 }
@@ -49,8 +50,8 @@ fn session_on(
     store: &MemoryStore,
     home: &Home,
     root: &Path,
-    main: &MockCompletionModel,
-    sub: &MockCompletionModel,
+    main: &Model<MockScript, MockRuntime>,
+    sub: &Model<MockScript, MockRuntime>,
 ) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(store);
     app.insert_resource(RigHome(home.clone()))
@@ -146,14 +147,14 @@ fn calls_are_counted_per_session_per_agent_and_per_project() {
         MockStreamEvent::final_response_with_default_usage(),
     ];
     let task = json!({ "description": "Read twice", "prompt": "Read it.", "model": "test/sub" });
-    let main = MockCompletionModel::from_stream_turns([
+    let main = Model::from_stream_turns([
         first_turn,
         calls("t1", TASK, task),
         reply("Started."),
         reply("Done."),
         reply("Done."),
     ]);
-    let sub = MockCompletionModel::from_stream_turns([
+    let sub = Model::from_stream_turns([
         vec![
             read("r6", &file),
             read("r7", &file),
@@ -227,7 +228,7 @@ fn calls_are_counted_per_session_per_agent_and_per_project() {
     drop(app);
 
     // A new session of the same project.
-    let main = MockCompletionModel::from_stream_turns([
+    let main = Model::from_stream_turns([
         vec![
             read("r8", &file),
             MockStreamEvent::final_response_with_default_usage(),
@@ -268,11 +269,11 @@ fn a_call_the_exit_stops_is_counted_and_saved() {
     let home = scratch_home("tool-stats-exit");
     let root: PathBuf = home.root().join("project");
     std::fs::create_dir_all(&root).ok();
-    let main = MockCompletionModel::from_stream_turns([vec![
+    let main = Model::from_stream_turns([vec![
         MockStreamEvent::tool_call("s1", "shell", json!({ "command": "sleep 5" })),
         MockStreamEvent::final_response_with_default_usage(),
     ]]);
-    let sub = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let sub = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
     let store = MemoryStore::default();
     let (mut app, wakes, agent) = session_on(&store, &home, &root, &main, &sub);
     app.world_mut()

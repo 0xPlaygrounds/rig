@@ -16,9 +16,9 @@ use std::sync::Arc;
 
 use crate::error::ProviderError;
 use crate::http_client::{
-    self, BoxedStream, HeaderMap, HttpClientExt, NoBody, Request, RequestBody, Response,
+    self, Error, HeaderMap, HttpClientExt, NoBody, Request, RequestBody, Response,
 };
-use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
+use crate::wasm_compat::{WasmBoxedStream, WasmCompatSend, WasmCompatSync};
 use crate::wire::Secret;
 use crate::ws_client::{ConnectOptions, WebSocket, WebSocketClientExt};
 
@@ -136,8 +136,13 @@ where
     fn send(
         &self,
         mut req: Request<RequestBody>,
-    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = Result<
+            Response<WasmBoxedStream<'static, Result<http_client::Bytes, Error>>>,
+            Error,
+        >,
+    > + WasmCompatSend
+    + 'static {
         let inner = self.inner.clone();
         let credentials = Arc::clone(&self.credentials);
         let extra = self.extra_headers.clone();
@@ -162,7 +167,7 @@ where
         &self,
         mut request: Request<NoBody>,
         options: ConnectOptions,
-    ) -> impl Future<Output = http_client::Result<WebSocket>> + WasmCompatSend {
+    ) -> impl Future<Output = Result<WebSocket, Error>> + WasmCompatSend {
         let inner = self.inner.clone();
         let credentials = Arc::clone(&self.credentials);
         let extra = self.extra_headers.clone();

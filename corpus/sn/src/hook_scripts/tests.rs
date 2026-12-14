@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
+use rig_core::Model;
 use rig_core::completion::CompletionRequest;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::MockStreamEvent;
 use rig_harness::harness_protocol::{Invocation, SessionId};
 use rig_harness_test_support::{
     AnswerAsks, Answers, Collected, Ended, ToolOutputs, app_in, calls, collect, connect,
@@ -109,7 +110,7 @@ fn run(
     answers: Option<Answers>,
     turns: Vec<Vec<MockStreamEvent>>,
 ) -> Run {
-    let model = MockCompletionModel::from_stream_turns(turns);
+    let model = Model::from_stream_turns(turns);
     let (mut app, wakes) = app_in(home, &SessionId::generate());
     let flags = if trust {
         vec![(TRUST_FLAG.to_owned(), None)]

@@ -29,7 +29,6 @@ use rig_core::{
 };
 
 use super::{
-    ModelHandle,
     completion::{PreparedCompletionRequest, build_prepared_completion_request},
     hook::{
         AgentHook, CompletionCallEvent, HookAction, HookContext, HookStack, InvalidToolCallContext,
@@ -278,7 +277,7 @@ pub(crate) fn drive_agent(
                     } else {
                         runner.config.model_by_ref(&selected_label)
                     };
-                    let selected_model: ModelHandle = match selected_model {
+                    let selected_model = match selected_model {
                         Ok(model) => model,
                         Err(report) => fail!(PromptError::Report(report), break 'outer),
                     };
@@ -774,7 +773,7 @@ pub(crate) fn drive_tool_calls<'a, F>(
     calls: Vec<PendingToolCall>,
     tool_snapshot: Arc<ToolCatalog>,
     chain_tool_span: F,
-    live: Option<LiveSender>,
+    live: Option<mpsc::UnboundedSender<(LiveTool, oneshot::Sender<()>)>>,
 ) -> WasmBoxedFuture<'a, Result<Vec<Option<ToolCall>>, PromptError>>
 where
     F: Fn(tracing::Span) -> tracing::Span + WasmCompatSend + 'a,
@@ -975,13 +974,9 @@ pub(crate) enum LiveTool {
     },
 }
 
-/// Where [`drive_tool_calls`] reports what its calls do live: the report,
-/// and the signal that it was taken.
-pub(crate) type LiveSender = mpsc::UnboundedSender<(LiveTool, oneshot::Sender<()>)>;
-
 /// Report `live` and wait until the report is taken. A report nobody
 /// receives holds nothing back.
-async fn report(sender: &LiveSender, live: LiveTool) {
+async fn report(sender: &mpsc::UnboundedSender<(LiveTool, oneshot::Sender<()>)>, live: LiveTool) {
     let (taken, wait) = oneshot::channel();
     if sender.unbounded_send((live, taken)).is_ok() {
         let _ = wait.await;

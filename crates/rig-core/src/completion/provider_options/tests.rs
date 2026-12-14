@@ -53,18 +53,24 @@ impl OptionSchema for FakeResponses {
     type Provider = Fake;
 }
 
-const TOP_K: Opt<FakeShared, u32> = Opt::new(FakeShared(()), &["top_k"]);
-const SAMPLING: Opt<FakeShared, Value> = Opt::new(FakeShared(()), &["sampling"]);
-const STORE: Opt<FakeShared, bool> = Opt::new(FakeShared(()), &["store"]);
-const TAGS: Opt<FakeShared, Vec<String>> = Opt::new(FakeShared(()), &["tags"]);
-const LABELS: MapOpt<FakeShared, String, String> = MapOpt::new(FakeShared(()), &["labels"]);
-const BROKEN: Opt<FakeShared, Broken> = Opt::new(FakeShared(()), &["broken"]);
-const CHAT_STORE: Opt<FakeChat, bool> = Opt::new(FakeChat(()), &["store"]);
-const CHAT_TOP_K: Opt<FakeChat, u32> = Opt::new(FakeChat(()), &["top_k"]);
-const LOGIT_BIAS: MapOpt<FakeChat, u32, i32> = MapOpt::new(FakeChat(()), &["logit_bias"]);
-const TRUNCATION: Opt<FakeResponses, String> = Opt::new(FakeResponses(()), &["truncation"]);
-const SUMMARY: Opt<FakeResponses, String> = Opt::new(FakeResponses(()), &["reasoning", "summary"]);
-const MODE: Opt<FakeResponses, String> = Opt::new(FakeResponses(()), &["reasoning", "mode"]);
+const TOP_K: OptionKey<Schema<FakeShared>, u32> = OptionKey::new(FakeShared(()), &["top_k"]);
+const SAMPLING: OptionKey<Schema<FakeShared>, Value> =
+    OptionKey::new(FakeShared(()), &["sampling"]);
+const STORE: OptionKey<Schema<FakeShared>, bool> = OptionKey::new(FakeShared(()), &["store"]);
+const TAGS: OptionKey<Schema<FakeShared>, Vec<String>> = OptionKey::new(FakeShared(()), &["tags"]);
+const LABELS: MapOptionKey<Schema<FakeShared>, String, String> =
+    MapOptionKey::new(FakeShared(()), &["labels"]);
+const BROKEN: OptionKey<Schema<FakeShared>, Broken> = OptionKey::new(FakeShared(()), &["broken"]);
+const CHAT_STORE: OptionKey<Schema<FakeChat>, bool> = OptionKey::new(FakeChat(()), &["store"]);
+const CHAT_TOP_K: OptionKey<Schema<FakeChat>, u32> = OptionKey::new(FakeChat(()), &["top_k"]);
+const LOGIT_BIAS: MapOptionKey<Schema<FakeChat>, u32, i32> =
+    MapOptionKey::new(FakeChat(()), &["logit_bias"]);
+const TRUNCATION: OptionKey<Schema<FakeResponses>, String> =
+    OptionKey::new(FakeResponses(()), &["truncation"]);
+const SUMMARY: OptionKey<Schema<FakeResponses>, String> =
+    OptionKey::new(FakeResponses(()), &["reasoning", "summary"]);
+const MODE: OptionKey<Schema<FakeResponses>, String> =
+    OptionKey::new(FakeResponses(()), &["reasoning", "mode"]);
 
 impl ProviderExtension for Fake {
     const PROVIDER: &'static str = "fake";
@@ -212,9 +218,9 @@ fn keys_need_no_copy_or_debug_bounds_on_their_parameters() {
     struct Marker;
     fn key<T: Copy + fmt::Debug>() {}
 
-    key::<Opt<Marker, Marker>>();
-    key::<MapOpt<Marker, Marker, Marker>>();
-    key::<Extra<Marker, Marker>>();
+    key::<OptionKey<Schema<Marker>, Marker>>();
+    key::<MapOptionKey<Schema<Marker>, Marker, Marker>>();
+    key::<ExtraKey<Schema<Marker>, Marker>>();
     key::<OptionKey<On<Marker>, Marker>>();
     key::<MapOptionKey<On<Marker>, Marker, Marker>>();
     key::<ExtraKey<On<Marker>, Marker>>();
@@ -227,8 +233,8 @@ fn binding_preserves_the_codec_and_selects_the_providers_section() {
     impl Supports<Explicit> for Other {
         const SECTION: &'static str = "other.chat";
     }
-    const DOUBLE: Opt<Explicit, u32> =
-        Opt::with_codec(Explicit(()), &["count"], |value| Ok(json!(value * 2)));
+    const DOUBLE: OptionKey<Schema<Explicit>, u32> =
+        OptionKey::with_codec(Explicit(()), &["count"], |value| Ok(json!(value * 2)));
     let keys = [TOP_K.on::<Other>(), DOUBLE.on()];
     let set = keys
         .into_iter()
@@ -722,13 +728,16 @@ fn reply(provider: &str, raw: Value) -> CompletionResponse {
     )
 }
 
-const COST: Extra<FakeShared, f64> = Extra::new(FakeShared(()), &["usage", "cost"]);
-const FIRST_TAG: Extra<FakeShared, String> = Extra::new(FakeShared(()), &["tags", "0"]);
-const ALL_TAGS: Extra<FakeShared, Vec<String>> = Extra::new(FakeShared(()), &["tags"]);
-const CHAT_ONLY: Extra<FakeChat, String> = Extra::new(FakeChat(()), &["other"]);
-const TAG_COUNT: Extra<FakeShared, usize> = Extra::with_codec(FakeShared(()), &["tags"], |tags| {
-    Ok(tags.as_array().map(Vec::len))
-});
+const COST: ExtraKey<Schema<FakeShared>, f64> = ExtraKey::new(FakeShared(()), &["usage", "cost"]);
+const FIRST_TAG: ExtraKey<Schema<FakeShared>, String> =
+    ExtraKey::new(FakeShared(()), &["tags", "0"]);
+const ALL_TAGS: ExtraKey<Schema<FakeShared>, Vec<String>> =
+    ExtraKey::new(FakeShared(()), &["tags"]);
+const CHAT_ONLY: ExtraKey<Schema<FakeChat>, String> = ExtraKey::new(FakeChat(()), &["other"]);
+const TAG_COUNT: ExtraKey<Schema<FakeShared>, usize> =
+    ExtraKey::with_codec(FakeShared(()), &["tags"], |tags| {
+        Ok(tags.as_array().map(Vec::len))
+    });
 
 /// A reply key reads its one field of its own provider's reply on its own
 /// routes: `None` for another provider, another route, or an absent,
@@ -789,10 +798,13 @@ fn a_bound_reply_key_uses_the_other_providers_route() {
     assert!(matches!(reply("other", raw).extra(key), Ok(None)));
 }
 
-const ODD_KEY: Extra<FakeShared, String> = Extra::new(FakeShared(()), &["a~b", "c/d"]);
-const LEADING_ZERO: Extra<FakeShared, String> = Extra::new(FakeShared(()), &["tags", "01"]);
-const SIGNED: Extra<FakeShared, String> = Extra::new(FakeShared(()), &["tags", "+1"]);
-const SECOND_TAG: Extra<FakeShared, String> = Extra::new(FakeShared(()), &["tags", "1"]);
+const ODD_KEY: ExtraKey<Schema<FakeShared>, String> =
+    ExtraKey::new(FakeShared(()), &["a~b", "c/d"]);
+const LEADING_ZERO: ExtraKey<Schema<FakeShared>, String> =
+    ExtraKey::new(FakeShared(()), &["tags", "01"]);
+const SIGNED: ExtraKey<Schema<FakeShared>, String> = ExtraKey::new(FakeShared(()), &["tags", "+1"]);
+const SECOND_TAG: ExtraKey<Schema<FakeShared>, String> =
+    ExtraKey::new(FakeShared(()), &["tags", "1"]);
 
 /// A path segment is an object key as written, `~` and `/` included, and
 /// indexes a list only as an RFC 6901 array index.
@@ -967,7 +979,7 @@ fn nested(depth: usize) -> Value {
 
 #[test]
 fn a_key_with_no_path_fails_its_entry() {
-    const ROOT: Opt<FakeShared, u32> = Opt::new(FakeShared(()), &[]);
+    const ROOT: OptionKey<Schema<FakeShared>, u32> = OptionKey::new(FakeShared(()), &[]);
     let options = ProviderOptions::new().set(TOP_K, 1).set(ROOT, 2);
     assert_eq!(options.get::<Fake>(), None);
     assert_eq!(
@@ -993,11 +1005,11 @@ fn deserializing_rejects_what_is_not_a_strict_pointer() {
 /// and serde.
 #[test]
 fn escaped_and_empty_names_round_trip() {
-    const EMPTY: Opt<FakeShared, u32> = Opt::new(FakeShared(()), &[""]);
-    const TILDE: Opt<FakeShared, u32> = Opt::new(FakeShared(()), &["a~b"]);
-    const SLASH: Opt<FakeShared, u32> = Opt::new(FakeShared(()), &["a/b"]);
-    const BOTH: Opt<FakeShared, u32> = Opt::new(FakeShared(()), &["a~1b"]);
-    const NAMES: MapOpt<FakeChat, String, u32> = MapOpt::new(FakeChat(()), &[]);
+    const EMPTY: OptionKey<Schema<FakeShared>, u32> = OptionKey::new(FakeShared(()), &[""]);
+    const TILDE: OptionKey<Schema<FakeShared>, u32> = OptionKey::new(FakeShared(()), &["a~b"]);
+    const SLASH: OptionKey<Schema<FakeShared>, u32> = OptionKey::new(FakeShared(()), &["a/b"]);
+    const BOTH: OptionKey<Schema<FakeShared>, u32> = OptionKey::new(FakeShared(()), &["a~1b"]);
+    const NAMES: MapOptionKey<Schema<FakeChat>, String, u32> = MapOptionKey::new(FakeChat(()), &[]);
     let typed = ProviderOptions::new()
         .set(EMPTY, 1)
         .set(TILDE, 2)
@@ -1027,8 +1039,8 @@ fn escaped_and_empty_names_round_trip() {
 
 #[test]
 fn pointer_depth_is_bounded_on_write_and_read() {
-    const AT_LIMIT: Opt<FakeShared, u32> = Opt::new(FakeShared(()), &["k"; 32]);
-    const OVER: Opt<FakeShared, u32> = Opt::new(FakeShared(()), &["k"; 33]);
+    const AT_LIMIT: OptionKey<Schema<FakeShared>, u32> = OptionKey::new(FakeShared(()), &["k"; 32]);
+    const OVER: OptionKey<Schema<FakeShared>, u32> = OptionKey::new(FakeShared(()), &["k"; 33]);
     assert_eq!(failure_of(&ProviderOptions::new().set(AT_LIMIT, 1)), None);
     let over = ProviderOptions::new().set(OVER, 1);
     let message = format!(
@@ -1044,7 +1056,7 @@ fn pointer_depth_is_bounded_on_write_and_read() {
 
 #[test]
 fn expanded_depth_is_bounded_on_write_and_read() {
-    const DEEP: Opt<FakeShared, Value> = Opt::new(FakeShared(()), &["k"; 32]);
+    const DEEP: OptionKey<Schema<FakeShared>, Value> = OptionKey::new(FakeShared(()), &["k"; 32]);
     assert_eq!(
         failure_of(&ProviderOptions::new().set(DEEP, nested(32))),
         None
@@ -1066,8 +1078,8 @@ fn expanded_depth_is_bounded_on_write_and_read() {
 
 #[test]
 fn a_list_encoder_that_writes_no_list_fails_push() {
-    const NOT_A_LIST: Opt<FakeShared, Vec<u32>> =
-        Opt::with_codec(FakeShared(()), &["not_a_list"], not_a_list::<Vec<u32>>);
+    const NOT_A_LIST: OptionKey<Schema<FakeShared>, Vec<u32>> =
+        OptionKey::with_codec(FakeShared(()), &["not_a_list"], not_a_list::<Vec<u32>>);
     let options = ProviderOptions::new().push(TAGS, "a").push(NOT_A_LIST, 1);
     assert_eq!(options.get::<Fake>(), None);
     assert_eq!(

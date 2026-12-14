@@ -3,7 +3,6 @@ use super::{
     ApiKeyRecord, next_poll_interval_seconds, normalize_poll_interval_seconds, poll_sleep_duration,
     refresh_api_key, should_retry_with_fresh_access_token_status,
 };
-use crate::error::BoxError;
 use crate::providers::auth::{AuthError, DeviceCodeHandler, MemoryTokenStore, TokenStore};
 use crate::providers::copilot::auth::{AuthSource, Authenticator, STORE_KEY};
 use crate::test_utils::{MockHttpResponse, RecordingHttpClient, SequencedHttpClient};
@@ -352,15 +351,25 @@ async fn an_unrepresentable_device_expiry_is_an_error() {
 struct ReadOnlyVault;
 
 impl TokenStore for ReadOnlyVault {
-    fn load<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, BoxError>> {
+    fn load<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> WasmBoxedFuture<'a, Result<Option<String>, Box<dyn std::error::Error + Send + Sync>>> {
         Box::pin(async { Ok(None) })
     }
 
-    fn save<'a>(&'a self, _: &'a str, _: &'a str) -> WasmBoxedFuture<'a, Result<(), BoxError>> {
+    fn save<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+    ) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
         Box::pin(async { Err("the vault is read-only".into()) })
     }
 
-    fn delete<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<(), BoxError>> {
+    fn delete<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
         Box::pin(async { Err("the vault is read-only".into()) })
     }
 }

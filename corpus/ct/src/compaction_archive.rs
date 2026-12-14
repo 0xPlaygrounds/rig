@@ -356,21 +356,10 @@ pub struct GetArgs {
     pub to_line: Option<usize>,
 }
 
-/// The agents as the tools read them.
-type Agents<'w, 's> = Query<
-    'w,
-    's,
-    (
-        &'static AgentId,
-        &'static Conversation,
-        Option<&'static SpawnedBy>,
-    ),
->;
-
 /// What `agent` may search: its archive, and its parent's when shared.
 fn archive_of(
     agent: Entity,
-    agents: &Agents,
+    agents: &Query<(&AgentId, &Conversation, Option<&SpawnedBy>)>,
     store: Option<&SessionStore>,
     settings: ArchiveSettings,
 ) -> Result<Vec<Scoped>, String> {
@@ -412,7 +401,7 @@ fn answer(
 /// Answers a `history_search` call.
 fn search(
     called: On<ToolCalled<SearchArgs>>,
-    agents: Agents,
+    agents: Query<(&AgentId, &Conversation, Option<&SpawnedBy>)>,
     store: Option<Res<SessionStore>>,
     settings: Res<ArchiveSettings>,
     mut calls: Query<&mut Decision, ToolCalls>,
@@ -425,7 +414,7 @@ fn search(
 /// Answers a `history_get` call.
 fn get(
     called: On<ToolCalled<GetArgs>>,
-    agents: Agents,
+    agents: Query<(&AgentId, &Conversation, Option<&SpawnedBy>)>,
     store: Option<Res<SessionStore>>,
     settings: Res<ArchiveSettings>,
     mut calls: Query<&mut Decision, ToolCalls>,

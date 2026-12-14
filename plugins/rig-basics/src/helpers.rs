@@ -271,9 +271,6 @@ struct Args {
 /// The lines of a failed child's stderr its failure quotes, its last.
 const STDERR_LINES: usize = 5;
 
-/// A child's task, and its arguments and directory.
-type Planned = (String, (Vec<OsString>, PathBuf));
-
 /// What the caller lends its helpers: its model, and its access to the
 /// tools a helper may have.
 struct Lent {
@@ -383,7 +380,7 @@ fn start(
         ),
     };
     let timeout = timeout(args.timeout, set.timeout_secs);
-    let planned: Result<Vec<Planned>, String> = jobs.and_then(|jobs| {
+    let planned: Result<Vec<_>, String> = jobs.and_then(|jobs| {
         timeout.as_ref().map_err(Clone::clone)?;
         jobs.iter()
             .map(|job| Ok((job.task.clone(), lent.child(job)?)))
@@ -495,13 +492,13 @@ impl Reports {
     }
 }
 
-/// How a child ended: its answer or why it has none, and a note of its
-/// session and cost.
-type Report = (Result<String, String>, String);
-
 impl Runner {
     /// The call's result text, or why it failed.
-    fn run(&self, chain: bool, jobs: Vec<Planned>) -> Result<String, String> {
+    fn run(
+        &self,
+        chain: bool,
+        jobs: Vec<(String, (Vec<OsString>, PathBuf))>,
+    ) -> Result<String, String> {
         if chain {
             let (mut previous, mut notes) = (String::new(), String::new());
             for (step, (task, (mut args, dir))) in jobs.into_iter().enumerate() {
@@ -519,7 +516,7 @@ impl Runner {
         let call = Scope::current().unwrap_or_default();
         // `at_once` threads each take the next task until none is left.
         let next = AtomicUsize::new(0);
-        let done: Vec<Mutex<Option<Report>>> = jobs.iter().map(|_| Mutex::new(None)).collect();
+        let done: Vec<_> = jobs.iter().map(|_| Mutex::new(None)).collect();
         std::thread::scope(|scope| {
             let mut workers = Vec::new();
             for _ in 0..self.at_once.get().min(jobs.len()) {
@@ -541,7 +538,7 @@ impl Runner {
                 worker.join().ok();
             }
         });
-        let reports: Vec<Report> = (done.into_iter())
+        let reports: Vec<_> = (done.into_iter())
             .map(|slot| slot.into_inner().ok().flatten())
             .map(|report| {
                 let crashed = "its thread crashed or could not start".to_owned();
@@ -577,7 +574,7 @@ impl Runner {
     }
 
     /// Runs one child to its end.
-    fn child(&self, args: &[OsString], dir: &Path) -> Report {
+    fn child(&self, args: &[OsString], dir: &Path) -> (Result<String, String>, String) {
         let args = self.command.args.iter().chain(args);
         let launcher = self.launcher.clone().in_dir(dir);
         let how = Spawn {

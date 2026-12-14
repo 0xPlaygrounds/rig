@@ -63,11 +63,9 @@ pub(crate) fn parse_fixture(argument: &str) -> Option<(String, String)> {
 }
 
 /// Every file under `dir`, relative to it, with its bytes.
-pub(crate) type Snapshot = BTreeMap<PathBuf, Vec<u8>>;
-
-pub(crate) fn snapshot(dir: &Path) -> Result<Snapshot, String> {
+pub(crate) fn snapshot(dir: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, String> {
     if !dir.is_dir() {
-        return Ok(Snapshot::new());
+        return Ok(BTreeMap::new());
     }
     crate::support::files_under(dir, None)?
         .into_iter()
@@ -80,7 +78,10 @@ pub(crate) fn snapshot(dir: &Path) -> Result<Snapshot, String> {
 
 /// The files under `dir` that differ from `before`: changed, added or
 /// removed, relative to `dir`.
-pub(crate) fn changed_since(dir: &Path, before: &Snapshot) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn changed_since(
+    dir: &Path,
+    before: &BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<Vec<PathBuf>, String> {
     let after = snapshot(dir)?;
     let mut changed: Vec<PathBuf> = after
         .iter()
@@ -104,7 +105,7 @@ pub(crate) fn changed_since(dir: &Path, before: &Snapshot) -> Result<Vec<PathBuf
 /// Returns what was restored.
 pub(crate) fn restore_snapshot(
     dir: &Path,
-    before: &Snapshot,
+    before: &BTreeMap<PathBuf, Vec<u8>>,
     kept: &Path,
 ) -> Result<Vec<PathBuf>, String> {
     let changed = changed_since(dir, before)?;

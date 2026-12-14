@@ -1,12 +1,13 @@
 use super::*;
-use crate::test_utils::{MockAddTool, MockCompletionModel, MockSubtractTool};
+use crate::test_utils::{MockAddTool, MockRuntime, MockScript, MockSubtractTool};
+use rig_core::Model;
 
 /// Tools added through the builder join a shared registry at build, after
 /// the ones it already holds.
 #[test]
 fn builder_tools_join_a_shared_registry() {
     let shared = ToolServer::new().tool(MockSubtractTool).run();
-    let agent = AgentBuilder::new(MockCompletionModel::text("ok"))
+    let agent = AgentBuilder::new(Model::text("ok"))
         .tool(MockAddTool)
         .tool_server_handle(shared.clone())
         .build();
@@ -27,11 +28,11 @@ async fn provider_tools_join_function_tools_on_every_request() {
     use rig_core::test_utils::{MockStreamEvent, MockTurn};
     use rig_core::wire::{Body, Mode, Wire};
 
-    let unary = MockCompletionModel::from_turns([
+    let unary = Model::from_turns([
         MockTurn::tool_call("c1", "add", serde_json::json!({"x": 1, "y": 2})),
         MockTurn::text("3"),
     ]);
-    let streaming = MockCompletionModel::from_stream_turns([
+    let streaming = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("c1", "add", serde_json::json!({"x": 1, "y": 2})),
             MockStreamEvent::final_response_with_total_tokens(1),
@@ -41,7 +42,7 @@ async fn provider_tools_join_function_tools_on_every_request() {
             MockStreamEvent::final_response_with_total_tokens(1),
         ],
     ]);
-    let agent = |model: MockCompletionModel| {
+    let agent = |model: Model<MockScript, MockRuntime>| {
         AgentBuilder::new(model)
             .tool(MockAddTool)
             .additional_params(serde_json::json!({"top_p": 0.5}))
@@ -96,9 +97,9 @@ struct StructuredAnswer {
     answer: String,
 }
 
-fn two_malformed_then_valid_output_turns() -> MockCompletionModel {
+fn two_malformed_then_valid_output_turns() -> Model<MockScript, MockRuntime> {
     use rig_core::test_utils::MockTurn;
-    MockCompletionModel::from_turns([
+    Model::from_turns([
         MockTurn::tool_call("bad-1", "final_result", serde_json::json!({ "answer": 1 })),
         MockTurn::tool_call("bad-2", "final_result", serde_json::json!({ "answer": 2 })),
         MockTurn::tool_call(
@@ -155,7 +156,7 @@ async fn max_output_retries_builder_configures_schema_reprompt_budget() {
     );
 
     // Three malformed attempts exhaust max_output_retries(2) after 3 requests.
-    let exhausted = MockCompletionModel::from_turns([
+    let exhausted = Model::from_turns([
         MockTurn::tool_call("bad-1", "final_result", serde_json::json!({ "answer": 1 })),
         MockTurn::tool_call("bad-2", "final_result", serde_json::json!({ "answer": 2 })),
         MockTurn::tool_call("bad-3", "final_result", serde_json::json!({ "answer": 3 })),

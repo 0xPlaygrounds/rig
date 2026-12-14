@@ -2,7 +2,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 use rig_basics::subagents::{SubagentsPlugin, TASK, WAIT};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::clock::ClockPlugin;
 use rig_harness_test_support::{
     AnswerAsks, Answers, MemoryStore, ToolOutputs, app_on, calls, log_tool_outputs,
@@ -102,7 +103,7 @@ impl Drop for Session {
 impl Session {
     fn new(
         store: &MemoryStore,
-        models: &[(&str, &MockCompletionModel)],
+        models: &[(&str, &Model<MockScript, MockRuntime>)],
         timeout_secs: u64,
     ) -> Self {
         let fresh = store.files().unwrap_or_default().is_empty();
@@ -159,7 +160,7 @@ fn open(world: &World) -> usize {
 }
 
 /// What `model` read in its request `n` (from 0).
-fn read_by(model: &MockCompletionModel, n: usize) -> String {
+fn read_by(model: &Model<MockScript, MockRuntime>, n: usize) -> String {
     let request = model.requests().into_iter().nth(n);
     request.map_or_else(String::new, |request| {
         json!(request.chat_history).to_string()
@@ -179,7 +180,7 @@ fn ask_parent(id: &str, question: &str) -> Vec<MockStreamEvent> {
 
 #[test]
 fn a_waiting_parent_reads_the_question_in_its_turn_and_its_answer_is_the_call_result() {
-    let parent = MockCompletionModel::from_stream_turns([
+    let parent = Model::from_stream_turns([
         vec![
             task("t1", "Update the config", CHILD),
             MockStreamEvent::final_response_with_default_usage(),
@@ -193,7 +194,7 @@ fn a_waiting_parent_reads_the_question_in_its_turn_and_its_answer_is_the_call_re
         calls("w2", WAIT, json!({ "agent": "Update the config" })),
         reply("done"),
     ]);
-    let child = MockCompletionModel::from_stream_turns([
+    let child = Model::from_stream_turns([
         ask_parent("a1", "prod.toml or dev.toml?"),
         calls(
             "e1",
@@ -246,12 +247,10 @@ fn a_question_ends_a_wait_for_another_subagent_and_each_answer_goes_to_its_asker
         answers,
     ];
     turns.extend((0..4).map(|_| reply("Noted.")));
-    let parent = MockCompletionModel::from_stream_turns(turns);
-    let wrapper = MockCompletionModel::from_stream_turns([
-        ask_parent("qa", "Keep the wrapper?"),
-        reply("A done."),
-    ]);
-    let port = MockCompletionModel::from_stream_turns([
+    let parent = Model::from_stream_turns(turns);
+    let wrapper =
+        Model::from_stream_turns([ask_parent("qa", "Keep the wrapper?"), reply("A done.")]);
+    let port = Model::from_stream_turns([
         calls("h1", "hold", json!({})),
         ask_parent("qb", "Which port?"),
         reply("B done."),
@@ -285,7 +284,7 @@ fn a_question_ends_a_wait_for_another_subagent_and_each_answer_goes_to_its_asker
 
 #[test]
 fn an_unanswered_question_times_out_and_the_subagent_goes_on() {
-    let parent = MockCompletionModel::from_stream_turns([
+    let parent = Model::from_stream_turns([
         vec![
             task("t1", "Update the config", CHILD),
             MockStreamEvent::final_response_with_default_usage(),
@@ -294,10 +293,8 @@ fn an_unanswered_question_times_out_and_the_subagent_goes_on() {
         reply("Hmm."),
         reply("Ok."),
     ]);
-    let child = MockCompletionModel::from_stream_turns([
-        ask_parent("a1", "prod or dev?"),
-        reply("Assumed prod."),
-    ]);
+    let child =
+        Model::from_stream_turns([ask_parent("a1", "prod or dev?"), reply("Assumed prod.")]);
     let mut session = Session::new(
         &MemoryStore::default(),
         &[(PARENT, &parent), (CHILD, &child)],
@@ -317,7 +314,7 @@ fn an_unanswered_question_times_out_and_the_subagent_goes_on() {
 
 #[test]
 fn stopping_the_parent_cancels_the_question_and_stops_the_subagent() {
-    let parent = MockCompletionModel::from_stream_turns([
+    let parent = Model::from_stream_turns([
         vec![
             task("t1", "Update the config", CHILD),
             MockStreamEvent::final_response_with_default_usage(),
@@ -327,8 +324,7 @@ fn stopping_the_parent_cancels_the_question_and_stops_the_subagent() {
         reply("Ok."),
         reply("Ok."),
     ]);
-    let child =
-        MockCompletionModel::from_stream_turns([ask_parent("a1", "prod or dev?"), reply("Never.")]);
+    let child = Model::from_stream_turns([ask_parent("a1", "prod or dev?"), reply("Never.")]);
     let mut session = Session::new(
         &MemoryStore::default(),
         &[(PARENT, &parent), (CHILD, &child)],
@@ -365,7 +361,7 @@ fn stopping_the_parent_cancels_the_question_and_stops_the_subagent() {
 #[test]
 fn a_question_open_when_the_session_stopped_is_asked_again_on_resume() {
     let store = MemoryStore::default();
-    let parent = MockCompletionModel::from_stream_turns([
+    let parent = Model::from_stream_turns([
         vec![
             task("t1", "Update the config", CHILD),
             MockStreamEvent::final_response_with_default_usage(),
@@ -373,7 +369,7 @@ fn a_question_open_when_the_session_stopped_is_asked_again_on_resume() {
         reply("Waiting."),
         reply("Let me think."),
     ]);
-    let child = MockCompletionModel::from_stream_turns([ask_parent("a1", "prod or dev?")]);
+    let child = Model::from_stream_turns([ask_parent("a1", "prod or dev?")]);
     let mut session = Session::new(&store, &[(PARENT, &parent), (CHILD, &child)], 600);
     session.ask("Update the config.", |world| {
         open(world) == 1 && parent.request_count() >= 3
@@ -383,12 +379,12 @@ fn a_question_open_when_the_session_stopped_is_asked_again_on_resume() {
     }
     drop(session);
 
-    let parent = MockCompletionModel::from_stream_turns([
+    let parent = Model::from_stream_turns([
         calls("c1", ANSWER_CHILD, json!({ "id": "a1", "answer": "prod" })),
         reply("Answered."),
         reply("done"),
     ]);
-    let child = MockCompletionModel::from_stream_turns([reply("Used prod.")]);
+    let child = Model::from_stream_turns([reply("Used prod.")]);
     let mut session = Session::new(&store, &[(PARENT, &parent), (CHILD, &child)], 600);
     session.run(|_| child.request_count() >= 1);
 
@@ -400,14 +396,14 @@ fn a_question_open_when_the_session_stopped_is_asked_again_on_resume() {
 
 #[test]
 fn a_question_asked_outside_a_turn_reaches_the_parent_too() {
-    let parent = MockCompletionModel::from_stream_turns([
+    let parent = Model::from_stream_turns([
         vec![
             task("t1", "Update the config", CHILD),
             MockStreamEvent::final_response_with_default_usage(),
         ],
         reply("Waiting."),
     ]);
-    let child = MockCompletionModel::from_stream_turns([reply("Done.")]);
+    let child = Model::from_stream_turns([reply("Done.")]);
     let mut session = Session::new(
         &MemoryStore::default(),
         &[(PARENT, &parent), (CHILD, &child)],

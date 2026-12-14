@@ -1,7 +1,7 @@
 use std::sync::mpsc::Receiver;
 
 use image::{ImageBuffer, Rgba};
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness::rig_core::message::ImageMediaType;
 use rig_harness::rig_core::tool::ToolOutput;
 use rig_harness::settings::Settings;
@@ -125,7 +125,7 @@ fn block_rows(app: &App) -> usize {
 #[test]
 fn a_screenshot_is_placed_under_its_call_taken_off_when_scrolled_away_and_drawn_again_on_resume() {
     let store = MemoryStore::default();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("c1", "screenshot", serde_json::json!({})),
         reply("That is the login page."),
     ]);

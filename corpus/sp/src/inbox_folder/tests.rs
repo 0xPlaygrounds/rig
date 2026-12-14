@@ -4,7 +4,8 @@ use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use rig_basics::subagents::Helper;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::MockStreamEvent;
 use rig_harness::ask::AskPlugin;
 use rig_harness_test_support::{
     MemoryStore, app_on, calls, first_agent, pass_wall_clock, reply, scratch_home, scripted_models,
@@ -124,8 +125,8 @@ fn docs_model(added: On<Add<Helper>>, mut commands: Commands) {
 #[test]
 fn items_queue_per_agent_and_are_answered_beside_their_requests() {
     let (root, dir) = folder("sp-inbox-folder-queue", &[("a.md", "say A")]);
-    let main = MockCompletionModel::from_stream_turns([reply("A"), reply("B")]);
-    let docs = MockCompletionModel::from_stream_turns([reply("C")]);
+    let main = Model::from_stream_turns([reply("A"), reply("B")]);
+    let docs = Model::from_stream_turns([reply("C")]);
     let models = scripted_models([("test/main", &main), ("test/docs", &docs)]);
     let (mut app, wakes) = start(&root, models);
     // The agent shown is the primary one, as in the agent.
@@ -226,7 +227,7 @@ fn headless_items_fail_deny_approvals_and_retry_after_a_restart() {
     // `r.md` was mid-turn when the last run stopped.
     let state = json!({ "r.md": { "agent": null, "retried": false } });
     fs::write(dir.join(STATE), state.to_string()).ok();
-    let main = MockCompletionModel::from_stream_turns([
+    let main = Model::from_stream_turns([
         vec![MockStreamEvent::error("the model is gone")],
         reply("R"),
         calls("s1", "shell", json!({ "command": "ls" })),

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use bevy_ecs::change_detection::Tick;
 use bevy_ecs::entity_disabling::Disabled;
 use bevy_ecs::prelude::*;
-use bevy_ecs::query::Allow;
+use bevy_ecs::query::{Allow, SpawnDetails};
 use bevy_ecs::schedule::ScheduleLabel;
 use bevy_ecs::system::{SystemChangeTick, SystemParam};
 use crossterm::cursor::MoveTo;
@@ -30,7 +30,7 @@ use super::input::InputContext;
 use super::keys::KeyFocus;
 use super::pane::{PaneState, TranscriptPane};
 use super::panel::{
-    self, PanelCanvas, PanelSpawns, Placement, RedrawArea, RequestRedraw, TerminalSize, TuiPanel,
+    self, PanelCanvas, Placement, RedrawArea, RequestRedraw, TerminalSize, TuiPanel,
 };
 use super::pick::{
     ChoiceAction, Choices, InlineStrip, Item, Listing, PickerInput, Row, detail_column,
@@ -43,8 +43,8 @@ use super::status::{AppStatus, StatusItems, StatusLine};
 use super::terminal::{CopyToClipboard, Tui, TuiTestScreen};
 use super::theme::Theme;
 use super::transcript::{
-    CallFacts, CallTree, ChildCalls, Inside, Look, Marks, Part, Replaced, ShownAside, ShownEntries,
-    Stops, Transcript, live_call, notice_lines, on_band, plain_lines,
+    CallFacts, CallTree, ChildCalls, Inside, Look, Part, Replaced, ShownAside, ShownEntries, Stops,
+    Transcript, live_call, notice_lines, on_band, plain_lines,
 };
 use super::view::{
     CallItem, DrawnTranscript, Highlight, MarkIn, Notices, RowWrap, ShownNotice, TranscriptItem,
@@ -275,7 +275,7 @@ pub(crate) fn layout(
         Option<&Editor>,
         Has<InlineStrip>,
     )>,
-    (spawns, ticks): (PanelSpawns, SystemChangeTick),
+    (spawns, ticks): (Query<SpawnDetails, With<TuiPanel>>, SystemChangeTick),
 ) {
     let size = match screens {
         (Some(tui), _) => tui.terminal.size().ok(),
@@ -432,24 +432,6 @@ fn asides(conversation: &conversation::Conversation) -> Vec<ShownAside<'_>> {
         .collect()
 }
 
-/// An effect not settled yet, a tool or model call or any other, as
-/// [`TranscriptLayout`] reads it for [`ToolRender::children`].
-type LiveEffect = (
-    Entity,
-    &'static Effect,
-    (
-        Option<&'static ToolRequest>,
-        Option<&'static ModelRequest>,
-        Option<&'static SentTo>,
-    ),
-    (
-        Option<&'static ForAgent>,
-        Option<&'static Outcome>,
-        Option<&'static InReply>,
-    ),
-    (Has<Started>, Has<Partial>),
-);
-
 /// Lays out an agent's transcript through [`crate::TranscriptRender`],
 /// including pane-less exports. Call from an exclusive system so render
 /// systems can access the world synchronously.
@@ -570,7 +552,26 @@ pub(crate) struct LayoutSources<'w, 's> {
         (With<Started>, Without<Outcome>),
     >,
     calls: CallStates<'w, 's>,
-    live: Query<'w, 's, LiveEffect, Without<Settled>>,
+    live: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static Effect,
+            (
+                Option<&'static ToolRequest>,
+                Option<&'static ModelRequest>,
+                Option<&'static SentTo>,
+            ),
+            (
+                Option<&'static ForAgent>,
+                Option<&'static Outcome>,
+                Option<&'static InReply>,
+            ),
+            (Has<Started>, Has<Partial>),
+        ),
+        Without<Settled>,
+    >,
     names: Query<'w, 's, &'static Name>,
     facts: Res<'w, CallFacts>,
     notices: Res<'w, Notices>,
@@ -665,7 +666,7 @@ pub(crate) fn lay_out_transcript(
     let Some(shown) = shown else {
         // Rows kept from a conversation are not its rows once it is back.
         transcript.clear();
-        let (mut extra, mut marks) = (Vec::new(), Marks::new());
+        let (mut extra, mut marks) = (Vec::new(), Vec::new());
         let notices = notices.numbered();
         for notice in notices.filter(|(_, notice)| notice.is_for_every_agent()) {
             notice_lines(notice, &mut extra, &mut marks);
@@ -773,7 +774,7 @@ pub(crate) fn lay_out_transcript(
             let marks = [(aside.item(), 0..lines.len())];
             parts.push(Part::rows(&lines, &marks, wrap_width));
         }
-        let (mut extra, mut marks) = (Vec::new(), Marks::new());
+        let (mut extra, mut marks) = (Vec::new(), Vec::new());
         for notice in notices {
             notice_lines(notice, &mut extra, &mut marks);
         }
@@ -1074,7 +1075,7 @@ pub(crate) fn render(
         Query<&Caret>,
         Query<&PaneState, With<TranscriptPane>>,
     ),
-    (spawns, ticks): (PanelSpawns, SystemChangeTick),
+    (spawns, ticks): (Query<SpawnDetails, With<TuiPanel>>, SystemChangeTick),
     mut showing: Query<(Entity, &mut PickerInput, Option<&PickPreview>)>,
     (mut repaints, mut copies): (MessageReader<RedrawArea>, MessageWriter<CopyToClipboard>),
     (theme, wake): (Res<Theme>, Option<Res<Wake>>),

@@ -137,7 +137,7 @@ cancels before request preparation and provider execution, and dropping an
 in-flight attempt still cancels it by dropping its retained future or stream.
 
 Extractors support the same run-local choice: `extract(...)` returns a
-`TypedRun`, so `extractor.extract(text).using_model(label)` or
+`AgentRunner<TypedOutput<T>>`, so `extractor.extract(text).using_model(label)` or
 `.using_model_value(model)` sets that run's default candidate. That model is
 the default candidate for each extraction retry, routing hooks may replace it,
 and the extractor's default is unchanged for later calls.

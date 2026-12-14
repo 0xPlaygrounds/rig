@@ -30,9 +30,9 @@ use std::task::{Context, Poll, ready};
 use futures::{Sink, Stream};
 use http::{Request, Response};
 
-use crate::http_client::{BoxedStream, Error, HttpClientExt, NoBody, RequestBody, Result};
-use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
-use crate::ws_client::{ConnectOptions, Frame, FrameSink, WebSocket, WebSocketClientExt};
+use crate::http_client::{Error, HttpClientExt, NoBody, RequestBody};
+use crate::wasm_compat::{WasmBoxedStream, WasmCompatSend, WasmCompatSync};
+use crate::ws_client::{ConnectOptions, Frame, WebSocket, WebSocketClientExt};
 
 /// Unique identifier for one logical provider call across retries, hedges, and
 /// fallbacks.
@@ -299,12 +299,12 @@ impl Drop for ObservationGuard {
 }
 
 struct ObservedStream {
-    inner: BoxedStream,
+    inner: WasmBoxedStream<'static, Result<bytes::Bytes, Error>>,
     guard: ObservationGuard,
 }
 
 impl Stream for ObservedStream {
-    type Item = Result<bytes::Bytes>;
+    type Item = Result<bytes::Bytes, Error>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
@@ -343,7 +343,10 @@ where
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<BoxedStream>>> + WasmCompatSend + 'static {
+    ) -> impl Future<
+        Output = Result<Response<WasmBoxedStream<'static, Result<bytes::Bytes, Error>>>, Error>,
+    > + WasmCompatSend
+    + 'static {
         let inner = self.inner.clone();
         async move {
             let Some(observer) = current_observer() else {
@@ -368,7 +371,7 @@ where
                         attempt,
                         status: parts.status.as_u16(),
                     });
-                    let observed_body: BoxedStream =
+                    let observed_body: WasmBoxedStream<'static, Result<bytes::Bytes, Error>> =
                         Box::pin(ObservedStream { inner: body, guard });
                     Ok(Response::from_parts(parts, observed_body))
                 }
@@ -382,14 +385,17 @@ where
 }
 
 struct ObservedWsSink {
-    inner: FrameSink,
+    #[cfg(not(target_family = "wasm"))]
+    inner: Pin<Box<dyn Sink<Frame, Error = Error> + Send>>,
+    #[cfg(target_family = "wasm")]
+    inner: Pin<Box<dyn Sink<Frame, Error = Error>>>,
     guard: Arc<ObservationGuard>,
 }
 
 impl Sink<Frame> for ObservedWsSink {
     type Error = Error;
 
-    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         let this = self.get_mut();
         let res = ready!(this.inner.as_mut().poll_ready(cx));
         if res.is_err() {
@@ -398,7 +404,7 @@ impl Sink<Frame> for ObservedWsSink {
         Poll::Ready(res)
     }
 
-    fn start_send(self: Pin<&mut Self>, item: Frame) -> Result<()> {
+    fn start_send(self: Pin<&mut Self>, item: Frame) -> Result<(), Error> {
         let this = self.get_mut();
         let observed = match &item {
             Frame::Text(text) => Some(bytes::Bytes::copy_from_slice(text.as_bytes())),
@@ -415,7 +421,7 @@ impl Sink<Frame> for ObservedWsSink {
         Ok(())
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         let this = self.get_mut();
         let res = ready!(this.inner.as_mut().poll_flush(cx));
         if res.is_err() {
@@ -424,7 +430,7 @@ impl Sink<Frame> for ObservedWsSink {
         Poll::Ready(res)
     }
 
-    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         let this = self.get_mut();
         let res = ready!(this.inner.as_mut().poll_close(cx));
         if res.is_err() {
@@ -435,12 +441,12 @@ impl Sink<Frame> for ObservedWsSink {
 }
 
 struct ObservedWsStream {
-    inner: crate::wasm_compat::WasmBoxedStream<'static, Result<Frame>>,
+    inner: WasmBoxedStream<'static, Result<Frame, Error>>,
     guard: Arc<ObservationGuard>,
 }
 
 impl Stream for ObservedWsStream {
-    type Item = Result<Frame>;
+    type Item = Result<Frame, Error>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
@@ -481,7 +487,7 @@ where
         &self,
         request: Request<NoBody>,
         options: ConnectOptions,
-    ) -> impl Future<Output = Result<WebSocket>> + WasmCompatSend {
+    ) -> impl Future<Output = Result<WebSocket, Error>> + WasmCompatSend {
         let inner = self.inner.clone();
         async move {
             let Some(observer) = current_observer() else {
@@ -502,7 +508,7 @@ where
                         status: ws.status.as_u16(),
                     });
                     let shared = Arc::new(guard);
-                    let sink: FrameSink = Box::pin(ObservedWsSink {
+                    let sink = Box::pin(ObservedWsSink {
                         inner: ws.sink,
                         guard: Arc::clone(&shared),
                     });

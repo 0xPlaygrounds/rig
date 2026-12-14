@@ -1,4 +1,5 @@
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::harness_protocol::SessionId;
 use rig_harness_test_support::{
     app_in, first_agent, reply, run_until, scratch_home, scripted_models,
@@ -25,7 +26,7 @@ fn note_named(
 fn app(
     home: &Home,
     id: &SessionId,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
 ) -> (App, std::sync::mpsc::Receiver<()>, Entity) {
     let (mut app, wakes) = app_in(home, id);
     app.insert_resource(scripted_models([("test/model", model)]))
@@ -50,8 +51,7 @@ fn name(world: &World) -> Option<String> {
 
 #[test]
 fn the_first_exchange_names_the_session_outside_the_conversation() {
-    let model =
-        MockCompletionModel::from_stream_turns([reply("Done."), reply("\"Fix Parser Bug.\"")]);
+    let model = Model::from_stream_turns([reply("Done."), reply("\"Fix Parser Bug.\"")]);
     let home = scratch_home("ho-auto-session-name-named");
     let id = SessionId::generate();
     let (mut app, wakes, agent) = app(&home, &id, &model);
@@ -99,7 +99,7 @@ fn hold_naming(
 
 #[test]
 fn a_name_the_user_sets_while_naming_wins_and_is_kept() {
-    let model = MockCompletionModel::from_stream_turns([reply("Done."), reply("Fix Parser Bug.")]);
+    let model = Model::from_stream_turns([reply("Done."), reply("Fix Parser Bug.")]);
     let home = scratch_home("ho-auto-session-name-mine");
     let id = SessionId::generate();
     let (mut app, wakes, agent) = app(&home, &id, &model);

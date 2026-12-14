@@ -49,12 +49,12 @@ pub mod reply {
     use serde_json::Value;
 
     use super::{XiaomiMimoChat, XiaomiMimoExt};
-    use crate::completion::{Extra, ExtraKey, On};
+    use crate::completion::{ExtraKey, On, Schema};
     use crate::providers::anthropic::extension::reply as anthropic;
 
     /// The first choice's `message.annotations`, such as web-search
     /// citations.
-    pub const ANNOTATIONS: Extra<XiaomiMimoChat, Vec<Value>> = Extra::new(
+    pub const ANNOTATIONS: ExtraKey<Schema<XiaomiMimoChat>, Vec<Value>> = ExtraKey::new(
         XiaomiMimoChat(()),
         &["choices", "0", "message", "annotations"],
     );

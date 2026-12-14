@@ -2,7 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::MockStreamEvent;
 use rig_harness_test_support::{
     Ended, MemoryStore, ToolOutputs, app_on, first_agent, log_ended, log_tool_outputs, reply,
     run_until, scratch_dir, scripted_models,
@@ -105,7 +106,7 @@ fn history_tools_read_compactly_and_change_nothing() {
         .map(|(id, tool, args)| MockStreamEvent::tool_call(*id, *tool, args.clone()))
         .collect();
     turn.push(MockStreamEvent::final_response_with_default_usage());
-    let model = MockCompletionModel::from_stream_turns([turn, reply("It was raised to 7.")]);
+    let model = Model::from_stream_turns([turn, reply("It was raised to 7.")]);
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(scripted_models([("test/model", &model)]))
         .insert_resource(ProjectRoot(dir.clone()))

@@ -8,7 +8,7 @@ fn fact(object: &str) -> Fact {
     }
 }
 
-fn set(objects: &[&str]) -> Facts {
+fn set(objects: &[&str]) -> BTreeSet<Fact> {
     objects.iter().map(|object| fact(object)).collect()
 }
 

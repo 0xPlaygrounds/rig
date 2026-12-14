@@ -1,7 +1,8 @@
 use std::sync::mpsc::Receiver;
 
+use rig_core::Model;
 use rig_core::message::Message;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::harness_protocol::Home;
 
 use super::*;
@@ -67,8 +68,8 @@ fn hold_implement(
 fn session(
     store: &MemoryStore,
     home: &Home,
-    main: &MockCompletionModel,
-    stages: &MockCompletionModel,
+    main: &Model<MockScript, MockRuntime>,
+    stages: &Model<MockScript, MockRuntime>,
 ) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_on(store);
     app.insert_resource(scripted_models([
@@ -121,9 +122,8 @@ fn reported(world: &World, host: Entity) -> bool {
 
 #[test]
 fn a_failed_test_sends_the_pipeline_back_to_implement_and_the_agent_gets_the_report() {
-    let main = MockCompletionModel::from_stream_turns([reply("Noted.")]);
-    let stages =
-        MockCompletionModel::from_stream_turns(["P", "I1", "FAIL: x", "I2", "PASS"].map(reply));
+    let main = Model::from_stream_turns([reply("Noted.")]);
+    let stages = Model::from_stream_turns(["P", "I1", "FAIL: x", "I2", "PASS"].map(reply));
     let home = home("relay-pipeline");
     let (mut app, wakes, host) = session(&MemoryStore::default(), &home, &main, &stages);
 
@@ -174,8 +174,8 @@ fn a_failed_test_sends_the_pipeline_back_to_implement_and_the_agent_gets_the_rep
 fn a_pipeline_running_at_a_restart_starts_its_current_stage_over() {
     let store = MemoryStore::default();
     let home = home("relay-pipeline-restart");
-    let main = MockCompletionModel::from_stream_turns([reply("unused")]);
-    let before = MockCompletionModel::from_stream_turns([reply("P")]);
+    let main = Model::from_stream_turns([reply("unused")]);
+    let before = Model::from_stream_turns([reply("P")]);
     let (mut app, wakes, host) = session(&store, &home, &main, &before);
     app.init_resource::<Holding>()
         .add_systems(AgentPass, hold_implement.in_set(Stage::Gate));
@@ -193,8 +193,8 @@ fn a_pipeline_running_at_a_restart_starts_its_current_stage_over() {
     assert!(implementing(app.world()));
     drop(app);
 
-    let main = MockCompletionModel::from_stream_turns([reply("Noted.")]);
-    let stages = MockCompletionModel::from_stream_turns(["I1", "FAIL: x", "I2", "PASS"].map(reply));
+    let main = Model::from_stream_turns([reply("Noted.")]);
+    let stages = Model::from_stream_turns(["I1", "FAIL: x", "I2", "PASS"].map(reply));
     let (mut app, wakes, host) = session(&store, &home, &main, &stages);
     run_until(&mut app, &wakes, |world| reported(world, host));
     let first = format!("{:?}", stages.requests().first());

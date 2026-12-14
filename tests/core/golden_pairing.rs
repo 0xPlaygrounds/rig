@@ -31,11 +31,9 @@ fn fixtures(suffix: &str) -> Vec<String> {
     names
 }
 
-type Producers = BTreeMap<String, Vec<String>>;
-
 #[derive(Default)]
 struct Sites {
-    agent: Producers,
+    agent: BTreeMap<String, Vec<String>>,
     failures: Vec<String>,
     file: String,
     ignored: bool,
@@ -167,7 +165,7 @@ fn checked_in_test() -> BTreeSet<String> {
 
 fn pairing_problems(
     fixtures: &[String],
-    producers: &Producers,
+    producers: &BTreeMap<String, Vec<String>>,
     in_test: &BTreeSet<String>,
 ) -> Vec<String> {
     let mut problems = Vec::new();

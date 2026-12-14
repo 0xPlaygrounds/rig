@@ -7,9 +7,10 @@ use async_channel::Sender;
 
 use bevy_tasks::futures_lite::stream;
 use bevy_tasks::{IoTaskPool, TaskPool};
+use rig_core::Model;
 use rig_core::completion::{CompletionResponse, Effort, Message, Usage};
 use rig_core::message::{AssistantContent, Origin as Made, Text};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::Invocation;
 use rig_harness::host::exit::ExitPlugin;
 use rig_harness_test_support::{
@@ -65,7 +66,7 @@ fn unpicked(store: &MemoryStore, invoked: Invocation) -> (App, Receiver<()>) {
 /// the command line and connected.
 fn started(
     prompt: &str,
-    model: Option<&MockCompletionModel>,
+    model: Option<&Model<MockScript, MockRuntime>>,
     setup: impl FnOnce(&mut World, Entity),
 ) -> App {
     const NAMED: &str = "deepseek/deepseek-flash";
@@ -93,7 +94,7 @@ fn started(
 /// How the run of [`started`] ended: each end's answer, code and why.
 fn run(
     prompt: &str,
-    model: Option<&MockCompletionModel>,
+    model: Option<&Model<MockScript, MockRuntime>>,
     setup: impl FnOnce(&mut World, Entity),
 ) -> Vec<(Option<String>, u8, Option<String>)> {
     let mut app = started(prompt, model, setup);
@@ -123,13 +124,13 @@ fn run_until(app: &mut App, done: impl Fn(&mut World) -> bool) {
 }
 
 /// A model that is never asked.
-fn silent() -> MockCompletionModel {
-    MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new())
+fn silent() -> Model<MockScript, MockRuntime> {
+    Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new())
 }
 
 /// A model that answers each of `answers` in turn.
-fn answering(answers: &[&str]) -> MockCompletionModel {
-    MockCompletionModel::from_stream_turns(answers.iter().map(|answer| reply(answer)))
+fn answering(answers: &[&str]) -> Model<MockScript, MockRuntime> {
+    Model::from_stream_turns(answers.iter().map(|answer| reply(answer)))
 }
 
 /// An answered run's end.
@@ -225,7 +226,7 @@ fn a_failure_before_the_prompt_went_out_does_not_fail_an_answered_run() {
 
 #[test]
 fn a_failed_headless_run_names_the_unanswered_message() {
-    let model = MockCompletionModel::from_stream_turns([[MockStreamEvent::error("no credit")]]);
+    let model = Model::from_stream_turns([[MockStreamEvent::error("no credit")]]);
     let lines = Lines::default();
     let invoked = Invocation {
         print: Some("Explain this failure. OPENAI_API_KEY=sk-proj-abcdefghijklmnop1234".to_owned()),
@@ -473,7 +474,7 @@ fn run_while_woken(app: &mut App, wakes: &Receiver<()>) {
 /// its first frame; its loop's wakes.
 fn scripted<M>(
     store: &MemoryStore,
-    (model, named): (&MockCompletionModel, bool),
+    (model, named): (&Model<MockScript, MockRuntime>, bool),
     prompt: Option<&str>,
     systems: impl IntoScheduleConfigs<bevy_ecs::system::ScheduleSystem, M>,
 ) -> (App, Receiver<()>) {
@@ -744,7 +745,7 @@ fn a_refused_json_run_ends_refused_whatever_its_input() {
 fn json_conversation(
     model: Option<&str>,
     options: Vec<(String, Option<String>)>,
-) -> (App, Lines, Sender<RequestLine>) {
+) -> (App, Lines, Sender<Result<Vec<u8>, TooLarge>>) {
     let invoked = Invocation {
         model: model.map(str::to_owned),
         flags: [vec![(JSON.to_owned(), None)], options].concat(),
@@ -765,7 +766,7 @@ fn json_conversation(
 /// Ends the run's input, and runs frames until the run has started
 /// reading it and seen its end, and one more, in which an exit it asked
 /// for shows.
-fn end_input(app: &mut App, input: Sender<RequestLine>) {
+fn end_input(app: &mut App, input: Sender<Result<Vec<u8>, TooLarge>>) {
     drop(input);
     run_until(app, |world| {
         let mut reading = world.query_filtered::<(), (With<Requests>, With<Running>)>();
@@ -852,7 +853,7 @@ fn a_json_run_whose_input_ended_as_its_model_connected_still_refuses_the_model()
 
 /// `rig -m <MODEL> -p hi` on `store`, killed two frames in, before any
 /// reply; its model, which got no request.
-fn killed_two_frames_in(store: &MemoryStore) -> MockCompletionModel {
+fn killed_two_frames_in(store: &MemoryStore) -> Model<MockScript, MockRuntime> {
     let first = silent();
     // `--model` chooses the model in `First`, as `rig_basics::models` does.
     let choose =
@@ -975,7 +976,7 @@ fn add_text_in_review(mut calls: Query<&mut Outcome, (ReadyToSettle, With<TurnCa
 /// reasoning as `text`, once.
 #[test]
 fn a_json_run_writes_text_a_reviewer_adds_to_a_reply_as_text_once() {
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::reasoning("hm"),
         MockStreamEvent::final_response_with_default_usage(),
     ]]);
@@ -1411,9 +1412,9 @@ struct Waiting;
 /// answers, each call approved first with `approve`; its lines, and the
 /// sender of its request lines.
 fn json_run(
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     approve: bool,
-) -> (App, Receiver<()>, Lines, Sender<RequestLine>) {
+) -> (App, Receiver<()>, Lines, Sender<Result<Vec<u8>, TooLarge>>) {
     let lines = Lines::default();
     let (input, requests) = JsonIn::channel();
     let invoked = Invocation {
@@ -1451,7 +1452,7 @@ fn json_run(
 }
 
 /// Sends `line` as a request.
-fn send(input: &Sender<RequestLine>, line: Value) {
+fn send(input: &Sender<Result<Vec<u8>, TooLarge>>, line: Value) {
     assert!(
         input.try_send(Ok(line.to_string().into_bytes())).is_ok(),
         "the run reads"
@@ -1507,8 +1508,7 @@ fn a_held_start_holds_a_drivers_first_request() {
 /// lines counts its helper's helpers too.
 #[test]
 fn each_recorded_call_is_a_usage_line() {
-    let model =
-        MockCompletionModel::from_stream_turns([calls("c1", "wait", json!({})), reply("Done.")]);
+    let model = Model::from_stream_turns([calls("c1", "wait", json!({})), reply("Done.")]);
     let lines = Lines::default();
     let (input, requests) = JsonIn::channel();
     let invoked = Invocation {
@@ -1665,10 +1665,7 @@ fn ready_comes_first_when_a_restored_turn_resumes() {
 
 #[test]
 fn a_driver_sends_a_message_mid_turn_and_reads_the_answer() {
-    let model = MockCompletionModel::from_stream_turns([
-        calls("c1", "wait", json!({})),
-        reply("Both done."),
-    ]);
+    let model = Model::from_stream_turns([calls("c1", "wait", json!({})), reply("Both done.")]);
     let (mut app, wakes, lines, input) = json_run(&model, false);
     let text = "Fix the tests.";
     send(
@@ -1735,8 +1732,7 @@ fn a_driver_sends_a_message_mid_turn_and_reads_the_answer() {
 
 #[test]
 fn an_approval_is_answered_over_the_pipe_and_eof_ends_the_run() {
-    let model =
-        MockCompletionModel::from_stream_turns([calls("c1", "wait", json!({})), reply("ok")]);
+    let model = Model::from_stream_turns([calls("c1", "wait", json!({})), reply("ok")]);
     let (mut app, wakes, lines, input) = json_run(&model, true);
     send(
         &input,
@@ -1779,7 +1775,7 @@ fn an_approval_is_answered_over_the_pipe_and_eof_ends_the_run() {
 
 #[test]
 fn a_line_of_another_version_is_refused_naming_the_side_to_update() {
-    let model = MockCompletionModel::from_stream_turns([reply("ok")]);
+    let model = Model::from_stream_turns([reply("ok")]);
     let (mut app, wakes, lines, input) = json_run(&model, false);
     send(
         &input,
@@ -1825,7 +1821,7 @@ impl Write for Stalled {
 /// the run, as its exit is an effect of the same loop.
 #[test]
 fn a_run_whose_reader_stalled_waits_and_still_exits() {
-    let model = MockCompletionModel::from_stream_turns([reply("ok")]);
+    let model = Model::from_stream_turns([reply("ok")]);
     let (mut app, _, _, _input) = json_run(&model, false);
     let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writer = Writer::spawn(
@@ -1849,7 +1845,7 @@ fn a_run_whose_reader_stalled_waits_and_still_exits() {
 /// not as a clean end.
 #[test]
 fn input_that_ends_past_the_backlog_limit_is_cut_off() {
-    let model = MockCompletionModel::from_stream_turns([reply("ok")]);
+    let model = Model::from_stream_turns([reply("ok")]);
     let (mut app, _, _, _input) = json_run(&model, false);
     let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writer = Writer::spawn(
@@ -1900,7 +1896,7 @@ impl Write for OnceThenStalled {
 /// frame looked, still ends the run as cut off.
 #[test]
 fn a_backlog_that_passed_its_limit_ends_the_run_though_it_drained() {
-    let model = MockCompletionModel::from_stream_turns([reply("ok")]);
+    let model = Model::from_stream_turns([reply("ok")]);
     let (mut app, _, _, _input) = json_run(&model, false);
     let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reader = OnceThenStalled(false, go.clone());
@@ -1922,7 +1918,7 @@ fn a_backlog_that_passed_its_limit_ends_the_run_though_it_drained() {
 /// driver's next line is still served.
 #[test]
 fn a_request_line_not_utf8_is_refused_and_the_next_is_served() {
-    let model = MockCompletionModel::from_stream_turns([reply("ok")]);
+    let model = Model::from_stream_turns([reply("ok")]);
     let (mut app, wakes, lines, input) = json_run(&model, false);
     assert!(input.try_send(Ok(vec![b'{', 0xff, b'}'])).is_ok());
     send(&input, json!({ "v": VERSION, "type": "state", "id": 2 }));
@@ -1943,7 +1939,7 @@ fn a_request_line_not_utf8_is_refused_and_the_next_is_served() {
 /// next line is still served.
 #[test]
 fn a_request_line_past_its_limit_is_refused_and_the_next_is_served() {
-    let model = MockCompletionModel::from_stream_turns([reply("ok")]);
+    let model = Model::from_stream_turns([reply("ok")]);
     let (mut app, wakes, lines, input) = json_run(&model, false);
     let refused = TooLarge {
         limit: REQUEST_LIMIT,
@@ -1970,7 +1966,7 @@ fn a_request_line_past_its_limit_is_refused_and_the_next_is_served() {
 fn one_shot(
     prompt: &str,
     named: Option<&str>,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     json: bool,
     setup: impl FnOnce(&mut App),
 ) -> (App, Lines) {
@@ -1983,7 +1979,7 @@ fn one_shot_on(
     store: &MemoryStore,
     prompt: &str,
     named: Option<&str>,
-    model: &MockCompletionModel,
+    model: &Model<MockScript, MockRuntime>,
     json: bool,
     setup: impl FnOnce(&mut App),
 ) -> (App, Lines) {
@@ -2010,7 +2006,7 @@ fn one_shot_on(
 /// still starts on the first pick and answers.
 #[test]
 fn a_run_without_the_model_picker_takes_the_first_pick() {
-    let model = MockCompletionModel::from_stream_turns([reply("Hello.")]);
+    let model = Model::from_stream_turns([reply("Hello.")]);
     let lines = Lines::default();
     let invoked = Invocation {
         print: Some("hi".to_owned()),
@@ -2032,10 +2028,10 @@ fn a_run_without_the_model_picker_takes_the_first_pick() {
 }
 
 /// A model whose provider refuses the call for good.
-fn out_of_credit() -> MockCompletionModel {
+fn out_of_credit() -> Model<MockScript, MockRuntime> {
     let refused = rig_core::ProviderResponseError::without_status("the account is out of credit")
         .with_transient(Some(false));
-    MockCompletionModel::from_stream_turns([vec![MockStreamEvent::Error(
+    Model::from_stream_turns([vec![MockStreamEvent::Error(
         rig_core::test_utils::MockError::ProviderResponse(refused),
     )]])
 }
@@ -2091,7 +2087,7 @@ fn only_the_print_front_reports_a_nonblank_initial_prompt() {
         ("Work on ENG-1", &b""[..], true),
         (" ", &b" \n"[..], false),
     ] {
-        let model = MockCompletionModel::from_stream_turns([reply("Done.")]);
+        let model = Model::from_stream_turns([reply("Done.")]);
         let (app, lines) = one_shot(argument, None, &model, true, |app| {
             app.insert_resource(PipedIn(Box::new(piped)));
         });
@@ -2162,9 +2158,8 @@ fn a_run_refused_for_its_settings_never_waits_for_stdin() {
 fn a_kernel_failure_reads_the_same_in_exit_turn_end_and_its_notice() {
     // The kernel's reason for a reply with no message, which no notice
     // tells.
-    let empty = MockCompletionModel::from_stream_turns([vec![
-        MockStreamEvent::final_response_with_default_usage(),
-    ]]);
+    let empty =
+        Model::from_stream_turns([vec![MockStreamEvent::final_response_with_default_usage()]]);
     let parsed = one_shot("hi", None, &empty, true, |_| {}).1.parsed();
     let of = |kind: &str| parsed.iter().find(|line| at(line, "type") == kind);
     let why = "the model ended the turn without a message";
@@ -2193,7 +2188,7 @@ fn a_turn_that_ends_without_text_fails_the_run() {
         MockStreamEvent::final_response_with_default_usage(),
     ];
     for events in [only_reasoning, reply(" \n")] {
-        let model = MockCompletionModel::from_stream_turns([events.clone(), events]);
+        let model = Model::from_stream_turns([events.clone(), events]);
         let noted = |app: &mut App| {
             app.init_resource::<Answered>().add_observer(
                 |settled: On<Add<Settled>>,
@@ -2247,7 +2242,7 @@ fn a_one_shot_json_run_cut_off_by_a_signal_closes_what_it_started() {
     let cuts = [Cut::Running, Cut::WithOutput, Cut::Answered];
     for (cut, carried) in cuts.into_iter().flat_map(|cut| [(cut, false), (cut, true)]) {
         let store = MemoryStore::default();
-        let model = MockCompletionModel::from_stream_turns([calls("c1", "wait", json!({}))]);
+        let model = Model::from_stream_turns([calls("c1", "wait", json!({}))]);
         let (app, lines) = one_shot_on(&store, "Wait.", Some(MODEL), &model, true, |app| {
             app.add_plugins(crate::redact::RedactPlugin);
             // The signal comes while the call runs, as Ctrl+C or the
@@ -2657,14 +2652,12 @@ fn a_failed_turn_end_line_names_its_failure_class() {
 fn a_failed_plain_run_writes_its_reason_once() {
     // A tool nobody has is refused at each call; the turn fails once the
     // scripted model has no reply left, with a notice that wraps the reason.
-    let unknown = MockCompletionModel::from_stream_turns(
-        ["c1", "c2", "c3"].map(|id| calls(id, "bash", json!({}))),
-    );
+    let unknown =
+        Model::from_stream_turns(["c1", "c2", "c3"].map(|id| calls(id, "bash", json!({}))));
     // A reply without a message fails the turn, with no notice, after an
     // error the turn got over.
-    let empty = MockCompletionModel::from_stream_turns([vec![
-        MockStreamEvent::final_response_with_default_usage(),
-    ]]);
+    let empty =
+        Model::from_stream_turns([vec![MockStreamEvent::final_response_with_default_usage()]]);
     let earlier = "Compaction failed: the summary was cut";
     for (named, model, recovered) in [
         (None, out_of_credit(), false),
@@ -2848,7 +2841,7 @@ fn a_key_streamed_in_pieces_is_redacted_on_every_line() {
         .map(|piece| MockStreamEvent::text(*piece))
         .collect();
     events.push(MockStreamEvent::final_response_with_default_usage());
-    let model = MockCompletionModel::from_stream_turns([events]);
+    let model = Model::from_stream_turns([events]);
     let store = MemoryStore::default();
     let (_, lines) = one_shot_on(&store, "Key?", None, &model, true, |app| {
         app.add_plugins(crate::redact::RedactPlugin);
@@ -2932,8 +2925,7 @@ fn reply_to(app: &mut App, wakes: &Receiver<()>, lines: &Lines, id: &str) -> Val
 /// `deny` and `allow` is refused, and the call it gates does not run.
 #[test]
 fn several_choices_for_a_question_of_one_are_refused() {
-    let model =
-        MockCompletionModel::from_stream_turns([calls("c1", "wait", json!({})), reply("ok")]);
+    let model = Model::from_stream_turns([calls("c1", "wait", json!({})), reply("ok")]);
     let (mut app, wakes, lines, input) = json_run(&model, true);
     send(
         &input,
@@ -2959,7 +2951,7 @@ fn several_choices_for_a_question_of_one_are_refused() {
 /// picker.
 #[test]
 fn no_choice_answers_a_question_of_several() {
-    let model = MockCompletionModel::from_stream_turns([reply("ok")]);
+    let model = Model::from_stream_turns([reply("ok")]);
     let (mut app, wakes, lines, input) = json_run(&model, false);
     let several = Ask::new("Which?").choice("a", "A").choice("b", "B");
     let several = app.world_mut().spawn(several.multiple()).id();
@@ -2976,7 +2968,7 @@ fn no_choice_answers_a_question_of_several() {
 /// acknowledged as if it counted.
 #[test]
 fn an_answer_to_a_question_already_answered_is_refused() {
-    let model = MockCompletionModel::from_stream_turns([reply("ok")]);
+    let model = Model::from_stream_turns([reply("ok")]);
     let (mut app, wakes, lines, input) = json_run(&model, false);
     let ask = app.world_mut().spawn(Ask::yes_no("Run?")).id();
     for (id, choice) in [("first", "yes"), ("second", "no")] {
@@ -3097,7 +3089,7 @@ fn a_turn_that_gave_up_on_an_overload_ends_its_line_as_one() {
         status,
         r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
     );
-    let model = MockCompletionModel::from_stream_turns([vec![MockStreamEvent::Error(
+    let model = Model::from_stream_turns([vec![MockStreamEvent::Error(
         rig_core::test_utils::MockError::ProviderResponse(busy),
     )]]);
     let (mut app, wakes, lines, input) = json_run(&model, false);

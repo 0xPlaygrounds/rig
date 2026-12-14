@@ -12,7 +12,7 @@ use rig_core::live::{
     AudioRoute, CallClosed, CallEnd, CommandId, LiveControl, LiveError, LiveEvent, LiveInput,
     LiveLane, LiveMedia, LiveSocket, admitted, closed,
 };
-use rig_core::session::{Clock, Input, LinkSession, Machine, Turn, Tx};
+use rig_core::session::{Clock, Input, LinkSession, Machine, Tx};
 
 /// Sends a start frame, is ready at the peer's `ready`, and owes one call it fails at the close.
 #[derive(Default)]
@@ -30,7 +30,7 @@ impl Machine for Custom {
         _now: Duration,
         input: Input<LiveInput, LiveSocket>,
         out: &mut Tx<LiveSocket, LiveEvent>,
-    ) -> Turn {
+    ) -> Result<ControlFlow<()>, rig_core::ProviderError> {
         match input {
             Input::Opened(_) => out.send(LiveLane::Control, "start".to_owned())?,
             Input::Frame(_, frame) if frame == "ready" && !self.ready => {
@@ -109,7 +109,7 @@ impl Bench {
         );
     }
 
-    fn turn(&mut self) -> Poll<Turn> {
+    fn turn(&mut self) -> Poll<Result<ControlFlow<()>, rig_core::ProviderError>> {
         let mut cx = Context::from_waker(Waker::noop());
         self.session.poll_turn(&mut cx, &self.clock)
     }
@@ -121,7 +121,13 @@ impl Bench {
         std::iter::from_fn(|| self.session.event()).collect()
     }
 
-    fn read(&mut self, frame: Recv<String, LiveLane>) -> (Poll<Turn>, Vec<LiveEvent>) {
+    fn read(
+        &mut self,
+        frame: Recv<String, LiveLane>,
+    ) -> (
+        Poll<Result<ControlFlow<()>, rig_core::ProviderError>>,
+        Vec<LiveEvent>,
+    ) {
         self.link.script().inbound.push_back(frame);
         let turned = self.turn();
         (

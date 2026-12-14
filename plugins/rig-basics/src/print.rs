@@ -1369,18 +1369,15 @@ impl JsonOut {
     }
 }
 
-/// A request line, or why it was refused.
-type RequestLine = Result<Vec<u8>, TooLarge>;
-
 /// The request lines of a long-lived `--json` run: stdin's, at most
 /// [`REQUEST_LIMIT`] bytes each ([`pipes::read_lines`]), unless the app
 /// inserted another. They end when every sender dropped.
 #[derive(Resource)]
-struct JsonIn(Receiver<RequestLine>);
+struct JsonIn(Receiver<Result<Vec<u8>, TooLarge>>);
 
 impl JsonIn {
     #[cfg(test)]
-    fn channel() -> (async_channel::Sender<RequestLine>, Self) {
+    fn channel() -> (async_channel::Sender<Result<Vec<u8>, TooLarge>>, Self) {
         let (sender, receiver) = async_channel::bounded(64);
         (sender, Self(receiver))
     }
@@ -1884,8 +1881,8 @@ impl Requested<'_, '_> {
 /// Carries out a request line and answers it with a `reply`; a line past
 /// [`REQUEST_LIMIT`], or not UTF-8, is answered with why it was refused.
 fn request(
-    line: On<Insert<Done<RequestLine>>>,
-    lines: Query<&Done<RequestLine>, With<Requests>>,
+    line: On<Insert<Done<Result<Vec<u8>, TooLarge>>>>,
+    lines: Query<&Done<Result<Vec<u8>, TooLarge>>, With<Requests>>,
     mut requested: Requested,
     mut out: Out,
 ) {

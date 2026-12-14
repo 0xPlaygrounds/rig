@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use rig_basics::coding_tools::ShellTool;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness::rig_core::message::{self, UserContent};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{app_on, calls, connect, reply, run_until};
@@ -60,7 +60,7 @@ fn a_long_shell_output_reaches_the_model_cut_and_is_kept_whole() {
     app.update();
     assert!(!stale.exists());
 
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("c1", "shell", json!({ "command": "seq 1 5000" })),
         reply("Counted."),
     ]);

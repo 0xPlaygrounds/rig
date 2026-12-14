@@ -2,7 +2,8 @@ use std::path::Path;
 use std::sync::mpsc::Receiver;
 
 use rig_basics::coding_tools::{EditTool, ShellTool, WriteTool};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::Invocation;
 use rig_harness_test_support::{
     Ended, app_in, calls, connect, first_agent, log_ended, press, reply, say, scratch_home,
@@ -28,7 +29,11 @@ fn edit(id: &str, path: &Path, old: &str, new: &str) -> Vec<MockStreamEvent> {
 
 /// A session of `home` on the project `dir`, its agent on `model`, with
 /// the terminal view on a test screen.
-fn session(home: &Home, dir: &Path, model: &MockCompletionModel) -> (App, Receiver<()>, Entity) {
+fn session(
+    home: &Home,
+    dir: &Path,
+    model: &Model<MockScript, MockRuntime>,
+) -> (App, Receiver<()>, Entity) {
     let (mut app, wakes) = app_in(home, &SessionId::generate());
     app.insert_resource(ProjectRoot(dir.to_owned()))
         .insert_resource(TuiTestScreen::new(100, 30))
@@ -124,7 +129,7 @@ fn lines_are_attributed_to_the_prompt_that_wrote_them_after_moving() {
     assert!(std::fs::write(dir.join("other.rs"), "untouched\n").is_ok());
 
     // Session 1: "add retry" inserts lines 10-12.
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         edit(
             "s1-1",
             &net,
@@ -149,7 +154,7 @@ fn lines_are_attributed_to_the_prompt_that_wrote_them_after_moving() {
     // Session 2: "add logging" writes log.rs and inserts 3 lines at the
     // top of net.rs; then "rename" runs `sed -i` on it.
     let log = dir.join("log.rs").display().to_string();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls(
             "s2-1",
             "write",

@@ -3,6 +3,7 @@
 //! wait, and how the last one ended.
 
 use bevy_ecs::schedule::SystemCondition;
+use rig_basics::telemetry::usage::TurnUsage;
 use rig_harness::prelude::*;
 use rig_tui::ratatui::layout::Constraint;
 use rig_tui::ratatui::widgets::Paragraph;
@@ -11,7 +12,7 @@ use rig_tui::{
     TuiPanel, TuiSystems,
 };
 
-use super::{QueueNote, QueuedTask, RunningTurns, TaskQueue, TaskState, line, live_cost};
+use super::{QueueNote, QueuedTask, TaskQueue, TaskState, line, live_cost};
 
 /// After the other agents at work; gone early when the line is narrow.
 const QUEUE_ITEM: StatusItem = StatusItem::new("sn-task-queue", Side::Left, 75, 9);
@@ -68,7 +69,7 @@ fn draw(
     mut panels: Query<&mut PanelCanvas, With<QueuePanel>>,
     queue: Res<TaskQueue>,
     agents: Query<(Entity, &QueuedTask)>,
-    turns: RunningTurns,
+    turns: Query<(&TurnOf, &TurnUsage)>,
     theme: Res<Theme>,
 ) {
     let live = |number: u32| {

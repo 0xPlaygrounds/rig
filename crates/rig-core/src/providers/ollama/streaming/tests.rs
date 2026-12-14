@@ -82,7 +82,7 @@ fn stepped(model: &str, seed: u128, records: &[Value]) -> Vec<Vec<StreamEvent>> 
     )
     .seeded(seed);
     let mut reply = crate::driver::Reply::new(fold, wire.decoder(), Some(wire.reassembler()));
-    let mut out = crate::driver::Emitted::<Completion, _>::default();
+    let mut out = crate::session::Tx::default();
     let mut seen = Vec::new();
     let mut taken = Vec::new();
     for frame in frames(records) {

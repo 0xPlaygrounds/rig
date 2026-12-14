@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use rig_basics::coding_tools::ReadTool;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_harness_test_support::MemoryStore;
 use serde_json::json;
 
@@ -43,7 +43,7 @@ fn a_nested_agents_md_comes_with_the_first_read_under_it_only() {
         return;
     };
     let file = dir.join("pkg/a.txt").display().to_string();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("r1", "read", json!({ "path": file })),
         calls("r2", "read", json!({ "path": file })),
         reply("done"),
