@@ -22,7 +22,7 @@ use std::io::Write;
 use std::pin::Pin;
 use tracing_futures::Instrument;
 
-use crate::completion::PromptError;
+use crate::completion::{PromptError, Usage};
 use crate::run::response::{CompletionCall, PromptResponse};
 
 /// The stream a streamed run yields: its items, then its ending.
@@ -251,7 +251,7 @@ impl AgentRunner {
 enum AgentStreamState {
     Pending(Option<(AgentRunner, tracing::Span)>),
     Active {
-        driver: WasmBoxedStream<'static, Result<DriveItem, PromptError>>,
+        driver: WasmBoxedStream<'static, Result<DriveItem, (PromptError, Usage)>>,
         projected: std::vec::IntoIter<MultiTurnStreamItem>,
     },
 }
@@ -294,7 +294,7 @@ impl Stream for AgentStream {
                     match driver.as_mut().poll_next(cx) {
                         std::task::Poll::Pending => return std::task::Poll::Pending,
                         std::task::Poll::Ready(None) => return std::task::Poll::Ready(None),
-                        std::task::Poll::Ready(Some(Err(err))) => {
+                        std::task::Poll::Ready(Some(Err((err, _)))) => {
                             return std::task::Poll::Ready(Some(Err(err)));
                         }
                         std::task::Poll::Ready(Some(Ok(DriveItem::Surfaced(item)))) => {

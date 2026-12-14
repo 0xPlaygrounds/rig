@@ -202,6 +202,12 @@ async fn assert_billed_hook_termination_usage(case: &str, phase: StopFirstBilled
 
     assert_eq!(response.output.name, "John", "{case}");
     assert_eq!(response.usage.total_tokens, Some(15), "{case}");
+    assert_eq!(response.requests(), 1, "{case}");
+    assert_eq!(
+        response.completion_calls().last().map(|call| call.usage),
+        Some(usage(5)),
+        "{case}"
+    );
 }
 
 #[tokio::test]

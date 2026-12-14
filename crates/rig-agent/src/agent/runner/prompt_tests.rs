@@ -415,15 +415,33 @@ async fn typed_prompt_response_preserves_completion_calls() {
     );
 }
 
+// The schema check ignores `format`, so only the typed read rejects a bad address.
+#[derive(Debug, Deserialize, JsonSchema)]
+struct Address {
+    value: std::net::IpAddr,
+}
+
+#[tokio::test]
+async fn typed_prompt_counts_deserialization_failures_but_not_unbilled_retries() {
+    let model = MockCompletionModel::from_turns([
+        MockTurn::text(r#"{"value":"invalid"}"#).with_usage(usage(1, 2)),
+        MockTurn::error("down"),
+        MockTurn::text(r#"{"value":"127.0.0.1"}"#).with_usage(usage(3, 4)),
+    ]);
+    let response = AgentBuilder::new(model)
+        .build()
+        .prompt_typed::<Address>("return an address")
+        .retries(2)
+        .await
+        .expect("third attempt should succeed");
+
+    assert!(response.output.value.is_loopback());
+    assert_eq!(response.usage, usage(4, 6));
+    assert_eq!(response.requests(), 1);
+}
+
 #[tokio::test]
 async fn typed_prompt_deserialization_error_keeps_the_model_output() {
-    // The run's schema check ignores `format`, so an address that is not
-    // one passes it; refusing it is the typed read's job.
-    #[derive(Debug, Deserialize, JsonSchema)]
-    struct Address {
-        #[allow(dead_code)]
-        value: std::net::IpAddr,
-    }
     let output = r#"{"value": "not an address"}"#;
     let model = MockCompletionModel::from_turns([MockTurn::text(output)]);
     let agent = AgentBuilder::new(model).build();

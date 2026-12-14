@@ -14,7 +14,7 @@
 //! # }
 //! ```
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use futures::StreamExt;
 use tracing_futures::Instrument;
@@ -68,7 +68,6 @@ pub struct AgentRunner<O = ()> {
     /// Whether a tool call waits for the earlier calls of its reply it
     /// conflicts with ([`ordered_by_footprint`](Self::ordered_by_footprint)).
     pub(crate) ordered: bool,
-    pub(crate) error_usage: Option<Arc<Mutex<Usage>>>,
     pub(crate) output: O,
 }
 
@@ -102,7 +101,6 @@ impl AgentRunner {
             tool_context: ToolContext::new(),
             concurrency: 1,
             ordered: false,
-            error_usage: None,
             output: (),
         }
     }
@@ -472,7 +470,6 @@ impl<O> AgentRunner<O> {
             tool_context,
             concurrency,
             ordered,
-            error_usage,
             output: replaced,
         } = self;
         let runner = AgentRunner {
@@ -483,7 +480,6 @@ impl<O> AgentRunner<O> {
             tool_context,
             concurrency,
             ordered,
-            error_usage,
             output,
         };
         (runner, replaced)
@@ -506,21 +502,6 @@ impl<O> AgentRunner<O> {
 }
 
 impl AgentRunner {
-    /// [`run_under`](Self::run_under) that also reports the usage a failed
-    /// run consumed; `ambient` is the span the typed run was started in.
-    pub(crate) async fn run_with_error_usage(
-        mut self,
-        ambient: tracing::Span,
-    ) -> (Result<PromptResponse, PromptError>, Usage) {
-        let usage = Arc::new(Mutex::new(Usage::default()));
-        self.error_usage = Some(usage.clone());
-        let result = self.run_under(ambient).await;
-        let observed = result
-            .as_ref()
-            .map_or_else(|_| *crate::lock(&usage), |response| response.usage);
-        (result, observed)
-    }
-
     /// Open the per-run agent span, recording the prompt when content
     /// telemetry is enabled. Shared by the blocking and streaming surfaces.
     pub(crate) fn open_agent_span(&self, ambient: tracing::Span) -> (tracing::Span, bool) {
@@ -560,10 +541,13 @@ impl AgentRunner {
         // not to whichever task first polls the future.
         let ambient = tracing::Span::current();
         let run_under = ambient.clone();
-        async move { self.run_under(run_under).await }.instrument(ambient)
+        async move { self.run_under(run_under).await.map_err(|(err, _)| err) }.instrument(ambient)
     }
 
-    async fn run_under(self, ambient: tracing::Span) -> Result<PromptResponse, PromptError> {
+    pub(super) async fn run_under(
+        self,
+        ambient: tracing::Span,
+    ) -> Result<PromptResponse, (PromptError, Usage)> {
         // Boxed, so the futures awaiting the run stay small.
         let mut driver = Box::pin(drive_agent(
             self,
@@ -583,7 +567,7 @@ impl AgentRunner {
                 }
             }
         }
-        response.ok_or_else(no_final_response)
+        response.ok_or_else(|| (no_final_response(), Usage::default()))
     }
 }
 

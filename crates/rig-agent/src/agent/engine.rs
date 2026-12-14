@@ -47,7 +47,7 @@ use crate::run::{
     streamed::{StreamedResolution, StreamedTurnAssembler, StreamedTurnEvent},
 };
 use crate::{
-    completion::PromptError,
+    completion::{PromptError, Usage},
     streaming::{Item, Part, StreamEvent},
     tool::{ToolCatalog, ToolResult},
 };
@@ -112,21 +112,15 @@ impl TurnSource {
     }
 }
 
-pub(crate) fn store_error_usage(runner: &AgentRunner, run: &AgentRun) {
-    if let Some(usage) = &runner.error_usage {
-        *crate::lock(usage) = run.usage();
-    }
-}
-
 /// Drive `runner`'s run with `source` under an agent span opened now in
 /// `ambient`. Yields stream items and a terminal response, or settles and
-/// yields an error. Only an agent span the run created receives run-level
-/// telemetry, so a caller's span is never polluted.
+/// yields an error with the usage consumed before failure. Only an agent span
+/// the run created receives run-level telemetry.
 pub(crate) fn drive_agent(
     runner: AgentRunner,
     mut source: TurnSource,
     ambient: tracing::Span,
-) -> impl Stream<Item = Result<DriveItem, PromptError>> {
+) -> impl Stream<Item = Result<DriveItem, (PromptError, Usage)>> {
     let (agent_span, created_agent_span) = runner.open_agent_span(ambient);
     let hook_ctx = runner.hook_context(source.streams());
     let mut run = runner.build_run();
@@ -143,15 +137,13 @@ pub(crate) fn drive_agent(
                 }
             };
         }
-        // Every failed exit records usage and settles before yielding the
-        // error, because consumers need not poll again, then leaves by `exit`.
+        // Settle before yielding the error because consumers need not poll again.
         macro_rules! fail {
             ($err:expr, $($exit:tt)+) => {{
                 let err: PromptError = $err;
-                store_error_usage(&runner, &run);
                 let reason = err.to_string();
                 settle_run(&runner, &hook_ctx, &run, SettledOutcome::Error(&reason)).await;
-                yield Err(err);
+                yield Err((err, run.usage()));
                 $($exit)+;
             }};
         }
