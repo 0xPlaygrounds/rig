@@ -1,0 +1,171 @@
+diff --git a/crates/rig-core/src/decision/types.rs b/crates/rig-core/src/decision/types.rs
+index 6a0ef3d6b..fedc67c5a 100644
+--- a/crates/rig-core/src/decision/types.rs
++++ b/crates/rig-core/src/decision/types.rs
+@@ -12,0 +13 @@ use crate::completion::message::ImageDetail;
++use crate::driver::{Exchange, Model, Transport};
+@@ -14 +15 @@ use crate::error::ProviderError;
+-use crate::wire::{Call, Fold, Free, Operation, Reply};
++use crate::wire::{Call, Fold, Free, Mode, Operation, Reply, Wire};
+@@ -30,0 +32,5 @@ impl Fold<Decide> for DecideFold {
++    fn on_rejection(&self) -> impl FnOnce(&mut Self) + use<> {
++        let document = self.document.clone();
++        move |output: &mut Self| output.document = document
++    }
++
+@@ -43,0 +50,26 @@ impl Fold<Decide> for DecideFold {
++impl<W: Wire<Op = Decide>, T: Transport<W>> Model<W, T> {
++    /// Call the model and return the selected rejected document separately.
++    /// Only whole frames within a nonzero [`DecisionRequest::source_limit`]
++    /// qualify. Rejected documents are sensitive and have no answer rows.
++    pub async fn inspect(
++        &self,
++        request: DecisionRequest,
++    ) -> (
++        Result<DecisionResponse, ProviderError>,
++        Option<DecisionSources>,
++    ) {
++        let reply = match self.open(request, Exchange::new(Mode::Unary)) {
++            Ok(reply) => reply,
++            Err(error) => return (Err(error), None),
++        };
++        let (result, failed) = reply.finish_with_failed_fold().await;
++        let sources = failed
++            .and_then(|fold| fold.document)
++            .map(|document| DecisionSources {
++                document: Some(document),
++                rows: Vec::new(),
++            });
++        (result, sources)
++    }
++}
++
+@@ -548,0 +581,6 @@ pub struct DecisionSources {
++impl fmt::Debug for DecisionSources {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("DecisionSources").finish_non_exhaustive()
++    }
++}
++
+@@ -617,0 +656,13 @@ impl crate::wire::Out<'_, Decide> {
++    /// Decode one whole frame and retain it within the request's source limit
++    /// even if decoding fails. The decoder must follow [`Self::end_json`]'s
++    /// ordering and uniqueness rules and return errors without sensitive data.
++    pub fn decode_json(
++        mut self,
++        frame: Vec<u8>,
++        decode: impl FnOnce(&[u8]) -> Result<DecisionResponse<Vec<Answer>>, ProviderError>,
++    ) -> Result<crate::wire::Flow, ProviderError> {
++        let response = decode(&frame);
++        self.retain_json(frame);
++        Ok(self.end(response?))
++    }
++
+@@ -622 +673 @@ impl crate::wire::Out<'_, Decide> {
+-        self,
++        mut self,
+@@ -626 +677,7 @@ impl crate::wire::Out<'_, Decide> {
+-        if frame.len() <= self.state.fold.source_limit {
++        self.retain_json(frame);
++        self.end(response)
++    }
++
++    fn retain_json(&mut self, frame: Vec<u8>) {
++        let limit = self.state.fold.source_limit;
++        if limit != 0 && frame.len() <= limit {
+@@ -629 +685,0 @@ impl crate::wire::Out<'_, Decide> {
+-        self.end(response)
+diff --git a/crates/rig-core/src/driver/policy.rs b/crates/rig-core/src/driver/policy.rs
+index 25071d60d..010c81bee 100644
+--- a/crates/rig-core/src/driver/policy.rs
++++ b/crates/rig-core/src/driver/policy.rs
+@@ -29 +29 @@ use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync};
+-use crate::wire::{Call, Mode, Operation, State, Wire};
++use crate::wire::{Call, Fold, Mode, Operation, State, Wire};
+@@ -922 +922 @@ impl<W: Wire, T: Transport<W>> Model<W, T> {
+-    pub(super) fn open(
++    pub(crate) fn open(
+@@ -1200,2 +1200 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
+-                // The fold consumes the documents. Only the response and routing
+-                // metadata escape a private unary attempt.
++                let save_failure = state.fold.on_rejection();
+@@ -1212 +1211,6 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
+-                    Err(error) => return self.reject(error, metadata),
++                    Err(error) => {
++                        return self.reject(error, |output| {
++                            metadata(output);
++                            save_failure(&mut output.fold);
++                        });
++                    }
+diff --git a/crates/rig-core/src/providers/openai/decisions.rs b/crates/rig-core/src/providers/openai/decisions.rs
+index f444e7f1e..f9acaa83e 100644
+--- a/crates/rig-core/src/providers/openai/decisions.rs
++++ b/crates/rig-core/src/providers/openai/decisions.rs
+@@ -94,2 +94 @@ impl Decoder<Decide> for DecisionsDecoder {
+-        let response = decode_response(&event)?;
+-        Ok(out.end_json(event, response))
++        out.decode_json(event, decode_response)
+diff --git a/crates/rig-core/src/streaming/mod.rs b/crates/rig-core/src/streaming/mod.rs
+index dee68a93e..226838b1a 100644
+--- a/crates/rig-core/src/streaming/mod.rs
++++ b/crates/rig-core/src/streaming/mod.rs
+@@ -280,0 +281,11 @@ impl<Op: Operation> Streamed<Op> {
++    /// A planned unary reply has already been folded or selected its failure.
++    pub(crate) async fn finish_with_failed_fold(
++        mut self,
++    ) -> (Result<Op::Response, ProviderError>, Option<Op::Fold>) {
++        while self.next().await.is_some() {}
++        if let Some(error) = self.failed {
++            return (Err(error), Some(self.reading.into_state().fold));
++        }
++        (self.finish_drained_routed().map_err(|(error, _)| error), None)
++    }
++
+diff --git a/crates/rig-core/src/wire.rs b/crates/rig-core/src/wire.rs
+index 2cd31ea81..a43eb5b54 100644
+--- a/crates/rig-core/src/wire.rs
++++ b/crates/rig-core/src/wire.rs
+@@ -313,0 +314,9 @@ pub trait Fold<Op: Operation> {
++    /// Prepare a transfer to the caller's fold. The driver runs it only if
++    /// finishing this unary attempt produces the error returned to the caller.
++    fn on_rejection(&self) -> impl FnOnce(&mut Self) + use<Self, Op>
++    where
++        Self: Sized,
++    {
++        |_| {}
++    }
++
+diff --git a/crates/rig-typesafeai/src/wire.rs b/crates/rig-typesafeai/src/wire.rs
+index 060711696..4c12db1a0 100644
+--- a/crates/rig-typesafeai/src/wire.rs
++++ b/crates/rig-typesafeai/src/wire.rs
+@@ -150,14 +150,15 @@ impl Decoder<Decide> for JevDecoder {
+-        let reply: types::Reply =
+-            serde_json::from_slice(&event).map_err(scrubbed_jev_json_error)?;
+-        let response = DecisionResponse {
+-            answers: reply
+-                .answers
+-                .into_iter()
+-                .map(convert_answer)
+-                .collect::<Result<_, _>>()?,
+-            model: Some(reply.model),
+-            usage: reply.usage,
+-            extra: reply.extra,
+-            provider_request_id: None,
+-        };
+-        Ok(out.end_json(event, response))
++        out.decode_json(event, |frame| {
++            let reply: types::Reply =
++                serde_json::from_slice(frame).map_err(scrubbed_jev_json_error)?;
++            Ok(DecisionResponse {
++                answers: reply
++                    .answers
++                    .into_iter()
++                    .map(convert_answer)
++                    .collect::<Result<_, _>>()?,
++                model: Some(reply.model),
++                usage: reply.usage,
++                extra: reply.extra,
++                provider_request_id: None,
++            })
++        })

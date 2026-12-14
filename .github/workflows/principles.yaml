@@ -26,62 +26,59 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Measure both revisions
+      - name: Compare evidence ownership on the incumbent
         shell: bash
         run: |
-          git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
-          mkdir "$RUNNER_TEMP/out"
+          study="$GITHUB_WORKSPACE/.github/first/evidence"
+          out="$RUNNER_TEMP/out"
+          root="$RUNNER_TEMP/base"
+          mkdir "$out"
+          git worktree add --detach "$root" "$BASE"
+          cd "$root"
+          git apply --unidiff-zero "$study/selected.patch"
+          cp "$study/selected.rs.in" crates/rig-core/tests/selected.rs
+          cargo test --locked -p rig-core --features kit,test-utils --test selected 2>&1 | tee "$out/election.log"
+          cargo test --locked -p rig-typesafeai --lib 2>&1 | tee "$out/jev.log"
+      - name: Repeat the independent decision and vector checks without the backup
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          out="$RUNNER_TEMP/out"
+          root="$RUNNER_TEMP/base"
+          lab="$RUNNER_TEMP/regional"
+          mkdir -p "$lab"/{app,candidate,port}
+          for f in Cargo.toml candidate/Cargo.toml app/Cargo.toml port/Cargo.toml port/lib.rs app/batch.rs; do
+            git show fede40ae2d2bcf948cf7ac5612967446a1351c08:.github/first/$f.in > "$lab/$f"
+          done
+          for f in app lib vectors governed; do
+            git show "fede40ae2d2bcf948cf7ac5612967446a1351c08:.github/first/arms/oak/$f.rs.in" > "$lab/app/$f.rs"
+          done
+          cp .github/first/evidence/decisions.rs.in "$lab/app/decisions.rs"
+          cp Cargo.lock "$lab/"
           cp -R .github/first/meter "$RUNNER_TEMP/meter"
           cp Cargo.lock "$RUNNER_TEMP/meter/"
           cargo build --manifest-path "$RUNNER_TEMP/meter/Cargo.toml"
-          meter="$RUNNER_TEMP/meter/target/debug/rig-meter"
-          "$meter" --check
-          for revision in base head; do
-            if [[ $revision == base ]]; then cd "$RUNNER_TEMP/base"; else cd "$GITHUB_WORKSPACE"; fi
-            for scope in production tests; do
-              flags=()
-              if [[ $scope == tests ]]; then flags+=(--consumers); fi
-              git ls-files -z crates/rig-core/src/{client/gemini_caching.rs,json_utils.rs,providers/gemini/caching{.rs,/tests.rs}} | "$meter" --files-only --top=0 "${flags[@]}" > "$RUNNER_TEMP/out/$scope-$revision.tsv"
-            done
+          cd "$lab"
+          mv app/lib.rs candidate/lib.rs
+          mv app/app.rs app/lib.rs
+          printf '\npub mod vectors;\npub mod decisions;\npub mod governed;\n' >> app/lib.rs
+          sed -i 's/name = "trial"/name = "batch"/;s/path = "main.rs"/path = "batch.rs"/' app/Cargo.toml
+          for f in candidate/Cargo.toml app/Cargo.toml; do
+            echo "rig-core = { path = \"$root/crates/rig-core\", default-features = false, features = [\"kit\",\"test-utils\",\"derive\"] }" >> "$f"
+            echo "rig-agent = { path = \"$root/crates/rig-agent\", default-features = false, features = [\"derive\",\"test-utils\"] }" >> "$f"
+            echo 'async-stream = "=0.3.6"' >> "$f"
+            echo 'thiserror = "=2.0.21"' >> "$f"
           done
-      - name: Baseline rejects ownership control
-        shell: bash
-        run: |
-          tests=crates/rig-core/src/providers/gemini/caching/tests.rs
-          cd "$RUNNER_TEMP/base"
-          printf '\n#[test]\n' >> "$tests"
-          sed -n '/^fn raw_values_borrow_/,/^}/p' "$GITHUB_WORKSPACE/$tests" >> "$tests"
-          if cargo test --locked -p rig-core --lib raw_values_borrow_ > "$RUNNER_TEMP/out/before.log" 2>&1; then exit 1; fi
-          grep -F 'assertion failed: request.start <= span.start' "$RUNNER_TEMP/out/before.log"
-      - name: Kill the sibling comma mutation and restore
-        shell: bash
-        run: |
-          source=crates/rig-core/src/providers/gemini/caching.rs
-          cp "$source" "$RUNNER_TEMP/saved.rs"
-          trap 'cp "$RUNNER_TEMP/saved.rs" "$source"' EXIT
-          sed -i '/+ usize::from(fields.len() > 1)/d' "$source"
-          if cargo test --locked -p rig-core --lib signatures_affect_the_digest > "$RUNNER_TEMP/out/mutant.log" 2>&1; then exit 1; fi
-          grep -F 'assertion `left == right` failed' "$RUNNER_TEMP/out/mutant.log"
-          grep -F '1 failed' "$RUNNER_TEMP/out/mutant.log"
-      - name: Restored component and external consumers
-        shell: bash
-        run: |
-          git diff --exit-code
-          src=.github/first/recheck
-          cp "$src/plugin.rs.in" test-support/rig-harness-test-support/tests/plugin.rs
-          cp "$src/voice.rs.in" crates/rig-core/tests/voice.rs
-          cp "$src/vector-base.rs.in" crates/rig-core/tests/vector_consumer.rs
-          cp "$src/hooks-base.rs.in" crates/rig-http/tests/hooks.rs
-          {
-            cargo test --locked -p rig-core --lib gemini::caching::tests &&
-            cargo test --locked -p rig-core --features kit,test-utils --test voice --test vector_consumer &&
-            cargo test --locked -p rig-http --features test-utils --test hooks &&
-            cargo test --locked -p rig-harness-test-support --no-default-features --test plugin
-          } 2>&1 | tee "$RUNNER_TEMP/out/current.log"
+          echo 'wasm-bindgen = "=0.2.129"' >> app/Cargo.toml
+          rustfmt --edition 2024 app/decisions.rs
+          printf '%s\0' app/decisions.rs | "$RUNNER_TEMP/meter/target/debug/rig-meter" --files-only --top=0 > "$out/consumer.tsv"
+          cargo tree --edges normal --prefix none > "$out/deps.txt"
+          cargo run --locked -p application --bin batch 2>&1 | tee "$out/batch.log"
+          grep -F 'batch: 0 failures / 300 required' "$out/batch.log"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: recheck
+          name: election
           path: ${{ runner.temp }}/out
           retention-days: 2
           if-no-files-found: error
