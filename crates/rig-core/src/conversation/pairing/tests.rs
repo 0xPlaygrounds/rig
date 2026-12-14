@@ -90,6 +90,23 @@ fn unanswered_and_orphan_results_are_rejected() {
 }
 
 #[test]
+fn parting_errors_precede_forward_errors_in_reverse_turn_order() {
+    let history = [
+        results(&["ghost"]),
+        assistant(vec![call("a"), call("b")]),
+        assistant(Vec::new()),
+        results(&["a"]),
+        assistant(Vec::new()),
+        Message::system("context"),
+        results(&["b"]),
+    ];
+    assert_eq!(
+        repairs(&history),
+        [orphan(6, "b"), orphan(3, "a"), orphan(0, "ghost")]
+    );
+}
+
+#[test]
 fn repeated_ids_are_answered_once_per_occurrence() {
     let calls = assistant(vec![call("c1"), call("c1"), call("c2")]);
     let answered = vec![
