@@ -231,3 +231,47 @@ async fn partial_usage_survives_a_relay_round_trip() {
     assert!(matches!(relay.next().await, Some(Ok(Relayed::Origin(_)))));
     assert_eq!(relay.next().await, Some(Ok(Relayed::Usage(usage))));
 }
+
+#[test]
+fn forwarding_waits_for_the_origin_without_reading_past_it() {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let mut relay = Streamed::<Completion>::relay("relay", Box::pin(rx)).into_relay();
+    assert!(relay.next().now_or_never().is_none());
+    let origin = Relayed::Origin(crate::message::Origin::new("api", "source", "model"));
+    tx.unbounded_send(Ok(origin.clone())).expect("receiver open");
+    assert_eq!(relay.next().now_or_never(), Some(Some(Ok(origin))));
+    drop(relay);
+    assert!(tx.is_closed());
+}
+
+#[test]
+fn cumulative_usage_survives_partial_reads_and_interruption() {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let mut stream = Streamed::<Completion>::relay("relay", Box::pin(rx));
+    for count in [0, 2, 5] {
+        let usage = crate::completion::Usage::new().output_tokens(count);
+        tx.unbounded_send(Ok(Relayed::Usage(usage))).expect("receiver open");
+        assert!(stream.next().now_or_never().is_none());
+        assert_eq!(stream.partial().usage, usage);
+    }
+    drop(tx);
+    assert!(matches!(stream.next().now_or_never(), Some(None)));
+    assert_eq!(stream.partial().usage.output_tokens, Some(5));
+    assert!(matches!(stream.finish().now_or_never(), Some(Err(ProviderError::Truncated))));
+}
+
+#[test]
+fn a_headerless_first_report_survives_forwarding_once() {
+    let usage = crate::completion::Usage::new().input_tokens(9);
+    let events = futures::stream::iter([
+        Ok(Relayed::Usage(usage)),
+        Ok(Relayed::Origin(crate::message::Origin::new("api", "late", "model"))),
+    ]);
+    let mut relay = Streamed::<Completion>::relay("fallback", Box::pin(events)).into_relay();
+    assert!(matches!(
+        relay.next().now_or_never(),
+        Some(Some(Ok(Relayed::Origin(origin)))) if origin.provider == "fallback"
+    ));
+    assert_eq!(relay.next().now_or_never(), Some(Some(Ok(Relayed::Usage(usage)))));
+    assert_eq!(relay.next().now_or_never(), Some(None));
+}
