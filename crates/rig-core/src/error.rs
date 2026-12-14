@@ -275,42 +275,33 @@ impl ErrorReport {
         let code = self.code.as_deref();
         let named = code.and_then(crate::provider_response::classify_code);
         let fits = |class: &FailureClass| class.is_transient() == self.retryable;
-        // A code stamped onto the report over its preserved reply (for
-        // `InvalidAuthentication` or `CacheExpired`) outranks the reply and
-        // overflow heuristics.
-        let stamped = named.filter(|class| {
-            !class.is_transient()
-                && (code == Some(crate::provider_response::CACHE_EXPIRED)
-                    || self
-                        .provider_response
-                        .as_ref()
-                        .is_some_and(|response| response.machine_code().as_deref() != code))
-        });
-        if let Some(class) = stamped.filter(fits) {
-            return class;
-        }
-        if code.is_some_and(|code| code.eq_ignore_ascii_case(CONTEXT_OVERFLOW)) {
-            return FailureClass::ContextOverflow;
-        }
-        let replied = self
+        let reply = self
             .provider_response
             .as_ref()
-            .map(ProviderResponseError::failure_class);
-        if replied
-            .filter(|class| *class == FailureClass::ContextOverflow)
-            .is_some_and(|class| fits(&class))
+            .map(|response| response.class_and_stamp(code));
+        // A final code stamped over a reply outranks even overflow wording.
+        if let Some(class) = named.filter(fits)
+            && !self.retryable
+            && (code == Some(crate::provider_response::CACHE_EXPIRED)
+                || reply.is_some_and(|(_, stamped)| stamped))
+        {
+            return class;
+        }
+        if named == Some(FailureClass::ContextOverflow)
+            || (!self.retryable && self.has_overflow_signal())
         {
             return FailureClass::ContextOverflow;
         }
-        if !self.retryable && self.has_overflow_signal() {
-            return FailureClass::ContextOverflow;
+        if let Some((class, _)) = reply
+            && fits(&class)
+        {
+            return class;
         }
         let by_status = self
             .http_status
             .or_else(|| code?.parse().ok())
             .and_then(crate::provider_response::classify_status);
-        let mut found = [replied, named, by_status].into_iter().flatten();
-        if let Some(class) = found.find(fits) {
+        if let Some(class) = named.filter(fits).or_else(|| by_status.filter(fits)) {
             return class;
         }
         match (self.retryable, self.kind) {
@@ -886,16 +877,7 @@ impl ProviderError {
             // so what the map fills reaches both. What it held is kept.
             Self::Relayed(mut report) => {
                 if let Some(response) = report.provider_response.take() {
-                    let response = map(response);
-                    report.request_id = report
-                        .request_id
-                        .or_else(|| response.provider_request_id.clone());
-                    report.http_status = report
-                        .http_status
-                        .or_else(|| response.status.map(|status| status.as_u16()));
-                    report.code = report.code.or_else(|| response.machine_code());
-                    report.refusal |= response.is_refusal();
-                    report.provider_response = Some(response);
+                    report.attach(map(response));
                 }
                 Self::Relayed(report)
             }
@@ -988,8 +970,11 @@ impl From<&ProviderError> for ErrorReport {
         if let ProviderError::Relayed(report) = error {
             return (**report).clone();
         }
-        let response = error.provider_response().cloned();
-        let mut report = Self::of(error.kind(), error.is_retryable(), error, response);
+        let mut report = Self::of(error.kind(), error);
+        let Some(response) = error.provider_response() else {
+            return report.with_retryable(error.is_retryable());
+        };
+        let class = report.attach(response.clone());
         // The variant outranks what its reply says, so its report says so too.
         match error {
             ProviderError::InvalidAuthentication(_) => {
@@ -1008,33 +993,32 @@ impl From<&ProviderError> for ErrorReport {
                 report.refusal = false;
                 report.code = Some(crate::provider_response::CACHE_EXPIRED.to_owned());
             }
-            _ => {}
+            _ => report.retryable = class.is_transient(),
         }
         report
     }
 }
 
 impl ErrorReport {
-    /// The report of `error`, whose code, status, refusal and request id
-    /// are those of the provider's `response`.
-    fn of(
-        kind: ErrorKind,
-        retryable: bool,
-        error: &(dyn std::error::Error + 'static),
-        response: Option<ProviderResponseError>,
-    ) -> Self {
-        let from = response.as_ref();
+    fn of(kind: ErrorKind, error: &(dyn std::error::Error + 'static)) -> Self {
         Self {
-            kind,
-            retryable,
-            message: error.to_string(),
-            code: from.and_then(ProviderResponseError::machine_code),
-            http_status: from.and_then(|response| Some(response.status?.as_u16())),
-            refusal: from.is_some_and(ProviderResponseError::is_refusal),
             source_chain: source_chain(error),
-            request_id: from.and_then(|response| response.provider_request_id.clone()),
-            provider_response: response,
+            ..Self::new(kind, error.to_string())
         }
+    }
+
+    /// Fill missing fields without replacing a relayed report's own verdict.
+    fn attach(&mut self, response: ProviderResponseError) -> FailureClass {
+        let class = response.class_filling_code(&mut self.code);
+        self.refusal |= class == FailureClass::Refusal;
+        if self.http_status.is_none() {
+            self.http_status = response.status.map(|status| status.as_u16());
+        }
+        if self.request_id.is_none() {
+            self.request_id.clone_from(&response.provider_request_id);
+        }
+        self.provider_response = Some(response);
+        class
     }
 }
 
@@ -1162,14 +1146,12 @@ impl From<&VectorStoreError> for ErrorReport {
                 )),
             ),
         };
-        // A preserved provider reply owns its own retryability (so a 429 quota
-        // is final and a 200 error envelope with code 503 is retryable); plain
-        // transport errors fall back to `http_client::Error::is_transient`.
-        let retryable = match provider_response.as_ref() {
-            Some(response) => response.is_retryable(),
+        let mut report = Self::of(kind, error);
+        report.retryable = match provider_response {
+            Some(response) => report.attach(response).is_transient(),
             None => matches!(error, VectorStoreError::Http(inner) if inner.is_transient()),
         };
-        Self::of(kind, retryable, error, provider_response)
+        report
     }
 }
 

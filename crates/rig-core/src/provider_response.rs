@@ -172,18 +172,16 @@ impl ProviderResponseError {
         if let Some(class) = self.scrubbed_class {
             return class == FailureClass::Refusal;
         }
-        if self.refusal {
-            return true;
-        }
-        if let Some(code) = self.code.as_deref() {
-            if is_refusal_code(code) {
-                return true;
-            }
-            if is_non_refusal_code(code) {
-                return false;
-            }
-        }
-        serde_json::from_str::<serde_json::Value>(&self.body).is_ok_and(|doc| refused(&doc))
+        self.refusal_with(|| self.located(|env| env.is_refusal()))
+    }
+
+    fn refusal_with(&self, from_body: impl FnOnce() -> bool) -> bool {
+        self.refusal
+            || self
+                .code
+                .as_deref()
+                .and_then(refusal_code)
+                .unwrap_or_else(from_body)
     }
 
     /// What this reply means, decided in this order: a refusal is
@@ -201,24 +199,47 @@ impl ProviderResponseError {
     /// The body is read on every call, so the same envelope gets the same
     /// verdict from every decoder and transport, streamed or unary.
     pub fn failure_class(&self) -> FailureClass {
+        self.located(|env| self.classify(env))
+    }
+
+    /// Only a named code can stamp a class onto a report. Compare it
+    /// while the envelope's name is still borrowed.
+    pub(crate) fn class_and_stamp(&self, named: Option<&str>) -> (FailureClass, bool) {
+        self.located(|env| {
+            let original = self.code.as_deref().or(env.name);
+            (self.classify(env), named.is_some() && named != original)
+        })
+    }
+
+    /// Fill an absent report code from the same reading of the body.
+    pub(crate) fn class_filling_code(&self, code: &mut Option<String>) -> FailureClass {
+        self.located(|env| {
+            if code.is_none() {
+                *code = self.code.clone().or_else(|| env.code());
+            }
+            self.classify(env)
+        })
+    }
+
+    fn classify(&self, env: &Envelope<'_>) -> FailureClass {
         if let Some(class) = self.scrubbed_class {
             return class;
         }
-        if self.is_refusal() {
+        if self.refusal_with(|| env.is_refusal()) {
             return FailureClass::Refusal;
         }
-        let envelope = self
-            .located(|envelope| Some((envelope.class(), envelope.http_status())))
-            .unwrap_or_default();
-        let (named, number) = match self.code.as_deref().map(classify_code) {
+        let (named, number) = match self.code.as_deref() {
             // A transport's own label, such as Codex's `server_error` beside
             // a spent quota, yields to a final code the body names.
-            Some(explicit) => {
-                let mut named = [explicit, envelope.0].into_iter().flatten();
-                let decisive = named.find(|class| outranks_status(*class));
-                (decisive.or(explicit), None)
+            Some(code) => {
+                let class = classify_code(code);
+                let decisive = [class, env.class()]
+                    .into_iter()
+                    .flatten()
+                    .find(|c| outranks_status(*c));
+                (decisive.or(class), None)
             }
-            None => envelope,
+            None => (env.class(), env.http_status()),
         };
         let class = match (named, self.status.filter(|status| !status.is_success())) {
             (Some(class), _) if outranks_status(class) => class,
@@ -264,10 +285,12 @@ impl ProviderResponseError {
         })
     }
 
-    /// `f` applied to the error the body carries, as [`delivered`] finds it.
-    fn located<T>(&self, f: impl FnOnce(Envelope<'_>) -> Option<T>) -> Option<T> {
-        let doc: serde_json::Value = serde_json::from_str(&self.body).ok()?;
-        delivered(&doc).and_then(f)
+    /// A missing envelope still leaves the transport fields to classify.
+    fn located<T>(&self, f: impl FnOnce(&Envelope<'_>) -> T) -> T {
+        let doc = serde_json::from_str(&self.body).unwrap_or_default();
+        let mut env = delivered(&doc).unwrap_or_default();
+        env.content_filter = doc.get("contentFilter").is_some();
+        f(&env)
     }
 
     /// Attach the transport request id the failed response reported.
@@ -334,6 +357,7 @@ struct Envelope<'a> {
     /// The error nests in the document (`error`, `response.error`) rather
     /// than being the document itself, an `error` event.
     nested: bool,
+    content_filter: bool,
 }
 
 /// The one provider code → failure class table, matched in any case, for
@@ -363,7 +387,7 @@ const CODES: &[(&str, FailureClass)] = &[
     ("quota_exceeded", FailureClass::Final),
     ("billing_hard_limit_reached", FailureClass::Final),
     ("invalid_prompt", FailureClass::Final),
-    ("context_length_exceeded", FailureClass::ContextOverflow),
+    (crate::error::CONTEXT_OVERFLOW, FailureClass::ContextOverflow),
     ("authentication_error", FailureClass::Auth),
     ("permission_error", FailureClass::Auth),
     ("invalid_api_key", FailureClass::Auth),
@@ -406,19 +430,13 @@ fn is_refusal_code(name: &str) -> bool {
         .any(|known| known.eq_ignore_ascii_case(name))
 }
 
-/// Known structured codes that rule out free-text refusal phrase heuristics
-/// (everything in [`CODES`] except `invalid_prompt`, which OpenAI reuses for
-/// reasoning-model policy refusals).
-fn is_non_refusal_code(name: &str) -> bool {
-    classify_code(name).is_some() && !name.eq_ignore_ascii_case("invalid_prompt")
-}
-
-/// Whether `doc` carries a provider HTTP content-refusal verdict.
-fn refused(doc: &serde_json::Value) -> bool {
-    let has_zai_filter = doc.get("contentFilter").is_some();
-    delivered(doc).is_some_and(|env| {
-        env.is_refusal() || (has_zai_filter && env.code().as_deref() == Some("1301"))
-    })
+/// Known codes rule out refusal wording except for `invalid_prompt`,
+/// which OpenAI also uses for policy refusals.
+fn refusal_code(name: &str) -> Option<bool> {
+    if is_refusal_code(name) {
+        return Some(true);
+    }
+    (classify_code(name).is_some() && !name.eq_ignore_ascii_case("invalid_prompt")).then_some(false)
 }
 
 /// The class [`CODES`] gives `code`, whatever its case.
@@ -493,6 +511,7 @@ impl<'a> Envelope<'a> {
             name: values().find_map(|value| value.as_str().filter(|name| !name.is_empty())),
             number: values().find_map(serde_json::Value::as_i64),
             nested,
+            content_filter: false,
         }
     }
 
@@ -510,13 +529,15 @@ impl<'a> Envelope<'a> {
     /// Whether the envelope's code, OpenRouter `error_type`, or message text
     /// denotes a content-policy refusal.
     fn is_refusal(&self) -> bool {
-        if let Some(name) = self.name {
-            if is_refusal_code(name) {
-                return true;
-            }
-            if is_non_refusal_code(name) {
-                return false;
-            }
+        if self.content_filter
+            && self
+                .name
+                .map_or(self.number == Some(1301), |name| name == "1301")
+        {
+            return true;
+        }
+        if let Some(refused) = self.name.and_then(refusal_code) {
+            return refused;
         }
         let Some(error) = self.error else {
             return false;

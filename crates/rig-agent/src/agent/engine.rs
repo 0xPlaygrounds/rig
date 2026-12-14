@@ -51,7 +51,7 @@ use crate::{
     streaming::{Item, Part, StreamEvent},
     tool::{ToolCatalog, ToolResult},
 };
-use dispatch::{CompletionScope, DispatchScope};
+use dispatch::{CompletionReply, CompletionScope, DispatchScope};
 use projection::{ProjectedItems, committed_stream_items};
 
 mod dispatch;
@@ -325,63 +325,36 @@ pub(crate) fn drive_agent(
                     let observe_outcome = runner.config.hooks.observes(
                         StepEventKind::for_family(rig_core::effect::EffectFamily::Completion),
                     );
-                    let turn_error = match &mut source {
-                        TurnSource::Unary(unary) => {
-                            let mut scope = match CompletionScope::<UnaryTurnSource>::open(
-                                &runner,
-                                &hook_ctx,
-                                &run,
-                                request,
-                                prepared.policy.output_tool(),
-                                &chat_span,
-                                false,
-                            )
-                            .await
-                            {
-                                Ok(scope) => scope,
-                                Err(err) => fail!(err, break 'outer),
-                            };
-                            let err = unary
-                                .run_model_turn(
-                                    &runner,
-                                    &hook_ctx,
-                                    &mut run,
-                                    prepared,
-                                    chat_span,
-                                    &mut scope,
-                                )
-                                .await
-                                .err();
-                            scope.fire(&runner, &hook_ctx, err.as_ref()).await;
-                            err
-                        }
-                        TurnSource::Streaming(streaming) => {
-                            let mut scope = match CompletionScope::<StreamingTurnSource>::open(
-                                &runner,
-                                &hook_ctx,
-                                &run,
-                                request,
-                                prepared.policy.output_tool(),
-                                &chat_span,
-                                true,
-                            )
-                            .await
-                            {
-                                Ok(scope) => scope,
-                                Err(err) => fail!(err, break 'outer),
-                            };
+                    let (mut scope, reply) = match CompletionScope::open(
+                        &runner,
+                        &hook_ctx,
+                        &run,
+                        request,
+                        &prepared,
+                        &chat_span,
+                        &mut source,
+                    )
+                    .await
+                    {
+                        Ok(attempt) => attempt,
+                        Err(err) => fail!(err, break 'outer),
+                    };
+                    let turn_error = match reply {
+                        CompletionReply::Unary(answer) => UnaryTurnSource::run_model_turn(
+                            &runner,
+                            &hook_ctx,
+                            &mut run,
+                            prepared,
+                            chat_span,
+                            &mut scope,
+                            answer,
+                        )
+                        .await
+                        .err(),
+                        CompletionReply::Streaming(streaming, mut stream) => {
                             let attempt_max_tokens = prepared.max_tokens;
                             let mut turn_err: Option<PromptError> = None;
                             'stream_turn: {
-                                let mut stream = match chat_span
-                                    .in_scope(|| scope.dispatch_stream(&runner, &prepared.model))
-                                {
-                                    Ok(stream) => stream,
-                                    Err(err) => {
-                                        turn_err = Some(err);
-                                        break 'stream_turn;
-                                    }
-                                };
                                 let mut assembler = StreamedTurnAssembler::new(prepared.policy);
                                 let mut deltas = DeltaObserver {
                                     hooks: &runner.config.hooks,
@@ -640,10 +613,10 @@ pub(crate) fn drive_agent(
                                     }
                                 }
                             }
-                            scope.fire(&runner, &hook_ctx, turn_err.as_ref()).await;
                             turn_err
                         }
                     };
+                    scope.fire(&runner, &hook_ctx, turn_error.as_ref()).await;
                     if let Some(err) = turn_error {
                         if let Some(policy) = &runner.config.turn_retry
                             && run.can_retry_turn()
@@ -1223,14 +1196,14 @@ enum ModelTurnDecision {
 /// Recovered turns advance with only the driver's observe-only close.
 /// Record content on advance or termination, never on retry. Unary telemetry
 /// uses the parked choice and streaming telemetry the scope's choice.
-async fn settle_model_turn<M>(
+async fn settle_model_turn(
     runner: &AgentRunner,
     hook_ctx: &HookContext,
     run: &mut AgentRun,
-    scope: &mut CompletionScope<M>,
+    scope: &mut CompletionScope,
     max_tokens: Option<u64>,
     recovered: bool,
-    record: impl FnOnce(&AgentRun, &CompletionScope<M>),
+    record: impl FnOnce(&AgentRun, &CompletionScope),
 ) -> Result<ModelTurnDecision, PromptError> {
     if recovered {
         record(run, scope);
@@ -1368,18 +1341,15 @@ impl UnaryTurnSource {
     }
 
     async fn run_model_turn(
-        &mut self,
         runner: &AgentRunner,
         hook_ctx: &HookContext,
         run: &mut AgentRun,
         prepared: PreparedCompletionRequest,
         chat_span: tracing::Span,
-        scope: &mut CompletionScope<Self>,
+        scope: &mut CompletionScope,
+        answer: Result<Answered, ErrorReport>,
     ) -> Result<(), PromptError> {
-        let response = scope
-            .dispatch_response(runner, &prepared.model)
-            .instrument(chat_span.clone())
-            .await?;
+        let response = scope.record_unary(answer)?;
         let mut outcome = run.model_response(ModelTurn::from_policy(response, prepared.policy))?;
 
         loop {

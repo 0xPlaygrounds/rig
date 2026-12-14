@@ -16,12 +16,11 @@ use crate::wire::WireCitation;
 
 /// Top-level reply fields read at the end of a reply, each as last stated:
 /// a stream may restate them on every chunk.
-pub(super) const REPLY_FIELDS: [&str; 5] = [
+pub(super) const REPLY_FIELDS: [&str; 4] = [
     "citations",
     "search_results",
     "web_search",
     "venice_parameters",
-    "cost",
 ];
 
 /// xAI's cost unit: 10^10 ticks per USD.
@@ -120,41 +119,34 @@ pub(super) fn listed(fields: &Map<String, Value>) -> Vec<WireCitation> {
         .collect()
 }
 
-/// The cost a reply reports, in USD: OpenRouter's `usage.cost`,
-/// Perplexity's `usage.cost` parts, xAI's `usage.cost_in_usd_ticks`,
-/// Venice's top-level `cost.usd`, or a gateway's top-level `cost` as a
-/// number or a numeric string. `None` when it reports none.
-pub(in crate::providers::openai) fn cost(
-    usage: Option<&Value>,
-    fields: &Map<String, Value>,
-) -> Option<Cost> {
-    let finite = |value: f64| value.is_finite().then_some(value);
-    let reported = usage.and_then(|usage| match usage.get("cost") {
+/// Cost in USD from OpenRouter's scalar or Perplexity's breakdown,
+/// falling back to xAI's ticks when neither reports a total.
+pub(in crate::providers::openai) fn usage_cost(usage: &Value) -> Option<Cost> {
+    let cost = match usage.get("cost") {
         Some(parts @ Value::Object(_)) => {
-            let part = |key: &str| parts.f64(key).and_then(finite);
-            let (input, output) = (part("input_tokens_cost"), part("output_tokens_cost"));
-            let total = part("total_cost")
-                .or_else(|| Some(input? + output? + part("request_cost").unwrap_or(0.0)))?;
-            Some(Cost::from_total(total).input(input).output(output))
+            let input = parts.f64("input_tokens_cost");
+            let output = parts.f64("output_tokens_cost");
+            parts
+                .f64("total_cost")
+                .or_else(|| Some(input? + output? + parts.f64("request_cost").unwrap_or(0.0)))
+                .map(|total| Cost::from_total(total).input(input).output(output))
         }
-        Some(_) => usage.f64("cost").and_then(finite).map(Cost::from_total),
-        None => None,
-    });
-    let ticks = || {
+        _ => usage.f64("cost").map(Cost::from_total),
+    };
+    cost.or_else(|| {
         usage
-            .and_then(|usage| usage.f64("cost_in_usd_ticks"))
-            .and_then(finite)
+            .f64("cost_in_usd_ticks")
             .map(|ticks| Cost::from_total(ticks / TICKS_PER_USD))
-    };
-    let top = || match fields.get("cost") {
-        Some(cost @ Value::Object(_)) => cost.f64("usd"),
-        Some(Value::Number(cost)) => cost.as_f64(),
-        Some(Value::String(cost)) => cost.trim().parse().ok(),
-        _ => None,
-    };
-    reported
-        .or_else(ticks)
-        .or_else(|| top().and_then(finite).map(Cost::from_total))
+    })
+}
+
+/// Venice's top-level `cost.usd` or a gateway's numeric `cost`.
+pub(super) fn reply_cost(frame: &Value) -> Option<Cost> {
+    frame
+        .get("cost")?
+        .f64("usd")
+        .or_else(|| frame.f64("cost"))
+        .map(Cost::from_total)
 }
 
 #[cfg(test)]
