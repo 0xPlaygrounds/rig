@@ -213,7 +213,11 @@ impl<Op: Operation> Streamed<Op> {
             }
             if let Some(item) = state.take(items) {
                 if let Err(error) = &item {
-                    record_request_id(&self.span, error.provider_request_id());
+                    // The error can carry the opening id or a distinct provider id.
+                    let id = error.provider_request_id();
+                    if !self.opened || id != state.request_id.as_deref() {
+                        record_request_id(&self.span, id);
+                    }
                     self.failed = Some(error.clone());
                     self.reading.abort();
                 }
