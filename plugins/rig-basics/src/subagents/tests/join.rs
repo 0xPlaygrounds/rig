@@ -26,8 +26,24 @@ fn result(s: &Session) -> Option<&str> {
 #[test]
 fn joining_requires_a_report_not_a_question_or_a_turn_end() {
     let (mut s, lead) = joined();
+    // A busy parent could normally answer at its next step. The joined
+    // task blocks that step even while the worker's question is pending.
+    s.app.world_mut().trigger(Deliver::new(
+        s.parent,
+        "Review the results.",
+        DeliveryMode::Steer,
+    ));
+    s.advance();
+    assert!(s.app.world().get::<ActiveTurn>(s.parent).is_some());
     let ask = json!({"agent":s.short(s.parent), "text":"Which case?"});
     assert!(s.call(lead, MESSAGE, "ask", ask).contains("Sent"));
+    let world = s.app.world_mut();
+    let mut pending = world.query_filtered::<(&Incoming, &ForAgent), Without<Outcome>>();
+    assert!(
+        pending
+            .iter(world)
+            .any(|(message, of)| { of.0 == s.parent && message.text() == "Which case?" })
+    );
     let wait = json!({"agent":s.short(s.parent)});
     let refusal = s.call(lead, WAIT, "back", wait);
     assert!(refusal.contains("waiting for you"), "{refusal}");
