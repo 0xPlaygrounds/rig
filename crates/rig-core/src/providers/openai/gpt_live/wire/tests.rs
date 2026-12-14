@@ -88,7 +88,7 @@ fn decision_wins_over_response_and_other_inner_kinds_are_ignored() {
         // An `event` that is no object leaves the outer frame as the payload.
         (json!({"event": "x", "model": "o", "answers": []}), "o"),
     ] {
-        let model = match decode_decision_frame("decision.event", &frame.to_string()) {
+        let model = match decode_decision_frame("decision.event", &frame.to_string(), 0, |_| None) {
             DecodedDecision::Completed { decision, .. } => decision.model,
             DecodedDecision::Failed { message, .. } => Some(format!("failed: {message}")),
             DecodedDecision::Ignore => Some("ignored".into()),
@@ -101,17 +101,19 @@ fn decision_wins_over_response_and_other_inner_kinds_are_ignored() {
 fn duplicate_checks_follow_the_selected_decision_route() {
     let created = r#"{"event":{"type":"decision.created","answers":[],"answers":[]}}"#;
     assert!(matches!(
-        decode_decision_frame("decision.event", created),
+        decode_decision_frame("decision.event", created, 0, |_| None),
         DecodedDecision::Ignore
     ));
     let failed = r#"{"delegation_id":"a","error":{"code":"blocked","message":"denied"},
         "event":{"type":"unknown","type":"decision.completed","answers":[],"answers":[]}}"#;
-    assert!(matches!(decode_decision_frame("decision.failed", failed),
+    assert!(
+        matches!(decode_decision_frame("decision.failed", failed, 0, |_| None),
         DecodedDecision::Failed { id, code: Some(code), message, .. }
-        if id.delegation.as_deref() == Some("a") && code == "blocked" && message == "denied"));
+        if id.delegation.as_deref() == Some("a") && code == "blocked" && message == "denied")
+    );
     let done = r#"{"source":{"type":"input","type":"output"},"answers":[]}"#;
     assert!(matches!(
-        decode_decision_frame("decision.completed", done),
+        decode_decision_frame("decision.completed", done, 0, |_| None),
         DecodedDecision::Completed { source: None, .. }
     ));
 }
@@ -130,7 +132,7 @@ fn flat_decisions_keep_metadata_but_neither_shadowed_wrapper() {
         ),
     ] {
         let DecodedDecision::Completed { decision, .. } =
-            decode_decision_frame(kind, &frame.to_string())
+            decode_decision_frame(kind, &frame.to_string(), 0, |_| None)
         else {
             panic!("expected a flat completion");
         };
@@ -341,5 +343,29 @@ fn surviving_an_append_error_does_not_make_it_a_size_refusal() {
     for message in ["exceeds maximum of 500 tokens", "limit of 500 tokens"] {
         let within = append_refused(Some(ErrorPolicy::survive_all()), invalid, message);
         assert_eq!(within, (false, LiveError::TooLong { limit: Some(500) }));
+    }
+}
+
+#[test]
+fn decision_retention_counts_only_selected_tokens_and_never_keeps_the_envelope() {
+    let token = r#"{ "refusal":"no", "trace":"PRIVATE" }"#;
+    let frame = format!(
+        r#"{{"decision":null,"response":{{"secret":"SHADOW"}},"answers":[{token},{token}]}}"#
+    );
+    let exact = token.len() * 2;
+    for limit in [0, exact - 1, exact] {
+        let DecodedDecision::Completed { decision, .. } =
+            decode_decision_frame("decision.completed", &frame, limit, |_| None)
+        else {
+            panic!("expected completion");
+        };
+        assert!(decision.extra.is_empty());
+        assert!(!format!("{decision:?}").contains("PRIVATE"));
+        let sources = decision.answers.sources();
+        assert_eq!(sources.is_some(), limit == exact);
+        if let Some(source) = sources {
+            assert!(source.document().is_none());
+            assert_eq!(source.answer(1), Some(token.as_bytes()));
+        }
     }
 }

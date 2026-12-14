@@ -678,3 +678,76 @@ async fn decisions_monster_barring_regressions() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn sources_follow_questions_not_lossy_projection_outputs() -> Result<()> {
+    use rig_core::decision::Predicate;
+    use rig_core::wire::{Mode, WireFrame, decode_reply};
+
+    #[derive(serde::Deserialize)]
+    struct Extension<'a> {
+        tag: &'a str,
+        choice: &'a str,
+    }
+    let row = r#"{"name":"b", "type":"choice","choice":"true","tag":"PRIVATE"}"#;
+    let body =
+        format!(r#" {{"answers":[{row},{{"name":"a","type":"predicate","probability":5e-1}}]}} "#);
+    let config = OpenAIConfig::new("test");
+    let wire = config.decisions("gpt-6-luna");
+    let model = config
+        .connect(DynHttpClient::new(FixedReplyHttp {
+            status: StatusCode::OK,
+            body: Bytes::from(body.clone()),
+            location: None,
+        }))
+        .decisions("gpt-6-luna");
+    let query = Predicate::new("A?")?
+        .named("a")?
+        .join(Choice::from_values("B?", [true, false])?.named("b")?)
+        .map(|(a, b)| a.probability > 0.0 && b.choice);
+    let mut questions = Vec::new();
+    query.collect(None, &mut questions)?;
+    let result = model
+        .evaluate_with_sources(&"state", query, body.len())
+        .await?;
+    ensure!(result.answers && !format!("{result:?}").contains("PRIVATE"));
+    let source = result
+        .sources()
+        .ok_or_else(|| anyhow::anyhow!("missing sources"))?;
+    ensure!(source.document() == Some(body.as_bytes()));
+    ensure!(source.answer(1) == Some(row.as_bytes()));
+    let extension: Extension<'_> = source.read(1)?;
+    ensure!(extension.tag == "PRIVATE" && extension.choice == "true");
+    ensure!(
+        source
+            .read::<bool>(1)
+            .is_err_and(|e| !format!("{e:?}").contains("PRIVATE"))
+    );
+    ensure!(source.read::<bool>(2).is_err());
+    let id = result.provider_request_id;
+    ensure!(id.as_deref() == Some("req_dec_1"));
+
+    let mut request = DecisionRequest::new("state", questions);
+    let replay = |request: &DecisionRequest| {
+        decode_reply(
+            &wire,
+            request,
+            Mode::Unary,
+            [WireFrame::Bytes(body.as_bytes().to_vec())],
+        )
+    };
+    request.source_limit = body.len() - 1;
+    let short = replay(&request)?;
+    ensure!(short.answers.sources().is_none());
+    request.source_limit = body.len();
+    let exact = replay(&request)?;
+    ensure!(exact == short);
+    ensure!(exact.answers.sources().and_then(|s| s.answer(1)) == Some(row.as_bytes()));
+    let other = Choice::from_values("Other?", [String::from("x"), String::from("y")])?;
+    ensure!(
+        other
+            .decode(exact.answers.get(1..).unwrap_or_default())
+            .is_err()
+    );
+    Ok(())
+}

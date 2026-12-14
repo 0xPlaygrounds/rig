@@ -294,6 +294,7 @@ pub struct GptLive<W = LiveSocket> {
     output_filter: TranscriptFilter,
     ids: CommandIds,
     receipts: Receipts<PendingKind>,
+    decision_source_limit: usize,
     pending_decisions: VecDeque<String>,
     settled_decisions: VecDeque<DecisionId>,
     pending_backend_delegations: VecDeque<BackendDelegation>,
@@ -532,6 +533,7 @@ impl<W: LiveWire> GptLive<W> {
             output_filter: TranscriptFilter::None,
             ids: CommandIds::new(prefix),
             receipts: Receipts::default(),
+            decision_source_limit: 0,
             pending_decisions: VecDeque::new(),
             settled_decisions: VecDeque::new(),
             pending_backend_delegations: VecDeque::new(),
@@ -646,6 +648,14 @@ impl<W: LiveWire> GptLive<W> {
     #[must_use]
     pub fn with_options(mut self, options: LiveOptions) -> Self {
         self.options = options;
+        self
+    }
+
+    /// Retain sensitive original JSON for completed decisions when their answer
+    /// tokens total at most `limit` bytes per event. Zero (default) disables this.
+    #[must_use]
+    pub fn with_decision_source_limit(mut self, limit: usize) -> Self {
+        self.decision_source_limit = limit;
         self
     }
 
@@ -1213,16 +1223,20 @@ impl<W: LiveWire> GptLive<W> {
                 out.emit(LiveEvent::Native(GptLiveEvent::Info { code, message }))?;
             }
             "decision.event" | "decision.completed" | "decision.failed" => {
-                let decoded = decode_decision_frame(event.kind.as_str(), &frame).checked(|id| {
-                    match &self.config.delegation {
-                        Delegation::Decisions { questions, .. }
-                            if self.pending_decisions.iter().any(|pending| pending == id) =>
-                        {
-                            Some(questions.as_slice())
-                        }
-                        _ => None,
+                let questions = |id: &str| match &self.config.delegation {
+                    Delegation::Decisions { questions, .. }
+                        if self.pending_decisions.iter().any(|pending| pending == id) =>
+                    {
+                        Some(questions.as_slice())
                     }
-                });
+                    _ => None,
+                };
+                let decoded = decode_decision_frame(
+                    event.kind.as_str(),
+                    &frame,
+                    self.decision_source_limit,
+                    questions,
+                );
                 match decoded {
                     DecodedDecision::Completed {
                         id,

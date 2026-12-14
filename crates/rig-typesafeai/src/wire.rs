@@ -149,7 +149,7 @@ impl Decoder<Decide> for JevDecoder {
     fn decode(&mut self, event: Self::Event, out: Out<'_, Decide>) -> Result<Flow, ProviderError> {
         let reply: types::Reply =
             serde_json::from_slice(&event).map_err(scrubbed_jev_json_error)?;
-        Ok(out.end(DecisionResponse {
+        let response = DecisionResponse {
             answers: reply
                 .answers
                 .into_iter()
@@ -159,7 +159,8 @@ impl Decoder<Decide> for JevDecoder {
             usage: reply.usage,
             extra: reply.extra,
             provider_request_id: None,
-        }))
+        };
+        Ok(out.end_json(event, response))
     }
 }
 

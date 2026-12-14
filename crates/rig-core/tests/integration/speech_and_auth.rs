@@ -470,6 +470,7 @@ async fn separate_openai_configs_route_voice_and_helper_requests_to_distinct_bas
             input: DecisionInput::Text("ready".into()),
             questions: vec![Question::predicate(Some("ok".into()), "Is it ready?")],
             safety_identifier: None,
+            source_limit: 0,
             extra: None,
         })
         .await?;

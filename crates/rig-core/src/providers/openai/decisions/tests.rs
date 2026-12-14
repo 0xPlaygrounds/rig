@@ -1,6 +1,6 @@
 use super::*;
 
-fn decode_response(value: Value) -> Result<DecisionResponse, ProviderError> {
+fn decode_response(value: Value) -> Result<DecisionResponse<Vec<Answer>>, ProviderError> {
     super::decode_response(value.to_string().as_bytes())
 }
 

@@ -47,9 +47,9 @@ pub use query::{
 };
 pub(crate) use types::validate_questions;
 pub use types::{
-    Answer, AnswerExtra, ChoiceOption, ChoiceValue, Decide, DecisionInput, DecisionMessage,
-    DecisionPart, DecisionRequest, DecisionResponse, Question, ScoreLevel, validate_answer,
-    validate_question,
+    Answer, AnswerExtra, CheckedAnswers, ChoiceOption, ChoiceValue, Decide, DecisionInput,
+    DecisionMessage, DecisionPart, DecisionRequest, DecisionResponse, DecisionSources, Question,
+    ScoreLevel, validate_answer, validate_question,
 };
 
 #[cfg(test)]

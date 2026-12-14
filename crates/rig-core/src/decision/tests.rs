@@ -281,6 +281,7 @@ async fn live_uses_the_http_contract_only_for_the_matching_delegation() -> anyho
             voice: Some("marin".into()),
             ..LiveSetup::default()
         })
+        .with_decision_source_limit(1024)
         .with_delegation(Delegation::Decisions {
             model: wire.model.clone(),
             questions: questions.clone(),
@@ -335,7 +336,8 @@ async fn live_uses_the_http_contract_only_for_the_matching_delegation() -> anyho
                 else {
                     anyhow::bail!("triggers must check bounds without applying pending questions");
                 };
-                ensure!(matches!(decision.answers.as_slice(),
+                ensure!(!decision.answers.is_matched());
+                ensure!(matches!(&*decision.answers,
                     [Answer::Choice { choice, .. }] if choice.as_str() == Some("true")
                 ));
             }
@@ -356,8 +358,16 @@ async fn live_uses_the_http_contract_only_for_the_matching_delegation() -> anyho
                 "event":{"type":"decision.completed", "decision":body}})]);
             match (http, bench.told().as_slice()) {
                 (Ok(reply), [Native(Decided { decision, .. })]) => {
+                    ensure!(decision.answers.is_matched());
                     ensure!(decision.answers == reply.answers);
-                    let [first, last] = decision.answers.as_slice() else {
+                    ensure!(reply.answers.sources().is_none());
+                    let source = decision
+                        .answers
+                        .sources()
+                        .ok_or_else(|| anyhow::anyhow!("no source"))?;
+                    ensure!(source.document().is_none());
+                    ensure!(source.read::<Value>(1)? == flag);
+                    let [first, last] = &*decision.answers else {
                         anyhow::bail!("expected two aligned answers");
                     };
                     ensure!(last.extra().get("trace") == Some(&json!([null, "PRIVATE"])));

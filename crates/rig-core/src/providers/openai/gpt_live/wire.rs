@@ -12,7 +12,7 @@ use super::types::{
     SessionSnapshot, TransportEvent,
 };
 use crate::completion::{Reasoning, ToolDefinition};
-use crate::decision::{DecisionResponse, Question};
+use crate::decision::{DecisionResponse, DecisionSources, Question};
 use crate::json_utils::remove_preserving_order;
 use crate::live::{
     AudioFormat, AudioRoute, ContextFill, HistoryItem, LiveError, LiveSetup, LiveUsage, LiveWire,
@@ -1217,30 +1217,6 @@ impl DecodedDecision {
             param: None,
         }
     }
-
-    pub(super) fn checked<'a>(
-        self,
-        questions: impl FnOnce(&str) -> Option<&'a [Question]>,
-    ) -> Self {
-        let Self::Completed {
-            id,
-            trigger,
-            source,
-            decision,
-        } = self
-        else {
-            return self;
-        };
-        match decision.checked(id.delegation.as_deref().and_then(questions)) {
-            Ok(decision) => Self::Completed {
-                id,
-                trigger,
-                source,
-                decision,
-            },
-            Err(err) => Self::decode_error(id, err),
-        }
-    }
 }
 
 /// Decode a `decision.event`, `decision.completed`, or `decision.failed` frame
@@ -1249,7 +1225,12 @@ impl DecodedDecision {
 /// Total: a malformed terminal decision payload yields [`DecodedDecision::Failed`]
 /// instead of returning an error that would terminate the live session, and
 /// explicit non-terminal sub-events (such as `decision.created`) are ignored.
-pub(super) fn decode_decision_frame(kind: &str, frame: &str) -> DecodedDecision {
+pub(super) fn decode_decision_frame<'a>(
+    kind: &str,
+    frame: &str,
+    limit: usize,
+    questions: impl FnOnce(&str) -> Option<&'a [Question]>,
+) -> DecodedDecision {
     let invalid = || DecodedDecision::decode_error(DecisionId::default(), "invalid decision event");
     let Ok(outer) = serde_json::from_str::<Envelope>(frame) else {
         return invalid();
@@ -1317,7 +1298,13 @@ pub(super) fn decode_decision_frame(kind: &str, frame: &str) -> DecodedDecision 
     if payload.is_none() && field(body, "answers").is_none() && !completed {
         return DecodedDecision::Ignore;
     }
-    match decode_response(payload.unwrap_or(raw).as_bytes()) {
+    let selected = payload.unwrap_or(raw).as_bytes();
+    match decode_response(selected).and_then(|reply| {
+        reply.checked(
+            id.delegation.as_deref().and_then(questions),
+            DecisionSources::live(selected, limit),
+        )
+    }) {
         Ok(mut decision) => {
             if payload.is_none() {
                 strip_decision_envelope(&mut decision.extra);

@@ -462,3 +462,34 @@ async fn jev_restores_distribution_score_and_mixed_boolean_invariants() -> anyho
 
     Ok(())
 }
+
+#[test]
+fn keyed_source_is_not_sorted_or_request_position() -> anyhow::Result<()> {
+    use rig_core::wire::{Mode, WireFrame, decode_reply};
+
+    let row = r#"{ "type":"noul","noul":3e-1,"note":"PRIVATE"}"#;
+    let body = format!(
+        r#"{{"model":"jev","answers":{{"b":{row},"c":{{"type":"noul","noul":1}},"a":{{"type":"noul","noul":0}}}}}}"#
+    );
+    let questions = ["c", "a", "b"]
+        .into_iter()
+        .map(|id| Question::predicate(Some(id.into()), "Yes?"))
+        .collect();
+    let mut request = DecisionRequest::new("state", questions);
+    request.source_limit = body.len();
+    let reply = decode_reply(
+        &JevConfig::new("test"),
+        &request,
+        Mode::Unary,
+        [WireFrame::Bytes(body.as_bytes().to_vec())],
+    )?;
+    ensure!(!format!("{reply:?}").contains("PRIVATE"));
+    ensure!(reply.answers.last().and_then(Answer::name) == Some("b"));
+    let source = reply
+        .answers
+        .sources()
+        .ok_or_else(|| anyhow::anyhow!("missing source"))?;
+    ensure!(source.document() == Some(body.as_bytes()));
+    ensure!(source.answer(2) == Some(row.as_bytes()));
+    Ok(())
+}

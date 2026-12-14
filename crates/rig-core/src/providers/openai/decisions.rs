@@ -91,7 +91,8 @@ impl Decoder<Decide> for DecisionsDecoder {
     }
 
     fn decode(&mut self, event: Self::Event, out: Out<'_, Decide>) -> Result<Flow, ProviderError> {
-        Ok(out.end(decode_response(&event)?))
+        let response = decode_response(&event)?;
+        Ok(out.end_json(event, response))
     }
 }
 
@@ -316,7 +317,9 @@ struct Reply<'a> {
     extra: BTreeMap<String, Value>,
 }
 
-pub(crate) fn decode_response(payload: &[u8]) -> Result<DecisionResponse, ProviderError> {
+pub(crate) fn decode_response(
+    payload: &[u8],
+) -> Result<DecisionResponse<Vec<Answer>>, ProviderError> {
     let reply: Reply<'_> = decode_known(payload).map_err(scrubbed_json_error)?;
     Ok(DecisionResponse {
         model: reply.model,

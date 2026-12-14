@@ -3,8 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::completion::Usage;
 use crate::completion::message::ImageDetail;
@@ -16,6 +18,8 @@ pub struct Decide;
 
 /// Checks the reply against the request and stamps transport metadata.
 pub struct DecideFold {
+    source_limit: usize,
+    document: Option<Bytes>,
     questions: Vec<Question>,
 }
 
@@ -26,18 +30,21 @@ impl Fold<Decide> for DecideFold {
 
     fn finish(
         self,
-        mut response: DecisionResponse,
+        mut response: DecisionResponse<Vec<Answer>>,
         reply: Reply,
     ) -> Result<DecisionResponse, ProviderError> {
         response.provider_request_id = reply.provider_request_id;
-        response.checked(Some(&self.questions))
+        let sources = self
+            .document
+            .and_then(|doc| DecisionSources::http(doc, &response.answers));
+        response.checked(Some(&self.questions), sources)
     }
 }
 
 impl Operation for Decide {
     type Request = DecisionRequest;
     type Event = std::convert::Infallible;
-    type End = DecisionResponse;
+    type End = DecisionResponse<Vec<Answer>>;
     type Response = DecisionResponse;
     type Fold = DecideFold;
     type Emit = Free;
@@ -45,6 +52,8 @@ impl Operation for Decide {
     fn fold(request: &DecisionRequest, _call: &mut Call<'_>) -> DecideFold {
         DecideFold {
             questions: request.questions.clone(),
+            source_limit: request.source_limit,
+            document: None,
         }
     }
 
@@ -91,6 +100,9 @@ pub struct DecisionRequest {
     pub safety_identifier: Option<String>,
     /// Extra provider-specific top-level fields merged over the encoded body.
     pub extra: Option<Value>,
+    /// Retain sensitive original Decisions or Jev JSON for replies no larger than
+    /// this many bytes. Zero (default) disables retention, including offline.
+    pub source_limit: usize,
 }
 
 impl DecisionRequest {
@@ -100,6 +112,7 @@ impl DecisionRequest {
             input: input.into(),
             questions,
             safety_identifier: None,
+            source_limit: 0,
             extra: None,
         }
     }
@@ -525,11 +538,156 @@ impl Answer {
     }
 }
 
-/// Whole response to a [`Decide`] call.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DecisionResponse {
-    /// Answers in the same order as [`DecisionRequest::questions`].
-    pub answers: Vec<Answer>,
+/// Original answer tokens in question order (wire order for unsolicited Live).
+/// Retained bytes are sensitive. Live never retains the surrounding frame.
+#[derive(Clone)]
+pub struct DecisionSources {
+    document: Option<Bytes>,
+    rows: Vec<Bytes>,
+}
+
+impl DecisionSources {
+    /// Exact HTTP reply frame, including whitespace. Absent for Live.
+    pub fn document(&self) -> Option<&[u8]> {
+        self.document.as_deref()
+    }
+
+    /// Exact original JSON token for a zero-based question, before normalization.
+    pub fn answer(&self, index: usize) -> Option<&[u8]> {
+        self.rows.get(index).map(Bytes::as_ref)
+    }
+
+    /// Deserialize one token. Missing slots and rejected projections never echo input.
+    pub fn read<'a, T: Deserialize<'a>>(&'a self, index: usize) -> Result<T, ProviderError> {
+        self.answer(index)
+            .and_then(|bytes| serde_json::from_slice(bytes).ok())
+            .ok_or_else(|| ProviderError::Response("cannot project original answer".into()))
+    }
+}
+
+#[derive(Deserialize)]
+struct Tokens<T> {
+    answers: T,
+}
+
+impl DecisionSources {
+    // Only run after canonical decoding has accepted the document, including
+    // duplicate checks. Never use an evidence read to decide validity.
+    fn http(body: Bytes, answers: &[Answer]) -> Option<Self> {
+        let rows = if let Ok(tokens) = serde_json::from_slice::<Tokens<Vec<&RawValue>>>(&body) {
+            tokens.answers
+        } else {
+            let tokens: Tokens<BTreeMap<String, &RawValue>> = serde_json::from_slice(&body).ok()?;
+            answers
+                .iter()
+                .map(|a| tokens.answers.get(a.name()?).copied())
+                .collect::<Option<Vec<_>>>()?
+        };
+        let rows = rows
+            .into_iter()
+            .map(|r| body.slice_ref(r.get().as_bytes()))
+            .collect();
+        Some(Self {
+            document: Some(body),
+            rows,
+        })
+    }
+
+    pub(crate) fn live(payload: &[u8], limit: usize) -> Option<Self> {
+        if limit == 0 {
+            return None;
+        }
+        let tokens: Tokens<Vec<&RawValue>> = serde_json::from_slice(payload).ok()?;
+        let size = tokens
+            .answers
+            .iter()
+            .map(|row| row.get().len())
+            .sum::<usize>();
+        (size <= limit).then(|| Self {
+            document: None,
+            rows: tokens
+                .answers
+                .into_iter()
+                .map(|row| Bytes::copy_from_slice(row.get().as_bytes()))
+                .collect(),
+        })
+    }
+}
+
+impl crate::wire::Out<'_, Decide> {
+    /// End a decoded reply with its original JSON frame. The decoder must
+    /// reject repeated answer IDs and emit array answers in wire order, or
+    /// keyed answers named by their original object keys.
+    pub fn end_json(
+        self,
+        frame: Vec<u8>,
+        response: DecisionResponse<Vec<Answer>>,
+    ) -> crate::wire::Flow {
+        if frame.len() <= self.state.fold.source_limit {
+            self.state.fold.document = Some(Bytes::from(frame.into_boxed_slice()));
+        }
+        self.end(response)
+    }
+}
+
+/// Immutable answers aligned to questions or bounds-checked for unsolicited Live.
+///
+/// ```compile_fail
+/// use rig_core::decision::DecisionResponse;
+/// fn reorder(mut response: DecisionResponse) { response.answers.reverse(); }
+/// ```
+#[derive(Clone)]
+pub struct CheckedAnswers {
+    values: Vec<Answer>,
+    pub(super) sources: Option<DecisionSources>,
+    matched: bool,
+}
+
+impl fmt::Debug for CheckedAnswers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CheckedAnswers")
+            .field("count", &self.values.len())
+            .field("matched", &self.matched)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for CheckedAnswers {
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values
+    }
+}
+
+impl std::ops::Deref for CheckedAnswers {
+    type Target = [Answer];
+
+    fn deref(&self) -> &[Answer] {
+        &self.values
+    }
+}
+
+impl CheckedAnswers {
+    /// Whether these answers were checked against questions, not just numeric bounds.
+    pub fn is_matched(&self) -> bool {
+        self.matched
+    }
+
+    /// Original sources when enabled and within budget.
+    pub fn sources(&self) -> Option<&DecisionSources> {
+        self.sources.as_ref()
+    }
+
+    /// Move out editable answers, discarding validation and source information.
+    pub fn into_vec(self) -> Vec<Answer> {
+        self.values
+    }
+}
+
+/// Whole response to a [`Decide`] call, or a decoder's intermediate batch.
+#[derive(Clone, PartialEq)]
+pub struct DecisionResponse<A = CheckedAnswers> {
+    /// Answers in question order after validation, or wire order for unsolicited Live.
+    pub answers: A,
     /// Model identifier reported by the provider.
     pub model: Option<String>,
     /// Token and cost accounting when reported.
@@ -540,16 +698,44 @@ pub struct DecisionResponse {
     pub provider_request_id: Option<String>,
 }
 
-impl DecisionResponse {
-    /// Align and validate a batch, or check only numeric bounds for unsolicited events.
-    pub(crate) fn checked(mut self, questions: Option<&[Question]>) -> Result<Self, ProviderError> {
-        let Some(questions) = questions else {
-            for answer in &self.answers {
+impl<A> fmt::Debug for DecisionResponse<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecisionResponse").finish_non_exhaustive()
+    }
+}
+
+impl DecisionResponse<Vec<Answer>> {
+    pub(crate) fn checked(
+        self,
+        questions: Option<&[Question]>,
+        sources: Option<DecisionSources>,
+    ) -> Result<DecisionResponse, ProviderError> {
+        let sources = sources.filter(|s| s.rows.len() == self.answers.len());
+        let mut answers = CheckedAnswers {
+            values: self.answers,
+            sources,
+            matched: questions.is_some(),
+        };
+        if let Some(questions) = questions {
+            answers.align(questions)?;
+        } else {
+            for answer in &answers.values {
                 answer.validate_bounds()?;
             }
-            return Ok(self);
-        };
-        if self.answers.len() != questions.len() {
+        }
+        Ok(DecisionResponse {
+            answers,
+            model: self.model,
+            usage: self.usage,
+            extra: self.extra,
+            provider_request_id: self.provider_request_id,
+        })
+    }
+}
+
+impl CheckedAnswers {
+    fn align(&mut self, questions: &[Question]) -> Result<(), ProviderError> {
+        if self.values.len() != questions.len() {
             return Err(ProviderError::Response(
                 "response answer count differs from requested questions".into(),
             ));
@@ -566,10 +752,19 @@ impl DecisionResponse {
         }
         let all_named = positions.len() == questions.len();
         if all_named {
-            self.answers
-                .sort_by_cached_key(|a| a.name().and_then(|id| positions.get(id).copied()));
+            let position = |a: &Answer| a.name().and_then(|id| positions.get(id).copied());
+            if let Some(source) = &mut self.sources {
+                let mut paired: Vec<_> = self.values.drain(..).zip(source.rows.drain(..)).collect();
+                paired.sort_by_cached_key(|(answer, _)| position(answer));
+                for (answer, token) in paired {
+                    self.values.push(answer);
+                    source.rows.push(token);
+                }
+            } else {
+                self.values.sort_by_cached_key(position);
+            }
         }
-        for (question, answer) in questions.iter().zip(&mut self.answers) {
+        for (question, answer) in questions.iter().zip(&mut self.values) {
             // Mixed batches are positional. Providers may omit an ID, but never substitute one.
             if (all_named || answer.name().is_some()) && answer.name() != question.name() {
                 return Err(ProviderError::Response(
@@ -581,7 +776,7 @@ impl DecisionResponse {
             }
             validate_answer(question, answer)?;
         }
-        Ok(self)
+        Ok(())
     }
 }
 

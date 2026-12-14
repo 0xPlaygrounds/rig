@@ -18,14 +18,15 @@ use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use crate::wire::Wire;
 
 use super::types::{
-    Answer, ChoiceOption, ChoiceValue, Decide, DecisionInput, DecisionRequest, MAX_CHOICES,
-    MAX_LEVELS, Question, ScoreLevel, valid_content, validate_answer, validate_level_count,
-    validate_question, validate_questions,
+    Answer, ChoiceOption, ChoiceValue, Decide, DecisionInput, DecisionRequest, DecisionSources,
+    MAX_CHOICES, MAX_LEVELS, Question, ScoreLevel, valid_content, validate_answer,
+    validate_level_count, validate_question, validate_questions,
 };
 
 /// Typed answers together with provider metadata.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EvaluationResult<A> {
+    sources: Option<DecisionSources>,
     /// Answers with the structure determined by the query.
     pub answers: A,
     /// Model identifier returned by the provider, when reported.
@@ -34,6 +35,19 @@ pub struct EvaluationResult<A> {
     pub usage: Option<Usage>,
     /// Transport request identifier for diagnostics.
     pub provider_request_id: Option<String>,
+}
+
+impl<A> std::fmt::Debug for EvaluationResult<A> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EvaluationResult").finish_non_exhaustive()
+    }
+}
+
+impl<A> EvaluationResult<A> {
+    /// Original tokens indexed by collected question, never by projected output.
+    pub fn sources(&self) -> Option<&DecisionSources> {
+        self.sources.as_ref()
+    }
 }
 
 /// Typed evaluation of a [`Query`] over any [`Model`] whose wire serves [`Decide`].
@@ -75,6 +89,27 @@ where
         S: Serialize + WasmCompatSync,
         Q: Query,
     {
+        self.evaluate_with_sources(state, questions, 0).await
+    }
+}
+
+impl<W, T> Model<W, T>
+where
+    W: Wire<Op = Decide> + WasmCompatSend + WasmCompatSync,
+    T: Transport<W>,
+{
+    /// Evaluate and retain original JSON for supported wires when the reply fits
+    /// `limit` bytes. See [`DecisionRequest::source_limit`].
+    pub async fn evaluate_with_sources<S, Q>(
+        &self,
+        state: &S,
+        questions: Q,
+        limit: usize,
+    ) -> Result<EvaluationResult<Q::Output>, ProviderError>
+    where
+        S: Serialize + WasmCompatSync,
+        Q: Query,
+    {
         let mut definitions = Vec::new();
         questions.collect(None, &mut definitions)?;
         validate_questions(&definitions, validate_question).map_err(|(_, err)| err)?;
@@ -87,7 +122,9 @@ where
             Value::String(text) => DecisionInput::Text(text),
             other => DecisionInput::Value(other),
         };
-        let response = self.call(DecisionRequest::new(input, definitions)).await?;
+        let mut request = DecisionRequest::new(input, definitions);
+        request.source_limit = limit;
+        let response = self.call(request).await?;
         let (answers, rest) = questions.decode(&response.answers)?;
         if !rest.is_empty() {
             return Err(ProviderError::Response(
@@ -95,6 +132,7 @@ where
             ));
         }
         Ok(EvaluationResult {
+            sources: response.answers.sources,
             answers,
             model: response.model,
             usage: response.usage,
@@ -229,6 +267,7 @@ impl Question {
                 "response returned fewer answers than requested questions".into(),
             )
         })?;
+        // Direct callers and custom queries can supply a different slice.
         validate_answer(self, answer)?;
         Ok((answer, rest))
     }
