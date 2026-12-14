@@ -1,0 +1,50 @@
+use bench_port::{End, Port};
+use candidate::{align, document, json_object};
+use serde::{Deserialize, Deserializer};
+use serde_json::{json, value::RawValue};
+
+#[derive(Deserialize)]
+struct Reply<'a> {
+    #[serde(borrow)]
+    rows: Vec<&'a RawValue>,
+}
+
+// Absent fields default to None. A present null must fail deserialization.
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+struct Row {
+    index: usize,
+    #[serde(default, deserialize_with = "present")]
+    vector: Option<[f32; 2]>,
+    #[serde(default, deserialize_with = "present")]
+    missing: Option<bool>,
+}
+
+pub async fn embed(port: Port, texts: &[&str]) -> Result<Vec<Option<[f32; 2]>>, End> {
+    if texts.is_empty() {
+        return Err(End::Invalid);
+    }
+    if texts.len() > 32 || texts.iter().any(|text| text.len() > 512) {
+        return Err(End::Limit);
+    }
+    let request = json!({"embed": texts}).to_string();
+    let body = document(
+        async { port.open(request).await.map_err(|_| End::Interrupted) },
+        async { port.pull().await.map_err(|_| End::Interrupted) },
+        8192, End::Limit, End::Interrupted,
+    ).await?;
+    let reply: Reply<'_> = json_object(&body).ok_or(End::Invalid)?;
+    let rows = reply.rows.into_iter().map(|raw| {
+        let row: Row = json_object(raw.get())?;
+        let value = match (row.vector, row.missing) {
+            (None, Some(true)) => None,
+            (Some(v), None) if v.into_iter().all(f32::is_finite) => Some(v),
+            _ => return None,
+        };
+        Some((row.index, value))
+    });
+    align(texts.len(), rows).ok_or(End::Invalid)
+}

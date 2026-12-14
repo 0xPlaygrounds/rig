@@ -1,0 +1,16 @@
+use super::{Addition, run};
+use bench_port::{Port, Report};
+
+struct Approval(Port);
+
+impl candidate::Policy<u16, Addition> for Approval {
+    fn transient(&self, error: &u16) -> bool { *error == 503 }
+
+    async fn approve(&mut self, id: &str, input: &Addition) -> bool {
+        self.0.approve(id, input.x, input.y).await
+    }
+}
+
+pub async fn play(port: Port, prompt: &str) -> Report {
+    run(port.clone(), prompt, |delta| port.show(delta), Approval(port.clone())).await
+}

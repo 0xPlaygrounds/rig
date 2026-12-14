@@ -1,0 +1,268 @@
+//! Record observations once. Query their ordered history without redelivering them.
+
+// Operation-independent evidence and live admission.
+pub struct Journal<E>(Vec<E>);
+
+impl<E> Journal<E> {
+    pub fn project<'a, R>(&'a self, query: impl FnOnce(&'a [E]) -> R) -> R {
+        query(&self.0)
+    }
+}
+
+pub struct Feed<E, Gate> {
+    journal: Journal<E>,
+    gate: Option<Gate>,
+}
+
+impl<E, Gate: FnMut(&[E]) -> Result<(), E>> Feed<E, Gate> {
+    pub fn new(gate: Gate) -> Self {
+        Self { journal: Journal(Vec::new()), gate: Some(gate) }
+    }
+
+    /// Only new evidence crosses the gate. A veto appends its reason and seals the feed.
+    #[must_use]
+    pub fn submit(&mut self, evidence: E) -> bool {
+        let Some(gate) = self.gate.as_mut() else { return false };
+        self.journal.0.push(evidence);
+        if let Err(reason) = self.journal.project(gate) {
+            self.journal.0.push(reason);
+            self.gate = None;
+            return false;
+        }
+        true
+    }
+
+    pub fn journal(&self) -> &Journal<E> {
+        &self.journal
+    }
+
+    pub fn close(self) -> Journal<E> {
+        self.journal
+    }
+}
+
+// Model-neutral input, typed provider and tool boundaries.
+pub enum Frame<P> {
+    Text(String),
+    Fragment { id: String, name: String, args: String },
+    Selection(P),
+    Usage(u64),
+    Opaque(String),
+    Refusal(String),
+    End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Complete, Refused, Invalid, Interrupted, Cancelled, Limit,
+}
+
+pub struct Receipt<R> {
+    pub id: String,
+    pub value: R,
+}
+
+#[allow(async_fn_in_trait)]
+pub trait Provider<R> {
+    type Selection;
+    type Error;
+    async fn open(&mut self, prompt: &str, results: &[&Receipt<R>]) -> Result<(), Self::Error>;
+    async fn pull(&mut self) -> Result<Option<String>, Self::Error>;
+    fn decode(&self, line: &str) -> Option<Frame<Self::Selection>>;
+}
+
+pub trait Tools {
+    type Input;
+    type Output;
+    fn supports(&self, name: &str) -> bool;
+    fn prepare(&self, name: &str, args: &str) -> Option<Self::Input>;
+    fn execute(&mut self, id: &str, input: Self::Input) -> Self::Output;
+}
+
+pub struct Limits {
+    pub turns: usize,
+    pub frames: usize,
+    pub bytes: usize,
+}
+
+pub enum Fact<P, R> {
+    Opened,
+    Received(Frame<P>),
+    Executed(Receipt<R>),
+    Stopped(Outcome),
+}
+
+fn turn<P, R>(facts: &[Fact<P, R>]) -> &[Fact<P, R>] {
+    facts.rsplit(|f| matches!(f, Fact::Opened)).next().unwrap_or_default()
+}
+
+// Replaceable read models. No observer or tool is required for replay.
+pub fn text<P, R>(facts: &[Fact<P, R>]) -> String {
+    facts.iter().filter_map(|f| match f {
+        Fact::Received(Frame::Text(s)) => Some(s.as_str()),
+        _ => None,
+    }).collect()
+}
+
+pub fn usage<P, R>(facts: &[Fact<P, R>]) -> Option<u64> {
+    let mut total = 0u64;
+    let mut started = false;
+    let mut current = None;
+    for fact in facts {
+        match fact {
+            Fact::Opened => {
+                if started { total = total.checked_add(current?)?; }
+                started = true;
+                current = None;
+            }
+            Fact::Received(Frame::Usage(n)) => current = Some(*n),
+            _ => {}
+        }
+    }
+    total.checked_add(current?)
+}
+
+fn selection<P, R>(facts: &[Fact<P, R>]) -> Option<&P> {
+    facts.iter().find_map(|f| match f {
+        Fact::Received(Frame::Selection(p)) => Some(p),
+        _ => None,
+    })
+}
+
+pub fn outcome<P, R>(facts: &[Fact<P, R>]) -> Option<(Outcome, Option<&P>)> {
+    match facts.last()? {
+        Fact::Stopped(Outcome::Complete) => Some((Outcome::Complete, selection(turn(facts)))),
+        Fact::Stopped(end) => Some((*end, None)),
+        _ => None,
+    }
+}
+
+fn receipts<P, R>(facts: &[Fact<P, R>]) -> Vec<&Receipt<R>> {
+    turn(facts).iter().filter_map(|f| match f {
+        Fact::Executed(r) => Some(r),
+        _ => None,
+    }).collect()
+}
+
+// Project a whole batch only at the terminal boundary. Preparation has no effects.
+struct Pending<'a> {
+    id: &'a str,
+    name: &'a str,
+    args: String,
+}
+
+fn plan<P, T: Tools>(facts: &[Fact<P, T::Output>], tools: &T, more: bool)
+    -> Result<Vec<(String, T::Input)>, Outcome>
+{
+    let mut batch: Vec<Pending<'_>> = Vec::new();
+    for f in turn(facts) {
+        if let Fact::Received(Frame::Fragment { id, name, args }) = f {
+            if let Some(call) = batch.iter_mut().find(|c| c.id == id.as_str()) {
+                if call.name != name.as_str() { return Err(Outcome::Invalid); }
+                call.args.push_str(args);
+            } else {
+                batch.push(Pending { id, name, args: args.clone() });
+            }
+        }
+    }
+    if batch.is_empty() { return Err(Outcome::Complete); }
+    if selection(turn(facts)).is_some() { return Err(Outcome::Invalid); }
+    if !more { return Err(Outcome::Limit); }
+    batch.into_iter().map(|call| {
+        let input = tools.prepare(call.name, &call.args).ok_or(Outcome::Invalid)?;
+        Ok((call.id.to_owned(), input))
+    }).collect()
+}
+
+// Only the live writer owns the transport and commits effects.
+pub async fn chat<T: Tools, M: Provider<T::Output>>(
+    mut model: M,
+    mut tools: T,
+    prompt: &str,
+    limits: Limits,
+    mut display: impl FnMut(&str) -> bool,
+) -> Journal<Fact<M::Selection, T::Output>> {
+    let mut feed = Feed::new(|facts: &[Fact<M::Selection, T::Output>]| {
+        if let Some((Fact::Received(frame), prior)) = facts.split_last() {
+            match frame {
+                Frame::Text(s) if !display(s) => return Err(Fact::Stopped(Outcome::Cancelled)),
+                Frame::Selection(_) if selection(turn(prior)).is_some() => {
+                    return Err(Fact::Stopped(Outcome::Invalid));
+                }
+                Frame::Refusal(_) => return Err(Fact::Stopped(Outcome::Refused)),
+                _ => {}
+            }
+        }
+        Ok(())
+    });
+    let mut remaining = limits.turns;
+    let end = 'session: loop {
+        if remaining == 0 { break Outcome::Limit; }
+        remaining -= 1;
+        let results = feed.journal().project(receipts);
+        if model.open(prompt, &results).await.is_err() { break Outcome::Interrupted; }
+        if !feed.submit(Fact::Opened) { return feed.close(); }
+        for _ in 0..limits.frames {
+            let Ok(Some(line)) = model.pull().await else { break 'session Outcome::Interrupted };
+            if line.len() > limits.bytes { break 'session Outcome::Limit; }
+            let Some(frame) = model.decode(&line) else { break 'session Outcome::Invalid };
+            let finished = matches!(frame, Frame::End);
+            let invalid = matches!(&frame, Frame::Fragment { id, name, .. }
+                if id.is_empty() || !tools.supports(name));
+            if !feed.submit(Fact::Received(frame)) { return feed.close(); }
+            if invalid { break 'session Outcome::Invalid; }
+            if !finished { continue; }
+            let batch = feed.journal().project(|facts| plan(facts, &tools, remaining > 0));
+            let calls = match batch {
+                Ok(calls) => calls,
+                Err(reason) => break 'session reason,
+            };
+            for (id, input) in calls {
+                let value = tools.execute(&id, input);
+                if !feed.submit(Fact::Executed(Receipt { id, value })) { return feed.close(); }
+            }
+            continue 'session;
+        }
+        break Outcome::Limit;
+    };
+    let _ = feed.submit(Fact::Stopped(end));
+    feed.close()
+}
+
+// Single-document operations have one immutable observation, not a frame history.
+#[allow(async_fn_in_trait)]
+pub trait Transport {
+    type Error;
+    async fn open(&mut self, request: String) -> Result<(), Self::Error>;
+    async fn pull(&mut self) -> Result<Option<String>, Self::Error>;
+}
+
+pub struct Document(Box<str>);
+
+impl Document {
+    pub fn project<'a, R>(&'a self, query: impl FnOnce(&'a str) -> R) -> R {
+        query(&self.0)
+    }
+}
+
+pub async fn request(mut transport: impl Transport, request: String, limit: usize)
+    -> Result<Document, Outcome>
+{
+    transport.open(request).await.map_err(|_| Outcome::Interrupted)?;
+    let body = transport.pull().await.map_err(|_| Outcome::Interrupted)?
+        .ok_or(Outcome::Interrupted)?;
+    if body.len() > limit { return Err(Outcome::Limit); }
+    Ok(Document(body.into_boxed_str()))
+}
+
+/// A complete permutation. Missing slots differ from a present negative answer.
+pub fn align<T>(count: usize, rows: impl IntoIterator<Item = Option<(usize, T)>>)
+    -> Option<Vec<T>>
+{
+    let mut slots: Vec<_> = std::iter::repeat_with(|| None).take(count).collect();
+    for row in rows {
+        let (index, value) = row?;
+        slots.get_mut(index)?.replace(value).is_none().then_some(())?;
+    }
+    slots.into_iter().collect()
+}

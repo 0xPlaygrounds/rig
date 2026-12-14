@@ -1,0 +1,42 @@
+use crate::wire::{fetch, object};
+use bench_port::{End, Port};
+use serde::{Deserialize, Deserializer};
+use serde_json::{json, value::RawValue};
+
+#[derive(Deserialize)]
+struct Reply<'a> {
+    #[serde(borrow)]
+    rows: Vec<&'a RawValue>,
+}
+
+// Only an absent key defaults to None. A present null fails deserialization.
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+struct Row {
+    index: usize,
+    #[serde(default, deserialize_with = "present")]
+    vector: Option<[f32; 2]>,
+    #[serde(default, deserialize_with = "present")]
+    missing: Option<bool>,
+}
+
+pub async fn embed(port: Port, texts: &[&str]) -> Result<Vec<Option<[f32; 2]>>, End> {
+    if texts.is_empty() { return Err(End::Invalid); }
+    if texts.len() > 32 || texts.iter().any(|text| text.len() > 512) {
+        return Err(End::Limit);
+    }
+    let doc = fetch(port, json!({"embed": texts}).to_string()).await?;
+    let reply: Reply<'_> = doc.project(object).ok_or(End::Invalid)?;
+    candidate::align(texts.len(), reply.rows.into_iter().map(|raw| {
+        let row: Row = object(raw.get())?;
+        let value = match (row.vector, row.missing) {
+            (Some(pair), None) if pair.iter().all(|v| v.is_finite()) => Some(pair),
+            (None, Some(true)) => None,
+            _ => return None,
+        };
+        Some((row.index, value))
+    })).ok_or(End::Invalid)
+}

@@ -1,5 +1,5 @@
 use bench_port::{Branch, Day, End, Port, Report};
-use candidate::{Finish, Limits};
+use candidate::{Finish, Limits, object};
 use serde::Deserialize;
 
 // Provider: request encoding and single-event framing. The application
@@ -82,13 +82,6 @@ mod vendor {
     }
 }
 
-// Client: require named fields rather than Serde's positional struct form.
-fn object<T: serde::de::DeserializeOwned>(raw: &str) -> Option<T> {
-    if !raw.trim_start().starts_with('{') {
-        return None;
-    }
-    serde_json::from_str(raw).ok()
-}
 
 fn pickup(raw: &str) -> Option<(Branch, Day)> {
     #[derive(Deserialize)]
@@ -136,14 +129,25 @@ fn prepare(Tool::Add: Tool, raw: &str) -> Option<Add> {
 
 // Streaming, cancellation, collection and continuation share one driver.
 pub async fn play(port: Port, prompt: &str) -> Report {
+    play_with(&port, prompt, |_| false, async |_| true).await
+}
+
+async fn play_with(
+    port: &Port,
+    prompt: &str,
+    retry: impl Fn(&u16) -> bool,
+    approve: impl AsyncFnMut(&[(String, Add)]) -> bool,
+) -> Report {
     let limits = Limits { turns: 2, frames_per_turn: 64, frame_bytes: 4096 };
-    let outcome = limits.run(
+    let outcome = limits.run_with(
         |results| port.open(vendor::request(prompt, results)),
         || port.pull(),
         |line| vendor::decode(line, pickup, register),
         |delta| port.show(delta),
         prepare,
         |id, add| port.add(id, add.x, add.y),
+        retry,
+        approve,
     ).await;
     let (end, pick) = match outcome.finish {
         Finish::Complete(pick) => (End::Complete, pick),

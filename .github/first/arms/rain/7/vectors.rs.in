@@ -1,0 +1,48 @@
+use bench_port::{End, Port};
+use candidate::object;
+use serde::{Deserialize, Deserializer};
+use serde_json::{json, value::RawValue};
+
+#[derive(Deserialize)]
+struct Batch<'a> {
+    #[serde(borrow)]
+    rows: Vec<&'a RawValue>,
+}
+
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+struct Row {
+    index: usize,
+    #[serde(default, deserialize_with = "present")]
+    vector: Option<[f32; 2]>,
+    #[serde(default, deserialize_with = "present")]
+    missing: Option<bool>,
+}
+
+pub async fn embed(port: Port, texts: &[&str]) -> Result<Vec<Option<[f32; 2]>>, End> {
+    if texts.is_empty() {
+        return Err(End::Invalid);
+    }
+    if texts.len() > 32 || texts.iter().any(|text| text.len() > 512) {
+        return Err(End::Limit);
+    }
+    let body = crate::document(port, json!({"embed": texts}).to_string()).await?;
+    let batch: Batch<'_> = object(&body).map_err(|_| End::Invalid)?;
+    let mut slots = vec![None; texts.len()];
+    for raw in batch.rows {
+        let row: Row = object(raw.get()).map_err(|_| End::Invalid)?;
+        let value = match (row.vector, row.missing) {
+            (Some(v), None) if v.iter().all(|x| x.is_finite()) => Some(v),
+            (None, Some(true)) => None,
+            _ => return Err(End::Invalid),
+        };
+        let slot = slots.get_mut(row.index).ok_or(End::Invalid)?;
+        if slot.replace(value).is_some() {
+            return Err(End::Invalid);
+        }
+    }
+    slots.into_iter().map(|slot| slot.ok_or(End::Invalid)).collect()
+}

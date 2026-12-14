@@ -1,0 +1,157 @@
+use std::{cell::Cell, ops::ControlFlow};
+
+use bench_port::{Branch, Day, End, Port, Report};
+use candidate::{Action, Call, Cycle, Draft, Each, Frames, Provider, Receipt, Run, Stop, Tool, Transcript};
+use serde_json::json;
+
+struct Lookup<'a>(&'a Port);
+
+impl Tool for Lookup<'_> {
+    type Args = String;
+    type Output = String;
+
+    fn name(&self) -> &str { "find" }
+    fn valid(&self, _: &String) -> bool { true }
+    fn invoke(&self, id: &str, title: String) -> String {
+        self.0.find(id, &title)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Phase<'a> {
+    Ask,
+    Decide,
+    Follow([&'a str; 4]),
+}
+
+struct Vendor<'a> {
+    port: &'a Port,
+    phase: Phase<'a>,
+    spoke: Cell<bool>,
+    found: Cell<bool>,
+    picked: Cell<bool>,
+}
+
+impl<'a> Vendor<'a> {
+    fn new(port: &'a Port, phase: Phase<'a>) -> Self {
+        Self {
+            port,
+            phase,
+            spoke: Cell::new(false),
+            found: Cell::new(false),
+            picked: Cell::new(false),
+        }
+    }
+}
+
+impl Provider for Vendor<'_> {
+    type Pick = (Branch, Day);
+    type Reply = String;
+
+    async fn open(&self, prompt: &str, replies: Vec<Receipt<String>>) -> Result<(), Stop> {
+        let history: &[&str] = match &self.phase {
+            Phase::Follow(items) => items,
+            _ => &[],
+        };
+        let results: Vec<_> = replies.into_iter()
+            .map(|r| json!({"id":r.id, "branch":r.value}))
+            .collect();
+        let request = json!({"ask":prompt, "results":results, "history":history});
+        self.port.open(request.to_string()).await.map_err(|_| Stop::Interrupted)
+    }
+
+    async fn pull(&self) -> Result<Option<String>, Stop> {
+        match self.port.pull().await {
+            Ok(Some(line)) => Ok(Some(line)),
+            _ => Err(Stop::Interrupted),
+        }
+    }
+
+    fn decode(&self, line: &str, draft: &mut Draft<'_, Self::Pick>) -> Result<bool, Stop> {
+        if line == "done" {
+            let complete = match self.phase {
+                Phase::Ask => self.found.get() || self.spoke.get(),
+                Phase::Decide => self.picked.get() && self.spoke.get(),
+                Phase::Follow(_) => true,
+            };
+            return complete.then_some(true).ok_or(Stop::Invalid);
+        }
+        match line.split_once('|') {
+            Some(("say", text)) => {
+                draft.say(text)?;
+                if !text.is_empty() { self.spoke.set(true); }
+            }
+            Some(("find", title)) if matches!(self.phase, Phase::Ask) && !self.found.replace(true) => {
+                let args = serde_json::to_string(title).map_err(|_| Stop::Invalid)?;
+                draft.fragment("lookup".into(), "find", args)?;
+            }
+            Some(("pick", value)) if matches!(self.phase, Phase::Decide) && !self.picked.replace(true) => {
+                let (branch, day) = value.split_once('|').ok_or(Stop::Invalid)?;
+                let branch = match branch {
+                    "East" => Branch::East,
+                    "West" => Branch::West,
+                    _ => return Err(Stop::Invalid),
+                };
+                let day = match day {
+                    "today" => Day::Today,
+                    "tomorrow" => Day::Tomorrow,
+                    _ => return Err(Stop::Invalid),
+                };
+                draft.pick((branch, day))?;
+            }
+            _ => return Err(Stop::Invalid),
+        }
+        Ok(false)
+    }
+}
+
+async fn converse(
+    port: &Port,
+    question: &str,
+    follow_up: &str,
+    transcript: &mut Transcript,
+) -> Result<Option<(Branch, Day)>, Stop> {
+    let tool = Lookup(port);
+    let frames = Frames { count: 8, bytes: 255 };
+    let mut display = |text: &str| port.show(text);
+    let mut stock = None;
+    let decision = {
+        let request = Action("request", async |results: Vec<Receipt<String>>| {
+            let phase = if results.is_empty() { Phase::Ask } else { Phase::Decide };
+            let vendor = Vendor::new(port, phase);
+            transcript.turn(&vendor, question, results, &tool, &frames, &mut display).await
+        });
+        let lookup = Action("find", async |call: Call<String>| {
+            let title = call.args;
+            let value = tool.invoke(&call.id, title.clone());
+            stock = Some((title, value.clone()));
+            Ok::<_, Stop>(Receipt { id: call.id, value })
+        });
+        let mut conversation = Cycle(2, request, Each(1, lookup));
+        conversation.run(Vec::new()).await?
+    };
+    let Some(pick) = decision else { return Ok(None) };
+    let (title, branch) = stock.ok_or(Stop::Invalid)?;
+    let answer = transcript.text.clone();
+    let vendor = Vendor::new(port, Phase::Follow([question, &title, &branch, &answer]));
+    match transcript.turn(&vendor, follow_up, Vec::new(), &tool, &frames, &mut display).await? {
+        ControlFlow::Break(None) => Ok(Some(pick)),
+        _ => Err(Stop::Invalid),
+    }
+}
+
+pub async fn desk(port: Port, question: &str, follow_up: &str) -> Report {
+    let mut transcript = Transcript::default();
+    let result = converse(&port, question, follow_up, &mut transcript).await;
+    let (pick, end) = match result {
+        Ok(pick) => (pick, End::Complete),
+        Err(reason) => (None, match reason {
+            Stop::Invalid => End::Invalid,
+            Stop::Interrupted => End::Interrupted,
+            Stop::Cancelled => End::Cancelled,
+            Stop::Refused => End::Refused,
+            Stop::Limit => End::Limit,
+        }),
+    };
+    Report { text: transcript.text, pick, total: transcript.total, end }
+}

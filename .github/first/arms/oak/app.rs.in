@@ -99,11 +99,21 @@ fn invalid() -> ProviderError {
     ProviderError::Response("invalid regional event".into())
 }
 
+fn interrupted(status: u16) -> ProviderError {
+    if status == 503 {
+        let report = ErrorReport::new(ErrorKind::Provider, "service unavailable")
+            .with_code("unavailable");
+        ProviderError::Relayed(Box::new(report))
+    } else {
+        ProviderError::Truncated
+    }
+}
+
 impl Transport<Regional> for Connection {
     fn send(&self, request: String, _: Exchange) -> Opening<Value> {
         let port = self.0.clone();
         Opening::new(async move {
-            port.open(request).await.map_err(|_| ProviderError::Truncated)?;
+            port.open(request).await.map_err(interrupted)?;
             let frames = futures::stream::unfold((port, 0usize), |(port, count)| async move {
                 if count > 64 { return None; }
                 let frame = match port.pull().await {
@@ -113,7 +123,8 @@ impl Transport<Regional> for Connection {
                         Err(ProviderError::Relayed(Box::new(report)))
                     }
                     Ok(Some(line)) => serde_json::from_str(&line).map_err(|_| invalid()),
-                    Ok(None) | Err(_) => Err(ProviderError::Truncated),
+                    Ok(None) => Err(ProviderError::Truncated),
+                    Err(status) => Err(interrupted(status)),
                 };
                 let next = if frame.is_err() { 65 } else { count + 1 };
                 Some((frame, (port, next)))
@@ -137,7 +148,7 @@ enum Event {
 
 #[derive(Default)]
 struct RegionalDecoder {
-    calls: BTreeMap<String, (usize, Option<char>)>,
+    calls: BTreeMap<String, (usize, String)>,
     picked: bool,
     usage: Usage,
 }
@@ -158,22 +169,19 @@ impl Decoder<Completion, Value> for RegionalDecoder {
             Event::Say(text) => { out.run(Block::Text, &text)?; }
             Event::Call { id, name, args } if !id.is_empty() && name == Add::NAME => {
                 out.end_run()?;
-                // Block::Call preserves even the literal id "null". Rig owns all
-                // argument accumulation, closure and ordering by opening position.
-                let (index, first) = match self.calls.entry(id) {
+                // Block::Call preserves even the literal id "null". Keep the original
+                // fragments too: Rig normalizes successful objects through Value.
+                let (index, original) = match self.calls.entry(id) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
                         let index = out.fresh_index();
                         let id = out.call_id(entry.key());
                         let name = ToolName::new(name).map_err(|_| invalid())?;
                         out.open(index, Block::Call { id, name }, Value::Null)?;
-                        entry.insert((index, None))
+                        entry.insert((index, String::new()))
                     }
                 };
-                // Reject Rig's permissive quoted-object and null-placeholder dialects.
-                if first.is_none() {
-                    *first = args.trim_start().chars().next();
-                }
+                original.push_str(&args);
                 out.push(*index, &args)?;
             }
             Event::Pick(value) if !self.picked
@@ -191,14 +199,14 @@ impl Decoder<Completion, Value> for RegionalDecoder {
                 out.usage(self.usage);
             }
             Event::Native(value) => { drop(value); }
-            Event::Refuse(reason) => {
+            Event::Refuse(_reason) => {
                 return Err(ProviderError::Relayed(Box::new(
-                    ErrorReport::new(ErrorKind::Provider, reason).refused(),
+                    ErrorReport::new(ErrorKind::Provider, "provider refused").refused(),
                 )));
             }
             Event::End(true) => {
                 if (self.picked && !self.calls.is_empty())
-                    || self.calls.values().any(|(_, first)| *first != Some('{'))
+                    || self.calls.values().any(|(_, args)| !unique_arguments(args))
                 {
                     return Err(invalid());
                 }
@@ -212,6 +220,29 @@ impl Decoder<Completion, Value> for RegionalDecoder {
         }
         Ok(Flow::More)
     }
+}
+
+// Reject repeated decoded keys (including escaped spellings) before the
+// normalized call can reach the approval or execution phases.
+fn unique_arguments(source: &str) -> bool {
+    use serde::de::{Deserializer, Error, IgnoredAny, MapAccess, Visitor};
+    struct Unique;
+    impl<'de> Visitor<'de> for Unique {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an argument object")
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            let mut names = std::collections::BTreeSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if !names.insert(key) { return Err(M::Error::custom("duplicate argument")); }
+                map.next_value::<IgnoredAny>()?;
+            }
+            Ok(())
+        }
+    }
+    let mut decoder = serde_json::Deserializer::from_str(source);
+    decoder.deserialize_map(Unique).is_ok() && decoder.end().is_ok()
 }
 
 // Typed client and registered execution. The tool receives its call id via context.
@@ -243,15 +274,21 @@ impl Tool for Add {
     }
 }
 
-pub async fn play(port: Port, prompt: &str) -> Report {
-    let client = Client {
+fn client(port: &Port) -> Client<Regional, Connection, Add> {
+    Client {
         model: Model::new(Regional, Connection(port.clone())).with_idle_timeout(None),
         tool: Add(port.clone()),
         max_turns: 2,
-    };
+    }
+}
+
+pub async fn play(port: Port, prompt: &str) -> Report {
     // Rig removes blank user text during replay. Quote the question losslessly.
     let question = json!(prompt).to_string();
-    let reply = client.stream::<Pickup>(&question, |delta| port.show(delta)).await;
+    report(client(&port).stream(&question, |delta| port.show(delta)).await)
+}
+
+fn report(reply: candidate::Reply<Pickup>) -> Report {
     let (end, pick) = match reply.result {
         Ok(value) => (End::Complete, value.map(|p| (
             match p.branch { Location::East => Branch::East, Location::West => Branch::West },
@@ -266,4 +303,32 @@ pub async fn play(port: Port, prompt: &str) -> Report {
         }, None),
     };
     Report { text: reply.text, total: reply.tokens, end, pick }
+}
+
+// Public unary connection shared by the independent non-chat clients.
+#[derive(Clone)]
+pub struct Documents(pub Port);
+
+impl<W: Wire<Payload = String, Frame = String>> Transport<W> for Documents {
+    fn send(&self, request: String, _: Exchange) -> Opening<String> {
+        let port = self.0.clone();
+        Opening::new(async move {
+            port.open(request).await.map_err(|_| ProviderError::Truncated)?;
+            let body = port.pull().await.ok().flatten().ok_or(ProviderError::Truncated)?;
+            if body.len() > 8192 {
+                let report = ErrorReport::new(ErrorKind::Response, "document budget exceeded")
+                    .with_code("document_limit");
+                return Err(ProviderError::Relayed(Box::new(report)));
+            }
+            Ok(Opened::new(futures::stream::iter([Ok(body)])))
+        })
+    }
+}
+
+pub fn document_error(error: ProviderError) -> End {
+    match error {
+        ProviderError::Truncated => End::Interrupted,
+        ProviderError::Relayed(report) if report.code.as_deref() == Some("document_limit") => End::Limit,
+        _ => End::Invalid,
+    }
 }

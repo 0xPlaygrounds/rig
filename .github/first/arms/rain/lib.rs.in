@@ -227,3 +227,67 @@ impl Transcript {
         Err(Stop::Limit)
     }
 }
+
+// Sequence two programs without hiding either program's visits.
+pub struct Then<A, B>(pub A, pub B);
+
+impl<A: Bounds, B: Bounds> Bounds for Then<A, B> {
+    fn account(&self, n: usize, counts: &mut BTreeMap<&'static str, usize>) -> Option<()> {
+        self.0.account(n, counts)?;
+        self.1.account(n, counts)
+    }
+}
+
+impl<I, E, A: Run<I, E>, B: Run<A::Output, E>> Run<I, E> for Then<A, B> {
+    type Output = B::Output;
+    async fn run(&mut self, input: I) -> Result<Self::Output, E> {
+        let value = self.0.run(input).await?;
+        self.1.run(value).await
+    }
+}
+
+// Deserialize only object syntax, even for structs accepting positional fields.
+pub fn object<'a, T: serde::Deserialize<'a>>(text: &'a str) -> Result<T, Stop> {
+    if !text.trim_start().starts_with('{') {
+        return Err(Stop::Invalid);
+    }
+    serde_json::from_str(text).map_err(|_| Stop::Invalid)
+}
+
+// Only the first invocation can take a second attempt. Continue carries a
+// fresh input and the error to surface when the retry is unavailable.
+pub struct RetryFirst<P> {
+    program: P,
+    fresh: bool,
+}
+
+impl<P> RetryFirst<P> {
+    pub fn new(program: P) -> Self {
+        Self { program, fresh: true }
+    }
+}
+
+impl<P: Bounds> Bounds for RetryFirst<P> {
+    fn account(&self, n: usize, counts: &mut BTreeMap<&'static str, usize>) -> Option<()> {
+        let extra = usize::from(n > 0 && self.fresh);
+        self.program.account(n.checked_add(extra)?, counts)
+    }
+}
+
+impl<I, E, T, P> Run<I, E> for RetryFirst<P>
+where
+    P: Run<I, E, Output = ControlFlow<T, (I, E)>>,
+{
+    type Output = T;
+    async fn run(&mut self, input: I) -> Result<T, E> {
+        let fresh = std::mem::take(&mut self.fresh);
+        match self.program.run(input).await? {
+            ControlFlow::Break(value) => Ok(value),
+            ControlFlow::Continue((next, _)) if fresh => match self.program.run(next).await? {
+                ControlFlow::Break(value) => Ok(value),
+                ControlFlow::Continue((_, error)) => Err(error),
+            },
+            ControlFlow::Continue((_, error)) => Err(error),
+        }
+    }
+}

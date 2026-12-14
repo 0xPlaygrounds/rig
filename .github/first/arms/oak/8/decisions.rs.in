@@ -1,0 +1,104 @@
+use bench_port::{End, Port, Score};
+use candidate::{DocumentWire, object};
+use rig_core::decision::{
+    Answer, CheckedAnswers, ChoiceOption, ChoiceValue, Decide, DecisionInput, DecisionRequest,
+    DecisionResponse, Question,
+};
+use rig_core::driver::Model;
+use rig_core::error::ProviderError;
+use rig_core::wire::{Flow, Out};
+use serde::Deserialize;
+use serde_json::{Value, json, value::RawValue};
+use std::collections::BTreeSet;
+
+fn request(names: &[&str]) -> Result<DecisionRequest, End> {
+    if names.len() > 32 || names.iter().any(|n| n.len() > 128) { return Err(End::Limit); }
+    if names.is_empty() { return Err(End::Invalid); }
+    let mut seen = BTreeSet::new();
+    let mut questions = Vec::new();
+    for (index, &name) in names.iter().enumerate() {
+        if name.is_empty() || !seen.insert(name) { return Err(End::Invalid); }
+        let id = Some(name.to_owned());
+        questions.push(if index % 2 == 0 {
+            Question::predicate(id, name)
+        } else {
+            Question::choice(id, name, vec![ChoiceOption::new(true), ChoiceOption::new(false)])
+        });
+    }
+    // Regional asks named questions without an additional shared input.
+    Ok(DecisionRequest::new(DecisionInput::Value(Value::Null), questions))
+}
+
+#[derive(Deserialize)]
+struct Batch<'a> {
+    #[serde(borrow)]
+    answers: Vec<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum Row {
+    Predicate { name: String, probability: f64 },
+    Choice { name: String, choice: ChoiceValue },
+    Refusal { name: String, reason: String },
+}
+
+impl Row {
+    fn answer(self) -> Answer {
+        match self {
+            Self::Predicate { name, probability } => Answer::Predicate {
+                name: Some(name), probability, distribution: None, extra: Default::default(),
+            },
+            Self::Choice { name, choice } => Answer::Choice {
+                name: Some(name), choice, confidence: None, distribution: None, extra: Default::default(),
+            },
+            Self::Refusal { name, reason } => Answer::Refusal {
+                name: Some(name), reason: Some(reason), extra: Default::default(),
+            },
+        }
+    }
+}
+
+fn decode(body: String, out: Out<'_, Decide>) -> Result<Flow, ProviderError> {
+    let batch: Batch<'_> = object(&body)?;
+    let mut answers = Vec::new();
+    let mut ids = BTreeSet::new();
+    for token in batch.answers {
+        let answer = object::<Row>(token.get())?.answer();
+        if !ids.insert(answer.name().map(str::to_owned)) {
+            return Err(ProviderError::Response("duplicate answer".into()));
+        }
+        answers.push(answer);
+    }
+    Ok(out.end(DecisionResponse {
+        answers, model: None, usage: None, extra: Default::default(), provider_request_id: None,
+    }))
+}
+
+fn regional() -> DocumentWire<Decide> {
+    DocumentWire {
+        provider: "regional",
+        encode: |request: DecisionRequest| {
+            let names: Vec<_> = request.questions.iter().map(Question::name).collect();
+            Ok(json!({"questions": names}).to_string())
+        },
+        decode,
+    }
+}
+
+// Only Rig's matched fold can supply these answers, in question order.
+fn project(answers: &CheckedAnswers) -> Result<Vec<Score>, End> {
+    if !answers.is_matched() { return Err(End::Invalid); }
+    answers.iter().map(|answer| match answer {
+        Answer::Predicate { probability, .. } => Ok(Score::Predicate(*probability)),
+        Answer::Choice { choice: ChoiceValue::Boolean(b), .. } => Ok(Score::Flag(*b)),
+        Answer::Refusal { .. } => Ok(Score::Refusal),
+        _ => Err(End::Invalid),
+    }).collect()
+}
+
+pub async fn judge(port: Port, names: &[&str]) -> Result<Vec<Score>, End> {
+    let reply = Model::new(regional(), crate::Documents(port)).call(request(names)?).await
+        .map_err(crate::document_error)?;
+    project(&reply.answers)
+}

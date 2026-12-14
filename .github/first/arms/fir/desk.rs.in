@@ -1,6 +1,6 @@
 use bench_port::{Branch, Day, End, Port, Report};
 use candidate::{Answer, Error, Event, Fragment, Model, Transport, Wire};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use std::cell::{Cell, OnceCell};
 
@@ -14,6 +14,11 @@ impl Transport for DeskTransport {
     async fn next(&mut self) -> Result<String, Error> {
         self.0.pull().await.map_err(|_| Error::Interrupted)?.ok_or(Error::Interrupted)
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Lookup {
+    title: String,
 }
 
 #[derive(Deserialize)]
@@ -98,7 +103,7 @@ impl Wire for DeskWire {
             Event::Call(Fragment {
                 id: "lookup".into(),
                 name: "find".into(),
-                arguments: serde_json::to_string(title)?,
+                arguments: serde_json::to_string(&Lookup { title: title.to_owned() })?,
             })
         } else if let Some(pair) = frame.strip_prefix("pick|") {
             if !turn.choosing || turn.selected {
@@ -130,7 +135,7 @@ pub async fn desk(port: Port, question: &str, follow_up: &str) -> Report {
     let mut report = Report { text: String::new(), pick: None, total: None, end: End::Complete };
     let answer = {
         let model = Model { wire: DeskWire::default(), transport: DeskTransport(port.clone()) };
-        let mut agent = model.agent(2).tool("find", |id, title: String| {
+        let mut agent = model.agent(2).tool("find", |id, Lookup { title }: Lookup| {
             let branch = port.find(id, &title);
             let _ = stock.set((title, branch.clone()));
             branch

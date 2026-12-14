@@ -1,0 +1,118 @@
+use crate::wire::{fetch, object};
+use bench_port::{End, Port, Score};
+use candidate::Document;
+use serde::Deserialize;
+use serde_json::{json, value::RawValue};
+
+#[derive(Deserialize)]
+struct Reply<'a> {
+    #[serde(borrow)]
+    answers: Vec<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Choice {
+    Flag(bool),
+    Word(String),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum Answer {
+    Predicate { name: String, probability: f64 },
+    Choice { name: String, choice: Choice },
+    Refusal { name: String, #[serde(rename = "reason")] _reason: String },
+}
+
+// Only this projection can turn a wire answer into an ordered judgment.
+fn validate<'a>(body: &'a str, names: &[&str]) -> Option<Vec<(Score, &'a RawValue)>> {
+    let reply: Reply<'_> = object(body)?;
+    candidate::align(names.len(), reply.answers.into_iter().map(|token| {
+        let answer: Answer = object(token.get())?;
+        let name = match &answer {
+            Answer::Predicate { name, .. } | Answer::Choice { name, .. }
+            | Answer::Refusal { name, .. } => name,
+        };
+        let index = names.iter().position(|n| *n == name.as_str())?;
+        let score = match answer {
+            Answer::Predicate { probability, .. }
+                if index % 2 == 0 && (0.0..=1.0).contains(&probability) => {
+                    Score::Predicate(probability)
+                }
+            Answer::Choice { choice, .. } if index % 2 == 1 => Score::Flag(match choice {
+                Choice::Flag(flag) => flag,
+                Choice::Word(word) => word.parse::<bool>().ok()?,
+            }),
+            Answer::Refusal { .. } => Score::Refusal,
+            _ => return None,
+        };
+        Some((index, (score, token)))
+    }))
+}
+
+async fn ask(port: Port, names: &[&str]) -> Result<Document, End> {
+    if names.len() > 32 || names.iter().any(|n| n.len() > 128) { return Err(End::Limit); }
+    let mut seen = std::collections::HashSet::new();
+    if names.is_empty() || names.iter().any(|n| n.is_empty() || !seen.insert(*n)) {
+        return Err(End::Invalid);
+    }
+    fetch(port, json!({"questions": names}).to_string()).await
+}
+
+// Store byte spans into the immutable document, not copies or self-references.
+pub struct Audit {
+    scores: Result<Vec<Score>, End>,
+    original: Option<Document>,
+    spans: Vec<std::ops::Range<usize>>,
+}
+
+impl Audit {
+    fn token(&self, index: usize) -> Option<&str> {
+        let span = self.spans.get(index)?.clone();
+        self.original.as_ref()?.project(|body| body.get(span))
+    }
+
+    pub fn read<'a, T: Deserialize<'a>>(&'a self, index: usize) -> Option<T> {
+        serde_json::from_str(self.token(index)?).ok()
+    }
+}
+
+impl bench_port::Inspection for Audit {
+    fn result(&self) -> Result<&[Score], End> {
+        self.scores.as_deref().map_err(|error| *error)
+    }
+
+    fn document(&self) -> Option<&[u8]> {
+        self.original.as_ref().map(|doc| doc.project(str::as_bytes))
+    }
+
+    fn row(&self, index: usize) -> Option<&[u8]> {
+        self.token(index).map(str::as_bytes)
+    }
+}
+
+pub async fn audit(port: Port, names: &[&str], cap: usize) -> Audit {
+    let doc = match ask(port, names).await {
+        Ok(doc) => doc,
+        Err(error) => return Audit { scores: Err(error), original: None, spans: Vec::new() },
+    };
+    let body = doc.project(|s| s);
+    let retain = cap > 0 && body.len() <= cap;
+    let mut spans = Vec::new();
+    let scores = validate(body, names).ok_or(End::Invalid).map(|rows| {
+        rows.into_iter().map(|(score, raw)| {
+            if retain {
+                // Borrowed RawValue tokens are subslices of this very input.
+                let start = raw.get().as_ptr() as usize - body.as_ptr() as usize;
+                spans.push(start..start + raw.get().len());
+            }
+            score
+        }).collect()
+    });
+    Audit { scores, original: retain.then_some(doc), spans }
+}
+
+pub async fn judge(port: Port, names: &[&str]) -> Result<Vec<Score>, End> {
+    audit(port, names, 0).await.scores
+}

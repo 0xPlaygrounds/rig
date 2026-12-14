@@ -6,28 +6,25 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pickup {
-    branch: Office,
-    day: When,
+    #[serde(deserialize_with = "branch")]
+    branch: Branch,
+    #[serde(deserialize_with = "day")]
+    day: Day,
 }
 
-#[derive(Deserialize)]
-enum Office { East, West }
+fn branch<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Branch, D::Error> {
+    match String::deserialize(d)?.as_str() {
+        "East" => Ok(Branch::East),
+        "West" => Ok(Branch::West),
+        _ => Err(serde::de::Error::custom("invalid branch")),
+    }
+}
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum When { Today, Tomorrow }
-
-impl Pickup {
-    fn pair(self) -> (Branch, Day) {
-        let branch = match self.branch {
-            Office::East => Branch::East,
-            Office::West => Branch::West,
-        };
-        let day = match self.day {
-            When::Today => Day::Today,
-            When::Tomorrow => Day::Tomorrow,
-        };
-        (branch, day)
+fn day<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Day, D::Error> {
+    match String::deserialize(d)?.as_str() {
+        "today" => Ok(Day::Today),
+        "tomorrow" => Ok(Day::Tomorrow),
+        _ => Err(serde::de::Error::custom("invalid day")),
     }
 }
 
@@ -139,21 +136,61 @@ mod vendor {
 
 // The only I/O interpreter. Set stream to false to collect without displaying.
 pub async fn run(port: Port, prompt: &str, stream: bool) -> Report {
-    let limits = Limits { turns: 2, frames: 64, bytes_per_frame: 4096 };
-    let mut step = Chat::new(vendor::Regional, Local, prompt, limits).streaming(stream).start();
+    drive(port, prompt, stream, false).await
+}
+
+async fn drive(port: Port, prompt: &str, stream: bool, governed: bool) -> Report {
+    let start = || {
+        let limits = Limits { turns: 2, frames: 64, bytes_per_frame: 4096 };
+        Chat::new(vendor::Regional, Local, prompt, limits).streaming(stream).start()
+    };
+    // A fresh machine forgets every private draft. Only the first attempt
+    // before delivery or dispatch can be replaced this way.
+    let mut retry = governed;
+    let mut needs_approval = governed;
+    let mut step = start();
     let transcript = loop {
         step = match step {
             Step::Done(output) => break output,
             Step::Yield(action) => match action {
-                Action::Open(body, k) => k.send(port.open(body).await.is_ok()),
-                Action::Read(k) => k.send(port.pull().await.ok().flatten()),
-                Action::Deliver(delta, k) => k.send(port.show(&delta)),
-                Action::Invoke { id, input, reply } => reply.send(port.add(&id, input.x, input.y)),
+                Action::Open(body, k) => match port.open(body).await {
+                    Err(503) if retry => {
+                        retry = false;
+                        start()
+                    }
+                    outcome => k.send(outcome.is_ok()),
+                },
+                Action::Read(k) => match port.pull().await {
+                    Err(503) if retry => {
+                        retry = false;
+                        start()
+                    }
+                    outcome => k.send(outcome.ok().flatten()),
+                },
+                Action::Deliver(delta, k) => {
+                    retry = false;
+                    k.send(port.show(&delta))
+                }
+                Action::Invoke { id, input, reply } => {
+                    retry = false;
+                    let allowed = if needs_approval {
+                        needs_approval = false;
+                        let batch = std::iter::once((id.as_str(), &input)).chain(reply.following());
+                        governed::approve_all(&port, batch).await
+                    } else {
+                        true
+                    };
+                    if allowed {
+                        reply.send(port.add(&id, input.x, input.y))
+                    } else {
+                        reply.cancel()
+                    }
+                }
             },
         };
     };
     let (end, pick) = match transcript.finish {
-        Finish::Complete(p) => (End::Complete, p.map(Pickup::pair)),
+        Finish::Complete(p) => (End::Complete, p.map(|pickup| (pickup.branch, pickup.day))),
         Finish::Invalid => (End::Invalid, None),
         Finish::Limit => (End::Limit, None),
         Finish::Interrupted => (End::Interrupted, None),
@@ -165,4 +202,39 @@ pub async fn run(port: Port, prompt: &str, stream: bool) -> Report {
 
 pub async fn play(port: Port, prompt: &str) -> Report {
     run(port, prompt, true).await
+}
+
+// Shared connection adapter for document operations.
+pub mod documents {
+    use bench_port::{End, Port};
+    use candidate::{Exchange, Failure, Step, Transfer};
+    use serde::Deserialize;
+
+    pub async fn fetch(port: Port, body: String) -> Result<Box<str>, End> {
+        let mut step = Exchange::start(body, 8192);
+        loop {
+            step = match step {
+                Step::Yield(Transfer::Open(body, k)) => k.send(port.open(body).await.is_ok()),
+                Step::Yield(Transfer::Read(k)) => k.send(port.pull().await.ok().flatten()),
+                Step::Done(result) => return result.map_err(|error| match error {
+                    Failure::Interrupted => End::Interrupted,
+                    Failure::Limit => End::Limit,
+                }),
+            };
+        }
+    }
+
+    pub fn object<'a, T: Deserialize<'a>>(token: &'a str) -> Result<T, End> {
+        if !token.trim_start().starts_with('{') {
+            return Err(End::Invalid);
+        }
+        serde_json::from_str(token).map_err(|_| End::Invalid)
+    }
+
+    // Reject a present null instead of treating it as an absent field.
+    pub fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<T>, D::Error> {
+        T::deserialize(d).map(Some)
+    }
 }

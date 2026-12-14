@@ -45,19 +45,68 @@ pub async fn until<T, E, B>(
     Err(eof)
 }
 
+// A bounded request with exactly one demanded record, even on a live stream.
+pub async fn document<E>(
+    open: impl Future<Output = Result<(), E>>,
+    read: impl Future<Output = Result<Option<String>, E>>,
+    bytes: usize,
+    limit: E,
+    eof: E,
+) -> Result<String, E> {
+    open.await?;
+    let body = read.await?.ok_or(eof)?;
+    if body.len() > bytes {
+        return Err(limit);
+    }
+    Ok(body)
+}
+
+// Decode a named object, never a positional sequence. Fields can borrow tokens.
+pub fn json_object<'a, T: serde::Deserialize<'a>>(body: &'a str) -> Option<T> {
+    if !body.trim_start().starts_with('{') {
+        return None;
+    }
+    serde_json::from_str(body).ok()
+}
+
+// Scatter rows into request order only for a complete permutation.
+pub fn align<T>(count: usize, rows: impl IntoIterator<Item = Option<(usize, T)>>) -> Option<Vec<T>> {
+    let mut slots: Vec<_> = (0..count).map(|_| None).collect();
+    for row in rows {
+        let (index, value) = row?;
+        if slots.get_mut(index)?.replace(value).is_some() {
+            return None;
+        }
+    }
+    slots.into_iter().collect()
+}
+
 // Feedback: a continuation is data. Only admitted edges can perform effects.
 pub async fn feedback<I, C, B, E>(
+    input: I,
+    budget: usize,
+    limit: E,
+    node: impl AsyncFnMut(I) -> Result<ControlFlow<B, C>, E>,
+    mut edge: impl FnMut(C) -> Result<I, E>,
+) -> Result<B, E> {
+    feedback_async(input, budget, limit, node, |next| std::future::ready(edge(next))).await
+}
+
+pub async fn feedback_async<I, C, B, E, Fut>(
     mut input: I,
     budget: usize,
     limit: E,
     mut node: impl AsyncFnMut(I) -> Result<ControlFlow<B, C>, E>,
-    mut edge: impl FnMut(C) -> Result<I, E>,
-) -> Result<B, E> {
+    mut edge: impl FnMut(C) -> Fut,
+) -> Result<B, E>
+where
+    Fut: Future<Output = Result<I, E>>,
+{
     for remaining in (0..budget).rev() {
         match node(input).await? {
             ControlFlow::Break(output) => return Ok(output),
             ControlFlow::Continue(_) if remaining == 0 => return Err(limit),
-            ControlFlow::Continue(next) => input = edge(next)?,
+            ControlFlow::Continue(next) => input = edge(next).await?,
         }
     }
     Err(limit)
@@ -153,6 +202,10 @@ pub struct Tool<F> {
 pub struct Prepared<A, F>(Vec<(String, A)>, F);
 
 impl<A, F> Prepared<A, F> {
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &A)> {
+        self.0.iter().map(|(id, args)| (id.as_str(), args))
+    }
+
     pub fn execute<R>(self) -> Vec<(String, R)>
     where
         F: FnMut(&str, A) -> R,

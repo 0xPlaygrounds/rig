@@ -1,0 +1,190 @@
+use bench_port::{Branch, Day, End, Port, Report};
+use candidate::{Chat, Connection, Limits, Stop};
+use serde::{Deserialize, Deserializer, de::{MapAccess, Visitor, value::MapAccessDeserializer}};
+use std::{fmt, marker::PhantomData};
+
+// Require an object without losing duplicate keys or accepting positional structs.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        struct Fields<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+
+        decoder.deserialize_map(Fields(PhantomData))
+    }
+}
+
+// Provider definition, independent of the transport and of the local tool implementation.
+mod vendor {
+    use super::Object;
+    use candidate::{Event, Invalid, Model, Receipt};
+    use serde::{Deserialize, Deserializer, de::{Error, IgnoredAny, IntoDeserializer, MapAccess, Visitor}};
+    use serde_json::json;
+    use std::fmt;
+
+    pub struct Concierge;
+
+    // Typed structured output. The wire spelling is part of the schema.
+    #[derive(Deserialize)]
+    pub enum Location { East, West }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum When { Today, Tomorrow }
+
+    // Unit variants must be strings, not externally tagged objects.
+    fn spelling<'de, D: Deserializer<'de>, T: Deserialize<'de>>(decoder: D) -> Result<T, D::Error> {
+        T::deserialize(String::deserialize(decoder)?.into_deserializer())
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Pickup {
+        #[serde(deserialize_with = "spelling")]
+        pub branch: Location,
+        #[serde(deserialize_with = "spelling")]
+        pub day: When,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Fragment {
+        id: String,
+        name: String,
+        args: String,
+    }
+
+    // Visit keys in wire order so duplicate event keys cannot be silently collapsed.
+    struct Frame;
+
+    impl<'de> Visitor<'de> for Frame {
+        type Value = Event<Pickup>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("one concierge event")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut event = None;
+            while let Some(key) = map.next_key::<String>()? {
+                let value = match key.as_str() {
+                    "say" => Event::Text(map.next_value()?),
+                    "usage" => Event::Usage(map.next_value()?),
+                    "pick" => Event::Output(map.next_value::<Object<Pickup>>()?.0),
+                    "refuse" => Event::Refuse(map.next_value()?),
+                    "call" => {
+                        let Object(Fragment { id, name, args }) = map.next_value()?;
+                        Event::Call { id, name, fragment: args }
+                    }
+                    "end" => {
+                        if !map.next_value::<bool>()? {
+                            return Err(A::Error::custom("expected end: true"));
+                        }
+                        Event::Done
+                    }
+                    "native" => {
+                        map.next_value::<IgnoredAny>()?;
+                        Event::Ignore
+                    }
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                        continue;
+                    }
+                };
+                if event.replace(value).is_some() {
+                    return Err(A::Error::custom("multiple events"));
+                }
+            }
+            event.ok_or_else(|| A::Error::custom("missing event"))
+        }
+    }
+
+    impl Model for Concierge {
+        type Output = Pickup;
+        type Reply = i64;
+
+        fn request(&self, prompt: &str, replies: &[Receipt<i64>]) -> String {
+            let results: Vec<_> = replies.iter()
+                .map(|r| json!({"id": r.id, "sum": r.value}))
+                .collect();
+            json!({"ask": prompt, "results": results}).to_string()
+        }
+
+        fn decode(&self, line: &str) -> Result<Event<Pickup>, Invalid> {
+            let mut decoder = serde_json::Deserializer::from_str(line);
+            let event = (&mut decoder).deserialize_map(Frame).map_err(|_| Invalid)?;
+            decoder.end().map_err(|_| Invalid)?;
+            Ok(event)
+        }
+    }
+}
+
+struct Channel(Port);
+
+impl Connection for Channel {
+    type Error = u16;
+
+    async fn start(&mut self, request: String) -> Result<(), u16> {
+        self.0.open(request).await
+    }
+
+    async fn next(&mut self) -> Result<Option<String>, u16> {
+        self.0.pull().await
+    }
+}
+
+// Client policy and typed local tool registration.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Add {
+    x: i64,
+    y: i64,
+}
+
+impl Add {
+    fn valid(&self) -> bool {
+        let range = -1_000_000..=1_000_000;
+        range.contains(&self.x) && range.contains(&self.y)
+    }
+}
+
+pub async fn play(port: Port, prompt: &str) -> Report {
+    let limits = Limits { turns: 2, lines: 64, bytes_per_line: 4096 };
+    let mut chat = Chat::new(vendor::Concierge, Channel(port.clone()), limits);
+    chat.tool("add", |args: &Object<Add>| args.0.valid(), |id, Object(args)| {
+        port.add(id, args.x, args.y)
+    });
+    let answer = chat.stream(prompt, |delta| port.show(delta)).await;
+    let (end, pick) = match answer.outcome {
+        Ok(output) => (End::Complete, output),
+        Err(Stop::Refused(_)) => (End::Refused, None),
+        Err(Stop::Invalid) => (End::Invalid, None),
+        Err(Stop::Eof | Stop::Transport(_)) => (End::Interrupted, None),
+        Err(Stop::Cancelled) => (End::Cancelled, None),
+        Err(Stop::Limit) => (End::Limit, None),
+    };
+    let pick = pick.map(|p| {
+        let branch = match p.branch {
+            vendor::Location::East => Branch::East,
+            vendor::Location::West => Branch::West,
+        };
+        let day = match p.day {
+            vendor::When::Today => Day::Today,
+            vendor::When::Tomorrow => Day::Tomorrow,
+        };
+        (branch, day)
+    });
+    Report { text: answer.text, pick, total: answer.usage, end }
+}

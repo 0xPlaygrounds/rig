@@ -42,12 +42,33 @@ impl Limits {
     /// may perform tool effects. Unrepresentable usage totals are unavailable.
     pub async fn run<P, K: Eq, A, R, E, Open, Read>(
         &self,
+        open: impl FnMut(Vec<(String, R)>) -> Open,
+        read: impl FnMut() -> Read,
+        decode: impl FnMut(&str) -> Option<Event<P, K>>,
+        observe: impl FnMut(&str) -> bool,
+        prepare: impl Fn(K, &str) -> Option<A>,
+        execute: impl FnMut(&str, A) -> R,
+    ) -> Conversation<P>
+    where
+        Open: Future<Output = Result<(), E>>,
+        Read: Future<Output = Result<Option<String>, E>>,
+    {
+        self.run_with(open, read, decode, observe, prepare, execute, |_| false, async |_| true).await
+    }
+
+    /// As `run`, with one optional retry of the initial, still private request
+    /// and an asynchronous veto over each fully prepared batch. Decoding must
+    /// be stateless across attempts. Dropping the driver drops pending approval.
+    pub async fn run_with<P, K: Eq, A, R, E, Open, Read>(
+        &self,
         mut open: impl FnMut(Vec<(String, R)>) -> Open,
         mut read: impl FnMut() -> Read,
         mut decode: impl FnMut(&str) -> Option<Event<P, K>>,
         mut observe: impl FnMut(&str) -> bool,
         prepare: impl Fn(K, &str) -> Option<A>,
         mut execute: impl FnMut(&str, A) -> R,
+        retry: impl Fn(&E) -> bool,
+        mut approve: impl AsyncFnMut(&[(String, A)]) -> bool,
     ) -> Conversation<P>
     where
         Open: Future<Output = Result<(), E>>,
@@ -57,6 +78,7 @@ impl Limits {
         let mut usage = None;
         let mut replies = Vec::new();
         let mut remaining = self.turns;
+        let mut retry_available = true;
         let finish = 'session: loop {
             if remaining == 0 {
                 break Finish::Limit;
@@ -64,7 +86,12 @@ impl Limits {
             remaining -= 1;
             let prior = if remaining == self.turns - 1 { Some(0_u64) } else { usage };
             usage = None;
-            if open(replies).await.is_err() {
+            if let Err(error) = open(std::mem::take(&mut replies)).await {
+                if retry_available && retry(&error) {
+                    retry_available = false;
+                    remaining += 1;
+                    continue;
+                }
                 break Finish::Interrupted;
             }
 
@@ -73,8 +100,14 @@ impl Limits {
             let mut selection = None;
             let mut frames = 0;
             loop {
-                let Ok(Some(line)) = read().await else {
-                    break 'session Finish::Interrupted;
+                let line = match read().await {
+                    Ok(Some(line)) => line,
+                    Err(error) if retry_available && retry(&error) => {
+                        retry_available = false;
+                        remaining += 1;
+                        continue 'session;
+                    }
+                    _ => break 'session Finish::Interrupted,
                 };
                 if frames == self.frames_per_turn || line.len() > self.frame_bytes {
                     break 'session Finish::Limit;
@@ -83,6 +116,7 @@ impl Limits {
                 match decode(&line) {
                     None => break 'session Finish::Invalid,
                     Some(Event::Text(delta)) => {
+                        retry_available = false;
                         text.push_str(&delta);
                         if !observe(&delta) {
                             break 'session Finish::Cancelled;
@@ -130,6 +164,10 @@ impl Limits {
                 };
                 ready.push((id, call));
             }
+            retry_available = false;
+            if !approve(&ready).await {
+                break Finish::Cancelled;
+            }
             replies = ready.into_iter().map(|(id, call)| {
                 let result = execute(&id, call);
                 (id, result)
@@ -137,4 +175,49 @@ impl Limits {
         };
         Conversation { text, usage, finish }
     }
+}
+
+// Single-document transports have no turn or completion protocol.
+pub enum DocumentError {
+    Interrupted,
+    Limit,
+}
+
+/// Open and pull once. The transport must bound allocation before delivery.
+pub async fn document<E, Read: Future<Output = Result<Option<String>, E>>>(
+    open: impl Future<Output = Result<(), E>>,
+    read: impl FnOnce() -> Read,
+    max_bytes: usize,
+) -> Result<String, DocumentError> {
+    open.await.map_err(|_| DocumentError::Interrupted)?;
+    let Some(data) = read().await.map_err(|_| DocumentError::Interrupted)? else {
+        return Err(DocumentError::Interrupted);
+    };
+    if data.len() > max_bytes {
+        return Err(DocumentError::Limit);
+    }
+    Ok(data)
+}
+
+/// Decode a JSON object without accepting positional arrays for struct fields.
+pub fn object<'a, T: serde::Deserialize<'a>>(raw: &'a str) -> Option<T> {
+    if !raw.trim_start().starts_with('{') {
+        return None;
+    }
+    serde_json::from_str(raw).ok()
+}
+
+/// Require one validated result per request position, independent of wire order.
+pub fn align<T>(
+    count: usize,
+    rows: impl IntoIterator<Item = Option<(usize, T)>>,
+) -> Option<Vec<T>> {
+    let mut ordered: Vec<_> = (0..count).map(|_| None).collect();
+    for row in rows {
+        let (index, value) = row?;
+        if ordered.get_mut(index)?.replace(value).is_some() {
+            return None;
+        }
+    }
+    ordered.into_iter().collect()
 }

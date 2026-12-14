@@ -132,9 +132,18 @@ impl Tools for Local {
 
 // Collection uses the same read models whether or not a display is attached.
 pub async fn concierge(port: Port, prompt: &str, display: impl FnMut(&str) -> bool) -> Report {
-    let journal = candidate::chat(
+    run(port, prompt, display, candidate::Direct).await
+}
+
+async fn run(
+    port: Port,
+    prompt: &str,
+    display: impl FnMut(&str) -> bool,
+    policy: impl candidate::Policy<u16, Addition>,
+) -> Report {
+    let journal = candidate::chat_with(
         regional::Connection(port.clone()), Local(port), prompt,
-        Limits { turns: 2, frames: 64, bytes: 4096 }, display,
+        Limits { turns: 2, frames: 64, bytes: 4096 }, display, policy,
     ).await;
     let (status, pick) = journal.project(candidate::outcome).unwrap_or((Outcome::Interrupted, None));
     let end = match status {
@@ -155,4 +164,37 @@ pub async fn concierge(port: Port, prompt: &str, display: impl FnMut(&str) -> bo
 
 pub async fn play(port: Port, prompt: &str) -> Report {
     concierge(port.clone(), prompt, |delta| port.show(delta)).await
+}
+
+// Public regional single-response client. No chat model or tool registration needed.
+pub mod wire {
+    use bench_port::{End, Port};
+    use candidate::{Document, Outcome, Transport};
+    use serde::Deserialize;
+
+    struct Connection(Port);
+
+    impl Transport for Connection {
+        type Error = u16;
+
+        async fn open(&mut self, request: String) -> Result<(), u16> {
+            self.0.open(request).await
+        }
+
+        async fn pull(&mut self) -> Result<Option<String>, u16> {
+            self.0.pull().await
+        }
+    }
+
+    pub async fn fetch(port: Port, request: String) -> Result<Document, End> {
+        candidate::request(Connection(port), request, 8192).await.map_err(|error| match error {
+            Outcome::Limit => End::Limit,
+            _ => End::Interrupted,
+        })
+    }
+
+    pub fn object<'a, T: Deserialize<'a>>(source: &'a str) -> Option<T> {
+        if !source.trim_start().starts_with('{') { return None; }
+        serde_json::from_str(source).ok()
+    }
 }

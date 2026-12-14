@@ -10,20 +10,30 @@ pub enum End { Complete, Refused, Invalid, Interrupted, Cancelled, Limit }
 #[derive(Debug,Clone)]
 pub struct Report { pub text:String, pub pick:Option<(Branch,Day)>, pub total:Option<u64>, pub end:End }
 #[derive(Debug,Clone,PartialEq)]
-pub enum Event { Open(String), Pull, Show(String), Find(String,String), Add(String,i64,i64) }
+pub enum Event { Open(String), Pull, Show(String), Find(String,String), Add(String,i64,i64), Approval(String,i64,i64) }
+#[derive(Debug,Clone,Copy,PartialEq)]
+pub enum Score { Predicate(f64), Flag(bool), Refusal }
+pub trait Inspection {
+    fn result(&self) -> Result<&[Score],End>;
+    fn document(&self) -> Option<&[u8]>;
+    fn row(&self, index:usize) -> Option<&[u8]>;
+}
 struct State {
     turns: VecDeque<VecDeque<Result<String,u16>>>,
     active: Option<VecDeque<Result<String,u16>>>,
     log:Vec<Event>, first:Option<Instant>, shows:usize, cancel:usize, suspend:bool,
+    approval:Option<(&'static str,bool)>, rejection:Option<u16>,
 }
 #[derive(Clone)]
 pub struct Port(Arc<Mutex<State>>);
 pub struct Audit(Arc<Mutex<State>>);
 pub fn script(turns:Vec<Vec<Result<String,u16>>>, cancel:usize, suspend:bool)->(Port,Audit) {
-    let state=Arc::new(Mutex::new(State{turns:turns.into_iter().map(Into::into).collect(),active:None,log:vec![],first:None,shows:0,cancel,suspend}));
+    let state=Arc::new(Mutex::new(State{turns:turns.into_iter().map(Into::into).collect(),active:None,log:vec![],first:None,shows:0,cancel,suspend,approval:None,rejection:None}));
     (Port(state.clone()),Audit(state))
 }
 impl Audit {
+    pub fn reject_open(&self,status:u16){self.0.lock().unwrap().rejection=Some(status);}
+    pub fn block(&self,id:&'static str,hold:bool){self.0.lock().unwrap().approval=Some((id,hold));}
     pub fn first(&self)->Option<Instant>{self.0.lock().unwrap().first}
     pub fn events(&self)->Vec<Event>{self.0.lock().unwrap().log.clone()}
     pub fn released(&self)->bool{Arc::strong_count(&self.0)==1}
@@ -37,6 +47,7 @@ impl Port {
         self.wait().await;
         let mut s=self.0.lock().unwrap();
         s.log.push(Event::Open(request));
+        if let Some(status)=s.rejection.take(){return Err(status);}
         s.active=s.turns.pop_front();
         s.active.as_ref().map(|_|()).ok_or(503)
     }
@@ -57,6 +68,15 @@ impl Port {
     pub fn find(&self,id:&str,title:&str)->String {
         self.0.lock().unwrap().log.push(Event::Find(id.into(),title.into()));
         if title.starts_with('N') { "East".into() } else { "West".into() }
+    }
+    pub async fn approve(&self,id:&str,x:i64,y:i64)->bool {
+        let block={let mut s=self.0.lock().unwrap();s.log.push(Event::Approval(id.into(),x,y));s.approval};
+        self.wait().await;
+        if let Some((target,hold))=block && target==id {
+            if hold {return std::future::pending().await;}
+            return false;
+        }
+        true
     }
     pub fn add(&self,id:&str,x:i64,y:i64)->i64 {
         self.0.lock().unwrap().log.push(Event::Add(id.into(),x,y));

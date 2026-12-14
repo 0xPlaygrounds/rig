@@ -1,22 +1,38 @@
 use bench_port::{Branch, Day, End, Port, Report};
 use candidate::{Limits, Observation, Stop, Tools};
-use serde::{Deserialize, de::DeserializeOwned};
+use candidate::object;
+use serde::Deserialize;
 
-fn object<T: DeserializeOwned>(s: &str) -> Result<T, Stop> {
-    if !s.trim_start().starts_with('{') {
-        return Err(Stop::Invalid);
+pub struct Wire(pub Port);
+
+impl candidate::Connection for Wire {
+    async fn send(&self, request: String) -> Result<(), u16> {
+        self.0.open(request).await
     }
-    serde_json::from_str(s).map_err(|_| Stop::Invalid)
+
+    async fn receive(&self) -> Result<Option<String>, u16> {
+        self.0.pull().await
+    }
+}
+
+pub fn failure(stop: Stop) -> End {
+    match stop {
+        Stop::Refused => End::Refused,
+        Stop::Invalid => End::Invalid,
+        Stop::Interrupted => End::Interrupted,
+        Stop::Cancelled => End::Cancelled,
+        Stop::Limit => End::Limit,
+    }
 }
 
 // Custom provider. No tool execution or conversation policy lives here.
 mod regional {
-    use super::{Branch, Day, Observation, Port, Stop, object};
-    use candidate::{Provider, Receipt};
+    use super::{Branch, Day, Observation, Stop, Wire, object};
+    use candidate::{Connection as _, Provider, Receipt};
     use serde::{Deserialize, Deserializer};
     use serde_json::{json, value::RawValue};
 
-    pub struct Connection(pub Port);
+    pub struct Connection<F>(pub Wire, pub F);
 
     // A present null is still a field. In particular native:null counts as an event.
     #[derive(Default)]
@@ -70,7 +86,7 @@ mod regional {
         }
     }
 
-    impl Provider<i64> for Connection {
+    impl<F: Fn(u16) -> Stop> Provider<i64> for Connection<F> {
         type Pick = (Branch, Day);
 
         async fn open(&self, prompt: &str, results: &[Receipt<i64>]) -> Result<(), Stop> {
@@ -78,11 +94,11 @@ mod regional {
                 json!({"id": r.id, "sum": r.output})
             }).collect();
             let request = json!({"ask": prompt, "results": sums});
-            self.0.open(request.to_string()).await.map_err(|_| Stop::Interrupted)
+            self.0.send(request.to_string()).await.map_err(&self.1)
         }
 
         async fn next(&self) -> Result<Option<String>, Stop> {
-            self.0.pull().await.map_err(|_| Stop::Interrupted)
+            self.0.receive().await.map_err(&self.1)
         }
 
         fn decode(&self, line: &str) -> Result<Observation<Self::Pick>, Stop> {
@@ -152,24 +168,32 @@ impl Tools for Desk<'_> {
 
 // Display incrementally and still collect the entire conversation.
 pub async fn play(port: bench_port::Port, prompt: &str) -> bench_port::Report {
-    let vendor = regional::Connection(port.clone());
-    let tools = Desk(&port);
+    report(attempt(&port, prompt, |_| Stop::Interrupted, async |_, _| true).await)
+}
+
+async fn attempt(
+    port: &Port,
+    prompt: &str,
+    on_error: impl Fn(u16) -> Stop,
+    approve: impl AsyncFnMut(&str, &Add) -> bool,
+) -> candidate::Journal<(Branch, Day)> {
+    let vendor = regional::Connection(Wire(port.clone()), on_error);
+    let tools = Desk(port);
     let limits = Limits { turns: 2, frames: 64, bytes_per_frame: 4096 };
-    let journal = limits.observe(&vendor, prompt, &tools, |event| match event {
+    limits.authorize(&vendor, prompt, &tools, |event| match event {
         Observation::Text(s) => port.show(s),
         _ => true,
-    }).await;
+    }, approve).await
+}
+
+fn report(journal: candidate::Journal<(Branch, Day)>) -> Report {
     Report {
         text: journal.text(),
         pick: journal.pick().copied(),
         total: journal.usage(),
         end: match journal.status() {
             Ok(()) => End::Complete,
-            Err(Stop::Refused) => End::Refused,
-            Err(Stop::Invalid) => End::Invalid,
-            Err(Stop::Interrupted) => End::Interrupted,
-            Err(Stop::Cancelled) => End::Cancelled,
-            Err(Stop::Limit) => End::Limit,
+            Err(stop) => failure(stop),
         },
     }
 }

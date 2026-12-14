@@ -1,0 +1,143 @@
+use crate::documents::{fetch, object, present};
+use bench_port::{End, Inspection, Port, Score};
+use serde::Deserialize;
+use std::ops::Range;
+use serde_json::{json, value::RawValue};
+
+#[derive(Deserialize)]
+struct Document<'a> {
+    #[serde(borrow)]
+    answers: Vec<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Choice {
+    Flag(bool),
+    Word(String),
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default, deserialize_with = "present")]
+    probability: Option<f64>,
+    #[serde(default, deserialize_with = "present")]
+    choice: Option<Choice>,
+    #[serde(default, deserialize_with = "present")]
+    reason: Option<String>,
+}
+
+impl Answer {
+    fn score(self, index: usize) -> Result<Score, End> {
+        match (self.kind.as_str(), self.probability, self.choice, self.reason) {
+            ("predicate", Some(p), None, None) if index % 2 == 0 && (0.0..=1.0).contains(&p) => {
+                Ok(Score::Predicate(p))
+            }
+            ("choice", None, Some(choice), None) if index % 2 == 1 => {
+                let flag = match choice {
+                    Choice::Flag(value) => value,
+                    Choice::Word(word) => word.parse::<bool>().map_err(|_| End::Invalid)?,
+                };
+                Ok(Score::Flag(flag))
+            }
+            ("refusal", None, None, Some(_)) => Ok(Score::Refusal),
+            _ => Err(End::Invalid),
+        }
+    }
+}
+
+fn validate(
+    body: &str,
+    names: &[&str],
+    mut evidence: Option<&mut Evidence>,
+) -> Result<Vec<Score>, End> {
+    let doc: Document<'_> = object(body)?;
+    let mut slots = vec![None; names.len()];
+    for raw in doc.answers {
+        let answer: Answer = object(raw.get())?;
+        let index = names.iter().position(|&name| name == answer.name).ok_or(End::Invalid)?;
+        let slot = slots.get_mut(index).ok_or(End::Invalid)?;
+        if let Some(record) = evidence.as_deref_mut() {
+            // Borrowed RawValues are slices of this exact document.
+            let token = raw.get();
+            let start = token.as_ptr() as usize - body.as_ptr() as usize;
+            let range = record.rows.get_mut(index).ok_or(End::Invalid)?;
+            *range = start..start + token.len();
+        }
+        if slot.replace(answer.score(index)?).is_some() {
+            return Err(End::Invalid);
+        }
+    }
+    slots.into_iter().map(|slot| slot.ok_or(End::Invalid)).collect()
+}
+
+async fn request(port: Port, names: &[&str]) -> Result<Box<str>, End> {
+    if names.len() > 32 || names.iter().any(|s| s.len() > 128) {
+        return Err(End::Limit);
+    }
+    if names.is_empty() {
+        return Err(End::Invalid);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for &name in names {
+        if name.is_empty() || !seen.insert(name) {
+            return Err(End::Invalid);
+        }
+    }
+    fetch(port, json!({"questions": names}).to_string()).await
+}
+
+pub async fn judge(port: Port, names: &[&str]) -> Result<Vec<Score>, End> {
+    let body = request(port, names).await?;
+    validate(&body, names, None)
+}
+
+struct Evidence {
+    rows: Box<[Range<usize>]>,
+}
+
+pub struct Audit {
+    result: Result<Vec<Score>, End>,
+    document: Option<Box<str>>,
+    evidence: Option<Evidence>,
+}
+
+impl Inspection for Audit {
+    fn result(&self) -> Result<&[Score], End> {
+        self.result.as_deref().map_err(|error| *error)
+    }
+
+    fn document(&self) -> Option<&[u8]> {
+        Some(self.document.as_ref()?.as_bytes())
+    }
+
+    fn row(&self, index: usize) -> Option<&[u8]> {
+        let range = self.evidence.as_ref()?.rows.get(index)?;
+        self.document()?.get(range.clone())
+    }
+}
+
+impl Audit {
+    pub fn project<'a, T: Deserialize<'a>>(&'a self, index: usize) -> Option<serde_json::Result<T>> {
+        Some(serde_json::from_slice(self.row(index)?))
+    }
+}
+
+pub async fn audit(port: Port, names: &[&str], cap: usize) -> Audit {
+    let body = match request(port, names).await {
+        Ok(body) => body,
+        Err(error) => return Audit { result: Err(error), document: None, evidence: None },
+    };
+    let retain = cap > 0 && body.len() <= cap;
+    let mut evidence = retain.then(|| Evidence {
+        rows: vec![0..0; names.len()].into_boxed_slice(),
+    });
+    let result = validate(&body, names, evidence.as_mut());
+    if result.is_err() {
+        evidence = None;
+    }
+    Audit { result, document: retain.then_some(body), evidence }
+}

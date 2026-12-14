@@ -1,0 +1,50 @@
+use bench_port::{End, Port};
+use candidate::{DocumentError, align, document, object};
+use serde::{Deserialize, Deserializer};
+use serde_json::{json, value::RawValue};
+
+#[derive(Deserialize)]
+struct Batch<'a> {
+    #[serde(borrow)]
+    rows: Vec<&'a RawValue>,
+}
+
+// Only an absent key may produce None, not an explicit null.
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(de: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(de).map(Some)
+}
+
+#[derive(Deserialize)]
+struct Row {
+    index: usize,
+    #[serde(default, deserialize_with = "present")]
+    vector: Option<[f32; 2]>,
+    #[serde(default, deserialize_with = "present")]
+    missing: Option<bool>,
+}
+
+fn decode(raw: &RawValue) -> Option<(usize, Option<[f32; 2]>)> {
+    let row: Row = object(raw.get())?;
+    let vector = match (row.vector, row.missing) {
+        (Some(v), None) if v.iter().all(|n| n.is_finite()) => Some(v),
+        (None, Some(true)) => None,
+        _ => return None,
+    };
+    Some((row.index, vector))
+}
+
+pub async fn embed(port: Port, texts: &[&str]) -> Result<Vec<Option<[f32; 2]>>, End> {
+    if texts.is_empty() {
+        return Err(End::Invalid);
+    }
+    if texts.len() > 32 || texts.iter().any(|s| s.len() > 512) {
+        return Err(End::Limit);
+    }
+    let request = json!({"embed": texts}).to_string();
+    let raw = document(port.open(request), || port.pull(), 8192).await.map_err(|e| match e {
+        DocumentError::Interrupted => End::Interrupted,
+        DocumentError::Limit => End::Limit,
+    })?;
+    let batch: Batch<'_> = object(&raw).ok_or(End::Invalid)?;
+    align(texts.len(), batch.rows.into_iter().map(decode)).ok_or(End::Invalid)
+}

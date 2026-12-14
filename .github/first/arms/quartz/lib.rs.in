@@ -102,10 +102,19 @@ impl Limits {
     // Streaming and cancellation. The observer borrows each accepted event once.
     pub async fn observe<T: Tools, V: Provider<T::Output>>(
         &self, vendor: &V, prompt: &str, tools: &T,
+        accept: impl FnMut(&Observation<V::Pick>) -> bool,
+    ) -> Journal<V::Pick> {
+        self.authorize(vendor, prompt, tools, accept, async |_, _| true).await
+    }
+
+    // Approval borrows a prepared job. Dropping this future abandons the batch.
+    pub async fn authorize<T: Tools, V: Provider<T::Output>>(
+        &self, vendor: &V, prompt: &str, tools: &T,
         mut accept: impl FnMut(&Observation<V::Pick>) -> bool,
+        mut approve: impl AsyncFnMut(&str, &T::Job) -> bool,
     ) -> Journal<V::Pick> {
         let mut turns = Vec::new();
-        let status = self.drive(vendor, prompt, tools, &mut turns, &mut accept).await;
+        let status = self.drive(vendor, prompt, tools, &mut turns, &mut accept, &mut approve).await;
         Journal { turns, status }
     }
 
@@ -113,6 +122,7 @@ impl Limits {
         &self, vendor: &V, prompt: &str, tools: &T,
         turns: &mut Vec<Vec<Observation<V::Pick>>>,
         accept: &mut impl FnMut(&Observation<V::Pick>) -> bool,
+        approve: &mut impl AsyncFnMut(&str, &T::Job) -> bool,
     ) -> Result<(), Stop> {
         let mut results = Vec::new();
         for number in 1..=self.turns {
@@ -166,6 +176,11 @@ impl Limits {
                 let job = tools.prepare(call.name, &call.args)?;
                 Ok((call.id, job))
             }).collect::<Result<Vec<_>, Stop>>()?;
+            for (id, job) in &jobs {
+                if !approve(id, job).await {
+                    return Err(Stop::Cancelled);
+                }
+            }
             results = jobs.into_iter().map(|(id, job)| Receipt {
                 id: id.to_owned(),
                 output: tools.execute(id, job),
@@ -202,4 +217,45 @@ fn assemble<P>(turn: &[Observation<P>]) -> Result<Vec<Call<'_>>, Stop> {
         return Err(Stop::Invalid);
     }
     Ok(calls)
+}
+
+// Non-streaming operations share transport and bounds, not chat events.
+pub trait Connection {
+    fn send(&self, request: String) -> impl Future<Output = Result<(), u16>>;
+    fn receive(&self) -> impl Future<Output = Result<Option<String>, u16>>;
+}
+
+pub async fn document(
+    connection: &impl Connection, request: String, cap: usize,
+) -> Result<String, Stop> {
+    connection.send(request).await.map_err(|_| Stop::Interrupted)?;
+    let reply = connection.receive().await.map_err(|_| Stop::Interrupted)?
+        .ok_or(Stop::Interrupted)?;
+    if reply.len() > cap {
+        return Err(Stop::Limit);
+    }
+    Ok(reply)
+}
+
+// Serde structs may accept positional arrays. Require the object form on the wire.
+pub fn object<'a, T: serde::Deserialize<'a>>(s: &'a str) -> Result<T, Stop> {
+    if !s.trim_start().starts_with('{') {
+        return Err(Stop::Invalid);
+    }
+    serde_json::from_str(s).map_err(|_| Stop::Invalid)
+}
+
+// Each input slot must be accounted for exactly once, even for optional results.
+pub fn align<T>(
+    count: usize, rows: impl IntoIterator<Item = Result<(usize, T), Stop>>,
+) -> Result<Vec<T>, Stop> {
+    let mut slots: Vec<Option<T>> = (0..count).map(|_| None).collect();
+    for row in rows {
+        let (index, value) = row?;
+        let slot = slots.get_mut(index).ok_or(Stop::Invalid)?;
+        if slot.replace(value).is_some() {
+            return Err(Stop::Invalid);
+        }
+    }
+    slots.into_iter().map(|slot| slot.ok_or(Stop::Invalid)).collect()
 }

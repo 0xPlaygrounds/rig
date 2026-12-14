@@ -1,0 +1,17 @@
+use bench_port::{Port, Report};
+
+pub async fn play(port: Port, prompt: &str) -> Report {
+    super::play_with(
+        &port,
+        prompt,
+        |status| *status == 503,
+        async |batch: &[(String, super::Add)]| {
+            for (id, add) in batch {
+                if !port.approve(id, add.x, add.y).await {
+                    return false;
+                }
+            }
+            true
+        },
+    ).await
+}

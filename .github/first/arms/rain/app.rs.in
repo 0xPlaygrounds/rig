@@ -9,7 +9,25 @@ mod vendor {
     use serde::{Deserializer, de::DeserializeOwned};
     use serde_json::{json, value::RawValue};
 
-    pub struct Regional(pub Port);
+    pub struct Regional {
+        port: Port,
+        unavailable: std::cell::Cell<bool>,
+    }
+
+    impl Regional {
+        pub fn new(port: Port) -> Self {
+            Self { port, unavailable: std::cell::Cell::new(false) }
+        }
+
+        pub fn unavailable(&self) -> bool {
+            self.unavailable.get()
+        }
+
+        fn failure(&self, status: u16) -> Stop {
+            self.unavailable.set(status == 503);
+            Stop::Interrupted
+        }
+    }
 
     fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<&'de RawValue>, D::Error> {
         <&RawValue>::deserialize(d).map(Some)
@@ -54,11 +72,12 @@ mod vendor {
             let results: Vec<_> = replies.into_iter()
                 .map(|r| json!({"id": r.id, "sum": r.value})).collect();
             let request = json!({"ask": prompt, "results": results});
-            self.0.open(request.to_string()).await.map_err(|_| Stop::Interrupted)
+            self.unavailable.set(false);
+            self.port.open(request.to_string()).await.map_err(|status| self.failure(status))
         }
 
         async fn pull(&self) -> Result<Option<String>, Stop> {
-            self.0.pull().await.map_err(|_| Stop::Interrupted)
+            self.port.pull().await.map_err(|status| self.failure(status))
         }
 
         fn decode(&self, line: &str, draft: &mut Draft<Self::Pick>) -> Result<bool, Stop> {
@@ -131,7 +150,7 @@ impl Tool for Addition {
 // Register one tool and compose a two-attempt program. Admission checks the
 // worst case across all attempts, not just the next response.
 pub async fn play(port: Port, prompt: &str) -> Report {
-    let provider = vendor::Regional(port.clone());
+    let provider = vendor::Regional::new(port.clone());
     let add = Addition(port.clone());
     let frames = Frames { count: 64, bytes: 4096 };
     let mut log = Transcript::default();
@@ -152,6 +171,10 @@ pub async fn play(port: Port, prompt: &str) -> Report {
             _ => Err(Stop::Limit),
         }
     };
+    report(log, result)
+}
+
+fn report(log: Transcript, result: Result<Option<(Branch, Day)>, Stop>) -> Report {
     let (end, pick) = match result {
         Ok(value) => (End::Complete, value),
         Err(Stop::Invalid) => (End::Invalid, None),
@@ -161,4 +184,24 @@ pub async fn play(port: Port, prompt: &str) -> Report {
         Err(Stop::Limit) => (End::Limit, None),
     };
     Report { text: log.text, total: log.total, pick, end }
+}
+
+// Single-document vendor protocol, independent of the conversational provider.
+pub async fn document(port: Port, request: String) -> Result<String, End> {
+    let open = Action("open", async |body: String| {
+        port.open(body).await.map_err(|_| End::Interrupted)
+    });
+    let pull = Action("pull", async |()| {
+        let body = port.pull().await.map_err(|_| End::Interrupted)?.ok_or(End::Interrupted)?;
+        if body.len() > 8192 {
+            return Err(End::Limit);
+        }
+        Ok(body)
+    });
+    let mut plan = candidate::Then(open, pull);
+    let cost = plan.bounds().ok_or(End::Limit)?;
+    if cost.get("open") != Some(&1) || cost.get("pull") != Some(&1) {
+        return Err(End::Limit);
+    }
+    plan.run(request).await
 }

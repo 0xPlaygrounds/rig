@@ -1,0 +1,68 @@
+use bench_port::{End, Port, Score};
+use candidate::{DocumentError, align, document, object};
+use serde::Deserialize;
+use serde_json::{json, value::RawValue};
+
+#[derive(Deserialize)]
+struct Batch<'a> {
+    #[serde(borrow)]
+    answers: Vec<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Choice {
+    Boolean(bool),
+    Word(String),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum Answer {
+    Predicate { name: String, probability: f64 },
+    Choice { name: String, choice: Choice },
+    Refusal { name: String, #[serde(rename = "reason")] _reason: String },
+}
+
+fn validate(names: &[&str], raw: &RawValue) -> Option<(usize, Score)> {
+    let answer: Answer = object(raw.get())?;
+    let name = match &answer {
+        Answer::Predicate { name, .. } | Answer::Choice { name, .. }
+        | Answer::Refusal { name, .. } => name,
+    };
+    let index = names.iter().position(|s| *s == name.as_str())?;
+    let score = match answer {
+        Answer::Predicate { probability, .. } if index % 2 == 0
+            && (0.0..=1.0).contains(&probability) => Score::Predicate(probability),
+        Answer::Choice { choice, .. } if index % 2 == 1 => Score::Flag(match choice {
+            Choice::Boolean(flag) => flag,
+            Choice::Word(s) => s.parse().ok()?,
+        }),
+        Answer::Refusal { .. } => Score::Refusal,
+        _ => return None,
+    };
+    Some((index, score))
+}
+
+async fn ask(port: Port, names: &[&str]) -> Result<String, End> {
+    if names.len() > 32 || names.iter().any(|s| s.len() > 128) {
+        return Err(End::Limit);
+    }
+    if names.is_empty() || names.iter().enumerate().any(|(i, name)| {
+        name.is_empty() || names.iter().skip(i + 1).any(|s| s == name)
+    }) {
+        return Err(End::Invalid);
+    }
+    let request = json!({"questions": names}).to_string();
+    document(port.open(request), || port.pull(), 8192).await.map_err(|e| match e {
+        DocumentError::Interrupted => End::Interrupted,
+        DocumentError::Limit => End::Limit,
+    })
+}
+
+pub async fn judge(port: Port, names: &[&str]) -> Result<Vec<Score>, End> {
+    let raw = ask(port, names).await?;
+    let batch: Batch<'_> = object(&raw).ok_or(End::Invalid)?;
+    let rows = batch.answers.into_iter().map(|row| validate(names, row));
+    align(names.len(), rows).ok_or(End::Invalid)
+}

@@ -1,7 +1,7 @@
 use std::ops::ControlFlow::{Break, Continue};
 
 use bench_port::{Branch, Day, End, Port, Report};
-use candidate::{Calls, Tool, Transcript, Usage, feedback, lines, until};
+use candidate::{Calls, Tool, Transcript, Usage, feedback_async, lines, until};
 use futures::TryStreamExt;
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
@@ -35,16 +35,9 @@ mod vendor {
     }
 
     #[derive(Deserialize)]
-    enum Site { East, West }
-
-    #[derive(Deserialize)]
-    #[serde(rename_all = "lowercase")]
-    enum Date { Today, Tomorrow }
-
-    #[derive(Deserialize)]
     struct Pickup {
-        branch: Site,
-        day: Date,
+        branch: String,
+        day: String,
     }
 
     pub enum Frame {
@@ -74,13 +67,15 @@ mod vendor {
                     "call" => Frame::Call(object(map.next_value::<&RawValue>()?)?),
                     "pick" => {
                         let p: Pickup = object(map.next_value::<&RawValue>()?)?;
-                        let branch = match p.branch {
-                            Site::East => Branch::East,
-                            Site::West => Branch::West,
+                        let branch = match p.branch.as_str() {
+                            "East" => Branch::East,
+                            "West" => Branch::West,
+                            _ => return Err(M::Error::custom("invalid branch")),
                         };
-                        let day = match p.day {
-                            Date::Today => Day::Today,
-                            Date::Tomorrow => Day::Tomorrow,
+                        let day = match p.day.as_str() {
+                            "today" => Day::Today,
+                            "tomorrow" => Day::Tomorrow,
+                            _ => return Err(M::Error::custom("invalid day")),
                         };
                         Frame::Pick(branch, day)
                     }
@@ -140,21 +135,89 @@ fn valid(Arguments(add): &Arguments) -> bool {
 
 // Client composition. Both modes collect partial output, even on error.
 pub async fn collect(port: Port, prompt: &str) -> Report {
-    concierge(port, prompt, None).await
+    concierge(port, prompt, None, Policy::Plain).await
 }
 
 pub async fn play(port: Port, prompt: &str) -> Report {
+    display(port, prompt, Policy::Plain).await
+}
+
+#[derive(Clone, Copy)]
+enum Policy {
+    Plain,
+    Governed,
+}
+
+async fn display(port: Port, prompt: &str, policy: Policy) -> Report {
     let display = port.clone();
     let mut show = move |s: &str| display.show(s);
-    concierge(port, prompt, Some(&mut show)).await
+    concierge(port, prompt, Some(&mut show), policy).await
 }
+
+enum Failure {
+    Transport(u16),
+    Stop(End),
+}
+
+#[derive(Default)]
+struct Draft {
+    calls: Calls,
+    pick: Option<(Branch, Day)>,
+    usage: Option<u64>,
+    visible: bool,
+}
+
+async fn receive(
+    port: &Port,
+    request: String,
+    draft: &mut Draft,
+    text: &mut Transcript,
+    observer: &mut Option<&mut dyn FnMut(&str) -> bool>,
+) -> Result<(), Failure> {
+    use Failure::{Stop, Transport};
+    use vendor::Frame;
+    port.open(request).await.map_err(Transport)?;
+    let read = || async { port.pull().await.map_err(Transport) };
+    let frames = lines(read, 64, 4096, Stop(End::Limit)).and_then(|line| {
+        std::future::ready(vendor::decode(line).map_err(Stop))
+    });
+    until(frames, Stop(End::Interrupted), |frame| {
+        match frame {
+            Frame::Say(delta) => {
+                draft.visible = true;
+                let display = observer.as_mut().map(|f| &mut **f as &mut dyn FnMut(&str) -> bool);
+                if !text.append(&delta, display) {
+                    return Err(Stop(End::Cancelled));
+                }
+            }
+            Frame::Call(call) => {
+                if call.name != ADD {
+                    return Err(Stop(End::Invalid));
+                }
+                draft.calls.push(call.id, call.name, call.args).map_err(|_| Stop(End::Invalid))?;
+            }
+            Frame::Pick(branch, day) => {
+                if draft.pick.replace((branch, day)).is_some() {
+                    return Err(Stop(End::Invalid));
+                }
+            }
+            Frame::Usage(value) => draft.usage = Some(value),
+            Frame::Native => (),
+            Frame::Refuse => return Err(Stop(End::Refused)),
+            Frame::End => return Ok(Break(())),
+        }
+        Ok(Continue(()))
+    }).await
+}
+
+const ADD: &str = "add";
 
 async fn concierge(
     port: Port,
     prompt: &str,
     mut observer: Option<&mut dyn FnMut(&str) -> bool>,
+    policy: Policy,
 ) -> Report {
-    use vendor::Frame;
     let mut text = Transcript::default();
     let mut usage = Usage::default();
     let service = port.clone();
@@ -162,51 +225,45 @@ async fn concierge(
 
     let turn = async |replies: Vec<(String, i64)>| {
         usage.begin();
-        port.open(vendor::request(prompt, replies)).await.map_err(|_| End::Interrupted)?;
-        let read = || async { port.pull().await.map_err(|_| End::Interrupted) };
-        let frames = lines(read, 64, 4096, End::Limit).and_then(|line| {
-            std::future::ready(vendor::decode(line))
-        });
-        let mut calls = Calls::default();
-        let mut pick = None;
-        let tool = Tool { name: "add", run: add.clone() };
-        until(frames, End::Interrupted, |frame| {
-            match frame {
-                Frame::Say(delta) => {
-                    let display = observer.as_mut().map(|f| &mut **f as &mut dyn FnMut(&str) -> bool);
-                    if !text.append(&delta, display) {
-                        return Err(End::Cancelled);
-                    }
-                }
-                Frame::Call(call) => {
-                    if call.name != tool.name {
-                        return Err(End::Invalid);
-                    }
-                    calls.push(call.id, call.name, call.args).map_err(|_| End::Invalid)?;
-                }
-                Frame::Pick(branch, day) => {
-                    if pick.replace((branch, day)).is_some() {
-                        return Err(End::Invalid);
-                    }
-                }
-                Frame::Usage(value) => usage.report(value),
-                Frame::Native => (),
-                Frame::Refuse => return Err(End::Refused),
-                Frame::End => return Ok(Break(())),
-            }
-            Ok(Continue(()))
-        }).await?;
-
-        if calls.is_empty() {
-            Ok(Break(pick))
-        } else if pick.is_some() {
+        let retry = matches!(policy, Policy::Governed) && replies.is_empty();
+        let mut draft = Draft::default();
+        let request = vendor::request(prompt, replies);
+        let mut result = receive(&port, request, &mut draft, &mut text, &mut observer).await;
+        if retry && !draft.visible && matches!(result, Err(Failure::Transport(503))) {
+            draft = Draft::default();
+            let request = vendor::request(prompt, Vec::new());
+            result = receive(&port, request, &mut draft, &mut text, &mut observer).await;
+        }
+        if let Some(value) = draft.usage {
+            usage.report(value);
+        }
+        result.map_err(|failure| match failure {
+            Failure::Transport(_) => End::Interrupted,
+            Failure::Stop(reason) => reason,
+        })?;
+        if draft.calls.is_empty() {
+            Ok(Break(draft.pick))
+        } else if draft.pick.is_some() {
             Err(End::Invalid)
         } else {
-            let ready = calls.prepare(tool, valid).map_err(|_| End::Invalid)?;
+            let tool = Tool { name: ADD, run: add.clone() };
+            let ready = draft.calls.prepare(tool, valid).map_err(|_| End::Invalid)?;
             Ok(Continue(ready))
         }
     };
-    let result = feedback(Vec::new(), 2, End::Limit, turn, |batch| Ok(batch.execute())).await;
+    let result = feedback_async(Vec::new(), 2, End::Limit, turn, |batch| {
+        let port = &port;
+        async move {
+            if matches!(policy, Policy::Governed) {
+                for (id, Arguments(a)) in batch.entries() {
+                    if !port.approve(id, a.x, a.y).await {
+                        return Err(End::Cancelled);
+                    }
+                }
+            }
+            Ok(batch.execute())
+        }
+    }).await;
     let (pick, end) = match result {
         Ok(pick) => (pick, End::Complete),
         Err(reason) => (None, reason),

@@ -1,0 +1,150 @@
+use bench_port::{Branch, Day, End, Port, Report};
+use candidate::{Finish, Limits, object};
+use serde::Deserialize;
+
+// Provider: request encoding and single-event framing. The application
+// supplies the selection schema and the set of tool names.
+mod vendor {
+    use candidate::Event;
+    use serde::de::{Error, MapAccess, Visitor};
+    use serde::{Deserialize, Deserializer};
+    use serde_json::{json, value::RawValue};
+    use std::fmt;
+
+    pub fn request(prompt: &str, replies: Vec<(String, i64)>) -> String {
+        let results: Vec<_> = replies.into_iter()
+            .map(|(id, sum)| json!({"id": id, "sum": sum}))
+            .collect();
+        json!({"ask": prompt, "results": results}).to_string()
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Fragment {
+        id: String,
+        name: String,
+        args: String,
+    }
+
+    // Reading the map directly catches repeated keys before they collapse.
+    struct Frame;
+
+    impl<'de> Visitor<'de> for Frame {
+        type Value = (String, &'de RawValue);
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("one event in an object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut event = None;
+            while let Some(key) = map.next_key::<String>()? {
+                let value = map.next_value::<&RawValue>()?;
+                match key.as_str() {
+                    "say" | "pick" | "usage" | "call" | "native" | "refuse" | "end" => {
+                        if event.replace((key, value)).is_some() {
+                            return Err(M::Error::custom("multiple events"));
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            event.ok_or_else(|| M::Error::custom("missing event"))
+        }
+    }
+
+    pub fn decode<P, K>(
+        line: &str,
+        select: fn(&str) -> Option<P>,
+        register: fn(&str) -> Option<K>,
+    ) -> Option<Event<P, K>> {
+        let mut de = serde_json::Deserializer::from_str(line);
+        let (tag, value) = de.deserialize_map(Frame).ok()?;
+        de.end().ok()?;
+        let raw = value.get();
+        Some(match tag.as_str() {
+            "say" => Event::Text(serde_json::from_str(raw).ok()?),
+            "pick" => Event::Selection(select(raw)?),
+            "usage" => Event::Usage(serde_json::from_str(raw).ok()?),
+            "call" if raw.starts_with('{') => {
+                let fragment: Fragment = serde_json::from_str(raw).ok()?;
+                Event::Fragment {
+                    id: fragment.id,
+                    tool: register(&fragment.name)?,
+                    args: fragment.args,
+                }
+            }
+            "native" => Event::Ignore,
+            "refuse" => Event::Refusal(serde_json::from_str(raw).ok()?),
+            "end" if raw == "true" => Event::End,
+            _ => return None,
+        })
+    }
+}
+
+
+fn pickup(raw: &str) -> Option<(Branch, Day)> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Pickup {
+        branch: String,
+        day: String,
+    }
+    let pick: Pickup = object(raw)?;
+    let branch = match pick.branch.as_str() {
+        "East" => Branch::East,
+        "West" => Branch::West,
+        _ => return None,
+    };
+    let day = match pick.day.as_str() {
+        "today" => Day::Today,
+        "tomorrow" => Day::Tomorrow,
+        _ => return None,
+    };
+    Some((branch, day))
+}
+
+// Tool registration and pure preparation. The effect uses the service result.
+#[derive(PartialEq, Eq)]
+enum Tool {
+    Add,
+}
+
+fn register(name: &str) -> Option<Tool> {
+    (name == "add").then_some(Tool::Add)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Add {
+    x: i64,
+    y: i64,
+}
+
+fn prepare(Tool::Add: Tool, raw: &str) -> Option<Add> {
+    let add: Add = object(raw)?;
+    let range = -1_000_000..=1_000_000;
+    (range.contains(&add.x) && range.contains(&add.y)).then_some(add)
+}
+
+// Streaming, cancellation, collection and continuation share one driver.
+pub async fn play(port: Port, prompt: &str) -> Report {
+    let limits = Limits { turns: 2, frames_per_turn: 64, frame_bytes: 4096 };
+    let outcome = limits.run(
+        |results| port.open(vendor::request(prompt, results)),
+        || port.pull(),
+        |line| vendor::decode(line, pickup, register),
+        |delta| port.show(delta),
+        prepare,
+        |id, add| port.add(id, add.x, add.y),
+    ).await;
+    let (end, pick) = match outcome.finish {
+        Finish::Complete(pick) => (End::Complete, pick),
+        Finish::Refused(_) => (End::Refused, None),
+        Finish::Invalid => (End::Invalid, None),
+        Finish::Interrupted => (End::Interrupted, None),
+        Finish::Cancelled => (End::Cancelled, None),
+        Finish::Limit => (End::Limit, None),
+    };
+    Report { text: outcome.text, pick, total: outcome.usage, end }
+}

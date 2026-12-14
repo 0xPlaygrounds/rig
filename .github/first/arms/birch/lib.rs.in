@@ -251,3 +251,58 @@ impl<P: Provider<T>, T: Tool> Chat<P, T> {
         self.next_call()
     }
 }
+
+// A single bounded reply, independent of chat framing and tool semantics.
+pub struct Exchange {
+    max_bytes: usize,
+}
+
+pub enum Transfer {
+    Open(String, Resume<Exchange, bool>),
+    Read(Resume<Exchange, Option<String>>),
+}
+
+pub enum Failure {
+    Interrupted,
+    Limit,
+}
+
+impl Machine for Exchange {
+    type Instruction = Transfer;
+    type Output = Result<Box<str>, Failure>;
+}
+
+impl Exchange {
+    pub fn start(body: String, max_bytes: usize) -> Step<Self> {
+        let reply = Resume::new(Self { max_bytes }, Self::opened);
+        Step::Yield(Transfer::Open(body, reply))
+    }
+
+    fn opened(self, ok: bool) -> Step<Self> {
+        if ok {
+            Step::Yield(Transfer::Read(Resume::new(self, Self::received)))
+        } else {
+            Step::Done(Err(Failure::Interrupted))
+        }
+    }
+
+    fn received(self, line: Option<String>) -> Step<Self> {
+        Step::Done(match line {
+            Some(s) if s.len() <= self.max_bytes => Ok(s.into_boxed_str()),
+            Some(_) => Err(Failure::Limit),
+            None => Err(Failure::Interrupted),
+        })
+    }
+}
+
+impl<P: Provider<T>, T: Tool> Resume<Chat<P, T>, T::Output> {
+    /// Calls validated with the current invocation and still to be dispatched.
+    pub fn following(&self) -> impl Iterator<Item = (&str, &T::Input)> {
+        self.state.ready.iter().map(|(id, input)| (id.as_str(), input))
+    }
+
+    /// Decline the pending effect without supplying a fabricated result.
+    pub fn cancel(self) -> Step<Chat<P, T>> {
+        self.state.finish(Finish::Cancelled)
+    }
+}
