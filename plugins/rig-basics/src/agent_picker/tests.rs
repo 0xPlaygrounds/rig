@@ -1,3 +1,5 @@
+mod operator;
+
 use std::sync::mpsc::Receiver;
 
 use rig_core::test_utils::MockCompletionModel;
@@ -209,6 +211,108 @@ fn enter_in_agents_shows_the_agent_selected_after_a_line_above_left() {
     assert_eq!(shown(&app), Some(selected));
 }
 
+fn choose(world: &mut World, label: &str) {
+    use rig_harness::pick::{Chosen, Pick};
+    let mut pickers = world.query::<(Entity, &Picker)>();
+    let choice = pickers.iter(world).find_map(|(entity, picker)| {
+        let index = picker
+            .items
+            .iter()
+            .position(|item| item.label.contains(label))?;
+        Some((entity, index))
+    });
+    assert!(choice.is_some(), "missing picker row {label}");
+    let Some((entity, index)) = choice else {
+        return;
+    };
+    world.trigger(Pick::person(entity, Some(Chosen::item(index))));
+    world.flush();
+}
+
+#[test]
+fn team_follows_public_edges_and_distinguishes_open_requests_from_waits() {
+    use crate::subagents::{Awaiting, Awaits, Request};
+    use rig_core::completion::Message;
+    use rig_ecs::prelude::{Author, Conversation, Effect, Entry, ForAgent, RequestId};
+    let mut app = App::new();
+    app.add_plugins((AgentPlugin, AgentPickerPlugin, PickPlugin));
+    let world = app.world_mut();
+    let root = spawn_root(world, AgentId("root".into())).id();
+    let id = AgentId("peer".into());
+    let peer = spawn_root(world, (Name::new("private-title"), id.clone())).id();
+    let group = world.spawn(TeamLabel("jury".into())).id();
+    world.spawn(TeamFact {
+        from: group,
+        relation: "assigned".into(),
+        to: peer,
+        source: "panel:6".into(),
+        evidence: Evidence::Declared,
+    });
+    let request = RequestId("root:m2/1".into());
+    world.entity_mut(root).insert(Awaiting(vec![Request {
+        id: request.clone(),
+        to: id,
+    }]));
+    world.spawn((Effect::default(), ForAgent(root), Awaits(peer)));
+    if let Some(mut conversation) = world.get_mut::<Conversation>(peer) {
+        conversation.push(
+            Entry::new(Message::user("private-text")).by(Author::agent("root", Some(request))),
+        );
+    }
+    world.trigger(RunCommand::new(root, "team"));
+    world.flush();
+    choose(world, "Links");
+    let links = format!("{:?}", world.query::<&Picker>().iter(world).next());
+    assert!(
+        links.contains("→ plugin Declared · assigned → peer")
+            && links.contains("→ pending root:m2/1 → peer"),
+        "{links}"
+    );
+    choose(world, "Back");
+    choose(world, "jury");
+    choose(world, "plugin Declared · assigned");
+    let mut pickers = world.query::<&Picker>();
+    let text = |world: &mut World| format!("{:?}", world.query::<&Picker>().iter(world).next());
+    let edges = text(world);
+    assert!(
+        edges.contains("wait call") && edges.contains("pending root:m2/1"),
+        "{edges}"
+    );
+    assert!(!edges.contains("private"));
+    choose(world, "History");
+    let history = text(world);
+    assert!(
+        history.contains("root:m2/1") && !history.contains("private"),
+        "{history}"
+    );
+    choose(world, "Back");
+    assert!(pickers.iter(world).any(|p| {
+        p.items
+            .get(p.selected)
+            .is_some_and(|i| i.label.contains("History"))
+    }));
+    choose(world, "Open live");
+    assert_eq!(shown(&app), Some(peer));
+}
+
+#[test]
+fn team_does_not_open_a_replacement_with_the_same_id() {
+    let mut app = App::new();
+    app.add_plugins((AgentPlugin, AgentPickerPlugin, PickPlugin));
+    let world = app.world_mut();
+    let root = spawn_root(world, AgentId("root".into())).id();
+    world.insert_resource(ShownAgent(Some(root)));
+    let id = AgentId("same".into());
+    let old = spawn_root(world, id.clone()).id();
+    world.trigger(RunCommand::new(root, "team"));
+    world.flush();
+    choose(world, "same");
+    world.despawn(old);
+    spawn_root(world, id);
+    choose(world, "Open live");
+    assert_eq!(shown(&app), Some(root));
+}
+
 /// The agent the user looks at.
 fn shown(app: &App) -> Option<Entity> {
     app.world().resource::<ShownAgent>().0
@@ -239,4 +343,35 @@ fn an_ambiguous_agent_prefix_keeps_focus_but_an_exact_id_wins() {
     world.trigger(RunCommand::new(root, "agents worker-a"));
     world.flush();
     assert_eq!(world.resource::<ShownAgent>().0, Some(exact));
+}
+
+#[test]
+fn withdrawing_a_link_invalidates_even_a_delayed_pick_on_a_live_endpoint() {
+    let mut app = App::new();
+    app.add_plugins((AgentPlugin, AgentPickerPlugin, PickPlugin));
+    let world = app.world_mut();
+    let root = spawn_root(world, AgentId("root".into())).id();
+    let worker = spawn_root(world, AgentId("worker".into())).id();
+    let artifact = world.spawn(TeamLabel("review".into())).id();
+    let fact = world
+        .spawn(TeamFact {
+            from: artifact,
+            to: worker,
+            relation: "assigned".into(),
+            source: "fixture".into(),
+            evidence: Evidence::Declared,
+        })
+        .id();
+    world.trigger(RunCommand::new(root, "team"));
+    world.flush();
+    choose(world, "review");
+    world.despawn(fact);
+    choose(world, "assigned");
+    assert!(
+        !world
+            .query::<&Picker>()
+            .iter(world)
+            .flat_map(|p| &p.items)
+            .any(|row| row.label.contains("Open live"))
+    );
 }

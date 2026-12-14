@@ -60,7 +60,9 @@ The [agent guide](docs/agent.md) covers the rest, and the
 
 The optional [Rust code mode plugin](plugins/rig-rust-codemode) lets a model
 build and run a native Rust program, with any crates.io crates, that calls
-its Rig tools.
+its Rig tools. With Subagents enabled, the program can also collect final
+reports from [workers on different models](docs/agent/tools.md#subagents).
+Use `/team` to follow live dependencies. Native Rust is not sandboxed.
 
 Already paying for another coding agent? The optional
 [`rig-bridge`](plugins/rig-bridge) plugin uses Claude Code, Codex, Grok

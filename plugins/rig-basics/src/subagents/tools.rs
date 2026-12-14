@@ -26,7 +26,7 @@ const TASK_DESCRIPTION: &str = "Start a subagent: a new agent with a conversatio
     and reports back. It suits a large, separable part of a task that a brief can state, a second \
     opinion from another model, or a user's request for a subagent; a few reads, commands or \
     edits are quicker done directly.\n\n\
-    The call returns at once with its id; its report, its final answer, arrives as a message \
+    Unless `join` is true, the call returns at once with its id; its report, its final answer, arrives as a message \
     headed with that id and the task title as soon as it is done. It may `message` you a question \
     meanwhile. With `peers`, the subagents you start are told each other's ids and can message and \
     wait for each other. Continue a subagent with `message`, not another `task`. Write `prompt` as \
@@ -136,6 +136,14 @@ struct TaskArgs {
     /// The task in full: the goal, what is known, where to look and what to
     /// return. The subagent sees nothing else.
     prompt: String,
+    /// Hold the call for the final report instead of returning an id.
+    /// Only for self-contained work: you cannot answer questions meanwhile.
+    #[serde(default)]
+    join: bool,
+    /// For a joined program task, publicly declare up to 64 earlier report
+    /// handles from this run as inputs. Return JSON with handle and text.
+    /// Omit for a plain answer and no declaration.
+    public_inputs: Option<Vec<String>>,
     /// A catalog model as vendor/model for the subagent. Yours when absent.
     model: Option<String>,
     /// The subagent's reasoning setting, such as low or high. Yours when
@@ -206,9 +214,42 @@ fn on_task(
     me: Option<Res<PluginEntity<SubagentsPlugin>>>,
     defaults: Res<SubagentDefaults>,
     places: Query<&InReply>,
+    parents: Query<&ChildOf>,
+    runs: Query<&ForAgent, (With<ToolRequest>, Without<Outcome>)>,
+    reports: Query<(Entity, &super::join::Published)>,
+    mut decisions: Query<&mut Decision>,
     mut commands: Commands,
 ) {
     let args = &called.args;
+    if let Some(handles) = &args.public_inputs {
+        let run = parents
+            .get(called.call)
+            .ok()
+            .map(ChildOf::parent)
+            .filter(|run| {
+                args.join
+                    && handles.len() <= 64
+                    && runs.get(*run).is_ok_and(|of| of.0 == called.agent)
+            });
+        let inputs = run.and_then(|run| {
+            let workers = handles
+                .iter()
+                .map(|handle| {
+                    reports.iter().find_map(|(worker, receipt)| {
+                        (receipt.run == run && &receipt.request.0 == handle).then_some(worker)
+                    })
+                })
+                .collect::<Option<std::collections::BTreeSet<_>>>()?;
+            Some(super::join::Inputs { run, workers })
+        });
+        let Some(inputs) = inputs else {
+            if let Ok(mut decision) = decisions.get_mut(called.call) {
+                decision.decide(Decider::plugin(ORIGIN), refused("Expected a joined program task and up to 64 public report handles from this run.".into()));
+            }
+            return;
+        };
+        commands.entity(called.call).insert(inputs);
+    }
     let defaulted = (args.model.is_none() && defaults.model.is_some())
         || (args.tools.is_none() && defaults.tools.is_some());
     let request = SpawnSubagent {
@@ -228,6 +269,7 @@ fn on_task(
         TaskCall {
             id: request_of(&called, &places),
             defaulted,
+            join: args.join.then_some(called.call),
         },
     ));
     if let Some(me) = me {
@@ -248,7 +290,7 @@ fn send_briefs(
     let named = |(id, title, _): (&AgentId, &AgentTitle, bool)| {
         format!("`{}` (\"{}\")", id.short(), title.0)
     };
-    for (child, Brief(brief), parent, dir) in &briefs {
+    for (child, Brief(brief, _), parent, dir) in &briefs {
         let mut brief = brief.clone();
         if let Some(dir) = dir {
             let cwd = format!(
@@ -276,8 +318,9 @@ fn send_briefs(
                 brief.message.text_mut().push_str(&peers);
             }
         }
-        commands.entity(child).remove::<Brief>();
+        // The incoming observer binds the brief even if its task call is gone.
         commands.trigger(brief);
+        commands.entity(child).remove::<Brief>();
     }
 }
 

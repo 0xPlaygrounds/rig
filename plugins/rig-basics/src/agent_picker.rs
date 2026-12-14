@@ -4,7 +4,8 @@
 //! `/agents <id>`, shows it and makes its top-level agent the session's
 //! current one (the harness's `CurrentAgent`), which a resumed session
 //! shows again. [`AgentPickerPlugin`] is off by default; the plugins that
-//! make more than one agent add it.
+//! make more than one agent add it. `/team` inspects live work, retained
+//! message metadata and the [`TeamFact`]s other plugins publish.
 //!
 //! ```
 //! use rig_basics::agent_picker::{AgentColumn, ColumnOf};
@@ -36,7 +37,10 @@ use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use bevy_reflect::prelude::*;
 
-/// `/agents`.
+mod team;
+pub use team::{Evidence, TeamFact, TeamLabel};
+
+/// `/agents` and `/team`.
 #[derive(Default)]
 pub struct AgentPickerPlugin;
 
@@ -55,6 +59,7 @@ impl Plugin for AgentPickerPlugin {
         #[cfg(feature = "tui")]
         let relist = relist.before(rig_tui::ChoiceSystems);
         app.add_systems(Update, relist);
+        team::add(app);
     }
 }
 
