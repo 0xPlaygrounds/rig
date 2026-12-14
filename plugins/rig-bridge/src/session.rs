@@ -1038,12 +1038,69 @@ impl CacheHealth {
     }
 }
 
-/// Whether every message in `prefix` matches the corresponding head of `full`.
+/// Placeholder text written by request-level screenshot elision passes
+/// when omitting older `ToolResultContent::Image` blocks.
+const ELIDED_SCREENSHOT_MARKER: &str =
+    "[earlier hidden-desktop screenshot omitted to save context]";
+
+/// Whether every message in `prefix` matches the corresponding head of `full`,
+/// tolerating request-level screenshot elision on already-seen tool results.
 fn history_matches(prefix: &[Arc<Message>], full: &[Arc<Message>]) -> bool {
-    prefix
-        .iter()
-        .zip(full)
-        .all(|(then, now)| Arc::ptr_eq(then, now) || then == now)
+    prefix.len() <= full.len()
+        && prefix
+            .iter()
+            .zip(full)
+            .all(|(then, now)| message_matches(then, now))
+}
+
+/// Whether two messages are equal or differ only where an earlier
+/// `ToolResultContent::Image` was replaced with [`ELIDED_SCREENSHOT_MARKER`].
+fn message_matches(then: &Arc<Message>, now: &Arc<Message>) -> bool {
+    if Arc::ptr_eq(then, now) || then == now {
+        return true;
+    }
+    let (Message::User { content: left }, Message::User { content: right }) = (&**then, &**now)
+    else {
+        return false;
+    };
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(l, r)| user_content_matches(l, r))
+}
+
+/// Whether two user content items match, allowing screenshot elision inside
+/// matching tool results.
+fn user_content_matches(left: &UserContent, right: &UserContent) -> bool {
+    if left == right {
+        return true;
+    }
+    let (UserContent::ToolResult(l), UserContent::ToolResult(r)) = (left, right) else {
+        return false;
+    };
+    l.call == r.call
+        && l.name == r.name
+        && l.is_error == r.is_error
+        && l.content.len() == r.content.len()
+        && l.content
+            .iter()
+            .zip(&r.content)
+            .all(|(lp, rp)| tool_result_part_matches(lp, rp))
+}
+
+/// Whether two tool result parts match, treating an image and
+/// [`ELIDED_SCREENSHOT_MARKER`] as equivalent across prefix checks.
+fn tool_result_part_matches(left: &ToolResultContent, right: &ToolResultContent) -> bool {
+    if left == right {
+        return true;
+    }
+    matches!(
+        (left, right),
+        (ToolResultContent::Image(_), ToolResultContent::Text(text))
+            | (ToolResultContent::Text(text), ToolResultContent::Image(_))
+            if text.text == ELIDED_SCREENSHOT_MARKER
+    )
 }
 
 /// Flattens a slice of user-only messages into their content items, returning
@@ -1799,13 +1856,20 @@ pub(crate) fn replay_budget(context_limit: Option<u32>) -> u64 {
         .map_or(FALLBACK_CONTEXT_TOKENS, u64::from)
 }
 
-/// Total UTF-8 text bytes carried by an opening prompt.
+/// JSON framing bytes of an inline ACP image content block
+/// (`{"type":"image","mimeType":"","data":""}`).
+const IMAGE_BLOCK_FRAMING_BYTES: usize = 39;
+
+/// Total payload bytes carried by an opening prompt, including inline
+/// base64 image blocks serialized into the opening request.
 fn opening_bytes(prompt: &[Part]) -> usize {
     prompt
         .iter()
         .map(|part| match part {
             Part::Text(text) => text.len(),
-            Part::Image { .. } => 0,
+            Part::Image { media_type, data } => IMAGE_BLOCK_FRAMING_BYTES
+                .saturating_add(media_type.len())
+                .saturating_add(data.len()),
         })
         .fold(0usize, usize::saturating_add)
 }

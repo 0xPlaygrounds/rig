@@ -12,14 +12,15 @@ use rig_harness::rig_core::error::FailureClass;
 use rig_harness::rig_core::message::{
     AssistantMessage, ToolCall, ToolFunction, ToolName, ToolResultContent, UserContent,
 };
-use rig_harness::rig_core::message::{DocumentSourceKind, Image};
+use rig_harness::rig_core::message::{DocumentSourceKind, Image, ImageMediaType};
 use rig_harness::rig_core::serve::{Dispatch, Reply, Serve};
 use rig_harness::rig_core::streaming::Relayed;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
 use super::{
-    Bridge, CacheHealth, Model, STOPPED, SettleState, TurnUsage, digested, opening, replay_budget,
+    Bridge, CacheHealth, ELIDED_SCREENSHOT_MARKER, Model, STOPPED, SettleState, TurnUsage,
+    digested, history_matches, opening, opening_bytes, replay_budget,
 };
 use crate::harness::{
     Event, Harness, Launch, Part, Prompt, Running, Steer, ToolChannel, Vendor, failure, refusal,
@@ -2128,4 +2129,240 @@ fn cache_health_warns_once_after_two_consecutive_warm_zero_cache_prompts() {
         h.observe(6, &usage(4096, Some(0))),
         (CacheHealth::Warned, None)
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn warm_session_survives_request_level_screenshot_elision() {
+    let seen_results = Arc::new(Mutex::new(Vec::new()));
+    let recorded = seen_results.clone();
+    let (_, model, starts) = fn_model(
+        Vendor::Antigravity,
+        false,
+        move |_, url, token, mut prompted, events| {
+            let seen_results = recorded.clone();
+            async move {
+                if prompted.recv().await.is_none() {
+                    return;
+                }
+                for step in 1..=4 {
+                    let _ = events.send(Event::Began);
+                    let req = request(
+                        step,
+                        "tools/call",
+                        json!({ "name": "screen", "arguments": { "action": "screenshot" } }),
+                    );
+                    let (_, response) = post(&url, &token, &req).await.unwrap_or_default();
+                    let summary = response
+                        .pointer("/result/content")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|block| block.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join(";");
+                    seen_results
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(summary);
+                }
+                let _ = events.send(Event::Text("done".to_owned()));
+                let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
+            }
+        },
+    );
+
+    let Ok(screen_name) = ToolName::new("screen") else {
+        return;
+    };
+    let screen_tool = ToolDefinition::new(
+        screen_name,
+        "Capture screenshot",
+        json!({"type": "object", "properties": {}}),
+    );
+    let screen_req = |history: &[Message]| {
+        CompletionRequest::new(Message::system(""))
+            .messages(history.iter().cloned())
+            .tools([screen_tool.clone()])
+    };
+    let screenshot_result = |response: Option<&Arc<CompletionResponse>>, idx: usize| {
+        let calls = response.into_iter().flat_map(|r| &r.choice);
+        let results = calls
+            .filter_map(|content| match content {
+                AssistantContent::ToolCall(call) => Some(call.result(vec![
+                    ToolResultContent::text(format!("shot-{idx}")),
+                    ToolResultContent::image_base64(
+                        format!("PNG_DATA_{idx}"),
+                        Some(ImageMediaType::PNG),
+                        None,
+                    ),
+                ])),
+                _ => None,
+            })
+            .collect();
+        Message::tool_results(results)
+    };
+
+    let mut history = vec![Message::user("take 4 screenshots")];
+    let mut shot_indices = Vec::new();
+    for step in 1..=4 {
+        let response = answer(&model, screen_req(&history)).await;
+        assert_eq!(
+            said(response.as_ref()).1.len(),
+            1,
+            "step {step} calls screen"
+        );
+        history.push(turn(response.as_ref()));
+        shot_indices.push(history.len());
+        history.push(screenshot_result(response.as_ref(), step));
+
+        // On the 4th screenshot (exceeding keep_screenshots = 3), elide the oldest
+        // screenshot in the request history, mirroring `elide_old_screenshots`.
+        if step == 4
+            && let Some(&first_idx) = shot_indices.first()
+            && let Some(Message::User { content }) = history.get_mut(first_idx)
+            && let Some(UserContent::ToolResult(tr)) = content.first_mut()
+            && let Some(part) = tr.content.get_mut(1)
+        {
+            *part = ToolResultContent::text(ELIDED_SCREENSHOT_MARKER);
+        }
+    }
+
+    let final_reply = answer(&model, screen_req(&history)).await;
+    assert_eq!(said(final_reply.as_ref()).0, "done");
+    assert_eq!(
+        starts.load(Ordering::SeqCst),
+        1,
+        "warm bridge session must not fall back to cold replay after screenshot elision"
+    );
+    assert_eq!(
+        *seen_results.lock().unwrap_or_else(PoisonError::into_inner),
+        vec![
+            "shot-1".to_owned(),
+            "shot-2".to_owned(),
+            "shot-3".to_owned(),
+            "shot-4".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn history_matches_tolerates_only_screenshot_elision_markers() {
+    let Ok(screen) = ToolName::new("screen") else {
+        return;
+    };
+    let tool_msg = |call_id: &str, tool: &ToolName, is_error: bool, part: ToolResultContent| {
+        Arc::new(Message::User {
+            content: vec![UserContent::ToolResult(
+                rig_harness::rig_core::message::ToolResult {
+                    call: rig_harness::rig_core::message::CallId::from_wire(call_id),
+                    name: tool.clone(),
+                    content: vec![ToolResultContent::text("shot"), part],
+                    is_error,
+                },
+            )],
+        })
+    };
+    let img = |bytes: &str| {
+        ToolResultContent::image_base64(bytes.to_owned(), Some(ImageMediaType::PNG), None)
+    };
+    let marker = || ToolResultContent::text(ELIDED_SCREENSHOT_MARKER);
+
+    let orig = tool_msg("c1", &screen, false, img("AAAA"));
+    let elided = tool_msg("c1", &screen, false, marker());
+
+    assert!(history_matches(
+        std::slice::from_ref(&orig),
+        std::slice::from_ref(&orig)
+    ));
+    assert!(history_matches(
+        std::slice::from_ref(&orig),
+        std::slice::from_ref(&elided)
+    ));
+    assert!(history_matches(
+        std::slice::from_ref(&elided),
+        std::slice::from_ref(&orig)
+    ));
+
+    // Distinct images, arbitrary text, metadata mismatches, or direct user images still mismatch.
+    let other_img = tool_msg("c1", &screen, false, img("AAAB"));
+    let other_text = tool_msg("c1", &screen, false, ToolResultContent::text("other"));
+    let other_call = tool_msg("c2", &screen, false, marker());
+    let errored = tool_msg("c1", &screen, true, marker());
+    assert!(!history_matches(std::slice::from_ref(&orig), &[other_img]));
+    assert!(!history_matches(std::slice::from_ref(&orig), &[other_text]));
+    assert!(!history_matches(std::slice::from_ref(&orig), &[other_call]));
+    assert!(!history_matches(std::slice::from_ref(&orig), &[errored]));
+
+    let direct_img = Arc::new(Message::User {
+        content: vec![UserContent::Image(Image {
+            data: DocumentSourceKind::Base64("AAAA".to_owned()),
+            media_type: Some(ImageMediaType::PNG),
+            ..Image::default()
+        })],
+    });
+    let direct_text = Arc::new(Message::user(ELIDED_SCREENSHOT_MARKER));
+    assert!(!history_matches(&[direct_img], &[direct_text]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_opening_counts_inline_image_bytes_in_opening_prompt_bytes_cap() {
+    let (base, seen, _) = on(
+        Scripted {
+            opening_prompt_bytes: Some(512),
+            ..Scripted::default()
+        },
+        4,
+    );
+    let model = Model {
+        vendor: Vendor::Antigravity,
+        model: "gemini-4-neon-high".to_owned(),
+        context_limit: Some(1_000_000),
+        ..base
+    };
+
+    assert_eq!(
+        opening_bytes(&[Part::Image {
+            media_type: "image/png".to_owned(),
+            data: "AAAA".to_owned(),
+        }]),
+        super::IMAGE_BLOCK_FRAMING_BYTES + "image/png".len() + 4
+    );
+
+    let big_image = [Message::User {
+        content: vec![
+            UserContent::text("look"),
+            UserContent::Image(Image {
+                data: DocumentSourceKind::Base64("A".repeat(600)),
+                media_type: Some(ImageMediaType::PNG),
+                ..Image::default()
+            }),
+        ],
+    }];
+    let outcome = reply(&model, asks("", &big_image))
+        .await
+        .into_outcome()
+        .await;
+    let report = outcome.err();
+    assert!(
+        report
+            .as_ref()
+            .is_some_and(|report| report.is_context_overflow()
+                && report.failure_class() == FailureClass::ContextOverflow
+                && !report.is_retryable()),
+        "{report:?}"
+    );
+    assert!(prompts(&seen).is_empty(), "no harness started over cap");
+
+    let small_image = [Message::User {
+        content: vec![
+            UserContent::text("look"),
+            UserContent::Image(Image {
+                data: DocumentSourceKind::Base64("AAAA".to_owned()),
+                media_type: Some(ImageMediaType::PNG),
+                ..Image::default()
+            }),
+        ],
+    }];
+    assert!(answer(&model, asks("", &small_image)).await.is_some());
+    assert_eq!(prompts(&seen).len(), 1);
 }
