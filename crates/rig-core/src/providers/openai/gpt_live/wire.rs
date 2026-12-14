@@ -608,23 +608,29 @@ pub(super) struct GptLiveId<'a> {
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename = "response.item.create")]
-pub(super) struct ItemCreate<'a, T> {
+pub(super) struct ItemCreate<'a> {
     pub(super) client_event_id: &'a str,
-    pub(super) item: T,
+    pub(super) item: ResponseItem<'a>,
 }
 
 #[derive(Serialize)]
-pub(super) struct TextItem<'a> {
-    #[serde(rename = "type")]
-    pub(super) kind: &'static str,
-    pub(super) role: &'static str,
-    pub(super) content: [TextPart<'a>; 1],
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum ResponseItem<'a> {
+    Message {
+        role: &'static str,
+        content: [TextPart<'a>; 1],
+    },
+    FunctionCallOutput {
+        call_id: &'a str,
+        output: &'a str,
+    },
+    #[serde(untagged)]
+    Backend(&'a Value),
 }
 
 #[derive(Serialize)]
+#[serde(tag = "type", rename = "input_text")]
 pub(super) struct TextPart<'a> {
-    #[serde(rename = "type")]
-    pub(super) kind: &'static str,
     pub(super) text: &'a str,
 }
 
@@ -645,14 +651,6 @@ pub(super) struct DecisionItemDelete<'a> {
     pub(super) kind: &'static str,
     pub(super) client_event_id: &'a str,
     pub(super) item_id: &'a str,
-}
-
-#[derive(Serialize)]
-pub(super) struct FunctionCallOutputItem<'a> {
-    #[serde(rename = "type")]
-    pub(super) kind: &'static str,
-    pub(super) call_id: &'a str,
-    pub(super) output: &'a str,
 }
 
 /// Decode a `transport.*` event from a [`GptLiveFrame`].

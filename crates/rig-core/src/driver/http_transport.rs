@@ -97,7 +97,7 @@ impl HttpExchange {
     ) -> Opened<WireFrame> {
         let (parts, body) = response.into_parts();
         let status = parts.status;
-        let headers = parts.headers;
+        let mut headers = parts.headers;
         let scrub = self.scrub_error_body;
         let id_header = self.request_id_header;
         let result = if !status.is_success() {
@@ -108,8 +108,12 @@ impl HttpExchange {
                 let head = self.rejection(details(status, headers.clone(), String::new()));
                 *crate::lock(slot) = Some(Box::new(head));
             }
-            let read_headers = headers.clone();
-            let opened = Opened::new(futures::stream::once(async move {
+            let read_headers = if scrub {
+                std::mem::take(&mut headers)
+            } else {
+                headers.clone()
+            };
+            Ok(Opened::new(futures::stream::once(async move {
                 let error = match self.max_response_bytes {
                     Some(limit) => http_client::read_limited_error_body(body, limit)
                         .await
@@ -121,11 +125,7 @@ impl HttpExchange {
                     *crate::lock(&slot) = None;
                 }
                 Err(self.rejection(error?))
-            }));
-            if scrub {
-                return opened;
-            }
-            Ok(opened)
+            })))
         } else if let Some(error) =
             wrong_content_type(&headers, self.framing, self.relaxed_content_type)
         {
@@ -135,11 +135,11 @@ impl HttpExchange {
         } else {
             self.whole(body).await
         };
-        let opened = match result {
-            Ok(opened) => opened,
-            Err(error) if scrub => return Opened::failed(error),
-            Err(error) => Opened::failed(error),
-        };
+        let failed = !status.is_success() || result.is_err();
+        let opened = result.unwrap_or_else(Opened::failed);
+        if scrub && failed {
+            return opened;
+        }
         opened
             .with_request_id(request_id_from(&headers, id_header))
             .with_http(status, headers)

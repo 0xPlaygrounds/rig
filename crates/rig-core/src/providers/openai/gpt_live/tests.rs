@@ -1781,11 +1781,31 @@ fn only_equivalent_append_receipts_can_consume_a_command() {
             Native(GptLiveControl::BackendItem(json!({"type":"message"}))),
             item,
         ),
+        (
+            Native(GptLiveControl::BackendItem(json!({
+                "type": "provider.annotation",
+                "id": "a1",
+                "metadata": {"labels": ["new", "reviewed"], "score": null}
+            }))),
+            item,
+        ),
         (context(Thinking), thought),
         (context(Instructions), instruction),
         (context(Commentary), comment),
     ] {
         let id = bench.control(control.clone());
+        if matches!(control, Text(_)) {
+            assert_eq!(
+                bench.sent().last(),
+                Some(&json!({
+                    "type": "response.item.create", "client_event_id": format!("c-{id}"),
+                    "item": {"type":"message", "role":"user",
+                             "content":[{"type":"input_text", "text":"hi"}]}
+                }))
+            );
+        } else if let Native(GptLiveControl::BackendItem(raw)) = &control {
+            assert_eq!(bench.sent().last().and_then(|frame| frame.get("item")), Some(raw));
+        }
         let ack = |kind: &str| json!({"type":kind,"client_event_id":format!("c-{id}")});
         for kind in [item, thought, comment, instruction] {
             if kind != right && !(matches!(control, Text(_)) && [item, thought].contains(&kind)) {

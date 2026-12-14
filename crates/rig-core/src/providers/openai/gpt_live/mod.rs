@@ -676,9 +676,9 @@ mod wire;
 
 use crate::providers::openai::wire::backend::{BackendTerminal, decode_backend_response_event};
 use wire::{
-    ContextAppend, DecisionId, DecisionItemDelete, DecodedDecision, FunctionCallOutputItem,
-    GptConfig, GptLiveFrame, GptLiveSession, ItemCreate, MAX_APPEND_TOKENS, MAX_HISTORY_ITEMS,
-    MAX_INSTRUCTION_TOKENS, SimpleCommand, TextItem, TextPart, context_channel_event,
+    ContextAppend, DecisionId, DecisionItemDelete, DecodedDecision, GptConfig, GptLiveFrame,
+    GptLiveSession, ItemCreate, MAX_APPEND_TOKENS, MAX_HISTORY_ITEMS, MAX_INSTRUCTION_TOKENS,
+    ResponseItem, SimpleCommand, TextPart, context_channel_event,
     decode_decision_frame, decode_session_snapshot, decode_transport_event, decode_usage_event,
     encode_decision_item, encode_session_patch, is_size_refusal, parse_size_limit,
     start_with_history, startup_session, validate_setup, validate_setup_for_wire,
@@ -2016,25 +2016,44 @@ impl<W: LiveWire> GptLive<W> {
             .receipts
             .prepare(command, now, self.options.receipt_deadline)?;
         let client_event_id = &self.ids.wire_id(command);
+        let create = |out: &mut _, item: ResponseItem<'_>| {
+            let pending = match item {
+                ResponseItem::Message { .. } => PendingKind::Text,
+                ResponseItem::Backend(_) | ResponseItem::FunctionCallOutput { .. } => {
+                    PendingKind::BackendItem
+                }
+            };
+            let event = ItemCreate {
+                client_event_id,
+                item,
+            };
+            send_typed(out, &event).map(|()| pending)
+        };
+        let append = |out: &mut _, channel, content: &str, about: Option<&str>| {
+            let event = ContextAppend {
+                kind: context_channel_event(channel),
+                client_event_id,
+                delegation_id: (channel == ContextChannel::Commentary || about.is_some())
+                    .then_some(about),
+                content,
+            };
+            send_typed(out, &event).map(|()| PendingKind::Context(channel))
+        };
+        let simple = |out: &mut _, kind| {
+            let event = SimpleCommand {
+                kind,
+                client_event_id,
+            };
+            send_typed(out, &event)
+        };
         let mut queued = None;
         let pending = match control {
             Text(said) => {
-                let item = TextItem {
-                    kind: "message",
+                let item = ResponseItem::Message {
                     role: "user",
-                    content: [TextPart {
-                        kind: "input_text",
-                        text: &said,
-                    }],
+                    content: [TextPart { text: &said }],
                 };
-                send_typed(
-                    out,
-                    &ItemCreate {
-                        client_event_id,
-                        item,
-                    },
-                )?;
-                PendingKind::Text
+                create(out, item)?
             }
             ToolResult {
                 reply,
@@ -2043,27 +2062,13 @@ impl<W: LiveWire> GptLive<W> {
             } => {
                 self.replies.name(reply, &call)?;
                 let kind = if self.replies.awaits_backend(&call) {
-                    let item = FunctionCallOutputItem {
-                        kind: "function_call_output",
+                    let item = ResponseItem::FunctionCallOutput {
                         call_id: &call,
                         output: &output,
                     };
-                    send_typed(
-                        out,
-                        &ItemCreate {
-                            client_event_id,
-                            item,
-                        },
-                    )?;
-                    PendingKind::BackendItem
+                    create(out, item)?
                 } else {
-                    Self::append(
-                        out,
-                        client_event_id,
-                        ContextChannel::Commentary,
-                        &output,
-                        Some(&call),
-                    )?
+                    append(out, ContextChannel::Commentary, &output, Some(&call))?
                 };
                 queued = Some(call);
                 kind
@@ -2073,7 +2078,7 @@ impl<W: LiveWire> GptLive<W> {
                 text,
                 about,
             }) => {
-                let kind = Self::append(out, client_event_id, channel, &text, about.as_deref())?;
+                let kind = append(out, channel, &text, about.as_deref())?;
                 if channel == ContextChannel::Commentary {
                     queued = about.filter(|id| self.replies.waiting_clients().any(|c| c == id));
                 }
@@ -2098,13 +2103,7 @@ impl<W: LiveWire> GptLive<W> {
                 } else {
                     "session.input_audio.unmute"
                 };
-                send_typed(
-                    out,
-                    &SimpleCommand {
-                        kind,
-                        client_event_id,
-                    },
-                )?;
+                simple(out, kind)?;
                 PendingKind::Mute(muted)
             }
             Native(update @ (Update(_) | Describe)) => {
@@ -2121,25 +2120,9 @@ impl<W: LiveWire> GptLive<W> {
                 send(out, update)?;
                 PendingKind::Update
             }
-            Native(BackendItem(item)) => {
-                send_typed(
-                    out,
-                    &ItemCreate {
-                        client_event_id,
-                        item,
-                    },
-                )?;
-                PendingKind::BackendItem
-            }
+            Native(BackendItem(item)) => create(out, ResponseItem::Backend(&item))?,
             Native(RunBackend) => {
-                let kind = "response.create";
-                send_typed(
-                    out,
-                    &SimpleCommand {
-                        kind,
-                        client_event_id,
-                    },
-                )?;
+                simple(out, "response.create")?;
                 PendingKind::RunBackend
             }
             Cut { .. } | Close => return Ok(()),
@@ -2153,24 +2136,6 @@ impl<W: LiveWire> GptLive<W> {
             self.maybe_release_held_reply(out)?;
         }
         Ok(())
-    }
-
-    fn append(
-        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
-        client_event_id: &str,
-        channel: ContextChannel,
-        content: &str,
-        about: Option<&str>,
-    ) -> Result<PendingKind, ProviderError> {
-        let append = ContextAppend {
-            kind: context_channel_event(channel),
-            client_event_id,
-            delegation_id: (channel == ContextChannel::Commentary || about.is_some())
-                .then_some(about),
-            content,
-        };
-        send_typed(out, &append)?;
-        Ok(PendingKind::Context(channel))
     }
 }
 
