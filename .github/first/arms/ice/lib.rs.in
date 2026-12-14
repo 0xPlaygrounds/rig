@@ -1,0 +1,242 @@
+//! Bounded conversations with typed selections and tools. Pass `|_| true`
+//! as the observer for collection without display.
+
+use std::future::Future;
+
+pub enum Event<P, K = ()> {
+    Text(String),
+    Selection(P),
+    Usage(u64),
+    Fragment { id: String, tool: K, args: String },
+    Ignore,
+    Refusal(String),
+    End,
+}
+
+pub enum Finish<P> {
+    Complete(Option<P>),
+    Refused(String),
+    Invalid,
+    Interrupted,
+    Cancelled,
+    Limit,
+}
+
+pub struct Conversation<P> {
+    pub text: String,
+    pub usage: Option<u64>,
+    pub finish: Finish<P>,
+}
+
+/// A batch that passed every check. Inputs must remain stable under shared access.
+pub struct Approved<A>(Vec<(String, A)>);
+
+impl<A> Approved<A> {
+    /// Ask in order, stopping at the first veto. Dropping this future drops
+    /// the pending check and the batch, including any approved prefix.
+    pub async fn check(
+        batch: Vec<(String, A)>,
+        mut approve: impl AsyncFnMut(&str, &A) -> bool,
+    ) -> Option<Self> {
+        for (id, input) in &batch {
+            if !approve(id, input).await {
+                return None;
+            }
+        }
+        Some(Self(batch))
+    }
+
+    /// Consume the approval and dispatch those same inputs in order.
+    pub fn execute<R>(self, mut effect: impl FnMut(&str, A) -> R) -> Vec<(String, R)> {
+        self.0.into_iter().map(|(id, input)| {
+            let value = effect(&id, input);
+            (id, value)
+        }).collect()
+    }
+}
+
+pub struct Limits {
+    pub turns: usize,
+    pub frames_per_turn: usize,
+    pub frame_bytes: usize,
+}
+
+impl Limits {
+    /// Open with the preceding turn's replies, initially empty. `prepare`
+    /// must be pure. Only `execute` may run a tool. Bound transport allocations
+    /// before delivery. Missing or overflowing usage produces no total.
+    pub async fn run<P, K: Eq, A, R, E, Open, Read>(
+        &self,
+        open: impl FnMut(Vec<(String, R)>) -> Open,
+        read: impl FnMut() -> Read,
+        decode: impl FnMut(&str) -> Option<Event<P, K>>,
+        observe: impl FnMut(&str) -> bool,
+        prepare: impl Fn(K, &str) -> Option<A>,
+        execute: impl FnMut(&str, A) -> R,
+    ) -> Conversation<P>
+    where
+        Open: Future<Output = Result<(), E>>,
+        Read: Future<Output = Result<Option<String>, E>>,
+    {
+        self.run_with(open, read, decode, observe, prepare, execute, |_| false, async |_, _| true).await
+    }
+
+    /// As `run`, with one optional retry before any initial text or approval.
+    /// A retry requires an attempt-independent decoder. Approval sees only
+    /// validated inputs from a complete turn with budget for continuation.
+    pub async fn run_with<P, K: Eq, A, R, E, Open, Read>(
+        &self,
+        mut open: impl FnMut(Vec<(String, R)>) -> Open,
+        mut read: impl FnMut() -> Read,
+        mut decode: impl FnMut(&str) -> Option<Event<P, K>>,
+        mut observe: impl FnMut(&str) -> bool,
+        prepare: impl Fn(K, &str) -> Option<A>,
+        mut execute: impl FnMut(&str, A) -> R,
+        retry: impl Fn(&E) -> bool,
+        mut approve: impl AsyncFnMut(&str, &A) -> bool,
+    ) -> Conversation<P>
+    where
+        Open: Future<Output = Result<(), E>>,
+        Read: Future<Output = Result<Option<String>, E>>,
+    {
+        let mut text = String::new();
+        let mut usage = None;
+        let mut prior = Some(0_u64);
+        let mut replies = Vec::new();
+        let mut remaining = self.turns;
+        let mut private = true;
+        let finish = 'session: loop {
+            if remaining == 0 {
+                break Finish::Limit;
+            }
+            usage = None;
+            if let Err(error) = open(std::mem::take(&mut replies)).await {
+                if private && retry(&error) {
+                    private = false;
+                    continue;
+                }
+                break Finish::Interrupted;
+            }
+
+            let mut calls: Vec<(String, K, String)> = Vec::new();
+            let mut selection = None;
+            let mut frames = 0;
+            loop {
+                if frames == self.frames_per_turn {
+                    break 'session Finish::Limit;
+                }
+                frames += 1;
+                let line = match read().await {
+                    Ok(Some(line)) => line,
+                    Err(error) if private && retry(&error) => {
+                        private = false;
+                        continue 'session;
+                    }
+                    _ => break 'session Finish::Interrupted,
+                };
+                if line.len() > self.frame_bytes {
+                    break 'session Finish::Limit;
+                }
+                match decode(&line) {
+                    None => break 'session Finish::Invalid,
+                    Some(Event::Text(delta)) => {
+                        private = false;
+                        text.push_str(&delta);
+                        if !observe(&delta) {
+                            break 'session Finish::Cancelled;
+                        }
+                    }
+                    Some(Event::Usage(n)) => usage = prior.and_then(|p| p.checked_add(n)),
+                    Some(Event::Selection(p)) => {
+                        if selection.replace(p).is_some() {
+                            break 'session Finish::Invalid;
+                        }
+                    }
+                    Some(Event::Fragment { id, tool, args }) => {
+                        if id.is_empty() {
+                            break 'session Finish::Invalid;
+                        }
+                        if let Some((_, kind, buffer)) = calls.iter_mut().find(|c| c.0 == id) {
+                            if *kind != tool {
+                                break 'session Finish::Invalid;
+                            }
+                            buffer.push_str(&args);
+                        } else {
+                            calls.push((id, tool, args));
+                        }
+                    }
+                    Some(Event::Ignore) => (),
+                    Some(Event::Refusal(reason)) => break 'session Finish::Refused(reason),
+                    Some(Event::End) => break,
+                }
+            }
+
+            if calls.is_empty() {
+                break Finish::Complete(selection);
+            }
+            if selection.is_some() {
+                break Finish::Invalid;
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                break Finish::Limit;
+            }
+            // Materialize the entire batch before asking even the first question.
+            let mut ready = Vec::with_capacity(calls.len());
+            for (id, tool, args) in calls {
+                let Some(input) = prepare(tool, &args) else {
+                    break 'session Finish::Invalid;
+                };
+                ready.push((id, input));
+            }
+            private = false;
+            let Some(batch) = Approved::check(ready, &mut approve).await else {
+                break Finish::Cancelled;
+            };
+            replies = batch.execute(&mut execute);
+            prior = usage;
+        };
+        Conversation { text, usage, finish }
+    }
+}
+
+pub enum DocumentError {
+    Interrupted,
+    Limit,
+}
+
+/// Open and read a single bounded response without running a conversation.
+pub async fn document<E, Read: Future<Output = Result<Option<String>, E>>>(
+    open: impl Future<Output = Result<(), E>>,
+    read: impl FnOnce() -> Read,
+    max_bytes: usize,
+) -> Result<String, DocumentError> {
+    open.await.map_err(|_| DocumentError::Interrupted)?;
+    let Some(data) = read().await.map_err(|_| DocumentError::Interrupted)? else {
+        return Err(DocumentError::Interrupted);
+    };
+    if data.len() > max_bytes {
+        return Err(DocumentError::Limit);
+    }
+    Ok(data)
+}
+
+/// Require an object even for serde structs that accept positional arrays.
+pub fn object<'a, T: serde::Deserialize<'a>>(raw: &'a str) -> Option<T> {
+    if !raw.trim_start().starts_with('{') {
+        return None;
+    }
+    serde_json::from_str(raw).ok()
+}
+
+/// Require one validated result per request position, independent of wire order.
+pub fn align<T>(count: usize, rows: impl IntoIterator<Item = Option<(usize, T)>>) -> Option<Vec<T>> {
+    let mut ordered: Vec<_> = (0..count).map(|_| None).collect();
+    for row in rows {
+        let (index, value) = row?;
+        if ordered.get_mut(index)?.replace(value).is_some() {
+            return None;
+        }
+    }
+    ordered.into_iter().collect()
+}

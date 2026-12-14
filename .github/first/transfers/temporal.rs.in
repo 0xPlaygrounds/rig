@@ -1,0 +1,235 @@
+//! Selection at the first public tool fragment, not at headers or EOF.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::Poll;
+use std::time::Duration;
+
+use anyhow::{Result, bail, ensure};
+use bytes::Bytes;
+use futures::StreamExt;
+use http::{Request, Response};
+use rig_core::ProviderError;
+use rig_core::completion::CompletionRequest;
+use rig_core::driver::{Backoff, Deadline, Fallback, Hedge, PolicyClock, RetryPolicy};
+use rig_core::http_client::{DynHttpClient, Error, HttpClientExt, RequestBody};
+use rig_core::kit::Manual;
+use rig_core::message::AssistantContent;
+use rig_core::providers::openai::OpenAIConfig;
+use rig_core::session::Clock;
+use rig_core::streaming::{Item, Part, PartKind, StreamEvent};
+use rig_core::wasm_compat::{WasmBoxedFuture, WasmBoxedStream};
+use serde_json::{Value, json};
+
+const TICK: Duration = Duration::from_millis(10);
+
+#[derive(Clone)]
+struct Time(Manual);
+
+impl PolicyClock for Time {
+    fn now(&self) -> Duration {
+        self.0.now()
+    }
+
+    fn sleep_until(&self, at: Duration) -> WasmBoxedFuture<'static, ()> {
+        Box::pin(self.0.wait_until(at))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Case {
+    HedgeWins,
+    PrimaryWins,
+    Deadline,
+    Cut,
+}
+
+#[derive(Default, Debug)]
+struct Trace {
+    sends: Vec<(Duration, Vec<u8>)>,
+    drops: Vec<(usize, Duration)>,
+}
+
+#[derive(Clone)]
+struct Edge {
+    case: Case,
+    time: Time,
+    trace: Arc<Mutex<Trace>>,
+}
+
+impl Edge {
+    fn log(&self) -> MutexGuard<'_, Trace> {
+        self.trace.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+struct Body(Edge, usize);
+
+impl Drop for Body {
+    fn drop(&mut self) {
+        self.0.log().drops.push((self.1, self.0.time.now()));
+    }
+}
+
+fn chunk(delta: Value, reason: Option<&str>) -> Bytes {
+    let value = json!({
+        "id":"chatcmpl-trial", "object":"chat.completion.chunk", "created":1,
+        "model":"gpt-4o-mini",
+        "choices":[{"index":0,"delta":delta,"finish_reason":reason}]
+    });
+    Bytes::from(format!("data: {value}\n\n"))
+}
+
+impl HttpClientExt for Edge {
+    fn send(
+        &self,
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>>
+    + Send
+    + 'static {
+        let edge = self.clone();
+        async move {
+            let bytes = match req.body() {
+                RequestBody::Bytes(b) => b.to_vec(),
+                RequestBody::Multipart(_) => Vec::new(),
+            };
+            let n = {
+                let mut trace = edge.log();
+                let n = trace.sends.len();
+                trace.sends.push((edge.time.now(), bytes));
+                n
+            };
+            let body = Body(edge.clone(), n);
+            let stream: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(async_stream::stream! {
+                let _guard = body;
+                let first = usize::from(edge.case != Case::PrimaryWins);
+                let id = if n == 0 { "primary" } else { "hedge" };
+                yield Ok(chunk(json!({"tool_calls":[{"index":0,"id":id,"type":"function"}]}), None));
+                let due = if edge.case == Case::Deadline { 7 } else if n == first { 3 } else { 4 };
+                edge.time.sleep_until(TICK * due).await;
+                let name = if n == first { "keep" } else { "stale" };
+                yield Ok(chunk(json!({"tool_calls":[{"index":0,"function":{
+                    "name":name,"arguments":"{\"x\":"
+                }}]}), None));
+                edge.time.sleep_until(TICK * 5).await;
+                if edge.case != Case::Cut || n != first {
+                    yield Ok(chunk(json!({"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}), None));
+                    yield Ok(chunk(json!({}), Some("tool_calls")));
+                    yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+                }
+            });
+            Ok(Response::builder().header("content-type", "text/event-stream").body(stream)?)
+        }
+    }
+}
+
+async fn trial(case: Case) -> Result<()> {
+    let edge = Edge {
+        case,
+        time: Time(Manual::capped(10_000)),
+        trace: Arc::default(),
+    };
+    let model = OpenAIConfig::new("sk-test")
+        .with_base_url("https://example.test/v1")
+        .connect(DynHttpClient::new(edge.clone()))
+        .chat("gpt-4o-mini")
+        .with_clock(Arc::new(edge.time.clone()))
+        .layer(Hedge::after(TICK * 2))
+        .layer(Deadline::total(TICK * 6))
+        .layer(RetryPolicy::new(1).with_backoff(Backoff::fixed(Duration::ZERO)))
+        .layer(Fallback::to(["backup"]));
+    let mut stream = model.stream(CompletionRequest::new("call keep"))?;
+    let loser = usize::from(case == Case::PrimaryWins);
+    let mut events = Vec::new();
+    let mut ended = false;
+    let mut failed = false;
+    for t in 0..=6 {
+        edge.time.0.set(TICK * t);
+        for _ in 0..8 {
+            match futures::poll!(stream.next()) {
+                Poll::Pending => break,
+                Poll::Ready(None) => {
+                    ended = true;
+                    break;
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    ensure!(!failed);
+                    ensure!(match (&error, case, t) {
+                        (ProviderError::TimedOut(d), Case::Deadline, 6) => *d == TICK * 6,
+                        (ProviderError::Truncated, Case::Cut, 5) => true,
+                        _ => false,
+                    }, "{case:?} at {t}: {error:?}");
+                    failed = true;
+                }
+                Poll::Ready(Some(Ok(item))) => {
+                    ensure!(!failed && case != Case::Deadline);
+                    if events.is_empty() {
+                        ensure!(edge.log().drops == [(loser, TICK * 3)]);
+                    }
+                    let Item::Event(event) = item else { bail!("unexpected non-event") };
+                    ensure!(event.part() == Part::new(0));
+                    events.push((t, event));
+                }
+            }
+        }
+        let trace = edge.log();
+        ensure!(trace.sends.len() == if t < 2 { 1 } else { 2 }, "{case:?} tick {t}");
+        let end = if case == Case::Deadline { 6 } else { 5 };
+        ensure!(ended == (t == end), "{case:?} tick {t}: {events:?}");
+        if ended {
+            break;
+        }
+        if case == Case::Deadline || t < 3 {
+            ensure!(trace.drops.is_empty() && events.is_empty());
+        } else {
+            ensure!(trace.drops == [(loser, TICK * 3)] && events.len() == 2);
+        }
+    }
+    let trace = edge.log();
+    let [(start, a), (hedge, b)] = trace.sends.as_slice() else { bail!("wrong sends") };
+    ensure!(start.is_zero() && *hedge == TICK * 2 && !a.is_empty() && a == b);
+    ensure!(trace.drops.len() == 2);
+    if case == Case::Deadline {
+        ensure!(failed && events.is_empty());
+        for n in 0..2 {
+            ensure!(trace.drops.contains(&(n, TICK * 6)));
+        }
+        return Ok(());
+    }
+    ensure!(trace.drops.last() == Some(&(1 - loser, TICK * 5)));
+    let [(3, StreamEvent::Start { kind: PartKind::ToolCall, name: Some(name), .. }),
+         (3, StreamEvent::Arguments { json: prefix, .. }), rest @ ..] = events.as_slice()
+    else { bail!("missing live tool: {events:?}") };
+    ensure!(name.as_str() == "keep" && prefix == "{\"x\":");
+    if case == Case::Cut {
+        ensure!(failed && rest.is_empty() && stream.partial().choice.is_empty());
+        return Ok(());
+    }
+    let [(5, StreamEvent::Arguments { json: suffix, .. }),
+         (5, StreamEvent::End { content: AssistantContent::ToolCall(call), .. })] = rest
+    else { bail!("wrong completion: {rest:?}") };
+    ensure!(!failed && suffix == "1}");
+    ensure!(call.id.wire() == if loser == 0 { "hedge" } else { "primary" });
+    ensure!(call.function.name.as_str() == "keep" && call.function.arguments_value() == json!({"x":1}));
+    ensure!(matches!(stream.partial().choice.as_slice(), [AssistantContent::ToolCall(c)] if c == call));
+    Ok(())
+}
+
+#[tokio::test]
+async fn hedge_wins() -> Result<()> {
+    trial(Case::HedgeWins).await
+}
+
+#[tokio::test]
+async fn primary_wins() -> Result<()> {
+    trial(Case::PrimaryWins).await
+}
+
+#[tokio::test]
+async fn precommit_deadline() -> Result<()> {
+    trial(Case::Deadline).await
+}
+
+#[tokio::test]
+async fn postcommit_disconnect() -> Result<()> {
+    trial(Case::Cut).await
+}

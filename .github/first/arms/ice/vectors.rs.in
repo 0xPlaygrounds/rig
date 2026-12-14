@@ -1,0 +1,41 @@
+use crate::wire::{fetch, present};
+use bench_port::{End, Port};
+use candidate::{align, object};
+use serde::Deserialize;
+use serde_json::{json, value::RawValue};
+
+#[derive(Deserialize)]
+struct Batch<'a> {
+    #[serde(borrow)]
+    rows: Vec<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct Row {
+    index: usize,
+    #[serde(default, deserialize_with = "present")]
+    vector: Option<[f32; 2]>,
+    #[serde(default, deserialize_with = "present")]
+    missing: Option<bool>,
+}
+
+pub async fn embed(port: Port, texts: &[&str]) -> Result<Vec<Option<[f32; 2]>>, End> {
+    if texts.is_empty() {
+        return Err(End::Invalid);
+    }
+    if texts.len() > 32 || texts.iter().any(|s| s.len() > 512) {
+        return Err(End::Limit);
+    }
+    let raw = fetch(port, json!({"embed": texts}).to_string()).await?;
+    let batch: Batch<'_> = object(&raw).ok_or(End::Invalid)?;
+    let rows = batch.rows.into_iter().map(|token| {
+        let row: Row = object(token.get())?;
+        let vector = match (row.vector, row.missing) {
+            (Some(v), None) if v.iter().all(|n| n.is_finite()) => Some(v),
+            (None, Some(true)) => None,
+            _ => return None,
+        };
+        Some((row.index, vector))
+    });
+    align(texts.len(), rows).ok_or(End::Invalid)
+}

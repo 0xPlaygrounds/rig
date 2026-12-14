@@ -1,0 +1,113 @@
+use bench_port::{Branch, Day, End, Port, Report};
+use candidate::{Conversation, Event, Finish, Limits};
+use serde_json::json;
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Initial,
+    Decision,
+    FollowUp,
+}
+
+async fn answer(
+    port: &Port,
+    ask: &str,
+    history: &[&str],
+    lookup: &mut Option<(String, String)>,
+) -> Conversation<(Branch, Day)> {
+    let mut phase = if history.is_empty() { Phase::Initial } else { Phase::FollowUp };
+    let mut requested = false;
+    let mut selected = false;
+    let mut spoke = false;
+    Limits {
+        turns: if history.is_empty() { 2 } else { 1 },
+        frames_per_turn: 8,
+        frame_bytes: 255,
+    }
+    .run(
+        |replies: Vec<(String, String)>| {
+            let results = replies.into_iter().map(|(id, branch)| {
+                json!({"id": id, "branch": branch})
+            }).collect::<Vec<_>>();
+            port.open(json!({"ask": ask, "results": results, "history": history}).to_string())
+        },
+        || port.pull(),
+        |line| {
+            if line == "done" {
+                match phase {
+                    Phase::Initial if requested => {
+                        phase = Phase::Decision;
+                        spoke = false;
+                    }
+                    Phase::Decision if !selected || !spoke => return None,
+                    Phase::Initial | Phase::FollowUp if !spoke => return None,
+                    _ => {}
+                }
+                return Some(Event::End);
+            }
+            let (kind, payload) = line.split_once('|')?;
+            Some(match kind {
+                "say" => {
+                    spoke = true;
+                    Event::Text(payload.to_owned())
+                }
+                "find" if matches!(phase, Phase::Initial) && !requested => {
+                    requested = true;
+                    Event::Fragment { id: "lookup".into(), tool: (), args: payload.to_owned() }
+                }
+                "pick" if matches!(phase, Phase::Decision) && !selected => {
+                    let (branch, day) = payload.split_once('|')?;
+                    let branch = match branch {
+                        "East" => Branch::East,
+                        "West" => Branch::West,
+                        _ => return None,
+                    };
+                    let day = match day {
+                        "today" => Day::Today,
+                        "tomorrow" => Day::Tomorrow,
+                        _ => return None,
+                    };
+                    selected = true;
+                    Event::Selection((branch, day))
+                }
+                _ => return None,
+            })
+        },
+        |delta| port.show(delta),
+        |(), title| Some(title.to_owned()),
+        |id, title| {
+            let branch = port.find(id, &title);
+            *lookup = Some((title, branch.clone()));
+            branch
+        },
+    )
+    .await
+}
+
+fn report(answer: Conversation<(Branch, Day)>) -> Report {
+    let (end, pick) = match answer.finish {
+        Finish::Complete(pick) => (End::Complete, pick),
+        Finish::Invalid => (End::Invalid, None),
+        Finish::Interrupted => (End::Interrupted, None),
+        Finish::Limit => (End::Limit, None),
+        Finish::Cancelled => (End::Cancelled, None),
+        Finish::Refused(_) => (End::Refused, None),
+    };
+    Report { text: answer.text, pick, total: None, end }
+}
+
+pub async fn desk(port: Port, question: &str, follow_up: &str) -> Report {
+    let mut lookup = None;
+    let first = report(answer(&port, question, &[], &mut lookup).await);
+    let Some(pick) = first.pick else { return first };
+    let Some((title, branch)) = lookup else {
+        return Report { pick: None, end: End::Invalid, ..first };
+    };
+    let history = [question, &title, &branch, &first.text];
+    let last = report(answer(&port, follow_up, &history, &mut None).await);
+    Report {
+        text: first.text + &last.text,
+        pick: (last.end == End::Complete).then_some(pick),
+        ..last
+    }
+}

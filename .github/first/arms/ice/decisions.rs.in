@@ -1,0 +1,125 @@
+use crate::wire::fetch;
+use bench_port::{End, Inspection, Port, Score};
+use candidate::{align, object};
+use serde::Deserialize;
+use serde_json::{json, value::RawValue};
+
+#[derive(Deserialize)]
+struct Batch<'a> {
+    #[serde(borrow)]
+    answers: Vec<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Choice {
+    Boolean(bool),
+    Word(String),
+}
+
+#[derive(Deserialize)]
+struct Answer<'a> {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(borrow)]
+    probability: Option<&'a RawValue>,
+    #[serde(borrow)]
+    choice: Option<&'a RawValue>,
+    #[serde(borrow)]
+    reason: Option<&'a RawValue>,
+}
+
+// Keep the validating token paired with its score through alignment.
+fn validate<'a>(names: &[&str], raw: &'a str) -> Option<Vec<(Score, &'a RawValue)>> {
+    let batch: Batch<'_> = object(raw)?;
+    let rows = batch.answers.into_iter().map(|token| {
+        let answer: Answer<'_> = object(token.get())?;
+        let index = names.iter().position(|s| *s == answer.name.as_str())?;
+        let score = match answer.kind.as_str() {
+            "predicate" if index % 2 == 0 => {
+                let p: f64 = serde_json::from_str(answer.probability?.get()).ok()?;
+                if !(0.0..=1.0).contains(&p) {
+                    return None;
+                }
+                Score::Predicate(p)
+            }
+            "choice" if index % 2 == 1 => {
+                let choice: Choice = serde_json::from_str(answer.choice?.get()).ok()?;
+                Score::Flag(match choice {
+                    Choice::Boolean(flag) => flag,
+                    Choice::Word(s) => s.parse().ok()?,
+                })
+            }
+            "refusal" => {
+                serde_json::from_str::<String>(answer.reason?.get()).ok()?;
+                Score::Refusal
+            }
+            _ => return None,
+        };
+        Some((index, (score, token)))
+    });
+    align(names.len(), rows)
+}
+
+async fn ask(port: Port, names: &[&str]) -> Result<String, End> {
+    if names.len() > 32 || names.iter().any(|s| s.len() > 128) {
+        return Err(End::Limit);
+    }
+    let mut seen = std::collections::HashSet::new();
+    if names.is_empty() || names.iter().any(|n| n.is_empty() || !seen.insert(*n)) {
+        return Err(End::Invalid);
+    }
+    fetch(port, json!({"questions": names}).to_string()).await
+}
+
+pub struct Audit {
+    scores: Result<Vec<Score>, End>,
+    original: Option<Box<str>>,
+    ranges: Vec<std::ops::Range<usize>>,
+}
+
+impl Inspection for Audit {
+    fn result(&self) -> Result<&[Score], End> {
+        self.scores.as_deref().map_err(|e| *e)
+    }
+
+    fn document(&self) -> Option<&[u8]> {
+        Some(self.original.as_deref()?.as_bytes())
+    }
+
+    fn row(&self, index: usize) -> Option<&[u8]> {
+        self.document()?.get(self.ranges.get(index)?.clone())
+    }
+}
+
+impl Audit {
+    pub fn project<'a, T: Deserialize<'a>>(&'a self, index: usize) -> Option<T> {
+        serde_json::from_slice(self.row(index)?).ok()
+    }
+}
+
+pub async fn audit(port: Port, names: &[&str], cap: usize) -> Audit {
+    let raw = match ask(port, names).await {
+        Ok(raw) => raw,
+        Err(end) => return Audit { scores: Err(end), original: None, ranges: Vec::new() },
+    };
+    let retain = cap != 0 && raw.len() <= cap;
+    let mut ranges = Vec::new();
+    let scores = validate(names, &raw).ok_or(End::Invalid).map(|rows| {
+        rows.into_iter().map(|(score, token)| {
+            if retain {
+                // Borrowed RawValue is a subslice of this exact document.
+                let text = token.get();
+                let start = text.as_ptr() as usize - raw.as_ptr() as usize;
+                ranges.push(start..start + text.len());
+            }
+            score
+        }).collect()
+    });
+    Audit { scores, original: retain.then(|| raw.into_boxed_str()), ranges }
+}
+
+pub async fn judge(port: Port, names: &[&str]) -> Result<Vec<Score>, End> {
+    audit(port, names, 0).await.scores
+}
