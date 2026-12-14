@@ -127,7 +127,10 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
         ));
     }
     if !setup.tools.is_empty()
-        && !matches!(config.delegation.as_ref(), Delegation::Auto | Delegation::Client)
+        && !matches!(
+            config.delegation.as_ref(),
+            Delegation::Auto | Delegation::Client
+        )
     {
         return Err(SetupError::new(
             "tools",

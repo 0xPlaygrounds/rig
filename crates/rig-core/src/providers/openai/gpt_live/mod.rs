@@ -1048,7 +1048,10 @@ impl<W: LiveWire> GptLive<W> {
                             return Ok(ControlFlow::Continue(()));
                         }
                         let evicted = if self.pending_decisions.len() == MAX_PENDING_DECISIONS {
-                            let id = self.pending_decisions.shift_remove_index(0).map(|(id, _)| id);
+                            let id = self
+                                .pending_decisions
+                                .shift_remove_index(0)
+                                .map(|(id, _)| id);
                             let terminal = DecisionId {
                                 delegation: id.clone(),
                                 event: None,
@@ -1843,7 +1846,12 @@ impl<W: LiveWire> GptLive<W> {
                 && let Some(name) = &id.delegation
             {
                 // Only the replay could have been checked against this question set.
-                if self.pending_decisions.get(name).and_then(|d| d.questions()).is_some() {
+                if self
+                    .pending_decisions
+                    .get(name)
+                    .and_then(|d| d.questions())
+                    .is_some()
+                {
                     if !checked_completion {
                         return Ok(DecisionMatch::Replay);
                     }

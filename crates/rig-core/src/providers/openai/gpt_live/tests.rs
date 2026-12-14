@@ -4003,7 +4003,10 @@ fn restoring_a_prefix_never_recycles_a_wire_id() {
     let old = first.native(GptLiveControl::Describe);
     let echo = json!({"type":"session.updated","client_event_id":format!("c-{old}")});
     first.read([echo.clone()]);
-    assert!(matches!(first.told().first(), Some(LiveEvent::Accepted { .. })));
+    assert!(matches!(
+        first.told().first(),
+        Some(LiveEvent::Accepted { .. })
+    ));
     let machine = first
         .session
         .into_machine()
@@ -4012,22 +4015,30 @@ fn restoring_a_prefix_never_recycles_a_wire_id() {
     let mut resumed = Bench::open(machine);
     let new = resumed.native(GptLiveControl::Describe);
     resumed.read([echo]);
-    assert!(resumed.told().is_empty(), "late echo accepted after reconfiguration");
+    assert!(
+        resumed.told().is_empty(),
+        "late echo accepted after reconfiguration"
+    );
     assert!(new > old);
     let sent = resumed.sent();
     let wire = sent.last().and_then(|frame| frame.get("client_event_id"));
     resumed.read([json!({"type":"session.updated","client_event_id":wire})]);
-    assert!(matches!(resumed.told().first(), Some(LiveEvent::Accepted { command, .. }) if *command == new));
+    assert!(
+        matches!(resumed.told().first(), Some(LiveEvent::Accepted { command, .. }) if *command == new)
+    );
 }
 
 #[test]
 fn decision_contract_survives_replacing_the_machine_configuration() {
     let named = |name: &str| crate::decision::Question::predicate(Some(name.into()), "Ready?");
     let first = strict_predicate(named("old"));
-    let machine = first.session.into_machine().with_delegation(Delegation::Decisions {
-        model: "gpt-6-luna".into(),
-        questions: vec![named("new")],
-    });
+    let machine = first
+        .session
+        .into_machine()
+        .with_delegation(Delegation::Decisions {
+            model: "gpt-6-luna".into(),
+            questions: vec![named("new")],
+        });
     let mut bench = Bench::open(machine);
     assert!(bench.sent().is_empty());
     bench.read([decision_owner("b"), decision_owner("a")]);
@@ -4039,11 +4050,13 @@ fn decision_contract_survives_replacing_the_machine_configuration() {
         predicate_answer("second", Some("b"), "new"),
     ]);
     let events = bench.told();
-    assert!(matches!(events.as_slice(), [
+    assert!(
+        matches!(events.as_slice(), [
         LiveEvent::Native(GptLiveEvent::Decided { delegation: Some(a), decision: left, .. }),
         LiveEvent::Native(GptLiveEvent::Decided { delegation: Some(b), decision: right, .. }),
     ] if a == "a" && b == "b" && left.answers.is_matched() && right.answers.is_matched()),
-        "pending delegation lost its original questions");
+        "pending delegation lost its original questions"
+    );
 }
 
 #[test]
@@ -4061,7 +4074,13 @@ fn decision_contract_survives_converting_to_a_call() {
     let [LiveEvent::Native(GptLiveEvent::Decided { decision, .. })] = events.as_slice() else {
         panic!("expected an unsolicited decision");
     };
-    let source = decision.answers.sources().expect("call lost decision source policy");
+    let source = decision
+        .answers
+        .sources()
+        .expect("call lost decision source policy");
     assert!(source.document().is_none());
-    assert_eq!(source.read::<Value>(0).ok().as_ref(), event.pointer("/answers/0"));
+    assert_eq!(
+        source.read::<Value>(0).ok().as_ref(),
+        event.pointer("/answers/0")
+    );
 }
