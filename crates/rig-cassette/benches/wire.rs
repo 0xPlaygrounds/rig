@@ -1087,20 +1087,18 @@ fn cohere_cited_reply(unicode: bool, count: usize) -> serde_json::Value {
 }
 #[divan::bench(args = ["ascii", "unicode"])]
 fn cohere_citations_120(bencher: divan::Bencher, kind: &str) {
-    use rig_core::wire::WireFrame;
-    let wire = rig_core::providers::cohere::NativeChat::new(
+    use rig_core::providers::cohere::NativeChat;
+    use rig_core::wire::Wire;
+    let wire = NativeChat::new(
         rig_core::providers::cohere::CohereConfig::new("bench"),
         "command-a-03-2025",
     );
     let raw = cohere_cited_reply(kind == "unicode", 120)
         .to_string()
         .into_bytes();
+    let frame = || <NativeChat as Wire>::Frame::from_bytes(raw.clone());
     let expected = or_exit(
-        rig_core::test_utils::history::decode(
-            &wire,
-            rig_core::wire::Mode::Unary,
-            [WireFrame::from_bytes(raw.clone())],
-        ),
+        rig_core::test_utils::history::decode(&wire, rig_core::wire::Mode::Unary, [frame()]),
         "decode cited cohere reply",
     );
     let cited = expected
@@ -1115,7 +1113,7 @@ fn cohere_citations_120(bencher: divan::Bencher, kind: &str) {
         format!("{kind}: expected 120 citations, got {cited}")
     });
     bencher
-        .with_inputs(|| WireFrame::from_bytes(raw.clone()))
+        .with_inputs(frame)
         .bench_local_values(|frame| {
             let reply = or_exit(
                 rig_core::test_utils::history::decode(&wire, rig_core::wire::Mode::Unary, [frame]),
