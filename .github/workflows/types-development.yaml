@@ -1,0 +1,124 @@
+name: Type study
+on: pull_request
+permissions:
+  contents: read
+concurrency:
+  group: type-study-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  inventory:
+    if: >-
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'refactor/simplify-type-boundaries'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      BASE: b7ff6685c2c6278fb6dfb324ac2e7bae1f08ff27
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare pinned worktree and analysis crate
+        shell: bash
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
+          mkdir "$RUNNER_TEMP/results"
+          cp -R .github/type-study/meter "$RUNNER_TEMP/meter"
+          cp Cargo.lock "$RUNNER_TEMP/meter/"
+          rustc -Vv
+          uname -m
+          cargo build --manifest-path "$RUNNER_TEMP/meter/Cargo.toml"
+          "$RUNNER_TEMP/meter/target/debug/rig-meter" --check
+      - name: Inventory both revisions
+        shell: bash
+        run: |
+          for label in base head; do
+            dir="$RUNNER_TEMP/base"
+            if [[ $label == head ]]; then dir="$GITHUB_WORKSPACE"; fi
+            cd "$dir"
+            for scope in shipping consumers; do
+              flags=()
+              if [[ $scope == consumers ]]; then flags+=(--consumers); fi
+              git ls-files -z '*.rs' ':!.github/type-study/**' | "$RUNNER_TEMP/meter/target/debug/rig-meter" "${flags[@]}" > "$RUNNER_TEMP/results/$label-$scope.tsv"
+            done
+          done
+      - name: Workspace formatter suggestions
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cargo fmt --all
+          git diff --no-ext-diff --no-textconv --diff-filter=M HEAD -- '*.rs' > "$RUNNER_TEMP/results/fmt.patch"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: type-study
+          path: ${{ runner.temp }}/results/
+          retention-days: 2
+          if-no-files-found: error
+      - name: Direct and erased response allocation controls
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/base"
+          cp "$GITHUB_WORKSPACE/.github/type-study/probe.rs.in" crates/rig-http/tests/grand.rs
+          cargo test --locked -p rig-http --features test-utils --test grand --no-run
+          cargo check --locked -p rig-http --features test-utils
+          failed=0
+          for label in base mono fold alternate domain plain; do
+            echo "::group::candidate $label"
+            patch="$GITHUB_WORKSPACE/.github/type-study/$label.patch"
+            if [[ $label != base ]]; then git apply --unidiff-zero "$patch"; fi
+            cargo clean -p rig-http
+            /usr/bin/time -f "$label check elapsed=%e peakKiB=%M" cargo check --locked -p rig-http --features test-utils || failed=1
+            cargo test --locked -p rig-http --features test-utils --test grand -- --nocapture --test-threads=1 || failed=1
+            cargo test --locked -p rig-http --features test-utils --lib --test integration || failed=1
+            if [[ $label != base ]]; then git apply -R --unidiff-zero "$patch"; fi
+            git diff --exit-code --stat
+            echo '::endgroup::'
+          done
+          exit "$failed"
+  consumers:
+    if: >-
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'refactor/simplify-type-boundaries'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BASE: b7ff6685c2c6278fb6dfb324ac2e7bae1f08ff27
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare baseline
+        run: git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
+      - name: Test external portable adapters
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/base"
+          cp -R "$GITHUB_WORKSPACE/.github/type-study/portable" portable
+          cp Cargo.lock portable/
+          cargo test --manifest-path portable/Cargo.toml
+          for feature in local-only escape-key escape-record; do
+            log="$RUNNER_TEMP/$feature.log"
+            if cargo check --manifest-path portable/Cargo.toml --locked --tests --features "$feature" >"$log" 2>&1; then exit 1; fi
+            if [[ $feature == local-only ]]; then grep -E 'cannot be (sent|shared)|E0277' "$log"; else grep -E 'E0515|E0597' "$log"; fi
+          done
+          cargo check --manifest-path portable/Cargo.toml --locked --tests --target wasm32-unknown-unknown
+      - name: Test interrupted stream and late evidence consumers
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/base"
+          cp "$GITHUB_WORKSPACE/.github/type-study/observe.rs.in" crates/rig-core/tests/observe.rs
+          cargo test --locked -p rig-core --features kit,test-utils --test observe -- --nocapture

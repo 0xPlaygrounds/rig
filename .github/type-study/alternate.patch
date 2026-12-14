@@ -1,0 +1,463 @@
+diff --git a/crates/rig-http/README.md b/crates/rig-http/README.md
+index aba5286cb..38024d849 100644
+--- a/crates/rig-http/README.md
++++ b/crates/rig-http/README.md
+@@ -24 +24 @@ A transport author depends on `rig-http` alone and implements
+-use rig_http::http_client::{HttpClientExt, DynHttpClient};
++use rig_http::http_client::{Bytes, Dispatch, HttpClientExt, Request, RequestBody, Response};
+@@ -26,2 +26,6 @@ use rig_http::http_client::{HttpClientExt, DynHttpClient};
+-fn erase(client: impl HttpClientExt + Clone + 'static) -> DynHttpClient {
+-    DynHttpClient::new(client)
++struct Fixed;
++
++impl HttpClientExt for Fixed {
++    fn send(&self, _: Request<RequestBody>) -> Dispatch {
++        Dispatch::complete(Response::new(Bytes::from_static(b"ok")))
++    }
+@@ -30,0 +35,5 @@ fn erase(client: impl HttpClientExt + Clone + 'static) -> DynHttpClient {
++`Dispatch::reply` accepts a response with a lazy chunk stream. `Dispatch::defer`
++accepts an owned future for a head that is not available yet. Awaiting either
++returns the same HTTP response with a boxed stream. `&dyn HttpClientExt` works
++directly. Use `DynHttpClient` for shared ownership and middleware.
++
+diff --git a/crates/rig-http/src/http_client/erased.rs b/crates/rig-http/src/http_client/erased.rs
+index a309583f8..8fa69eaf1 100644
+--- a/crates/rig-http/src/http_client/erased.rs
++++ b/crates/rig-http/src/http_client/erased.rs
+@@ -16 +16 @@ use std::sync::Arc;
+-use http::{Request, Response};
++use http::Request;
+@@ -19,29 +19 @@ use super::middleware::{Exchange, HttpMiddleware};
+-use super::{Bytes, Error, HttpClientExt, RequestBody};
+-use crate::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend, WasmCompatSync};
+-
+-/// Object-safe mirror of [`HttpClientExt`] with a boxed future. Private: the
+-/// only way to reach it is through [`DynHttpClient`].
+-pub(crate) trait ErasedHttpClient: WasmCompatSend + WasmCompatSync {
+-    fn send_boxed(
+-        &self,
+-        req: Request<RequestBody>,
+-    ) -> WasmBoxedFuture<
+-        'static,
+-        Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+-    >;
+-}
+-
+-impl<H> ErasedHttpClient for H
+-where
+-    H: HttpClientExt + 'static,
+-{
+-    fn send_boxed(
+-        &self,
+-        req: Request<RequestBody>,
+-    ) -> WasmBoxedFuture<
+-        'static,
+-        Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+-    > {
+-        Box::pin(self.send(req))
+-    }
+-}
++use super::{Dispatch, Error, HttpClientExt, RequestBody};
+@@ -62 +34 @@ pub struct DynHttpClient {
+-    inner: Arc<dyn ErasedHttpClient>,
++    inner: Arc<dyn HttpClientExt>,
+@@ -146,7 +118 @@ impl HttpClientExt for DynHttpClient {
+-    fn send(
+-        &self,
+-        req: Request<RequestBody>,
+-    ) -> impl Future<
+-        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+-    > + WasmCompatSend
+-    + 'static {
++    fn send(&self, req: Request<RequestBody>) -> Dispatch {
+@@ -154 +120 @@ impl HttpClientExt for DynHttpClient {
+-            return futures::future::Either::Left(self.inner.send_boxed(req));
++            return self.inner.send(req);
+@@ -158 +124 @@ impl HttpClientExt for DynHttpClient {
+-        futures::future::Either::Right(async move {
++        Dispatch::defer(async move {
+@@ -167 +133 @@ impl HttpClientExt for DynHttpClient {
+-                .send_boxed(Request::from_parts(parts, body))
++                .send(Request::from_parts(parts, body))
+diff --git a/crates/rig-http/src/http_client/erased/tests.rs b/crates/rig-http/src/http_client/erased/tests.rs
+index 1167c64fc..d312b3eab 100644
+--- a/crates/rig-http/src/http_client/erased/tests.rs
++++ b/crates/rig-http/src/http_client/erased/tests.rs
+@@ -333,8 +333,2 @@ mod middleware {
+-        fn send(
+-            &self,
+-            _req: Request<RequestBody>,
+-        ) -> impl Future<
+-            Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+-        > + WasmCompatSend
+-        + 'static {
+-            std::future::ready(Err(crate::http_client::Error::transient(
++        fn send(&self, _req: Request<RequestBody>) -> Dispatch {
++            Dispatch::failed(Error::transient(
+@@ -342 +336 @@ mod middleware {
+-            )))
++            ))
+diff --git a/crates/rig-http/src/http_client/mod.rs b/crates/rig-http/src/http_client/mod.rs
+index 9cc781453..6ee46f907 100644
+--- a/crates/rig-http/src/http_client/mod.rs
++++ b/crates/rig-http/src/http_client/mod.rs
+@@ -347,0 +348,54 @@ pub async fn reject_non_success(
++/// The future returned by [`HttpClientExt::send`]. Awaiting it delivers the
++/// response head without polling the body. Drop it to cancel the send.
++#[must_use = "await the dispatch to receive the response"]
++#[non_exhaustive]
++pub enum Dispatch {
++    /// A response or transport failure already available at send time.
++    Ready(std::future::Ready<<Self as Future>::Output>),
++    /// A transport that needs polling before it can deliver the head.
++    Pending(WasmBoxedFuture<'static, <Self as Future>::Output>),
++}
++
++impl Dispatch {
++    /// Reply immediately with the given head and a single chunk.
++    pub fn complete(response: Response<Bytes>) -> Self {
++        Self::reply(response.map(|bytes| futures::stream::iter([Ok(bytes)])))
++    }
++
++    /// Reply immediately with the given head. The caller pulls each chunk.
++    pub fn reply<S>(response: Response<S>) -> Self
++    where
++        S: futures::Stream<Item = Result<Bytes, Error>> + WasmCompatSend + 'static,
++    {
++        let response = response.map(|body| -> WasmBoxedStream<'static, _> { Box::pin(body) });
++        Self::Ready(std::future::ready(Ok(response)))
++    }
++
++    /// Fail without a response. A non-success HTTP status is still a reply.
++    pub fn failed(error: Error) -> Self {
++        Self::Ready(std::future::ready(Err(error)))
++    }
++
++    /// Poll `send` on demand. Return an already erased body so middleware
++    /// can forward it without allocating a second stream.
++    pub fn defer(
++        send: impl Future<Output = <Self as Future>::Output> + WasmCompatSend + 'static,
++    ) -> Self {
++        Self::Pending(Box::pin(send))
++    }
++}
++
++impl Future for Dispatch {
++    type Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>;
++
++    fn poll(
++        self: std::pin::Pin<&mut Self>,
++        cx: &mut std::task::Context<'_>,
++    ) -> std::task::Poll<Self::Output> {
++        match self.get_mut() {
++            Self::Ready(reply) => std::pin::Pin::new(reply).poll(cx),
++            Self::Pending(send) => send.as_mut().poll(cx),
++        }
++    }
++}
++
+@@ -361,7 +415 @@ pub trait HttpClientExt: WasmCompatSend + WasmCompatSync {
+-    fn send(
+-        &self,
+-        req: Request<RequestBody>,
+-    ) -> impl Future<
+-        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+-    > + WasmCompatSend
+-    + 'static;
++    fn send(&self, req: Request<RequestBody>) -> Dispatch;
+diff --git a/crates/rig-http/src/observer.rs b/crates/rig-http/src/observer.rs
+index 761771448..5b4d022e1 100644
+--- a/crates/rig-http/src/observer.rs
++++ b/crates/rig-http/src/observer.rs
+@@ -33 +33 @@ use http::{Request, Response};
+-use crate::http_client::{Error, HttpClientExt, NoBody, RequestBody};
++use crate::http_client::{Dispatch, Error, HttpClientExt, NoBody, RequestBody};
+@@ -343,7 +343 @@ where
+-    fn send(
+-        &self,
+-        req: Request<RequestBody>,
+-    ) -> impl Future<
+-        Output = Result<Response<WasmBoxedStream<'static, Result<bytes::Bytes, Error>>>, Error>,
+-    > + WasmCompatSend
+-    + 'static {
++    fn send(&self, req: Request<RequestBody>) -> Dispatch {
+@@ -351 +345 @@ where
+-        async move {
++        Dispatch::defer(async move {
+@@ -383 +377 @@ where
+-        }
++        })
+diff --git a/crates/rig-http/src/test_utils.rs b/crates/rig-http/src/test_utils.rs
+index e9d6e780f..15f94e166 100644
+--- a/crates/rig-http/src/test_utils.rs
++++ b/crates/rig-http/src/test_utils.rs
+@@ -6 +6 @@ use std::{
+-    future::{self, Future},
++    future,
+@@ -13,2 +13,2 @@ use crate::{
+-    http_client::{self, Error, HttpClientExt, Request, RequestBody, Response},
+-    wasm_compat::{WasmBoxedStream, WasmCompatSend},
++    http_client::{Dispatch, Error, HttpClientExt, Request, RequestBody, Response},
++    wasm_compat::WasmCompatSend,
+@@ -28,10 +28,4 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+-/// A reply with `status`, `headers` and `body`.
+-fn reply(
+-    status: http::StatusCode,
+-    headers: http::HeaderMap,
+-    body: WasmBoxedStream<'static, Result<Bytes, Error>>,
+-) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error> {
+-    let mut response = Response::builder()
+-        .status(status)
+-        .body(body)
+-        .map_err(http_client::Error::Protocol)?;
++/// A reply with `status`, `headers` and one chunk.
++fn reply(status: http::StatusCode, headers: http::HeaderMap, body: Bytes) -> Dispatch {
++    let mut response = Response::new(body);
++    *response.status_mut() = status;
+@@ -39 +33 @@ fn reply(
+-    Ok(response)
++    Dispatch::complete(response)
+@@ -44,4 +38,4 @@ fn event_stream(
+-    body: WasmBoxedStream<'static, Result<Bytes, Error>>,
+-) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error> {
+-    let mut headers = http::HeaderMap::new();
+-    headers.insert(
++    body: impl futures::Stream<Item = Result<Bytes, Error>> + WasmCompatSend + 'static,
++) -> Dispatch {
++    let mut response = Response::new(body);
++    response.headers_mut().insert(
+@@ -51,6 +45 @@ fn event_stream(
+-    reply(http::StatusCode::OK, headers, body)
+-}
+-
+-/// A body of the one chunk `bytes`.
+-fn one_chunk(bytes: Bytes) -> WasmBoxedStream<'static, Result<Bytes, Error>> {
+-    Box::pin(futures::stream::iter([Ok(bytes)]))
++    Dispatch::reply(response)
+@@ -127,3 +116 @@ impl MockHttpResponse {
+-    fn into_response(
+-        self,
+-    ) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error> {
++    fn into_response(self) -> Dispatch {
+@@ -136 +123 @@ impl MockHttpResponse {
+-        reply(status, headers.unwrap_or_default(), one_chunk(body))
++        reply(status, headers.unwrap_or_default(), body)
+@@ -210,7 +197 @@ impl HttpClientExt for RecordingHttpClient {
+-    fn send(
+-        &self,
+-        req: Request<RequestBody>,
+-    ) -> impl Future<
+-        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+-    > + WasmCompatSend
+-    + 'static {
++    fn send(&self, req: Request<RequestBody>) -> Dispatch {
+@@ -220 +201 @@ impl HttpClientExt for RecordingHttpClient {
+-        future::ready(response.into_response())
++        response.into_response()
+@@ -256,7 +237 @@ impl HttpClientExt for SequencedHttpClient {
+-    fn send(
+-        &self,
+-        req: Request<RequestBody>,
+-    ) -> impl Future<
+-        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+-    > + WasmCompatSend
+-    + 'static {
++    fn send(&self, req: Request<RequestBody>) -> Dispatch {
+@@ -274 +249 @@ impl HttpClientExt for SequencedHttpClient {
+-        future::ready(response.unwrap_or_else(not_implemented).into_response())
++        response.unwrap_or_else(not_implemented).into_response()
+@@ -286,8 +261,2 @@ impl HttpClientExt for MockStreamingClient {
+-    fn send(
+-        &self,
+-        _req: Request<RequestBody>,
+-    ) -> impl Future<
+-        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+-    > + WasmCompatSend
+-    + 'static {
+-        future::ready(event_stream(one_chunk(self.sse_bytes.clone())))
++    fn send(&self, _req: Request<RequestBody>) -> Dispatch {
++        event_stream(futures::stream::iter([Ok(self.sse_bytes.clone())]))
+@@ -303,8 +272,2 @@ impl HttpClientExt for SilentStreamingClient {
+-    fn send(
+-        &self,
+-        _req: Request<RequestBody>,
+-    ) -> impl Future<
+-        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+-    > + WasmCompatSend
+-    + 'static {
+-        future::pending()
++    fn send(&self, _req: Request<RequestBody>) -> Dispatch {
++        Dispatch::defer(future::pending())
+@@ -325,7 +288 @@ impl HttpClientExt for PacedStreamingClient {
+-    fn send(
+-        &self,
+-        _req: Request<RequestBody>,
+-    ) -> impl Future<
+-        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+-    > + WasmCompatSend
+-    + 'static {
++    fn send(&self, _req: Request<RequestBody>) -> Dispatch {
+@@ -336 +293 @@ impl HttpClientExt for PacedStreamingClient {
+-                Ok::<Bytes, http_client::Error>(Bytes::from_static(chunk.as_bytes()))
++                Ok::<Bytes, Error>(Bytes::from_static(chunk.as_bytes()))
+@@ -339 +296 @@ impl HttpClientExt for PacedStreamingClient {
+-        future::ready(event_stream(Box::pin(byte_stream)))
++        event_stream(byte_stream)
+@@ -370,9 +327,2 @@ impl HttpClientExt for HttpErrorStreamingClient {
+-    fn send(
+-        &self,
+-        _req: Request<RequestBody>,
+-    ) -> impl Future<
+-        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+-    > + WasmCompatSend
+-    + 'static {
+-        let body = one_chunk(self.body.clone().into());
+-        future::ready(reply(self.status, http::HeaderMap::new(), body))
++    fn send(&self, _req: Request<RequestBody>) -> Dispatch {
++        reply(self.status, http::HeaderMap::new(), self.body.clone().into())
+@@ -392,9 +342,2 @@ impl HttpClientExt for NonSuccessStreamingClient {
+-    fn send(
+-        &self,
+-        _req: Request<RequestBody>,
+-    ) -> impl Future<
+-        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+-    > + WasmCompatSend
+-    + 'static {
+-        let body = one_chunk(self.body.clone());
+-        future::ready(reply(self.status, self.headers.clone(), body))
++    fn send(&self, _req: Request<RequestBody>) -> Dispatch {
++        reply(self.status, self.headers.clone(), self.body.clone())
+@@ -421,9 +364,3 @@ impl HttpClientExt for SequencedStreamingHttpClient {
+-    fn send(
+-        &self,
+-        _req: Request<RequestBody>,
+-    ) -> impl Future<
+-        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+-    > + WasmCompatSend
+-    + 'static {
+-        future::ready(match lock(&self.chunks).take() {
+-            Some(chunks) => event_stream(Box::pin(futures::stream::iter(chunks))),
++    fn send(&self, _req: Request<RequestBody>) -> Dispatch {
++        match lock(&self.chunks).take() {
++            Some(chunks) => event_stream(futures::stream::iter(chunks)),
+@@ -433,3 +370 @@ impl HttpClientExt for SequencedStreamingHttpClient {
+-                one_chunk(Bytes::from_static(
+-                    b"streaming chunks should only be consumed once",
+-                )),
++                Bytes::from_static(b"streaming chunks should only be consumed once"),
+@@ -437 +372 @@ impl HttpClientExt for SequencedStreamingHttpClient {
+-        })
++        }
+diff --git a/crates/rig-http/tests/integration/main.rs b/crates/rig-http/tests/integration/main.rs
+index 229021bc7..a34e92878 100644
+--- a/crates/rig-http/tests/integration/main.rs
++++ b/crates/rig-http/tests/integration/main.rs
+@@ -0,0 +1 @@
++mod dispatch;
+diff --git a/crates/rig-http/tests/integration/observer.rs b/crates/rig-http/tests/integration/observer.rs
+index 1763faa88..df4dc2a43 100644
+--- a/crates/rig-http/tests/integration/observer.rs
++++ b/crates/rig-http/tests/integration/observer.rs
+@@ -5 +4,0 @@
+-use rig_http::wasm_compat::WasmBoxedStream;
+@@ -11 +10 @@ use http::{Request, Response, StatusCode};
+-use rig_http::http_client::{Error, HttpClientExt, NoBody, RequestBody};
++use rig_http::http_client::{Dispatch, Error, HttpClientExt, NoBody, RequestBody};
+@@ -99,17 +98,9 @@ impl HttpClientExt for StubHttp {
+-    fn send(
+-        &self,
+-        _req: Request<RequestBody>,
+-    ) -> impl std::future::Future<
+-        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+-    > + Send
+-    + 'static {
+-        let status = self.status;
+-        let chunks = self.chunks.clone();
+-        async move {
+-            let stream: WasmBoxedStream<'static, Result<Bytes, Error>> =
+-                Box::pin(futures::stream::iter(chunks.into_iter().map(Ok)));
+-            let resp = Response::builder()
+-                .status(status)
+-                .header("x-secret-response-header", "RESP_SECRET_CANARY")
+-                .body(stream)?;
+-            Ok(resp)
++    fn send(&self, _req: Request<RequestBody>) -> Dispatch {
++        let body = futures::stream::iter(self.chunks.clone().into_iter().map(Ok));
++        match Response::builder()
++            .status(self.status)
++            .header("x-secret-response-header", "RESP_SECRET_CANARY")
++            .body(body)
++        {
++            Ok(response) => Dispatch::reply(response),
++            Err(error) => Dispatch::failed(error.into()),
+diff --git a/crates/rig-http/tests/integration/dispatch.rs b/crates/rig-http/tests/integration/dispatch.rs
+new file mode 100644
+index 000000000..5ef4154f5
+--- /dev/null
++++ b/crates/rig-http/tests/integration/dispatch.rs
+@@ -0,0 +1,65 @@
++use std::sync::{
++    Arc,
++    atomic::{AtomicUsize, Ordering},
++};
++
++use futures::{StreamExt, executor::block_on, stream};
++use rig_http::http_client::{
++    Bytes, Dispatch, DynHttpClient, Error, HttpClientExt, Request, RequestBody, Response,
++};
++
++#[derive(Default)]
++struct Script(Arc<AtomicUsize>);
++
++impl HttpClientExt for Script {
++    fn send(&self, req: Request<RequestBody>) -> Dispatch {
++        if matches!(req.body(), RequestBody::Bytes(bytes) if bytes.is_empty()) {
++            return Dispatch::complete(Response::new(Bytes::from_static(b"\xff")));
++        }
++        let pulls = self.0.clone();
++        let chunks = stream::iter([
++            Ok(Bytes::from_static(b"first")),
++            Ok(Bytes::from_static(b"second")),
++            Err(Error::StreamEnded),
++        ])
++        .inspect(move |_| {
++            pulls.fetch_add(1, Ordering::Relaxed);
++        });
++        Dispatch::reply(Response::new(chunks))
++    }
++}
++
++fn request(client: &dyn HttpClientExt, bytes: &'static [u8]) -> Dispatch {
++    client.send(Request::new(Bytes::from_static(bytes).into()))
++}
++
++#[test]
++fn dispatch_outlives_the_client_and_only_consumes_requested_chunks() {
++    let result = block_on(async {
++        let script = Script::default();
++        let complete = request(&script, b"");
++        let pulls = script.0.clone();
++        let erased = DynHttpClient::new(script);
++        let partial = request(&erased, b"partial");
++        let interrupted = request(&erased, b"interrupted");
++        drop(erased);
++
++        let mut body = complete.await?.into_body();
++        assert!(matches!(body.next().await, Some(Ok(bytes)) if bytes == Bytes::from_static(b"\xff")));
++        assert!(body.next().await.is_none());
++
++        let mut body = partial.await?.into_body();
++        assert_eq!(pulls.load(Ordering::Relaxed), 0);
++        assert!(matches!(body.next().await, Some(Ok(bytes)) if bytes == "first"));
++        drop(body);
++        assert_eq!(pulls.load(Ordering::Relaxed), 1);
++
++        let mut body = interrupted.await?.into_body();
++        assert!(matches!(body.next().await, Some(Ok(bytes)) if bytes == "first"));
++        assert!(matches!(body.next().await, Some(Ok(bytes)) if bytes == "second"));
++        assert!(matches!(body.next().await, Some(Err(Error::StreamEnded))));
++        assert_eq!(pulls.load(Ordering::Relaxed), 4);
++        Ok::<_, Error>(())
++    });
++    assert!(result.is_ok(), "{result:?}");
++}

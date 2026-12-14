@@ -1,0 +1,65 @@
+use rig_http::http_client::{Bytes, DynHttpClient, Error, HttpClientExt, Request, RequestBody};
+use rig_http::test_utils::{RecordingHttpClient, SequencedStreamingHttpClient};
+use futures::StreamExt;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::hint::black_box;
+use std::mem::size_of_val;
+
+thread_local! { static COST: Cell<(usize,usize)> = const { Cell::new((0,0)) }; }
+struct Counted;
+#[global_allocator]
+static COUNT: Counted = Counted;
+// SAFETY: storage, alignment and lifetime are delegated unchanged to System.
+unsafe impl GlobalAlloc for Counted {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = COST.try_with(|c| {let (n,b)=c.get();c.set((n+1,b+layout.size()))});
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {unsafe{System.dealloc(p,l)}}
+}
+fn take() -> (usize,usize) { COST.replace((0,0)) }
+async fn measure(h: impl HttpClientExt, kind: &str, n: usize, fail: bool, cut: bool, report: bool) {
+    let req = Request::new(RequestBody::Bytes(Bytes::new()));
+    take();
+    let waiting = h.send(req);
+    let future_size = size_of_val(&waiting);
+    let reply = black_box(waiting).await.unwrap();
+    let mut body = reply.into_body();
+    let head = take();
+    let body_size = size_of_val(&body);
+    let mut count = 0;
+    let mut saw_error = false;
+    while let Some(item) = body.next().await {
+        match item {
+            Ok(bytes) => { assert_eq!(bytes.as_ref(),b"x"); count+=1; }
+            Err(e) => { assert!(e.is_transient()); saw_error=true; break; }
+        }
+        if cut {break;}
+    }
+    drop(body);
+    let drain = take();
+    assert_eq!((count,saw_error), (if cut {1} else {n}, fail && !cut));
+    if report {println!("MEASURE {kind} n={n} fail={fail} cut={cut} head={head:?} drain={drain:?} future={future_size} body={body_size}");}
+}
+#[test]
+fn allocation_workloads() {
+    futures::executor::block_on(async {
+        take();black_box(Box::new(black_box(42u64)));assert_eq!(take(),(1,8));assert_eq!(take(),(0,0));
+        for pass in 0..4 {
+            for erased in [false,true] {
+                let report = pass!=0;
+                let h = RecordingHttpClient::new(Bytes::from_static(b"x"));
+                if erased {measure(DynHttpClient::new(h),"erased-single",1,false,false,report).await;}
+                else {measure(h,"direct-single",1,false,false,report).await;}
+                for (n,fail,cut) in [(0,false,false),(1,false,false),(256,false,false),(3,true,false),(256,true,true)] {
+                    let mut frames: Vec<_>=(0..n).map(|_| Ok(Bytes::from_static(b"x"))).collect();
+                    if fail {frames.push(Err(Error::transient("interrupted")));}
+                    let h = SequencedStreamingHttpClient::new(frames);
+                    if erased {measure(DynHttpClient::new(h),"erased-stream",n,fail,cut,report).await;}
+                    else {measure(h,"direct-stream",n,fail,cut,report).await;}
+                }
+            }
+        }
+    });
+}
