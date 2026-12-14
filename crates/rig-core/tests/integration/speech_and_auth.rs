@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Result, ensure};
 use bytes::Bytes;
 use futures::StreamExt;
-use rig_core::audio_generation::{AudioEncoding, AudioGenerationRequestBuilder};
+use rig_core::audio_generation::{AudioEncoding, AudioGenerationRequest};
 use rig_core::driver::{Limits, Signed, StaticBearer};
 use rig_core::error::ProviderError;
 use rig_core::http_client::{
@@ -21,7 +21,7 @@ use rig_core::providers::groq;
 use rig_core::providers::openai::{GPT_4O_MINI_TTS, OpenAIConfig};
 use rig_core::providers::xai;
 use rig_core::streaming::Item;
-use rig_core::transcription::{TranscriptionRequestBuilder, WhisperLanguage};
+use rig_core::transcription::{TranscriptionRequest, WhisperLanguage};
 use rig_http::observer::{Observation, Observed, Observer, observing};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -143,11 +143,10 @@ async fn openai_tts_streams_pcm_incrementally_and_enforces_response_limit() -> R
     let model = client.audio_generation(GPT_4O_MINI_TTS);
 
     let request =
-        AudioGenerationRequestBuilder::new("One moment while I open the next question.", "marin")
+        AudioGenerationRequest::new("One moment while I open the next question.", "marin")
             .format(AudioEncoding::Pcm)
             .speed(1.0)
-            .instructions("Speak warmly.")
-            .build();
+            .instructions("Speak warmly.");
 
     // Limit to 1 minute of 24 kHz mono 16-bit PCM (2,880,000 bytes).
     let bounded = model.clone().layer(Limits::max_response_bytes(2_880_000));
@@ -209,11 +208,8 @@ async fn openai_tts_streams_pcm_incrementally_and_enforces_response_limit() -> R
         .connect(DynHttpClient::new(limit_http))
         .audio_generation(GPT_4O_MINI_TTS);
     let tight = limit_model.layer(Limits::max_response_bytes(6));
-    let mut tight_stream = tight.stream(
-        AudioGenerationRequestBuilder::new("Too long", "marin")
-            .format(AudioEncoding::Pcm)
-            .build(),
-    )?;
+    let mut tight_stream = tight
+        .stream(AudioGenerationRequest::new("Too long", "marin").format(AudioEncoding::Pcm))?;
     limit_tx.send(Bytes::from_static(&[1, 0, 2, 0])).await?;
     let first = tight_stream.next().await;
     ensure!(matches!(first, Some(Ok(Item::Event(_)))));
@@ -243,20 +239,18 @@ async fn groq_stt_preserves_container_mime_typed_language_and_response_limit() -
     // 1. WAV clip with explicit MIME (matching infer_audio_mime) and typed WhisperLanguage::En.
     let wav_mime = rig_core::transcription::infer_audio_mime("name_sam_rivera.wav")
         .ok_or_else(|| anyhow::anyhow!("expected audio/wav for .wav"))?;
-    let wav_req = TranscriptionRequestBuilder::new(b"RIFF\x24\x00\x00\x00WAVEfmt ".to_vec())
+    let wav_req = TranscriptionRequest::new(b"RIFF\x24\x00\x00\x00WAVEfmt ".to_vec())
         .filename("name_sam_rivera.wav".to_owned())
         .content_type(wav_mime)
-        .language(WhisperLanguage::En)
-        .build();
+        .language(WhisperLanguage::En);
     let wav_reply = model.call(wav_req).await?;
     ensure!(wav_reply.text.contains("Sam"));
 
     // 2. WebM container with explicit content_type.
-    let webm_req = TranscriptionRequestBuilder::new(vec![0x1a, 0x45, 0xdf, 0xa3])
+    let webm_req = TranscriptionRequest::new(vec![0x1a, 0x45, 0xdf, 0xa3])
         .filename("clip.webm".to_owned())
         .content_type("audio/webm")
-        .language(WhisperLanguage::Es)
-        .build();
+        .language(WhisperLanguage::Es);
     let _ = model.call(webm_req).await?;
 
     let sent = http.captured();
@@ -279,11 +273,7 @@ async fn groq_stt_preserves_container_mime_typed_language_and_response_limit() -
     // 3. Response byte limit rejects oversized transcription reply.
     let tight = model.layer(Limits::max_response_bytes(8));
     let err = tight
-        .call(
-            TranscriptionRequestBuilder::new(vec![0; 4])
-                .filename("a.wav".to_owned())
-                .build(),
-        )
+        .call(TranscriptionRequest::new(vec![0; 4]).filename("a.wav".to_owned()))
         .await
         .err()
         .ok_or_else(|| anyhow::anyhow!("expected TooLarge"))?;
@@ -387,7 +377,7 @@ async fn signed_transport_replaces_auth_keeps_observer_blind_and_speech_fails_cl
         .connect(DynHttpClient::new(empty_http))
         .audio_generation(GPT_4O_MINI_TTS);
     let empty_err = empty_model
-        .call(AudioGenerationRequestBuilder::new("Hello", "marin").build())
+        .call(AudioGenerationRequest::new("Hello", "marin"))
         .await
         .err()
         .ok_or_else(|| anyhow::anyhow!("expected error on empty audio body"))?;
@@ -399,21 +389,13 @@ async fn signed_transport_replaces_auth_keeps_observer_blind_and_speech_fails_cl
         .connect(DynHttpClient::new(http.clone()))
         .audio_generation(xai::GROK_4);
     let fmt_err = xai_model
-        .call(
-            AudioGenerationRequestBuilder::new("Hello", "eve")
-                .format(AudioEncoding::Pcm)
-                .build(),
-        )
+        .call(AudioGenerationRequest::new("Hello", "eve").format(AudioEncoding::Pcm))
         .await
         .err()
         .ok_or_else(|| anyhow::anyhow!("expected encode error for xAI format"))?;
     ensure!(matches!(fmt_err, ProviderError::Request(_)));
     let instr_err = xai_model
-        .call(
-            AudioGenerationRequestBuilder::new("Hello", "eve")
-                .instructions("Speak softly.")
-                .build(),
-        )
+        .call(AudioGenerationRequest::new("Hello", "eve").instructions("Speak softly."))
         .await
         .err()
         .ok_or_else(|| anyhow::anyhow!("expected encode error for xAI instructions"))?;

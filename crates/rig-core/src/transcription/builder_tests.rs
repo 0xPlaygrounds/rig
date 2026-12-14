@@ -1,7 +1,6 @@
 use serde_json::{Value, json};
 
-use super::*;
-use crate::transcription::TranscriptionRequestBuilder;
+use crate::transcription::TranscriptionRequest;
 
 fn fields(request: TranscriptionRequest) -> Value {
     json!({
@@ -24,40 +23,35 @@ fn builds_the_requests_the_typestate_builder_built() {
 
     let cases = [
         (
-            TranscriptionRequestBuilder::new(vec![1, 2, 3]).build(),
+            TranscriptionRequest::new(vec![1, 2, 3]),
             json!({"data": [1, 2, 3], "filename": "file", "language": null, "prompt": null,
                    "temperature": null, "additional_params": null}),
         ),
         (
-            TranscriptionRequestBuilder::new(vec![1])
+            TranscriptionRequest::new(vec![1])
                 .filename(Some("a.mp3".to_owned()))
                 .language("en".to_owned())
                 .prompt("ctx".to_owned())
-                .temperature(0.5)
-                .build(),
+                .temperature(0.5),
             json!({"data": [1], "filename": "a.mp3", "language": "en", "prompt": "ctx",
                    "temperature": 0.5, "additional_params": null}),
         ),
         (
-            TranscriptionRequestBuilder::new(vec![1])
+            TranscriptionRequest::new(vec![1])
                 .additional_params(json!({"a": 1, "nested": {"x": 1}}))
-                .additional_params(json!({"b": 2, "nested": {"y": 2}}))
-                .build(),
+                .additional_params(json!({"b": 2, "nested": {"y": 2}})),
             json!({"data": [1], "filename": "file", "language": null, "prompt": null,
                    "temperature": null, "additional_params": {"a": 1, "b": 2, "nested": {"y": 2}}}),
         ),
         (
-            TranscriptionRequestBuilder::from_file(&path)
-                .expect("reads")
-                .build(),
+            TranscriptionRequest::from_file(&path).expect("reads"),
             json!({"data": [9, 8, 7], "filename": "clip.wav", "language": null, "prompt": null,
                    "temperature": null, "additional_params": null}),
         ),
         (
-            TranscriptionRequestBuilder::from_file(&path)
+            TranscriptionRequest::from_file(&path)
                 .expect("reads")
-                .filename(None)
-                .build(),
+                .filename(None),
             json!({"data": [9, 8, 7], "filename": "file", "language": null, "prompt": null,
                    "temperature": null, "additional_params": null}),
         ),

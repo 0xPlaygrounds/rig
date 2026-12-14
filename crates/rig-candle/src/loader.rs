@@ -1,6 +1,5 @@
 //! Artifact parsing and Candle weight loading.
 
-use std::collections::HashSet;
 #[cfg(all(test, not(target_family = "wasm")))]
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -28,10 +27,10 @@ use crate::profile::{
 use crate::runtime::TestControl;
 use crate::runtime::{ConcurrencyGate, RuntimeDevice};
 use crate::validation::{
-    ModelIdentity, Qwen3Config, detect_model_family, metadata_usize, resolve_stop_tokens,
-    validate_checkpoint, validate_family_config, validate_gguf_metadata, validate_gguf_tensors,
-    validate_model_config, validate_qwen3_config, validate_qwen3_gguf_metadata,
-    validate_qwen3_gguf_tensors, validate_tokenizer,
+    ModelIdentity, Qwen3Config, detect_model_family, metadata_usize, validate_checkpoint,
+    validate_family_config, validate_gguf_metadata, validate_gguf_tensors, validate_model_config,
+    validate_qwen3_config, validate_qwen3_gguf_metadata, validate_qwen3_gguf_tensors,
+    validate_tokenizer,
 };
 
 pub(crate) struct LoadedModel {
@@ -200,87 +199,69 @@ fn prepare_model(
         .map_err(|error| CandleError::Configuration(error.to_string()))?;
     let tokenizer = Tokenizer::from_bytes(tokenizer_bytes)
         .map_err(|error| CandleError::TokenizerLoading(error.to_string()))?;
-    let is_qwen3 = identity.model_type.as_deref() == Some("qwen3")
+    let qwen = &ConversationProtocol::Qwen3.definition().config_identity;
+    let is_qwen3 = identity.model_type.as_deref() == Some(qwen.model_type)
         || identity
             .architectures
             .iter()
-            .any(|architecture| architecture == "Qwen3ForCausalLM");
-    if is_qwen3 {
+            .any(|architecture| architecture == qwen.architecture);
+    let select = |detected| {
+        if let Some(selected) = selected_family
+            && selected != detected
+        {
+            return Err(CandleError::ModelFamilyMismatch { selected, detected });
+        }
+        definition_for(detected, artifact_format)
+    };
+    let (profile, backend) = if is_qwen3 {
         let config: Qwen3Config = serde_json::from_slice(config_bytes)
             .map_err(|error| CandleError::Configuration(error.to_string()))?;
-        let detected_family = ConversationProtocol::Qwen3;
-        if let Some(selected) = selected_family
-            && selected != detected_family
-        {
-            return Err(CandleError::ModelFamilyMismatch {
-                selected,
-                detected: detected_family,
-            });
-        }
-        let definition = definition_for(detected_family, artifact_format)?;
+        let definition = select(ConversationProtocol::Qwen3)?;
         validate_qwen3_config(&config, definition)?;
-        validate_identity(
-            definition,
-            Some(config.model_type.as_str()),
-            &config.architectures,
-        )?;
-        validate_tokenizer_requirements(
+        let stops = validate_tokenizer_requirements(
             definition,
             &tokenizer,
             config.vocab_size,
             Some(config.bos_token_id),
             &[config.eos_token_id],
         )?;
-        let mut stop_tokens = HashSet::new();
-        stop_tokens.insert(config.eos_token_id);
-        return Ok(PreparedModel {
-            model_id: model_id(detected_family, config_bytes, tokenizer_bytes),
-            profile: ValidatedProfile::new(
-                definition,
-                config.vocab_size,
-                config.max_position_embeddings,
-                stop_tokens,
-            )?,
-            tokenizer,
-            backend: PreparedBackend::Qwen3Gguf(config),
-        });
-    }
-
-    let llama_config: LlamaConfig = serde_json::from_slice(config_bytes)
-        .map_err(|error| CandleError::Configuration(error.to_string()))?;
-    let config = llama_config.into_config(false);
-    validate_model_config(&config)?;
-    let detected_family = detect_model_family(&tokenizer)?;
-    if let Some(selected) = selected_family
-        && selected != detected_family
-    {
-        return Err(CandleError::ModelFamilyMismatch {
-            selected,
-            detected: detected_family,
-        });
-    }
-    let definition = definition_for(detected_family, artifact_format)?;
-    validate_identity(
-        definition,
-        identity.model_type.as_deref(),
-        &identity.architectures,
-    )?;
-    validate_family_config(config_bytes, &config, definition)?;
-    validate_tokenizer(&config, &tokenizer, definition)?;
-    let stop_tokens = resolve_stop_tokens(&config, &tokenizer, definition)?;
-    Ok(PreparedModel {
-        model_id: model_id(detected_family, config_bytes, tokenizer_bytes),
-        profile: ValidatedProfile::new(
+        let profile = ValidatedProfile::new(
             definition,
             config.vocab_size,
             config.max_position_embeddings,
-            stop_tokens,
-        )?,
-        tokenizer,
-        backend: match artifact_format {
+            stops,
+        )?;
+        (profile, PreparedBackend::Qwen3Gguf(config))
+    } else {
+        let llama_config: LlamaConfig = serde_json::from_slice(config_bytes)
+            .map_err(|error| CandleError::Configuration(error.to_string()))?;
+        let config = llama_config.into_config(false);
+        validate_model_config(&config)?;
+        let definition = select(detect_model_family(&tokenizer)?)?;
+        validate_identity(
+            definition,
+            identity.model_type.as_deref(),
+            &identity.architectures,
+        )?;
+        validate_family_config(&identity, &config, definition)?;
+        let stops = validate_tokenizer(&config, &tokenizer, definition)?;
+        let profile = ValidatedProfile::new(
+            definition,
+            config.vocab_size,
+            config.max_position_embeddings,
+            stops,
+        )?;
+        let backend = match artifact_format {
             ArtifactFormat::Safetensors => PreparedBackend::LlamaSafetensors(config),
             ArtifactFormat::Gguf => PreparedBackend::LlamaGguf(config),
-        },
+        };
+        (profile, backend)
+    };
+    Ok(PreparedModel {
+        model_id: model_id(profile.definition.protocol, config_bytes, tokenizer_bytes),
+        profile,
+        tokenizer,
+        backend,
     })
 }
 

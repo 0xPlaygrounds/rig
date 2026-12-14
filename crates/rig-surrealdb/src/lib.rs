@@ -90,11 +90,11 @@ impl SearchResult {
     pub fn into_result<T: DeserializeOwned>(
         self,
     ) -> Result<VectorSearchResult<T>, VectorStoreError> {
-        Ok(VectorSearchResult {
-            score: self.distance,
-            id: record_key_to_string(&self.id.key),
-            document: serde_json::from_str(&self.document).map_err(VectorStoreError::JsonError)?,
-        })
+        Ok(VectorSearchResult::new(
+            self.distance,
+            record_key_to_string(&self.id.key),
+            serde_json::from_str(&self.document)?,
+        ))
     }
 }
 
@@ -342,12 +342,7 @@ where
 
         let rows: Vec<SearchResult> = response.take(0).map_err(VectorStoreError::datastore)?;
 
-        let rows: Vec<VectorSearchResult<T>> = rows
-            .into_iter()
-            .map(SearchResult::into_result)
-            .collect::<Result<Vec<_>, _>>()?;
-
-        Ok(rows)
+        rows.into_iter().map(SearchResult::into_result).collect()
     }
 
     /// Like `top_n` but returns only scores and record ids, without
@@ -358,19 +353,13 @@ where
     ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
         let mut response = self.run_search_query(&req, false).await?;
 
-        let rows: Vec<SearchResultOnlyId> = response
-            .take::<Vec<SearchResultOnlyId>>(0)
-            .map_err(VectorStoreError::datastore)?;
+        let rows: Vec<SearchResultOnlyId> =
+            response.take(0).map_err(VectorStoreError::datastore)?;
 
-        let rows: Vec<VectorSearchIdResult> = rows
+        Ok(rows
             .into_iter()
-            .map(|row| VectorSearchIdResult {
-                score: row.distance,
-                id: record_key_to_string(&row.id.key),
-            })
-            .collect();
-
-        Ok(rows)
+            .map(|row| VectorSearchIdResult::new(row.distance, record_key_to_string(&row.id.key)))
+            .collect())
     }
 }
 

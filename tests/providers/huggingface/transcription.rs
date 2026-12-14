@@ -1,7 +1,7 @@
 //! Migrated from `examples/transcription.rs`.
 
 use rig::providers::huggingface;
-use rig::transcription::TranscriptionRequestBuilder;
+use rig::transcription::TranscriptionRequest;
 
 use crate::support::{AUDIO_FIXTURE_PATH, assert_nonempty_response};
 
@@ -12,9 +12,8 @@ async fn transcription_smoke() {
     let model = provider.transcription("whisper-large-v3");
     let response = model
         .call(
-            TranscriptionRequestBuilder::from_file(AUDIO_FIXTURE_PATH)
-                .expect("should be able to load audio fixture")
-                .build(),
+            TranscriptionRequest::from_file(AUDIO_FIXTURE_PATH)
+                .expect("should be able to load audio fixture"),
         )
         .await
         .expect("transcription should succeed");

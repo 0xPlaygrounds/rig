@@ -253,9 +253,7 @@ pub(super) fn generate_content_options(
                 Mapping::Send(json!({"serviceTier": "priority"}))
             }
         }),
-        verbosity: Mapping::of(fields.verbosity, |_| {
-            Mapping::unsupported("Gemini has no verbosity setting")
-        }),
+        verbosity: Mapping::refuse(fields.verbosity, "Gemini has no verbosity setting"),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |parallel| match parallel {
             true => Mapping::Omit("parallel function calls are the default"),
             false => Mapping::unsupported("Gemini cannot turn parallel function calls off"),
@@ -318,14 +316,15 @@ pub(super) fn interactions(facts: &ModelFacts, model: &str, fields: OptionFields
             ServiceTier::Flex => Mapping::Send(json!({"service_tier": "flex"})),
             ServiceTier::Priority => Mapping::Send(json!({"service_tier": "priority"})),
         }),
-        verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(NO_FIELD)),
+        verbosity: Mapping::refuse(fields.verbosity, NO_FIELD),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |parallel| match parallel {
             true => Mapping::Omit("parallel function calls are the default"),
             false => Mapping::unsupported(NO_FIELD),
         }),
-        top_p: Mapping::of(fields.top_p, |_| {
-            Mapping::unsupported("unverified for the Interactions API, which no longer lists it")
-        }),
+        top_p: Mapping::refuse(
+            fields.top_p,
+            "unverified for the Interactions API, which no longer lists it",
+        ),
         seed: Mapping::of(fields.seed, |seed| match i32::try_from(seed) {
             Ok(seed) => generation_config(json!({"seed": seed})),
             Err(_) => Mapping::unsupported("Gemini's seed is a 32-bit integer"),

@@ -175,6 +175,34 @@ fn a_streamed_reply_cites_what_the_unary_reply_cites() {
     assert_restated_agrees(&wire(), [frame(unary)], streamed.map(frame));
 }
 
+/// The final chunk cites a block closed in an earlier chunk, one just
+/// closed by a thought, and one still open when the metadata arrives.
+#[test]
+fn grounding_borrows_closed_queued_and_open_answer_blocks() {
+    let (first, rest) = ANSWER.split_at(bytes_of("Nico"));
+    let (middle, last) = rest.split_at(bytes_of("Oyarzabal") - first.len());
+    let mut claims = supports(0);
+    claims.insert(0, support(0, 0, "Spain won", &[0], &[0.75]));
+    let streamed = [
+        chunk(
+            json!([{"text": first}, {"text": "checking", "thought": true}]),
+            json!({}),
+        ),
+        finished(chunk(
+            json!([
+                {"text": middle}, {"text": "checking", "thought": true}, {"text": last}
+            ]),
+            grounding(claims),
+        )),
+    ];
+    let reply = decode(&wire(), Mode::Streaming, streamed.map(frame)).expect("the stream decodes");
+    let [first, middle, last] = texts(&reply)[..] else {
+        panic!("three text blocks")
+    };
+    assert_eq!(cited(first)[0].0.as_deref(), Some("Spain won"));
+    assert_eq!([cited(middle), cited(last)].concat(), expected_grounding());
+}
+
 /// A grounding chunk from retrieval without a URI cites its document, with
 /// the retrieved text; a map place cites its URI; a chunk index past the
 /// list and an unknown chunk cite nothing.

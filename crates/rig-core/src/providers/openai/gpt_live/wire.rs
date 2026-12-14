@@ -153,21 +153,14 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
     for item in &setup.history {
         match item {
             HistoryItem::Person(_) | HistoryItem::Assistant(_) => {}
-            HistoryItem::ToolCall { id, name, .. } | HistoryItem::ToolResult { id, name, .. } => {
+            HistoryItem::ToolCall { .. } | HistoryItem::ToolResult { .. } => {
                 let invalid = |why| SetupError::new("history", "tool_history", why);
                 if !responses {
                     return Err(invalid(
                         "tool call/result history items on GPT Live require Delegation::Responses",
                     ));
                 }
-                if id.trim().is_empty() || name.trim().is_empty() {
-                    return Err(invalid("tool history items require non-empty id and name"));
-                }
-                if let HistoryItem::ToolCall { arguments, .. } = item
-                    && !arguments.is_object()
-                {
-                    return Err(invalid("tool call history arguments must be a JSON object"));
-                }
+                item.validate_tool()?;
             }
             HistoryItem::Backend(value) => {
                 let invalid = |why| SetupError::new("history", "backend", why);
@@ -450,6 +443,7 @@ pub(super) fn startup_session<W: LiveWire>(
     config: &GptConfig,
     input_format: AudioFormat,
 ) -> Result<Value, SetupError> {
+    validate_setup_for_wire::<W>(setup, config, input_format)?;
     let mut session = Map::new();
     session.insert("model".to_owned(), Value::String(setup.model.clone()));
     session.insert(

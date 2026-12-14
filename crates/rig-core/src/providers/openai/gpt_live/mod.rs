@@ -61,14 +61,14 @@ use crate::http_client::{NoBody, Request};
 #[cfg(test)]
 use crate::live::encode;
 use crate::live::{
-    Answer, AudioFormat, AudioRoute, CallClosed, CommandId, CommandIds, CutSupport,
-    DEFAULT_CLOSE_WAIT, ErrorClass, ErrorMatch, ErrorPolicy, InputTrack, InputTrackState,
-    LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveInput, LiveLane,
-    LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket, LiveWire,
-    Offer, RawFrame, Receipt, Receipts, Replies, ReplyBoundary, ReplyEndReason, ReplyStatus,
-    SetupError, SilenceLevel, TrackAt, TranscriptFilter, UtteranceTracker, Utterances, Voice,
-    admitted, closed, contains_token, decode, encode_audio_frame, filter_fragment, parse_object,
-    send, send_mic_frame_until, send_typed, text,
+    Answer, AudioFormat, AudioRoute, CallClosed, CommandId, CommandIds, CutSupport, ErrorClass,
+    ErrorMatch, ErrorPolicy, InputTrack, InputTrackState, LiveCapabilities, LiveChannel,
+    LiveControl, LiveError, LiveEvent, LiveInput, LiveLane, LiveLimits, LiveMachine, LiveMedia,
+    LiveOptions, LiveSetup, LiveSideband, LiveSocket, LiveWire, Offer, RawFrame, Receipt, Receipts,
+    Replies, ReplyBoundary, ReplyEndReason, ReplyStatus, SetupError, SilenceLevel, Stop, TrackAt,
+    TranscriptFilter, UtteranceTracker, Utterances, Voice, closed, contains_token, decode,
+    encode_audio_frame, filter_fragment, parse_object, send, send_mic_frame_until, send_typed,
+    text,
 };
 use crate::session::{Input, Machine, Tx};
 
@@ -116,24 +116,6 @@ enum PendingKind {
     BackendItem,
     /// Only a delegation ready to resume at admission can own the run.
     RunBackend(Option<String>),
-}
-
-/// An admitted control was refused or the session failed.
-enum Stop {
-    Refused(LiveError),
-    Failed(ProviderError),
-}
-
-impl From<LiveError> for Stop {
-    fn from(error: LiveError) -> Self {
-        Self::Refused(error)
-    }
-}
-
-impl From<ProviderError> for Stop {
-    fn from(error: ProviderError) -> Self {
-        Self::Failed(error)
-    }
 }
 
 /// Validate a single GPT Live URL resource identifier (`session_id`, `call`).
@@ -436,7 +418,6 @@ impl GptLive {
                 "GptLive::into_call requires an unstarted setup",
             )
         })?;
-        validate_setup_for_wire::<LiveChannel>(&setup, &self.config, DEFAULT_FORMAT)?;
         let (session, backend_history) =
             start_with_history::<LiveChannel>(&setup, &self.config, DEFAULT_FORMAT)?;
         let mut machine = GptLive::on_wire(
@@ -485,10 +466,8 @@ impl GptLive {
     #[must_use]
     pub fn default_options() -> LiveOptions {
         LiveOptions {
-            raw_events: false,
-            receipt_deadline: None,
             error_policy: Self::default_error_policy(),
-            close_wait: DEFAULT_CLOSE_WAIT,
+            ..LiveOptions::default()
         }
     }
 
@@ -573,7 +552,6 @@ impl<W: LiveWire> GptLive<W> {
             )
         })?;
         let input_format = self.input_track.format();
-        validate_setup_for_wire::<W2>(setup, &self.config, input_format)?;
         startup_session::<W2>(setup, &self.config, input_format)
     }
 
@@ -870,8 +848,6 @@ impl<W: LiveWire> GptLive<W> {
                 // The setup is the first frame, unless an offer carried it. A
                 // request before the session started is refused.
                 if let Some(setup) = self.setup.take() {
-                    validate_setup_for_wire::<W>(&setup, &self.config, self.input_track.format())
-                        .map_err(|err| ProviderError::request(err.to_string()))?;
                     let (session, backend_history) =
                         start_with_history::<W>(&setup, &self.config, self.input_track.format())
                             .map_err(|err| ProviderError::request(err.to_string()))?;
@@ -880,7 +856,9 @@ impl<W: LiveWire> GptLive<W> {
                 }
                 return Ok(ControlFlow::Continue(()));
             }
-            Input::Command(command) => return self.ask(now, command, out),
+            Input::Command(command) => {
+                return command.apply(self.ready, out, |input, out| self.ask(now, input, out));
+            }
             Input::Closed(close) => {
                 let close_err = LiveError::from_close(close.as_ref());
                 self.shutdown(&close_err, None, out)?;
@@ -1928,14 +1906,11 @@ impl<W: LiveWire> GptLive<W> {
         if let Some(cut) = self.replies.open().filter(cut) {
             self.end(cut, ReplyEndReason::Cut, out)?;
         }
-        if let Some(reply) = self.replies.open() {
-            return Ok(reply);
+        if self.replies.open().is_none() {
+            self.sounded_bytes = 0;
+            self.held_for_backend = false;
         }
-        self.sounded_bytes = 0;
-        self.held_for_backend = false;
-        let reply = self.replies.start()?;
-        out.emit(LiveEvent::ReplyStarted { reply })?;
-        Ok(reply)
+        self.replies.current(out)
     }
 
     fn end(
@@ -2147,15 +2122,12 @@ impl<W: LiveWire> GptLive<W> {
         now: Duration,
         input: LiveInput<GptLiveControl>,
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
-    ) -> Result<ControlFlow<()>, ProviderError> {
-        if !admitted(W::AUDIO, self.ready, &input, out)? {
-            return Ok(ControlFlow::Continue(()));
-        }
+    ) -> Result<(), Stop> {
         match input {
             LiveInput::Media(LiveMedia::Track(data)) if self.ready => self.hear(data, out)?,
             LiveInput::Media(LiveMedia::Audio(samples)) => {
                 if self.closing.is_some() {
-                    return Ok(ControlFlow::Continue(()));
+                    return Ok(());
                 }
                 let pushed = self.input_track.push(now, samples);
                 for queued in pushed.backlogs {
@@ -2183,14 +2155,10 @@ impl<W: LiveWire> GptLive<W> {
             // decides when the person stopped.
             LiveInput::Media(LiveMedia::Track(_) | LiveMedia::EndOfSpeech) => {}
             LiveInput::Control(command, control) => {
-                match self.apply_control(command, now, control, out) {
-                    Ok(()) => {}
-                    Err(Stop::Refused(error)) => out.emit(LiveEvent::Refused { command, error })?,
-                    Err(Stop::Failed(error)) => return Err(error),
-                }
+                self.apply_control(command, now, control, out)?
             }
         }
-        Ok(ControlFlow::Continue(()))
+        Ok(())
     }
 
     /// Apply an admitted control, distinguishing refusal from session failure.
@@ -2205,13 +2173,7 @@ impl<W: LiveWire> GptLive<W> {
         use LiveControl::{Close, Cut, Native, Text, ToolResult};
 
         match &control {
-            Cut { reply, played } => {
-                if self.replies.cut(*reply, *played)?.is_some() {
-                    self.replies.cut_calls(*reply, out)?;
-                    out.emit(LiveEvent::NotTruncated { reply: *reply })?;
-                }
-                return Ok(());
-            }
+            Cut { reply, played } => return self.replies.local_cut(*reply, *played, out),
             Close => {
                 if !self.ready {
                     self.replies.local_close(out)?;

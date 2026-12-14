@@ -4,7 +4,7 @@
 //! format of the audio a reply carries.
 //!
 //! ```no_run
-//! use rig_core::audio_generation::AudioGenerationRequestBuilder;
+//! use rig_core::audio_generation::AudioGenerationRequest;
 //! use rig_core::providers::gemini::Gemini;
 //! use rig_core::providers::gemini::audio_generation::{
 //!     AudioFormat, GEMINI_3_8_FLASH_TTS, Script, Turn,
@@ -12,7 +12,7 @@
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let model = Gemini::from_env()?.audio_generation(GEMINI_3_8_FLASH_TTS);
-//! let hello = AudioGenerationRequestBuilder::new("Have a wonderful day!", "Kore").build();
+//! let hello = AudioGenerationRequest::new("Have a wonderful day!", "Kore");
 //! let wav = model.call(hello).await?.audio;
 //!
 //! let podcast = Script::speakers([("Joe", "Puck"), ("Jane", "Kore")])
@@ -85,32 +85,28 @@ impl Serialize for Turn {
     /// turn names a speaker or a style.
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
+        #[serde(tag = "type", rename = "speech_metadata")]
         struct Metadata<'a> {
-            #[serde(rename = "type")]
-            kind: &'static str,
             #[serde(skip_serializing_if = "Option::is_none")]
             speaker: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             style: Option<&'a str>,
         }
         #[derive(Serialize)]
+        #[serde(tag = "type", rename = "text")]
         struct Text<'a> {
-            #[serde(rename = "type")]
-            kind: &'static str,
             text: &'a str,
-            #[serde(skip_serializing_if = "Vec::is_empty")]
-            annotations: Vec<Metadata<'a>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            annotations: Option<[Metadata<'a>; 1]>,
         }
         let annotations = match (&self.speaker, &self.style) {
-            (None, None) => Vec::new(),
-            (speaker, style) => vec![Metadata {
-                kind: "speech_metadata",
+            (None, None) => None,
+            (speaker, style) => Some([Metadata {
                 speaker: speaker.as_deref(),
                 style: style.as_deref(),
-            }],
+            }]),
         };
         Text {
-            kind: "text",
             text: &self.text,
             annotations,
         }
@@ -178,20 +174,9 @@ impl AudioFormat {
 
 /// `response_format` for audio.
 #[derive(Serialize)]
-struct ResponseFormat {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    #[serde(flatten)]
-    format: AudioFormat,
-}
-
-impl From<AudioFormat> for ResponseFormat {
-    fn from(format: AudioFormat) -> Self {
-        Self {
-            kind: "audio",
-            format,
-        }
-    }
+#[serde(tag = "type", rename_all = "lowercase")]
+enum ResponseFormat {
+    Audio(AudioFormat),
 }
 
 /// One `user_input` step of `turns`.
@@ -267,12 +252,10 @@ impl Script {
         if let (Some(format), Some(fields)) = (self.format, params.as_object_mut()) {
             fields.insert(
                 "response_format".to_owned(),
-                json!(ResponseFormat::from(format)),
+                json!(ResponseFormat::Audio(format)),
             );
         }
-        crate::audio_generation::AudioGenerationRequestBuilder::new(text, voice)
-            .additional_params(params)
-            .build()
+        crate::audio_generation::AudioGenerationRequest::new(text, voice).additional_params(params)
     }
 }
 
@@ -328,7 +311,7 @@ fn create_request_body(model: &str, request: AudioGenerationRequest) -> Value {
     let mut body = json!({
         "model": model,
         "input": input(&[Turn::new(request.text)]),
-        "response_format": ResponseFormat::from(AudioFormat::default()),
+        "response_format": ResponseFormat::Audio(AudioFormat::default()),
     });
     if let (false, Some(fields)) = (request.voice.is_empty(), body.as_object_mut()) {
         let speech = InteractionSpeechConfig::voice(InteractionSpeech::voice(request.voice));

@@ -551,7 +551,7 @@ fn a_refused_run_of_a_saved_session_names_the_log_of_the_run() {
         fs::write(session.log(), "earlier runs\n")?;
         let (claimed, _) = claim(&home, Start::Resume(id), None)?;
         let refused = AgentEnd::Refused("refused.".to_owned());
-        let named = claimed.leave(&home, run.dir(), &refused);
+        let named = claimed.leave(run.dir(), &refused);
         let kept = fs::read_to_string(session.log())?;
         Ok((named == run.dir().log(), kept))
     });
@@ -882,7 +882,7 @@ fn a_session_with_a_logged_conversation_outlives_the_leave_and_the_sweep() {
         let (claimed, _) = claim(&home, Start::New, None)?;
         let left = home.session(&claimed.id);
         log_a_conversation(&left)?;
-        claimed.leave(&home, run.dir(), &AgentEnd::Quit);
+        claimed.leave(run.dir(), &AgentEnd::Quit);
         let (id, _) = home.new_session()?;
         let swept = home.session(&id);
         drop(swept.hold()?.ok_or("held elsewhere")?);
@@ -1126,8 +1126,8 @@ fn as_reexecuted(home: &Home, next: &Launch, run: &RunDir) -> Result<Ended, Box<
     let (safe, args) = safe_flag(args);
     let start = start_of(home, AgentDescription::default().resume(&args).as_deref())?;
     let carried = std::mem::take(&mut launch.carry);
-    let (mut claimed, notice) = claim(home, start, launch.here.as_deref())?;
-    launch.carry.notice = carry_on(&mut launch, carried, &mut claimed, notice);
+    let (claimed, notice) = claim(home, start, launch.here.as_deref())?;
+    launch.carry = carry_on(carried, notice);
     let running = if safe {
         select_safe(&launch, &claimed.id, run)?
     } else {
@@ -2002,7 +2002,7 @@ fn each_end_decides_the_next_step() {
     let resume = ended(AgentEnd::Switch(Some(id.clone())));
     let refused = ended(AgentEnd::Refused("too old.".to_owned()));
     let failed = ended(AgentEnd::Failed(FailCode::or_failure(3)));
-    let end = |said, restore| Next::Stop(Stop::End { said, restore });
+    let end = |said, restore| Next::End(Closing { said, restore });
     let stopped = |hidden| end(Said::Stopped { hidden }, hidden);
     let replaced = |left: &Left| Left {
         replaced: true,
@@ -2087,13 +2087,17 @@ fn each_end_decides_the_next_step() {
             "reload",
             view.clone(),
             reload.clone(),
-            Next::Restart { to: None },
+            Next::Restart {
+                reexec: false,
+                to: None,
+            },
         ),
         (
             "new",
             view.clone(),
             new.clone(),
             Next::Restart {
+                reexec: false,
                 to: Some(Start::New),
             },
         ),
@@ -2102,6 +2106,7 @@ fn each_end_decides_the_next_step() {
             view.clone(),
             resume.clone(),
             Next::Restart {
+                reexec: false,
                 to: Some(Start::Resume(id.clone())),
             },
         ),
@@ -2109,13 +2114,17 @@ fn each_end_decides_the_next_step() {
             "reload replaced",
             view.clone(),
             replaced(&reload),
-            Next::Reexec { to: None },
+            Next::Restart {
+                reexec: true,
+                to: None,
+            },
         ),
         (
             "resume replaced",
             view.clone(),
             replaced(&resume),
-            Next::Reexec {
+            Next::Restart {
+                reexec: true,
                 to: Some(Start::Resume(id.clone())),
             },
         ),
@@ -2126,7 +2135,10 @@ fn each_end_decides_the_next_step() {
             "reload headless replaced",
             prompt.clone(),
             replaced(&reload),
-            Next::Restart { to: None },
+            Next::Restart {
+                reexec: false,
+                to: None,
+            },
         ),
         (
             "new headless",
@@ -2148,7 +2160,7 @@ fn each_end_decides_the_next_step() {
             Next::GoBack {
                 to: id.clone(),
                 why: "too old.".to_owned(),
-                otherwise: Stop::End {
+                otherwise: Closing {
                     said: Said::Stopped { hidden: false },
                     restore: false,
                 },
@@ -2173,7 +2185,7 @@ fn each_end_decides_the_next_step() {
             "trial stopped",
             trial.clone(),
             unready(&failed),
-            Next::Stop(Stop::RollBack),
+            Next::RollBack,
         ),
         (
             "trial stopped headless",
@@ -2194,7 +2206,7 @@ fn each_end_decides_the_next_step() {
                 ..trial.clone()
             },
             unready(&failed),
-            Next::Stop(Stop::RollBack),
+            Next::RollBack,
         ),
         (
             "trial stopped, no previous",
@@ -2218,13 +2230,16 @@ fn each_end_decides_the_next_step() {
             "trial reloaded unready",
             trial.clone(),
             unready(&reload),
-            Next::Restart { to: None },
+            Next::Restart {
+                reexec: false,
+                to: None,
+            },
         ),
         (
             "trial refused after a switch",
             back(&trial),
             unready(&refused),
-            Next::Stop(Stop::RollBack),
+            Next::RollBack,
         ),
     ];
     for (row, runs, left, step) in rows {
@@ -2306,15 +2321,7 @@ printf 'rig-describe 1\\nsecret\\tcrypt\\tPassphrase\\n' > \"$RIG_DESCRIBE\"",
                 return;
             }
         };
-        let close = move || {
-            if restore {
-                restore_terminal(None);
-            }
-        };
-        match stop::heard() {
-            None => close(),
-            Some(_) => stop::bounded(close),
-        }
+        close(restore, None, None);
         stop::end_as_heard();
         return;
     }
@@ -2910,15 +2917,15 @@ fn a_resumed_session_its_agent_removed_is_not_recreated() {
         let (mut claimed, _) = claim(&home, Start::Resume(id), Some(&here))?;
         let pending = claimed.pending_directory.clone();
         fs::remove_dir_all(session.path())?;
-        claimed.commit_working_directory(&home)?;
+        claimed.commit_working_directory()?;
         let committed = session.path().exists();
         // Another program's unsaved session at that path, locked by it.
         let other = session.hold()?.ok_or("held elsewhere")?;
         claimed.pending_directory = pending.clone();
-        claimed.commit_working_directory(&home)?;
+        claimed.commit_working_directory()?;
         let unwritten = session.saved_directory()?.is_none();
         let held = locks::hold_run(&home)?;
-        claimed.leave(&home, held.dir(), &AgentEnd::Quit);
+        claimed.leave(held.dir(), &AgentEnd::Quit);
         drop(held);
         let replacement = unwritten && session.launcher_lock().exists() && session.runs_elsewhere();
         drop(other);

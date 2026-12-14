@@ -17,8 +17,9 @@
 #![warn(missing_docs)]
 
 use crate::scrub::{
-    MultipartPart, REDACTED, Scrubber, VOLATILE_JSON_KEYS, canonical_json,
-    contains_case_insensitive, multipart_boundary, parse_multipart_parts,
+    HeaderText, MultipartPart, REDACTED, Scrubber, VOLATILE_JSON_KEYS, canonical_json,
+    contains_case_insensitive, header_pairs, multipart_boundary, parse_multipart_parts,
+    recordable_pairs,
 };
 use crate::traffic::{self, Exchange, RequestBody};
 use axum::body::{Body, Bytes};
@@ -298,12 +299,6 @@ impl DirectRecorder {
             impl IntoIterator<Item = (impl AsRef<str>, impl AsRef<str>)>,
         >,
     ) {
-        struct AsBytes<S>(S);
-        impl<S: AsRef<str>> AsRef<[u8]> for AsBytes<S> {
-            fn as_ref(&self) -> &[u8] {
-                self.0.as_ref().as_bytes()
-            }
-        }
         let number = self.next_number();
         // The ledger sees the exchange before its reply reaches the caller.
         ledger::record_created(
@@ -316,61 +311,58 @@ impl DirectRecorder {
             response.status,
             response.body,
         );
+        fn borrowed<N: AsRef<str>, V: AsRef<str>>(
+            headers: &[(N, V)],
+        ) -> impl Iterator<Item = (&str, HeaderText<'_>)> {
+            headers
+                .iter()
+                .map(|(name, value)| (name.as_ref(), HeaderText::Utf8(value.as_ref())))
+        }
+        let sent: Vec<_> = request.headers.into_iter().collect();
+        let received: Vec<_> = response.headers.into_iter().collect();
         self.keep_exchange(
             number,
             DirectHttpRequest {
                 method: request.method,
                 uri: request.uri,
-                headers: request
-                    .headers
-                    .into_iter()
-                    .map(|(name, value)| (name, AsBytes(value))),
+                headers: || borrowed(&sent),
                 body: request.body,
             },
             DirectHttpResponse {
                 status: response.status,
-                headers: response
-                    .headers
-                    .into_iter()
-                    .map(|(name, value)| (name, AsBytes(value))),
+                headers: || borrowed(&received),
                 body: response.body,
             },
         );
     }
 
-    /// Scrub and keep one exchange, the session's `number`th to start, as a
-    /// cassette interaction.
-    fn keep_exchange(
+    /// Inspect both sides before projecting the recordable headers. An unreadable
+    /// credential can require withholding even a readable response.
+    fn keep_exchange<'a, 'b, Sent, Received>(
         &self,
         number: u64,
-        request: DirectHttpRequest<
-            '_,
-            impl IntoIterator<Item = (impl AsRef<str>, impl AsRef<[u8]>)>,
-        >,
-        response: DirectHttpResponse<
-            '_,
-            impl IntoIterator<Item = (impl AsRef<str>, impl AsRef<[u8]>)>,
-        >,
-    ) {
+        request: DirectHttpRequest<'_, impl Fn() -> Sent>,
+        response: DirectHttpResponse<'_, impl Fn() -> Received>,
+    ) where
+        Sent: Iterator<Item = (&'a str, HeaderText<'a>)>,
+        Received: Iterator<Item = (&'b str, HeaderText<'b>)>,
+    {
         let mut scrubber = crate::lock(&self.scrubber);
-        let request_headers: Vec<_> = request.headers.into_iter().collect();
-        let response_headers: Vec<_> = response.headers.into_iter().collect();
         let prepared = scrubber.prepare_exchange_with_headers(
             request.uri,
-            header_texts(&request_headers),
+            (request.headers)(),
             crate::scrub::RequestBodyRef::Bytes(request.body),
-            header_texts(&response_headers),
+            (response.headers)(),
             Some(response.body),
         );
-        // A body the scrubber could not read whole is withheld: the cassette
-        // keeps its size and content type, never its bytes.
-        let request_headers: Vec<_> =
-            crate::scrub::recordable_pairs(header_texts(&request_headers)).collect();
-        let response_headers: Vec<_> =
-            crate::scrub::recordable_pairs(header_texts(&response_headers)).collect();
         let mut interaction = CassetteInteraction {
-            when: recorded_request(request.method, request.uri, request_headers, &[]),
-            then: recorded_response(response.status, response_headers, &[]),
+            when: recorded_request(
+                request.method,
+                request.uri,
+                recordable_pairs((request.headers)()),
+                &[],
+            ),
+            then: recorded_response(response.status, recordable_pairs((response.headers)()), &[]),
         };
         scrubber.apply_exchange(&mut interaction, prepared, false);
         // A redirect to the provider itself is kept as its path, so replay
@@ -450,29 +442,17 @@ impl DirectRecorder {
             return;
         };
         let response_body = exchange.response_bytes().unwrap_or_default();
-        let response_headers = exchange
-            .response_headers
-            .as_ref()
-            .into_iter()
-            .flat_map(|headers| {
-                headers
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_bytes()))
-            });
         self.keep_exchange(
             exchange.number,
             DirectHttpRequest {
                 method: &exchange.method,
                 uri: &exchange.uri,
-                headers: exchange
-                    .request_headers
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_bytes())),
+                headers: || header_pairs(&exchange.request_headers),
                 body: request_body,
             },
             DirectHttpResponse {
                 status: status.as_u16(),
-                headers: response_headers,
+                headers: || exchange.response_headers.iter().flat_map(header_pairs),
                 body: &response_body,
             },
         );
@@ -517,10 +497,8 @@ impl DirectRecorder {
     /// error names the URL it failed on, query and key included.
     fn refusal_text(&self, exchange: &Exchange, text: &str) -> String {
         let mut scrubber = crate::lock(&self.scrubber);
-        let inspection = scrubber.learn_request(
-            &exchange.uri,
-            crate::scrub::header_pairs(&exchange.request_headers),
-        );
+        let inspection =
+            scrubber.learn_request(&exchange.uri, header_pairs(&exchange.request_headers));
         if matches!(
             inspection,
             crate::scrub::HeaderInspection::UnknownCredential
@@ -879,12 +857,21 @@ impl ProviderCassette {
                 });
             }
             let interactions = load_replay_interactions(&cassette_path).await?;
-            let recorded: Vec<Value> = interactions.iter().map(recorded_body_view).collect();
-            let shapes = (policy.body_matching == BodyMatching::Shape).then(|| ReplayShapes {
-                keys: recorded.iter().map(shape::shape_key).collect(),
-                views: recorded.clone(),
+            let shaped = policy.body_matching == BodyMatching::Shape;
+            let mut views: Vec<_> = if shaped || snapshots != SnapshotMode::Off {
+                interactions.iter().map(recorded_body_view).collect()
+            } else {
+                Vec::new()
+            };
+            let shapes = shaped.then(|| ReplayShapes {
+                keys: views.iter().map(shape::shape_key).collect(),
+                views: if snapshots == SnapshotMode::Off {
+                    std::mem::take(&mut views)
+                } else {
+                    views.clone()
+                },
             });
-            let snapshots = RequestSnapshots::load(snapshots, &cassette_path, recorded)?;
+            let snapshots = RequestSnapshots::load(snapshots, &cassette_path, views)?;
             Some((interactions, snapshots, shapes))
         };
         let clock = CassetteClock::start(mode, &cassette_path)?;
@@ -1396,7 +1383,7 @@ impl BodyEncoding {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 struct NameValue {
     name: String,
     value: String,
@@ -1405,8 +1392,8 @@ struct NameValue {
 /// A recorded interaction decoded for serving, so serving it cannot fail.
 struct ReplayInteraction {
     when: CassetteRequest,
-    /// `when.body` decoded.
-    request_body: Option<Vec<u8>>,
+    /// Only base64 needs storage beyond the text retained for diagnostics.
+    decoded: Option<Vec<u8>>,
     reply: ReplayReply,
     /// The link the request dialled: only a dial matches this interaction.
     link: Option<link::Link>,
@@ -1429,14 +1416,21 @@ enum ReplayBody {
 }
 
 impl ReplayInteraction {
+    fn request_body(&self) -> Option<&[u8]> {
+        self.decoded
+            .as_deref()
+            .or_else(|| self.when.body.as_deref().map(str::as_bytes))
+    }
+
     /// Decode `interaction`, or say why the replay server could not serve it:
     /// a recorded body that does not decode, or a response that is not valid HTTP.
     fn parse(interaction: CassetteInteraction) -> Result<Self, String> {
         let CassetteInteraction { when, then } = interaction;
-        let request_body = when
+        let decoded = when
             .body
             .as_deref()
-            .map(|body| decode_body(body, when.body_encoding))
+            .filter(|_| when.body_encoding == BodyEncoding::Base64)
+            .map(|body| BASE64_STANDARD.decode(body))
             .transpose()
             .map_err(|error| format!("request body does not decode: {error}"))?;
         let status = StatusCode::from_u16(then.status)
@@ -1468,13 +1462,13 @@ impl ReplayInteraction {
                 .map_err(|error| format!("response body does not decode: {error}"))?;
             ReplayBody::Whole(bytes.into())
         } else if then.link.is_none() && is_sse_response(&then.header) {
-            ReplayBody::Sse(sse_body_chunks(&body))
+            ReplayBody::Sse(sse_body_chunks(body))
         } else {
             ReplayBody::Whole(body.into())
         };
         Ok(Self {
             when,
-            request_body,
+            decoded,
             reply: ReplayReply {
                 status,
                 headers,
@@ -1778,22 +1772,15 @@ fn miss_candidate_index(
     interactions: &[ReplayInteraction],
     request: &IncomingRequest,
 ) -> Option<usize> {
-    let mut unplayed = interactions
-        .iter()
-        .enumerate()
-        .filter(|(_, interaction)| !interaction.consumed);
-    match policy.replay_matching {
-        ReplayMatching::Ordered => unplayed.next().map(|(index, _)| index),
-        ReplayMatching::Unordered => unplayed
-            .find(|(_, interaction)| {
-                request
+    interactions.iter().position(|interaction| {
+        !interaction.consumed
+            && (matches!(policy.replay_matching, ReplayMatching::Ordered)
+                || (request
                     .method
                     .as_str()
                     .eq_ignore_ascii_case(&interaction.when.method)
-                    && paths_match(request, &interaction.when.path)
-            })
-            .map(|(index, _)| index),
-    }
+                    && paths_match(request, &interaction.when.path)))
+    })
 }
 
 fn axum_header(headers: &axum::http::HeaderMap, name: HeaderName) -> Option<&str> {
@@ -1813,7 +1800,7 @@ fn name_value<'a>(headers: &'a [NameValue], name: &str) -> Option<&'a str> {
 fn recorded_body_view(interaction: &ReplayInteraction) -> Value {
     snapshot::body_view(
         name_value(&interaction.when.header, "content-type"),
-        interaction.request_body.as_deref().unwrap_or_default(),
+        interaction.request_body().unwrap_or_default(),
     )
 }
 
@@ -1861,15 +1848,10 @@ fn matching_interaction_index(
         interaction.link.is_none()
             && interaction.when.withheld.is_none()
             && interaction.reply.withheld.is_none()
+            && request_line_matches(policy, request, &interaction.when)
             && match shapes {
-                Some(keys) => {
-                    request_line_matches(policy, request, &interaction.when)
-                        && body_shape_matches(request, &interaction.when, keys, index)
-                }
-                None => {
-                    request_line_matches(policy, request, &interaction.when)
-                        && recorded_body_matches(request, interaction)
-                }
+                Some(keys) => body_shape_matches(request, &interaction.when, keys, index),
+                None => recorded_body_matches(request, interaction),
             }
     };
     unplayed_matching_index(policy, interactions, matches, |index| {
@@ -2011,7 +1993,7 @@ fn recorded_body_matches(request: &IncomingRequest, expected: &ReplayInteraction
         &request.headers,
         &expected.when.header,
         &request.body,
-        expected.request_body.as_deref(),
+        expected.request_body(),
         expected.when.body_encoding,
     )
 }
@@ -2028,7 +2010,9 @@ fn recorded_request(
         path,
         method: method.to_ascii_uppercase(),
         query_param,
-        header: recorded_request_headers(headers),
+        header: recorded_headers(headers.into_iter().filter(|(name, _)| {
+            contains_case_insensitive(RECORDED_REQUEST_HEADERS, name.as_ref())
+        })),
         body,
         body_encoding,
         withheld: None,
@@ -2043,13 +2027,7 @@ fn recorded_response(
     let (body, body_encoding) = recorded_body(body);
     CassetteResponse {
         status,
-        header: headers
-            .into_iter()
-            .map(|(name, value)| NameValue {
-                name: name.as_ref().to_ascii_lowercase(),
-                value: value.as_ref().to_string(),
-            })
-            .collect(),
+        header: recorded_headers(headers),
         body,
         body_encoding,
         withheld: None,
@@ -2067,17 +2045,14 @@ fn parse_recorded_uri(uri: &str) -> (String, Vec<NameValue>) {
     (path.to_owned(), parsed_query_pairs(Some(query)))
 }
 
-fn recorded_request_headers(
+fn recorded_headers(
     headers: impl IntoIterator<Item = (impl AsRef<str>, impl AsRef<str>)>,
 ) -> Vec<NameValue> {
     headers
         .into_iter()
-        .filter_map(|(name, value)| {
-            let name = name.as_ref();
-            contains_case_insensitive(RECORDED_REQUEST_HEADERS, name).then(|| NameValue {
-                name: name.to_ascii_lowercase(),
-                value: value.as_ref().to_string(),
-            })
+        .map(|(name, value)| NameValue {
+            name: name.as_ref().to_ascii_lowercase(),
+            value: value.as_ref().to_owned(),
         })
         .collect()
 }
@@ -2105,7 +2080,9 @@ fn query_matches(
     expected.retain(|pair| {
         !(policy.drops_recorded_key && pair.name == "key" && pair.value == REDACTED)
     });
-    query_pair_counts(actual) == query_pair_counts(expected)
+    actual.sort_unstable();
+    expected.sort_unstable();
+    actual == expected
 }
 
 fn parsed_query_pairs(query: Option<&str>) -> Vec<NameValue> {
@@ -2113,14 +2090,6 @@ fn parsed_query_pairs(query: Option<&str>) -> Vec<NameValue> {
         .into_owned()
         .map(|(name, value)| NameValue { name, value })
         .collect()
-}
-
-fn query_pair_counts(pairs: Vec<NameValue>) -> BTreeMap<(String, String), usize> {
-    let mut counts = BTreeMap::new();
-    for pair in pairs {
-        *counts.entry((pair.name, pair.value)).or_insert(0) += 1;
-    }
-    counts
 }
 
 /// Whether each recorded header has a live value that matches it: the `n`th
@@ -2134,15 +2103,15 @@ fn headers_match(request: &IncomingRequest, expected: &[NameValue]) -> bool {
             return false;
         };
         let nth = seen.entry(name.as_str().to_owned()).or_default();
-        let live =
-            crate::scrub::recordable_pairs(request.headers.get_all(&name).iter().map(|value| {
-                (
-                    name.as_str(),
-                    crate::scrub::HeaderText::from(value.as_bytes()),
-                )
-            }))
-            .nth(*nth)
-            .map(|(_, value)| value);
+        let live = recordable_pairs(
+            request
+                .headers
+                .get_all(&name)
+                .iter()
+                .map(|value| (name.as_str(), HeaderText::from(value.as_bytes()))),
+        )
+        .nth(*nth)
+        .map(|(_, value)| value);
         *nth += 1;
 
         live.is_some_and(|value| {
@@ -2205,12 +2174,21 @@ fn body_matches(
         return false;
     };
     let expected = expected.as_ref();
-    let multipart = is_multipart_request(actual_headers, expected_headers);
-    if expected_encoding == BodyEncoding::Base64 && !multipart {
-        return actual == expected;
+    if is_multipart_request(actual_headers, expected_headers) {
+        let sent = axum_header(actual_headers, axum::http::header::CONTENT_TYPE);
+        let held = name_value(expected_headers, "content-type");
+        let Some((sent, held)) = sent
+            .and_then(multipart_boundary)
+            .zip(held.and_then(multipart_boundary))
+        else {
+            return false;
+        };
+        return parse_multipart_parts(actual, &sent).is_some_and(|parts| {
+            parse_multipart_parts(expected, &held).is_some_and(|recorded| recorded == parts)
+        });
     }
-    if multipart {
-        return multipart_bodies_match(actual_headers, expected_headers, actual, expected);
+    if expected_encoding == BodyEncoding::Base64 {
+        return actual == expected;
     }
     let (Ok(actual), Ok(expected)) = (std::str::from_utf8(actual), std::str::from_utf8(expected))
     else {
@@ -2242,32 +2220,6 @@ fn is_multipart_request(
             .is_some_and(crate::scrub::is_multipart)
 }
 
-fn multipart_bodies_match(
-    actual_headers: &axum::http::HeaderMap,
-    expected_headers: &[NameValue],
-    actual: &[u8],
-    expected: &[u8],
-) -> bool {
-    let Some(actual_boundary) =
-        axum_header(actual_headers, axum::http::header::CONTENT_TYPE).and_then(multipart_boundary)
-    else {
-        return false;
-    };
-    let Some(expected_boundary) =
-        name_value(expected_headers, "content-type").and_then(multipart_boundary)
-    else {
-        return false;
-    };
-
-    match (
-        parse_multipart_parts(actual, &actual_boundary),
-        parse_multipart_parts(expected, &expected_boundary),
-    ) {
-        (Some(actual_parts), Some(expected_parts)) => actual_parts == expected_parts,
-        _ => false,
-    }
-}
-
 fn body_preview(body: &str) -> String {
     const LIMIT: usize = 512;
     let mut preview = body.chars().take(LIMIT).collect::<String>();
@@ -2288,24 +2240,25 @@ fn is_sse_response(headers: &[NameValue]) -> bool {
     name_value(headers, "content-type").is_some_and(crate::scrub::is_sse)
 }
 
-fn sse_body_chunks(body: &str) -> Vec<Bytes> {
+fn sse_body_chunks(body: impl Into<String>) -> Vec<Bytes> {
     const CHUNK_SIZES: [usize; 7] = [1, 5, 2, 13, 3, 8, 21];
-
-    let mut chunks = Vec::new();
+    let body: String = body.into();
+    let bytes = Bytes::from(body);
+    let text = std::str::from_utf8(&bytes).unwrap_or_default();
     let mut start = 0;
-
-    for target_len in CHUNK_SIZES.into_iter().cycle() {
-        if start >= body.len() {
-            break;
-        }
-        let end = body.ceil_char_boundary(start + target_len);
-        if let Some(slice) = body.as_bytes().get(start..end) {
-            chunks.push(Bytes::copy_from_slice(slice));
-        }
-        start = end;
-    }
-
-    chunks
+    CHUNK_SIZES
+        .into_iter()
+        .cycle()
+        .map_while(|size| {
+            if start == text.len() {
+                return None;
+            }
+            let end = text.ceil_char_boundary(start + size);
+            let chunk = bytes.slice_ref(text.as_bytes().get(start..end)?);
+            start = end;
+            Some(chunk)
+        })
+        .collect()
 }
 
 fn is_hop_by_hop_header(name: &str) -> bool {
@@ -3115,7 +3068,7 @@ impl Scrubber {
                     interaction.when.header.iter().map(|header| {
                         (
                             header.name.as_str(),
-                            crate::scrub::HeaderText::Utf8(header.value.as_str()),
+                            HeaderText::Utf8(header.value.as_str()),
                         )
                     }),
                 );
@@ -3242,14 +3195,6 @@ impl Scrubber {
             response_withheld,
         );
     }
-}
-
-fn header_texts<N: AsRef<str>, V: AsRef<[u8]>>(
-    headers: &[(N, V)],
-) -> impl Iterator<Item = (&str, crate::scrub::HeaderText<'_>)> {
-    headers
-        .iter()
-        .map(|(n, v)| (n.as_ref(), crate::scrub::HeaderText::from(v.as_ref())))
 }
 
 fn scrub_query_params(scrubber: &mut Scrubber, query_params: &mut [NameValue]) {

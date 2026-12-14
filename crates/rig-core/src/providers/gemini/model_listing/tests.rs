@@ -2,10 +2,16 @@ use super::*;
 use crate::providers::gemini::GeminiConfig;
 use crate::wire::{Decoder, WireEvent, WireFrame};
 
+fn invalid_page(body: &str) -> ProviderError {
+    let WireEvent::Known(page) = models_decoder().classify(WireFrame::Text(body.to_owned())) else {
+        panic!("a page identifying its models must be recognized");
+    };
+    page.expect_err("a model needs a usable ID")
+}
+
 #[test]
 fn parse_models_page_reports_missing_model_id_when_name_is_omitted() {
-    let error = parse_models_page(br#"{"models":[{}]}"#, "/v1beta/models?pageSize=1000")
-        .expect_err("entry without name/baseModelId should fail with contextual error");
+    let error = invalid_page(r#"{"models":[{}]}"#);
 
     match error {
         ProviderError::Response(message) => {
@@ -21,7 +27,7 @@ fn parse_models_page_reports_missing_model_id_when_name_is_omitted() {
 
 #[test]
 fn parse_models_page_returns_parse_error_when_entry_has_no_usable_id() {
-    let body = br#"{
+    let body = r#"{
             "models": [
                 {
                     "name": "models/",
@@ -31,8 +37,7 @@ fn parse_models_page_returns_parse_error_when_entry_has_no_usable_id() {
             ]
         }"#;
 
-    let error = parse_models_page(body, "/v1beta/models?pageSize=1000")
-        .expect_err("page should fail when no usable ID is available");
+    let error = invalid_page(body);
 
     match error {
         ProviderError::Response(message) => {

@@ -12,7 +12,7 @@ use rig_core::{
 };
 
 use crate::{
-    agent::engine::{DriveItem, LiveTool, Medium, Surfaced, drive_agent},
+    agent::engine::{DriveItem, LiveTool, Medium, drive_agent},
     agent::runner::AgentRunner,
     streaming::{Item, StreamEvent},
 };
@@ -174,19 +174,6 @@ pub enum MultiTurnStreamItem {
     FinalResponse(PromptResponse),
 }
 
-/// The one mapping from what the engine surfaces directly; tool items are
-/// built only from committed history.
-impl From<Surfaced> for MultiTurnStreamItem {
-    fn from(surfaced: Surfaced) -> Self {
-        match surfaced {
-            Surfaced::Provider(item) => Self::StreamAssistantItem(item),
-            Surfaced::CompletionCall(call) => Self::CompletionCall(call),
-            Surfaced::ModelTurnRetried { turn } => Self::ModelTurnRetried { turn },
-            Surfaced::Final(response) => Self::FinalResponse(response),
-        }
-    }
-}
-
 impl From<LiveTool> for MultiTurnStreamItem {
     fn from(live: LiveTool) -> Self {
         match live {
@@ -254,15 +241,21 @@ impl AgentRunner {
         });
         let items = driver.flatten_stream().flat_map(|item| {
             let single = match item {
-                Ok(DriveItem::Surfaced(item)) => Some(Ok(item.into())),
-                Ok(DriveItem::Live(live)) => Some(Ok(live.into())),
+                Ok(DriveItem::Provider(item)) => Ok(MultiTurnStreamItem::StreamAssistantItem(item)),
+                Ok(DriveItem::CompletionCall(call)) => {
+                    Ok(MultiTurnStreamItem::CompletionCall(call))
+                }
+                Ok(DriveItem::ModelTurnRetried { turn }) => {
+                    Ok(MultiTurnStreamItem::ModelTurnRetried { turn })
+                }
+                Ok(DriveItem::Live(live)) => Ok(live.into()),
                 Ok(DriveItem::Projected(items)) => {
                     return stream::iter(items).map(Ok).left_stream();
                 }
-                Ok(DriveItem::Done(_)) => None,
-                Err((err, _)) => Some(Err(err)),
+                Ok(DriveItem::Done(done)) => Ok(MultiTurnStreamItem::FinalResponse(done)),
+                Err((err, _)) => Err(err),
             };
-            stream::iter(single).right_stream()
+            stream::iter([single]).right_stream()
         });
         Box::pin(items.instrument(ambient))
     }

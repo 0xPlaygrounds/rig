@@ -82,25 +82,20 @@ pub fn run(mut app: App) -> AppExit {
 /// cannot be run: two plugins adding one command, a command the launcher
 /// cannot take, such as `build`, or settings a start would refuse.
 pub fn report(world: &mut World) -> Result<AgentDescription, String> {
-    let commands: Vec<_> = declared::<Front>(world)
-        .into_iter()
-        .filter_map(|(entity, front)| {
-            Some((entity, front.command?, front.terminal, front.sessionless))
-        })
-        .collect();
+    let fronts: Vec<_> = declared::<Front>(world).collect();
     let mut described = AgentDescription::default();
-    for (at, (entity, command, terminal, sessionless)) in commands.iter().enumerate() {
+    let mut owners = std::collections::HashMap::new();
+    for (entity, front) in &fronts {
+        let Some(command) = &front.command else {
+            continue;
+        };
         if let Some(why) = command_refusal(command) {
             return Err(format!("{}: {why}", plugin_of(world, *entity)));
         }
-        let earlier = commands
-            .iter()
-            .take(at)
-            .find(|(_, other, ..)| other.name == command.name);
-        if let Some((other, ..)) = earlier {
+        if let Some(other) = owners.insert(command.name, *entity) {
             return Err(format!(
                 "plugins {} and {} both add the command `{}`",
-                plugin_of(world, *other),
+                plugin_of(world, other),
                 plugin_of(world, *entity),
                 command.name
             ));
@@ -108,12 +103,12 @@ pub fn report(world: &mut World) -> Result<AgentDescription, String> {
         described.commands.push(DescribedCommand {
             name: command.name.to_owned(),
             usage: command.usage.to_owned(),
-            terminal: *terminal,
-            sessionless: *sessionless,
+            terminal: front.terminal,
+            sessionless: front.sessionless,
             help: command.help.to_owned(),
         });
     }
-    described.flags = flags(world)
+    described.flags = flags(world, fronts)
         .into_iter()
         .map(|flag| DescribedFlag {
             name: flag.name.to_owned(),
@@ -122,7 +117,6 @@ pub fn report(world: &mut World) -> Result<AgentDescription, String> {
         })
         .collect();
     described.secrets = declared::<Secret>(world)
-        .into_iter()
         .map(|(_, secret)| DescribedSecret {
             name: secret.name.to_owned(),
             help: secret.help.to_owned(),

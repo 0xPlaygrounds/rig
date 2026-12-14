@@ -211,7 +211,7 @@ fn merge_delta(
                 }
             }
             (reasoning, Value::Array(details)) if REASONING_DETAIL_KEYS.contains(&reasoning) => {
-                merge_details(message, reasoning, details.clone());
+                merge_details(message, reasoning, details);
             }
             (list, Value::Array(entries)) if APPENDED_LISTS.contains(&list) => {
                 match message.get_mut(key) {

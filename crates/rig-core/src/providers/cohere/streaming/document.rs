@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use super::ChatEvent;
 use crate::json_utils::Lenient;
 use crate::json_utils::remove_preserving_order;
-use crate::wire::document::Reassemble;
+use crate::wire::document::{Reassemble, keep};
 
 /// The native chat response a stream of events adds up to.
 ///
@@ -28,7 +28,7 @@ pub struct ChatResponse {
     /// The message fields `message-start` states.
     message: Map<String, Value>,
     content: BTreeMap<u64, Map<String, Value>>,
-    tool_plan: Option<String>,
+    tool_plan: String,
     tool_calls: BTreeMap<u64, Map<String, Value>>,
     citations: BTreeMap<u64, Value>,
     logprobs: Vec<Value>,
@@ -44,15 +44,7 @@ fn append(into: &mut Map<String, Value>, fields: &Map<String, Value>) {
         match (into.get_mut(key), value) {
             (Some(Value::String(text)), Value::String(more)) => text.push_str(more),
             (Some(Value::Object(inner)), Value::Object(more)) => append(inner, more),
-            (Some(_), Value::Null) => {}
-            (Some(held), value) => {
-                if held != value {
-                    *held = value.clone();
-                }
-            }
-            (None, value) => {
-                into.insert(key.clone(), value.clone());
-            }
+            _ => keep(into, key, value),
         }
     }
 }
@@ -68,18 +60,15 @@ impl Reassemble<ChatEvent> for ChatResponse {
     fn absorb(&mut self, event: &ChatEvent) {
         let fields = &event.fields;
         let index = fields.u64("index").unwrap_or(0);
-        let stated = |key: &str| {
-            let stated = fields.get("delta")?.get("message")?.get(key);
-            stated.filter(|value| !value.is_null())
-        };
-        let object = |key: &str| stated(key).and_then(Value::as_object);
+        let message = event.message();
+        let object = |key: &str| message.get(key).and_then(Value::as_object);
         match event.kind() {
             "" => self.whole = Some(fields.clone()),
             "message-start" => {
                 if let Some(id) = fields.get("id") {
                     self.top.insert("id".to_owned(), id.clone());
                 }
-                if let Some(Value::Object(message)) = fields.at("/delta/message") {
+                if let Value::Object(message) = message {
                     let mut message = message.clone();
                     // The skeleton states an empty plan; a unary reply with
                     // no plan states none.
@@ -87,7 +76,7 @@ impl Reassemble<ChatEvent> for ChatResponse {
                         remove_preserving_order(&mut message, "tool_plan")
                         && !plan.is_empty()
                     {
-                        self.tool_plan.get_or_insert_default().push_str(&plan);
+                        self.tool_plan.push_str(&plan);
                     }
                     append(&mut self.message, &message);
                 }
@@ -103,8 +92,8 @@ impl Reassemble<ChatEvent> for ChatResponse {
                 }
             }
             "tool-plan-delta" => {
-                if let Some(plan) = stated("tool_plan").and_then(Value::as_str) {
-                    self.tool_plan.get_or_insert_default().push_str(plan);
+                if let Some(plan) = message.str("tool_plan") {
+                    self.tool_plan.push_str(plan);
                 }
             }
             "tool-call-start" => {
@@ -118,7 +107,7 @@ impl Reassemble<ChatEvent> for ChatResponse {
                 }
             }
             "citation-start" => {
-                if let Some(citation) = stated("citations") {
+                if let Some(citation) = message.get("citations").filter(|value| !value.is_null()) {
                     self.citations.insert(index, citation.clone());
                 }
             }
@@ -151,8 +140,8 @@ impl Reassemble<ChatEvent> for ChatResponse {
                 message.insert(key.to_owned(), list);
             }
         }
-        if let Some(plan) = self.tool_plan.filter(|plan| !plan.is_empty()) {
-            message.insert("tool_plan".to_owned(), Value::String(plan));
+        if !self.tool_plan.is_empty() {
+            message.insert("tool_plan".to_owned(), Value::String(self.tool_plan));
         }
         let mut document = self.top;
         if !message.is_empty() {

@@ -391,22 +391,14 @@ async fn run(
 ) -> ToolResult {
     let bridge = match bridge {
         Ok(bridge) => bridge,
-        Err(too_large) => {
-            return bridge::failure_within(
-                &format!("The program did not run: {too_large}."),
-                max_output_bytes,
-            );
-        }
+        Err(too_large) => return bridge::did_not_run(too_large, max_output_bytes),
     };
     if stopped.try_recv().is_err() {
         return bridge.result(&bridge::Ended::Cancelled);
     }
     match spawner.spawn(bridge.limits()) {
         Ok(worker) => bridge::drive(worker, bridge, caller, agent, stopped).await,
-        Err(error) => bridge::failure_within(
-            &format!("The program did not run: {error}."),
-            max_output_bytes,
-        ),
+        Err(error) => bridge::did_not_run(error, max_output_bytes),
     }
 }
 

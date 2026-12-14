@@ -89,37 +89,19 @@ struct Router {
     warnings: Mutex<Vec<String>>,
 }
 
-/// One slot in [`Router::sessions`]: reserved for run `number` before the
-/// supervisor task spawns, upgraded to `Live` once connected, and removed
-/// by the supervisor task matching `number`.
-enum SessionSlot {
-    Starting(u64),
-    Live(Arc<Child>),
-}
-
-impl SessionSlot {
-    fn run(&self) -> u64 {
-        match self {
-            Self::Starting(run) => *run,
-            Self::Live(child) => child.run,
-        }
-    }
-
-    fn live(&self) -> Option<&Arc<Child>> {
-        match self {
-            Self::Starting(_) => None,
-            Self::Live(child) => Some(child),
-        }
-    }
+/// Reserve the run before spawning. Only its supervisor may remove it,
+/// even if the child exits before the connection becomes live.
+struct SessionSlot {
+    run: u64,
+    live: Option<Arc<Child>>,
 }
 
 /// Reserves `key` for generation `run` before spawning its supervisor task.
 fn reserve_session(sessions: &Mutex<HashMap<String, SessionSlot>>, key: String, run: u64) {
-    locked(sessions).insert(key, SessionSlot::Starting(run));
+    locked(sessions).insert(key, SessionSlot { run, live: None });
 }
 
-/// Upgrades a reserved `Starting(run)` entry to `Live(child)`. Returns `false`
-/// without inserting if the supervisor already exited and cleared `run`.
+/// Publish only if the reserved generation is still waiting.
 fn publish_session(
     sessions: &Mutex<HashMap<String, SessionSlot>>,
     key: &str,
@@ -127,19 +109,20 @@ fn publish_session(
     child: Arc<Child>,
 ) -> bool {
     let mut sessions = locked(sessions);
-    if matches!(sessions.get(key), Some(SessionSlot::Starting(r)) if *r == run) {
-        sessions.insert(key.to_owned(), SessionSlot::Live(child));
-        true
-    } else {
-        false
-    }
+    let Some(slot) = sessions
+        .get_mut(key)
+        .filter(|s| s.run == run && s.live.is_none())
+    else {
+        return false;
+    };
+    slot.live = Some(child);
+    true
 }
 
-/// Removes `key` if its slot belongs to generation `run` (either `Starting` or
-/// `Live`).
+/// Remove only this supervisor's generation.
 fn remove_session(sessions: &Mutex<HashMap<String, SessionSlot>>, key: &str, run: u64) {
     let mut sessions = locked(sessions);
-    if sessions.get(key).is_some_and(|slot| slot.run() == run) {
+    if sessions.get(key).is_some_and(|slot| slot.run == run) {
         sessions.remove(key);
     }
 }
@@ -156,49 +139,24 @@ fn cleanup_unsaved_locked(home: &Home, id: &SessionId, lock: File, writer: &Writ
     }
 }
 
-/// Removes a newly allocated session directory if opening fails before the
-/// session is opened and owned by its supervisor, acquiring the session lock
-/// first so a directory owned by another holder or live supervisor is never
-/// touched.
-struct UnsavedSessionGuard {
-    home: Home,
-    id: SessionId,
-    writer: Writer,
-    armed: bool,
+/// On a failed open, reclaim the unsaved directory only if it is unlocked.
+struct UnsavedSessionGuard<'a> {
+    router: &'a Router,
+    id: Option<&'a SessionId>,
 }
 
-impl UnsavedSessionGuard {
-    fn new(home: Home, id: SessionId, writer: Writer) -> Self {
-        Self {
-            home,
-            id,
-            writer,
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for UnsavedSessionGuard {
+impl Drop for UnsavedSessionGuard<'_> {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let session = self.home.session(&self.id);
-        match session.hold_existing() {
-            Ok(Some(lock)) => cleanup_unsaved_locked(&self.home, &self.id, lock, &self.writer),
-            Ok(None) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                let said = format!(
-                    "rig acp: could not lock unsaved session {} for cleanup: {error}\n",
-                    self.id
-                );
-                self.writer.write(Stream::Err, said.into_bytes());
+        let Some(id) = self.id else { return };
+        let Router { home, writer, .. } = self.router;
+        match home.session(id).hold_existing() {
+            Ok(Some(lock)) => cleanup_unsaved_locked(home, id, lock, writer),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                let said =
+                    format!("rig acp: could not lock unsaved session {id} for cleanup: {error}\n");
+                writer.write(Stream::Err, said.into_bytes());
             }
+            _ => {}
         }
     }
 }
@@ -206,9 +164,6 @@ impl Drop for UnsavedSessionGuard {
 /// A session's process, as the router runs it.
 struct Child {
     cx: ConnectionTo<Agent>,
-    /// The number of its run directory, which tells this process from a
-    /// later one of the same session.
-    run: u64,
     /// Ends the connection: closes the process's stdin, then waits for its
     /// answers and its end.
     stop: watch::Sender<bool>,
@@ -301,7 +256,7 @@ impl Router {
         let sessions = locked(&self.sessions);
         let child = sessions
             .get(id.0.as_ref())
-            .and_then(SessionSlot::live)
+            .and_then(|slot| slot.live.as_ref())
             .cloned();
         child.ok_or_else(|| Error::session_not_found(id.clone()))
     }
@@ -409,7 +364,6 @@ impl Router {
         };
         let child = Arc::new(Child {
             cx,
-            run: number,
             stop,
             gone,
             pending,
@@ -421,63 +375,14 @@ impl Router {
         Ok(child)
     }
 
-    /// Opens `id` in `cwd` for the client: starts its process, which gets
-    /// the client's `initialize` and then `request`, whose answer goes to
-    /// the client in order with the process's updates: a loaded session's
-    /// history before it, and what the session says once open after it.
-    /// Returns `Ok(true)` when the session opened and `Ok(false)` when the
-    /// session process ended before answering (after notifying `reply`).
-    async fn open<Request>(
-        self: &Arc<Self>,
-        id: SessionId,
-        cwd: &Path,
-        reason: StartReason,
-        lock: File,
-        client: ConnectionTo<Client>,
-        request: Request,
-        reply: Arc<Reply<Request::Response>>,
-    ) -> Result<bool, Error>
-    where
-        Request: agent_client_protocol::JsonRpcRequest,
-    {
-        let initialize = locked(&self.client).clone();
-        let initialize =
-            initialize.ok_or_else(|| crate::error(Error::invalid_request(), "initialize first"))?;
-        let unshown = Unshown::take(&self.warnings);
-        let child = self
-            .start(&id, cwd, reason, lock, client, unshown.list.clone())
-            .await?;
-        if let Err(error) = child.cx.send_request(initialize).block_task().await {
-            child.end().await;
-            return Err(error);
-        }
-        let (answered, failed) = oneshot::channel();
-        let forwarding = reply.clone();
-        let forwarded =
-            child
-                .cx
-                .prepare_request(request)
-                .on_receiving_result(async move |result| {
-                    answered.send(result.is_err()).ok();
-                    forwarding.send(result);
-                    Ok(())
-                });
-        // A process that ended first never answered.
-        if forwarded.is_err() || failed.await.unwrap_or(true) {
-            reply.send(Err(internal(
-                "the session's process ended before it opened",
-            )));
-            child.end().await;
-            Ok(false)
-        } else {
-            unshown.shown();
-            Ok(true)
-        }
-    }
-
     /// The client's working directory, which must be an existing absolute
     /// directory.
-    fn cwd(cwd: &Path) -> Result<PathBuf, Error> {
+    fn cwd((cwd, others): &(PathBuf, Vec<PathBuf>)) -> Result<PathBuf, Error> {
+        if !others.is_empty() {
+            return Err(invalid(
+                "rig works in one directory: additionalDirectories is not supported",
+            ));
+        }
         if !cwd.is_absolute() || !cwd.is_dir() {
             return Err(invalid(format!(
                 "{} is not an existing absolute directory",
@@ -519,8 +424,7 @@ impl Router {
             }
             Err(error) => return Err(internal(error)),
         };
-        if !dir.is_saved() || dir.is_deleting() {
-            drop(lock);
+        if !dir.is_saved() {
             return Err(Error::session_not_found(id.as_str().to_owned()));
         }
         match dir.working_directory().map_err(internal)? {
@@ -530,31 +434,15 @@ impl Router {
         Ok((id, lock))
     }
 
-    /// The process of `id` when this router runs it, opened: not being
-    /// opened by a load or resume, which refuses another.
-    fn open_child(&self, id: &acp::SessionId) -> Option<Arc<Child>> {
-        if locked(&self.opening).contains_key(id.0.as_ref()) {
-            return None;
-        }
-        locked(&self.sessions)
-            .get(id.0.as_ref())
-            .and_then(SessionSlot::live)
-            .cloned()
-    }
-
     /// Refuses the open session `id` for a client whose directory `cwd` is
     /// not the session's.
     fn in_directory(&self, id: &acp::SessionId, cwd: &Path) -> Result<(), Error> {
         let id = SessionId::from_str(&id.0).map_err(invalid)?;
-        match self
-            .home
-            .session(&id)
-            .working_directory()
-            .map_err(internal)?
-        {
-            Some(directory) => runs_in(&id, &directory, cwd),
-            None => Ok(()),
+        let dir = self.home.session(&id);
+        if let Some(directory) = dir.working_directory().map_err(internal)? {
+            runs_in(&id, &directory, cwd)?;
         }
+        Ok(())
     }
 
     /// The saved sessions, newest first, of `cwd` when given.
@@ -601,7 +489,7 @@ impl Router {
         loop {
             let children: Vec<_> = locked(&self.sessions)
                 .values()
-                .filter_map(SessionSlot::live)
+                .filter_map(|slot| slot.live.as_ref())
                 .cloned()
                 .collect();
             futures::future::join_all(children.iter().map(|child| child.end())).await;
@@ -634,23 +522,22 @@ async fn forward(
     input: Input,
     owed: Pending,
 ) -> Result<(), Error> {
-    let (updates, permissions, forms) = (client.clone(), client.clone(), client);
     Client
         .builder()
         .name("rig-acp-router")
         .on_receive_notification(
-            async move |update: acp::SessionNotification, _| updates.send_notification(update),
+            async |update: acp::SessionNotification, _| client.send_notification(update),
             agent_client_protocol::on_receive_notification!(),
         )
         .on_receive_request(
-            async move |request: acp::RequestPermissionRequest, responder, _| {
-                answer_later(permissions.prepare_request(request), responder)
+            async |request: acp::RequestPermissionRequest, responder, _| {
+                answer_later(client.prepare_request(request), responder)
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: acp::CreateElicitationRequest, responder, _| {
-                answer_later(forms.prepare_request(request), responder)
+            async |request: acp::CreateElicitationRequest, responder, _| {
+                answer_later(client.prepare_request(request), responder)
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -760,121 +647,86 @@ pub(crate) fn lines(
 /// answers reach the client, and only then lets the connection end, which
 /// sends what it was handed first.
 async fn serve(router: Arc<Router>, stopped: oneshot::Receiver<()>) -> Result<(), Error> {
-    let (init, new, load, resume, list) = (
-        router.clone(),
-        router.clone(),
-        router.clone(),
-        router.clone(),
-        router.clone(),
-    );
-    let (prompt, cancel, config, close) = (
-        router.clone(),
-        router.clone(),
-        router.clone(),
-        router.clone(),
-    );
     Agent
         .builder()
         .name("rig-acp")
         .on_receive_request(
-            async move |request: acp::InitializeRequest, responder, _| {
-                *locked(&init.client) = Some(request);
+            async |request: acp::InitializeRequest, responder, _| {
+                *locked(&router.client) = Some(request);
                 responder.respond(crate::initialized())
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: acp::NewSessionRequest, responder, cx| {
+            async |request: acp::NewSessionRequest, responder, cx| {
                 let at = (request.cwd.clone(), request.additional_directories.clone());
-                let found = |router: &Router, cwd: &Path| router.new_session(cwd);
-                opening(new.clone(), cx, request, responder, at, None, found)
+                opening(&router, cx, request, responder, at, None)
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: acp::LoadSessionRequest, responder, cx| {
+            async |request: acp::LoadSessionRequest, responder, cx| {
                 let at = (request.cwd.clone(), request.additional_directories.clone());
-                if let Some(child) = load.open_child(&request.session_id) {
-                    let id = request.session_id.clone();
-                    return reattach(&load, &child, &id, request, responder, at);
-                }
-                let id = request.session_id.clone();
-                let found = move |router: &Router, cwd: &Path| router.saved(&id, cwd);
-                let key = Some(request.session_id.clone());
-                opening(load.clone(), cx, request, responder, at, key, found)
+                let saved = Some(request.session_id.clone());
+                opening(&router, cx, request, responder, at, saved)
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: acp::ResumeSessionRequest, responder, cx| {
+            async |request: acp::ResumeSessionRequest, responder, cx| {
                 let at = (request.cwd.clone(), request.additional_directories.clone());
-                if let Some(child) = resume.open_child(&request.session_id) {
-                    let id = request.session_id.clone();
-                    return reattach(&resume, &child, &id, request, responder, at);
-                }
-                let id = request.session_id.clone();
-                let found = move |router: &Router, cwd: &Path| router.saved(&id, cwd);
-                let key = Some(request.session_id.clone());
-                opening(resume.clone(), cx, request, responder, at, key, found)
+                let saved = Some(request.session_id.clone());
+                opening(&router, cx, request, responder, at, saved)
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: acp::ListSessionsRequest, responder, _| {
-                let sessions = list.list(request.cwd.as_deref());
+            async |request: acp::ListSessionsRequest, responder, _| {
+                let sessions = router.list(request.cwd.as_deref());
                 responder.respond(acp::ListSessionsResponse::new(sessions))
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: acp::PromptRequest, responder, _| {
-                let child = prompt.child(&request.session_id)?;
+            async |request: acp::PromptRequest, responder, _| {
+                let child = router.child(&request.session_id)?;
                 forward_request(&child, request, responder)
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_notification(
-            async move |request: acp::CancelNotification, _| match cancel.child(&request.session_id)
-            {
+            async |request: acp::CancelNotification, _| match router.child(&request.session_id) {
                 Ok(child) => child.cx.send_notification(request),
                 Err(_) => Ok(()),
             },
             agent_client_protocol::on_receive_notification!(),
         )
         .on_receive_request(
-            async move |request: acp::SetSessionConfigOptionRequest, responder, _| {
-                let child = config.child(&request.session_id)?;
+            async |request: acp::SetSessionConfigOptionRequest, responder, _| {
+                let child = router.child(&request.session_id)?;
                 forward_request(&child, request, responder)
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: acp::CloseSessionRequest, responder, cx| {
-                let router = close.clone();
-                // Closed however the router ends: the session ends with it.
-                let closed = acp::CloseSessionResponse::new();
+            async |request: acp::CloseSessionRequest, responder, cx| {
+                let router = router.clone();
                 let held = Some(router.tasks.hold());
-                let responder = Reply::owed(responder, Ok(closed), held);
+                let reply = Reply::owed(responder, Ok(acp::CloseSessionResponse::new()), held);
                 cx.spawn(async move {
-                    let closed = async {
-                        // One being opened is closed once open, or once its
-                        // grace ran out, as a stopped process never answers.
-                        let key = request.session_id.0.as_ref();
-                        let opening = locked(&router.opening).get(key).cloned();
-                        if let Some(opening) = opening {
-                            tokio::time::timeout(router.grace, opening).await.ok();
-                        }
-                        let Ok(child) = router.child(&request.session_id) else {
-                            return Ok(acp::CloseSessionResponse::new());
-                        };
-                        // Done once the process ended and its lock is free,
-                        // whatever another close of it did meanwhile.
+                    // A stopped process may never finish opening or acknowledge close.
+                    let key = request.session_id.0.as_ref();
+                    let opening = locked(&router.opening).get(key).cloned();
+                    if let Some(opening) = opening {
+                        tokio::time::timeout(router.grace, opening).await.ok();
+                    }
+                    if let Ok(child) = router.child(&request.session_id) {
                         let asked = child.cx.send_request(request).block_task();
                         tokio::time::timeout(router.grace, asked).await.ok();
                         child.end().await;
-                        Ok(acp::CloseSessionResponse::new())
-                    };
-                    responder.send(closed.await);
+                    }
+                    // Close always succeeds, after the session releases its lock.
+                    drop(reply);
                     Ok(())
                 })
             },
@@ -887,7 +739,7 @@ async fn serve(router: Arc<Router>, stopped: oneshot::Receiver<()>) -> Result<()
                 router.limit,
                 "rig acp",
             ),
-            async move |cx: ConnectionTo<Client>| {
+            async |cx: ConnectionTo<Client>| {
                 // The client left: it closed stdin, or stopped reading.
                 tokio::select! {
                     () = cx.incoming_closed() => {}
@@ -926,58 +778,90 @@ where
         })
 }
 
-/// Answers a request that opens a session in a task of its own: in the
-/// client's directory `at` (the session's, and any others, which rig does
-/// not take), the session `found` finds there and locks: the `saved` one,
-/// listed as opening from before any later request is read until the
-/// answer, or a new one.
+/// Reattach to a live child or reserve the saved session before reading
+/// another request. Close waits for this task's answer before forwarding.
 fn opening<Request>(
-    router: Arc<Router>,
+    router: &Arc<Router>,
     cx: ConnectionTo<Client>,
     request: Request,
     responder: Responder<Request::Response>,
-    (cwd, others): (PathBuf, Vec<PathBuf>),
+    at: (PathBuf, Vec<PathBuf>),
     saved: Option<acp::SessionId>,
-    found: impl FnOnce(&Router, &Path) -> Result<(SessionId, File), Error> + Send + 'static,
 ) -> Result<(), Error>
 where
     Request: agent_client_protocol::JsonRpcRequest + Send + 'static,
 {
+    if let Some(id) = &saved
+        && !locked(&router.opening).contains_key(id.0.as_ref())
+        && let Ok(child) = router.child(id)
+    {
+        return match Router::cwd(&at).and_then(|cwd| router.in_directory(id, &cwd)) {
+            Ok(()) => forward_request(&child, request, responder),
+            Err(error) => responder.respond_with_error(error),
+        };
+    }
     if router.stopping.load(Ordering::SeqCst) {
-        let why = "rig acp is stopping: it opens no session";
-        return responder.respond_with_error(crate::error(Error::internal_error(), why));
+        return responder.respond_with_error(internal("rig acp is stopping: it opens no session"));
     }
     let held = router.tasks.hold();
     let (done, answered) = oneshot::channel::<()>();
     if let Some(key) = &saved {
         let mut opening = locked(&router.opening);
         if opening.contains_key(key.0.as_ref()) {
-            let why = format!("session {key} is already being opened");
-            return responder.respond_with_error(invalid(why));
+            return responder
+                .respond_with_error(invalid(format!("session {key} is already being opened")));
         }
         opening.insert(key.to_string(), answered.map(drop).boxed().shared());
     }
-    let reason = match saved {
-        Some(_) => StartReason::Resumed,
-        None => StartReason::New,
-    };
+    let router = router.clone();
     cx.clone().spawn(async move {
         let _done = (done, held);
         let reply = Arc::new(Reply::new(responder));
         let opened = async {
-            refuse_directories(&others)?;
-            let cwd = Router::cwd(&cwd)?;
-            let (id, lock) = found(&router, &cwd)?;
-            let mut guard = (reason == StartReason::New).then(|| {
-                UnsavedSessionGuard::new(router.home.clone(), id.clone(), router.writer.clone())
-            });
-            let opened = router
-                .open(id, &cwd, reason, lock, cx, request, reply.clone())
+            let cwd = Router::cwd(&at)?;
+            let (reason, (id, lock)) = match &saved {
+                Some(id) => (StartReason::Resumed, router.saved(id, &cwd)?),
+                None => (StartReason::New, router.new_session(&cwd)?),
+            };
+            let mut guard = UnsavedSessionGuard {
+                router: &router,
+                id: saved.is_none().then_some(&id),
+            };
+            let Some(initialize) = locked(&router.client).clone() else {
+                drop(lock);
+                return Err(crate::error(Error::invalid_request(), "initialize first"));
+            };
+            let warnings = Unshown::take(&router.warnings);
+            let child = router
+                .start(&id, &cwd, reason, lock, cx, warnings.list.clone())
                 .await?;
-            if opened && let Some(guard) = &mut guard {
-                guard.disarm();
+            if let Err(error) = child.cx.send_request(initialize).block_task().await {
+                child.end().await;
+                return Err(error);
             }
-            Ok::<(), Error>(())
+            // Forward in the receive callback: history precedes the answer,
+            // and updates for the now open session must not overtake it.
+            let (answered, success) = oneshot::channel();
+            let forwarding = reply.clone();
+            let sent = child
+                .cx
+                .prepare_request(request)
+                .on_receiving_result(async move |result| {
+                    let opened = result.is_ok();
+                    forwarding.send(result);
+                    answered.send(opened).ok();
+                    Ok(())
+                });
+            if sent.is_err() || !success.await.unwrap_or(false) {
+                reply.send(Err(internal(
+                    "the session's process ended before it opened",
+                )));
+                child.end().await;
+            } else {
+                warnings.shown();
+                guard.id = None;
+            }
+            Ok(())
         };
         if let Err(error) = opened.await {
             reply.send(Err(error));
@@ -987,39 +871,6 @@ where
         }
         Ok(())
     })
-}
-
-/// Answers a load or resume of `child`'s session, which the client has open
-/// already, in the client's directory `at`: the session's process answers
-/// it as it answered its opening.
-fn reattach<Request>(
-    router: &Router,
-    child: &Child,
-    id: &acp::SessionId,
-    request: Request,
-    responder: Responder<Request::Response>,
-    (cwd, others): (PathBuf, Vec<PathBuf>),
-) -> Result<(), Error>
-where
-    Request: agent_client_protocol::JsonRpcRequest + Send + 'static,
-{
-    let checked = refuse_directories(&others)
-        .and_then(|()| Router::cwd(&cwd))
-        .and_then(|cwd| router.in_directory(id, &cwd));
-    match checked {
-        Ok(()) => forward_request(child, request, responder),
-        Err(error) => responder.respond_with_error(error),
-    }
-}
-
-/// Refuses directories besides the session's, which rig does not take.
-fn refuse_directories(directories: &[PathBuf]) -> Result<(), Error> {
-    match directories.is_empty() {
-        true => Ok(()),
-        false => Err(invalid(
-            "rig works in one directory: additionalDirectories is not supported",
-        )),
-    }
 }
 
 /// The router's run: its task, how it is stopped, and its writer of

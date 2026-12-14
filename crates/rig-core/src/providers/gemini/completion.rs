@@ -25,6 +25,8 @@ pub const GEMINI_2_5_FLASH: &str = "gemini-2.5-flash";
 /// `gemini-2.0-flash` completion model
 pub const GEMINI_2_0_FLASH: &str = "gemini-2.0-flash";
 
+use std::borrow::Borrow;
+
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use serde_json::{Map, Value, json};
@@ -43,8 +45,8 @@ use crate::message::{
     MimeType, ToolChoice, ToolResultContent, UserContent,
 };
 use crate::operation::Completion;
-use crate::providers::internal::set_fields;
 use crate::providers::internal::wire_ids::WireIds;
+use crate::providers::internal::{object, set_fields};
 use crate::telemetry::GenAiOperation;
 use crate::wire::{Descriptor, Encoded, Framing, Mode, Wire};
 
@@ -518,14 +520,10 @@ fn base(
         ("temperature", temperature),
         ("maxOutputTokens", max_tokens),
     ]);
-    let (mut system, mut history) = (Vec::new(), Vec::new());
-    for message in &request.chat_history {
-        match &**message {
-            Message::System { content } if content.is_empty() => {}
-            Message::System { content } => system.push(text_part(content)),
-            message => history.push(message),
-        }
-    }
+    let system: Vec<_> = instructions(request)
+        .filter(|s| !s.is_empty())
+        .map(text_part)
+        .collect();
     // Gemini rejects a field set twice, and merges a tool choice set twice,
     // which unions the allowed functions.
     let preamble = "system instruction twice: as a preamble or system message";
@@ -553,11 +551,11 @@ fn base(
         ]))
     });
     let tools: Vec<Value> = declared.into_iter().chain(extra_tools).collect();
-    let contents = Value::Array(contents(&history, target, model)?);
+    let contents = Value::Array(contents(&request.chat_history, target, model)?);
     let system = (!system.is_empty()).then(|| content(system, "model"));
     let tool_config = request
         .tool_choice
-        .clone()
+        .as_ref()
         .map_or(Value::Null, calling_config);
     Ok(set_fields([
         ("contents", Some(contents)),
@@ -600,7 +598,7 @@ pub(super) fn present<'a>(body: &Map<String, Value>, spellings: &[&'a str]) -> O
 }
 
 /// The `functionCallingConfig` of `choice`.
-fn calling_config(choice: ToolChoice) -> Value {
+fn calling_config(choice: &ToolChoice) -> Value {
     let (mode, names) = match choice {
         ToolChoice::Auto => ("AUTO", None),
         ToolChoice::None => ("NONE", None),
@@ -611,63 +609,64 @@ fn calling_config(choice: ToolChoice) -> Value {
         ("mode", Some(json!(mode))),
         ("allowed_function_names", names),
     ]);
-    json!({ "functionCallingConfig": config })
+    object! { "functionCallingConfig": config }
 }
 
-/// The Gemini contents for `history`, a history without system messages,
-/// sent to `model` on `target`. A user message's function responses and
-/// its other parts go in contents of their own, in order, as pi sends
-/// them: Gemini answers text that shares a content with function responses
-/// poorly. Calls and their responses carry the ids [`WireIds`] spells when
-/// `model` takes ids.
+/// Both surfaces send instructions outside history. The Interactions API
+/// joins even empty instructions, while GenerateContent skips them.
+pub(super) fn instructions(request: &CompletionRequest) -> impl Iterator<Item = &str> {
+    request
+        .chat_history
+        .iter()
+        .filter_map(|message| match &**message {
+            Message::System { content } => Some(content.as_str()),
+            _ => None,
+        })
+}
+
+/// Separate results from ordinary user content. Interactions takes a step
+/// per result, GenerateContent a single content per contiguous run.
+pub(super) fn user_runs(
+    content: &[UserContent],
+    group_results: bool,
+) -> impl Iterator<Item = &[UserContent]> {
+    use UserContent::ToolResult;
+    content.chunk_by(move |left, right| match (left, right) {
+        (ToolResult(_), ToolResult(_)) => group_results,
+        (ToolResult(_), _) | (_, ToolResult(_)) => false,
+        _ => true,
+    })
+}
+
+/// Encode the non-system history, skipping empty contents.
 fn contents(
-    history: &[&Message],
+    history: &[impl Borrow<Message>],
     target: &dyn ReplayTarget,
     model: &str,
 ) -> Result<Vec<Value>, EncodeError> {
     let ids = WireIds::for_target(history, target, model);
     let (with_ids, gemini3) = (requires_tool_call_id(model), gemini_3_or_later(model));
     let mut contents = Vec::with_capacity(history.len());
-    let mut push = |role: &str, parts: Vec<Value>| {
-        // Gemini rejects a content with no parts, as pi skips one.
-        if !parts.is_empty() {
-            contents.push(content(parts, role));
-        }
-    };
     for message in history {
-        match message {
-            Message::System { content } => push("user", vec![text_part(content)]),
-            Message::User { content } => {
-                let mut run = Vec::new();
-                let mut responses = false;
-                for part in content {
-                    let id = match part {
-                        UserContent::ToolResult(result) => {
-                            Some(ids.of(&result.call).filter(|_| with_ids))
-                        }
-                        _ => None,
-                    };
-                    if id.is_some() != responses {
-                        push("user", std::mem::take(&mut run));
-                    }
-                    responses = id.is_some();
-                    run.push(user_part(part, id.flatten())?);
+        match message.borrow() {
+            Message::System { .. } => {}
+            Message::User { content: parts } => {
+                for run in user_runs(parts, true) {
+                    let parts = run
+                        .iter()
+                        .map(|part| user_part(part, &ids, with_ids))
+                        .collect::<Result<_, _>>()?;
+                    contents.push(content(parts, "user"));
                 }
-                push("user", run);
             }
             Message::Assistant(turn) => {
-                let parts = turn
-                    .content
-                    .iter()
-                    .map(|block| assistant_part(block, target, &ids, with_ids, gemini3));
-                push(
-                    "model",
-                    parts
-                        .collect::<Result<Vec<_>, _>>()?
-                        .into_iter()
-                        .flatten()
-                        .collect(),
-                );
+                let mut parts = Vec::with_capacity(turn.content.len());
+                for block in &turn.content {
+                    parts.extend(assistant_part(block, target, &ids, with_ids, gemini3)?);
+                }
+                if !parts.is_empty() {
+                    contents.push(content(parts, "model"));
+                }
             }
         }
     }
@@ -676,10 +675,7 @@ fn contents(
 
 /// A content of `parts` in `role`.
 fn content(parts: Vec<Value>, role: &str) -> Value {
-    Value::Object(set_fields([
-        ("parts", Some(Value::Array(parts))),
-        ("role", Some(Value::from(role))),
-    ]))
+    object! { "parts": parts, "role": role }
 }
 
 fn text_part(text: &str) -> Value {
@@ -712,17 +708,30 @@ pub(super) fn media(
     part: bool,
 ) -> Result<Value, EncodeError> {
     let (uri, data) = carried(source)?;
-    let data = match (uri, mime_type) {
-        (true, mime) => ("fileData", json!({ "mimeType": mime, "fileUri": data })),
-        (false, Some(mime)) => ("inlineData", json!({ "mimeType": mime, "data": data })),
-        (false, None) => {
-            return Err(EncodeError::request(
-                "Gemini cannot receive media without its type",
-            ));
-        }
-    };
+    if !uri {
+        return inline_data(mime_type, data, part);
+    }
     Ok(Value::Object(set_fields([
-        (data.0, Some(data.1)),
+        (
+            "fileData",
+            Some(json!({ "mimeType": mime_type, "fileUri": data })),
+        ),
+        ("thought", part.then_some(Value::Bool(false))),
+    ])))
+}
+
+/// Move a base64 payload into its part without copying the encoded bytes.
+pub(super) fn inline_data(
+    mime: Option<String>,
+    data: impl Into<String>,
+    part: bool,
+) -> Result<Value, EncodeError> {
+    let mime =
+        mime.ok_or_else(|| EncodeError::request("Gemini cannot receive media without its type"))?;
+    let data = data.into();
+    let blob = object! { "mimeType": mime, "data": data };
+    Ok(Value::Object(set_fields([
+        ("inlineData", Some(blob)),
         ("thought", part.then_some(Value::Bool(false))),
     ])))
 }
@@ -732,10 +741,11 @@ pub(super) fn media(
 /// the tool failed, as the Gemini SDKs spell a function's failure. Images
 /// the adapter leaves in a result (a model that reads them) go in its
 /// `parts`, in order.
-fn user_part(part: &UserContent, id: Option<&str>) -> Result<Value, EncodeError> {
+fn user_part(part: &UserContent, ids: &WireIds, with_ids: bool) -> Result<Value, EncodeError> {
     Ok(match part {
         UserContent::Text(text) => text_part(&text.text),
         UserContent::ToolResult(result) => {
+            let id = ids.of(&result.call).filter(|_| with_ids);
             let (mut values, mut parts) = (Vec::new(), Vec::new());
             for item in &result.content {
                 match item {
@@ -910,6 +920,17 @@ pub fn map_google_finish_reason(wire_name: &str) -> crate::completion::FinishRea
         | "MODEL_ARMOR" => FinishReason::ContentFilter,
         other => FinishReason::Other(other.to_owned()),
     }
+}
+
+/// Visible parts of the first candidate, in reply order.
+pub(super) fn visible_parts(reply: &Value) -> impl Iterator<Item = &Value> {
+    reply
+        .arr("candidates")
+        .first()
+        .and_then(|candidate| candidate.get("content"))
+        .into_iter()
+        .flat_map(|content| content.arr("parts"))
+        .filter(|part| part.bool("thought") != Some(true))
 }
 
 /// A whole `generateContent` reply, as the image and transcription wires

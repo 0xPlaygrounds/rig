@@ -243,57 +243,56 @@ impl Reply {
     /// The activities it becomes: the reasoning and the text, each as a
     /// lasting note scrubbed before it is cut short.
     pub(crate) fn activities(&self, redactor: &Redactor) -> Vec<Activity> {
-        let mut activities = Vec::new();
-        if !self.reasoning.is_empty() {
-            let scrubbed = redactor.text(&self.reasoning);
-            activities.push(Activity::Note(head(&scrubbed, NOTE_MOST)));
-        }
-        if !self.text.is_empty() {
-            let scrubbed = redactor.text(&self.text);
-            activities.push(Activity::Note(head(&scrubbed, NOTE_MOST)));
-        }
-        activities
+        [&self.reasoning, &self.text]
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .map(|text| Activity::Note(head(&redactor.text(text), NOTE_MOST)))
+            .collect()
     }
 }
 
-/// A settled tool call as its record has it.
+/// A settled call. Link detection, plan advancement and activity rendering
+/// share the same parsed arguments and reviewed answer.
 pub(crate) struct Call<'a> {
-    /// The tool's name.
-    pub(crate) name: &'a str,
-    /// The raw JSON arguments.
-    pub(crate) args: &'a str,
-    /// Its answer.
-    pub(crate) outcome: &'a Result<Answered, ErrorReport>,
-    /// What it published, such as its exit status.
-    pub(crate) published: Option<&'a ToolResultContext>,
+    name: &'a str,
+    raw: &'a str,
+    args: Value,
+    outcome: &'a Result<Answered, ErrorReport>,
+    published: Option<&'a ToolResultContext>,
 }
 
-impl Call<'_> {
-    /// The arguments as JSON, or `null` when they do not read.
-    fn args(&self) -> Value {
-        serde_json::from_str(self.args).unwrap_or(Value::Null)
+impl<'a> Call<'a> {
+    pub(crate) fn new(
+        name: &'a str,
+        raw: &'a str,
+        outcome: &'a Result<Answered, ErrorReport>,
+        published: Option<&'a ToolResultContext>,
+    ) -> Self {
+        Self {
+            name,
+            raw,
+            args: serde_json::from_str(raw).unwrap_or(Value::Null),
+            outcome,
+            published,
+        }
     }
 
-    /// The string argument `field`, if the call has it.
-    pub(crate) fn arg(&self, field: &str) -> Option<String> {
-        self.args()
-            .get(field)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
+    pub(crate) fn arg(&self, field: &str) -> Option<&str> {
+        self.args.get(field).and_then(Value::as_str)
     }
 
     /// The output it answered with, as text: its error's or refusal's
     /// message when it has no output.
-    pub(crate) fn output(&self) -> String {
+    pub(crate) fn output(&self) -> &str {
         match self.outcome {
             Ok(Answered::ToolResult { result }) => match result.output().as_text() {
-                Some(text) if !text.is_empty() => text.to_owned(),
+                Some(text) if !text.is_empty() => text,
                 _ => (result.error().or(result.refusal()))
-                    .map(|error| error.message().to_owned())
+                    .map(|error| error.message())
                     .unwrap_or_default(),
             },
-            Ok(_) => String::new(),
-            Err(report) => report.message.clone(),
+            Ok(_) => "",
+            Err(report) => &report.message,
         }
     }
 
@@ -316,7 +315,7 @@ impl Call<'_> {
             (_, Some(ExitStatus::TimedOut)) => "timed out".to_owned(),
             (_, Some(ExitStatus::Killed)) => "stopped".to_owned(),
         };
-        let output = tail(&redactor.text(&self.output()), ACTION_MOST);
+        let output = tail(&redactor.text(self.output()), ACTION_MOST);
         Some(match output.is_empty() {
             true => why,
             false => format!("{why}\n{output}"),
@@ -326,13 +325,13 @@ impl Call<'_> {
     /// The action it becomes: a verb by tool, what it acted on (scrubbed
     /// before it is cut short), and how it failed, if it did.
     pub(crate) fn activity(&self, redactor: &Redactor) -> Activity {
-        let path = || self.arg("path").unwrap_or_default();
+        let arg = |field| self.arg(field).unwrap_or_default().to_owned();
         let (action, parameter) = match self.name {
-            "shell" => ("Ran".to_owned(), self.arg("command").unwrap_or_default()),
-            "read" => ("Read".to_owned(), path()),
-            "write" | "edit" => ("Edited".to_owned(), path()),
+            "shell" => ("Ran".to_owned(), arg("command")),
+            "read" => ("Read".to_owned(), arg("path")),
+            "write" | "edit" => ("Edited".to_owned(), arg("path")),
             "search" => {
-                let pattern = self.arg("pattern").unwrap_or_default();
+                let pattern = arg("pattern");
                 let parameter = match self.arg("path") {
                     Some(path) => format!("{pattern} in {path}"),
                     None => pattern,
@@ -356,8 +355,8 @@ impl Call<'_> {
 
     /// The arguments on one line.
     fn compact(&self) -> String {
-        match self.args() {
-            Value::Null => self.args.trim().to_owned(),
+        match &self.args {
+            Value::Null => self.raw.trim().to_owned(),
             Value::Object(fields) if fields.is_empty() => String::new(),
             args => args.to_string(),
         }

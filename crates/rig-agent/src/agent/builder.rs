@@ -87,11 +87,11 @@ impl AgentHook for DynamicContext {
     }
 }
 
-/// The default model: a model the builder registers under a label, or the
-/// key of one a host registers in its table.
-enum DefaultModel {
-    Labelled(ModelRef, ErasedHandler),
-    Key(HandlerKey),
+/// Each pending handler owns the destination for its owner-qualified key.
+enum Binding {
+    Default(ModelRef),
+    Route(ModelRef),
+    Context(Arc<OnceLock<Key<RetrieveQuery>>>),
 }
 
 /// Builds an [`Agent`].
@@ -108,14 +108,8 @@ pub struct AgentBuilder {
     /// The shared registry, if any; the builder's tools join it at build.
     shared: Option<ToolServerHandle>,
     owner: Option<String>,
-    model: DefaultModel,
-    /// Handlers to register at build, by key suffix.
-    pending: Vec<(String, ErasedHandler)>,
-    /// The dynamic-context hooks' key slots, by key suffix.
-    dynamic_contexts: Vec<(String, Arc<OnceLock<Key<RetrieveQuery>>>)>,
+    pending: Vec<(Binding, ErasedHandler)>,
     recorder: Option<Arc<dyn Recorder + Send + Sync>>,
-    /// The labels `model_route` registered, in order.
-    routes: Vec<String>,
 }
 
 impl AgentBuilder {
@@ -178,11 +172,9 @@ impl AgentBuilder {
         samples: usize,
         handler: impl rig_core::serve::Serve + 'static,
     ) -> Self {
-        let suffix = format!("retrieve:context#{}", self.dynamic_contexts.len());
         let key = Arc::new(OnceLock::new());
         self.pending
-            .push((suffix.clone(), ErasedHandler::new(handler)));
-        self.dynamic_contexts.push((suffix, key.clone()));
+            .push((Binding::Context(key.clone()), ErasedHandler::new(handler)));
         self.add_hook(DynamicContext { samples, key })
     }
 
@@ -335,20 +327,13 @@ impl AgentBuilder {
     }
 
     /// Constrain the output to `T`'s JSON schema.
-    pub fn output_schema<T>(mut self) -> Self
-    where
-        T: JsonSchema,
-    {
-        self.config.spec_mut().output_schema =
-            Some(rig_core::completion::OutputSchema::new(schema_for!(T)));
-        self
+    pub fn output_schema<T: JsonSchema>(self) -> Self {
+        self.output_schema_raw(schema_for!(T))
     }
 
     /// Constrain the output to a raw JSON schema.
-    pub fn output_schema_raw(mut self, schema: Schema) -> Self {
-        self.config.spec_mut().output_schema =
-            Some(rig_core::completion::OutputSchema::new(schema));
-        self
+    pub fn output_schema_raw(self, schema: Schema) -> Self {
+        self.with_output_schema(rig_core::completion::OutputSchema::new(schema))
     }
 
     /// Constrain the output to a configured
@@ -398,12 +383,8 @@ impl AgentBuilder {
         label: impl Into<ModelRef>,
         handler: impl rig_core::serve::Serve + 'static,
     ) -> Self {
-        let label = label.into();
-        self.routes.push(label.as_str().to_owned());
-        self.pending.push((
-            rig_core::effect::model_key(label.as_str()).to_string(),
-            ErasedHandler::new(handler),
-        ));
+        self.pending
+            .push((Binding::Route(label.into()), ErasedHandler::new(handler)));
         self
     }
 
@@ -492,11 +473,8 @@ impl AgentBuilder {
             tools,
             shared,
             owner,
-            model,
-            mut pending,
-            dynamic_contexts,
+            pending,
             recorder,
-            routes,
         } = self;
         // Named agents need stable keys across processes for replay.
         config.owner = Arc::from(
@@ -504,30 +482,27 @@ impl AgentBuilder {
                 .or_else(|| config.name.clone())
                 .unwrap_or_else(default_owner),
         );
-        config.model_key = match model {
-            DefaultModel::Labelled(label, handler) => {
-                let suffix = rig_core::effect::model_key(label.as_str()).to_string();
-                pending.insert(0, (suffix, handler));
-                config.model_key_for(label.as_str())
-            }
-            // A host may register its model after the agent is built; a
-            // key of another family fails the run's first model call.
-            DefaultModel::Key(key) => Key::new_unchecked(key),
-        };
-        for (suffix, handler) in pending {
-            let key = config.raw_key(&suffix);
+        for (binding, handler) in pending {
+            let key = match binding {
+                Binding::Default(label) => {
+                    config.model_key = config.model_key_for(label.as_str());
+                    config.model_key.raw().clone()
+                }
+                Binding::Route(label) => {
+                    let key = config.model_key_for(label.as_str());
+                    config.route_keys.push(key.clone());
+                    key.into_raw()
+                }
+                Binding::Context(slot) => {
+                    let key =
+                        config.key(&format!("retrieve:context#{}", config.context_keys.len()));
+                    config.context_keys.push(key.clone());
+                    let _ = slot.set(key.clone());
+                    key.into_raw()
+                }
+            };
             register_generated(config.handlers.register_erased(key, handler));
         }
-        for (suffix, slot) in dynamic_contexts {
-            // The slot is this builder's own, filled exactly once.
-            let key = config.key(&suffix);
-            config.context_keys.push(key.clone());
-            let _ = slot.set(key);
-        }
-        config.route_keys = routes
-            .iter()
-            .map(|label| config.model_key_for(label))
-            .collect();
         if let Some(recorder) = recorder {
             config.handlers.record_with(recorder);
         }
@@ -561,37 +536,27 @@ impl AgentBuilder {
     ) -> Self {
         let label = label.into();
         let handler = ErasedHandler::new(ModelAdapter::new(label.clone(), model.into()));
-        Self::start(
-            Handlers::default(),
-            None,
-            DefaultModel::Labelled(label, handler),
-        )
+        // Register first so an explicit route of the same name still wins.
+        let mut builder = Self::start(Handlers::default(), HandlerKey::from(label.as_str()));
+        builder.pending.push((Binding::Default(label), handler));
+        builder
     }
 
     /// An agent over a host's handler table, using the model under `model`
     /// verbatim and owner-qualified keys for the handlers it registers. The
     /// host registers the completion model before running the agent.
     pub fn over_handlers(handlers: Handlers, owner: impl Into<String>, model: HandlerKey) -> Self {
-        Self::start(handlers, Some(owner.into()), DefaultModel::Key(model))
+        Self::start(handlers, model).owner(owner)
     }
 
-    fn start(handlers: Handlers, owner: Option<String>, model: DefaultModel) -> Self {
-        // The model key is a placeholder until build mints the real one
-        // under the owner.
-        let key = Key::new_unchecked(match &model {
-            DefaultModel::Labelled(label, _) => HandlerKey::from(label.as_str()),
-            DefaultModel::Key(key) => key.clone(),
-        });
+    fn start(handlers: Handlers, model: HandlerKey) -> Self {
         Self {
-            config: AgentConfig::new(handlers, key),
+            config: AgentConfig::new(handlers, Key::new_unchecked(model)),
             tools: ToolServer::new(),
             shared: None,
-            owner,
-            model,
+            owner: None,
             pending: Vec::new(),
-            dynamic_contexts: Vec::new(),
             recorder: None,
-            routes: Vec::new(),
         }
     }
 

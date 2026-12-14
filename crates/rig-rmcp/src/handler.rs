@@ -20,10 +20,10 @@ use rmcp::ServiceExt;
 use rmcp::model::RequestMetaObject;
 use tokio::sync::{Mutex, RwLock};
 
-use rig_core::message::EmptyToolName;
 use rig_core::tool::{DynamicTool, ManagedToolSink, ManagedToolToken};
 
 use crate::connection::list_tools;
+use crate::native::Endpoint;
 use crate::{
     DEFAULT_MCP_REFRESH_TIMEOUT, DEFAULT_MCP_TOOL_TIMEOUT, McpClientError, McpConnection, McpTool,
     McpToolCall,
@@ -62,9 +62,9 @@ pub struct McpClientHandler<S> {
     /// local or peer-handler registration cannot be deleted or overwritten.
     pub(crate) managed_tools: Arc<RwLock<ManagedToolsState>>,
     /// Bounds notification-driven list fetches and coalesces excess signals.
-    pub(crate) refresh_activity: Arc<Mutex<RefreshActivity>>,
+    pub(crate) refresh_activity: Mutex<RefreshActivity>,
     /// Monotonic identity assigned when each tool-list fetch begins.
-    next_refresh: Arc<AtomicU64>,
+    next_refresh: AtomicU64,
 }
 
 impl<S> McpClientHandler<S>
@@ -84,8 +84,8 @@ where
             call_meta: None,
             refresh_timeout: DEFAULT_MCP_REFRESH_TIMEOUT,
             managed_tools: Arc::new(RwLock::new(ManagedToolsState::default())),
-            refresh_activity: Arc::new(Mutex::new(RefreshActivity::default())),
-            next_refresh: Arc::new(AtomicU64::new(0)),
+            refresh_activity: Mutex::default(),
+            next_refresh: AtomicU64::new(0),
         }
     }
 
@@ -117,40 +117,50 @@ where
         self
     }
 
-    /// Build the dynamic tool with this handler's configured timeout.
-    pub(crate) fn build_tool(
-        &self,
-        tool: rmcp::model::Tool,
-        client: rmcp::service::ServerSink,
-    ) -> Result<DynamicTool, EmptyToolName> {
-        McpTool {
-            call_meta: self.call_meta.clone(),
-            ..McpTool::managed(tool, client).with_timeout(self.timeout)
-        }
-        .try_into()
-    }
-
-    pub(crate) fn begin_refresh(&self) -> u64 {
-        self.next_refresh.fetch_add(1, Ordering::SeqCst) + 1
-    }
-
-    pub(crate) async fn fetch_tools(
+    async fn refresh(
         &self,
         peer: &rmcp::service::ServerSink,
-    ) -> Result<Vec<DynamicTool>, McpClientError> {
-        let tools = list_tools(peer, self.refresh_timeout).await?;
-
-        // One nameless tool is a server bug; it should not hide the server's other tools.
-        Ok(tools
-            .into_iter()
-            .filter_map(|tool| match self.build_tool(tool, peer.clone()) {
-                Ok(tool) => Some(tool),
+        initial: bool,
+    ) -> Result<(), McpClientError> {
+        // Reserve the generation before I/O, outside the ownership lock. A
+        // list change may overtake even the first fetch during connect.
+        let refresh = self.next_refresh.fetch_add(1, Ordering::SeqCst) + 1;
+        let definitions = list_tools(peer, self.refresh_timeout).await?;
+        let mut tools = Vec::with_capacity(definitions.len());
+        for definition in definitions {
+            let tool = McpTool {
+                definition,
+                name: None,
+                endpoint: Endpoint::Managed(peer.clone()),
+                timeout: self.timeout,
+                call_meta: self.call_meta.clone(),
+            };
+            match DynamicTool::try_from(tool) {
+                Ok(tool) => tools.push(tool),
                 Err(error) => {
-                    tracing::warn!(%error, "skipping an MCP tool the server listed without a name");
-                    None
+                    tracing::warn!(%error, "skipping an MCP tool the server listed without a name")
                 }
-            })
-            .collect())
+            }
+        }
+        let mut managed = self.managed_tools.write().await;
+        if refresh <= managed.committed_refresh {
+            tracing::debug!(refresh, "discarding stale MCP tool-list response");
+            return Ok(());
+        }
+        managed.registrations = if initial {
+            self.sink.add_managed_tools(tools)
+        } else {
+            self.sink
+                .reconcile_managed_tools(std::mem::take(&mut managed.registrations), tools)
+        };
+        managed.committed_refresh = refresh;
+        if !initial {
+            tracing::info!(
+                tool_count = managed.registrations.len(),
+                "MCP tool list refreshed successfully"
+            );
+        }
+        Ok(())
     }
 
     pub(crate) async fn try_start_refresh(&self) -> bool {
@@ -175,28 +185,6 @@ where
         }
     }
 
-    pub(crate) async fn commit_initial(&self, refresh: u64, tools: Vec<DynamicTool>) {
-        let mut managed = self.managed_tools.write().await;
-        if refresh <= managed.committed_refresh {
-            tracing::debug!(refresh, "discarding stale initial MCP tool list");
-            return;
-        }
-        managed.registrations = self.sink.add_managed_tools(tools);
-        managed.committed_refresh = refresh;
-    }
-
-    pub(crate) async fn commit_refresh(&self, refresh: u64, tools: Vec<DynamicTool>) -> bool {
-        let mut managed = self.managed_tools.write().await;
-        if refresh <= managed.committed_refresh {
-            tracing::debug!(refresh, "discarding stale MCP tool-list response");
-            return false;
-        }
-        let expected = managed.registrations.clone();
-        managed.registrations = self.sink.reconcile_managed_tools(expected, tools);
-        managed.committed_refresh = refresh;
-        true
-    }
-
     /// Connect to an MCP server, fetch the initial tool list, and register
     /// all tools with the sink.
     ///
@@ -217,11 +205,7 @@ where
     {
         let service = ServiceExt::serve(self, transport).await?;
 
-        let handler = service.service();
-        let refresh = handler.begin_refresh();
-        let tools = handler.fetch_tools(service.peer()).await?;
-        handler.commit_initial(refresh, tools).await;
-
+        service.service().refresh(service.peer(), true).await?;
         Ok(McpConnection::new(service))
     }
 }
@@ -243,20 +227,9 @@ where
         }
 
         loop {
-            let refresh = self.begin_refresh();
-            // Network IO is deliberately outside the ownership lock. Up to two
-            // fetches may overlap so a newer snapshot can bypass one stalled
-            // request; further notifications coalesce into one follow-up fetch.
-            match self.fetch_tools(&context.peer).await {
-                Ok(tools) => {
-                    if self.commit_refresh(refresh, tools).await {
-                        let tool_count = self.managed_tools.read().await.registrations.len();
-                        tracing::info!(tool_count, "MCP tool list refreshed successfully");
-                    }
-                }
-                Err(error) => tracing::error!("Failed to re-fetch MCP tool list: {error}"),
+            if let Err(error) = self.refresh(&context.peer, false).await {
+                tracing::error!("Failed to re-fetch MCP tool list: {error}");
             }
-
             if !self.finish_or_restart_refresh().await {
                 break;
             }

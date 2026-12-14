@@ -155,16 +155,12 @@ pub struct Compact {
     pub focus: String,
 }
 
-/// On a turn: what compaction did for the request it is about to send, as pi's one recovery flag.
-/// It goes, so both may happen again, once a message of the user's is delivered into the turn or
-/// a reply of the turn comes that neither failed nor stopped at a limit. A summary going in
-/// changes neither.
-#[derive(Component, Clone, Copy, Default)]
-struct Tried {
-    /// It was compacted for near the window, or that was tried: it goes as it is.
-    threshold: bool,
-    /// Its overflow or cut-short reply was recovered from, or that was tried: a second one stands.
-    overflow: bool,
+/// On a turn, the furthest recovery attempted since a user message or a whole reply.
+/// Either attempt rules out another threshold compaction.
+#[derive(Component, Clone, Copy)]
+enum Tried {
+    Threshold,
+    Overflow,
 }
 
 /// On a turn's call: the output tokens its request asked for before they were fitted to the
@@ -213,27 +209,6 @@ pub struct Summarizing {
 
 /// The most times one compaction's requests are halved after a refusal as too long.
 const MAX_SHRINK: u8 = 3;
-
-/// Why a summary call cannot go ([`Summarizing::ready`]).
-#[derive(Debug)]
-enum Unsendable {
-    /// The model's window leaves no room for any of the messages beside the prompt and a summary.
-    NoRoom,
-    /// The model does not take the request's options.
-    Unsupported(UnsupportedOption),
-}
-
-impl std::fmt::Display for Unsendable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoRoom => f.write_str(
-                "the model's window leaves no room for the conversation beside the summary \
-                 prompt and its reply",
-            ),
-            Self::Unsupported(why) => why.fmt(f),
-        }
-    }
-}
 
 impl Summarizing {
     /// The first summary call of a compaction of `conversation` for `reason`, keeping about
@@ -295,8 +270,7 @@ impl Summarizing {
         }
     }
 
-    /// A `/compact` this plugin finds nothing to summarize in, which a plugin that cuts its own
-    /// way may plan anew ([`plan_at`](Self::plan_at)) before Fit, where it is refused.
+    /// A `/compact` with nothing to summarize. A plugin may replan it before Fit.
     fn nothing(reason: CompactReason) -> Self {
         Self {
             reason,
@@ -372,23 +346,6 @@ impl Summarizing {
             (Some(most), Some(ceiling)) => Some(most.min(ceiling)),
             (most, ceiling) => most.or(ceiling),
         }
-    }
-
-    /// This call fitted to `spec` ([`fit`](Self::fit)) and its request with the `reasoning`
-    /// effort, or why it cannot go: the model takes none of the request's options, or its window
-    /// leaves no room for any of the messages beside the prompt and a summary.
-    fn ready(
-        self,
-        spec: &ModelSpec,
-        reasoning: Option<Reasoning>,
-    ) -> Result<(Self, CompletionRequest), Unsendable> {
-        let summarizing = self.fit(spec);
-        if summarizing.budget(spec) == Some(0) {
-            return Err(Unsendable::NoRoom);
-        }
-        let request = summarizing.request(spec, reasoning);
-        let request = request.map_err(Unsendable::Unsupported)?;
-        Ok((summarizing, request))
     }
 
     /// This call cut to the history that fits one request to `spec`, the rest of it left for the
@@ -490,24 +447,36 @@ struct Compacting {
     reasoning: Option<&'static ReasoningSetting>,
 }
 
-/// Spawns the summary call `summarizing` of `agent` on `turn` to `spec`, by `route` when that is
-/// not the agent's own model, holding `hold` when it is a turn's call; the call, when it started.
+/// Starts a summary, opening a turn for `/compact` only after preparation succeeds.
+/// An empty manual plan must reach Prepare so another plugin can choose its own cut.
 fn start(
     commands: &mut Commands,
     notices: &mut MessageWriter<Notice>,
-    (agent, turn, hold): (Entity, Entity, Option<Entity>),
-    (route, spec, reasoning): (Option<Connection>, &ModelSpec, Option<Reasoning>),
-    summarizing: Summarizing,
-) -> Option<Entity> {
-    let (summarizing, request) = match summarizing.ready(spec, reasoning) {
-        Ok(ready) => ready,
-        Err(why) => {
-            notices.write(Notice::error(agent, format!("Cannot compact: {why}.")));
-            return None;
+    (agent, turn, hold): (Entity, Option<Entity>, Option<Entity>),
+    (route, spec, reasoning): (Option<&Connection>, &ModelSpec, Option<Reasoning>),
+    mut summarizing: Summarizing,
+) -> bool {
+    let request = if turn.is_none() && summarizing.messages.is_empty() {
+        CompletionRequest::new(completion::Message::user(NOTHING))
+    } else {
+        summarizing = summarizing.fit(spec);
+        if summarizing.budget(spec) == Some(0) {
+            let why = "Cannot compact: the model's window leaves no room for the conversation \
+                       beside the summary prompt and its reply.";
+            notices.write(Notice::error(agent, why));
+            return false;
+        }
+        match summarizing.request(spec, reasoning) {
+            Ok(request) => request,
+            Err(why) => {
+                notices.write(Notice::error(agent, format!("Cannot compact: {why}.")));
+                return false;
+            }
         }
     };
+    let turn = turn.unwrap_or_else(|| commands.spawn(TurnOf(agent)).id());
     let model = ModelRequest {
-        connection: route,
+        connection: route.cloned(),
         ..ModelRequest::new(request)
     };
     let mut call = commands.spawn((
@@ -521,7 +490,7 @@ fn start(
     if let Some(hold) = hold {
         call.insert(HoldOf(hold));
     }
-    Some(call.id())
+    true
 }
 
 /// How a running summary call is cancelled, as a notice says it.
@@ -613,7 +582,6 @@ fn compact_near_the_window(
             continue;
         };
         let (prompt, tried) = turns.get(turn).unwrap_or_default();
-        let tried = tried.copied().unwrap_or_default();
         let spec = &*connection.spec;
         let messages = conversation.messages();
         // Before the turn's first reply, the message its prompt delivered is pending; whatever
@@ -644,21 +612,18 @@ fn compact_near_the_window(
             None => request_tokens(parts, &model.request.chat_history, None),
         };
         // A summary of the conversation shortens only a request that sends it.
-        if !tried.threshold
+        if tried.is_none()
             && model.history.is_some()
             && let Some(summarizing) = over_threshold(conversation, input, (&settings, spec), end)
         {
             let route = (
-                model.connection.clone(),
+                model.connection.as_ref(),
                 spec,
                 reasoning.and_then(|it| it.0),
             );
-            let of = (agent, turn, Some(call));
-            if start(&mut commands, &mut notices, of, route, summarizing).is_some() {
-                let threshold = true;
-                commands
-                    .entity(turn)
-                    .try_insert(Tried { threshold, ..tried });
+            let of = (agent, Some(turn), Some(call));
+            if start(&mut commands, &mut notices, of, route, summarizing) {
+                commands.entity(turn).try_insert(Tried::Threshold);
                 continue;
             }
         }
@@ -769,29 +734,11 @@ fn on_compact(
         focus: compact.focus.clone(),
     };
     let keep = default.0.keep_recent_tokens;
-    let ready = match Summarizing::plan(conversation, keep, reason.clone()) {
-        Some(summarizing) => summarizing.ready(&connection.spec, reasoning.and_then(|it| it.0)),
-        None => {
-            let request = CompletionRequest::new(completion::Message::user(NOTHING));
-            Ok((Summarizing::nothing(reason), request))
-        }
-    };
-    match ready {
-        Ok((summarizing, request)) => {
-            let turn = commands.spawn(TurnOf(agent)).id();
-            commands.spawn((
-                summarizing.activity(),
-                summarizing,
-                ModelRequest::new(request),
-                Effect::default().with_purpose(PURPOSE),
-                ForAgent(agent),
-                CallOf(turn),
-            ));
-        }
-        Err(why) => {
-            notices.write(Notice::error(agent, format!("Cannot compact: {why}.")));
-        }
-    }
+    let plan = Summarizing::plan(conversation, keep, reason.clone())
+        .unwrap_or_else(|| Summarizing::nothing(reason));
+    let route = (None, &*connection.spec, reasoning.and_then(|it| it.0));
+    let of = (agent, None, None);
+    start(&mut commands, &mut notices, of, route, plan);
 }
 
 /// After the model refused a turn's request as too long, or the window cut a reply short (it
@@ -850,7 +797,7 @@ fn recover_from_overflow(
         {
             continue;
         }
-        if tried.is_some_and(|tried| tried.overflow) {
+        if matches!(tried, Some(Tried::Overflow)) {
             // Compacting again would meet the same window: the turn fails for good.
             if cut_short {
                 let why = "Truncated response recovery failed after one compact-and-retry attempt.";
@@ -877,10 +824,7 @@ fn recover_from_overflow(
         else {
             continue;
         };
-        commands.entity(turn).try_insert(Tried {
-            threshold: true,
-            overflow: true,
-        });
+        commands.entity(turn).try_insert(Tried::Overflow);
         let omitted = reply.filter(|_| cut_short).and_then(|it| it.message());
         let keep = default.0.keep_recent_tokens;
         let Some(summarizing) = Summarizing::plan(conversation, keep, CompactReason::Overflow)
@@ -895,12 +839,12 @@ fn recover_from_overflow(
         };
         // The route the request named, before adapters wrapped it, sized for where it went.
         let route = (
-            model.connection.clone(),
+            model.connection.as_ref(),
             &*connection.spec,
             reasoning.and_then(|it| it.0),
         );
-        let of = (agent, turn, Some(call));
-        if start(&mut commands, &mut notices, of, route, summarizing).is_none() {
+        let of = (agent, Some(turn), Some(call));
+        if !start(&mut commands, &mut notices, of, route, summarizing) {
             // A reply cut short is dropped all the same, so its tool calls never run.
             if cut_short {
                 commands.queue(move |world: &mut World| {
@@ -1086,34 +1030,33 @@ fn take_summary(
     let changed = || NotTaken::Failed("the messages it summarized changed meanwhile".to_owned());
     let unchanged = still_reads(&conversation, &summarizing.replaces);
     let hold = hold.map(|&HoldOf(call)| call);
-    let route = model.connection.clone();
-    let spec = route.as_ref().or(own).map(|it| it.spec.clone());
-    let reasoning = reasoning.and_then(|it| it.0);
-    let of = (agent, turn, hold);
+    let route = model.connection.as_ref();
+    let spec = route.or(own).map(|it| &*it.spec);
+    let of = (agent, Some(turn), hold);
+    let mut continue_with = |plan, notices: &mut MessageWriter<Notice>| {
+        spec.is_some_and(|spec| {
+            let route = (route, spec, reasoning.and_then(|it| it.0));
+            start(&mut commands, notices, of, route, plan)
+        })
+    };
     let refused = verdict.is_some_and(|RetryVerdict(it)| *it == Verdict::Overflow)
         || matches!(&outcome.0, Err(report) if report.is_context_overflow());
     if refused && !ended && !unchanged {
         text = Err(changed());
     } else if refused
         && !ended
-        && let Some(spec) = &spec
-        && let Some(retry) = summarizing.overflowed(spec)
+        && let Some(retry) = spec.and_then(|spec| summarizing.overflowed(spec))
     {
         let why = "The summary request outgrew the model's context window: sending less of it";
         notices.write(Notice::warn(agent, format!("{why}; {CANCEL}.")));
-        let route = (route.clone(), &**spec, reasoning);
-        if start(&mut commands, &mut notices, of, route, retry).is_some() {
+        if continue_with(retry, &mut notices) {
             return;
         }
     }
     let text = match text.map(|text| (summarizing.next(text.clone()), text)) {
         Ok((Some(_), _)) if !unchanged => Err(changed()),
         Ok((Some(next), _)) => {
-            let started = spec.and_then(|spec| {
-                let route = (route, &*spec, reasoning);
-                start(&mut commands, &mut notices, of, route, next)
-            });
-            if started.is_some() {
+            if continue_with(next, &mut notices) {
                 return;
             }
             Err(NotTaken::Failed(

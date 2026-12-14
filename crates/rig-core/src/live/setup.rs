@@ -140,6 +140,37 @@ pub enum HistoryItem {
     Backend(Value),
 }
 
+impl HistoryItem {
+    pub(crate) fn validate_tool(&self) -> Result<(), SetupError> {
+        let invalid = |why| SetupError::new("history", "tool_history", why);
+        if let Self::ToolCall { id, name, .. } | Self::ToolResult { id, name, .. } = self
+            && (id.trim().is_empty() || name.trim().is_empty())
+        {
+            return Err(invalid("tool history items require non-empty id and name"));
+        }
+        if let Self::ToolCall { arguments, .. } = self
+            && !arguments.is_object()
+        {
+            return Err(invalid("tool call history arguments must be a JSON object"));
+        }
+        Ok(())
+    }
+}
+
+impl super::LiveSetup {
+    pub(crate) fn validate_named_voice(&self, provider: &str) -> Result<(), SetupError> {
+        match &self.voice {
+            None => Ok(()),
+            Some(VoiceId::Named(name)) => validate_named_voice(name),
+            Some(VoiceId::Custom { id }) => Err(SetupError::new(
+                "voice",
+                id,
+                format!("{provider} does not support custom voice ids"),
+            )),
+        }
+    }
+}
+
 /// How a live provider supports cutting an in-progress reply.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum CutSupport {

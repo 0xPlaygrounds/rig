@@ -9,19 +9,18 @@
 //! handshake metadata, so servers can attribute the traffic.
 
 use futures::StreamExt;
-use mongodb::bson::{self, Bson, Document, doc, to_bson};
+use mongodb::bson::{Bson, Document, doc, to_bson};
 
 use rig_core::{
     Embed,
     embeddings::embedding::Embedding,
     vector_store::{
-        InsertDocuments, VectorSearchIdResult, VectorSearchResult, VectorStoreError,
-        VectorStoreIndex,
+        InsertDocuments, ProjectedIndex, SearchProjection, VectorStoreError,
         request::{DynamicSearchFilter, Filter, FilterError, SearchFilter, VectorSearchRequest},
     },
     wasm_compat::WasmCompatSend,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -141,64 +140,6 @@ where
     index_name: String,
     embedded_field: String,
     search_params: SearchParams,
-}
-
-impl<C> MongoDbVectorIndex<C>
-where
-    C: Send + Sync,
-{
-    /// Embeds the query and runs the pipeline with the given `$project` stage.
-    /// Errors when a result lacks a numeric `score` or an `_id`, whose BSON
-    /// rendering (including quotes for strings) becomes the returned id.
-    async fn run_search_pipeline(
-        &self,
-        req: &VectorSearchRequest<MongoDbSearchFilter>,
-        project_stage: bson::Document,
-    ) -> Result<Vec<(f64, String, serde_json::Value)>, VectorStoreError> {
-        let bounds = search_bounds(&self.search_params, req.samples())?;
-        let prompt_embedding = self.model.embed_text(req.query()).await?;
-        let search = (self.index_name.as_str(), self.embedded_field.as_str());
-        let pipeline = search_pipeline(search, bounds, prompt_embedding.vec, req, project_stage);
-
-        let mut cursor = self
-            .collection
-            .aggregate(pipeline)
-            .await
-            .map_err(VectorStoreError::datastore)?
-            .with_type::<serde_json::Value>();
-
-        let mut results = Vec::new();
-        while let Some(doc) = cursor.next().await {
-            let doc = doc.map_err(VectorStoreError::datastore)?;
-            let score = doc
-                .get("score")
-                .and_then(serde_json::Value::as_f64)
-                .ok_or_else(|| {
-                    VectorStoreError::DatastoreError(
-                        "MongoDB vector search result missing numeric score".into(),
-                    )
-                })?;
-            let id = doc
-                .get("_id")
-                .ok_or_else(|| {
-                    VectorStoreError::MissingIdError(
-                        "MongoDB vector search result missing _id".to_string(),
-                    )
-                })?
-                .to_string();
-            results.push((score, id, doc));
-        }
-
-        tracing::info!(target: "rig",
-            "Selected documents: {}",
-            results.iter()
-                .map(|(distance, id, _)| format!("{id} ({distance})"))
-                .collect::<Vec<String>>()
-                .join(", ")
-        );
-
-        Ok(results)
-    }
 }
 
 /// The `$vectorSearch` limit for `samples` and, for approximate search, its
@@ -452,57 +393,72 @@ impl DynamicSearchFilter for MongoDbSearchFilter {
     }
 }
 
-impl<C> VectorStoreIndex for MongoDbVectorIndex<C>
+impl<C> ProjectedIndex for MongoDbVectorIndex<C>
 where
     C: Sync + Send,
 {
     type Filter = MongoDbSearchFilter;
 
     /// Returns matches with the search score. The embedding field is
-    /// projected out, so `T` must not require it.
-    async fn top_n<T: DeserializeOwned + WasmCompatSend>(
+    /// projected out, so the document type must not require it. Each result
+    /// must have a numeric score and an `_id`, rendered with BSON quotes.
+    async fn search<P: SearchProjection>(
         &self,
-        req: VectorSearchRequest<MongoDbSearchFilter>,
-    ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        let project_stage = doc! {
-            "$project": {
-                self.embedded_field.clone(): 0
-            }
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<P>, VectorStoreError> {
+        let projection = if P::WITH_DOCUMENT {
+            doc! { "$project": { self.embedded_field.clone(): 0 } }
+        } else {
+            doc! { "$project": { "_id": 1, "score": 1 } }
         };
+        let bounds = search_bounds(&self.search_params, req.samples())?;
+        let prompt_embedding = self.model.embed_text(req.query()).await?;
+        let search = (self.index_name.as_str(), self.embedded_field.as_str());
+        let pipeline = search_pipeline(search, bounds, prompt_embedding.vec, &req, projection);
 
-        self.run_search_pipeline(&req, project_stage)
-            .await?
+        let mut cursor = self
+            .collection
+            .aggregate(pipeline)
+            .await
+            .map_err(VectorStoreError::datastore)?
+            .with_type::<serde_json::Value>();
+
+        let mut results = Vec::new();
+        while let Some(doc) = cursor.next().await {
+            let doc = doc.map_err(VectorStoreError::datastore)?;
+            let score = doc
+                .get("score")
+                .and_then(serde_json::Value::as_f64)
+                .ok_or_else(|| {
+                    VectorStoreError::DatastoreError(
+                        "MongoDB vector search result missing numeric score".into(),
+                    )
+                })?;
+            let id = doc
+                .get("_id")
+                .ok_or_else(|| {
+                    VectorStoreError::MissingIdError(
+                        "MongoDB vector search result missing _id".to_string(),
+                    )
+                })?
+                .to_string();
+            results.push((score, id, doc));
+        }
+
+        tracing::info!(target: "rig",
+            "Selected documents: {}",
+            results.iter()
+                .map(|(distance, id, _)| format!("{id} ({distance})"))
+                .collect::<Vec<String>>()
+                .join(", ")
+        );
+
+        results
             .into_iter()
             .map(|(score, id, doc)| {
-                let doc_t: T =
-                    rig_core::json_utils::from_value(&doc).map_err(VectorStoreError::JsonError)?;
-                Ok(VectorSearchResult {
-                    score,
-                    id,
-                    document: doc_t,
-                })
+                P::project(score, id, || Ok(rig_core::json_utils::from_value(&doc)?))
             })
             .collect()
-    }
-
-    /// Like `top_n` but projects only the id and score.
-    async fn top_n_ids(
-        &self,
-        req: VectorSearchRequest<MongoDbSearchFilter>,
-    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        let project_stage = doc! {
-            "$project": {
-                "_id": 1,
-                "score": 1
-            },
-        };
-
-        Ok(self
-            .run_search_pipeline(&req, project_stage)
-            .await?
-            .into_iter()
-            .map(|(score, id, _)| VectorSearchIdResult { score, id })
-            .collect())
     }
 }
 

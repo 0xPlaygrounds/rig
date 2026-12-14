@@ -42,8 +42,7 @@ pub(super) fn line(exchange: &Exchange, pid: u32, bases: &mut Bases) -> Value {
             .flat_map(crate::scrub::header_pairs),
         raw_response.as_deref(),
     );
-    let request_withheld = prepared.request_withheld().cloned();
-    let response_withheld = prepared.response_withheld().cloned();
+    let request_uninspected = prepared.request_withheld().is_some();
     let request_metadata = prepared
         .request_body
         .as_ref()
@@ -52,13 +51,12 @@ pub(super) fn line(exchange: &Exchange, pid: u32, bases: &mut Bases) -> Value {
         .response_body
         .as_ref()
         .map(|body| body.summary().clone());
-    let request_sized = request_withheld.is_some()
+    let request_sized = request_uninspected
         || prepared
             .request_body
             .as_ref()
             .is_some_and(PreparedBody::is_binary);
-    let request_uninspected = request_withheld.is_some();
-    let response_uninspected = response_withheld.is_some()
+    let response_uninspected = prepared.response_withheld().is_some()
         || prepared
             .response_body
             .as_ref()
@@ -123,15 +121,15 @@ pub(super) fn line(exchange: &Exchange, pid: u32, bases: &mut Bases) -> Value {
                         .filter_map(|(at, (after, base))| {
                             Delta::of(*after, base, &full).map(|delta| (at, delta))
                         })
-                        .max_by_key(|(at, delta)| (delta.kept(), Reverse(*at)));
+                        .max_by_key(|(at, delta)| (delta.kept, Reverse(*at)));
                     match best {
                         Some((at, delta)) => {
                             // A body that extends its base whole continues
                             // that conversation, so it takes the base's place.
-                            if heads.get(at).is_some_and(|(_, base)| delta.extends(base)) {
+                            if delta.extends {
                                 heads.remove(at);
                             }
-                            delta.write_into(&mut request);
+                            delta.write_into(&mut request, &full);
                         }
                         None => {
                             request.insert("body".into(), Value::Object(full.clone()));
@@ -218,13 +216,19 @@ pub(super) fn line(exchange: &Exchange, pid: u32, bases: &mut Bases) -> Value {
 /// fields in their order, those in `keep` or `body`, then `body`'s new ones.
 struct Delta {
     after: u64,
-    keep: Map<String, Value>,
-    body: Map<String, Value>,
+    fields: Vec<Field>,
+    kept: usize,
+    extends: bool,
+}
+
+enum Field {
+    Whole,
+    Prefix(usize),
+    New,
 }
 
 impl Delta {
-    /// Returns `None` when nothing is kept, or when rebuilding would not give
-    /// back `full` with the same key order and serialized text.
+    /// Score a base without copying the tails of every candidate.
     fn of(after: u64, base: &Map<String, Value>, full: &Map<String, Value>) -> Option<Self> {
         let rebuilt_keys = base
             .keys()
@@ -233,63 +237,60 @@ impl Delta {
         if !rebuilt_keys.eq(full.keys()) {
             return None;
         }
-        let mut keep = Map::new();
-        let mut body = Map::new();
+        let mut fields = Vec::with_capacity(full.len());
+        let mut kept = 0;
+        let mut extended = 0;
         for (key, value) in full {
-            match (base.get(key), value) {
+            fields.push(match (base.get(key), value) {
                 (Some(was), _) if same_json(was, value) => {
-                    keep.insert(key.clone(), json!(true));
+                    kept += 1;
+                    extended += 1;
+                    Field::Whole
                 }
                 (Some(Value::Array(was)), Value::Array(items)) => {
-                    let kept = was
+                    let n = was
                         .iter()
                         .zip(items)
-                        .take_while(|(was, item)| same_json(was, item))
+                        .take_while(|(a, b)| same_json(a, b))
                         .count();
-                    if kept > 0 {
-                        keep.insert(key.clone(), json!(kept));
-                        body.insert(
-                            key.clone(),
-                            Value::Array(items.iter().skip(kept).cloned().collect()),
-                        );
-                    } else {
-                        body.insert(key.clone(), value.clone());
-                    }
+                    kept += n;
+                    extended += usize::from(n > 0 && n == was.len());
+                    if n > 0 { Field::Prefix(n) } else { Field::New }
+                }
+                _ => Field::New,
+            });
+        }
+        (kept > 0).then_some(Self {
+            after,
+            fields,
+            kept,
+            extends: extended == base.len(),
+        })
+    }
+
+    fn write_into(self, dst: &mut Map<String, Value>, full: &Map<String, Value>) {
+        let mut keep = Map::new();
+        let mut body = Map::new();
+        for ((key, value), field) in full.iter().zip(self.fields) {
+            match (field, value) {
+                (Field::Whole, _) => {
+                    keep.insert(key.clone(), Value::Bool(true));
+                }
+                (Field::Prefix(n), Value::Array(items)) => {
+                    keep.insert(key.clone(), json!(n));
+                    body.insert(
+                        key.clone(),
+                        Value::Array(items.iter().skip(n).cloned().collect()),
+                    );
                 }
                 _ => {
                     body.insert(key.clone(), value.clone());
                 }
             }
         }
-        (!keep.is_empty()).then_some(Self { after, keep, body })
-    }
-
-    /// How much of its base this delta keeps: each whole field counts one,
-    /// each array the items it keeps.
-    fn kept(&self) -> u64 {
-        self.keep
-            .values()
-            .map(|kept| kept.as_u64().unwrap_or(1))
-            .sum()
-    }
-
-    /// Whether this delta keeps all of `base`: every field whole or, for an
-    /// array, every item.
-    fn extends(&self, base: &Map<String, Value>) -> bool {
-        base.iter()
-            .all(|(key, value)| match (self.keep.get(key), value) {
-                (Some(Value::Bool(true)), _) => true,
-                (Some(kept), Value::Array(items)) => {
-                    kept.as_u64() == u64::try_from(items.len()).ok()
-                }
-                _ => false,
-            })
-    }
-
-    fn write_into(self, dst: &mut Map<String, Value>) {
         dst.insert("after".into(), json!(self.after));
-        dst.insert("keep".into(), Value::Object(self.keep));
-        dst.insert("body".into(), Value::Object(self.body));
+        dst.insert("keep".into(), Value::Object(keep));
+        dst.insert("body".into(), Value::Object(body));
     }
 }
 

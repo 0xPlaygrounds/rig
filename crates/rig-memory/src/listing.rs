@@ -6,7 +6,7 @@ use std::io;
 use rig_core::conversation::Conversation;
 
 use crate::format::SESSION;
-use crate::session::{Fold, Folded, conversation_of, fold, log_lines, read_header};
+use crate::session::{Fold, Folded, conversation_of, log_lines, log_lines_raw, read_header};
 use crate::{CURRENT, SessionError, Store};
 
 /// The conversation of `agent` (the main agent when `None`, found from the
@@ -21,10 +21,9 @@ pub fn read_conversation(
     store: &dyn Store,
     agent: Option<&str>,
 ) -> Result<(String, Conversation), SessionError> {
-    let how = Fold::WHOLE;
     let folded = match agent {
-        Some(agent) => fold(store, agent, how)?,
-        None => main_log(store, how)?,
+        Some(agent) => Fold::Whole.read(store, agent)?,
+        None => main_log(store)?,
     };
     let Some(folded) = folded.filter(|folded| folded.name != SESSION) else {
         let why = format!("the session has no agent {}", agent.unwrap_or("to talk to"));
@@ -37,12 +36,13 @@ pub fn read_conversation(
 /// and that are not retired, the one the session's [`CURRENT`] names, else
 /// the first by id, as [`Session::main_agent`](crate::Session::main_agent)
 /// finds it; only its candidates are folded.
-fn main_log(store: &dyn Store, how: Fold) -> Result<Option<Folded>, SessionError> {
-    let own = Fold {
-        images: false,
-        ..how
-    };
-    let current = fold(store, SESSION, own)?
+fn main_log(store: &dyn Store) -> Result<Option<Folded>, SessionError> {
+    let current = Fold::Whole
+        .lines(
+            SESSION,
+            &mut log_lines_raw(store, SESSION)?.unwrap_or_default(),
+            None,
+        )?
         .and_then(|session| session.state.get(CURRENT)?.as_str().map(str::to_owned));
     let mut candidates = Vec::new();
     for name in store.logs()? {
@@ -61,7 +61,10 @@ fn main_log(store: &dyn Store, how: Fold) -> Result<Option<Folded>, SessionError
     }
     candidates.sort();
     for (.., name) in candidates {
-        if let Some(folded) = fold(store, &name, how)?.filter(|folded| !folded.retired) {
+        if let Some(folded) = Fold::Whole
+            .read(store, &name)?
+            .filter(|folded| !folded.retired)
+        {
             return Ok(Some(folded));
         }
     }

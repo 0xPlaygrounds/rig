@@ -10,9 +10,8 @@ use tokenizers::Tokenizer;
 
 use crate::CandleError;
 use crate::profile::{
-    BEGIN_OF_TEXT, ConfigValues, ConversationProtocol, END_HEADER, END_OF_TURN, IM_END, IM_START,
-    ProfileDefinition, START_HEADER, validate_config_requirements, validate_dimensions,
-    validate_tokenizer_requirements,
+    ConfigValues, ConversationProtocol, ProfileDefinition, validate_config_requirements,
+    validate_dimensions, validate_token_id, validate_tokenizer_requirements,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -87,24 +86,8 @@ pub(crate) fn validate_model_config(config: &Config) -> Result<(), CandleError> 
             ),
         });
     }
-    if !config.rms_norm_eps.is_finite() || config.rms_norm_eps <= 0.0 {
-        return Err(CandleError::InvalidConfigurationValue {
-            field: "rms_norm_eps",
-            reason: format!(
-                "value {} must be finite and greater than zero",
-                config.rms_norm_eps
-            ),
-        });
-    }
-    if !config.rope_theta.is_finite() || config.rope_theta <= 0.0 {
-        return Err(CandleError::InvalidConfigurationValue {
-            field: "rope_theta",
-            reason: format!(
-                "value {} must be finite and greater than zero",
-                config.rope_theta
-            ),
-        });
-    }
+    validate_positive_finite("rms_norm_eps", config.rms_norm_eps)?;
+    validate_positive_finite("rope_theta", config.rope_theta)?;
     if config.max_position_embeddings > u32::MAX as usize {
         return Err(CandleError::InvalidConfigurationValue {
             field: "max_position_embeddings",
@@ -155,12 +138,10 @@ pub(crate) struct ModelIdentity {
 }
 
 pub(crate) fn validate_family_config(
-    config_bytes: &[u8],
+    identity: &ModelIdentity,
     config: &Config,
     definition: &ProfileDefinition,
 ) -> Result<(), CandleError> {
-    let identity: ModelIdentity = serde_json::from_slice(config_bytes)
-        .map_err(|error| CandleError::Configuration(error.to_string()))?;
     let actual = [
         ("hidden_size", config.hidden_size),
         ("intermediate_size", config.intermediate_size),
@@ -191,11 +172,11 @@ pub(crate) fn validate_qwen3_config(
     config: &Qwen3Config,
     definition: &ProfileDefinition,
 ) -> Result<(), CandleError> {
-    if config.model_type != "qwen3"
+    if config.model_type != definition.config_identity.model_type
         || !config
             .architectures
             .iter()
-            .any(|architecture| architecture == "Qwen3ForCausalLM")
+            .any(|architecture| architecture == definition.config_identity.architecture)
     {
         return Err(CandleError::UnsupportedModelFamily(
             "configuration must declare Qwen3ForCausalLM with model_type `qwen3`".to_string(),
@@ -242,8 +223,12 @@ pub(crate) fn validate_qwen3_config(
     Ok(())
 }
 
-pub(crate) fn validate_positive_finite(field: &'static str, value: f32) -> Result<(), CandleError> {
-    if !value.is_finite() || value <= 0.0 {
+fn validate_positive_finite(
+    field: &'static str,
+    value: impl Into<f64> + Copy + std::fmt::Display,
+) -> Result<(), CandleError> {
+    let number = value.into();
+    if !number.is_finite() || number <= 0.0 {
         return Err(CandleError::InvalidConfigurationValue {
             field,
             reason: format!("value {value} must be finite and greater than zero"),
@@ -255,12 +240,15 @@ pub(crate) fn validate_positive_finite(field: &'static str, value: f32) -> Resul
 pub(crate) fn detect_model_family(
     tokenizer: &Tokenizer,
 ) -> Result<ConversationProtocol, CandleError> {
-    let llama3 = [BEGIN_OF_TEXT, START_HEADER, END_HEADER, END_OF_TURN]
-        .iter()
-        .all(|token| tokenizer.token_to_id(token).is_some());
-    let smollm2 = [IM_START, IM_END]
-        .iter()
-        .all(|token| tokenizer.token_to_id(token).is_some());
+    let has_tokens = |protocol: ConversationProtocol| {
+        protocol
+            .definition()
+            .tokenizer_tokens
+            .iter()
+            .all(|token| tokenizer.token_to_id(token).is_some())
+    };
+    let llama3 = has_tokens(ConversationProtocol::Llama3);
+    let smollm2 = has_tokens(ConversationProtocol::SmolLm2);
     match (llama3, smollm2) {
         (true, false) => Ok(ConversationProtocol::Llama3),
         (false, true) => Ok(ConversationProtocol::SmolLm2),
@@ -277,76 +265,31 @@ pub(crate) fn validate_tokenizer(
     config: &Config,
     tokenizer: &Tokenizer,
     definition: &ProfileDefinition,
-) -> Result<(), CandleError> {
+) -> Result<HashSet<u32>, CandleError> {
     if let Some(token) = config.bos_token_id {
         validate_token_id("bos_token_id", token, config.vocab_size)?;
     }
     let configured_eos = match &config.eos_token_id {
-        Some(LlamaEosToks::Single(token)) => {
-            validate_token_id("eos_token_id", *token, config.vocab_size)?;
-            vec![*token]
+        Some(LlamaEosToks::Single(token)) => std::slice::from_ref(token),
+        Some(LlamaEosToks::Multiple(tokens)) if tokens.is_empty() => {
+            return Err(CandleError::InvalidConfigurationValue {
+                field: "eos_token_id",
+                reason: "must contain at least one token ID when present".to_string(),
+            });
         }
-        Some(LlamaEosToks::Multiple(tokens)) => {
-            if tokens.is_empty() {
-                return Err(CandleError::InvalidConfigurationValue {
-                    field: "eos_token_id",
-                    reason: "must contain at least one token ID when present".to_string(),
-                });
-            }
-            for token in tokens {
-                validate_token_id("eos_token_id", *token, config.vocab_size)?;
-            }
-            tokens.clone()
-        }
-        None => Vec::new(),
+        Some(LlamaEosToks::Multiple(tokens)) => tokens.as_slice(),
+        None => &[],
     };
+    for &token in configured_eos {
+        validate_token_id("eos_token_id", token, config.vocab_size)?;
+    }
     validate_tokenizer_requirements(
         definition,
         tokenizer,
         config.vocab_size,
         config.bos_token_id,
-        &configured_eos,
+        configured_eos,
     )
-}
-
-pub(crate) fn validate_token_id(
-    token: &str,
-    id: u32,
-    vocab_size: usize,
-) -> Result<(), CandleError> {
-    if (id as usize) >= vocab_size {
-        return Err(CandleError::TokenIdOutOfRange {
-            token: token.to_string(),
-            id,
-            vocab_size,
-        });
-    }
-    Ok(())
-}
-
-pub(crate) fn resolve_stop_tokens(
-    config: &Config,
-    tokenizer: &Tokenizer,
-    definition: &ProfileDefinition,
-) -> Result<HashSet<u32>, CandleError> {
-    let mut tokens = HashSet::new();
-    match &config.eos_token_id {
-        Some(LlamaEosToks::Single(token)) => {
-            tokens.insert(*token);
-        }
-        Some(LlamaEosToks::Multiple(items)) => {
-            tokens.extend(items.iter().copied());
-        }
-        None => {}
-    }
-    if let Some(token) = tokenizer.token_to_id(definition.end_token) {
-        tokens.insert(token);
-    }
-    if tokens.is_empty() {
-        Err(CandleError::MissingStopToken)
-    } else {
-        Ok(tokens)
-    }
 }
 
 pub(crate) fn validate_gguf_metadata(
@@ -414,8 +357,8 @@ fn validate_gguf_common(
         }
     }
     let requirements = gguf_requirements(definition)?;
-    for requirement in requirements.metadata_strings {
-        require_metadata_string(content, requirement.key, requirement.value)?;
+    for &(key, value) in requirements.metadata_strings {
+        require_metadata_string(content, key, value)?;
     }
     validate_gguf_tokenizer_vocabulary(content, vocab_size, tokenizer, allow_padding)?;
     for (key, token) in [
@@ -742,17 +685,10 @@ pub(crate) fn validate_qwen3_gguf_tensors(
             definition.name
         ))
     })?;
-    let expected_count = 2usize
-        .checked_add(
-            config
-                .num_hidden_layers
-                .checked_mul(tensors_per_layer)
-                .ok_or_else(|| {
-                    CandleError::InvalidQuantizedCheckpoint(
-                        "Qwen3 expected tensor count overflowed usize".to_string(),
-                    )
-                })?,
-        )
+    let expected_count = config
+        .num_hidden_layers
+        .checked_mul(tensors_per_layer)
+        .and_then(|count| count.checked_add(2))
         .ok_or_else(|| {
             CandleError::InvalidQuantizedCheckpoint(
                 "Qwen3 expected tensor count overflowed usize".to_string(),
@@ -810,14 +746,10 @@ pub(crate) fn validate_gguf_tensor_dtype(
     expected_shape: &[usize],
     allowed_dtypes: &[GgmlDType],
 ) -> Result<(), CandleError> {
-    validate_gguf_tensor(content, name, expected_shape)?;
-    let tensor = content.tensor_infos.get(name).ok_or_else(|| {
-        CandleError::InvalidQuantizedCheckpoint(format!("missing expected tensor `{name}`"))
-    })?;
-    if !allowed_dtypes.contains(&tensor.ggml_dtype) {
+    let dtype = validate_gguf_tensor(content, name, expected_shape)?;
+    if !allowed_dtypes.contains(&dtype) {
         return Err(CandleError::UnsupportedQuantization(format!(
-            "tensor `{name}` uses {:?}, expected one of {allowed_dtypes:?}",
-            tensor.ggml_dtype
+            "tensor `{name}` uses {dtype:?}, expected one of {allowed_dtypes:?}"
         )));
     }
     Ok(())
@@ -827,7 +759,7 @@ pub(crate) fn validate_gguf_tensor(
     content: &gguf_file::Content,
     name: &str,
     expected: &[usize],
-) -> Result<(), CandleError> {
+) -> Result<GgmlDType, CandleError> {
     let tensor = content.tensor_infos.get(name).ok_or_else(|| {
         CandleError::InvalidQuantizedCheckpoint(format!("missing expected tensor `{name}`"))
     })?;
@@ -837,7 +769,7 @@ pub(crate) fn validate_gguf_tensor(
             tensor.shape.dims()
         )));
     }
-    Ok(())
+    Ok(tensor.ggml_dtype)
 }
 
 pub(crate) fn validate_checkpoint(weights: &[u8], config: &Config) -> Result<(), CandleError> {

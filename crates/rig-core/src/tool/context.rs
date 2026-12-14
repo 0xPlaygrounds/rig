@@ -12,6 +12,7 @@
 //! ```
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -128,19 +129,24 @@ impl ToolResultContext {
     /// [`FileChange::before_text`]: super::FileChange::before_text
     #[must_use]
     pub fn kept(&self, max_bytes: usize) -> Self {
-        let mut kept = self.0.clone();
-        if let Ok(Some(mut changed)) = get_slot::<super::FilesChanged>(&kept) {
-            for change in &mut changed.0 {
-                change.before_text = None;
-            }
-            // A value that decoded encodes again; one that did not stays.
-            insert_slot(&mut kept, changed).ok();
-        }
-        // Each entry's JSON with its `:` and a `,`; the map's braces first.
-        let mut sized: Vec<(usize, String, serde_json::Value)> = kept
-            .into_iter()
+        // Borrow even oversized values until we know which ones fit. Only a
+        // decodable change set needs a different representation for storage.
+        let mut sized: Vec<_> = self
+            .0
+            .iter()
             .map(|(key, value)| {
-                let size = crate::json_utils::json_len(&key) + crate::json_utils::json_len(&value);
+                let mut value = Cow::Borrowed(value);
+                if key == super::FilesChanged::KEY
+                    && let Ok(mut changed) = decode::<super::FilesChanged>(&value)
+                {
+                    for change in &mut changed.0 {
+                        change.before_text = None;
+                    }
+                    if let Ok(encoded) = encode(&changed) {
+                        value = Cow::Owned(encoded);
+                    }
+                }
+                let size = crate::json_utils::json_len(key) + crate::json_utils::json_len(&value);
                 (size.saturating_add(2), key, value)
             })
             .collect();
@@ -148,10 +154,11 @@ impl ToolResultContext {
         let mut room = max_bytes.saturating_sub(2);
         let mut fits = BTreeMap::new();
         for (size, key, value) in sized {
-            if size <= room {
-                room = room.saturating_sub(size);
-                fits.insert(key, value);
+            if size > room {
+                break;
             }
+            room -= size;
+            fits.insert(key.clone(), value.into_owned());
         }
         Self(fits)
     }

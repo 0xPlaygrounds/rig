@@ -224,10 +224,23 @@ fn feedback_messages(
     ]
 }
 
-fn has_tool_calls(items: &[AssistantContent]) -> bool {
+pub(crate) fn has_tool_calls(items: &[AssistantContent]) -> bool {
+    items.iter().any(|item| item.as_tool_call().is_some())
+}
+
+/// The first output submission decides the turn, even with executable siblings.
+fn output_calls<'a>(
+    items: &'a [AssistantContent],
+    policy: &'a TurnPolicy,
+) -> impl Iterator<Item = (usize, &'a ToolCall)> {
+    let name = policy.output_tool();
     items
         .iter()
-        .any(|item| matches!(item, AssistantContent::ToolCall(_)))
+        .enumerate()
+        .filter_map(move |(position, item)| {
+            let call = item.as_tool_call()?;
+            (Some(call.function.name.as_str()) == name).then_some((position, call))
+        })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -543,34 +556,24 @@ impl AgentRun {
         self.chat_history.as_deref().unwrap_or_default()
     }
 
-    /// Whether the run may re-prompt for output that satisfies the schema:
-    /// both the output-retry budget and the total model-call budget must
-    /// remain. Otherwise the run fails on the mismatch rather than surface a
-    /// max-turns error.
-    fn can_reprompt_for_output(&self) -> bool {
-        self.output_retries < self.max_output_retries && self.current_turn < self.max_turns
-    }
-
-    /// The run's error for a final answer that misses the output schema.
-    fn schema_mismatch(
-        &self,
+    /// Spend both budgets together. A refused answer stays out of history
+    /// when there is no room for the correction.
+    fn reprompt_for_output(
+        &mut self,
         output: String,
-        output_tool: Option<String>,
+        output_tool: Option<&str>,
         problems: Vec<Problem>,
-    ) -> PromptError {
-        PromptError::OutputSchemaMismatch {
-            output,
-            output_tool,
-            problems,
-            chat_history: self.full_history(),
+        correct: impl FnOnce(&mut committed::CommittedLog),
+    ) -> Result<AgentRunStep, PromptError> {
+        if self.output_retries >= self.max_output_retries || self.current_turn >= self.max_turns {
+            return Err(PromptError::OutputSchemaMismatch {
+                output,
+                output_tool: output_tool.map(str::to_owned),
+                problems,
+                chat_history: self.full_history(),
+            });
         }
-    }
-
-    /// Roll the run back to re-prompt for valid output. The caller must
-    /// have already appended the assistant turn and the corrective feedback
-    /// message to the history. Consumes one output-retry, then emits the retry
-    /// [`AgentRunStep::CallModel`].
-    fn reprompt_for_output(&mut self) -> Result<AgentRunStep, PromptError> {
+        correct(&mut self.history);
         self.output_retries += 1;
         self.state = RunState::READY;
         self.next_step()
@@ -700,23 +703,17 @@ impl AgentRun {
         &mut self,
         choice: Vec<AssistantContent>,
     ) -> Result<(), PromptError> {
-        let replacement_has_tool_calls = has_tool_calls(&choice);
-        let parked_has_tool_calls = match &self.state {
-            RunState::AwaitingAdvance(turn) => has_tool_calls(&turn.items),
-            _ => {
-                return Err(self.protocol_violation(
-                    "replace_accepted_turn_choice called without an accepted turn awaiting advancement",
-                ));
-            }
+        let RunState::AwaitingAdvance(turn) = &mut self.state else {
+            return Err(self.protocol_violation(
+                "replace_accepted_turn_choice called without an accepted turn awaiting advancement",
+            ));
         };
-        if parked_has_tool_calls || replacement_has_tool_calls {
+        if has_tool_calls(&turn.items) || has_tool_calls(&choice) {
             return Err(self.cancel_error(
                 "a completion outcome replacement does not support tool-bearing model turns; patch or deny the tool dispatches instead",
             ));
         }
-        if let RunState::AwaitingAdvance(turn) = &mut self.state {
-            turn.items = choice;
-        }
+        turn.items = choice;
         Ok(())
     }
 
@@ -749,54 +746,33 @@ impl AgentRun {
             }
         };
 
-        if has_tool_calls(&turn.items) {
-            let output_position = turn.policy.output_tool().and_then(|output_tool_name| {
-                turn.items.iter().position(|item| {
-                    matches!(
-                        item,
-                        AssistantContent::ToolCall(tc) if tc.function.name == output_tool_name
-                    )
-                })
-            });
-            let Some(position) = output_position else {
-                return Err(self.fail(
-                    "model-turn retry does not support tool-bearing model turns; use tool-call hooks instead",
-                ));
-            };
-            match request {
-                RetryRequest::Repeat => {}
-                RetryRequest::Feedback(feedback) => {
-                    // A failed or aborted assistant turn is dropped (with its
-                    // paired results) on replay, which would lose the feedback.
-                    // Commit user feedback directly in that case so the model
-                    // still receives the correction with valid history.
-                    let non_replayable = turn.head.stop.as_ref().is_some_and(|stop| {
-                        stop.is_failure()
-                            || matches!(stop, rig_core::message::StopReason::Aborted(_))
-                    });
-                    if non_replayable {
-                        self.history.commit([Message::user(feedback)]);
-                    } else {
-                        self.history.commit(feedback_messages(
-                            turn.head, turn.items, position, &feedback,
-                        ));
-                    }
-                }
-            }
-            self.state = RunState::READY;
-            return Ok(());
+        let output = output_calls(&turn.items, &turn.policy)
+            .next()
+            .map(|(at, _)| at);
+        if output.is_none() && has_tool_calls(&turn.items) {
+            return Err(self.fail(
+                "model-turn retry does not support tool-bearing model turns; use tool-call hooks instead",
+            ));
         }
-
-        match request {
-            RetryRequest::Repeat => {}
-            RetryRequest::Feedback(feedback) => {
-                // Feedback may retry an empty answer, but empty assistant messages
-                // must not enter provider history.
-                self.history.commit(assistant_turn(turn.head, turn.items));
+        if let RetryRequest::Feedback(feedback) = request {
+            // Dropping a failed or aborted tool turn on replay would also
+            // lose its paired results, so put the correction in a user turn.
+            let non_replayable = turn.head.stop.as_ref().is_some_and(|stop| {
+                stop.is_failure() || matches!(stop, rig_core::message::StopReason::Aborted(_))
+            });
+            if let Some(position) = output
+                && !non_replayable
+            {
+                self.history.commit(feedback_messages(
+                    turn.head, turn.items, position, &feedback,
+                ));
+            } else {
+                if output.is_none() {
+                    self.history.commit(assistant_turn(turn.head, turn.items));
+                }
                 self.history.commit([Message::user(feedback)]);
             }
         }
-
         self.state = RunState::READY;
         Ok(())
     }
@@ -971,31 +947,12 @@ impl AgentRun {
 
                 // The first output-tool call is the answer, not executable work;
                 // sibling calls must not run after finalization.
-                if has_tool_calls
-                    && let Some(output_tool_name) = policy.output_tool().map(str::to_owned)
-                    && let Some((position, tool_call)) =
-                        items
-                            .iter()
-                            .enumerate()
-                            .find_map(|(position, item)| match item {
-                                AssistantContent::ToolCall(tc)
-                                    if tc.function.name == output_tool_name =>
-                                {
-                                    Some((position, tc))
-                                }
-                                _ => None,
-                            })
-                {
-                    let output_tool_calls = items
-                        .iter()
-                        .filter(|item| {
-                            matches!(
-                                item,
-                                AssistantContent::ToolCall(tc)
-                                    if tc.function.name == output_tool_name
-                            )
-                        })
-                        .count();
+                let submission = {
+                    let mut calls = output_calls(&items, &policy);
+                    calls.next().map(|(at, call)| (at, call, 1 + calls.count()))
+                };
+                if let Some((position, tool_call, output_tool_calls)) = submission {
+                    let output_tool_name = tool_call.function.name.as_str();
                     let args = tool_call.function.arguments_value();
                     let output = args.to_string();
 
@@ -1007,7 +964,7 @@ impl AgentRun {
                     let refusal = if cut_off.contains(&position) {
                         let raw = tool_call.function.raw_arguments();
                         Some((
-                            output_limit_feedback(&output_tool_name, &raw),
+                            output_limit_feedback(output_tool_name, &raw),
                             raw,
                             vec![Problem {
                                 at: String::new(),
@@ -1016,7 +973,7 @@ impl AgentRun {
                         ))
                     } else if let Some(raw) = &tool_call.function.invalid_arguments {
                         Some((
-                            invalid_arguments_feedback(&output_tool_name, raw),
+                            invalid_arguments_feedback(output_tool_name, raw),
                             raw.clone(),
                             vec![Problem {
                                 at: String::new(),
@@ -1030,12 +987,12 @@ impl AgentRun {
                             let missing = structured_output::missing_required_fields(schema, &args);
                             let feedback = if missing.is_empty() {
                                 structured_output::reprompt_schema_problems(
-                                    &output_tool_name,
+                                    output_tool_name,
                                     &response::join_problems(&problems),
                                 )
                             } else {
                                 structured_output::reprompt_missing_fields(
-                                    &output_tool_name,
+                                    output_tool_name,
                                     &missing,
                                 )
                             };
@@ -1043,36 +1000,33 @@ impl AgentRun {
                         })
                     };
                     if let Some((feedback, answer, problems)) = refusal {
-                        if !self.can_reprompt_for_output() {
-                            return Err(self.schema_mismatch(
-                                answer,
-                                Some(output_tool_name),
-                                problems,
-                            ));
-                        }
-                        self.history
-                            .commit(feedback_messages(head, items, position, &feedback));
-                        return self.reprompt_for_output();
+                        // Borrow the name from the policy so the correction can move the items.
+                        return self.reprompt_for_output(
+                            answer,
+                            policy.output_tool(),
+                            problems,
+                            |history| {
+                                history.commit(feedback_messages(head, items, position, &feedback));
+                            },
+                        );
                     }
 
-                    // Store output as text without tool calls so resumed history
-                    // cannot contain unanswered calls.
-                    let mut final_items: Vec<AssistantContent> = items
+                    // History keeps prose while the answer replaces both prose and tool calls.
+                    let mut history: Vec<_> = items
                         .iter()
-                        .filter(|item| !matches!(item, AssistantContent::ToolCall(_)))
+                        .filter(|item| item.as_tool_call().is_none())
                         .cloned()
                         .collect();
-                    final_items.push(AssistantContent::text(output.clone()));
-                    self.history
-                        .commit(assistant_message(head, final_items.clone()));
-
-                    let content = response::finalize_output_tool_choice(&items, &output)
-                        .unwrap_or_else(|| vec![AssistantContent::text(output)]);
-                    return Ok(self.finish(content, output_tool_calls));
+                    history.push(AssistantContent::text(output.clone()));
+                    self.history.commit(assistant_message(head, history));
+                    return Ok(
+                        self.finish(response::output_content(items, output), output_tool_calls)
+                    );
                 }
 
-                let slots: Option<Vec<ToolSlot>> = has_tool_calls.then(|| {
-                    items
+                // A turn past the malformed-call limit never enters history.
+                if has_tool_calls {
+                    let slots: Vec<_> = items
                         .iter()
                         .enumerate()
                         .filter_map(|(index, item)| {
@@ -1082,48 +1036,35 @@ impl AgentRun {
                                 cut_off.contains(&index),
                             ))
                         })
-                        .collect()
-                });
-                // A turn past the malformed-call limit never enters history.
-                if let Some(slots) = slots {
+                        .collect();
                     self.count_malformed_tool_calls(&slots)?;
-                    self.history.commit(assistant_turn(head, items.clone()));
+                    self.history.commit(assistant_turn(head, items));
                     // Output retries are budgeted per finalization attempt, not per run.
                     self.output_retries = 0;
-                    self.state = RunState::ExecutingTools(ToolBatch { slots }, policy);
-                    // A batch answered in full (a whole-turn skip) is
-                    // committed at once and the run moves on to the model.
-                    self.answer_all([])?;
+                    self.accept_batch(ToolBatch { slots }, policy);
                     self.next_step()
                 } else {
-                    // A run that asks for a schema ends only on text that
-                    // satisfies it, whatever enforced it (or did not): the
-                    // model is asked again while the budget lasts, then the
-                    // run fails. The reprompt names the output tool when the
-                    // turn offered one, else carries the schema, which a
-                    // provider that dropped it never showed the model.
-                    let reprompt = policy
+                    // Tool mode still accepts a valid JSON text answer. Ordinary
+                    // chat need not concatenate and parse its answer as JSON.
+                    let schema = self.output_schema.as_ref();
+                    let prompt = policy
                         .output_tool()
                         .map(structured_output::reprompt_text_answer)
                         .or_else(|| {
-                            self.output_schema.as_ref().map(|schema| {
+                            schema.map(|schema| {
                                 structured_output::prompted_augmentation(
                                     &rig_core::json_utils::to_canonical_string(schema),
                                 )
                             })
                         });
-                    let text = AssistantContent::concat_text(&items);
-                    let refusal = reprompt.zip(
-                        structured_output::validate_text(self.output_schema.as_ref(), &text).err(),
-                    );
-                    if let Some((reprompt, problems)) = refusal {
-                        // A refused answer the run fails on stays out of history.
-                        if !self.can_reprompt_for_output() {
-                            return Err(self.schema_mismatch(text, None, problems));
+                    if let Some(reprompt) = prompt {
+                        let text = AssistantContent::concat_text(&items);
+                        if let Err(problems) = structured_output::validate_text(schema, &text) {
+                            return self.reprompt_for_output(text, None, problems, |history| {
+                                history.commit(assistant_turn(head, items));
+                                history.commit([Message::user(reprompt)]);
+                            });
                         }
-                        self.history.commit(assistant_turn(head, items));
-                        self.history.commit([Message::user(reprompt)]);
-                        return self.reprompt_for_output();
                     }
 
                     // Empty turns may succeed but cannot form provider history entries.
@@ -1514,6 +1455,12 @@ impl AgentRun {
                 }
             });
         }
+        self.accept_batch(batch, policy);
+        Ok(())
+    }
+
+    /// A whole-turn skip may already answer a batch at creation.
+    fn accept_batch(&mut self, batch: ToolBatch, policy: TurnPolicy) {
         self.state = match batch.complete() {
             Ok(results) => {
                 self.history.commit([results]);
@@ -1521,7 +1468,6 @@ impl AgentRun {
             }
             Err(batch) => RunState::ExecutingTools(batch, policy),
         };
-        Ok(())
     }
 
     /// Only a suspended turn needs a second copy for diagnostics and retries.
@@ -1738,24 +1684,20 @@ impl AgentRun {
         prompt: impl Into<Message>,
         history: Option<Vec<Arc<Message>>>,
     ) -> Self {
-        let mut run = AgentRun::new(prompt)
-            .max_turns(spec.effective_max_turns())
-            .max_invalid_tool_call_retries(spec.max_invalid_tool_call_retries)
-            .with_unhandled_invalid_tool_call(spec.unhandled_invalid_tool_call)
-            .with_output_validation(
-                spec.output_schema
-                    .as_ref()
-                    .map(|schema| schema.as_value().clone()),
-                spec.max_output_retries,
-            );
-        run.max_consecutive_malformed_tool_calls = spec.max_consecutive_malformed_tool_calls;
-        if let Some(history) = history {
-            run = run.with_history(history);
+        Self {
+            max_turns: spec.effective_max_turns(),
+            max_invalid_tool_call_retries: spec.max_invalid_tool_call_retries,
+            max_consecutive_malformed_tool_calls: spec.max_consecutive_malformed_tool_calls,
+            unhandled_invalid_tool_call: spec.unhandled_invalid_tool_call,
+            output_schema: spec
+                .output_schema
+                .as_ref()
+                .map(|schema| schema.as_value().clone()),
+            max_output_retries: spec.max_output_retries,
+            output_tool_name: spec.output_tool_name.clone(),
+            chat_history: history,
+            ..Self::new(prompt)
         }
-        if let Some(name) = spec.output_tool_name.clone() {
-            run = run.with_output_tool_name(name);
-        }
-        run
     }
 }
 

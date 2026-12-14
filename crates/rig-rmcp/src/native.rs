@@ -11,15 +11,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rmcp::model::{
-    CallToolRequest, CallToolResult, ClientRequest, ContentBlock, JsonObject, RequestMetaObject,
-    ResourceContents, ServerResult,
+    CallToolRequest, CallToolRequestParams, CallToolResult, ClientRequest, ContentBlock,
+    JsonObject, RequestMetaObject, ResourceContents, ServerResult,
 };
 use rmcp::service::{PeerRequestOptions, ServerSink};
+use serde_json::Value;
 
 use rig_core::message::{EmptyToolName, ImageMediaType, MimeType, ToolName, ToolResultContent};
-use rig_core::tool::{
-    ContextValue, DynamicTool, ToolContext, ToolContextError, ToolExecutionError, ToolOutput,
-};
+use rig_core::tool::{ContextValue, DynamicTool, ToolContext, ToolExecutionError, ToolOutput};
 
 use crate::McpConnection;
 
@@ -84,11 +83,7 @@ pub struct McpTool {
     pub(crate) definition: rmcp::model::Tool,
     /// The model-visible name, when it differs from the MCP name.
     pub(crate) name: Option<ToolName>,
-    pub(crate) peer: ServerSink,
-    /// Keeps a directly built tool's connection open. Tools a
-    /// [`McpClientHandler`](crate::McpClientHandler) manages leave it to the
-    /// connection its `connect` returns, which owns them through the sink.
-    pub(crate) _connection: Option<McpConnection>,
+    pub(crate) endpoint: Endpoint,
     /// Optional per-call deadline. Timeout triggers best-effort cancellation
     /// for requests with an acquired handle; `None` leaves calls unbounded.
     pub(crate) timeout: Option<Duration>,
@@ -96,23 +91,30 @@ pub struct McpTool {
         Option<Arc<dyn Fn(&McpToolCall<'_>) -> Option<RequestMetaObject> + Send + Sync>>,
 }
 
+/// A managed tool must not keep its own sink's connection open.
+#[derive(Clone)]
+pub(crate) enum Endpoint {
+    Direct(McpConnection),
+    Managed(ServerSink),
+}
+
+impl Endpoint {
+    fn peer(&self) -> &ServerSink {
+        match self {
+            Self::Direct(connection) => connection.peer(),
+            Self::Managed(peer) => peer,
+        }
+    }
+}
+
 impl McpTool {
     /// The tool `definition` of the server behind `connection`, which the
     /// tool keeps open. Applies [`DEFAULT_MCP_TOOL_TIMEOUT`].
     pub fn new(definition: rmcp::model::Tool, connection: &McpConnection) -> Self {
         Self {
-            _connection: Some(connection.clone()),
-            ..Self::managed(definition, connection.peer().clone())
-        }
-    }
-
-    /// A tool whose connection someone else keeps open.
-    pub(crate) fn managed(definition: rmcp::model::Tool, peer: ServerSink) -> Self {
-        Self {
             definition,
             name: None,
-            peer,
-            _connection: None,
+            endpoint: Endpoint::Direct(connection.clone()),
             timeout: Some(DEFAULT_MCP_TOOL_TIMEOUT),
             call_meta: None,
         }
@@ -164,61 +166,24 @@ impl McpTool {
     }
 }
 
-pub(crate) fn json_value_kind(value: &serde_json::Value) -> &'static str {
-    match value {
-        serde_json::Value::Null => "null",
-        serde_json::Value::Bool(_) => "boolean",
-        serde_json::Value::Number(_) => "number",
-        serde_json::Value::String(_) => "string",
-        serde_json::Value::Array(_) => "array",
-        serde_json::Value::Object(_) => "object",
-    }
-}
-
-pub(crate) async fn call_mcp_tool(
-    peer: &ServerSink,
-    params: rmcp::model::CallToolRequestParams,
-    timeout: Option<Duration>,
-) -> Result<CallToolResult, rmcp::ServiceError> {
-    let deadline = timeout.map(|timeout| (tokio::time::Instant::now() + timeout, timeout));
-    let response = send_mcp_request(
-        peer,
-        ClientRequest::CallToolRequest(CallToolRequest::new(params)),
-        deadline,
-    )
-    .await?;
-
-    match response {
-        ServerResult::CallToolResult(result) => Ok(result),
-        _ => Err(rmcp::ServiceError::UnexpectedResponse),
-    }
-}
-
 pub(crate) async fn send_mcp_request(
     peer: &ServerSink,
     request: ClientRequest,
     deadline: Option<(tokio::time::Instant, Duration)>,
 ) -> Result<ServerResult, rmcp::ServiceError> {
     let send = peer.send_cancellable_request(request, PeerRequestOptions::no_options());
-    let handle = match deadline {
-        Some((deadline, timeout)) => {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(rmcp::ServiceError::Timeout { timeout });
-            }
-            rig_core::wasm_compat::timeout(remaining, send)
-                .await
-                .map_err(|_| rmcp::ServiceError::Timeout { timeout })??
-        }
-        None => send.await?,
-    };
-
     let Some((deadline, timeout)) = deadline else {
-        return handle.await_response().await;
+        return send.await?.await_response().await;
     };
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    let mut handle = handle;
-    match rig_core::wasm_compat::timeout(remaining, &mut handle.rx).await {
+    let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
+    let budget = remaining();
+    if budget.is_zero() {
+        return Err(rmcp::ServiceError::Timeout { timeout });
+    }
+    let mut handle = rig_core::wasm_compat::timeout(budget, send)
+        .await
+        .map_err(|_| rmcp::ServiceError::Timeout { timeout })??;
+    match rig_core::wasm_compat::timeout(remaining(), &mut handle.rx).await {
         Ok(response) => response.map_err(|_| rmcp::ServiceError::TransportClosed)?,
         Err(_) => {
             cancel_timed_out_request(handle);
@@ -227,83 +192,132 @@ pub(crate) async fn send_mcp_request(
     }
 }
 
-/// Spawns bounded best-effort cancellation without extending the caller's deadline.
-/// Detaching avoids waiting on a saturated outbound queue; the grace period
-/// bounds retention of the task and request handle. A call made off any tokio
-/// runtime (a host executor of its own) skips the cancel instead of panicking.
-pub(crate) fn cancel_timed_out_request(
-    handle: rmcp::service::RequestHandle<rmcp::service::RoleClient>,
-) {
-    let reason = rmcp::service::RequestHandle::<rmcp::service::RoleClient>::REQUEST_TIMEOUT_REASON;
-    let cancel = handle.cancel(Some(reason.to_owned()));
-    let cancellation = async move {
-        let _ = rig_core::wasm_compat::timeout(MCP_CANCELLATION_GRACE_PERIOD, cancel).await;
-    };
-
-    // Native-only compilation permits a Send cancellation task.
+/// Do not block on a saturated outbound queue or require a Tokio host.
+fn cancel_timed_out_request(handle: rmcp::service::RequestHandle<rmcp::service::RoleClient>) {
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-        runtime.spawn(cancellation);
+        let reason =
+            rmcp::service::RequestHandle::<rmcp::service::RoleClient>::REQUEST_TIMEOUT_REASON;
+        let cancel = handle.cancel(Some(reason.to_owned()));
+        runtime.spawn(async move {
+            let _ = rig_core::wasm_compat::timeout(MCP_CANCELLATION_GRACE_PERIOD, cancel).await;
+        });
     }
 }
 
-impl McpTool {
-    /// The request `_meta` for one call: the context's [`McpMeta`] with the
-    /// [`Self::with_call_meta`] entries over it.
-    fn request_meta(
-        &self,
-        arguments: Option<&JsonObject>,
-        context: &ToolContext,
-    ) -> Result<Option<RequestMetaObject>, ToolContextError> {
-        let mut meta = context.get::<McpMeta>()?.map(|meta| meta.0);
+/// Dispatch retains the wire name and output policy, not another copy of
+/// the model's schema, description and annotations.
+struct Invocation {
+    name: String,
+    structured: bool,
+    endpoint: Endpoint,
+    timeout: Option<Duration>,
+    call_meta: Option<Arc<dyn Fn(&McpToolCall<'_>) -> Option<RequestMetaObject> + Send + Sync>>,
+}
+
+impl Invocation {
+    async fn call(
+        self: Arc<Self>,
+        context: &mut ToolContext,
+        args: Value,
+    ) -> Result<ToolOutput, ToolExecutionError> {
+        let name = &self.name;
+        let mut params = CallToolRequestParams::new(name.clone());
+        params.arguments = match args {
+            Value::Null => None,
+            Value::Object(arguments) => Some(arguments),
+            other => {
+                // Never silently turn invalid input into a no-argument call.
+                let kind = match other {
+                    Value::Bool(_) => "boolean",
+                    Value::Number(_) => "number",
+                    Value::String(_) => "string",
+                    _ => "array",
+                };
+                return Err(ToolExecutionError::invalid_args(format!(
+                    "MCP tool '{name}' received invalid arguments: expected a JSON object or null, got {kind}"
+                )));
+            }
+        };
+        params.meta = context.get::<McpMeta>()?.map(|meta| meta.0);
         let call = McpToolCall {
-            tool: &self.definition.name,
-            arguments,
+            tool: name,
+            arguments: params.arguments.as_ref(),
             context,
         };
         if let Some(derived) = self.call_meta.as_ref().and_then(|derive| derive(&call)) {
-            meta.get_or_insert_with(RequestMetaObject::new)
+            params
+                .meta
+                .get_or_insert_with(RequestMetaObject::new)
                 .0
                 .extend(derived.0);
         }
-        Ok(meta)
-    }
-
-    async fn call(
-        &self,
-        arguments: Option<JsonObject>,
-        meta: Option<RequestMetaObject>,
-    ) -> Result<CallToolResult, ToolExecutionError> {
-        let name = &self.definition.name;
-        let mut request = rmcp::model::CallToolRequestParams::new(name.clone());
-        request.arguments = arguments;
-        request.meta = meta;
-
-        match call_mcp_tool(&self.peer, request, self.timeout).await {
-            Ok(result) => Ok(result),
-            Err(
-                error @ rmcp::ServiceError::Timeout {
-                    timeout: elapsed_timeout,
-                },
-            ) => {
-                let timeout = self.timeout.unwrap_or(elapsed_timeout);
-                Err(ToolExecutionError::timeout(format!(
-                    "MCP tool '{name}' timed out after {timeout:?}"
-                ))
-                .with_source(error))
+        let request = ClientRequest::CallToolRequest(CallToolRequest::new(params));
+        let deadline = self
+            .timeout
+            .map(|limit| (tokio::time::Instant::now() + limit, limit));
+        let response = send_mcp_request(self.endpoint.peer(), request, deadline).await;
+        let result = match response {
+            Ok(ServerResult::CallToolResult(result)) => result,
+            other => {
+                let error = other
+                    .err()
+                    .unwrap_or(rmcp::ServiceError::UnexpectedResponse);
+                let failure = match &error {
+                    rmcp::ServiceError::Timeout { timeout } => {
+                        ToolExecutionError::timeout(format!(
+                            "MCP tool '{name}' timed out after {:?}",
+                            self.timeout.unwrap_or(*timeout)
+                        ))
+                    }
+                    _ => ToolExecutionError::provider(format!(
+                        "MCP tool '{name}' request failed: {error}"
+                    )),
+                };
+                return Err(failure.with_source(error));
             }
-            // A transport/service error before the tool produced a result.
-            Err(error) => Err(ToolExecutionError::provider(format!(
-                "MCP tool '{name}' request failed: {error}"
+        };
+        let failed = result.is_error == Some(true);
+        let output = match &result.structured_content {
+            Some(value) if self.structured && !failed => Ok(ToolOutput::json(value.clone())),
+            _ => mcp_result_output(&result),
+        };
+        context.insert_result(McpCallToolResult(result))?;
+        let output = output?;
+        if failed {
+            return Err(ToolExecutionError::other(format!(
+                "MCP tool '{name}' reported an execution error"
             ))
-            .with_source(error)),
+            .with_model_output(output));
         }
+        Ok(output)
     }
 }
 
-pub(crate) fn mcp_content_block_as_json(
-    content: &ContentBlock,
-) -> Result<ToolResultContent, ToolExecutionError> {
-    serde_json::to_value(content)
+fn tool_content(block: &ContentBlock) -> Result<ToolResultContent, ToolExecutionError> {
+    let image: Option<(&str, &str)> = match block {
+        ContentBlock::Text(text) => return Ok(ToolResultContent::text(text.text.clone())),
+        ContentBlock::Image(image) => Some((&image.data, &image.mime_type)),
+        ContentBlock::Resource(resource) => match &resource.resource {
+            ResourceContents::BlobResourceContents {
+                mime_type: Some(mime),
+                blob,
+                ..
+            } => Some((blob, mime)),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((data, mime)) = image
+        && let Some(media_type) = ImageMediaType::from_mime_type(mime)
+    {
+        return Ok(ToolResultContent::image_base64(
+            data,
+            Some(media_type),
+            None,
+        ));
+    }
+    // Preserve unsupported content whole, including its URI, annotations and metadata.
+    serde_json::to_value(block)
         .map(ToolResultContent::json)
         .map_err(|error| {
             ToolExecutionError::provider(format!(
@@ -313,90 +327,37 @@ pub(crate) fn mcp_content_block_as_json(
         })
 }
 
-pub(crate) fn mcp_content_block_to_tool_content(
-    content: &ContentBlock,
-) -> Result<ToolResultContent, ToolExecutionError> {
-    match content {
-        ContentBlock::Text(text) => Ok(ToolResultContent::text(text.text.clone())),
-        ContentBlock::Image(image) => image_or_json(content, &image.data, &image.mime_type),
-        ContentBlock::Resource(resource) => match &resource.resource {
-            ResourceContents::BlobResourceContents {
-                mime_type: Some(mime_type),
-                blob,
-                ..
-            } => image_or_json(content, blob, mime_type),
-            // Rig has no resource-content variant. Serializing the complete MCP
-            // block keeps its URI, MIME type, metadata, annotations, and body
-            // together instead of presenting only the body to the model.
-            _ => mcp_content_block_as_json(content),
-        },
-        // Links, audio and, as ContentBlock is non-exhaustive, future protocol
-        // variants are kept in full rather than replaced with a lossy placeholder.
-        _ => mcp_content_block_as_json(content),
-    }
-}
-
-/// `data` as an image of `mime_type`, or `content` whole when Rig has no
-/// such image type.
-fn image_or_json(
-    content: &ContentBlock,
-    data: &str,
-    mime_type: &str,
-) -> Result<ToolResultContent, ToolExecutionError> {
-    match ImageMediaType::from_mime_type(mime_type) {
-        Some(media_type) => Ok(ToolResultContent::image_base64(
-            data,
-            Some(media_type),
-            None,
-        )),
-        None => mcp_content_block_as_json(content),
-    }
-}
-
 /// Build the model presentation without flattening or reparsing MCP blocks.
 pub fn mcp_result_output(result: &CallToolResult) -> Result<ToolOutput, ToolExecutionError> {
-    let structured = result.structured_content.as_ref();
-    // rmcp's `structured`/`structured_error` constructors include this text
-    // block solely for older clients. Replace its first copy in place with
-    // the typed value; do not duplicate it as model-visible text.
-    let replaced = structured
-        .map(serde_json::Value::to_string)
-        .and_then(|fallback| {
-            result.content.iter().position(
-                |block| matches!(block, ContentBlock::Text(text) if text.text == fallback),
-            )
-        });
-    let mut mapped = result
-        .content
-        .iter()
-        .enumerate()
-        .map(|(index, block)| match structured {
-            Some(structured) if replaced == Some(index) => {
-                Ok(ToolResultContent::json(structured.clone()))
-            }
-            _ => mcp_content_block_to_tool_content(block),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    if let (Some(structured), None) = (structured, replaced) {
-        // A server may provide genuine text/rich content in addition to its
-        // structured result. Keep every real block and place the typed value
-        // first deterministically; only the canonical compatibility text is
-        // replaced rather than duplicated.
-        mapped.insert(0, ToolResultContent::json(structured.clone()));
+    // Replace only the first canonical compatibility text. If the server
+    // didn't include it, put the structured value before the real blocks.
+    let mut structured = result
+        .structured_content
+        .as_ref()
+        .map(|value| (value.to_string(), value));
+    let mut output = Vec::with_capacity(result.content.len());
+    for block in &result.content {
+        if let (ContentBlock::Text(text), Some((fallback, value))) = (block, &structured)
+            && text.text == *fallback
+        {
+            output.push(ToolResultContent::json((*value).clone()));
+            structured = None;
+        } else {
+            output.push(tool_content(block)?);
+        }
     }
-
-    if !mapped.is_empty() {
-        return ToolOutput::content(mapped);
+    if let Some((_, value)) = structured {
+        output.insert(0, ToolResultContent::json(value.clone()));
     }
-
-    // Empty MCP content is legal; normalize it to sendable text, with a
-    // diagnostic when the tool explicitly reports failure.
-    if result.is_error == Some(true) {
-        Ok(ToolOutput::text("the MCP tool reported an error"))
-    } else {
-        Ok(ToolOutput::text(""))
+    if output.is_empty() {
+        let text = if result.is_error == Some(true) {
+            "the MCP tool reported an error"
+        } else {
+            ""
+        };
+        return Ok(ToolOutput::text(text));
     }
+    ToolOutput::content(output)
 }
 
 /// Error type for MCP client operations: connecting, listing, and reading.
@@ -429,67 +390,26 @@ impl TryFrom<McpTool> for DynamicTool {
     type Error = EmptyToolName;
 
     fn try_from(tool: McpTool) -> Result<Self, EmptyToolName> {
-        let name = match &tool.name {
-            Some(name) => name.clone(),
-            None => ToolName::new(tool.definition.name.to_string())?,
+        let definition = tool.definition;
+        let name = match tool.name {
+            Some(name) => name,
+            None => ToolName::new(definition.name.to_string())?,
         };
-        let description = tool
-            .definition
-            .description
-            .as_deref()
-            .unwrap_or("")
-            .to_string();
-        let parameters = tool.definition.schema_as_json_value();
-        let annotations = annotations(&tool.definition);
-        let liveness_peer = tool.peer.clone();
-        let tool = Arc::new(tool);
+        let liveness_peer = tool.endpoint.peer().clone();
+        let invocation = Arc::new(Invocation {
+            name: definition.name.to_string(),
+            structured: definition.output_schema.is_some(),
+            endpoint: tool.endpoint,
+            timeout: tool.timeout,
+            call_meta: tool.call_meta,
+        });
+        let parameters = definition.schema_as_json_value();
+        let annotations = annotations(&definition);
         Ok(DynamicTool::new_with_context(
             name,
-            description,
+            definition.description.unwrap_or_default(),
             parameters,
-            move |context: &mut ToolContext, args: serde_json::Value| {
-                let tool = Arc::clone(&tool);
-                Box::pin(async move {
-                    // An array or scalar is refused, not sent as no arguments,
-                    // which could run a different operation than the model asked.
-                    let arguments = match args {
-                        serde_json::Value::Null => None,
-                        serde_json::Value::Object(arguments) => Some(arguments),
-                        other => {
-                            return Err(ToolExecutionError::invalid_args(format!(
-                                "MCP tool '{}' received invalid arguments: expected a JSON \
-                                 object or null, got {}",
-                                tool.definition.name,
-                                json_value_kind(&other)
-                            )));
-                        }
-                    };
-                    let meta = tool.request_meta(arguments.as_ref(), context)?;
-                    let result = tool.call(arguments, meta).await?;
-                    let is_error = result.is_error == Some(true);
-                    let output = match &result.structured_content {
-                        // With a declared output schema the structured value is the
-                        // result; MCP's content blocks only repeat it for older clients.
-                        Some(structured)
-                            if tool.definition.output_schema.is_some() && !is_error =>
-                        {
-                            Ok(ToolOutput::json(structured.clone()))
-                        }
-                        _ => mcp_result_output(&result),
-                    };
-                    context.insert_result(McpCallToolResult(result))?;
-                    let output = output?;
-                    if is_error {
-                        Err(ToolExecutionError::other(format!(
-                            "MCP tool '{}' reported an execution error",
-                            tool.definition.name
-                        ))
-                        .with_model_output(output))
-                    } else {
-                        Ok(output)
-                    }
-                })
-            },
+            move |context, args| Box::pin(invocation.clone().call(context, args)),
         )
         .with_annotations(annotations)
         .with_liveness(move || !liveness_peer.is_transport_closed()))

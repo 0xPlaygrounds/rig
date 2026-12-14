@@ -64,6 +64,19 @@ impl FinalBody {
         keys.try_fold(first, |value, key| crate::json_utils::member(value, &key))
     }
 
+    /// Feed a reflection decoder the merged fields without copying their values.
+    /// With insertion-ordered maps, apply `MoveLast` just as serialization does.
+    pub fn into_deserializer(
+        mut self,
+    ) -> impl serde::Deserializer<'static, Error = serde_json::Error> {
+        for key in self.last {
+            if let Some(value) = remove_preserving_order(&mut self.fields, key) {
+                self.fields.insert(key.to_owned(), value);
+            }
+        }
+        Value::Object(self.fields)
+    }
+
     /// The request bytes of an HTTP completion wire: the body as compact
     /// JSON.
     pub fn into_body(self) -> Body {

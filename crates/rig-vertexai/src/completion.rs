@@ -88,8 +88,8 @@ impl Wire for GenerateContent {
         request: CompletionRequest,
         _mode: Mode,
     ) -> Result<vertexai::model::GenerateContentRequest, EncodeError> {
-        let model = request.model.clone().unwrap_or_else(|| self.model.clone());
-        let body = rest::request_body(&request, self, &model, None, |body| {
+        let model = request.model.as_deref().unwrap_or(&self.model);
+        let body = rest::request_body(&request, self, model, None, |body| {
             let contents = body
                 .get_mut("contents")
                 .and_then(serde_json::Value::as_array_mut);
@@ -98,7 +98,7 @@ impl Wire for GenerateContent {
                 standard_signatures(content);
                 referenced_media(content, &mut images);
             }
-            body.insert("model".to_owned(), model.clone().into());
+            body.insert("model".to_owned(), model.into());
         })?;
         Ok(body.deserialize()?)
     }

@@ -367,13 +367,6 @@ impl AssistantContent {
         Some((&native.item, current))
     }
 
-    /// The provider item of an edited block: no longer current, but its
-    /// identity keys still name the item it was.
-    pub(crate) fn stale_item(&self) -> Option<&serde_json::Value> {
-        self.native()
-            .and_then(|(item, current)| (!current).then_some(item))
-    }
-
     /// The provider item, while the block is still what it was decoded
     /// from. An edited block has none: encoders rebuild it.
     pub fn native_item(&self) -> Option<&serde_json::Value> {

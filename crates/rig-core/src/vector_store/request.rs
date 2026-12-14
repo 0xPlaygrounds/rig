@@ -80,6 +80,15 @@ impl<F> VectorSearchRequest<F> {
         &self.query
     }
 
+    /// Embeds the query for a backend that uses single-precision vectors.
+    pub async fn embed_f32(
+        &self,
+        model: &crate::DynModel<crate::operation::Embedding>,
+    ) -> Result<Vec<f32>, super::VectorStoreError> {
+        let embedding = model.embed_text(self.query()).await?;
+        Ok(embedding.vec.into_iter().map(|x| x as f32).collect())
+    }
+
     /// Returns the maximum number of results to return.
     pub fn samples(&self) -> u64 {
         self.samples

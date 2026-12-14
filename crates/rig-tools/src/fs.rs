@@ -405,29 +405,13 @@ fn trim_unchanged_lines<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str, usize)
     }
     let p = common_prefix_len(ab, bb);
     // Keep at least 3 full lines of context before the first differing line.
-    let prefix_cut = {
-        let mut cut = p;
-        let mut found = 0usize;
-        while found < 4 {
-            match ab.get(..cut).and_then(|head| memchr::memrchr(b'\n', head)) {
-                Some(nl) => {
-                    cut = nl;
-                    found += 1;
-                }
-                None => {
-                    cut = 0;
-                    break;
-                }
-            }
-        }
-        if found == 4 { cut + 1 } else { 0 }
-    };
-    let prefix_lines = if prefix_cut == 0 {
-        0
-    } else {
-        ab.get(..prefix_cut)
-            .map_or(0, |head| memchr::memchr_iter(b'\n', head).count())
-    };
+    let prefix = ab.get(..p).unwrap_or_default();
+    let prefix_cut = memchr::memchr_iter(b'\n', prefix)
+        .rev()
+        .nth(3)
+        .map_or(0, |nl| nl + 1);
+    let prefix_lines =
+        memchr::memchr_iter(b'\n', prefix.get(..prefix_cut).unwrap_or_default()).count();
     let a_tail = a.get(prefix_cut..).unwrap_or_default();
     let b_tail = b.get(prefix_cut..).unwrap_or_default();
     let s = common_suffix_len(a_tail.as_bytes(), b_tail.as_bytes());
@@ -453,12 +437,13 @@ fn trim_unchanged_lines<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str, usize)
 /// that has them.
 pub(crate) fn diff(path: &str, before: Option<&str>, after: Option<&str>) -> FileChange {
     let (a, b) = (before.unwrap_or_default(), after.unwrap_or_default());
+    let mut change = match (before, after) {
+        (_, None) => FileChange::deleted(path, 0),
+        (None, Some(_)) => FileChange::created(path, 0),
+        (Some(_), Some(_)) => FileChange::modified(path, 0, 0),
+    };
     if a == b {
-        return match (before, after) {
-            (_, None) => FileChange::deleted(path, 0),
-            (None, Some(_)) => FileChange::created(path, 0),
-            (Some(_), Some(_)) => FileChange::modified(path, 0, 0),
-        };
+        return change;
     }
     let (a_mid, b_mid, line_offset) = match (before, after) {
         (Some(a), Some(b)) => trim_unchanged_lines(a, b),
@@ -469,21 +454,14 @@ pub(crate) fn diff(path: &str, before: Option<&str>, after: Option<&str>) -> Fil
         .timeout(Duration::from_millis(100))
         .diff_lines(a_mid, b_mid);
     let groups = diff.grouped_ops(3);
-    let mut hunks = Vec::with_capacity(groups.len());
-    let (mut added, mut removed) = (0usize, 0usize);
+    change.hunks.reserve(groups.len());
     for ops in &groups {
-        if let Some((built, hunk_added, hunk_removed)) = hunk(&diff, ops, line_offset) {
-            added += hunk_added;
-            removed += hunk_removed;
-            hunks.push(built);
+        if let Some((built, added, removed)) = hunk(&diff, ops, line_offset) {
+            change.added += added;
+            change.removed += removed;
+            change.hunks.push(built);
         }
     }
-    let mut change = match (before, after) {
-        (_, None) => FileChange::deleted(path, removed),
-        (None, Some(_)) => FileChange::created(path, added),
-        (Some(_), Some(_)) => FileChange::modified(path, added, removed),
-    };
-    change.hunks = hunks;
     change
 }
 

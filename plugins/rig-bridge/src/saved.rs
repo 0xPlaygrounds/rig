@@ -157,9 +157,9 @@ pub(crate) struct Stand {
 /// What a program said in answer to the history it stands at.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Reply {
-    /// A whole reply, by its digest.
-    Whole(String),
+pub(crate) enum Reply<T = String> {
+    /// A whole reply, represented on disk by its digest.
+    Whole(T),
     /// The text of a reply until the user stopped it. Rig may have less of
     /// it, never other text.
     Cut(String),

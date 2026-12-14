@@ -16,11 +16,10 @@ use std::{cmp::Reverse, collections::BinaryHeap};
 
 use indexmap::IndexMap;
 use ordered_float::OrderedFloat;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
 
 use super::{
-    IndexStrategy, VectorSearchIdResult, VectorSearchResult, VectorStoreError, VectorStoreIndex,
-    request::VectorSearchRequest,
+    IndexStrategy, ProjectedIndex, SearchProjection, VectorStoreError, request::VectorSearchRequest,
 };
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use crate::{
@@ -134,7 +133,7 @@ impl<D: Serialize> InMemoryVectorStore<D> {
     }
 
     /// Implement vector search on [InMemoryVectorStore].
-    /// To be used by implementations of [VectorStoreIndex::top_n] and [VectorStoreIndex::top_n_ids] methods.
+    /// Selects documents by descending score, then ascending ID.
     ///
     /// The metadata `filter` and similarity `threshold` are applied *during* the
     /// scan, before the top-`n` selection, so results match backends that filter
@@ -529,12 +528,18 @@ impl<D: Serialize> InMemoryVectorIndex<D> {
     pub fn is_empty(&self) -> bool {
         self.store.is_empty()
     }
+}
 
-    /// The documents `req` selects, by descending score, then ascending ID.
-    async fn search(
+impl<D> ProjectedIndex for InMemoryVectorIndex<D>
+where
+    D: Serialize + WasmCompatSend + WasmCompatSync,
+{
+    type Filter = Filter<serde_json::Value>;
+
+    async fn search<P: SearchProjection>(
         &self,
-        req: &VectorSearchRequest,
-    ) -> Result<Vec<Reverse<RankingItem<'_, D>>>, VectorStoreError> {
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<P>, VectorStoreError> {
         let samples =
             usize::try_from(req.samples()).map_err(|_| VectorStoreError::SamplesOutOfRange {
                 requested: req.samples(),
@@ -544,43 +549,14 @@ impl<D: Serialize> InMemoryVectorIndex<D> {
         let docs =
             self.store
                 .vector_search(&prompt_embedding, samples, req.filter(), req.threshold())?;
-        Ok(docs.into_sorted_vec())
-    }
-}
-
-impl<D> VectorStoreIndex for InMemoryVectorIndex<D>
-where
-    D: Serialize + WasmCompatSend + WasmCompatSync,
-{
-    type Filter = Filter<serde_json::Value>;
-
-    async fn top_n<T: DeserializeOwned>(
-        &self,
-        req: VectorSearchRequest,
-    ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        (self.search(&req).await?.into_iter())
+        docs.into_sorted_vec()
+            .into_iter()
             .map(|Reverse(RankingItem(distance, id, doc))| {
-                Ok(VectorSearchResult {
-                    score: distance.0,
-                    id: id.clone(),
-                    document: crate::json_utils::from_value(&serde_json::to_value(doc)?)?,
+                P::project(distance.0, id.clone(), || {
+                    Ok(crate::json_utils::from_value(&serde_json::to_value(doc)?)?)
                 })
             })
-            .collect::<Result<Vec<_>, _>>()
-    }
-
-    async fn top_n_ids(
-        &self,
-        req: VectorSearchRequest,
-    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        Ok((self.search(&req).await?.into_iter())
-            .map(
-                |Reverse(RankingItem(distance, id, _))| VectorSearchIdResult {
-                    score: distance.0,
-                    id: id.clone(),
-                },
-            )
-            .collect())
+            .collect()
     }
 }
 

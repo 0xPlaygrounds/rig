@@ -79,6 +79,30 @@ impl MessagesEvent {
     }
 }
 
+/// A gateway can omit the start of a text or thinking block.
+fn implicit_block(kind: &str) -> Option<Map<String, Value>> {
+    let key = match kind {
+        "text_delta" => "text",
+        "thinking_delta" => "thinking",
+        _ => return None,
+    };
+    Some(set_fields([
+        ("type", Some(Value::from(key))),
+        (key, Some(Value::String(String::new()))),
+    ]))
+}
+
+/// Merge the same delta into the replay item and the raw document.
+fn merge_delta(item: &mut Value, kind: &str, delta: &Map<String, Value>) {
+    if kind == "citations_delta" {
+        if let Some(citations) = list(item, "citations") {
+            citations.push(delta.get("citation").cloned().unwrap_or_default());
+        }
+    } else {
+        crate::operation::completion::merge(item, delta);
+    }
+}
+
 /// Anthropic's usage counters, read leniently.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Counts {
@@ -93,18 +117,23 @@ struct Counts {
 }
 
 impl Counts {
-    fn of(usage: Option<&Value>) -> Self {
+    /// Delta counters replace earlier readings. Only the input count uses
+    /// zero as a gateway's placeholder for the start value.
+    fn of(usage: Option<&Value>, previous: Option<Self>) -> Self {
         let count = |pointer: &str| usage?.at(pointer)?.as_u64_lenient();
+        let input = count("/input_tokens").filter(|n| previous.is_none() || *n != 0);
+        let previous = previous.unwrap_or_default();
         Self {
-            input: count("/input_tokens"),
-            output: count("/output_tokens"),
-            cache_read: count("/cache_read_input_tokens"),
-            cache_creation: count("/cache_creation_input_tokens"),
+            input: input.or(previous.input),
+            output: count("/output_tokens").or(previous.output),
+            cache_read: count("/cache_read_input_tokens").or(previous.cache_read),
+            cache_creation: count("/cache_creation_input_tokens").or(previous.cache_creation),
             cache_creation_split: usage
                 .and_then(|usage| usage.get("cache_creation"))
                 .filter(|split| !split.is_null())
-                .cloned(),
-            thinking: count("/output_tokens_details/thinking_tokens"),
+                .cloned()
+                .or(previous.cache_creation_split),
+            thinking: count("/output_tokens_details/thinking_tokens").or(previous.thinking),
         }
     }
 
@@ -332,7 +361,7 @@ pub struct MessagesDecoder {
     cache_ttl_pricing: bool,
     /// The counters `message_start` and each later `message_delta` before the
     /// last reported, for a terminal `message_delta` that does not repeat them.
-    start: Counts,
+    counts: Counts,
     message_id: Option<String>,
     response_model: Option<String>,
     container: Option<Value>,
@@ -347,7 +376,7 @@ impl MessagesDecoder {
             opened: false,
             unsigned_thinking: quirks.unsigned_thinking,
             cache_ttl_pricing: quirks.cache_ttl_pricing,
-            start: Counts::default(),
+            counts: Counts::default(),
             message_id: None,
             response_model: None,
             container: None,
@@ -450,17 +479,10 @@ impl MessagesDecoder {
                 ProviderError::Response(format!("Anthropic `{kind}` carries no string `{key}`"))
             })
         };
-        // A gateway that skips `content_block_start` still streams the
-        // block's text, so the first delta opens it.
-        if !self.replays.started.contains_key(&index) {
-            let opened = match kind {
-                "text_delta" => Some(json!({"type": "text", "text": ""})),
-                "thinking_delta" => Some(json!({"type": "thinking", "thinking": ""})),
-                _ => None,
-            };
-            if let Some(Value::Object(block)) = opened {
-                self.start(index, block, out)?;
-            }
+        if !self.replays.started.contains_key(&index)
+            && let Some(block) = implicit_block(kind)
+        {
+            self.start(index, block, out)?;
         }
         match kind {
             "text_delta" => out.push(index, fragment("text")?)?,
@@ -479,26 +501,15 @@ impl MessagesDecoder {
                 }
                 return Ok(());
             }
-            "citations_delta" => {
-                let citation = delta.get("citation").cloned().unwrap_or_default();
-                let cited = citation_of(&citation);
-                out.edit(index, |item| {
-                    if let Some(citations) = list(item, "citations") {
-                        citations.push(citation);
-                    }
-                })?;
-                if let Some(cited) = cited {
-                    out.cite(index, cited);
-                }
-                return Ok(());
-            }
             _ => {}
         }
-        // Text and signatures concatenate; `compaction_delta` and kinds
-        // rig has never seen land in the item too.
-        out.edit(index, |item| {
-            crate::operation::completion::merge(item, delta)
-        })
+        out.edit(index, |item| merge_delta(item, kind, delta))?;
+        if kind == "citations_delta"
+            && let Some(cited) = delta.get("citation").and_then(citation_of)
+        {
+            out.cite(index, cited);
+        }
+        Ok(())
     }
 
     /// End the block at `index` as stated complete. Its item becomes the
@@ -563,17 +574,16 @@ impl MessagesDecoder {
 
     /// Note the metadata a whole message or `message_start` states.
     fn metadata(&mut self, message: &Value) {
-        self.start = Counts::of(message.get("usage"));
+        self.counts = Counts::of(message.get("usage"), None);
         self.message_id = message.str("id").map(str::to_owned);
         self.response_model = message.str("model").map(str::to_owned);
         self.note_container(message.get("container"));
     }
 
     fn note_container(&mut self, container: Option<&Value>) {
-        self.container = container
-            .filter(|c| !c.is_null())
-            .or(self.container.as_ref())
-            .cloned();
+        if let Some(container) = container.filter(|value| !value.is_null()) {
+            self.container = Some(container.clone());
+        }
     }
 
     /// End the reply with Anthropic's terminal record. Every block still
@@ -583,7 +593,6 @@ impl MessagesDecoder {
     /// the reply ran in is a last opaque block.
     fn end(
         &mut self,
-        usage: &Counts,
         stop_reason: Option<&str>,
         details: Option<&Value>,
         mut out: Out<'_, Completion>,
@@ -610,13 +619,13 @@ impl MessagesDecoder {
             let item = json!({ "type": "container", "container": container });
             out.whole(index, Block::Opaque { replay: true }, item, "")?;
         }
-        let mut counted = usage.usage()?;
+        let mut counted = self.counts.usage()?;
         if self.cache_ttl_pricing {
             counted.cost = out
                 .catalog_pricing(self.response_model.as_deref())
                 .and_then(|pricing| {
                     pricing.cost_with_resolved_write(&counted, |input_rate, cache_write_rate| {
-                        usage.write_cost(input_rate, cache_write_rate)
+                        self.counts.write_cost(input_rate, cache_write_rate)
                     })
                 });
         }
@@ -654,36 +663,13 @@ impl MessagesDecoder {
             self.start(index, block, &mut out)?;
             self.stop(index, &mut out)?;
         }
-        let usage = self.start.clone();
-        self.end(
-            &usage,
-            message.str("stop_reason"),
-            message.get("stop_details"),
-            out,
-        )
+        self.end(message.str("stop_reason"), message.get("stop_details"), out)
     }
 
     /// Reports the running counters as the usage so far.
     fn report(&self, out: &mut Out<'_, Completion>) {
-        if let Ok(usage) = self.start.usage() {
+        if let Ok(usage) = self.counts.usage() {
             out.usage(usage);
-        }
-    }
-
-    /// A `message_delta`'s counters, falling back to `message_start` for
-    /// input/cache counts and to earlier `message_delta` frames for any
-    /// counter it omits (including output and thinking).
-    fn terminal(&self, usage: Option<&Value>) -> Counts {
-        let (terminal, start) = (Counts::of(usage), self.start.clone());
-        Counts {
-            // Zero-as-missing is a gateway heuristic for the input count
-            // only; explicit zeros on output, thinking, and cache counts stand.
-            input: terminal.input.filter(|tokens| *tokens > 0).or(start.input),
-            output: terminal.output.or(start.output),
-            cache_read: terminal.cache_read.or(start.cache_read),
-            cache_creation: terminal.cache_creation.or(start.cache_creation),
-            cache_creation_split: terminal.cache_creation_split.or(start.cache_creation_split),
-            thinking: terminal.thinking.or(start.thinking),
         }
     }
 }
@@ -722,8 +708,8 @@ impl Decoder<Completion> for MessagesDecoder {
                     // `message_start` carries placeholder output/thinking
                     // counts (often 0 or 1); only later `message_delta`
                     // frames report real output/thinking totals.
-                    self.start.output = None;
-                    self.start.thinking = None;
+                    self.counts.output = None;
+                    self.counts.thinking = None;
                 }
             }
             "content_block_start" => {
@@ -738,19 +724,17 @@ impl Decoder<Completion> for MessagesDecoder {
             "message_delta" => {
                 let delta = event.fields.get("delta");
                 self.note_container(delta.and_then(|delta| delta.get("container")));
-                // Only a `message_delta` carrying a stop reason is the
-                // provider's end; without one its counters update the
-                // running ones, as they do the reassembled reply.
-                let Some(reason) = delta.and_then(|delta| delta.str("stop_reason")) else {
-                    if let Some(usage) = event.fields.get("usage") {
-                        self.start = self.terminal(Some(usage));
-                        self.report(&mut out);
-                    }
-                    return Ok(Flow::More);
-                };
-                let usage = self.terminal(event.fields.get("usage"));
-                let details = delta.and_then(|delta| delta.get("stop_details"));
-                return self.end(&usage, Some(reason), details, out);
+                let usage = event.fields.get("usage");
+                if usage.is_some() {
+                    self.counts = Counts::of(usage, Some(std::mem::take(&mut self.counts)));
+                }
+                if let Some(reason) = delta.and_then(|delta| delta.str("stop_reason")) {
+                    let details = delta.and_then(|delta| delta.get("stop_details"));
+                    return self.end(Some(reason), details, out);
+                }
+                if usage.is_some() {
+                    self.report(&mut out);
+                }
             }
             // Preserve the complete error envelope rather than re-encode
             // modeled fields.

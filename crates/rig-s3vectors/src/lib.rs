@@ -14,13 +14,12 @@ use aws_sdk_s3vectors::{
 use aws_smithy_types::Document;
 use rig_core::{
     vector_store::{
-        InsertDocuments, VectorSearchIdResult, VectorSearchResult, VectorStoreError,
-        VectorStoreIndex,
+        InsertDocuments, ProjectedIndex, SearchProjection, VectorStoreError,
         request::{DynamicSearchFilter, Filter, FilterError, SearchFilter, VectorSearchRequest},
     },
     wasm_compat::WasmCompatSend,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -161,71 +160,6 @@ impl S3VectorsVectorStore {
     pub fn client(&self) -> &Client {
         &self.client
     }
-
-    /// Embeds the query and runs the S3Vectors query, discarding hits whose
-    /// reported distance is below any request threshold. Errors when the sample
-    /// count exceeds `i32::MAX` or a hit carries no distance.
-    async fn run_query(
-        &self,
-        req: &VectorSearchRequest<S3SearchFilter>,
-        return_metadata: bool,
-    ) -> Result<Vec<(f64, aws_sdk_s3vectors::types::QueryOutputVector)>, VectorStoreError> {
-        if req.samples() > i32::MAX as u64 {
-            return Err(VectorStoreError::SamplesOutOfRange {
-                requested: req.samples(),
-                max: i32::MAX as u64,
-            });
-        }
-
-        let embedding = self
-            .embedding_model
-            .embed_text(req.query())
-            .await?
-            .vec
-            .into_iter()
-            .map(|x| x as f32)
-            .collect();
-
-        let mut query_builder = self
-            .client
-            .query_vectors()
-            .query_vector(VectorData::Float32(embedding))
-            .top_k(req.samples() as i32)
-            .return_distance(true)
-            .vector_bucket_name(self.bucket_name())
-            .index_name(self.index_name());
-
-        if return_metadata {
-            query_builder = query_builder.return_metadata(true);
-        }
-
-        if let Some(filter) = req.filter() {
-            query_builder = query_builder.filter(filter.inner().clone());
-        }
-
-        let query = query_builder
-            .send()
-            .await
-            .map_err(VectorStoreError::datastore)?;
-
-        Ok(query
-            .vectors
-            .into_iter()
-            .map(|x| {
-                let distance = x.distance.ok_or_else(|| {
-                    VectorStoreError::DatastoreError("S3Vectors response missing distance".into())
-                })? as f64;
-
-                Ok((distance, x))
-            })
-            .collect::<Result<Vec<_>, VectorStoreError>>()?
-            .into_iter()
-            .filter(|(distance, _)| {
-                !req.threshold()
-                    .is_some_and(|threshold| *distance < threshold)
-            })
-            .collect())
-    }
 }
 
 impl InsertDocuments for S3VectorsVectorStore {
@@ -319,50 +253,74 @@ fn document_to_json_value(value: &Document) -> Value {
     }
 }
 
-impl VectorStoreIndex for S3VectorsVectorStore {
+impl ProjectedIndex for S3VectorsVectorStore {
     type Filter = S3SearchFilter;
 
     /// Returns matches scored by distance and keyed by vector key. The document
     /// is the stored [`CreateRecord`] metadata wrapper. Errors when a hit carries no
-    /// metadata or it does not deserialize into `T`.
-    async fn top_n<T: DeserializeOwned + WasmCompatSend>(
+    /// metadata or it does not deserialize into the requested type.
+    async fn search<P: SearchProjection>(
         &self,
-        req: VectorSearchRequest<S3SearchFilter>,
-    ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        self.run_query(&req, true)
-            .await?
-            .into_iter()
-            .map(|(distance, x)| {
-                let metadata_document = x.metadata.ok_or_else(|| {
-                    VectorStoreError::DatastoreError("S3Vectors response missing metadata".into())
-                })?;
-                let val = document_to_json_value(&metadata_document);
-                let metadata: T = rig_core::json_utils::from_value(&val)?;
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<P>, VectorStoreError> {
+        if req.samples() > i32::MAX as u64 {
+            return Err(VectorStoreError::SamplesOutOfRange {
+                requested: req.samples(),
+                max: i32::MAX as u64,
+            });
+        }
 
-                Ok(VectorSearchResult {
-                    score: distance,
-                    id: x.key,
-                    document: metadata,
+        let embedding = req.embed_f32(&self.embedding_model).await?;
+        let mut query_builder = self
+            .client
+            .query_vectors()
+            .query_vector(VectorData::Float32(embedding))
+            .top_k(req.samples() as i32)
+            .return_distance(true)
+            .vector_bucket_name(self.bucket_name())
+            .index_name(self.index_name());
+
+        if P::WITH_DOCUMENT {
+            query_builder = query_builder.return_metadata(true);
+        }
+
+        if let Some(filter) = req.filter() {
+            query_builder = query_builder.filter(filter.inner().clone());
+        }
+
+        let query = query_builder
+            .send()
+            .await
+            .map_err(VectorStoreError::datastore)?;
+
+        // Validate the response before decoding any metadata.
+        let mut hits = Vec::new();
+        for vector in query.vectors {
+            let distance = vector.distance.ok_or_else(|| {
+                VectorStoreError::DatastoreError("S3Vectors response missing distance".into())
+            })? as f64;
+            if req
+                .threshold()
+                .is_some_and(|threshold| distance < threshold)
+            {
+                continue;
+            }
+            hits.push((distance, vector));
+        }
+        hits.into_iter()
+            .map(|(distance, vector)| {
+                P::project(distance, vector.key, || {
+                    let metadata = vector.metadata.ok_or_else(|| {
+                        VectorStoreError::DatastoreError(
+                            "S3Vectors response missing metadata".into(),
+                        )
+                    })?;
+                    Ok(rig_core::json_utils::from_value(&document_to_json_value(
+                        &metadata,
+                    ))?)
                 })
             })
             .collect()
-    }
-
-    /// Like `top_n` but returns distances and vector keys without requesting
-    /// metadata.
-    async fn top_n_ids(
-        &self,
-        req: VectorSearchRequest<S3SearchFilter>,
-    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        Ok(self
-            .run_query(&req, false)
-            .await?
-            .into_iter()
-            .map(|(distance, x)| VectorSearchIdResult {
-                score: distance,
-                id: x.key,
-            })
-            .collect())
     }
 }
 

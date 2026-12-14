@@ -86,11 +86,11 @@ impl Wire for GenerateContent {
         request: CompletionRequest,
         _mode: Mode,
     ) -> Result<GenerateContentRequest, EncodeError> {
-        let model = request.model.clone().unwrap_or_else(|| self.model.clone());
-        let body = rest::request_body(&request, self, &model, None, |body| {
+        let model = request.model.as_deref().unwrap_or(&self.model);
+        let body = rest::request_body(&request, self, model, None, |body| {
             body.insert("model".to_owned(), format!("models/{model}").into());
         })?;
-        Ok(crate::rest::from_rest(serde_json::to_value(&body)?)?)
+        Ok(crate::rest::from_rest(body.into_deserializer())?)
     }
 
     fn decoder(&self) -> Self::Decoder {

@@ -36,24 +36,25 @@ use super::pick::{
     ChoiceAction, Choices, InlineStrip, Item, Listing, PickerInput, Row, detail_column,
 };
 use super::renderers::{
-    CallState, LookLine, Place, Renderers, ToolRender, UNNAMED_HOLD, reasoning_lines, reply_lines,
+    CallState, LookLine, RenderKey, Renderers, ToolRender, UNNAMED_HOLD, reasoning_lines,
+    reply_lines,
 };
 use super::selection::{Selection, SurfaceId, Surfaces};
 use super::status::{AppStatus, StatusItems, StatusLine};
 use super::terminal::{CopyToClipboard, Tui, TuiTestScreen};
 use super::theme::Theme;
 use super::transcript::{
-    CallFacts, CallTree, ChildCalls, Inside, Look, Part, Replaced, ShownAside, ShownEntries, Stops,
-    Transcript, live_call, notice_lines, on_band, plain_lines,
+    Annotation, CallFacts, CallTree, Look, Part, Replaced, ShownEntries, Stops, Transcript,
+    live_call, notice_lines, on_band, plain_lines,
 };
 use super::view::{
-    CallItem, DrawnTranscript, Highlight, MarkIn, Notices, RowWrap, ShownNotice, TranscriptItem,
-    TranscriptSlot, TranscriptView, TuiView, message_items,
+    CallItem, DrawnTranscript, Highlight, MarkIn, Notices, RowWrap, TranscriptItem, TranscriptSlot,
+    TranscriptView, TuiView, message_items,
 };
 use super::wrap::wrap_all;
 use rig_core::conversation;
 use rig_core::conversation::CallRef;
-use rig_ecs::agent::{ActiveTurn, AgentId, Calls, Conversation, Partial, PartialCall};
+use rig_ecs::agent::{ActiveTurn, AgentId, Calls, Conversation, Partial};
 use rig_ecs::fork::ForkedFrom;
 use rig_ecs::inbox::{DeliveryMode, Incoming};
 use rig_ecs::stage::{Effect, ForAgent, Holds, Outcome, Settled, Started, SupersededBy};
@@ -331,16 +332,6 @@ pub(crate) struct CallStates<'w, 's> {
 }
 
 impl CallStates<'_, '_> {
-    /// Where each tool call of a reply among `calls` stands, by the call
-    /// ([`Self::state`]).
-    pub(crate) fn of(
-        &self,
-        calls: impl IntoIterator<Item = Entity>,
-    ) -> BTreeMap<CallRef, CallState> {
-        let found = calls.into_iter().filter_map(|call| self.state(call));
-        found.filter_map(|(at, state)| Some((at?, state))).collect()
-    }
-
     /// Where the tool call `call` stands, with its place in its reply if
     /// it has one: held while it has holds, else done once answered,
     /// running (with its progress line) once started, else waiting.
@@ -355,81 +346,11 @@ impl CallStates<'_, '_> {
         Some((at.map(InReply::at), state))
     }
 
-    /// The output so far of each running call of a reply among `calls`
-    /// whose tool reported some, by the call.
-    pub(crate) fn outputs(
-        &self,
-        calls: impl IntoIterator<Item = Entity>,
-    ) -> BTreeMap<CallRef, String> {
-        let found = calls
-            .into_iter()
-            .filter_map(|call| self.outputs.get(call).ok());
-        let outputs = found.map(|(at, output)| (at.at(), output.text()));
-        outputs.filter(|(_, text)| !text.is_empty()).collect()
-    }
-
     /// A hold's name, which says why it holds.
     fn name(&self, hold: Entity) -> String {
         let name = self.names.get(hold).map_or(UNNAMED_HOLD, Name::as_str);
         name.to_owned()
     }
-}
-
-/// An agent, as its transcript draws it.
-pub(crate) struct ShownConversation<'a> {
-    /// Its id; `None` for a conversation no agent of this app holds,
-    /// which shows no notices.
-    pub(crate) id: Option<&'a AgentId>,
-    /// The agents it was forked from, if it is a fork: their records say
-    /// how the calls it took over ran.
-    pub(crate) forked_from: Option<&'a ForkedFrom>,
-    pub(crate) conversation: &'a conversation::Conversation,
-    /// What entries of it stand for, drawn above them.
-    pub(crate) replaced: Option<&'a Replaced>,
-    /// Whether its conversation, or what its entries stand for, changed
-    /// since the last frame.
-    pub(crate) changed: bool,
-    /// The messages it accepted and has not sent yet, in the order they
-    /// came.
-    pub(crate) inbox: Vec<&'a Incoming>,
-    /// Where its running turn's calls stand.
-    pub(crate) calls: BTreeMap<CallRef, CallState>,
-    /// The output so far of its running calls that report it.
-    pub(crate) outputs: BTreeMap<CallRef, String>,
-    /// The reply streaming in, if any, and the call streaming it.
-    pub(crate) partial: Option<(Entity, &'a Partial)>,
-    /// The asides in its conversation, in the order put.
-    pub(crate) asides: Vec<ShownAside<'a>>,
-    /// The calls under each of its tool calls that started any.
-    pub(crate) children: ChildCalls,
-}
-
-impl<'a> ShownConversation<'a> {
-    /// `conversation`, which no agent of this app holds: no live parts, no
-    /// notices.
-    pub(crate) fn value(conversation: &'a conversation::Conversation) -> Self {
-        Self {
-            id: None,
-            forked_from: None,
-            conversation,
-            replaced: None,
-            changed: true,
-            inbox: Vec::new(),
-            calls: BTreeMap::new(),
-            outputs: BTreeMap::new(),
-            partial: None,
-            asides: asides(conversation),
-            children: ChildCalls::default(),
-        }
-    }
-}
-
-/// The asides of `conversation`, in the order put.
-fn asides(conversation: &conversation::Conversation) -> Vec<ShownAside<'_>> {
-    conversation
-        .asides()
-        .map(|(id, aside)| ShownAside { id, aside })
-        .collect()
 }
 
 /// Lays out an agent's transcript through [`crate::TranscriptRender`],
@@ -502,20 +423,11 @@ pub(crate) fn lay_out_rendered(
                 transcript: &mut Transcript,
                 renderers: &Renderers| {
         let from = state.0.get(world).ok()?;
-        let shown = match *showing {
-            Showing::Agent(agent, changed) => from.agent(agent, changed),
-            Showing::Value(conversation, changed) => {
-                let mut value = ShownConversation::value(conversation);
-                value.changed = changed;
-                Some(value)
-            }
-            Showing::Nothing => None,
-        };
         Some(lay_out_transcript(
             transcript,
             &from,
             (view, renderers),
-            shown.as_ref(),
+            showing,
             width,
         ))
     };
@@ -528,7 +440,7 @@ pub(crate) fn lay_out_rendered(
 }
 
 #[derive(SystemParam)]
-pub(crate) struct LayoutSources<'w, 's> {
+struct LayoutSources<'w, 's> {
     agents: Query<
         'w,
         's,
@@ -540,7 +452,7 @@ pub(crate) struct LayoutSources<'w, 's> {
     >,
     /// The agents forked from another.
     forks: Query<'w, 's, &'static ForkedFrom>,
-    pub(crate) active: Query<'w, 's, &'static ActiveTurn>,
+    active: Query<'w, 's, &'static ActiveTurn>,
     turns: Query<'w, 's, &'static Calls>,
     /// The replies streaming in that nothing superseded, such as a race's
     /// running members.
@@ -579,44 +491,6 @@ pub(crate) struct LayoutSources<'w, 's> {
 }
 
 impl LayoutSources<'_, '_> {
-    /// The agent `entity` as its transcript draws it, its conversation
-    /// `changed` since the last frame or not; `None` when it is no agent.
-    pub(crate) fn agent(&self, entity: Entity, changed: bool) -> Option<ShownConversation<'_>> {
-        let (id, conversation, replaced) = self.agents.get(entity).ok()?;
-        let turn = self.active.get(entity).ok();
-        let calls = turn.and_then(|turn| self.turns.get(turn.turn()).ok());
-        // The newest of the turn's replies streaming in that nothing
-        // superseded: in a race, the member still running.
-        let partial = calls.and_then(|calls| {
-            let streams = calls.iter();
-            let mut streams =
-                streams.filter_map(|call| Some((call, self.partials.get(call).ok()?)));
-            streams.next_back()
-        });
-        let mut inbox: Vec<(&Effect, &Incoming)> = self
-            .accepted
-            .iter()
-            .filter(|(.., to)| to.0 == entity)
-            .map(|(effect, message, _)| (effect, message))
-            .collect();
-        inbox.sort_by_key(|(effect, _)| effect.id());
-        let forked_from = self.forks.get(entity).ok();
-        let live = self.live_calls();
-        Some(ShownConversation {
-            id: Some(id),
-            conversation,
-            replaced,
-            changed,
-            inbox: inbox.into_iter().map(|(_, message)| message).collect(),
-            calls: self.calls.of(calls.into_iter().flat_map(Calls::iter)),
-            outputs: self.calls.outputs(calls.into_iter().flat_map(Calls::iter)),
-            partial,
-            asides: asides(conversation),
-            children: self.facts.children(&live, &id.0, forked_from),
-            forked_from,
-        })
-    }
-
     /// The effects not settled yet, by the effects that started them, the
     /// calls standing as they stand now.
     fn live_calls(&self) -> CallTree {
@@ -652,163 +526,176 @@ impl LayoutSources<'_, '_> {
 /// and the messages the agent accepted and has not sent yet. Without an
 /// agent, the notices about every agent. `view` is what plugins mark and
 /// `renderers` the looks they added.
-pub(crate) fn lay_out_transcript(
+fn lay_out_transcript(
     transcript: &mut Transcript,
     from: &LayoutSources<'_, '_>,
     (view, renderers): (&TranscriptView, &Renderers),
-    shown: Option<&ShownConversation<'_>>,
+    showing: &Showing<'_>,
     width: u16,
 ) -> Vec<Part> {
     let (notices, facts, theme) = (&*from.notices, &*from.facts, &*from.theme);
-    renderers.at(Place::default());
     let wrap_width = usize::from(width.max(1));
     let mut parts = Vec::new();
-    let Some(shown) = shown else {
+    let source = match *showing {
+        Showing::Agent(entity, changed) => {
+            from.agents
+                .get(entity)
+                .ok()
+                .map(|(id, conversation, replaced)| {
+                    (&conversation.0, changed, Some((entity, id)), replaced)
+                })
+        }
+        Showing::Value(value, changed) => Some((value, changed, None, None)),
+        Showing::Nothing => None,
+    };
+    let Some((conversation, changed, agent, replaced)) = source else {
         // Rows kept from a conversation are not its rows once it is back.
         transcript.clear();
         let (mut extra, mut marks) = (Vec::new(), Vec::new());
         let notices = notices.numbered();
         for notice in notices.filter(|(_, notice)| notice.is_for_every_agent()) {
-            notice_lines(notice, &mut extra, &mut marks);
+            marks.push(notice_lines(notice, &mut extra));
         }
         parts.push(Part::rows(&extra, &marks, wrap_width));
         return parts;
     };
-    let conversation = shown.conversation;
-    let entries = ShownEntries::new(conversation, shown.replaced);
+    let turn = agent.and_then(|(entity, _)| from.active.get(entity).ok());
+    let active = turn.and_then(|turn| from.turns.get(turn.turn()).ok());
+    let mut calls = BTreeMap::new();
+    let mut outputs = BTreeMap::new();
+    for call in active.into_iter().flat_map(Calls::iter) {
+        if let Some((Some(at), state)) = from.calls.state(call) {
+            calls.insert(at, state);
+        }
+        if let Ok((at, output)) = from.calls.outputs.get(call) {
+            let text = output.text();
+            if !text.is_empty() {
+                outputs.insert(at.at(), text);
+            }
+        }
+    }
+    let forked_from = agent.and_then(|(entity, _)| from.forks.get(entity).ok());
+    let children = agent
+        .map(|(_, id)| facts.children(&from.live_calls(), &id.0, forked_from))
+        .unwrap_or_default();
+    let entries = ShownEntries::new(conversation, replaced);
     let count = entries.len();
     // Notes and notices before the first message, after each message,
     // and notices inside one, by where it is among the entries drawn.
-    let mut after: Vec<Vec<(usize, &ShownNotice)>> = vec![Vec::new(); count + 1];
-    let mut asides_after: Vec<Vec<&ShownAside<'_>>> = vec![Vec::new(); count + 1];
+    let mut gaps = vec![Vec::new(); count + 1];
     let stops = Stops::of(conversation, &entries);
     let mut look = Look {
         renderers,
-        agent: shown.id.map(|id| id.0.as_str()),
-        forked_from: shown.forked_from,
-        calls: &shown.calls,
-        outputs: &shown.outputs,
+        agent: agent.map(|(_, id)| id.0.as_str()),
+        forked_from,
+        calls: &calls,
+        outputs: &outputs,
         inside: HashMap::new(),
         facts,
         theme,
-        children: &shown.children,
+        children: &children,
         marks: &view.marks,
         stops: &stops,
     };
-    let notices = shown.id.map(|id| (id, notices));
-    let notices = notices
-        .into_iter()
-        .flat_map(|(id, notices)| notices.numbered().map(move |(at, notice)| (id, at, notice)));
-    for (id, at, notice) in notices {
-        let Some(slot) = notice.slot(id, conversation) else {
-            continue;
-        };
-        // Where it goes among the entries drawn: a notice about an archived
-        // entry keeps its place there.
-        let archived = notice.message_in(id).and_then(|(message, items)| {
-            let shown = entries.of_archived(message)?;
-            let count = entries.get(shown).map(|entry| message_items(entry.message));
-            Some(match count.is_some_and(|count| count > items) {
-                true => TranscriptSlot::Inside(shown, items),
-                false => TranscriptSlot::After(shown),
-            })
-        });
-        let shown = archived.or_else(|| match slot {
-            TranscriptSlot::Top => Some(TranscriptSlot::Top),
-            TranscriptSlot::After(index) => entries.of_live(index).map(TranscriptSlot::After),
-            TranscriptSlot::Inside(index, item) => entries
-                .of_live(index)
-                .map(|index| TranscriptSlot::Inside(index, item)),
-        });
-        let before = match shown {
-            None => continue,
-            Some(TranscriptSlot::Top) => 0,
-            Some(TranscriptSlot::After(index)) => index + 1,
-            Some(TranscriptSlot::Inside(index, item)) => {
+    let mut place = |slot: TranscriptSlot, annotation| {
+        let gap = match slot {
+            TranscriptSlot::Top => 0,
+            TranscriptSlot::After(index) => index + 1,
+            TranscriptSlot::Inside(index, item) => {
                 look.inside
                     .entry(index)
                     .or_default()
-                    .push((item, Inside::Notice(at, notice)));
-                continue;
+                    .push((item, annotation));
+                return;
             }
         };
-        if let Some(after) = after.get_mut(before) {
-            after.push((at, notice));
+        if let Some(gap) = gaps.get_mut(gap) {
+            gap.push(annotation);
         }
-    }
-    for aside in &shown.asides {
-        let archived = aside
-            .aside
-            .after
-            .and_then(|after| entries.of_archived(after));
-        let before = match TranscriptSlot::of_aside(aside.aside, conversation) {
-            _ if archived.is_some() => archived.map(|at| at + 1),
-            TranscriptSlot::Top => Some(0),
-            TranscriptSlot::After(index) => entries.of_live(index).map(|at| at + 1),
+    };
+    let live = |slot| {
+        Some(match slot {
+            TranscriptSlot::Top => TranscriptSlot::Top,
+            TranscriptSlot::After(index) => TranscriptSlot::After(entries.of_live(index)?),
             TranscriptSlot::Inside(index, item) => {
-                if let Some(index) = entries.of_live(index) {
-                    look.inside
-                        .entry(index)
-                        .or_default()
-                        .push((item, Inside::Aside(aside)));
-                }
-                continue;
+                TranscriptSlot::Inside(entries.of_live(index)?, item)
             }
-        };
-        if let Some(at) = before.and_then(|before| asides_after.get_mut(before)) {
-            at.push(aside);
+        })
+    };
+    if let Some((_, id)) = agent {
+        for (at, notice) in notices.numbered() {
+            let Some(slot) = notice.slot(id, conversation) else {
+                continue;
+            };
+            let archived = notice.message_in(id).and_then(|(message, items)| {
+                let index = entries.of_archived(message)?;
+                Some(if message_items(entries.get(index)?.message) > items {
+                    TranscriptSlot::Inside(index, items)
+                } else {
+                    TranscriptSlot::After(index)
+                })
+            });
+            if let Some(slot) = archived.or_else(|| live(slot)) {
+                place(slot, Annotation::Notice(at, notice));
+            }
         }
     }
-    transcript.update(&entries, shown.changed, &look, width);
-    renderers.at(Place::default());
-    let mut after = after.into_iter().zip(asides_after);
-    for index in 0..=count {
-        let (notices, asides) = after.next().unwrap_or_default();
-        for aside in asides {
-            let drawn = aside.lines(renderers, theme);
-            if drawn.is_empty() {
-                continue;
-            }
-            let mut lines = vec![LookLine::default()];
-            lines.extend(on_band(drawn, theme.tool));
-            let marks = [(aside.item(), 0..lines.len())];
-            parts.push(Part::rows(&lines, &marks, wrap_width));
+    for (id, aside) in conversation.asides() {
+        let archived = aside.after.and_then(|after| entries.of_archived(after));
+        let slot = archived
+            .map(TranscriptSlot::After)
+            .or_else(|| live(TranscriptSlot::of_aside(aside, conversation)));
+        if let Some(slot) = slot {
+            place(slot, Annotation::Aside(id, aside));
         }
+    }
+    transcript.update(&entries, changed, &look, width);
+    for (index, gap) in gaps.into_iter().enumerate() {
         let (mut extra, mut marks) = (Vec::new(), Vec::new());
-        for notice in notices {
-            notice_lines(notice, &mut extra, &mut marks);
+        // Asides have their own parts above the notices that share the next part.
+        for annotation in gap {
+            match annotation {
+                Annotation::Aside(..) => {
+                    let mut lines = Vec::new();
+                    if let Some(mark) = annotation.draw(&look, None, &mut lines) {
+                        parts.push(Part::rows(&lines, &[mark], wrap_width));
+                    }
+                }
+                Annotation::Notice(..) => marks.extend(annotation.draw(&look, None, &mut extra)),
+            }
         }
         if index == count {
-            if let Some((call, partial)) = shown.partial {
+            // In a race, show the newest stream that was not superseded.
+            let partial = active
+                .into_iter()
+                .flat_map(Calls::iter)
+                .rev()
+                .find_map(|call| Some((call, from.partials.get(call).ok()?)));
+            if let Some((call, partial)) = partial {
                 extra.extend(reasoning_lines(&partial.reasoning, wrap_width, theme));
                 if !partial.text.is_empty() {
                     extra.push(LookLine::default());
                     let marks = look.marks_in(MarkIn::Streaming(call));
                     extra.extend(reply_lines(&partial.text, &marks, wrap_width, theme));
                 }
-            }
-            let streaming = shown
-                .partial
-                .into_iter()
-                .flat_map(|(_, partial)| &partial.calls);
-            for (at, call) in streaming.map(PartialCall::shown).enumerate() {
-                renderers.at(Place::Outside(at));
-                let item = CallItem::Streaming(at);
-                let call = || ToolRender {
-                    theme: *theme,
-                    item: Some(item),
-                    ..ToolRender::new(call, None, CallState::Streaming)
-                };
-                let start = extra.len();
-                let (drawn, decorated) = renderers.call_decorated(call);
-                extra.extend(on_band(drawn, theme.tool));
-                marks.push((TranscriptItem::Call(item), start..extra.len()));
-                for (name, rows) in decorated {
-                    let decoration = TranscriptItem::Decoration(item, name);
-                    marks.push((decoration, start + rows.start..start + rows.end));
+                for (at, call) in partial.calls.iter().enumerate() {
+                    let item = Some(CallItem::Streaming(at));
+                    let call = || ToolRender {
+                        theme: *theme,
+                        item,
+                        ..ToolRender::new(call.shown(), None, CallState::Streaming)
+                    };
+                    look.call_lines(
+                        RenderKey::Streaming(at),
+                        item,
+                        call,
+                        (&mut extra, &mut marks),
+                    );
                 }
             }
-            inbox_lines(&shown.inbox, theme, &mut extra);
+            if let Some((entity, _)) = agent {
+                inbox_lines(from, entity, theme, &mut extra);
+            }
             parts.push(Part::rows(&extra, &marks, wrap_width));
             break;
         }
@@ -1574,12 +1461,24 @@ fn with_keys<'a>(surface: Block<'a>, keys: &str) -> Block<'a> {
 
 /// The messages the agent accepted and has not sent yet, under the
 /// transcript, in the order they came.
-fn inbox_lines(inbox: &[&Incoming], theme: &Theme, lines: &mut Vec<LookLine>) {
+fn inbox_lines(
+    from: &LayoutSources<'_, '_>,
+    entity: Entity,
+    theme: &Theme,
+    lines: &mut Vec<LookLine>,
+) {
+    let mut inbox: Vec<_> = from
+        .accepted
+        .iter()
+        .filter(|(.., to)| to.0 == entity)
+        .map(|(effect, message, _)| (effect.id(), message))
+        .collect();
+    inbox.sort_by_key(|(id, _)| *id);
     if inbox.is_empty() {
         return;
     }
     lines.push(LookLine::default());
-    for message in inbox {
+    for (_, message) in inbox {
         let when = match message.mode {
             DeliveryMode::Steer => "steering",
             DeliveryMode::Queue => "after this turn",

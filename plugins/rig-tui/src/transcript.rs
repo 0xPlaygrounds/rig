@@ -21,9 +21,9 @@ use rig_core::message::{AssistantMessage, ToolFunction, ToolName, ToolResult, Us
 
 use super::render::{Lights, light, lit};
 use super::renderers::{
-    CallState, ChildCall, ContentRender, EntryRender, LookLine, Pass, Place, RenderContent,
-    Renderers, ToolRender, plugin_name, reasoning_lines, reply_lines, result_style, result_text,
-    text_rows, user_lines,
+    CallState, ChildCall, ContentRender, EntryRender, LookLine, Pass, RenderContent, RenderInput,
+    RenderKey, Renderers, ToolRender, plugin_name, reasoning_lines, reply_lines, result_style,
+    result_text, text_rows, user_lines,
 };
 use super::theme::Theme;
 use super::view::{
@@ -486,7 +486,7 @@ pub(crate) struct Look<'a> {
     pub(crate) outputs: &'a BTreeMap<CallRef, String>,
     /// The notices and notes drawn inside a message, by its index, each
     /// with the content item it goes before.
-    pub(crate) inside: HashMap<usize, Vec<(usize, Inside<'a>)>>,
+    pub(crate) inside: HashMap<usize, Vec<(usize, Annotation<'a>)>>,
     /// How long settled calls ran, and the calls they started.
     pub(crate) facts: &'a CallFacts,
     /// The transcript's colors.
@@ -546,38 +546,59 @@ impl Stops {
     }
 }
 
-/// What is drawn inside a message, before one of its items.
+/// A notice or aside, between messages or before a block inside one.
 #[derive(Clone, Copy)]
-pub(crate) enum Inside<'a> {
-    /// A notice written there, and its index in the notices shown.
+pub(crate) enum Annotation<'a> {
     Notice(usize, &'a ShownNotice),
-    /// An aside whose entry was taken out, after the start of what stands
-    /// for it.
-    Aside(&'a ShownAside<'a>),
+    Aside(AsideId, &'a Aside),
 }
 
-/// An aside a look draws in the conversation of the shown agent: a
-/// plugin's note, or one of a kind a render system draws.
-pub(crate) struct ShownAside<'a> {
-    /// Its id.
-    pub(crate) id: AsideId,
-    /// The aside.
-    pub(crate) aside: &'a Aside,
-}
-
-impl ShownAside<'_> {
-    /// The aside's item.
-    pub(crate) fn item(&self) -> TranscriptItem {
-        TranscriptItem::Aside(self.id)
-    }
-
-    /// Its lines in `theme`'s colors; none for a kind nothing draws.
-    pub(crate) fn lines(&self, renderers: &Renderers, theme: &Theme) -> Vec<LookLine> {
-        renderers.aside(self.id, self.aside, *theme)
+impl Annotation<'_> {
+    /// Append this item and return its mark, unless an aside has no look.
+    pub(crate) fn draw(
+        self,
+        look: &Look<'_>,
+        message: Option<usize>,
+        lines: &mut Vec<LookLine>,
+    ) -> Option<(TranscriptItem, Range<usize>)> {
+        let start = lines.len();
+        let item = match self {
+            Self::Notice(at, notice) => return Some(notice_lines((at, notice), lines)),
+            Self::Aside(id, aside) => {
+                let drawn = look.renderers.aside(message, id, aside, *look.theme);
+                if drawn.is_empty() {
+                    return None;
+                }
+                lines.push(LookLine::default());
+                lines.extend(on_band(drawn, look.theme.tool));
+                TranscriptItem::Aside(id)
+            }
+        };
+        Some((item, start..lines.len()))
     }
 }
 
 impl<'a> Look<'a> {
+    /// Draw a streaming or recorded call, including its named decorations.
+    pub(crate) fn call_lines(
+        &self,
+        key: RenderKey,
+        item: Option<CallItem>,
+        call: impl FnOnce() -> ToolRender,
+        (lines, marks): (&mut Vec<LookLine>, &mut Vec<(TranscriptItem, Range<usize>)>),
+    ) {
+        let (drawn, decorated) = self.renderers.block(key, || RenderInput::Tool(call()));
+        let start = lines.len();
+        lines.extend(on_band(drawn, self.theme.tool));
+        if let Some(item) = item {
+            marks.push((TranscriptItem::Call(item), start..lines.len()));
+            for (name, rows) in decorated {
+                let decoration = TranscriptItem::Decoration(item, name);
+                marks.push((decoration, start + rows.start..start + rows.end));
+            }
+        }
+    }
+
     /// The marks in `text`, each with the span it draws.
     pub(crate) fn marks_in(&self, text: MarkIn) -> Vec<(usize, ratatui::text::Span<'static>)> {
         let marks = self.marks.iter().filter(|mark| mark.r#in == text);
@@ -586,7 +607,7 @@ impl<'a> Look<'a> {
     }
 
     /// The notices and notes inside message `index`.
-    fn inside(&self, index: usize) -> &[(usize, Inside<'_>)] {
+    fn inside(&self, index: usize) -> &[(usize, Annotation<'_>)] {
         self.inside.get(&index).map_or(&[], Vec::as_slice)
     }
 
@@ -595,15 +616,15 @@ impl<'a> Look<'a> {
         for (item, inside) in self.inside(index) {
             item.hash(hasher);
             match inside {
-                Inside::Notice(at, notice) => {
+                Annotation::Notice(at, notice) => {
                     at.hash(hasher);
                     notice.level.hash(hasher);
                     notice.text.hash(hasher);
                 }
-                Inside::Aside(shown) => {
-                    shown.id.hash(hasher);
-                    (&shown.aside.kind, plugin_name(&shown.aside.author)).hash(hasher);
-                    serde_json::to_vec(&shown.aside.value)
+                Annotation::Aside(id, aside) => {
+                    id.hash(hasher);
+                    (&aside.kind, plugin_name(&aside.author)).hash(hasher);
+                    serde_json::to_vec(&aside.value)
                         .unwrap_or_default()
                         .hash(hasher);
                 }
@@ -1574,10 +1595,6 @@ fn message_lines(
 ) -> (Vec<LookLine>, Vec<(TranscriptItem, Range<usize>)>) {
     let mut lines = Vec::new();
     let mut marks = Vec::new();
-    look.renderers.at(Place::Message {
-        index: at,
-        block: 0,
-    });
     let (message, id, author) = (&**entry.message, entry.id, entry.author);
     // The note a stop leaves for the model; the stop is drawn under the
     // turn it cut off.
@@ -1587,19 +1604,7 @@ fn message_lines(
                          lines: &mut Vec<LookLine>,
                          marks: &mut Vec<(TranscriptItem, Range<usize>)>| {
         for (_, inside) in inside.iter().filter(|(before, _)| *before == item) {
-            match inside {
-                Inside::Notice(at, notice) => notice_lines((*at, notice), lines, marks),
-                Inside::Aside(shown) => {
-                    let drawn = shown.lines(look.renderers, look.theme);
-                    if drawn.is_empty() {
-                        continue;
-                    }
-                    let start = lines.len();
-                    lines.push(LookLine::default());
-                    lines.extend(on_band(drawn, look.theme.tool));
-                    marks.push((shown.item(), start..lines.len()));
-                }
-            }
+            marks.extend(inside.draw(look, Some(at), lines));
         }
     };
     match message {
@@ -1610,11 +1615,11 @@ fn message_lines(
                 _ => Vec::new(),
             };
             let drawn: Vec<&ToolResult> = drawn.into_iter().flatten().collect();
+            // Text beside tool results is no one's typing, such as a compaction note.
+            let results = message.results().next().is_some();
+            let delivered =
+                author.filter(|author| author.kind != AuthorKind::User || author.title.is_some());
             for (item_at, item) in content.iter().enumerate() {
-                look.renderers.at(Place::Message {
-                    index: at,
-                    block: item_at,
-                });
                 inside_before(item_at, &mut lines, &mut marks);
                 match item {
                     UserContent::Text(text) => {
@@ -1633,18 +1638,9 @@ fn message_lines(
                             continue;
                         }
                         lines.push(LookLine::default());
-                        // The user's own text has no author, or the user with no title.
-                        let other = |author: &&Author| {
-                            author.kind != AuthorKind::User || author.title.is_some()
-                        };
-                        // Text beside tool results is no one's typing, such
-                        // as compaction's notes on outputs it cleared.
-                        let results = content
-                            .iter()
-                            .any(|part| matches!(part, UserContent::ToolResult(_)));
-                        match author.filter(other) {
+                        match delivered {
                             Some(author) => lines.extend(on_band(
-                                delivered_lines(id, author, &text.text, look),
+                                delivered_lines((at, item_at), id, author, &text.text, look),
                                 look.theme.tool,
                             )),
                             None if results => lines.extend(on_band(
@@ -1665,10 +1661,21 @@ fn message_lines(
                     other => {
                         if let Some(block) = RenderContent::of_user(other) {
                             let view = (id, item_at, block, false);
-                            content_lines(view, look, (&mut lines, &mut marks));
+                            content_lines(at, view, look, (&mut lines, &mut marks));
                         }
                     }
                 }
+            }
+            if look.stops.under(id) {
+                let band = if results {
+                    look.theme.tool
+                } else {
+                    look.theme.user
+                };
+                lines.extend(on_band(
+                    [Line::from("  [stopped before it was answered]").dim()],
+                    band,
+                ));
             }
         }
         Message::Assistant(assistant) => {
@@ -1681,10 +1688,6 @@ fn message_lines(
             let facts = facts.into_iter().flatten().chain(std::iter::repeat(None));
             let mut calls = (0..).zip(results).zip(facts);
             for (item_at, item) in assistant.content.iter().enumerate() {
-                look.renderers.at(Place::Message {
-                    index: at,
-                    block: item_at,
-                });
                 inside_before(item_at, &mut lines, &mut marks);
                 match item {
                     AssistantContent::Text(text) => {
@@ -1699,6 +1702,7 @@ fn message_lines(
                     }
                     AssistantContent::ToolCall(call) => {
                         let ((index, result), facts) = calls.next().unwrap_or_default();
+                        let key = RenderKey::Tool(at, item_at);
                         let at = id.map(|reply| CallRef { reply, index });
                         let from = at.and_then(|at| look.forked_call(at));
                         // Only an archived entry has no id, and no items.
@@ -1714,53 +1718,26 @@ fn message_lines(
                             children: look.children.get(at, from).cloned().unwrap_or_default(),
                             item,
                         };
-                        let (drawn, decorated) = look.renderers.call_decorated(call);
-                        let start = lines.len();
-                        lines.extend(on_band(drawn, look.theme.tool));
-                        if let Some(at) = item {
-                            marks.push((TranscriptItem::Call(at), start..lines.len()));
-                            for (name, rows) in decorated {
-                                let decoration = TranscriptItem::Decoration(at, name);
-                                marks.push((decoration, start + rows.start..start + rows.end));
-                            }
-                        }
+                        look.call_lines(key, item, call, (&mut lines, &mut marks));
                     }
                     // A provider item with no meaning here shows nothing.
                     other => {
                         if let Some(block) = RenderContent::of_assistant(other) {
                             let view = (id, item_at, block, true);
-                            content_lines(view, look, (&mut lines, &mut marks));
+                            content_lines(at, view, look, (&mut lines, &mut marks));
                         }
                     }
                 }
             }
-        }
-    }
-    if look.stops.under(id) {
-        match message {
-            Message::Assistant(_) => lines.push(Line::from("[stopped]").dim().into()),
-            Message::User { content } => {
-                let results = content
-                    .iter()
-                    .any(|item| matches!(item, UserContent::ToolResult(_)));
-                let band = if results {
-                    look.theme.tool
-                } else {
-                    look.theme.user
-                };
-                lines.extend(on_band(
-                    [Line::from("  [stopped before it was answered]").dim()],
-                    band,
-                ));
+            if look.stops.under(id) {
+                lines.push(Line::from("[stopped]").dim().into());
             }
-            Message::System { .. } => {}
         }
-    }
-    if let Some(id) = id {
-        marks.insert(0, (TranscriptItem::Message(id), 0..lines.len()));
     }
     if entry.archived {
         marks.clear();
+    } else if let Some(id) = id {
+        marks.insert(0, (TranscriptItem::Message(id), 0..lines.len()));
     }
     (lines, marks)
 }
@@ -1769,18 +1746,21 @@ fn message_lines(
 /// (by `assistant` or not), by its kind's look, and marks its rows when
 /// the message has an id.
 fn content_lines(
+    message: usize,
     (id, index, block, assistant): (Option<MessageId>, usize, RenderContent, bool),
     look: &Look<'_>,
     (lines, marks): (&mut Vec<LookLine>, &mut Vec<(TranscriptItem, Range<usize>)>),
 ) {
+    let start = lines.len();
+    let key = RenderKey::Content(message, index);
     let content = ContentRender {
         message: id,
         index,
         content: block,
         assistant,
     };
-    let start = lines.len();
-    lines.extend(look.renderers.content(content));
+    let (drawn, _) = look.renderers.block(key, || RenderInput::Content(content));
+    lines.extend(drawn);
     if let Some(id) = id {
         marks.push((TranscriptItem::Content(id, index), start..lines.len()));
     }
@@ -1790,22 +1770,26 @@ fn content_lines(
 /// drawn by the render system of the plugin that sent it, if it has one,
 /// else as where it came from and its start.
 fn delivered_lines(
+    (message, block): (usize, usize),
     id: Option<MessageId>,
     author: &Author,
     text: &str,
     look: &Look<'_>,
 ) -> Vec<LookLine> {
-    let body = author
-        .header()
-        .and_then(|header| text.strip_prefix(&header))
-        .map_or(text, |body| body.trim_start_matches('\n'));
-    let entry = || EntryRender {
-        id,
-        plugin: plugin_name(author).to_owned(),
-        title: author.label(),
-        text: body.to_owned(),
-    };
-    look.renderers.entry(entry)
+    let key = RenderKey::Entry(message, block);
+    let (lines, _) = look.renderers.block(key, || {
+        let body = author
+            .header()
+            .and_then(|header| text.strip_prefix(&header))
+            .map_or(text, |body| body.trim_start_matches('\n'));
+        RenderInput::Entry(EntryRender {
+            id,
+            plugin: plugin_name(author).to_owned(),
+            title: author.label(),
+            text: body.to_owned(),
+        })
+    });
+    lines
 }
 
 /// The lines of the notice `at` in the notices shown, coloured by its
@@ -1813,8 +1797,7 @@ fn delivered_lines(
 pub(crate) fn notice_lines(
     (at, notice): (usize, &ShownNotice),
     lines: &mut Vec<LookLine>,
-    marks: &mut Vec<(TranscriptItem, Range<usize>)>,
-) {
+) -> (TranscriptItem, Range<usize>) {
     let style = match notice.level {
         NoticeLevel::Info => Style::new().fg(Color::Magenta),
         NoticeLevel::Warn => Style::new().fg(Color::Yellow),
@@ -1826,7 +1809,7 @@ pub(crate) fn notice_lines(
             .into_iter()
             .map(LookLine::from),
     );
-    marks.push((TranscriptItem::Notice(at), start..lines.len()));
+    (TranscriptItem::Notice(at), start..lines.len())
 }
 
 /// `lines` on the band `band`, each where it has no background of its

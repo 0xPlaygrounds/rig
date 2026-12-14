@@ -117,58 +117,48 @@ pub trait Serve: WasmCompatSend + WasmCompatSync {
 
 /// Object-safe handler interface behind [`ErasedHandler`].
 trait Handler: WasmCompatSend + WasmCompatSync {
-    fn descriptor(&self) -> HandlerDescriptor;
-    fn handle(&self, kind: EffectKind, dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply>;
-    fn footprint(&self, kind: &EffectKind) -> Option<Touches>;
-    fn check(&self, kind: &EffectKind) -> Vec<UnsupportedOption>;
-    fn serves_custom(&self, kind: &str) -> bool;
+    fn describe(&self) -> HandlerDescriptor;
+    fn dispatch(&self, kind: EffectKind, dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply>;
+    fn touches(&self, kind: &EffectKind) -> Option<Touches>;
+    fn unsupported(&self, kind: &EffectKind) -> Vec<UnsupportedOption>;
 }
 
-/// A handler and its custom-kind lookup share one allocation.
-struct Registered<T> {
-    handler: T,
-    custom: CustomKind,
-}
-
-enum CustomKind {
-    Leaf(OnceLock<Option<Arc<str>>>),
-    Wrapped(Arc<dyn Handler>),
-}
-
-impl<T: Serve> Handler for Registered<T> {
-    fn descriptor(&self) -> HandlerDescriptor {
-        self.handler.descriptor()
+impl<T: Serve> Handler for T {
+    fn describe(&self) -> HandlerDescriptor {
+        self.descriptor()
     }
 
-    fn handle(&self, kind: EffectKind, dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply> {
+    fn dispatch(&self, kind: EffectKind, dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply> {
         let streaming = dispatch.is_stream();
         let level = dispatch.observer.clone().map(Level::enter);
         Box::pin(async move {
-            let reply = self.handler.serve(kind, dispatch).await;
+            let reply = self.serve(kind, dispatch).await;
             let seen = level.as_ref().and_then(Level::take_observer);
             reply.observed(streaming, seen)
         })
     }
 
-    fn footprint(&self, kind: &EffectKind) -> Option<Touches> {
-        self.handler.footprint(kind)
+    fn touches(&self, kind: &EffectKind) -> Option<Touches> {
+        self.footprint(kind)
     }
 
-    fn check(&self, kind: &EffectKind) -> Vec<UnsupportedOption> {
-        self.handler.check(kind)
+    fn unsupported(&self, kind: &EffectKind) -> Vec<UnsupportedOption> {
+        self.check(kind)
     }
+}
 
-    fn serves_custom(&self, kind: &str) -> bool {
-        let cache = match &self.custom {
-            CustomKind::Leaf(cache) => cache,
-            CustomKind::Wrapped(base) => return base.serves_custom(kind),
-        };
-        let served = cache.get_or_init(|| match self.handler.descriptor().family {
-            FamilyDescriptor::Custom { kind } => Some(kind.into()),
-            _ => None,
-        });
-        served.as_deref() == Some(kind)
-    }
+/// Erasing only the tail keeps the registration and handler in one shared
+/// allocation. A key lookup needs neither the vtable nor a descriptor.
+struct Registered<T: ?Sized> {
+    key: HandlerKey,
+    checks_requests: bool,
+    custom: CustomKind,
+    handler: T,
+}
+
+enum CustomKind {
+    Leaf(OnceLock<Option<String>>),
+    Wrapped(ErasedHandler),
 }
 
 /// A shared handler is a handler: `Arc<H>` forwards, so one handler can be
@@ -229,11 +219,7 @@ impl Drop for Level {
 /// Implements `Send + Sync` on native targets, but not on WASM.
 #[derive(Clone)]
 pub struct ErasedHandler {
-    inner: Arc<dyn Handler>,
-    /// The handler's [key](Serve::key), read once.
-    key: HandlerKey,
-    /// Whether the handler [checks requests](Serve::checks_requests) itself.
-    checks_requests: bool,
+    inner: Arc<Registered<dyn Handler>>,
 }
 
 impl ErasedHandler {
@@ -248,25 +234,24 @@ impl ErasedHandler {
             return erased.clone();
         }
         Self {
-            key: handler.key(),
-            checks_requests: handler.checks_requests(),
             inner: Arc::new(Registered {
-                handler,
+                key: handler.key(),
+                checks_requests: handler.checks_requests(),
                 custom: CustomKind::Leaf(OnceLock::new()),
+                handler,
             }),
         }
     }
 
-    /// `wrapper` around this handler: its key and custom kinds are this
-    /// handler's, so its descriptor is not read again.
-    fn wrapped(&self, wrapper: impl Serve + 'static) -> Self {
+    /// A wrapper shares the base handler's custom-kind lookup.
+    fn wrapped<H: Serve + 'static>(self, wrap: impl FnOnce(Self) -> H) -> Self {
         Self {
             inner: Arc::new(Registered {
-                handler: wrapper,
-                custom: CustomKind::Wrapped(Arc::clone(&self.inner)),
+                key: self.inner.key.clone(),
+                checks_requests: self.inner.checks_requests,
+                custom: CustomKind::Wrapped(self.clone()),
+                handler: wrap(self),
             }),
-            key: self.key.clone(),
-            checks_requests: self.checks_requests,
         }
     }
 
@@ -276,7 +261,18 @@ impl ErasedHandler {
     /// refuses any other custom effect as
     /// [`ErrorKind::HandlerUnavailable`] without running the handler.
     pub fn serves_custom(&self, kind: &str) -> bool {
-        self.checks_requests || self.inner.serves_custom(kind)
+        if self.inner.checks_requests {
+            return true;
+        }
+        let cache = match &self.inner.custom {
+            CustomKind::Leaf(cache) => cache,
+            CustomKind::Wrapped(base) => return base.serves_custom(kind),
+        };
+        let served = cache.get_or_init(|| match self.descriptor().family {
+            FamilyDescriptor::Custom { kind } => Some(kind),
+            _ => None,
+        });
+        served.as_deref() == Some(kind)
     }
 
     /// A handler that serves nothing: it is `descriptor`, and every effect
@@ -312,7 +308,7 @@ impl ErasedHandler {
     /// this handler does and every answer after.
     /// `handler.layered(a).layered(b)` calls `b.before` first and `a.after` first.
     pub fn layered(self, intercept: impl super::Intercept) -> Self {
-        self.wrapped(super::layer::Layer::new(self.clone(), intercept))
+        self.wrapped(|inner| super::layer::Layer::new(inner, intercept))
     }
 
     /// Rewrite this handler's completion streams: every item of each reply
@@ -337,33 +333,39 @@ impl ErasedHandler {
         M: Fn(Arc<crate::tool::PublishedContext>) -> F + WasmCompatSend + WasmCompatSync + 'static,
         F: FnMut(Relayed) -> Vec<Relayed> + WasmCompatSend + 'static,
     {
-        self.wrapped(super::map::MapStream::new(self.clone(), name.into(), make))
+        self.wrapped(|inner| super::layer::Layer {
+            inner,
+            policy: super::map::MapStream {
+                name: name.into(),
+                make,
+            },
+        })
     }
 
     /// What the erased handler is.
     pub fn descriptor(&self) -> HandlerDescriptor {
-        self.inner.descriptor()
+        self.inner.handler.describe()
     }
 
     /// The key of its [descriptor](Self::descriptor), without building one.
     pub fn key(&self) -> &HandlerKey {
-        &self.key
+        &self.inner.key
     }
 
     /// Serve one effect: the driver's call, straight to the boxed handler.
     pub fn handle(&self, kind: EffectKind, dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply> {
-        self.inner.handle(kind, dispatch)
+        self.inner.handler.dispatch(kind, dispatch)
     }
 
     /// What dispatching `kind` to this handler may read and change
     /// ([`Serve::footprint`]).
     pub fn footprint(&self, kind: &EffectKind) -> Option<Touches> {
-        self.inner.footprint(kind)
+        self.inner.handler.touches(kind)
     }
 
     /// The options of `kind` this handler would leave out ([`Serve::check`]).
     pub fn check(&self, kind: &EffectKind) -> Vec<UnsupportedOption> {
-        self.inner.check(kind)
+        self.inner.handler.unsupported(kind)
     }
 
     /// Whether two erased handlers are the same allocation.
@@ -375,7 +377,7 @@ impl ErasedHandler {
 impl std::fmt::Debug for ErasedHandler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ErasedHandler")
-            .field("key", &self.key)
+            .field("key", &self.inner.key)
             .finish_non_exhaustive()
     }
 }
@@ -403,11 +405,11 @@ impl Serve for Unavailable {
 /// Forwards serving to the wrapped handler; [`ErasedHandler::new`] clones instead of re-erasing.
 impl Serve for ErasedHandler {
     fn descriptor(&self) -> HandlerDescriptor {
-        self.inner.descriptor()
+        self.inner.handler.describe()
     }
 
     fn key(&self) -> HandlerKey {
-        self.key.clone()
+        self.inner.key.clone()
     }
 
     async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
@@ -415,15 +417,15 @@ impl Serve for ErasedHandler {
     }
 
     fn footprint(&self, kind: &EffectKind) -> Option<Touches> {
-        self.inner.footprint(kind)
+        self.inner.handler.touches(kind)
     }
 
     fn check(&self, kind: &EffectKind) -> Vec<UnsupportedOption> {
-        self.inner.check(kind)
+        self.inner.handler.unsupported(kind)
     }
 
     fn checks_requests(&self) -> bool {
-        self.checks_requests
+        self.inner.checks_requests
     }
 }
 
@@ -475,17 +477,20 @@ impl Reply {
     pub fn into_stream(self) -> WasmBoxedStream<'static, Result<Relayed, ErrorReport>> {
         match self {
             Self::Stream(stream) => stream,
-            Self::Outcome(outcome) => Box::pin(futures::stream::iter(match outcome {
-                Ok(Answered::Completion(response)) => {
-                    let items = crate::operation::completion::events_of(&response);
-                    std::iter::once(Ok(Relayed::Origin(response.origin.clone())))
-                        .chain(items.into_iter().map(|item| Ok(Relayed::Item(item))))
-                        .chain(std::iter::once(Ok(Relayed::Done(response))))
-                        .collect()
-                }
-                Ok(other) => vec![Err(wrong_stream_answer(&other))],
-                Err(report) => vec![Err(report)],
-            })),
+            Self::Outcome(Ok(Answered::Completion(response))) => {
+                let items = crate::operation::completion::events_of(&response);
+                let events = std::iter::once(Relayed::Origin(response.origin.clone()))
+                    .chain(items.into_iter().map(Relayed::Item))
+                    .chain(std::iter::once(Relayed::Done(response)));
+                Box::pin(futures::stream::iter(events.map(Ok)))
+            }
+            Self::Outcome(outcome) => {
+                let report = match outcome {
+                    Ok(other) => wrong_stream_answer(&other),
+                    Err(report) => report,
+                };
+                Box::pin(futures::stream::iter([Err(report)]))
+            }
         }
     }
 
@@ -500,26 +505,20 @@ impl Reply {
         let Some(mut seen) = seen else {
             return Self::Stream(stream);
         };
-        let mut finished = false;
         Self::Stream(Box::pin(futures::stream::poll_fn(move |cx| {
-            let item = match stream.as_mut().poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(item) => item,
-            };
+            let item = std::task::ready!(stream.as_mut().poll_next(cx));
             if let Some(item) = &item {
-                let outcome = if finished {
+                let outcome = if seen.told {
                     None
                 } else {
                     terminal_outcome(item)
                 };
-                finished |= outcome.is_some();
                 if streaming {
                     seen.item(item, outcome);
                 } else if let Some(outcome) = outcome {
                     seen.outcome(outcome);
                 }
-            } else if !finished {
-                finished = true;
+            } else if !seen.told {
                 seen.outcome(Err(stream_truncated()));
             }
             Poll::Ready(item)
@@ -699,7 +698,9 @@ impl Observed {
 
 impl Drop for Observed {
     fn drop(&mut self) {
-        self.outcome(Err(cancelled()));
+        if !self.told {
+            self.outcome(Err(cancelled()));
+        }
     }
 }
 

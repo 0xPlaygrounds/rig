@@ -336,7 +336,7 @@ enum BodyFormat {
     Legacy,
     Json(Value),
     JsonLines,
-    Multipart(MultipartLayout<(MultipartSlice, PreparedBody)>),
+    Multipart(MultipartLayout),
     TypedMultipart(Vec<PreparedBody>),
     Form,
     Sse,
@@ -639,38 +639,24 @@ fn framed_format(raw: &[u8], headers: &[(&str, &str)], is_part: bool) -> BodyFor
     if media == "multipart/form-data" {
         return content_type
             .and_then(multipart_boundary)
-            .and_then(|boundary| multipart_slices(raw, &boundary))
-            .and_then(|layout| {
-                let parts = layout
-                    .parts
-                    .into_iter()
-                    .map(|slice| {
-                        let headers: Vec<_> = slice
-                            .part
-                            .headers
-                            .iter()
-                            .map(|(name, value)| (name.as_str(), value.as_str()))
-                            .collect();
-                        let nested = header_value(&headers, "content-type").is_some_and(|value| {
-                            value
-                                .trim_start()
-                                .to_ascii_lowercase()
-                                .starts_with("multipart/")
-                        });
-                        if nested {
-                            return None;
-                        }
-                        let prepared = PreparedBody::new(&slice.part.body, &headers, true);
-                        (!matches!(prepared.format, BodyFormat::Opaque))
-                            .then_some((slice, prepared))
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                Some(BodyFormat::Multipart(MultipartLayout {
-                    boundary: layout.boundary,
-                    parts,
-                    preamble: layout.preamble,
-                    epilogue: layout.epilogue,
-                }))
+            .and_then(|boundary| {
+                let parts = multipart_slices(raw, &boundary, |headers, bytes| {
+                    let headers: Vec<_> = headers
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.as_str()))
+                        .collect();
+                    if header_value(&headers, "content-type").is_some_and(|value| {
+                        value
+                            .trim_start()
+                            .to_ascii_lowercase()
+                            .starts_with("multipart/")
+                    }) {
+                        return None;
+                    }
+                    let prepared = PreparedBody::new(bytes, &headers, true);
+                    prepared.opaque().is_none().then_some(prepared)
+                })?;
+                Some(BodyFormat::Multipart(MultipartLayout { boundary, parts }))
             })
             .unwrap_or(BodyFormat::Opaque);
     }
@@ -915,7 +901,7 @@ impl Scrubber {
             BodyFormat::Multipart(layout) => {
                 self.learned.iter().any(|secret| {
                     secret_occurs(layout.boundary.as_bytes(), &secret.value)
-                        || layout.parts.iter().any(|(slice, _)| {
+                        || layout.parts.iter().any(|slice| {
                             body.bytes
                                 .get(slice.header.clone())
                                 .is_none_or(|header| secret_occurs(header, &secret.value))
@@ -923,7 +909,7 @@ impl Scrubber {
                 }) || layout
                     .parts
                     .iter()
-                    .any(|(_, prepared)| self.body_requires_withholding(prepared))
+                    .any(|slice| self.body_requires_withholding(&slice.part.body))
             }
             _ => false,
         }
@@ -943,16 +929,16 @@ impl Scrubber {
                 }
             }
             (BodyFormat::Multipart(layout), _) => {
-                for (slice, prepared) in &layout.parts {
+                for slice in &layout.parts {
                     self.learn_part_metadata(&slice.part.headers);
-                    if let Ok(text) = std::str::from_utf8(&slice.part.body) {
+                    if let Ok(text) = std::str::from_utf8(&slice.part.body.bytes) {
                         self.learn_param_from(
                             slice.part.name().unwrap_or_default(),
                             text,
                             SecretSource::Wire,
                         );
                     }
-                    self.learn_body_parts(prepared);
+                    self.learn_body_parts(&slice.part.body);
                 }
             }
             (BodyFormat::Json(json), _) => self.learn_json(json),
@@ -1036,15 +1022,10 @@ impl Scrubber {
         }
     }
 
-    fn scrub_multipart_body(
-        &mut self,
-        bytes: Bytes,
-        layout: MultipartLayout<(MultipartSlice, PreparedBody)>,
-    ) -> Bytes {
+    fn scrub_multipart_body(&mut self, bytes: Bytes, layout: MultipartLayout) -> Bytes {
         let mut out = Vec::new();
-        out.extend_from_slice(bytes.get(layout.preamble.clone()).unwrap_or_default());
-        let mut kept = layout.preamble.end;
-        for (slice, prepared) in layout.parts {
+        let mut kept = 0;
+        for slice in layout.parts {
             out.extend_from_slice(bytes.get(kept..slice.header.start).unwrap_or_default());
             let headers = self.scrub_part_metadata(&slice.part.headers);
             if headers == slice.part.headers {
@@ -1068,12 +1049,11 @@ impl Scrubber {
             if is_secret_param(&decode_form_component(name)) {
                 out.extend_from_slice(REDACTED.as_bytes());
             } else {
-                out.extend_from_slice(&self.scrub_prepared(prepared));
+                out.extend_from_slice(&self.scrub_prepared(slice.part.body));
             }
             kept = slice.body.end;
         }
-        out.extend_from_slice(bytes.get(kept..layout.epilogue.start).unwrap_or_default());
-        out.extend_from_slice(bytes.get(layout.epilogue).unwrap_or_default());
+        out.extend_from_slice(bytes.get(kept..).unwrap_or_default());
         out.into()
     }
 
@@ -2820,12 +2800,12 @@ fn header_value<'a>(headers: &[(&'a str, &'a str)], name: &str) -> Option<&'a st
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) struct MultipartPart {
+pub(crate) struct MultipartPart<B = Vec<u8>> {
     pub(crate) headers: Vec<(String, String)>,
-    pub(crate) body: Vec<u8>,
+    pub(crate) body: B,
 }
 
-impl MultipartPart {
+impl<B> MultipartPart<B> {
     fn name(&self) -> Option<&str> {
         let value = &self
             .headers
@@ -2891,23 +2871,21 @@ pub(crate) fn part_metadata(part: &Part) -> Vec<(String, String)> {
     metadata
 }
 
-struct MultipartLayout<P = MultipartSlice> {
+struct MultipartLayout {
     boundary: String,
-    parts: Vec<P>,
-    preamble: Range<usize>,
-    epilogue: Range<usize>,
+    parts: Vec<MultipartSlice<PreparedBody>>,
 }
 
-struct MultipartSlice {
-    part: MultipartPart,
+struct MultipartSlice<B> {
+    part: MultipartPart<B>,
     header: Range<usize>,
     body: Range<usize>,
 }
 
 #[cfg(feature = "http")]
 pub(crate) fn parse_multipart_parts(body: &[u8], boundary: &str) -> Option<Vec<MultipartPart>> {
-    multipart_slices(body, boundary)
-        .map(|layout| layout.parts.into_iter().map(|slice| slice.part).collect())
+    let parts = multipart_slices(body, boundary, |_, bytes| Some(bytes.to_vec()))?;
+    Some(parts.into_iter().map(|slice| slice.part).collect())
 }
 
 pub(crate) fn multipart_boundary(content_type: &str) -> Option<String> {
@@ -2918,7 +2896,11 @@ pub(crate) fn multipart_boundary(content_type: &str) -> Option<String> {
     params.get("boundary").map(|value| (*value).to_owned())
 }
 
-fn multipart_slices(body: &[u8], boundary: &str) -> Option<MultipartLayout> {
+fn multipart_slices<B>(
+    body: &[u8],
+    boundary: &str,
+    read: impl Fn(&[(String, String)], &[u8]) -> Option<B>,
+) -> Option<Vec<MultipartSlice<B>>> {
     if boundary.is_empty()
         || boundary.len() > 70
         || boundary.ends_with(' ')
@@ -2931,14 +2913,7 @@ fn multipart_slices(body: &[u8], boundary: &str) -> Option<MultipartLayout> {
     let marker = format!("--{boundary}").into_bytes();
     let mut parts = Vec::new();
     let slices = split_bytes(body, &marker);
-    let mut closed = false;
-    let preamble = 0..slices.first().map_or(0, |(_, bytes)| bytes.len());
-    let mut epilogue = body.len()..body.len();
-    if !body
-        .get(preamble.clone())?
-        .iter()
-        .all(u8::is_ascii_whitespace)
-    {
+    if !slices.first()?.1.iter().all(u8::is_ascii_whitespace) {
         return None;
     }
     for (mut offset, raw_part) in slices.into_iter().skip(1) {
@@ -2956,9 +2931,11 @@ fn multipart_slices(body: &[u8], boundary: &str) -> Option<MultipartLayout> {
                 return None;
             }
             let ending = if after.starts_with(b"\r\n") { 2 } else { 0 };
-            closed = true;
-            epilogue = offset + 2 + ending..body.len();
-            break;
+            return body
+                .get(offset + 2 + ending..)?
+                .iter()
+                .all(u8::is_ascii_whitespace)
+                .then_some(parts);
         }
 
         let raw_part = raw_part.strip_suffix(b"\r\n")?;
@@ -3003,8 +2980,8 @@ fn multipart_slices(body: &[u8], boundary: &str) -> Option<MultipartLayout> {
         }
 
         let part = MultipartPart {
+            body: read(&headers, raw_body)?,
             headers,
-            body: raw_body.to_vec(),
         };
         part.name()?;
         parts.push(MultipartSlice {
@@ -3014,20 +2991,7 @@ fn multipart_slices(body: &[u8], boundary: &str) -> Option<MultipartLayout> {
         });
     }
 
-    if !closed
-        || !body
-            .get(epilogue.clone())?
-            .iter()
-            .all(u8::is_ascii_whitespace)
-    {
-        return None;
-    }
-    Some(MultipartLayout {
-        boundary: boundary.to_owned(),
-        parts,
-        preamble,
-        epilogue,
-    })
+    None
 }
 
 fn split_bytes<'a>(body: &'a [u8], marker: &[u8]) -> Vec<(usize, &'a [u8])> {

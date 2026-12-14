@@ -264,16 +264,10 @@ impl VectorStoreIndex for MilvusVectorStore {
     ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
         let rows: Vec<SearchResultData<T>> = self.search(&req, false).await?;
 
-        let res = rows
+        Ok(rows
             .into_iter()
-            .map(|x| VectorSearchResult {
-                score: x.distance,
-                id: x.id.to_string(),
-                document: x.document,
-            })
-            .collect();
-
-        Ok(res)
+            .map(|row| VectorSearchResult::new(row.distance, row.id.to_string(), row.document))
+            .collect())
     }
 
     /// Like `top_n` but returns only scores and ids, without requesting documents.
@@ -283,15 +277,10 @@ impl VectorStoreIndex for MilvusVectorStore {
     ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
         let rows: Vec<SearchResultDataOnlyId> = self.search(&req, true).await?;
 
-        let res = rows
+        Ok(rows
             .into_iter()
-            .map(|x| VectorSearchIdResult {
-                score: x.distance,
-                id: x.id.to_string(),
-            })
-            .collect();
-
-        Ok(res)
+            .map(|row| VectorSearchIdResult::new(row.distance, row.id.to_string()))
+            .collect())
     }
 }
 

@@ -38,14 +38,11 @@ fn transcription_body(
     let mime_type = mime_guess::from_path(Path::new(&request.filename))
         .first()
         .map_or_else(|| "audio/mpeg".to_string(), |mime| mime.to_string());
-    // The audio moves in: `json!` would copy it.
-    let mut parts = vec![object! {
-        "inlineData": object! {
-            "mimeType": mime_type,
-            "data": BASE64_STANDARD.encode(request.data),
-        },
-        "thought": false,
-    }];
+    let mut parts = vec![super::completion::inline_data(
+        Some(mime_type),
+        BASE64_STANDARD.encode(request.data),
+        true,
+    )?];
     parts.extend(
         request
             .prompt
@@ -113,28 +110,22 @@ impl Wire for Transcriptions {
 /// a transcript of `reply`. Errors when there is no candidate or no visible
 /// text part.
 pub fn transcript_of(reply: &Value) -> Result<transcription::TranscriptionResponse, ProviderError> {
-    let candidate = reply
-        .arr("candidates")
-        .first()
-        .ok_or_else(|| ProviderError::Response("No response candidates in response".into()))?;
-    let parts: Vec<&str> = candidate
-        .get("content")
-        .map(|content| content.arr("parts"))
-        .unwrap_or_default()
-        .iter()
-        .filter(|part| part.bool("thought") != Some(true))
-        .filter_map(|part| part.str("text"))
-        .collect();
-    if parts.is_empty() {
+    if reply.arr("candidates").is_empty() {
         return Err(ProviderError::Response(
-            "Response content contains no text".to_string(),
+            "No response candidates in response".into(),
         ));
     }
+    let mut parts = super::completion::visible_parts(reply).filter_map(|part| part.str("text"));
+    let mut text = parts
+        .next()
+        .ok_or_else(|| ProviderError::Response("Response content contains no text".into()))?
+        .to_owned();
+    text.extend(parts);
     Ok(transcription::TranscriptionResponse {
         model: reply.str("modelVersion").map(str::to_owned),
         response_id: reply.str("responseId").map(str::to_owned),
         usage: reply.get("usageMetadata").map(usage_of).unwrap_or_default(),
-        ..transcription::TranscriptionResponse::new(parts.concat())
+        ..transcription::TranscriptionResponse::new(text)
     })
 }
 

@@ -8,14 +8,14 @@
 //! [`Signed`](rig_core::driver::Signed) + [`AdcCredentials`](crate::AdcCredentials).
 //!
 //! ```no_run
-//! use rig_core::audio_generation::AudioGenerationRequestBuilder;
+//! use rig_core::audio_generation::AudioGenerationRequest;
 //! use rig_vertexai::VertexAi;
 //! use rig_vertexai::google_tts::GoogleTts;
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! let client = VertexAi::from_env()?;
 //! let model = client.google_tts(GoogleTts::regional("us")?.with_language("en-US"));
-//! let req = AudioGenerationRequestBuilder::new("Hello.", "en-US-Chirp3-HD-Aoede").build();
+//! let req = AudioGenerationRequest::new("Hello.", "en-US-Chirp3-HD-Aoede");
 //! let reply = model.call(req).await?;
 //! # let _ = reply;
 //! # Ok(())

@@ -17,13 +17,12 @@ use rig_harness::rig_core::error::ErrorReport;
 use rig_harness::rig_core::http_client::StatusCode;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use crate::harness::{
     Call, ContextSnapshot, Event, HANDSHAKE_TIMEOUT, Harness, Launch, Listed, Outcome, Part,
-    Prompt, Running, Steer, ToolChannel, arm, effort_wire, env_path, failure, link_auth,
-    parse_effort, parse_reasoning_levels, parse_usage, provider_failure, signed_out, spawn,
-    spawn_driver,
+    Prompt, Running, Steer, ToolChannel, effort_wire, env_path, failure, link_auth, parse_effort,
+    parse_reasoning_levels, parse_usage, provider_failure, signed_out, spawn_driver,
 };
 use crate::rpc::{RpcCodec, RpcError, Wire, method_not_found, positive_u32};
 
@@ -169,16 +168,8 @@ impl Harness for Codex {
     }
 
     fn start(&self, launch: Launch<'_>) -> Result<Running, String> {
-        let Launch {
-            mut command,
-            dir,
-            resume,
-            system,
-            model,
-            effort: _,
-            mcp: _,
-            tools,
-        } = launch;
+        let mut command = launch.command;
+        let dir = launch.dir;
         // The program's home, where it saves the thread.
         let home = dir.join("codex");
         let catalog = dir.join("models.json");
@@ -207,33 +198,28 @@ impl Harness for Codex {
             // The sign-in answers, not an API key.
             .env_remove("OPENAI_API_KEY")
             .env_remove("OPENAI_BASE_URL");
-        let (process, pipes) = spawn(command)?;
         let (call_tx, call_rx) = mpsc::unbounded_channel();
-        let (running, ends) = arm(process, pipes.stderr, ToolChannel::Direct(call_rx));
-        let (tool_map, dynamic_tools) = build_dynamic_tools(tools);
+        let (tool_map, dynamic_tools) = build_dynamic_tools(launch.tools);
         let opening = Opening {
             dir: dir.to_path_buf(),
-            system: system.to_owned(),
-            model: model.to_owned(),
-            resume: resume.map(str::to_owned),
+            system: launch.system.to_owned(),
+            model: launch.model.to_owned(),
+            resume: launch.resume.map(str::to_owned),
             dynamic_tools,
         };
-        let events = ends.events.clone();
-        spawn_driver("codex", ends.stderr, ends.events, async move {
-            let (reply_tx, reply_rx) = mpsc::unbounded_channel();
-            let codec = Codec::new(tool_map, call_tx, reply_tx);
-            let mut wire =
-                Wire::with_codec(pipes.stdout, pipes.stdin, events, codec, Some(reply_rx));
-            converse(
-                &mut wire,
-                opening,
-                ends.prompted,
-                ends.steered,
-                ends.stopped,
-            )
-            .await
-        });
-        Ok(running)
+        spawn_driver(
+            Some("codex"),
+            command,
+            ToolChannel::Direct(call_rx),
+            |ends| async move {
+                let (reply_tx, reply_rx) = mpsc::unbounded_channel();
+                let codec = Codec::new(tool_map, call_tx, reply_tx);
+                let mut wire =
+                    Wire::with_codec(ends.stdout, ends.stdin, ends.events, codec, Some(reply_rx));
+                let (prompts, steers, stops) = (ends.prompted, ends.steered, ends.stopped);
+                converse(&mut wire, opening, prompts, steers, stops).await
+            },
+        )
     }
 }
 
@@ -373,6 +359,28 @@ impl Codec {
 
 impl RpcCodec for Codec {
     const VERSIONED: bool = false;
+    const TURN_ID: &'static str = "/turn/id";
+    const NEEDS_TURN_ID: bool = true;
+
+    fn command(session: &str, start: Option<&Prompt>) -> serde_json::Map<String, Value> {
+        let mut params = serde_json::Map::new();
+        params.insert("threadId".into(), session.into());
+        if let Some(prompt) = start {
+            params.insert("summary".into(), "auto".into());
+            if let Some(effort) = prompt.effort {
+                params.insert("effort".into(), effort_wire(effort, true).into());
+            }
+        }
+        params
+    }
+
+    fn refused(why: RpcError) -> ErrorReport {
+        why.into()
+    }
+
+    fn take_end(&mut self) -> Option<Event> {
+        self.ended.take()
+    }
 
     /// Forwards `item/tool/call` for registered Rig tools asynchronously, and
     /// refuses any other server request.
@@ -394,22 +402,14 @@ impl RpcCodec for Codec {
                 "No tool named `{wire_name}`."
             ))));
         };
-        let (answer, answered) = oneshot::channel();
-        let call = Call {
-            name: rig_name.clone(),
-            arguments: call_arguments(params.get("arguments")),
-            answer,
+        let arguments = call_arguments(params.get("arguments"));
+        let answered = match Call::send(&dynamic.calls, rig_name, arguments) {
+            Ok(answer) => answer,
+            Err(cancelled) => return Some(dynamic_tool_result(&cancelled)),
         };
-        if dynamic.calls.send(call).is_err() {
-            return Some(dynamic_tool_result(&Outcome::error(
-                "The call was cancelled.",
-            )));
-        }
         let (req_id, replies) = (id.clone(), dynamic.replies.clone());
         tokio::spawn(async move {
-            let outcome = answered
-                .await
-                .unwrap_or_else(|_| Outcome::error("The call was cancelled."));
+            let outcome = answered.await;
             let _ = replies.send((req_id, dynamic_tool_result(&outcome)));
         });
         None
@@ -560,9 +560,9 @@ fn input(prompt: &[Part], dir: &Path, images: &mut usize) -> Result<Vec<Value>, 
 pub(crate) async fn converse<R, W>(
     wire: &mut Wire<R, W, Codec>,
     opening: Opening,
-    mut prompts: mpsc::UnboundedReceiver<Prompt>,
-    mut steers: mpsc::UnboundedReceiver<Steer>,
-    mut stops: mpsc::UnboundedReceiver<u64>,
+    prompts: mpsc::UnboundedReceiver<Prompt>,
+    steers: mpsc::UnboundedReceiver<Steer>,
+    stops: mpsc::UnboundedReceiver<u64>,
 ) -> Result<(), ErrorReport>
 where
     R: AsyncRead + Unpin,
@@ -613,67 +613,9 @@ where
     .await
     .map_err(|_| failure("it did not finish starting in time"))??;
 
-    let _ = wire.events.send(Event::Saved(thread.clone()));
     let mut images = 0;
-    let (mut number, mut stopped) = (0u64, 0u64);
-    while let Some(prompt) = wire
-        .next_prompt(&mut prompts, &mut steers, &mut stops, &mut stopped)
-        .await?
-    {
-        number += 1;
-        let mut interrupt = number <= stopped;
-        let mut turn = json!({
-            "threadId": thread,
-            "input": input(&prompt.parts, &opening.dir, &mut images).map_err(failure)?,
-            "summary": "auto",
-        });
-        if let (Some(effort), Some(turn)) = (prompt.effort, turn.as_object_mut()) {
-            turn.insert("effort".to_owned(), effort_wire(effort, true).into());
-        }
-        wire.codec.ended = None;
-        let done = match wire.request("turn/start", turn).await {
-            Ok(started) => loop {
-                if let Some(ended) = wire.codec.ended.take() {
-                    break ended;
-                }
-                if let (true, Some(id)) = (interrupt, started.pointer("/turn/id")) {
-                    interrupt = false;
-                    let asked = json!({ "threadId": thread, "turnId": id });
-                    if let Err(RpcError::Closed) = wire.request("turn/interrupt", asked).await {
-                        return Err(RpcError::Closed.into());
-                    }
-                    continue;
-                }
-                tokio::select! {
-                    biased;
-                    Some(stop) = stops.recv() => {
-                        stopped = stopped.max(stop);
-                        interrupt = stop == number;
-                    }
-                    event = wire.next() => { wire.process(event?, None).await?; }
-                    Some(steer) = steers.recv() => {
-                        let id = started.pointer("/turn/id").and_then(Value::as_str);
-                        let taken = match (id, input(&steer.parts, &opening.dir, &mut images)) {
-                            (Some(id), Ok(input)) => wire
-                                .request("turn/steer", json!({
-                                    "threadId": thread, "expectedTurnId": id, "input": input,
-                                }))
-                                .await
-                                .map(drop)
-                                .map_err(String::from),
-                            (None, _) => Err("the turn has no id".to_owned()),
-                            (_, Err(why)) => Err(why),
-                        };
-                        let _ = steer.taken.send(taken);
-                    }
-                }
-            },
-            Err(RpcError::Closed) => return Err(RpcError::Closed.into()),
-            Err(refused) => Event::Refused(refused.into()),
-        };
-        if wire.events.send(done).is_err() {
-            return Ok(());
-        }
-    }
-    Ok(())
+    wire.turns(thread, prompts, steers, stops, |parts| {
+        input(parts, &opening.dir, &mut images)
+    })
+    .await
 }

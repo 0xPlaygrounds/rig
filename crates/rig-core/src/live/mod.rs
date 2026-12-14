@@ -1107,6 +1107,61 @@ pub(crate) fn text<'a>(event: &'a Value, pointer: &str) -> &'a str {
         .unwrap_or_default()
 }
 
+/// An admitted control was refused or the session failed.
+pub(crate) enum Stop {
+    Refused(LiveError),
+    Failed(ProviderError),
+}
+
+impl From<LiveError> for Stop {
+    fn from(error: LiveError) -> Self {
+        Self::Refused(error)
+    }
+}
+
+impl From<ProviderError> for Stop {
+    fn from(error: ProviderError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl<C> LiveInput<C> {
+    fn command_id(&self) -> Option<CommandId> {
+        match self {
+            Self::Control(command, _) => Some(*command),
+            Self::Media(_) => None,
+        }
+    }
+
+    /// Keep admission and provider refusals local to this command. A failed
+    /// send instead fails the turn, including any outstanding calls.
+    pub(crate) fn apply<W: LiveWire, E>(
+        self,
+        ready: bool,
+        out: &mut Tx<W, LiveEvent<E>>,
+        run: impl FnOnce(Self, &mut Tx<W, LiveEvent<E>>) -> Result<(), Stop>,
+    ) -> Result<ControlFlow<()>, ProviderError> {
+        let id = self.command_id();
+        if admitted(W::AUDIO, ready, &self, out)? {
+            match run(self, out) {
+                Ok(()) => {}
+                Err(Stop::Refused(error)) => out.emit(LiveEvent::refusal(id, error))?,
+                Err(Stop::Failed(error)) => return Err(error),
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+}
+
+impl<E> LiveEvent<E> {
+    fn refusal(id: Option<CommandId>, error: LiveError) -> Self {
+        match id {
+            Some(command) => Self::Refused { command, error },
+            None => Self::Error(error),
+        }
+    }
+}
+
 /// Whether a session whose audio is on `route` takes `input` now: `Ok(true)`
 /// when it does. The setup is the first frame, so before the session is
 /// `ready` only a close, an activity mark and a frame of the wire's own track
@@ -1125,13 +1180,7 @@ pub fn admitted<P: Protocol, C, E>(
     let Err(error) = admit(route, ready, input) else {
         return Ok(true);
     };
-    match input {
-        LiveInput::Control(command, _) => out.emit(LiveEvent::Refused {
-            command: *command,
-            error,
-        })?,
-        LiveInput::Media(_) => out.emit(LiveEvent::Error(error))?,
-    }
+    out.emit(LiveEvent::refusal(input.command_id(), error))?;
     Ok(false)
 }
 

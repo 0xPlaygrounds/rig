@@ -11,7 +11,6 @@ use std::convert::Infallible;
 
 use super::Whole;
 use crate::audio_generation::{AudioGenerationRequest, AudioGenerationResponse};
-use crate::embeddings::Embedding as Vector;
 use crate::error::ProviderError;
 use crate::image_generation::{ImageGenerationRequest, ImageGenerationResponse};
 use crate::provider_response::reported;
@@ -129,10 +128,10 @@ where
 /// and reply document onto a modality response, dropping empty model or id.
 macro_rules! stamp_fn {
     ($response:ty) => {
-        |response: &mut $response, reply: &Reply| {
-            response.provider.clone_from(&reply.provider);
-            response.provider_request_id = reported(reply.provider_request_id.clone());
-            response.raw.clone_from(&reply.raw);
+        |response: &mut $response, reply: Reply| {
+            response.provider = reply.provider;
+            response.provider_request_id = reported(reply.provider_request_id);
+            response.raw = reply.raw;
             response.model = reported(response.model.take());
             response.response_id = reported(response.response_id.take());
         }
@@ -224,7 +223,7 @@ impl Fold<AudioGeneration> for AudioFold {
                 "audio generation returned empty audio".to_owned(),
             ));
         }
-        stamp_fn!(AudioGenerationResponse)(&mut response, &reply);
+        stamp_fn!(AudioGenerationResponse)(&mut response, reply);
         Ok(response)
     }
 }
@@ -249,30 +248,6 @@ impl Embedded {
             capabilities: call.wire.capabilities,
         }
     }
-
-    /// The reply's vectors, paired with the inputs they belong to.
-    fn zipped(self, vectors: Vec<Vector>) -> Result<Vec<Vector>, ProviderError> {
-        self.capabilities.honour_declaration(
-            &self.provider,
-            vectors.iter().map(|vector| vector.vec.len()),
-        )?;
-        if vectors.len() != self.documents.len() {
-            return Err(ProviderError::Response(format!(
-                "provider returned {} embeddings for {} documents",
-                vectors.len(),
-                self.documents.len()
-            )));
-        }
-        Ok(self
-            .documents
-            .into_iter()
-            .zip(vectors)
-            .map(|(document, vector)| Vector {
-                document,
-                vec: vector.vec,
-            })
-            .collect())
-    }
 }
 
 impl<Op> Fold<Op> for Embedded
@@ -292,8 +267,22 @@ where
         mut response: crate::embeddings::EmbeddingResponse,
         reply: Reply,
     ) -> Result<crate::embeddings::EmbeddingResponse, ProviderError> {
-        response.embeddings = self.zipped(std::mem::take(&mut response.embeddings))?;
-        stamp_fn!(crate::embeddings::EmbeddingResponse)(&mut response, &reply);
+        let vectors = &mut response.embeddings;
+        self.capabilities.honour_declaration(
+            &self.provider,
+            vectors.iter().map(|vector| vector.vec.len()),
+        )?;
+        if vectors.len() != self.documents.len() {
+            return Err(ProviderError::Response(format!(
+                "provider returned {} embeddings for {} documents",
+                vectors.len(),
+                self.documents.len()
+            )));
+        }
+        for (vector, document) in vectors.iter_mut().zip(self.documents) {
+            vector.document = document;
+        }
+        stamp_fn!(crate::embeddings::EmbeddingResponse)(&mut response, reply);
         Ok(response)
     }
 }

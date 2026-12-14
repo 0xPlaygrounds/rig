@@ -244,10 +244,7 @@ impl<M> Receipts<M> {
                 })?;
             }
         }
-        out.emit(match command {
-            Some(command) => LiveEvent::Refused { command, error },
-            None => LiveEvent::Error(error),
-        })?;
+        out.emit(LiveEvent::refusal(command, error))?;
         if fatal {
             out.close(None);
         }

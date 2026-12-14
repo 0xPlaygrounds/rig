@@ -22,7 +22,7 @@
 
 use rig::message::AssistantContent;
 use rig::providers::gemini;
-use rig::transcription::TranscriptionRequestBuilder;
+use rig::transcription::TranscriptionRequest;
 use rig_test_support::cassette_models::GeminiModels;
 use serde_json::{Value, json};
 
@@ -135,8 +135,8 @@ async fn transcription_body(
     expected_words: Option<&'static str>,
 ) {
     let model = client.transcription(model_id);
-    let mut request = TranscriptionRequestBuilder::from_file(AUDIO_FIXTURE_PATH)
-        .expect("audio fixture should load");
+    let mut request =
+        TranscriptionRequest::from_file(AUDIO_FIXTURE_PATH).expect("audio fixture should load");
     if let Some(params) = params {
         request = request.additional_params(params);
     }
@@ -145,7 +145,7 @@ async fn transcription_body(
     }
 
     let response = model
-        .call(request.build())
+        .call(request)
         .await
         .expect("transcription should succeed");
     let (visible, thoughts) = split_parts(generate_content_document(&response.raw));

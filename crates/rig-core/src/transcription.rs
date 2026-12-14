@@ -3,10 +3,10 @@
 //! ```no_run
 //! use rig_core::DynModel;
 //! use rig_core::operation::Transcription;
-//! use rig_core::transcription::TranscriptionRequestBuilder;
+//! use rig_core::transcription::TranscriptionRequest;
 //!
 //! # async fn example(model: DynModel<Transcription>) -> Result<(), Box<dyn std::error::Error>> {
-//! let request = TranscriptionRequestBuilder::from_file("audio.wav")?.build();
+//! let request = TranscriptionRequest::from_file("audio.wav")?;
 //! let response = model.call(request).await?;
 //! # let _ = response;
 //! # Ok(())
@@ -102,7 +102,7 @@ pub fn infer_audio_mime(filename: &str) -> Option<&'static str> {
 ///
 /// Timings and speaker labels are filled only when the provider returned
 /// them, which usually takes a provider option passed through
-/// [`TranscriptionRequestBuilder::additional_params`], such as
+/// [`TranscriptionRequest::additional_params`], such as
 /// `{"response_format": "verbose_json", "timestamp_granularities": ["segment", "word"]}`
 /// on OpenAI-compatible endpoints.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,23 +230,17 @@ const DEFAULT_FILENAME: &str = "file";
 
 /// Builds a transcription request over the supplied audio. The audio is not
 /// validated for format or nonemptiness.
-pub struct TranscriptionRequestBuilder {
-    request: TranscriptionRequest,
-}
-
-impl TranscriptionRequestBuilder {
+impl TranscriptionRequest {
     /// A request over `data`, named `"file"` until [`Self::filename`] names it.
     pub fn new(data: Vec<u8>) -> Self {
         Self {
-            request: TranscriptionRequest {
-                data,
-                filename: DEFAULT_FILENAME.to_owned(),
-                content_type: None,
-                language: None,
-                prompt: None,
-                temperature: None,
-                additional_params: None,
-            },
+            data,
+            filename: DEFAULT_FILENAME.to_owned(),
+            content_type: None,
+            language: None,
+            prompt: None,
+            temperature: None,
+            additional_params: None,
         }
     }
 
@@ -262,7 +256,7 @@ impl TranscriptionRequestBuilder {
 
     /// Names the audio file; `None` restores the default name.
     pub fn filename(mut self, filename: impl Into<Option<String>>) -> Self {
-        self.request.filename = filename
+        self.filename = filename
             .into()
             .unwrap_or_else(|| DEFAULT_FILENAME.to_owned());
         self
@@ -271,39 +265,34 @@ impl TranscriptionRequestBuilder {
     /// Sets the audio container MIME type (for example `"audio/wav"` or
     /// `"audio/webm"`).
     pub fn content_type(mut self, content_type: impl Into<String>) -> Self {
-        self.request.content_type = Some(content_type.into());
+        self.content_type = Some(content_type.into());
         self
     }
 
     /// Sets the language hint (accepts a [`WhisperLanguage`] or ISO-639 code).
     pub fn language(mut self, language: impl Into<String>) -> Self {
-        self.request.language = Some(language.into());
+        self.language = Some(language.into());
         self
     }
 
     /// Sets the prompt sent with the audio.
     pub fn prompt(mut self, prompt: String) -> Self {
-        self.request.prompt = Some(prompt);
+        self.prompt = Some(prompt);
         self
     }
 
     /// Sets the sampling temperature.
     pub fn temperature(mut self, temperature: f64) -> Self {
-        self.request.temperature = Some(temperature);
+        self.temperature = Some(temperature);
         self
     }
 
     /// Merges provider-specific parameters over earlier ones, key by key for
     /// JSON objects; `None` clears existing parameters.
     pub fn additional_params(mut self, params: impl Into<Option<serde_json::Value>>) -> Self {
-        self.request.additional_params =
-            json_utils::merge_params(self.request.additional_params.take(), params.into());
+        self.additional_params =
+            json_utils::merge_params(self.additional_params.take(), params.into());
         self
-    }
-
-    /// Builds the transcription request.
-    pub fn build(self) -> TranscriptionRequest {
-        self.request
     }
 }
 

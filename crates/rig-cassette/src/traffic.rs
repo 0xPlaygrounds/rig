@@ -200,7 +200,7 @@ pub(crate) struct Exchange {
     pub(crate) request_body: RequestBody,
     pub(crate) status: Option<StatusCode>,
     pub(crate) response_headers: Option<HeaderMap>,
-    /// A unary reply's body.
+    /// A unary reply or a stream the ledger already joined.
     pub(crate) response_body: Option<Bytes>,
     /// A streamed reply's chunks, each with when it came.
     pub(crate) chunks: Option<Vec<(Duration, Bytes)>>,
@@ -304,86 +304,62 @@ struct Recording {
     ledger: Option<crate::http::ledger::ReplyLedger>,
 }
 
-/// What a request is when it is handed to the transport, kept until its
-/// future first runs: an exchange opens then, so a future that never runs,
-/// such as the losing branch of a `select!`, records nothing.
-struct Opening {
-    sink: Sink,
-    serving: Option<Serving>,
-    method: String,
-    uri: String,
-    headers: HeaderMap,
-    body: RequestBody,
-}
-
-impl Opening {
-    fn of(sink: &Sink, request: &Request<RequestBody>) -> Self {
-        Self {
-            sink: sink.clone(),
-            serving: request.extensions().get::<Serving>().cloned(),
-            method: request.method().to_string(),
-            uri: request.uri().to_string(),
-            headers: request.headers().clone(),
-            body: request.body().clone(),
-        }
-    }
-
-    /// The exchange, opened now.
-    fn begin(self) -> Recording {
-        #[cfg(feature = "http")]
-        if let Sink::Cassette(recorder) = &self.sink {
-            recorder.exchange_opened();
-        }
-        Recording {
-            started: Instant::now(),
-            exchange: Some(Box::new(Exchange {
-                number: self.sink.number(),
-                started_ms: rig_core::now_ms(),
-                serving: self.serving,
-                method: self.method,
-                uri: self.uri,
-                request_headers: self.headers,
-                request_body: self.body,
-                status: None,
-                response_headers: None,
-                response_body: None,
-                chunks: None,
-                headers_at: None,
-                first_byte_at: None,
-                last_byte_at: None,
-                ended_at: None,
-                error: None,
-                end: End::Stopped,
-            })),
-            sink: self.sink,
-            unary: Vec::new(),
-            #[cfg(feature = "http")]
-            ledger: None,
-        }
-    }
-}
-
 impl Recording {
-    fn update(&mut self, change: impl FnOnce(&mut Exchange, Duration)) {
-        let at = self.started.elapsed();
-        if let Some(exchange) = self.exchange.as_deref_mut() {
-            change(exchange, at);
+    /// Take the request as sent, but open the exchange only on the first
+    /// poll. A losing `select!` branch may never run.
+    fn opening(sink: &Sink, request: &Request<RequestBody>) -> impl FnOnce() -> Self + use<> {
+        let sink = sink.clone();
+        let serving = request.extensions().get::<Serving>().cloned();
+        let method = request.method().to_string();
+        let uri = request.uri().to_string();
+        let request_headers = request.headers().clone();
+        let request_body = request.body().clone();
+        move || {
+            #[cfg(feature = "http")]
+            if let Sink::Cassette(recorder) = &sink {
+                recorder.exchange_opened();
+            }
+            Recording {
+                started: Instant::now(),
+                exchange: Some(Box::new(Exchange {
+                    number: sink.number(),
+                    started_ms: rig_core::now_ms(),
+                    serving,
+                    method,
+                    uri,
+                    request_headers,
+                    request_body,
+                    status: None,
+                    response_headers: None,
+                    response_body: None,
+                    chunks: None,
+                    headers_at: None,
+                    first_byte_at: None,
+                    last_byte_at: None,
+                    ended_at: None,
+                    error: None,
+                    end: End::Stopped,
+                })),
+                sink,
+                unary: Vec::new(),
+                #[cfg(feature = "http")]
+                ledger: None,
+            }
         }
     }
 
     /// Records the reply's head. A streamed reply is kept chunk by chunk;
     /// any other body is kept whole.
     fn response<B>(&mut self, response: &Response<B>, streamed: bool) {
-        self.update(|exchange, at| {
-            exchange.status = Some(response.status());
-            exchange.response_headers = Some(response.headers().clone());
-            exchange.headers_at = Some(at);
-            if streamed {
-                exchange.chunks = Some(Vec::new());
-            }
-        });
+        let Some(exchange) = self.exchange.as_deref_mut() else {
+            return;
+        };
+        exchange.headers_at = Some(self.started.elapsed());
+        exchange.status = Some(response.status());
+        exchange.response_headers = Some(response.headers().clone());
+        exchange.chunks = streamed.then(Vec::new);
         #[cfg(feature = "http")]
-        if let (Sink::Cassette(recorder), Some(exchange)) = (&self.sink, &self.exchange) {
+        if let Sink::Cassette(recorder) = &self.sink {
             self.ledger = recorder.reply_ledger(exchange);
         }
     }
@@ -391,10 +367,9 @@ impl Recording {
     /// Records `error`, which ended the exchange before its body did.
     fn failed(&mut self, error: &http_client::Error) {
         self.unary = Vec::new();
-        self.update(|exchange, _| {
-            exchange.response_body = None;
+        if let Some(exchange) = &mut self.exchange {
             exchange.error = Some(error.to_string());
-        });
+        }
         self.end(End::Error);
     }
 
@@ -416,29 +391,23 @@ impl Recording {
         }
     }
 
-    /// Records that the body ended whole, and ends the exchange.
-    fn complete(&mut self) {
-        self.update(|exchange, at| {
-            if exchange.chunks.is_none() {
-                exchange.response_body.get_or_insert_with(Bytes::new);
-                exchange.last_byte_at = Some(at);
-            }
-        });
-        self.end(End::Complete);
-    }
-
     /// Hands the exchange on, once.
     fn end(&mut self, end: End) {
         let at = self.started.elapsed();
         if let Some(mut exchange) = self.exchange.take() {
-            if !self.unary.is_empty() {
+            let whole = exchange.chunks.is_none() && end == End::Complete;
+            if whole {
+                exchange.last_byte_at = Some(at);
+            }
+            if whole || !self.unary.is_empty() {
                 exchange.response_body = Some(std::mem::take(&mut self.unary).into());
             }
             exchange.ended_at = Some(at);
             exchange.end = end;
             #[cfg(feature = "http")]
             if let Some(ledger) = self.ledger.take() {
-                ledger.finish(&exchange.response_bytes().unwrap_or_default());
+                exchange.response_body = exchange.response_bytes();
+                ledger.finish(exchange.response_body.as_deref().unwrap_or_default());
             }
             self.sink.finished(exchange);
             #[cfg(feature = "http")]
@@ -480,11 +449,11 @@ impl HttpClientExt for Recorded {
     + WasmCompatSend
     + 'static {
         let req = uncompressed(req);
-        let opening = Opening::of(&self.sink, &req);
+        let opening = Recording::opening(&self.sink, &req);
         let streamed = streamed(&req);
         let sent = self.inner.send(req);
         async move {
-            let mut recording = opening.begin();
+            let mut recording = opening();
             match sent.await {
                 Ok(response) => {
                     recording.response(&response, streamed);
@@ -514,7 +483,7 @@ impl Stream for Tapped {
         match &polled {
             Poll::Ready(Some(Ok(chunk))) => this.recording.chunk(chunk),
             Poll::Ready(Some(Err(error))) => this.recording.failed(error),
-            Poll::Ready(None) => this.recording.complete(),
+            Poll::Ready(None) => this.recording.end(End::Complete),
             Poll::Pending => {}
         }
         polled

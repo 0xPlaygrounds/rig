@@ -497,11 +497,11 @@ impl AnthropicConfig {
 
     /// The configured `anthropic-beta` flags, then each of `extra` not
     /// among them.
-    fn betas_with(&self, extra: &[&str]) -> Vec<String> {
+    fn betas_with(&self, extra: impl IntoIterator<Item = &'static str>) -> Vec<String> {
         let mut betas = self.betas.clone();
         for extra in extra {
             if !betas.iter().any(|beta| beta == extra) {
-                betas.push((*extra).to_owned());
+                betas.push(extra.to_owned());
             }
         }
         betas
@@ -687,7 +687,7 @@ impl Messages {
         let fine_grained = !request.tools.is_empty()
             && self.tool_input_streaming == ToolInputStreaming::BetaHeader;
         let body = super::completion::body(self, &request, mode)?;
-        let betas: Vec<&str> = [
+        let betas = [
             body.get("thinking")
                 .and_then(|thinking| thinking.get("block_binding"))
                 .is_some_and(serde_json::Value::is_object)
@@ -695,12 +695,11 @@ impl Messages {
             fine_grained.then_some(super::completion::FINE_GRAINED_TOOL_STREAMING_BETA),
         ]
         .into_iter()
-        .flatten()
-        .collect();
+        .flatten();
         let request = envelope(Prepared {
             model,
             body,
-            betas: self.provider.betas_with(&betas),
+            betas: self.provider.betas_with(betas),
         })?;
         Ok(Encoded::new(
             request,
@@ -883,8 +882,6 @@ impl crate::completion::ReplayTarget for Messages {
         }
     }
 
-    /// A container item is request state, never content, and unsigned
-    /// thinking that is redacted or blank has nothing to send.
     /// Claude models whose thinking binds to the tools and system prompt it
     /// was made under.
     fn binds_context(&self, model: &str) -> bool {
@@ -902,10 +899,18 @@ impl crate::completion::ReplayTarget for Messages {
         super::completion::drops_unbound_thinking(self, model, thinking.as_ref())
     }
 
-    /// What the encoder sends for the block, so the two never disagree.
+    /// The encoder and cache points skip the container (request state)
+    /// and redacted or blank reasoning without a current provider item.
     fn sends_alone(&self, block: &crate::message::AssistantContent) -> bool {
-        let ids = crate::providers::internal::wire_ids::WireIds::default();
-        super::completion::assistant_part(block, self, &ids).is_some()
+        use crate::message::AssistantContent;
+        match block {
+            AssistantContent::Opaque(opaque) => opaque.kind() != Some("container"),
+            AssistantContent::Reasoning(reasoning) => {
+                (!reasoning.redacted && !reasoning.text.trim().is_empty())
+                    || block.native_item().is_some()
+            }
+            _ => true,
+        }
     }
 
     fn call_id_slot(&self) -> Option<&'static str> {

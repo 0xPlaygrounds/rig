@@ -70,7 +70,7 @@ use super::effects::{Effects, Handler, HandlerOutput};
 use super::fork::{Forking, make_forks};
 use super::inbox::{Inboxes, Incoming, accept, carry_on_accepted, message_kind, settle_unsent};
 use super::requests::RequestOf;
-use super::restore::{Interrupted, answer_interrupted, mark_started, stop_restored};
+use super::restore::{Interrupted, answer_interrupted, mark_call, stop_restored};
 use super::session_log::{Drain, SessionLog, save_now};
 use super::tasks::{Running, Wake, drain_or_drop, finish};
 use super::tools::{
@@ -1229,23 +1229,23 @@ fn apply_decisions(
         .collect();
     decided.sort_unstable();
     for (_, entity) in decided {
-        commands.queue(move |world: &mut World| apply_decision(world, entity));
+        commands.queue(move |world: &mut World| {
+            if let Ok(effect) = world.get_entity_mut(entity) {
+                apply_decision(effect);
+            }
+        });
     }
 }
 
-/// Applies `entity`'s decision as its [`Outcome`] at once, as Start
-/// would, unless it was answered, settled, or nobody decided it.
-pub(crate) fn apply_decision(world: &mut World, entity: Entity) {
-    let Ok(mut effect) = world.get_entity_mut(entity) else {
-        return;
-    };
-    if effect.contains::<Settled>() {
+/// Applies the effect's decision unless it was answered or settled meanwhile.
+pub(crate) fn apply_decision(mut effect: EntityWorldMut) {
+    if effect.contains::<Settled>() || effect.contains::<Outcome>() {
         return;
     }
     let decided = effect
         .get::<Decision>()
         .and_then(|decision| decision.0.clone());
-    let Some((outcome, by)) = decided.filter(|_| !effect.contains::<Outcome>()) else {
+    let Some((outcome, by)) = decided else {
         return;
     };
     if let Some(mut record) = effect.get_mut::<Effect>() {
@@ -1323,18 +1323,20 @@ fn start(
     let mut ready: Vec<_> = ready
         .iter_mut()
         .filter(|item| {
-            let turn = item.of.and_then(|of| turns.get(of.0).ok());
-            let stopping = turn
-                .and_then(|(_, _, _, ending)| ending)
-                .is_some_and(TurnOutcome::is_stopping);
+            if item.message || item.decision.is_decided() {
+                return false;
+            }
+            let Some((&TurnOf(agent), state, calls, ending)) =
+                item.of.and_then(|of| turns.get(of.0).ok())
+            else {
+                return true;
+            };
             let steered = item.tool.is_some()
-                && turn.is_some_and(|(&TurnOf(agent), state, calls, _)| {
-                    state.reply.is_some_and(|reply| {
-                        inboxes.user_steering(agent)
-                            && is_reply_call(item.entity, reply, calls, &replies)
-                    })
+                && state.reply.is_some_and(|reply| {
+                    inboxes.user_steering(agent)
+                        && is_reply_call(item.entity, reply, calls, &replies)
                 });
-            !item.message && !item.decision.is_decided() && !stopping && !steered
+            !steered && !ending.is_some_and(TurnOutcome::is_stopping)
         })
         .collect();
     ready.sort_unstable_by_key(|item| item.effect.id());
@@ -1344,17 +1346,18 @@ fn start(
     // effect starts: a restart could not tell that it may have run. An
     // effect of no reply has no place to mark, but it too waits for that
     // write.
-    let changing: Vec<_> = (ready.iter())
+    let mut changing = ready
+        .iter()
         .filter(|item| changes(item.tool.is_some(), item.footprint))
-        .collect();
+        .peekable();
     let mut unsaved = None;
-    if !changing.is_empty() {
+    if changing.peek().is_some() {
         let mut conversations = saving.p1();
         for item in changing {
             if let (Some(agent), Some(tool), Some(at)) = (item.agent, item.tool, item.in_reply)
                 && let Ok(mut conversation) = conversations.get_mut(agent.0)
             {
-                mark_started(&mut conversation, (&tool.call.id, at.at()));
+                mark_call(&mut conversation, (&tool.call.id, at.at()), None);
             }
         }
         if let Some(agent) = saving.p0().save() {

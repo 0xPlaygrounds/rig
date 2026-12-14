@@ -47,10 +47,10 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Members<T> {
     }
 }
 
-pub(super) fn decode_distribution<K: Ord>(
+pub(super) fn decode_distribution<K: Ord, const N: usize>(
     distribution: Option<&Distribution>,
     index: usize,
-    aliases: &[&str],
+    aliases: [&str; N],
     label: impl Fn(&str) -> Option<K>,
     value: impl Fn(&Value) -> Option<K>,
 ) -> Result<Option<BTreeMap<K, f64>>, ProviderError> {
@@ -73,21 +73,23 @@ pub(super) fn decode_distribution<K: Ord>(
         }
         Some(Distribution::Rows(rows)) => {
             for Members(fields) in rows {
-                let mut row = BTreeMap::new();
+                let mut keys = aliases.map(|name| (name, None));
+                let mut probability = None;
                 for (key, v) in fields {
-                    if (key == "probability" || aliases.contains(&key.as_str()))
-                        && row.insert(key.as_str(), v).is_some()
-                    {
+                    let slot = if key == "probability" {
+                        &mut probability
+                    } else if let Some((_, slot)) = keys.iter_mut().find(|(name, _)| key == *name) {
+                        slot
+                    } else {
+                        continue;
+                    };
+                    if slot.replace(v).is_some() {
                         return Err(error("duplicate_key"));
                     }
                 }
-                let key = aliases
-                    .iter()
-                    .find_map(|&alias| row.get(alias).copied())
-                    .ok_or_else(|| error("missing_field"))?;
-                let p = row
-                    .get("probability")
-                    .ok_or_else(|| error("missing_field"))?;
+                let missing = || error("missing_field");
+                let key = keys.into_iter().find_map(|(_, v)| v).ok_or_else(missing)?;
+                let p = probability.ok_or_else(missing)?;
                 insert(value(key), p)?;
             }
         }

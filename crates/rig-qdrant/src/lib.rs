@@ -17,12 +17,12 @@ use rig_core::{
     Embed,
     embeddings::Embedding,
     vector_store::{
-        InsertDocuments, VectorSearchIdResult, VectorSearchResult, VectorStoreError,
-        VectorStoreIndex, request::VectorSearchRequest,
+        InsertDocuments, ProjectedIndex, SearchProjection, VectorStoreError,
+        request::VectorSearchRequest,
     },
     wasm_compat::WasmCompatSend,
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
 use uuid::Uuid;
 
 /// Vector store backed by a Qdrant collection.
@@ -37,7 +37,8 @@ pub struct QdrantVectorStore {
 
 impl QdrantVectorStore {
     /// Creates a store over the collection named by `query_params`. Each search
-    /// clones `query_params` and overrides its query, limit, threshold, and filter.
+    /// respects a preset query, overriding the limit, threshold and filter.
+    /// ID searches also omit payloads.
     pub fn new(
         client: Qdrant,
         model: impl Into<rig_core::DynModel<rig_core::operation::Embedding>>,
@@ -52,46 +53,6 @@ impl QdrantVectorStore {
 
     pub fn client(&self) -> &Qdrant {
         &self.client
-    }
-
-    /// Embeds the query and narrows each component to `f32` for Qdrant.
-    async fn generate_query_vector(&self, query: &str) -> Result<Vec<f32>, VectorStoreError> {
-        let embedding = self.model.embed_text(query).await?;
-        Ok(embedding.vec.iter().map(|&x| x as f32).collect())
-    }
-
-    /// Runs the search and returns scored points. A query preset in
-    /// `query_params` takes precedence over embedding the request text.
-    async fn run_query(
-        &self,
-        req: &VectorSearchRequest<QdrantFilter>,
-    ) -> Result<Vec<qdrant_client::qdrant::ScoredPoint>, VectorStoreError> {
-        let query = match self.query_params.query {
-            Some(ref q) => q.clone(),
-            None => Query::new_nearest(self.generate_query_vector(req.query()).await?),
-        };
-
-        let filter = req
-            .filter()
-            .cloned()
-            .map(QdrantFilter::interpret)
-            .transpose()?
-            .flatten();
-
-        let params = QueryPoints {
-            query: Some(query),
-            limit: Some(req.samples()),
-            score_threshold: req.threshold().map(|x| x as f32),
-            filter,
-            ..self.query_params.clone()
-        };
-
-        Ok(self
-            .client
-            .query(params)
-            .await
-            .map_err(VectorStoreError::datastore)?
-            .result)
     }
 }
 
@@ -147,45 +108,51 @@ fn missing_point_id() -> VectorStoreError {
     VectorStoreError::MissingIdError("Qdrant search result carries no point id".to_string())
 }
 
-impl VectorStoreIndex for QdrantVectorStore {
+impl ProjectedIndex for QdrantVectorStore {
     type Filter = QdrantFilter;
 
     /// Returns the nearest points with their payloads as documents. Errors when a point
-    /// lacks an id or its payload does not deserialize into `T`.
-    async fn top_n<T: DeserializeOwned + WasmCompatSend>(
+    /// lacks an id or its payload does not deserialize into the requested type.
+    async fn search<P: SearchProjection>(
         &self,
         req: VectorSearchRequest<Self::Filter>,
-    ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        self.run_query(&req)
-            .await?
-            .into_iter()
-            .map(|item| {
-                let id = stringify_id(item.id.ok_or_else(missing_point_id)?)?;
-                let score = item.score as f64;
-                let payload =
-                    rig_core::json_utils::from_value(&serde_json::to_value(item.payload)?)?;
-                Ok(VectorSearchResult {
-                    score,
-                    id,
-                    document: payload,
-                })
-            })
-            .collect()
-    }
+    ) -> Result<Vec<P>, VectorStoreError> {
+        let query = match self.query_params.query {
+            Some(ref q) => q.clone(),
+            None => Query::new_nearest(req.embed_f32(&self.model).await?),
+        };
 
-    /// Like `top_n` but returns only scores and ids, without deserializing payloads.
-    async fn top_n_ids(
-        &self,
-        req: VectorSearchRequest<Self::Filter>,
-    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        self.run_query(&req)
-            .await?
+        let filter = req
+            .filter()
+            .cloned()
+            .map(QdrantFilter::interpret)
+            .transpose()?
+            .flatten();
+
+        let mut params = QueryPoints {
+            query: Some(query),
+            limit: Some(req.samples()),
+            score_threshold: req.threshold().map(|x| x as f32),
+            filter,
+            ..self.query_params.clone()
+        };
+
+        if !P::WITH_DOCUMENT {
+            params.with_payload = None;
+            params.with_vectors = None;
+        }
+        self.client
+            .query(params)
+            .await
+            .map_err(VectorStoreError::datastore)?
+            .result
             .into_iter()
             .map(|point| {
                 let id = stringify_id(point.id.ok_or_else(missing_point_id)?)?;
-                Ok(VectorSearchIdResult {
-                    score: point.score as f64,
-                    id,
+                P::project(point.score as f64, id, || {
+                    Ok(rig_core::json_utils::from_value(&serde_json::to_value(
+                        point.payload,
+                    )?)?)
                 })
             })
             .collect()

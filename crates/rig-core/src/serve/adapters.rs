@@ -34,7 +34,10 @@ use crate::{
     error::{ErrorKind, ErrorReport},
     operation::{Completion, Embedding, Rerank},
     providers::registry::ProviderId,
-    tool::{Tool, ToolEmbedding, ToolExecutionError},
+    tool::{
+        IntoToolOutput, Tool, ToolContext, ToolEmbedding, ToolExecutionError, ToolOutput,
+        ToolResult, contextual::parse_tool_args,
+    },
     vector_store::{VectorStoreError, VectorStoreIndex, request::DynamicSearchFilter},
     wasm_compat::{WasmCompatSend, WasmCompatSync},
     wire::Operation,
@@ -297,11 +300,11 @@ pub(crate) async fn call_tool<A, O>(
     kind: EffectKind,
     dispatch: Dispatch,
     bound: &str,
-    call: impl AsyncFnOnce(&mut crate::tool::ToolContext, A) -> Result<O, ToolExecutionError>,
+    call: impl AsyncFnOnce(&mut ToolContext, A) -> Result<O, ToolExecutionError>,
 ) -> Reply
 where
     A: serde::de::DeserializeOwned,
-    O: crate::tool::IntoToolOutput,
+    O: IntoToolOutput,
 {
     let args = match kind {
         EffectKind::ToolCall { name, .. } if bound != name => {
@@ -319,67 +322,51 @@ where
             return Reply::Outcome(Err(wrong_family(EffectFamily::Tool, &other)));
         }
     };
-    let result = run_tool(&args, &dispatch, call).await;
-    Reply::Outcome(Ok(Answered::ToolResult { result }))
-}
-
-/// The body of [`call_tool`] once the call is known to be the tool's: `args`
-/// parsed and handed to `call` in the dispatch's context, and what the tool
-/// published handed back.
-pub(crate) async fn run_tool<A, O>(
-    args: &str,
-    dispatch: &Dispatch,
-    call: impl AsyncFnOnce(&mut crate::tool::ToolContext, A) -> Result<O, ToolExecutionError>,
-) -> crate::tool::ToolResult
-where
-    A: serde::de::DeserializeOwned,
-    O: crate::tool::IntoToolOutput,
-{
     let mut context = dispatch
-        .scope::<crate::tool::ToolContext>()
+        .scope::<ToolContext>()
         .map(|inbound| inbound.for_dispatch())
         .unwrap_or_default()
         .with_scopes(dispatch.scopes());
-    let result = run_in(args, &mut context, call).await;
+    let result = run_in(&args, &mut context, call)
+        .await
+        .map_or_else(ToolResult::failed, ToolResult::success);
     if let Some(published) = dispatch.scope::<crate::tool::PublishedContext>() {
         published.publish(context);
     }
-    result
+    Reply::Outcome(Ok(Answered::ToolResult { result }))
 }
 
 /// A direct call of a tool, outside any dispatch: [`run_in`] over the
 /// caller's inbound values (as `for_dispatch`), with what the tool published
 /// handed back into `context` (as `accept_dispatch_result`).
 pub(crate) async fn run_direct<A, O>(
-    context: &mut crate::tool::ToolContext,
+    context: &mut ToolContext,
     args: serde_json::Value,
-    call: impl AsyncFnOnce(&mut crate::tool::ToolContext, A) -> Result<O, ToolExecutionError>,
-) -> Result<crate::tool::ToolOutput, ToolExecutionError>
+    call: impl AsyncFnOnce(&mut ToolContext, A) -> Result<O, ToolExecutionError>,
+) -> Result<ToolOutput, ToolExecutionError>
 where
     A: serde::de::DeserializeOwned,
-    O: crate::tool::IntoToolOutput,
+    O: IntoToolOutput,
 {
     let mut dispatched = context.for_dispatch();
     let result = run_in(&args.to_string(), &mut dispatched, call).await;
     context.accept_dispatch_result(dispatched);
-    result.into_result()
+    result
 }
 
 /// Every tool call's body: `args` parsed and handed to `call` in `context`,
 /// and its output converted.
 async fn run_in<A, O>(
     args: &str,
-    context: &mut crate::tool::ToolContext,
-    call: impl AsyncFnOnce(&mut crate::tool::ToolContext, A) -> Result<O, ToolExecutionError>,
-) -> crate::tool::ToolResult
+    context: &mut ToolContext,
+    call: impl AsyncFnOnce(&mut ToolContext, A) -> Result<O, ToolExecutionError>,
+) -> Result<ToolOutput, ToolExecutionError>
 where
     A: serde::de::DeserializeOwned,
-    O: crate::tool::IntoToolOutput,
+    O: IntoToolOutput,
 {
-    match crate::tool::contextual::parse_tool_args::<A>(args) {
-        Ok(args) => crate::tool::contextual::tool_result_from(call(context, args).await),
-        Err(error) => crate::tool::ToolResult::failed(error),
-    }
+    let args = parse_tool_args(args)?;
+    call(context, args).await?.into_tool_output()
 }
 
 /// A [`Tool`] as a handler, keyed by its name.
@@ -425,14 +412,8 @@ impl<T: Tool> ToolAdapter<T> {
 
     /// Runs the tool on JSON `args` with an empty [`ToolContext`], as
     /// [`Self::run_with`] does.
-    ///
-    /// [`ToolContext`]: crate::tool::ToolContext
-    pub async fn run(
-        &self,
-        args: serde_json::Value,
-    ) -> Result<crate::tool::ToolOutput, ToolExecutionError> {
-        self.run_with(&mut crate::tool::ToolContext::new(), args)
-            .await
+    pub async fn run(&self, args: serde_json::Value) -> Result<ToolOutput, ToolExecutionError> {
+        self.run_with(&mut ToolContext::new(), args).await
     }
 
     /// Runs the tool on JSON `args` as a dispatch of its call runs it:
@@ -481,9 +462,9 @@ impl<T: Tool> ToolAdapter<T> {
     /// ```
     pub async fn run_with(
         &self,
-        context: &mut crate::tool::ToolContext,
+        context: &mut ToolContext,
         args: serde_json::Value,
-    ) -> Result<crate::tool::ToolOutput, ToolExecutionError> {
+    ) -> Result<ToolOutput, ToolExecutionError> {
         run_direct(context, args, async |context, args| {
             self.call(context, args).await
         })
@@ -493,7 +474,7 @@ impl<T: Tool> ToolAdapter<T> {
     /// The tool's call with its error normalized, as every run makes it.
     async fn call(
         &self,
-        context: &mut crate::tool::ToolContext,
+        context: &mut ToolContext,
         args: T::Args,
     ) -> Result<T::Output, ToolExecutionError> {
         self.tool
@@ -527,7 +508,7 @@ where
     fn footprint(&self, kind: &EffectKind) -> Option<crate::tool::Touches> {
         match kind {
             EffectKind::ToolCall { name, args } if name == T::NAME => {
-                let args = crate::tool::contextual::parse_tool_args::<T::Args>(args).ok()?;
+                let args = parse_tool_args::<T::Args>(args).ok()?;
                 Some(self.tool.footprint(&args))
             }
             _ => None,

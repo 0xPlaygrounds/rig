@@ -295,6 +295,19 @@ impl Replies {
         newest.map(|reply| reply.number)
     }
 
+    /// For streams without reply ids, announce the reply on its first event.
+    pub(crate) fn current<W: LiveWire, E>(
+        &mut self,
+        out: &mut Tx<W, LiveEvent<E>>,
+    ) -> Result<u64, ProviderError> {
+        if let Some(reply) = self.open() {
+            return Ok(reply);
+        }
+        let reply = self.start()?;
+        out.emit(LiveEvent::ReplyStarted { reply })?;
+        Ok(reply)
+    }
+
     /// Place `data` in `reply`: in the part `part` names by its item and
     /// index, or in the newest part where it names none. `None`, and counted
     /// as held, unless the reply is open.
@@ -376,6 +389,20 @@ impl Replies {
             (end > heard || growing == Some(at)).then(|| (part.item.clone(), part.index, within))
         });
         Ok(Some(unheard.collect()))
+    }
+
+    /// A local-only cut retires calls once, without requesting wire truncation.
+    pub(crate) fn local_cut<W: LiveWire, E>(
+        &mut self,
+        reply: u64,
+        played: Duration,
+        out: &mut Tx<W, LiveEvent<E>>,
+    ) -> Result<(), super::Stop> {
+        if self.cut(reply, played)?.is_some() {
+            self.cut_calls(reply, out)?;
+            out.emit(LiveEvent::NotTruncated { reply })?;
+        }
+        Ok(())
     }
 
     /// The reply whose cut the provider confirms by cutting the part `item`
@@ -508,15 +535,13 @@ impl Replies {
         }))
     }
 
-    /// Maximum tool calls permitted within a single reply.
-    pub(crate) const fn max_calls_per_reply() -> usize {
-        CALLS
-    }
-
-    /// Remaining tool-call capacity on `reply` if it is currently open.
-    pub(crate) fn remaining_call_capacity(&self, reply: u64) -> Option<usize> {
-        let kept = self.kept.iter().find(|r| r.number == reply)?;
-        matches!(kept.stage, Stage::Open).then(|| CALLS.saturating_sub(kept.calls.len()))
+    /// Batch limit for an unnamed reply. Only an open, uncut reply can
+    /// admit a batch alongside existing calls.
+    pub(crate) fn remaining_call_capacity(&self) -> usize {
+        self.kept
+            .back()
+            .filter(|reply| matches!(reply.stage, Stage::Open))
+            .map_or(CALLS, |reply| CALLS.saturating_sub(reply.calls.len()))
     }
 
     /// A call id stays reserved while detached or in a kept reply.

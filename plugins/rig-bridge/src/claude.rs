@@ -14,7 +14,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
 
 use rig_harness::rig_core::ProviderResponseError;
 use rig_harness::rig_core::completion::{FinishReason, Usage};
@@ -26,8 +25,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::oneshot;
 
 use crate::harness::{
-    Event, Harness, Launch, LossyLines, Part, Running, ToolChannel, arm, effort_wire, failure,
-    note, provider_failure, refusal, spawn, sum_io,
+    Event, Harness, Launch, LossyLines, Part, Running, ToolChannel, blocks, effort_wire, failure,
+    normalized, note, provider_failure, refusal, spawn_driver,
 };
 
 #[cfg(test)]
@@ -68,17 +67,9 @@ impl Harness for Claude {
     }
 
     fn start(&self, launch: Launch<'_>) -> Result<Running, String> {
-        let Launch {
-            mut command,
-            dir,
-            resume,
-            system,
-            model,
-            effort,
-            mcp,
-            tools,
-        } = launch;
-        let (entry, calls) = mcp.open(Arc::clone(tools))?;
+        let mut command = launch.command;
+        let dir = launch.dir;
+        let (entry, calls) = launch.mcp.open(launch.tools.clone())?;
         let system_file = dir.join("system.md");
         let mcp_file = dir.join("mcp.json");
         let servers = json!({ "mcpServers": { SERVER: {
@@ -86,7 +77,7 @@ impl Harness for Claude {
             "url": entry.url(),
             "headers": { "Authorization": format!("Bearer {}", entry.token()) },
         } } });
-        std::fs::write(&system_file, system)
+        std::fs::write(&system_file, launch.system)
             .and_then(|()| std::fs::write(&mcp_file, servers.to_string()))
             .map_err(|why| format!("could not write the session's files: {why}"))?;
         let settings = json!({
@@ -101,7 +92,7 @@ impl Harness for Claude {
             .args(["--input-format", "stream-json"])
             .args(["--output-format", "stream-json"])
             .arg("--include-partial-messages")
-            .args(["--model", model])
+            .args(["--model", launch.model])
             .arg("--system-prompt-file")
             .arg(&system_file)
             .args(["--tools", ""])
@@ -121,22 +112,21 @@ impl Harness for Claude {
             .env("CLAUDE_CODE_AUTO_CONNECT_IDE", "0")
             .env("MCP_TOOL_TIMEOUT", TOOL_TIMEOUT_MS)
             .env("MAX_MCP_OUTPUT_TOKENS", "1000000");
-        if let Some(effort) = effort {
+        if let Some(effort) = launch.effort {
             command.args(["--effort", effort_wire(effort, true)]);
         }
-        match resume {
+        match launch.resume {
             Some(session) => command.args(["--resume", session]),
             None => command.args(["--session-id", &uuid::Uuid::new_v4().to_string()]),
         };
         for name in INHERITED {
             command.env_remove(name);
         }
-        let (process, pipes) = spawn(command)?;
-        let (running, mut ends) = arm(process, pipes.stderr, ToolChannel::mcp(entry, calls, true));
-        tokio::spawn(async move {
-            let mut stdin = pipes.stdin;
+        let tools = ToolChannel::mcp(entry, calls, true);
+        spawn_driver(None, command, tools, |mut ends| async move {
+            let mut stdin = ends.stdin;
             let mut reader = Reader::default();
-            let mut lines = LossyLines::new(pipes.stdout);
+            let mut lines = LossyLines::new(ends.stdout);
             // The number of the prompt last written, whether the program is
             // answering it, and the number of the last prompt stopped.
             let (mut turn, mut answering, mut stopped_to) = (0u64, false, 0u64);
@@ -152,11 +142,11 @@ impl Harness for Claude {
             };
             loop {
                 // A prompt is taken before a stop, which may be the one for it.
-                tokio::select! {
+                let line = tokio::select! {
                     biased;
                     prompt = ends.prompted.recv() => {
                         let Some(prompt) = prompt else {
-                            return;
+                            return Ok(());
                         };
                         turn += 1;
                         answering = true;
@@ -169,9 +159,7 @@ impl Harness for Claude {
                         if turn <= stopped_to {
                             line.push_str(&interrupts(&mut reader));
                         }
-                        if stdin.write_all(line.as_bytes()).await.is_err() {
-                            break;
-                        }
+                        line
                     }
                     Some(steer) = ends.steered.recv() => {
                         // A program that does not say when it holds a line
@@ -185,9 +173,7 @@ impl Harness for Claude {
                         let mut line = user_message(&steer.parts, &id, true).to_string();
                         line.push('\n');
                         reader.offered.insert(id, steer.taken);
-                        if stdin.write_all(line.as_bytes()).await.is_err() {
-                            break;
-                        }
+                        line
                     }
                     Some(stop) = ends.stopped.recv() => {
                         stopped_to = stopped_to.max(stop);
@@ -205,29 +191,27 @@ impl Harness for Claude {
                             let _ = ends.events.send(Event::Done(Err(unread)));
                             continue;
                         }
-                        let line = interrupts(&mut reader);
-                        if stdin.write_all(line.as_bytes()).await.is_err() {
-                            break;
-                        }
+                        interrupts(&mut reader)
                     }
                     line = lines.next_line() => match line {
                         Some(line) => {
                             for event in reader.read(&line) {
                                 answering &= !matches!(event, Event::Done(_) | Event::Stopped);
                                 if ends.events.send(event).is_err() {
-                                    return;
+                                    return Ok(());
                                 }
                             }
+                            continue;
                         }
                         None => break,
                     }
+                };
+                if stdin.write_all(line.as_bytes()).await.is_err() {
+                    break;
                 }
             }
-            // The program is gone: a prompt it left open failed.
-            let why = ends.stderr.explain("claude exited").await;
-            let _ = ends.events.send(Event::Done(Err(failure(why))));
-        });
-        Ok(running)
+            Err(failure("claude exited"))
+        })
     }
 }
 
@@ -235,16 +219,12 @@ impl Harness for Claude {
 /// progress waits for the tool calls in flight and is read with their
 /// results.
 fn user_message(prompt: &[Part], id: &str, steers: bool) -> Value {
-    let content: Vec<Value> = prompt
-        .iter()
-        .map(|part| match part {
-            Part::Text(text) => json!({ "type": "text", "text": text }),
-            Part::Image { media_type, data } => json!({
-                "type": "image",
-                "source": { "type": "base64", "media_type": media_type, "data": data },
-            }),
+    let content = blocks(prompt, |mime, data| {
+        json!({
+            "type": "image",
+            "source": { "type": "base64", "media_type": mime, "data": data },
         })
-        .collect();
+    });
     let mut line = json!({
         "type": "user",
         "message": { "role": "user", "content": content },
@@ -402,40 +382,22 @@ struct Details {
 }
 
 impl Counted {
-    /// These counters, with `earlier`'s where these say nothing.
-    fn over(self, earlier: Self) -> Self {
-        Self {
-            input_tokens: self.input_tokens.or(earlier.input_tokens),
-            output_tokens: self.output_tokens.or(earlier.output_tokens),
-            cache_read_input_tokens: self
-                .cache_read_input_tokens
-                .or(earlier.cache_read_input_tokens),
-            cache_creation_input_tokens: self
-                .cache_creation_input_tokens
-                .or(earlier.cache_creation_input_tokens),
-            output_tokens_details: Details {
-                thinking_tokens: self
-                    .output_tokens_details
-                    .thinking_tokens
-                    .or(earlier.output_tokens_details.thinking_tokens),
-            },
-        }
-    }
-
-    /// Anthropic counts cached input apart from `input_tokens`; Rig's
-    /// input counter holds all three.
-    fn usage(self) -> Usage {
+    /// Merge partial reports before including cached input in the total.
+    fn usage(self, earlier: Self) -> Usage {
         let mut usage = Usage::new();
-        let read = self.cache_read_input_tokens;
-        let written = self.cache_creation_input_tokens;
-        let cached = read.unwrap_or(0).saturating_add(written.unwrap_or(0));
-        usage.input_tokens = self.input_tokens.map(|fresh| fresh.saturating_add(cached));
-        usage.output_tokens = self.output_tokens;
-        usage.cached_input_tokens = read;
-        usage.cache_creation_input_tokens = written;
-        usage.reasoning_tokens = self.output_tokens_details.thinking_tokens;
-        usage.total_tokens = sum_io(usage.input_tokens, usage.output_tokens);
-        usage
+        usage.input_tokens = self.input_tokens.or(earlier.input_tokens);
+        usage.output_tokens = self.output_tokens.or(earlier.output_tokens);
+        usage.cached_input_tokens = self
+            .cache_read_input_tokens
+            .or(earlier.cache_read_input_tokens);
+        usage.cache_creation_input_tokens = self
+            .cache_creation_input_tokens
+            .or(earlier.cache_creation_input_tokens);
+        usage.reasoning_tokens = self
+            .output_tokens_details
+            .thinking_tokens
+            .or(earlier.output_tokens_details.thinking_tokens);
+        normalized(usage, true)
     }
 }
 
@@ -512,7 +474,7 @@ impl Reader {
                     _ => Vec::new(),
                 },
                 Stream::MessageDelta { usage } => {
-                    vec![Event::Usage(usage.over(self.input).usage())]
+                    vec![Event::Usage(usage.usage(self.input))]
                 }
                 Stream::Other => Vec::new(),
             },
@@ -532,7 +494,7 @@ impl Reader {
                         _ => None,
                     })
                     .collect();
-                events.push(Event::Usage(message.usage.usage()));
+                events.push(Event::Usage(message.usage.usage(Counted::default())));
                 events
             }
             Line::Assistant { .. } | Line::Other => Vec::new(),

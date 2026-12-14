@@ -61,12 +61,12 @@ pub struct SystemTimings(Arc<Mutex<Timings>>);
 #[derive(Default)]
 struct Timings {
     /// The runs of this frame so far, in order.
-    frame: Vec<(String, Option<String>, Duration)>,
+    frame: Vec<(Arc<String>, Option<Arc<str>>, Duration)>,
     /// The runs of the last whole frame, in order.
-    last: Vec<(String, Option<String>, Duration)>,
+    last: Vec<(Arc<String>, Option<Arc<str>>, Duration)>,
     /// The labels of the schedules running now, the innermost last: they
     /// run one at a time, nested only inside exclusive systems.
-    schedules: Vec<String>,
+    schedules: Vec<Arc<str>>,
 }
 
 impl SystemTimings {
@@ -76,15 +76,15 @@ impl SystemTimings {
 
     /// Ends the frame: its runs become the last whole frame's.
     fn next_frame(&self) {
-        let mut timings = self.lock();
-        let frame = mem::take(&mut timings.frame);
-        timings.last = frame;
+        let timings = &mut *self.lock();
+        mem::swap(&mut timings.last, &mut timings.frame);
+        timings.frame.clear();
     }
 
-    fn record(&self, system: &str, took: Duration) {
+    fn record(&self, system: &Arc<String>, took: Duration) {
         let mut timings = self.lock();
         let schedule = timings.schedules.last().cloned();
-        timings.frame.push((system.to_owned(), schedule, took));
+        timings.frame.push((system.clone(), schedule, took));
     }
 }
 
@@ -119,34 +119,26 @@ pub struct SystemRun {
 impl PluginTimings<'_, '_> {
     /// Each system run of the last whole frame, in order.
     pub fn last_frame(&self) -> Vec<SystemRun> {
-        let plugin = self.plugin_of();
-        let last = self.timings.lock().last.clone();
-        let runs = last.into_iter().map(|(system, schedule, took)| SystemRun {
-            plugin: plugin(&system, &schedule),
-            system,
-            schedule,
-            took,
-        });
-        runs.collect()
-    }
-
-    /// The plugin a run of a system in a schedule is charged to.
-    fn plugin_of(&self) -> impl Fn(&str, &Option<String>) -> Option<Entity> + '_ {
-        let mut observers = HashMap::<String, Option<Entity>>::new();
+        let mut observers = HashMap::new();
         for (observer, &ProvidedBy(plugin)) in &self.observers {
-            let by = observers.entry(observer.system_name().to_string());
-            let by = by.or_insert(Some(plugin));
-            if *by != Some(plugin) {
-                *by = None;
-            }
+            crate::load::record_owner(&mut observers, observer.system_name().to_string(), plugin);
         }
-        move |system, schedule| {
-            let added = schedule.as_ref().and_then(|schedule| {
-                let systems = self.systems.as_ref()?;
-                systems.plugin(system, schedule)
-            });
-            added.or_else(|| observers.get(system).copied().flatten())
-        }
+        let timings = self.timings.lock();
+        timings
+            .last
+            .iter()
+            .map(|(system, schedule, took)| {
+                let added = schedule
+                    .as_ref()
+                    .and_then(|label| self.systems.as_ref()?.plugin(system, label));
+                SystemRun {
+                    plugin: added.or_else(|| observers.get(system.as_str()).copied().flatten()),
+                    system: system.as_str().to_owned(),
+                    schedule: schedule.as_deref().map(str::to_owned),
+                    took: *took,
+                }
+            })
+            .collect()
     }
 }
 
@@ -154,14 +146,12 @@ impl PluginTimings<'_, '_> {
 /// it into its [`SystemTimings`].
 pub(crate) struct TimeSystems(pub(crate) SystemTimings);
 
-/// A system span's name, and when it was entered while it runs.
-struct Running {
-    system: String,
-    since: Option<Instant>,
+/// Bevy re-enters the same spans. Share their names until a reader
+/// asks for the last frame's owned runs.
+enum Timed {
+    System(Arc<String>, Option<Instant>),
+    Schedule(Arc<str>),
 }
-
-/// A schedule span's label.
-struct Scheduled(String);
 
 /// Reads the `name` field of a system or schedule span.
 #[derive(Default)]
@@ -192,40 +182,34 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for TimeSystems {
         let Some(span) = context.span(id) else {
             return;
         };
-        let mut extensions = span.extensions_mut();
-        if kind == SYSTEM {
-            extensions.insert(Running {
-                system: name.0,
-                since: None,
-            });
+        span.extensions_mut().insert(if kind == SYSTEM {
+            Timed::System(Arc::new(name.0), None)
         } else {
-            extensions.insert(Scheduled(name.0));
-        }
+            Timed::Schedule(name.0.into())
+        });
     }
 
     fn on_enter(&self, id: &Id, context: Context<'_, S>) {
-        let Some(span) = context.span(id) else {
-            return;
-        };
-        let mut extensions = span.extensions_mut();
-        if let Some(running) = extensions.get_mut::<Running>() {
-            running.since = Some(Instant::now());
-        } else if let Some(Scheduled(label)) = extensions.get_mut::<Scheduled>() {
-            self.0.lock().schedules.push(label.clone());
+        let Some(span) = context.span(id) else { return };
+        match span.extensions_mut().get_mut::<Timed>() {
+            Some(Timed::System(_, since)) => *since = Some(Instant::now()),
+            Some(Timed::Schedule(label)) => self.0.lock().schedules.push(label.clone()),
+            None => {}
         }
     }
 
     fn on_exit(&self, id: &Id, context: Context<'_, S>) {
-        let Some(span) = context.span(id) else {
-            return;
-        };
-        let mut extensions = span.extensions_mut();
-        if let Some(running) = extensions.get_mut::<Running>()
-            && let Some(since) = running.since.take()
-        {
-            self.0.record(&running.system, since.elapsed());
-        } else if extensions.get_mut::<Scheduled>().is_some() {
-            self.0.lock().schedules.pop();
+        let Some(span) = context.span(id) else { return };
+        match span.extensions_mut().get_mut::<Timed>() {
+            Some(Timed::System(system, since)) => {
+                if let Some(start) = since.take() {
+                    self.0.record(system, start.elapsed());
+                }
+            }
+            Some(Timed::Schedule(_)) => {
+                self.0.lock().schedules.pop();
+            }
+            None => {}
         }
     }
 }

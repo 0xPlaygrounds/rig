@@ -3,7 +3,7 @@
 use rig::providers::hyperbolic;
 
 use crate::support::{AUDIO_TEXT, assert_nonempty_bytes};
-use rig::audio_generation::AudioGenerationRequestBuilder;
+use rig::audio_generation::AudioGenerationRequest;
 
 #[tokio::test]
 #[ignore = "requires HYPERBOLIC_API_KEY"]
@@ -12,7 +12,7 @@ async fn audio_generation_smoke() {
     let model = provider.audio_generation("EN");
 
     let response = model
-        .call(AudioGenerationRequestBuilder::new(AUDIO_TEXT, "EN-US").build())
+        .call(AudioGenerationRequest::new(AUDIO_TEXT, "EN-US"))
         .await
         .expect("audio generation should succeed");
 

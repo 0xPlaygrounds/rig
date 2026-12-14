@@ -11,7 +11,7 @@ use serde_json::Value;
 use crate::blobs::{put_blob, read_blob, store_change};
 use crate::fork::ForkPoint;
 use crate::format::{Header, LogLines, Meta, Out, SESSION, write};
-use crate::session::{Fold, Folded, ends, fold_lines, log_lines, read_all, retired, session_of};
+use crate::session::{Fold, Folded, ends, log_lines, read_all, retired, session_of};
 use crate::store::now;
 use crate::{LogWriteError, Repair, SavedAgent, Session, SessionError, Stamp, Store};
 use rig_core::now_ms;
@@ -350,7 +350,7 @@ impl Book {
     }
 
     /// Starts the log `to` in `store` as a copy of the log `from` up to a
-    /// turn boundary at or before `through` ([`turn_cut`]), with a header
+    /// turn boundary selected by `point`, with a header
     /// of its own and a fresh lineage, and goes on after it; the copy as
     /// read. A fork of an empty source writes its header if not yet stored.
     fn fork(
@@ -403,8 +403,9 @@ impl Book {
         .map_err(io::Error::from)?;
         bytes.extend_from_slice(selected.records);
         let read = |blob: &str| read_blob(store, blob);
-        let copy = LogLines::parse(bytes);
-        let folded = fold_lines(to, &copy, Fold::WHOLE, &read)?
+        let mut copy = LogLines::split(bytes);
+        let folded = Fold::Whole
+            .lines(to, &mut copy, Some(&read))?
             .ok_or_else(|| io::Error::other("empty copy"))?;
         let values = state(
             lineage,
@@ -427,8 +428,9 @@ impl Book {
             write(&mut bytes, stamp, None, Out::Meta(&meta)).map_err(io::Error::from)?;
             next_n += 1;
         }
-        let copy = LogLines::parse(bytes);
-        let folded = fold_lines(to, &copy, Fold::WHOLE, &read)?
+        let mut copy = LogLines::split(bytes);
+        let folded = Fold::Whole
+            .lines(to, &mut copy, Some(&read))?
             .ok_or_else(|| io::Error::other("empty copy"))?;
         refused(to, store.replace_log(to, 0, copy.prefix(u64::MAX)))?;
         self.next_n = next_n;
@@ -529,7 +531,7 @@ impl Writer {
     ///
     /// As [`Session::read`], or when setting a torn tail aside fails.
     pub fn open(store: Arc<dyn Store>) -> Result<(Self, Session), SessionError> {
-        let (mut folded, mut repairs) = read_all(&*store, Fold::WHOLE, None)?;
+        let (mut folded, mut repairs) = read_all(&*store, Fold::Whole, None)?;
         for repair in &mut repairs {
             set_aside_tail(&*store, repair)?;
         }

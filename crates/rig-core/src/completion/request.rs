@@ -45,23 +45,17 @@ pub struct Document {
 
 impl std::fmt::Display for Document {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            concat!("<file id: {}>\n", "{}\n", "</file>\n"),
-            self.id,
-            if self.additional_props.is_empty() {
-                self.text.clone()
-            } else {
-                let mut sorted_props = self.additional_props.iter().collect::<Vec<_>>();
-                sorted_props.sort_by(|a, b| a.0.cmp(b.0));
-                let metadata = sorted_props
-                    .iter()
-                    .map(|(k, v)| format!("{k}: {v:?}"))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                format!("<metadata {} />\n{}", metadata, self.text)
+        writeln!(f, "<file id: {}>", self.id)?;
+        if !self.additional_props.is_empty() {
+            let mut props: Vec<_> = self.additional_props.iter().collect();
+            props.sort_unstable_by_key(|(key, _)| *key);
+            f.write_str("<metadata")?;
+            for (key, value) in props {
+                write!(f, " {key}: {value:?}")?;
             }
-        )
+            f.write_str(" />\n")?;
+        }
+        writeln!(f, "{}\n</file>", self.text)
     }
 }
 
@@ -1471,10 +1465,10 @@ impl IntoOutputSchema for Option<schemars::Schema> {
 const OUTPUT_SCHEMA_ENVELOPE: &str = "$rig_output_schema";
 
 #[derive(Serialize, Deserialize)]
-struct OutputSchemaEnvelope {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
-    schema: schemars::Schema,
+struct OutputSchemaEnvelope<N, S> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<N>,
+    schema: S,
     #[serde(default = "default_sanitize_true")]
     sanitize: bool,
 }
@@ -1502,8 +1496,8 @@ impl Serialize for OutputSchema {
         map.serialize_entry(
             OUTPUT_SCHEMA_ENVELOPE,
             &OutputSchemaEnvelope {
-                name: self.name.clone(),
-                schema: self.schema.clone(),
+                name: self.name.as_deref(),
+                schema: &self.schema,
                 sanitize: self.sanitize,
             },
         )?;
@@ -1516,13 +1510,13 @@ impl<'de> Deserialize<'de> for OutputSchema {
     where
         D: serde::Deserializer<'de>,
     {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        if let serde_json::Value::Object(ref map) = value
+        let mut value = serde_json::Value::deserialize(deserializer)?;
+        if let serde_json::Value::Object(map) = &mut value
             && map.len() == 1
-            && let Some(inner) = map.get(OUTPUT_SCHEMA_ENVELOPE)
+            && let Some(inner) = remove_preserving_order(map, OUTPUT_SCHEMA_ENVELOPE)
         {
-            let env: OutputSchemaEnvelope =
-                serde_json::from_value(inner.clone()).map_err(serde::de::Error::custom)?;
+            let env: OutputSchemaEnvelope<String, schemars::Schema> =
+                serde_json::from_value(inner).map_err(serde::de::Error::custom)?;
             return Ok(Self {
                 name: env.name,
                 schema: env.schema,

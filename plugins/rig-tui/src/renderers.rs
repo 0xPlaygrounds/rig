@@ -1,6 +1,6 @@
 //! Looks: how the transcript draws calls, notes, content, asides and text.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ops::Range;
@@ -842,15 +842,13 @@ pub(crate) fn add(app: &mut App) {
 /// changed are laid out again.
 #[derive(Default)]
 pub(crate) struct Renderers {
-    pub(crate) batch: RefCell<RenderBatch>,
+    batch: RefCell<RenderBatch>,
     pub(crate) pass: Pass,
     /// The messages to lay out again in [`Pass::Finish`].
     pub(crate) messages: HashSet<usize>,
     /// Outputs of items outside any message, kept between frames.
     pub(crate) cached: HashMap<RenderKey, RenderRequest>,
-    /// Where each request of this batch was made.
-    made: RefCell<HashMap<RenderKey, Place>>,
-    place: Cell<Place>,
+    collected: RefCell<HashMap<RenderKey, Collected>>,
 }
 
 /// Which traversal of a layout runs.
@@ -864,20 +862,12 @@ pub(crate) enum Pass {
     Finish,
 }
 
-/// Where the traversal is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Place {
-    /// Block `block` of message `index`, whose rows the transcript caches.
-    Message { index: usize, block: usize },
-    /// Outside any message: asides, the reply streaming in, and the call at
-    /// this position among those it streams.
-    Outside(usize),
-}
-
-impl Default for Place {
-    fn default() -> Self {
-        Self::Outside(0)
-    }
+/// Where a request was drawn and what the first pass displayed. A cache
+/// hit outside messages has no defaults to compare against.
+#[derive(Default)]
+struct Collected {
+    message: Option<usize>,
+    defaults: Option<Vec<LookLine>>,
 }
 
 impl Renderers {
@@ -900,36 +890,22 @@ impl Renderers {
         }
     }
 
-    pub(crate) fn at(&self, place: Place) {
-        self.place.set(place);
-    }
-
-    /// The message and block of the item drawn now, inside a message.
-    fn in_message(&self) -> Option<(usize, usize)> {
-        match self.place.get() {
-            Place::Message { index, block } => Some((index, block)),
-            Place::Outside(_) => None,
-        }
-    }
-
     /// Runs [`TranscriptRender`] over the collected requests and switches to
     /// [`Pass::Finish`]. Returns whether a system changed any output, so the
     /// layout must run again; otherwise the collected layout stands.
     pub(crate) fn run(&mut self, world: &mut World) -> bool {
-        let made = self.made.get_mut();
-        self.cached
-            .retain(|key, _| matches!(made.get(key), Some(Place::Outside(_))));
+        let collected = std::mem::take(self.collected.get_mut());
+        self.cached.retain(|key, _| {
+            collected
+                .get(key)
+                .is_some_and(|item| item.message.is_none())
+        });
         self.messages.clear();
         self.pass = Pass::Finish;
         let batch = std::mem::take(self.batch.get_mut());
         if batch.requests.is_empty() {
             return false;
         }
-        let defaults: HashMap<RenderKey, RenderOutput> = batch
-            .requests
-            .iter()
-            .map(|(key, request)| (key.clone(), request.output.clone()))
-            .collect();
         let previous = world.remove_resource::<RenderBatch>();
         world.insert_resource(batch);
         world.try_run_schedule(TranscriptRender).ok();
@@ -937,16 +913,17 @@ impl Renderers {
         if let Some(previous) = previous {
             world.insert_resource(previous);
         }
-        let made = self.made.get_mut();
         let mut changed = false;
         for (key, request) in &batch.requests {
-            let place = made.get(key).copied().unwrap_or_default();
-            if matches!(place, Place::Outside(_)) {
+            let item = collected.get(key);
+            let message = item.and_then(|item| item.message);
+            if message.is_none() {
                 self.cached.insert(key.clone(), request.clone());
             }
-            if defaults.get(key) != Some(&request.output) {
+            let defaults = item.and_then(|item| item.defaults.as_ref());
+            if defaults != Some(&request.output.lines) || !request.output.decorations.is_empty() {
                 changed = true;
-                if let Place::Message { index, .. } = place {
+                if let Some(index) = message {
                     self.messages.insert(index);
                 }
             }
@@ -955,101 +932,87 @@ impl Renderers {
         changed
     }
 
-    /// The lines of the item `key` and its decorations. Only the collect
-    /// pass builds its `input`, the finish pass draws the batch's output.
-    fn output(
+    /// Draw the block at `key`. Asides use `aside` because only their
+    /// placement, not their identity, depends on the surrounding message.
+    pub(crate) fn block(
         &self,
         key: RenderKey,
         input: impl FnOnce() -> RenderInput,
     ) -> (Vec<LookLine>, Vec<(String, Range<usize>)>) {
-        match self.pass {
-            Pass::Collect => {
-                let input = input();
-                let lines = input.default_lines();
-                let place = self.place.get();
-                if matches!(place, Place::Outside(_))
-                    && let Some(previous) = self
-                        .cached
-                        .get(&key)
-                        .filter(|previous| previous.input == input)
-                {
-                    self.made.borrow_mut().insert(key, place);
-                    return previous.output.drawn();
-                }
-                self.made.borrow_mut().insert(key.clone(), place);
-                let output = RenderOutput {
-                    lines: lines.clone(),
-                    decorations: Vec::new(),
-                };
-                let request = RenderRequest { input, output };
-                self.batch.borrow_mut().requests.insert(key, request);
-                (lines, Vec::new())
+        let message = match key {
+            RenderKey::Content(at, _) | RenderKey::Entry(at, _) | RenderKey::Tool(at, _) => {
+                Some(at)
             }
-            Pass::Finish => {
-                let drawn = {
-                    let batch = self.batch.borrow();
-                    let request = batch.requests.get(&key).or_else(|| self.cached.get(&key));
-                    request.map(|request| request.output.drawn())
-                };
-                drawn.unwrap_or_else(|| (input().default_lines(), Vec::new()))
-            }
-        }
+            RenderKey::Streaming(_) | RenderKey::Aside(_) => None,
+        };
+        self.output(message, key, input)
     }
 
-    /// The lines of the call `call` builds and its decorations.
-    pub(crate) fn call_decorated(
+    /// The lines of the item `key` and its decorations. Only the collect
+    /// pass builds its `input`, the finish pass draws the batch's output.
+    fn output(
         &self,
-        call: impl FnOnce() -> ToolRender,
+        message: Option<usize>,
+        key: RenderKey,
+        input: impl FnOnce() -> RenderInput,
     ) -> (Vec<LookLine>, Vec<(String, Range<usize>)>) {
-        let key = match self.place.get() {
-            Place::Message { index, block } => RenderKey::Tool(index, block),
-            Place::Outside(at) => RenderKey::Streaming(at),
-        };
-        self.output(key, || RenderInput::Tool(call()))
-    }
-
-    /// The lines of the delivered text `entry` builds; only messages hold
-    /// one.
-    pub(crate) fn entry(&self, entry: impl FnOnce() -> EntryRender) -> Vec<LookLine> {
-        match self.in_message() {
-            Some((index, block)) => self.entry_at(RenderKey::Entry(index, block), entry),
-            None => RenderInput::Entry(entry()).default_lines(),
+        if self.pass == Pass::Finish {
+            let batch = self.batch.borrow();
+            let request = batch.requests.get(&key).or_else(|| self.cached.get(&key));
+            return request.map_or_else(
+                || (input().default_lines(), Vec::new()),
+                |r| r.output.drawn(),
+            );
         }
-    }
-
-    fn entry_at(&self, key: RenderKey, entry: impl FnOnce() -> EntryRender) -> Vec<LookLine> {
-        self.output(key, || RenderInput::Entry(entry())).0
-    }
-
-    /// A content block's lines; only messages hold one.
-    pub(crate) fn content(&self, content: ContentRender) -> Vec<LookLine> {
-        let Some((index, _)) = self.in_message() else {
-            return RenderInput::Content(content).default_lines();
+        let input = input();
+        let mut collected = self.collected.borrow_mut();
+        if message.is_none()
+            && let Some(previous) = self.cached.get(&key).filter(|r| r.input == input)
+        {
+            collected.insert(key, Collected::default());
+            return previous.output.drawn();
+        }
+        let lines = input.default_lines();
+        collected.insert(
+            key.clone(),
+            Collected {
+                message,
+                defaults: Some(lines.clone()),
+            },
+        );
+        let output = RenderOutput {
+            lines: lines.clone(),
+            decorations: Vec::new(),
         };
-        let key = RenderKey::Content(index, content.index);
-        self.output(key, || RenderInput::Content(content)).0
+        self.batch
+            .borrow_mut()
+            .requests
+            .insert(key, RenderRequest { input, output });
+        (lines, Vec::new())
     }
 
     /// The lines of the aside `id` in `theme`'s colors: a note's as an entry's.
-    pub(crate) fn aside(&self, id: AsideId, aside: &Aside, theme: Theme) -> Vec<LookLine> {
-        let key = RenderKey::Aside(id);
-        if let Some(note) = Note::of(aside) {
-            let entry = EntryRender {
+    pub(crate) fn aside(
+        &self,
+        message: Option<usize>,
+        id: AsideId,
+        aside: &Aside,
+        theme: Theme,
+    ) -> Vec<LookLine> {
+        self.output(message, RenderKey::Aside(id), || match Note::of(aside) {
+            Some(note) => RenderInput::Entry(EntryRender {
                 id: None,
                 plugin: plugin_name(&aside.author).to_owned(),
                 title: note.title,
                 text: note.text,
-            };
-            return self.entry_at(key, || entry);
-        }
-        let input = || {
-            RenderInput::Aside(AsideRender {
+            }),
+            None => RenderInput::Aside(AsideRender {
                 id,
                 aside: aside.clone(),
                 theme,
-            })
-        };
-        self.output(key, input).0
+            }),
+        })
+        .0
     }
 }
 

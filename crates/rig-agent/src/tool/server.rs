@@ -51,7 +51,6 @@ struct ToolServerState {
     owner: String,
     retrieval_indexes: Vec<RetrievalIndex>,
     toolset: ToolSet,
-    managed_generations: HashMap<String, ManagedToolToken>,
     /// The name whose registration was published last under each key: an
     /// explicit key can be reused across names.
     bindings: HashMap<HandlerKey, String>,
@@ -103,7 +102,12 @@ impl ToolServerState {
     }
 
     /// Insert a registration under a fresh generation, publishing it.
-    fn register(&mut self, tool: RegisteredTool, always_exposed: bool) -> String {
+    fn register(
+        &mut self,
+        tool: RegisteredTool,
+        always_exposed: bool,
+        generation: Option<ManagedToolToken>,
+    ) -> String {
         let name = tool.name();
         // A registration under the default `tool:<name>` key gets a fresh
         // generation; an explicit key (a replayer's recorded key, a host's
@@ -124,22 +128,41 @@ impl ToolServerState {
         }
         self.publish(&tool);
         self.bindings.insert(tool.key().raw().clone(), name.clone());
-        self.toolset.insert(tool, always_exposed);
+        self.toolset.insert_registration(
+            name.clone(),
+            super::registry::ToolRegistration {
+                tool,
+                always_exposed,
+                generation,
+            },
+        );
         name
+    }
+
+    fn register_managed(&mut self, tool: RegisteredTool) -> (String, ManagedToolToken) {
+        let token = ManagedToolToken::new();
+        (self.register(tool, true, Some(token.clone())), token)
+    }
+
+    fn owns(&self, name: &str, token: &ManagedToolToken) -> bool {
+        self.toolset
+            .tools
+            .get(name)
+            .and_then(|entry| entry.generation.as_ref())
+            == Some(token)
     }
 
     fn remove(&mut self, name: &str) {
         self.unpublish(name);
         self.toolset.remove_tool(name);
-        self.managed_generations.remove(name);
     }
 
     fn retire_disconnected_tools(&mut self) {
         let disconnected = self
             .toolset
-            .names()
-            .filter(|name| self.toolset.get(name).is_none_or(|tool| !tool.is_live()))
-            .map(str::to_owned)
+            .iter()
+            .filter(|(_, tool)| !tool.is_live())
+            .map(|(name, _)| name.to_owned())
             .collect::<Vec<_>>();
 
         for name in disconnected {
@@ -171,6 +194,7 @@ pub use rig_core::tool::{ManagedToolSink, ManagedToolToken};
 
 /// A tool registry under construction; [`ToolServer::run`] turns it into
 /// the shareable [`ToolServerHandle`].
+#[derive(Default)]
 pub struct ToolServer {
     owner: Option<String>,
     /// Retrieval indexes by sample count, keyed once the registry knows its
@@ -179,20 +203,10 @@ pub struct ToolServer {
     toolset: ToolSet,
 }
 
-impl Default for ToolServer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl ToolServer {
-    /// An empty registry.
+    /// An empty tool server.
     pub fn new() -> Self {
-        Self {
-            owner: None,
-            retrieval_indexes: Vec::new(),
-            toolset: ToolSet::default(),
-        }
+        Self::default()
     }
 
     /// Name the registry: the owner segment of every key it mints
@@ -290,114 +304,22 @@ impl ToolServerHandle {
         self.state().owner.clone()
     }
 
-    fn register(&self, tool: RegisteredTool) {
-        let mut state = self.state_mut();
-        let name = state.register(tool, true);
-        state.managed_generations.remove(&name);
-    }
-
     /// Add a typed tool.
     pub fn add_tool<T>(&self, tool: T)
     where
         T: Tool + 'static,
     {
-        self.register(RegisteredTool::from_tool(tool));
+        self.add_registered_tool(RegisteredTool::from_tool(tool));
     }
 
     /// Add a runtime-defined tool.
     pub fn add_dynamic_tool(&self, tool: DynamicTool) {
-        self.register(RegisteredTool::from_dynamic(tool));
+        self.add_registered_tool(RegisteredTool::from_dynamic(tool));
     }
 
     /// Add a registration built elsewhere.
     pub fn add_registered_tool(&self, tool: RegisteredTool) {
-        self.register(tool);
-    }
-
-    fn add_managed(&self, tools: Vec<RegisteredTool>) -> HashMap<String, ManagedToolToken> {
-        let mut state = self.state_mut();
-        let mut managed = HashMap::with_capacity(tools.len());
-
-        for tool in tools {
-            if !tool.is_live() {
-                tracing::debug!(
-                    tool_name = %tool.name(),
-                    "ignored initial registration from disconnected MCP owner"
-                );
-                continue;
-            }
-
-            let name = state.register(tool, true);
-            let token = ManagedToolToken::new();
-            state
-                .managed_generations
-                .insert(name.clone(), token.clone());
-            managed.insert(name, token);
-        }
-
-        managed
-    }
-
-    fn reconcile_managed(
-        &self,
-        mut expected: HashMap<String, ManagedToolToken>,
-        tools: Vec<RegisteredTool>,
-    ) -> HashMap<String, ManagedToolToken> {
-        let mut state = self.state_mut();
-        let mut refreshed = HashMap::with_capacity(tools.len());
-        let mut managed_order = Vec::with_capacity(tools.len());
-        let mut seen = std::collections::HashSet::with_capacity(tools.len());
-
-        state.retire_disconnected_tools();
-
-        for tool in tools {
-            if !tool.is_live() {
-                tracing::debug!(
-                    tool_name = %tool.name(),
-                    "ignored registration from disconnected MCP owner"
-                );
-                continue;
-            }
-
-            let name = tool.name();
-            if !seen.insert(name.clone()) {
-                tracing::warn!(tool_name = %name, "ignoring duplicate MCP tool definition");
-                continue;
-            }
-            let present = state.toolset.contains(&name);
-            let may_register = match expected.remove(&name) {
-                Some(token) if present => state.managed_generations.get(&name) == Some(&token),
-                Some(_) => true,
-                None => !present,
-            };
-
-            if may_register {
-                state.register(tool, true);
-                let token = ManagedToolToken::new();
-                state
-                    .managed_generations
-                    .insert(name.clone(), token.clone());
-                refreshed.insert(name.clone(), token);
-                managed_order.push(name);
-            } else {
-                tracing::debug!(
-                    tool_name = name,
-                    "MCP refresh left a newer same-name registration intact"
-                );
-            }
-        }
-
-        for (name, token) in expected {
-            if state.managed_generations.get(&name) == Some(&token) {
-                state.remove(&name);
-            }
-        }
-
-        for name in managed_order {
-            state.toolset.move_to_end(&name);
-        }
-
-        refreshed
+        self.state_mut().register(tool, true, None);
     }
 
     /// Add `server`'s tools and retrieval indexes, keyed under this
@@ -425,8 +347,7 @@ impl ToolServerHandle {
     pub fn add_tools(&self, toolset: ToolSet) {
         let mut state = self.state_mut();
         for registration in toolset.tools.into_values() {
-            let name = state.register(registration.tool, registration.always_exposed);
-            state.managed_generations.remove(&name);
+            state.register(registration.tool, registration.always_exposed, None);
         }
     }
 
@@ -566,26 +487,77 @@ const _: () = {
 
 impl ManagedToolSink for ToolServerHandle {
     fn add_managed_tools(&self, tools: Vec<DynamicTool>) -> HashMap<String, ManagedToolToken> {
-        self.add_managed(
-            tools
-                .into_iter()
-                .map(RegisteredTool::from_dynamic)
-                .collect(),
-        )
+        let mut state = self.state_mut();
+        let mut managed = HashMap::with_capacity(tools.len());
+
+        for tool in tools.into_iter().map(RegisteredTool::from_dynamic) {
+            if !tool.is_live() {
+                tracing::debug!(
+                    tool_name = %tool.name(),
+                    "ignored initial registration from disconnected MCP owner"
+                );
+                continue;
+            }
+
+            let (name, token) = state.register_managed(tool);
+            managed.insert(name, token);
+        }
+
+        managed
     }
 
     fn reconcile_managed_tools(
         &self,
-        expected: HashMap<String, ManagedToolToken>,
+        mut expected: HashMap<String, ManagedToolToken>,
         tools: Vec<DynamicTool>,
     ) -> HashMap<String, ManagedToolToken> {
-        self.reconcile_managed(
-            expected,
-            tools
-                .into_iter()
-                .map(RegisteredTool::from_dynamic)
-                .collect(),
-        )
+        let mut state = self.state_mut();
+        let mut refreshed = HashMap::with_capacity(tools.len());
+        let mut managed_order = Vec::with_capacity(tools.len());
+        let mut seen = std::collections::HashSet::with_capacity(tools.len());
+
+        state.retire_disconnected_tools();
+
+        for tool in tools.into_iter().map(RegisteredTool::from_dynamic) {
+            if !tool.is_live() {
+                tracing::debug!(
+                    tool_name = %tool.name(),
+                    "ignored registration from disconnected MCP owner"
+                );
+                continue;
+            }
+
+            let name = tool.name();
+            if !seen.insert(name.clone()) {
+                tracing::warn!(tool_name = %name, "ignoring duplicate MCP tool definition");
+                continue;
+            }
+            let previous = expected.remove(&name);
+            if !state.toolset.contains(&name)
+                || previous.is_some_and(|token| state.owns(&name, &token))
+            {
+                let (name, token) = state.register_managed(tool);
+                refreshed.insert(name.clone(), token);
+                managed_order.push(name);
+            } else {
+                tracing::debug!(
+                    tool_name = name,
+                    "MCP refresh left a newer same-name registration intact"
+                );
+            }
+        }
+
+        for (name, token) in expected {
+            if state.owns(&name, &token) {
+                state.remove(&name);
+            }
+        }
+
+        for name in managed_order {
+            state.toolset.move_to_end(&name);
+        }
+
+        refreshed
     }
 }
 

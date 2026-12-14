@@ -437,7 +437,7 @@ impl rig_core::completion::ReplayTarget for Generation {
             verbosity: Mapping::of(verbosity, |_| Mapping::unsupported(LOCAL)),
             parallel_tool_calls: Mapping::of(parallel_tool_calls, |_| Mapping::unsupported(LOCAL)),
             top_p: Mapping::of(top_p, |top_p| {
-                if top_p.is_finite() && 0.0 < top_p && top_p <= 1.0 {
+                if crate::generation::valid_top_p(top_p) {
                     Mapping::Send(serde_json::json!({ "top_p": top_p }))
                 } else {
                     Mapping::unsupported("`top_p` must be in (0, 1]")
@@ -479,7 +479,7 @@ impl rig_core::completion::ReplayTarget for Generation {
     /// another model's tool exchange reaches Llama 3 and SmolLM2 as text.
     fn accepts(&self, _model: &str) -> rig_core::completion::Accepts {
         rig_core::completion::Accepts {
-            tools: self.protocol == ConversationProtocol::Qwen3,
+            tools: self.protocol.accepts_tools(),
             ..rig_core::completion::Accepts::TEXT
         }
     }

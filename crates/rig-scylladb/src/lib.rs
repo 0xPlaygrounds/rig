@@ -8,8 +8,7 @@ use rig_core::{
     Embed,
     embeddings::Embedding,
     vector_store::{
-        InsertDocuments, VectorSearchIdResult, VectorSearchResult, VectorStoreError,
-        VectorStoreIndex,
+        InsertDocuments, ProjectedIndex, SearchProjection, VectorStoreError,
         request::{
             DynamicSearchFilter, Filter, FilterError, SearchFilter, SqlCondition,
             VectorSearchRequest,
@@ -22,10 +21,10 @@ use scylla::{
     statement::prepared::PreparedStatement,
     value::CqlValue,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    hash::{DefaultHasher, Hash, Hasher},
+    hash::Hash,
     sync::{Arc, RwLock},
 };
 use uuid::Uuid;
@@ -45,8 +44,8 @@ pub struct ScyllaDbVectorStore {
     insert_stmt: PreparedStatement,
     search_stmt: PreparedStatement,
     get_by_id_stmt: PreparedStatement,
-    /// Statements for filtered scans, keyed by filter condition text.
-    cache: Arc<RwLock<HashMap<u64, PreparedStatement>>>,
+    /// Additional scans keyed by projection and condition, not bound values.
+    cache: Arc<RwLock<HashMap<String, PreparedStatement>>>,
 }
 
 /// Converts a JSON value into a bindable CQL value. Nulls become
@@ -101,7 +100,7 @@ pub struct ScyllaSearchFilter(SqlCondition<CqlValue>);
 
 /// Hashes only the condition text, since bound values do not change the
 /// prepared statement.
-impl std::hash::Hash for ScyllaSearchFilter {
+impl Hash for ScyllaSearchFilter {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.0.condition().hash(state);
     }
@@ -305,104 +304,41 @@ impl ScyllaDbVectorStore {
         }
     }
 
-    async fn generate_query_vector(&self, query: &str) -> Result<Vec<f32>, VectorStoreError> {
-        let embedding = self.model.embed_text(query).await?;
-        Ok(embedding.vec.iter().map(|&x| x as f32).collect())
-    }
-
-    /// Returns the prepared scan for this request, preparing and caching a
-    /// filtered statement the first time each filter condition is seen.
-    async fn get_filter_statement_or_default(
+    /// Reuses the default scan or prepares one for this projection and predicate.
+    async fn scan<P: SearchProjection>(
         &self,
-        req: &VectorSearchRequest<ScyllaSearchFilter>,
+        filter: Option<&ScyllaSearchFilter>,
     ) -> Result<PreparedStatement, VectorStoreError> {
-        if let Some(filter) = req.filter() {
-            let mut hasher = DefaultHasher::new();
-            filter.hash(&mut hasher);
-            let filter_hash = hasher.finish();
-
-            let statement = if let Some(cached) = self
-                .cache
-                .read()
-                .ok()
-                .and_then(|cache| cache.get(&filter_hash).cloned())
-            {
-                cached
-            } else {
-                let query = format!(
-                    "SELECT id, vector, metadata, created_at FROM {}.{} WHERE {} ALLOW FILTERING",
-                    self.keyspace,
-                    self.table,
-                    filter.condition()
-                );
-
-                let prepared = self
-                    .session
-                    .prepare(query)
-                    .await
-                    .map_err(VectorStoreError::datastore)?;
-
-                let mut cache = self.cache.write().map_err(|e| {
-                    VectorStoreError::DatastoreError(
-                        format!("Error writing statement cache: {e}").into(),
-                    )
-                })?;
-                cache.insert(filter_hash, prepared.clone());
-                prepared
-            };
-
-            Ok(statement)
-        } else {
-            Ok(self.search_stmt.clone())
+        if P::WITH_DOCUMENT && filter.is_none() {
+            return Ok(self.search_stmt.clone());
         }
-    }
-
-    /// Reads every matching row, scores it against the embedded query, and
-    /// returns the thresholded rows sorted by descending similarity and
-    /// truncated to the requested sample count.
-    async fn search_candidates(
-        &self,
-        req: &VectorSearchRequest<ScyllaSearchFilter>,
-    ) -> Result<Vec<(f64, String, String)>, VectorStoreError> {
-        let query_vector = self.generate_query_vector(req.query()).await?;
-
-        let statement = self.get_filter_statement_or_default(req).await?;
-        let params = req
-            .filter()
-            .map(ScyllaSearchFilter::params)
-            .unwrap_or_default();
-
-        let results = self
+        let columns = if P::WITH_DOCUMENT {
+            "id, vector, metadata, created_at"
+        } else {
+            "id, vector"
+        };
+        let mut query = format!("SELECT {columns} FROM {}.{}", self.keyspace, self.table);
+        if let Some(filter) = filter {
+            query.push_str(&format!(" WHERE {} ALLOW FILTERING", filter.condition()));
+        }
+        if let Some(statement) = self
+            .cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.get(&query).cloned())
+        {
+            return Ok(statement);
+        }
+        let statement = self
             .session
-            .execute_unpaged(&statement, params)
+            .prepare(query.clone())
             .await
             .map_err(VectorStoreError::datastore)?;
-
-        let rows_result = results
-            .into_rows_result()
-            .map_err(VectorStoreError::datastore)?;
-
-        let mut candidates = Vec::new();
-
-        for row_result in rows_result
-            .rows::<(Uuid, Vec<f32>, String, i64)>()
-            .map_err(VectorStoreError::datastore)?
-        {
-            let (id, vector, metadata, _) = row_result.map_err(VectorStoreError::datastore)?;
-
-            let score = Self::cosine_similarity(&query_vector, &vector) as f64;
-
-            if req.threshold().is_some_and(|threshold| score < threshold) {
-                continue;
-            }
-
-            candidates.push((score, id.to_string(), metadata));
-        }
-
-        candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
-        candidates.truncate(req.samples() as usize);
-
-        Ok(candidates)
+        let mut cache = self.cache.write().map_err(|e| {
+            VectorStoreError::DatastoreError(format!("Error writing statement cache: {e}").into())
+        })?;
+        cache.insert(query, statement.clone());
+        Ok(statement)
     }
 }
 
@@ -442,40 +378,68 @@ impl InsertDocuments for ScyllaDbVectorStore {
     }
 }
 
-impl VectorStoreIndex for ScyllaDbVectorStore {
+impl ProjectedIndex for ScyllaDbVectorStore {
     type Filter = ScyllaSearchFilter;
 
     /// Returns matches scored by cosine similarity and keyed by row id. Scoring reads
     /// every row the filter admits, so cost grows with the scanned table.
-    async fn top_n<T: DeserializeOwned + WasmCompatSend>(
+    async fn search<P: SearchProjection>(
         &self,
-        req: VectorSearchRequest<ScyllaSearchFilter>,
-    ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        self.search_candidates(&req)
-            .await?
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<P>, VectorStoreError> {
+        let query_vector = req.embed_f32(&self.model).await?;
+
+        let statement = self.scan::<P>(req.filter()).await?;
+        let params = req
+            .filter()
+            .map(ScyllaSearchFilter::params)
+            .unwrap_or_default();
+
+        let results = self
+            .session
+            .execute_unpaged(&statement, params)
+            .await
+            .map_err(VectorStoreError::datastore)?;
+
+        let rows_result = results
+            .into_rows_result()
+            .map_err(VectorStoreError::datastore)?;
+
+        let mut candidates = Vec::new();
+
+        let mut consider = |id: Uuid, vector: Vec<f32>, metadata: String| {
+            let score = Self::cosine_similarity(&query_vector, &vector) as f64;
+            if !req.threshold().is_some_and(|threshold| score < threshold) {
+                candidates.push((score, id.to_string(), metadata));
+            }
+        };
+        if P::WITH_DOCUMENT {
+            for row in rows_result
+                .rows::<(Uuid, Vec<f32>, String, i64)>()
+                .map_err(VectorStoreError::datastore)?
+            {
+                let (id, vector, metadata, _) = row.map_err(VectorStoreError::datastore)?;
+                consider(id, vector, metadata);
+            }
+        } else {
+            for row in rows_result
+                .rows::<(Uuid, Vec<f32>)>()
+                .map_err(VectorStoreError::datastore)?
+            {
+                let (id, vector) = row.map_err(VectorStoreError::datastore)?;
+                consider(id, vector, String::new());
+            }
+        }
+
+        candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+        candidates.truncate(req.samples() as usize);
+
+        candidates
             .into_iter()
             .map(|(score, id, metadata)| {
-                Ok(VectorSearchResult {
-                    score,
-                    id,
-                    document: serde_json::from_str(&metadata)?,
-                })
+                P::project(score, id, || Ok(serde_json::from_str(&metadata)?))
             })
             .collect()
-    }
-
-    /// Like `top_n` but returns scores and row ids without deserializing
-    /// documents.
-    async fn top_n_ids(
-        &self,
-        req: VectorSearchRequest<ScyllaSearchFilter>,
-    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        Ok(self
-            .search_candidates(&req)
-            .await?
-            .into_iter()
-            .map(|(score, id, _)| VectorSearchIdResult { score, id })
-            .collect())
     }
 }
 

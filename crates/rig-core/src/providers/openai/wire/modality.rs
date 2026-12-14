@@ -449,71 +449,49 @@ impl Embeddings {
             .unwrap_or_default()
     }
 
-    /// Validate declared widths against the dialect's zero-width and model policies.
-    /// Return a request error for unsupported widths; unknown models are unchecked.
-    fn refuse_unhonourable_width(&self) -> Result<(), EncodeError> {
+    /// Validate and select a width only for dialects that read one. A fixed
+    /// model never takes a parameter, even for its native width.
+    fn requested_width(&self) -> Result<Option<(&'static str, usize)>, EncodeError> {
         let quirks = &self.provider.dialect.quirks.embedding;
+        let Some(field) = quirks.dimensions.name() else {
+            return Ok(None);
+        };
         let provider = self.provider.dialect.name;
-        let invalid = |requirement, parameter| {
+        let invalid = |requirement| {
             EncodeError::request(format!(
-                "{provider} embeddings require `{parameter}` {requirement}"
+                "{provider} embeddings require `{field}` {requirement}"
             ))
         };
-        // A dialect that reads no width field has nothing to refuse: the
-        // caller's number never reaches the wire, and the shared driver
-        // catches the disagreement against the reply instead.
-        let Some(parameter) = quirks.dimensions.name() else {
-            return Ok(());
-        };
-        let Some(declared) = self.ndims else {
-            return Ok(());
-        };
-        if declared == 0 {
-            return match quirks.refuse_zero_width {
-                Some(requirement) => Err(invalid(requirement, parameter)),
-                None => Ok(()),
-            };
+        if self.ndims == Some(0) {
+            return quirks
+                .refuse_zero_width
+                .map_or(Ok(None), |why| Err(invalid(why)));
         }
-        // A model the dialect does not document: the caller's width is the
-        // only width there is, so it goes out unvalidated and the API rules.
-        let Some(width) = self.model_width() else {
-            return Ok(());
-        };
-        // Native widths require no truncation parameter.
-        if width.default == Some(declared) {
-            return Ok(());
+        if let Some(width) = self.model_width() {
+            if let Some(n) = self.ndims
+                && width.default != Some(n)
+            {
+                match width.accepted {
+                    AcceptedWidths::Fixed => return Err(unsupported_parameter(provider, field)),
+                    AcceptedWidths::Range {
+                        min,
+                        max,
+                        requirement,
+                    } if !(min..=max).contains(&n) => return Err(invalid(requirement)),
+                    AcceptedWidths::Range { .. } => {}
+                }
+            }
+            if width.accepted == AcceptedWidths::Fixed
+                || (self.ndims.is_none() && width.default.is_some())
+            {
+                return Ok(None);
+            }
         }
-        match width.accepted {
-            AcceptedWidths::Fixed => Err(unsupported_parameter(provider, parameter)),
-            AcceptedWidths::Range { min, max, .. } if (min..=max).contains(&declared) => Ok(()),
-            AcceptedWidths::Range { requirement, .. } => Err(invalid(requirement, parameter)),
-        }
-    }
-
-    /// The width to send, in the field this dialect spells it with.
-    ///
-    /// OpenAI's legacy Ada model does not accept a width at all, and
-    /// `llama-server` reads no width field, so neither is sent one.
-    fn requested_width(&self) -> Option<(&'static str, usize)> {
-        let field = self.provider.dialect.quirks.embedding.dimensions.name()?;
-        if self.model == crate::providers::openai::embedding::TEXT_EMBEDDING_ADA_002 {
-            return None;
-        }
-        // Unknown widths are metadata sentinels, not request parameters.
-        let ndims = match self.resolved_ndims() {
-            0 => return None,
-            ndims => ndims,
-        };
-        // A fixed-width model reads no width field, and a documented model
-        // asked for nothing emits its native width unasked. A width the
-        // caller named goes out as asked.
-        if self.model_width().is_some_and(|width| {
-            width.accepted == AcceptedWidths::Fixed
-                || (self.ndims.is_none() && width.default == Some(ndims))
-        }) {
-            return None;
-        }
-        Some((field, ndims))
+        let n = self.resolved_ndims();
+        Ok(
+            (n != 0 && self.model != crate::providers::openai::embedding::TEXT_EMBEDDING_ADA_002)
+                .then_some((field, n)),
+        )
     }
 }
 
@@ -640,10 +618,10 @@ impl Wire for Embeddings {
 
     fn encode(&self, request: Vec<String>, _mode: Mode) -> Result<Encoded, EncodeError> {
         let quirks = &self.provider.dialect.quirks.embedding;
-        self.refuse_unhonourable_width()?;
+        let width = self.requested_width()?;
 
         let mut body = set_fields([
-            ("input", Some(serde_json::json!(request))),
+            ("input", Some(serde_json::Value::from(request))),
             (
                 "model",
                 quirks
@@ -651,7 +629,7 @@ impl Wire for Embeddings {
                     .then(|| serde_json::json!(self.model)),
             ),
         ]);
-        if let Some((field, ndims)) = self.requested_width() {
+        if let Some((field, ndims)) = width {
             body.insert(field.to_owned(), serde_json::json!(ndims));
         }
 
@@ -701,7 +679,7 @@ impl Transcriptions {
         if self.provider.deployment(&self.model).is_none() {
             form = form.text("model", self.model.clone());
         }
-        let mut file_part = Part::bytes("file", request.data).filename(request.filename.clone());
+        let mut file_part = Part::bytes("file", request.data).filename(request.filename);
         if let Some(mime_str) = request.content_type.as_deref() {
             let parsed: mime::Mime = mime_str.parse().map_err(|err| {
                 EncodeError::request(std::io::Error::new(
@@ -1550,8 +1528,8 @@ impl Wire for Rerank {
             )));
         }
         let body = set_fields([
-            ("query", Some(serde_json::json!(request.query))),
-            ("documents", Some(serde_json::json!(request.documents))),
+            ("query", Some(request.query.into())),
+            ("documents", Some(request.documents.into())),
             (
                 "model",
                 quirks

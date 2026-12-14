@@ -13,14 +13,13 @@
 //! ```
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
 use crate::completion::{FinishReason, Usage};
 use crate::error::ProviderError;
 use crate::json_utils::Lenient;
-use crate::json_utils::remove_preserving_order;
 use crate::message::{Source, SourceLocation};
 use crate::operation::{Block, CallFragment, Completion, Finish};
 use crate::providers::internal::wire;
@@ -62,9 +61,9 @@ fn is_known_responses_event_type(kind: &str) -> bool {
 /// object under `response`.
 pub(crate) fn is_lifecycle_event(kind: &str) -> bool {
     matches!(
-        kind.strip_prefix("response."),
-        Some("created" | "queued" | "in_progress" | "completed" | "failed" | "incomplete")
-    )
+        kind,
+        "response.created" | "response.queued" | "response.in_progress"
+    ) || terminal_status(kind, None).is_some()
 }
 
 /// The status a terminal lifecycle event of `kind` gives its response, whose
@@ -224,14 +223,14 @@ struct Slot {
     /// The item id it states.
     id: Option<String>,
     open: bool,
-    /// The text its deltas wrote, and the field and part that last
-    /// extended it: a new part of reasoning starts a paragraph, and a second
-    /// field restating the same reasoning is not appended.
-    text: String,
+    /// A terminal output can restate a slot only once.
+    taken: bool,
+    /// Unescaped text, arguments or custom input, by item kind.
+    streamed: String,
+    /// A new reasoning part starts a paragraph. A second field restating
+    /// the same reasoning is not appended.
     field: Option<&'static str>,
     part: u64,
-    /// A call's streamed argument text, or a custom call's input.
-    arguments: String,
     custom: bool,
     /// Whether the call's id was stated.
     named: bool,
@@ -251,22 +250,6 @@ const CLIENT_EXECUTED: &[&str] = &[
 
 fn item_id(item: &Value) -> Option<&str> {
     item.str("id").filter(|id| !id.is_empty())
-}
-
-/// The argument JSON a done call states: a function call's `arguments`, a
-/// custom call's `input` as `{"input": ...}`; `None` when it states none.
-fn arguments_of(item: &Value) -> Option<String> {
-    if item.str("type") == Some("custom_tool_call") {
-        return item
-            .str("input")
-            .map(|input| json!({ "input": input }).to_string());
-    }
-    match item.get("arguments")? {
-        Value::String(arguments) if arguments.is_empty() => None,
-        Value::String(arguments) => Some(arguments.clone()),
-        Value::Null => None,
-        arguments => Some(arguments.to_string()),
-    }
 }
 
 /// The text a done item states: a message's parts joined, refusals
@@ -436,8 +419,6 @@ pub struct ResponsesDecoder {
     slots: Vec<Slot>,
     /// The latest slot at each output index the provider named.
     indexed: HashMap<usize, usize>,
-    /// The slot the last item event addressed.
-    current: Option<usize>,
     /// The writer indices of reasoning done and waiting for the item after
     /// it to complete.
     held: Vec<usize>,
@@ -470,7 +451,7 @@ impl ResponsesDecoder {
         }) {
             return Ok(Some(slot));
         }
-        Ok(self.current.filter(|current| {
+        Ok(self.slots.len().checked_sub(1).filter(|current| {
             (index.is_none() || !self.indexed.values().any(|slot| slot == current))
                 && self
                     .slots
@@ -520,10 +501,10 @@ impl ResponsesDecoder {
             kind,
             id: item_id(item).map(str::to_owned),
             open: true,
-            text: String::new(),
+            taken: false,
+            streamed: String::new(),
             field: None,
             part: 0,
-            arguments: String::new(),
             custom,
             named: item.str("call_id").is_some_and(|id| !id.is_empty()),
             titled: item.str("name").is_some_and(|name| !name.is_empty()),
@@ -532,7 +513,6 @@ impl ResponsesDecoder {
         if let Some(index) = index {
             self.indexed.insert(index, slot);
         }
-        self.current = Some(slot);
         if let Some(call) = self
             .slots
             .get_mut(slot)
@@ -553,8 +533,9 @@ impl ResponsesDecoder {
         open.open = false;
         let at = open.at;
         if open.kind == Kind::Call {
-            flush(open, out)?;
+            finish_call(open, &Value::Null, out)?;
         }
+        open.streamed = String::new();
         out.close(at)?;
         self.release(false, out)
     }
@@ -610,20 +591,20 @@ impl ResponsesDecoder {
                 out,
             )?,
         };
-        let Some(streamed) = self.slots.get_mut(slot).filter(|slot| slot.open) else {
+        let Some(draft) = self.slots.get_mut(slot).filter(|slot| slot.open) else {
             return Ok(());
         };
-        if streamed.field.is_some_and(|known| known != field) {
+        if draft.field.is_some_and(|known| known != field) {
             return Ok(());
         }
-        if streamed.part != part && kind != Kind::Message && !streamed.text.is_empty() {
-            streamed.text.push_str("\n\n");
-            out.push(streamed.at, "\n\n")?;
+        if draft.part != part && kind != Kind::Message && !draft.streamed.is_empty() {
+            draft.streamed.push_str("\n\n");
+            out.push(draft.at, "\n\n")?;
         }
-        streamed.field = Some(field);
-        streamed.part = part;
-        streamed.text.push_str(delta);
-        out.push(streamed.at, delta)
+        draft.field = Some(field);
+        draft.part = part;
+        draft.streamed.push_str(delta);
+        out.push(draft.at, delta)
     }
 
     /// Append an argument delta to the call `frame` addresses and write
@@ -666,16 +647,7 @@ impl ResponsesDecoder {
         match done.kind {
             Kind::Call => {
                 nameless = !done.titled && item.str("name").is_none_or(str::is_empty);
-                let arguments = arguments_of(&item).unwrap_or_else(|| streamed_arguments(done));
-                let rest = remainder(done, &arguments, out)?;
-                out.fragment(
-                    Some(at),
-                    CallFragment {
-                        id: item.str("call_id").filter(|_| !done.named),
-                        name: item.str("name"),
-                        arguments: Some(&rest),
-                    },
-                )?;
+                finish_call(done, &item, out)?;
             }
             Kind::Message | Kind::Reasoning => {
                 let text = text_of(&item);
@@ -683,10 +655,10 @@ impl ResponsesDecoder {
                     // Raw reasoning text the done item leaves out stays out:
                     // written in as a summary, it would replay one the
                     // provider never produced.
-                    if !done.text.is_empty() && done.field != Some("reasoning") {
-                        item = stating(item, done.kind, &done.text);
+                    if !done.streamed.is_empty() && done.field != Some("reasoning") {
+                        item = stating(item, done.kind, &done.streamed);
                     }
-                } else if let Some(rest) = text.strip_prefix(done.text.as_str()) {
+                } else if let Some(rest) = text.strip_prefix(done.streamed.as_str()) {
                     out.push(at, rest)?;
                 } else {
                     // The done item states the whole text, as pi takes it.
@@ -701,6 +673,7 @@ impl ResponsesDecoder {
             }
             Kind::Opaque => {}
         }
+        done.streamed = String::new();
         let reasoning = done.kind == Kind::Reasoning;
         out.edit(at, |native| *native = item)?;
         if reasoning {
@@ -756,10 +729,7 @@ impl ResponsesDecoder {
                     Some((_, false, true)) => return Ok(()),
                     _ => self.added(index, item, out)?,
                 };
-                let item = frame
-                    .as_object_mut()
-                    .and_then(|frame| remove_preserving_order(frame, "item"))
-                    .unwrap_or_default();
+                let item = frame.get_mut("item").map(Value::take).unwrap_or_default();
                 self.done(slot, item, out)
             }
             // A refusal is the assistant's message for that turn.
@@ -784,20 +754,13 @@ impl ResponsesDecoder {
     /// gave no index and no other id; else the first of its kind with no
     /// other id that the stream put at an index the terminal holds no item
     /// of that kind at, a stream whose indices are shifted against it.
-    fn restated(
-        &self,
-        index: usize,
-        item: &Value,
-        kinds: &[Kind],
-        taken: &HashSet<usize>,
-    ) -> Option<usize> {
+    fn restated(&self, index: usize, item: &Value, kinds: &[Kind]) -> Option<usize> {
         let id = item_id(item);
+        let kind = Kind::of(item);
         let free = |at: &usize| {
-            !taken.contains(at)
-                && self
-                    .slots
-                    .get(*at)
-                    .is_some_and(|slot| slot.kind == Kind::of(item))
+            self.slots
+                .get(*at)
+                .is_some_and(|slot| !slot.taken && slot.kind == kind)
         };
         let find = |fits: &dyn Fn(usize, &Slot) -> bool| {
             self.slots
@@ -852,53 +815,55 @@ impl ResponsesDecoder {
                 reasoning,
             )?;
         }
-        let mut taken = HashSet::new();
-        let kinds: Vec<Kind> = output.iter().map(Kind::of).collect();
+        // A whole response cannot restate any earlier slot. Only streamed
+        // replies need a lookahead for shifted output indices.
+        let kinds =
+            (!self.slots.is_empty()).then(|| output.iter().map(Kind::of).collect::<Vec<_>>());
         for (index, item) in output
             .into_iter()
             .enumerate()
             .filter(|(_, item)| item.is_object())
         {
-            let known = self.restated(index, &item, &kinds, &taken).and_then(|at| {
-                let slot = self.slots.get(at)?;
-                Some((at, slot.open, slot.kind, slot.at))
-            });
+            let known = kinds
+                .as_ref()
+                .and_then(|kinds| self.restated(index, &item, kinds));
             let slot = match known {
-                Some((slot, false, kind, at)) => {
-                    taken.insert(slot);
-                    let ciphertext = item
-                        .get("encrypted_content")
-                        .filter(|cipher| cipher.as_str().is_some_and(|cipher| !cipher.is_empty()));
-                    if let (Kind::Reasoning, Some(ciphertext)) = (kind, ciphertext) {
-                        out.edit(at, |native| {
-                            let stated = native
-                                .str("encrypted_content")
-                                .is_some_and(|cipher| !cipher.is_empty());
-                            if let (false, Some(fields)) = (stated, native.as_object_mut()) {
-                                fields.insert("encrypted_content".to_owned(), ciphertext.clone());
-                            }
-                        })?;
-                    }
-                    continue;
-                }
-                Some((slot, ..)) => slot,
+                Some(slot) => slot,
                 None => self.added(
                     Some(index).filter(|index| !self.indexed.contains_key(index)),
                     &item,
                     &mut out,
                 )?,
             };
-            taken.insert(slot);
-            self.done(slot, item, &mut out)?;
+            let Some(held) = self.slots.get_mut(slot) else {
+                continue;
+            };
+            held.taken = true;
+            if held.open {
+                self.done(slot, item, &mut out)?;
+            } else if held.kind == Kind::Reasoning
+                && let Some(cipher) = item
+                    .str("encrypted_content")
+                    .filter(|cipher| !cipher.is_empty())
+            {
+                out.edit(held.at, |native| {
+                    if native.str("encrypted_content").is_none_or(str::is_empty)
+                        && let Some(fields) = native.as_object_mut()
+                    {
+                        fields.insert("encrypted_content".to_owned(), Value::from(cipher));
+                    }
+                })?;
+            }
         }
         // Reasoning still waiting is complete when nothing after it is left
         // open.
         let open = self.slots.iter().any(|slot| slot.open);
         self.release(!open, &mut out)?;
         // A call never done shows what streamed, in a turn that fails.
-        for slot in self.slots.iter_mut().filter(|slot| slot.open) {
-            if slot.kind == Kind::Call {
-                flush(slot, &mut out)?;
+        for slot in &mut self.slots {
+            slot.taken = false;
+            if slot.open && slot.kind == Kind::Call {
+                finish_call(slot, &Value::Null, &mut out)?;
             }
         }
         let (reason, error) = finish_reason_of(&response);
@@ -916,15 +881,50 @@ impl ResponsesDecoder {
     }
 }
 
-/// Give `slot`'s call what it streamed, before it closes undone.
-fn flush(slot: &Slot, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
-    let arguments = streamed_arguments(slot);
-    let rest = remainder(slot, &arguments, out)?;
-    let fragment = CallFragment {
-        arguments: Some(&rest),
-        ..CallFragment::default()
+/// Complete a call from its final item. Without a restatement, the
+/// arguments already streamed are final. Only custom input needs closing.
+fn finish_call(
+    slot: &Slot,
+    item: &Value,
+    out: &mut Out<'_, Completion>,
+) -> Result<(), ProviderError> {
+    let custom = |input: &str| json!({"input": input}).to_string();
+    let stated = if item.str("type") == Some("custom_tool_call") {
+        item.str("input").map(|input| Cow::Owned(custom(input)))
+    } else {
+        item.get("arguments")
+            .filter(|value| !value.is_null() && value.as_str() != Some(""))
+            .map(crate::json_utils::value_to_json_cow)
     };
-    out.fragment(Some(slot.at), fragment)
+    let rest = match stated.as_deref() {
+        Some(arguments) => {
+            let quoted;
+            let sent = if slot.custom && !slot.streamed.is_empty() {
+                quoted = custom(&slot.streamed);
+                quoted.strip_suffix("\"}").unwrap_or(&quoted)
+            } else {
+                &slot.streamed
+            };
+            match arguments.strip_prefix(sent) {
+                Some(rest) => rest,
+                None => {
+                    out.restate(slot.at, arguments)?;
+                    ""
+                }
+            }
+        }
+        None if !slot.custom => "",
+        None if slot.streamed.is_empty() => r#"{"input":""}"#,
+        None => "\"}",
+    };
+    out.fragment(
+        Some(slot.at),
+        CallFragment {
+            id: item.str("call_id").filter(|_| !slot.named),
+            name: item.str("name"),
+            arguments: Some(rest),
+        },
+    )
 }
 
 /// Append `delta` to `slot`'s call and write it to the call, which
@@ -940,54 +940,18 @@ fn send(slot: &mut Slot, delta: &str, out: &mut Out<'_, Completion>) -> Result<(
         let quoted = serde_json::to_string(delta)?;
         let open = quoted.strip_suffix('"').unwrap_or(&quoted);
         Cow::Owned(match open.strip_prefix('"') {
-            Some(escaped) if !slot.arguments.is_empty() => escaped.to_owned(),
+            Some(escaped) if !slot.streamed.is_empty() => escaped.to_owned(),
             _ => format!("{{\"input\":{open}"),
         })
     } else {
         Cow::Borrowed(delta)
     };
-    slot.arguments.push_str(delta);
+    slot.streamed.push_str(delta);
     let fragment = CallFragment {
         arguments: Some(&fragment),
         ..CallFragment::default()
     };
     out.fragment(Some(slot.at), fragment)
-}
-
-/// What of `arguments`, the whole JSON `slot`'s call states, the call has
-/// not been given yet. When `arguments` does not extend what streamed, it
-/// replaces the call's text and nothing more streams: the call's end states
-/// it.
-fn remainder(
-    slot: &Slot,
-    arguments: &str,
-    out: &mut Out<'_, Completion>,
-) -> Result<String, ProviderError> {
-    // What `send` wrote: the streamed JSON, a custom call's input still open.
-    let streamed = streamed_arguments(slot);
-    let sent = if slot.arguments.is_empty() {
-        ""
-    } else if slot.custom {
-        streamed.strip_suffix("\"}").unwrap_or(&streamed)
-    } else {
-        &streamed
-    };
-    Ok(match arguments.strip_prefix(sent) {
-        Some(rest) => rest.to_owned(),
-        None => {
-            out.restate(slot.at, arguments)?;
-            String::new()
-        }
-    })
-}
-
-/// The argument JSON of what `slot`'s call streamed.
-fn streamed_arguments(slot: &Slot) -> String {
-    if slot.custom {
-        json!({ "input": slot.arguments }).to_string()
-    } else {
-        slot.arguments.clone()
-    }
 }
 
 /// The output index `frame` names.
@@ -1026,20 +990,18 @@ impl Decoder<Completion> for ResponsesDecoder {
                 // `response.incomplete` is a genuine terminal that keeps the
                 // partial output and usage. Each terminal has the status
                 // `terminal_status` gives it, as the document does.
-                "response.completed" | "response.incomplete" => {
-                    let mut response = frame
-                        .as_object_mut()
-                        .and_then(|frame| remove_preserving_order(frame, "response"))
-                        .filter(Value::is_object)
-                        .unwrap_or_else(|| json!({}));
-                    normalize(&kind, &mut response);
-                    self.finish(response, out)
-                }
                 "response.failed" => {
                     Err(ProviderError::from_provider_body(raw.unwrap_or_default()))
                 }
-                "keepalive" => Ok(Flow::More),
-                kind if is_lifecycle_event(kind) => Ok(Flow::More),
+                kind if terminal_status(kind, None).is_some() => {
+                    let mut response = frame
+                        .get_mut("response")
+                        .map(Value::take)
+                        .filter(Value::is_object)
+                        .unwrap_or_else(|| json!({}));
+                    normalize(kind, &mut response);
+                    self.finish(response, out)
+                }
                 kind => {
                     self.item_event(kind, frame, &mut out)?;
                     Ok(Flow::More)

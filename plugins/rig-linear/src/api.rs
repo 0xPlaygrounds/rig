@@ -299,35 +299,6 @@ pub(crate) struct Session {
     pub(crate) last_elicitation: Option<String>,
 }
 
-impl Session {
-    /// The prompts on the session at attach time that no run answered yet,
-    /// oldest first: those after its last answer, such as a follow-up on a
-    /// session a webhook created. When `skip_creation_prompt` holds on a
-    /// never-answered session (because the front already has the triggering
-    /// request from `-p` or stdin), the session's creation prompt is left
-    /// out while any later prompt sent while the run started is still told.
-    /// None when not `catch_up`.
-    pub(crate) fn unanswered(&self, catch_up: bool, skip_creation_prompt: bool) -> Vec<Seen> {
-        if !catch_up {
-            return Vec::new();
-        }
-        let mut unanswered: Vec<Seen> = (self.initial_prompts.iter())
-            .filter(|seen| {
-                (self.answered_at.as_ref()).is_none_or(|answered| seen.created_at > *answered)
-            })
-            .cloned()
-            .collect();
-        unanswered.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-        if skip_creation_prompt
-            && self.answered_at.is_none()
-            && let Some(created_at) = &self.created_at
-        {
-            unanswered.retain(|seen| seen.created_at > *created_at);
-        }
-        unanswered
-    }
-}
-
 /// The API at one endpoint, signed one way.
 #[derive(Clone)]
 pub(crate) struct Api {
@@ -377,11 +348,14 @@ impl Api {
 
     /// Runs `query` with `variables` and gives its `data`.
     async fn graphql(&self, query: &str, variables: Value) -> Result<Value, ApiError> {
-        let body = json!({ "query": query, "variables": variables });
+        self.post(encode(query, variables)).await
+    }
+
+    async fn post(&self, body: Bytes) -> Result<Value, ApiError> {
         let request = Request::post(self.url.as_str())
             .header("content-type", "application/json")
             .header("authorization", self.authorization.as_str())
-            .body(Bytes::from(body.to_string()))
+            .body(body)
             .map_err(rig_core::http_client::Error::from)?;
         let reply = send(&self.http, request).await?;
         let mut reply: Value = serde_json::from_slice(&reply)
@@ -398,9 +372,10 @@ impl Api {
         Ok(reply.get_mut("data").map(Value::take).unwrap_or_default())
     }
 
-    /// Runs a mutation `field` and checks its `success`.
-    async fn mutate(&self, field: &str, query: &str, variables: Value) -> Result<Value, ApiError> {
-        let mut data = self.graphql(query, variables).await?;
+    /// Checks both the GraphQL envelope and the mutation's success flag.
+    pub(crate) async fn mutate(&self, mutation: &Mutation) -> Result<Value, ApiError> {
+        let field = mutation.field;
+        let mut data = self.post(mutation.body.clone()).await?;
         let payload = data.get_mut(field).map(Value::take).unwrap_or_default();
         match payload.get("success").and_then(Value::as_bool) {
             Some(true) => Ok(payload),
@@ -416,11 +391,7 @@ impl Api {
         issue: &str,
         prefetch: bool,
     ) -> Result<IssueDetails, ApiError> {
-        let fields = if prefetch {
-            ISSUE_FIELDS
-        } else {
-            ISSUE_STATE_FIELDS
-        };
+        let fields = issue_fields(prefetch);
         let data = self
             .graphql(
                 &format!(
@@ -455,10 +426,11 @@ impl Api {
         let Some(found) = parsed.issue else {
             return Err(ApiError::Reply(format!("no issue {issue}")));
         };
+        let state = found.state.unwrap_or_default();
         Ok(CurrentIssueState {
-            id: found.state.as_ref().and_then(|s| non_empty(s.id.clone())),
-            name: found.state.as_ref().and_then(|s| non_empty(s.name.clone())),
-            state_type: found.state.and_then(|s| non_empty(s.kind)),
+            id: non_empty(state.id),
+            name: non_empty(state.name),
+            state_type: non_empty(state.kind),
             delegate_id: found.delegate.and_then(|d| non_empty(d.id)),
         })
     }
@@ -471,7 +443,7 @@ impl Api {
         identifier: Option<String>,
     ) -> Result<Session, ApiError> {
         let payload = self
-            .mutate(
+            .mutate(&Mutation::new(
                 "agentSessionCreateOnIssue",
                 &format!(
                     "mutation CreateSession($issueId: String!) {{ \
@@ -480,7 +452,7 @@ impl Api {
                      {{ eq: \"prompt\" }} }}) {{ nodes {{ {PROMPT} }} }} }} }} }}"
                 ),
                 json!({ "issueId": issue_id }),
-            )
+            ))
             .await?;
         let session = payload.get("agentSession").unwrap_or(&Value::Null);
         let Some(id) = session.get("id").and_then(Value::as_str) else {
@@ -495,7 +467,7 @@ impl Api {
             issue_id: Some(issue_id.to_owned()),
             issue_details: None,
             source_comment: None,
-            initial_prompts: initial_prompts(session),
+            initial_prompts: initial_prompts_nodes(session.pointer("/activities/nodes")),
             answered_at: None,
             last_elicitation: None,
         })
@@ -505,11 +477,7 @@ impl Api {
     /// details/states, the prompts already on it at attach time, and when it
     /// last got an answer.
     pub(crate) async fn session(&self, id: &str, prefetch: bool) -> Result<Session, ApiError> {
-        let fields = if prefetch {
-            ISSUE_FIELDS
-        } else {
-            ISSUE_STATE_FIELDS
-        };
+        let fields = issue_fields(prefetch);
         let data = self
             .graphql(
                 &format!(
@@ -532,15 +500,35 @@ impl Api {
         };
         Ok(session.into_session(id, viewer_id.as_deref()))
     }
+}
 
-    /// Replaces the session's plan with `plan`, when given, and adds
-    /// `links` to its external links.
-    pub(crate) async fn update_session(
-        &self,
-        session: &str,
-        plan: Option<&Value>,
-        links: &[SessionLink],
-    ) -> Result<(), ApiError> {
+fn encode(query: &str, variables: Value) -> Bytes {
+    Bytes::from(json!({ "query": query, "variables": variables }).to_string())
+}
+
+/// An encoded write and the field that confirms it. A retry reuses the body.
+pub(crate) struct Mutation {
+    field: &'static str,
+    body: Bytes,
+}
+
+impl Mutation {
+    fn new(field: &'static str, query: &str, variables: Value) -> Self {
+        Self {
+            field,
+            body: encode(query, variables),
+        }
+    }
+
+    pub(crate) fn plan(session: &str, plan: Value) -> Self {
+        Self::new(
+            "agentSessionUpdate",
+            "mutation UpdateSession($id: String!, $plan: JSONObject) { agentSessionUpdate(id: $id, input: { plan: $plan }) { success } }",
+            json!({ "id": session, "plan": plan }),
+        )
+    }
+
+    pub(crate) fn links(session: &str, links: &[SessionLink]) -> Self {
         // The links are written into the query as literals: a JSON string is
         // a GraphQL string, so no input type needs naming.
         let added = links
@@ -554,39 +542,16 @@ impl Api {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let mut declared = "$id: String!";
-        let mut input = Vec::new();
-        if plan.is_some() {
-            declared = "$id: String!, $plan: JSONObject";
-            input.push("plan: $plan".to_owned());
-        }
-        if !links.is_empty() {
-            input.push(format!("addedExternalUrls: [{added}]"));
-        }
-        if input.is_empty() {
-            return Ok(());
-        }
-        let query = format!(
-            "mutation UpdateSession({declared}) {{ \
-             agentSessionUpdate(id: $id, input: {{ {} }}) {{ success }} }}",
-            input.join(", ")
-        );
-        let mut variables = json!({ "id": session });
-        if let (Some(plan), Some(variables)) = (plan, variables.as_object_mut()) {
-            variables.insert("plan".to_owned(), plan.clone());
-        }
-        self.mutate("agentSessionUpdate", &query, variables)
-            .await
-            .map(drop)
+        Self::new(
+            "agentSessionUpdate",
+            &format!(
+                "mutation UpdateSession($id: String!) {{ agentSessionUpdate(id: $id, input: {{ addedExternalUrls: [{added}] }}) {{ success }} }}"
+            ),
+            json!({ "id": session }),
+        )
     }
 
-    /// Adds `activity` to the session: passing when it is, and a question
-    /// that offers answers with the `select` signal.
-    pub(crate) async fn create_activity(
-        &self,
-        session: &str,
-        activity: &Activity,
-    ) -> Result<(), ApiError> {
+    pub(crate) fn activity(session: &str, activity: &Activity) -> Self {
         let mut declared = vec!["$id: String!", "$content: JSONObject!"];
         let mut input = vec!["agentSessionId: $id", "content: $content"];
         let mut variables = serde_json::Map::new();
@@ -608,22 +573,16 @@ impl Api {
             declared.join(", "),
             input.join(", ")
         );
-        self.mutate("agentActivityCreate", &query, Value::Object(variables))
-            .await
-            .map(drop)
+        Self::new("agentActivityCreate", &query, Value::Object(variables))
     }
 
-    /// Updates the issue `issue` (its id) with `input`, an
-    /// `IssueUpdateInput`.
-    pub(crate) async fn update_issue(&self, issue: &str, input: Value) -> Result<(), ApiError> {
-        self.mutate(
+    pub(crate) fn issue(issue: &str, input: Value) -> Self {
+        Self::new(
             "issueUpdate",
             "mutation Claim($id: String!, $input: IssueUpdateInput!) { \
              issueUpdate(id: $id, input: $input) { success } }",
             json!({ "id": issue, "input": input }),
         )
-        .await
-        .map(drop)
     }
 }
 
@@ -637,11 +596,6 @@ pub(crate) fn has_plan(plan: Option<&Value>) -> bool {
             .map_or(!map.is_empty(), |entries| !entries.is_empty()),
         _ => false,
     }
-}
-
-/// The prompts already on `session`.
-fn initial_prompts(session: &Value) -> Vec<Seen> {
-    initial_prompts_nodes(session.pointer("/activities/nodes"))
 }
 
 fn initial_prompts_nodes(nodes: Option<&Value>) -> Vec<Seen> {
@@ -672,6 +626,14 @@ pub(crate) const ISSUE_FIELDS: &str = "id identifier url title description branc
 pub(crate) const ISSUE_STATE_FIELDS: &str = "id identifier delegate { id } state { id name type } \
     team { id states { nodes { id name type position } } }";
 
+fn issue_fields(prefetch: bool) -> &'static str {
+    if prefetch {
+        ISSUE_FIELDS
+    } else {
+        ISSUE_STATE_FIELDS
+    }
+}
+
 fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|s| !s.is_empty())
 }
@@ -686,87 +648,70 @@ fn wire_author_name(user: Option<&WireActor>, external_user: Option<&WireActor>)
 }
 
 #[derive(Deserialize, Default)]
+#[serde(default)]
 struct WireId {
-    #[serde(default)]
     id: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
+#[serde(default)]
 struct WireNamed {
-    #[serde(default)]
     id: Option<String>,
-    #[serde(default)]
     name: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct WireActor {
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
     display_name: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
+#[serde(default)]
 struct WireState {
-    #[serde(default)]
     id: Option<String>,
-    #[serde(default)]
     name: Option<String>,
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type")]
     kind: Option<String>,
-    #[serde(default)]
     position: Option<f64>,
 }
 
 #[derive(Deserialize, Default)]
+#[serde(default)]
 struct WireParent {
-    #[serde(default)]
     identifier: Option<String>,
-    #[serde(default)]
     title: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct WireAttachment {
-    #[serde(default)]
     title: Option<String>,
-    #[serde(default)]
     url: Option<String>,
-    #[serde(default)]
     source_type: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct WireComment {
-    #[serde(default)]
     id: Option<String>,
-    #[serde(default)]
     created_at: Option<String>,
-    #[serde(default)]
     body: Option<String>,
-    #[serde(default)]
     user: Option<WireActor>,
-    #[serde(default)]
     external_user: Option<WireActor>,
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct WirePageInfo {
-    #[serde(default)]
     has_next_page: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct WireComments {
-    #[serde(default)]
     page_info: Option<WirePageInfo>,
-    #[serde(default)]
     nodes: Option<Vec<WireComment>>,
 }
 
@@ -776,154 +721,119 @@ struct WireNodes<T> {
     nodes: Option<Vec<T>>,
 }
 
+fn nodes<T>(connection: Option<WireNodes<T>>) -> std::vec::IntoIter<T> {
+    connection
+        .and_then(|c| c.nodes)
+        .unwrap_or_default()
+        .into_iter()
+}
+
 #[derive(Deserialize, Default)]
+#[serde(default)]
 struct WireLinkedNode {
-    #[serde(default)]
     identifier: Option<String>,
-    #[serde(default)]
     title: Option<String>,
-    #[serde(default)]
     url: Option<String>,
-    #[serde(default)]
     state: Option<WireNamed>,
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct WireRelation {
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type")]
     kind: Option<String>,
-    #[serde(default)]
     related_issue: Option<WireLinkedNode>,
-    #[serde(default)]
     issue: Option<WireLinkedNode>,
 }
 
 #[derive(Deserialize, Default)]
+#[serde(default)]
 struct WireTeam {
-    #[serde(default)]
     id: Option<String>,
-    #[serde(default)]
     states: Option<WireNodes<WireState>>,
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct WireIssueQuery {
-    #[serde(default)]
     viewer: Option<WireId>,
-    #[serde(default)]
     issue: Option<WireIssue>,
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct WireIssue {
-    #[serde(default)]
     id: Option<String>,
-    #[serde(default)]
     identifier: Option<String>,
-    #[serde(default)]
     url: Option<String>,
-    #[serde(default)]
     title: Option<String>,
-    #[serde(default)]
     description: Option<String>,
-    #[serde(default)]
     branch_name: Option<String>,
-    #[serde(default)]
     priority_label: Option<String>,
-    #[serde(default)]
     delegate: Option<WireId>,
-    #[serde(default)]
     state: Option<WireState>,
-    #[serde(default)]
     assignee: Option<WireActor>,
-    #[serde(default)]
     parent: Option<WireParent>,
-    #[serde(default)]
     project: Option<WireNamed>,
-    #[serde(default)]
     labels: Option<WireNodes<WireNamed>>,
-    #[serde(default)]
     attachments: Option<WireNodes<WireAttachment>>,
-    #[serde(default)]
     comments: Option<WireComments>,
-    #[serde(default)]
     children: Option<WireNodes<WireLinkedNode>>,
-    #[serde(default)]
     relations: Option<WireNodes<WireRelation>>,
-    #[serde(default)]
     inverse_relations: Option<WireNodes<WireRelation>>,
-    #[serde(default)]
     team: Option<WireTeam>,
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct WireSourceComment {
-    #[serde(default)]
     id: Option<String>,
-    #[serde(default)]
     body: Option<String>,
-    #[serde(default)]
     user: Option<WireActor>,
-    #[serde(default)]
     external_user: Option<WireActor>,
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct WireAnswer {
-    #[serde(default)]
     created_at: Option<String>,
-    #[serde(default)]
     content: Option<WireAnswerContent>,
 }
 
 #[derive(Deserialize, Default)]
+#[serde(default)]
 struct WireAnswerContent {
-    #[serde(rename = "__typename", default)]
+    #[serde(rename = "__typename")]
     kind: Option<String>,
-    #[serde(default)]
     body: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct WireSessionQuery {
-    #[serde(default)]
     viewer: Option<WireId>,
-    #[serde(default)]
     agent_session: Option<WireSession>,
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct WireSession {
-    #[serde(default)]
     created_at: Option<String>,
-    #[serde(default)]
     url: Option<String>,
-    #[serde(default)]
     plan: Option<Value>,
-    #[serde(default)]
     source_comment: Option<WireSourceComment>,
-    #[serde(default)]
     issue: Option<WireIssue>,
-    #[serde(default)]
     activities: Option<Value>,
-    #[serde(default)]
     answers: Option<WireNodes<WireAnswer>>,
 }
 
 impl WireSession {
     fn into_session(self, id: &str, viewer_id: Option<&str>) -> Session {
-        let fallback_issue = self
+        let issue = self
             .issue
             .as_ref()
             .and_then(|issue| non_empty(issue.identifier.clone()));
-        let fallback_issue_id = self.issue.as_ref().and_then(|issue| issue.id.clone());
+        let issue_id = self.issue.as_ref().and_then(|issue| issue.id.clone());
         let issue_details = self.issue.and_then(|found| found.into_details(viewer_id));
         let source_comment = self.source_comment.and_then(|comment| {
             Some(SourceComment {
@@ -932,34 +842,24 @@ impl WireSession {
                 body: comment.body?,
             })
         });
-        let latest_answer = self
-            .answers
-            .as_ref()
-            .and_then(|answers| answers.nodes.as_ref())
-            .and_then(|nodes| nodes.first());
+        let latest_answer = nodes(self.answers).next().unwrap_or_default();
         let last_elicitation = latest_answer
-            .and_then(|node| node.content.as_ref())
+            .content
             .filter(|content| content.kind.as_deref() == Some("AgentActivityElicitationContent"))
-            .and_then(|content| content.body.clone());
+            .and_then(|content| content.body);
         Session {
             id: id.to_owned(),
             created_at: self.created_at,
             url: self.url,
             has_plan: has_plan(self.plan.as_ref()),
-            issue: issue_details
-                .as_ref()
-                .and_then(|d| (!d.identifier.is_empty()).then(|| d.identifier.clone()))
-                .or(fallback_issue),
-            issue_id: issue_details
-                .as_ref()
-                .map(|d| d.id.clone())
-                .or(fallback_issue_id),
+            issue,
+            issue_id,
             issue_details,
             source_comment,
             initial_prompts: initial_prompts_nodes(
                 self.activities.as_ref().and_then(|a| a.get("nodes")),
             ),
-            answered_at: latest_answer.and_then(|node| node.created_at.clone()),
+            answered_at: latest_answer.created_at,
             last_elicitation,
         }
     }
@@ -972,18 +872,10 @@ impl WireIssue {
             let ident = non_empty(parent.identifier)?;
             Some((ident, non_empty(parent.title).unwrap_or_default()))
         });
-        let labels = self
-            .labels
-            .and_then(|c| c.nodes)
-            .unwrap_or_default()
-            .into_iter()
+        let labels = nodes(self.labels)
             .filter_map(|label| non_empty(label.name))
             .collect();
-        let attachments = self
-            .attachments
-            .and_then(|c| c.nodes)
-            .unwrap_or_default()
-            .into_iter()
+        let attachments = nodes(self.attachments)
             .filter_map(|att| {
                 let url = att.url?;
                 let title = non_empty(att.title).unwrap_or_else(|| url.clone());
@@ -1028,31 +920,21 @@ impl WireIssue {
                 .then_with(|| a.id.cmp(&b.id))
         });
 
-        let linked_issues = collect_linked_issues(
-            self.children.and_then(|c| c.nodes),
-            self.relations.and_then(|r| r.nodes),
-            self.inverse_relations.and_then(|r| r.nodes),
-        );
-
-        let (team_id, team_states) = match self.team {
-            Some(team) => (
-                non_empty(team.id),
-                team.states
-                    .and_then(|s| s.nodes)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|state| {
-                        Some(TeamState {
-                            id: state.id?,
-                            name: state.name.unwrap_or_default(),
-                            state_type: state.kind.unwrap_or_default(),
-                            position: state.position.unwrap_or(0.0),
-                        })
-                    })
-                    .collect(),
-            ),
-            None => (None, Vec::new()),
-        };
+        let linked_issues =
+            collect_linked_issues(self.children, self.relations, self.inverse_relations);
+        let team = self.team.unwrap_or_default();
+        let team_states = nodes(team.states)
+            .filter_map(|state| {
+                Some(TeamState {
+                    id: state.id?,
+                    name: state.name.unwrap_or_default(),
+                    state_type: state.kind.unwrap_or_default(),
+                    position: state.position.unwrap_or(0.0),
+                })
+            })
+            .collect();
+        let project = self.project.unwrap_or_default();
+        let state = self.state.unwrap_or_default();
 
         Some(IssueDetails {
             id,
@@ -1061,14 +943,14 @@ impl WireIssue {
             title: non_empty(self.title).unwrap_or_default(),
             description: non_empty(self.description),
             branch_name: non_empty(self.branch_name),
-            state_id: self.state.as_ref().and_then(|s| non_empty(s.id.clone())),
-            state_name: self.state.as_ref().and_then(|s| non_empty(s.name.clone())),
-            state_type: self.state.and_then(|s| non_empty(s.kind)),
+            state_id: non_empty(state.id),
+            state_name: non_empty(state.name),
+            state_type: non_empty(state.kind),
             priority_label: non_empty(self.priority_label),
             assignee_name: self.assignee.and_then(|a| non_empty(a.name)),
             parent,
-            project_id: self.project.as_ref().and_then(|p| non_empty(p.id.clone())),
-            project_name: self.project.and_then(|p| non_empty(p.name)),
+            project_id: non_empty(project.id),
+            project_name: non_empty(project.name),
             labels,
             attachments,
             comments,
@@ -1076,16 +958,16 @@ impl WireIssue {
             linked_issues,
             viewer_id: viewer_id.filter(|v| !v.is_empty()).map(str::to_owned),
             delegate_id: self.delegate.and_then(|d| non_empty(d.id)),
-            team_id,
+            team_id: non_empty(team.id),
             team_states,
         })
     }
 }
 
 fn collect_linked_issues(
-    children: Option<Vec<WireLinkedNode>>,
-    relations: Option<Vec<WireRelation>>,
-    inverse_relations: Option<Vec<WireRelation>>,
+    children: Option<WireNodes<WireLinkedNode>>,
+    relations: Option<WireNodes<WireRelation>>,
+    inverse_relations: Option<WireNodes<WireRelation>>,
 ) -> Vec<LinkedIssue> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -1104,29 +986,26 @@ fn collect_linked_issues(
             state_name: node.state.and_then(|s| non_empty(s.name)),
         });
     };
-    for child in children.unwrap_or_default() {
+    for child in nodes(children) {
         push("sub-issue", child);
     }
-    for rel in relations.unwrap_or_default() {
-        if let Some(other) = rel.related_issue {
-            let kind = match rel.kind.as_deref().unwrap_or("related") {
-                "blocks" => "blocks",
-                "duplicate" => "duplicate of",
-                "related" => "related to",
-                other_kind => other_kind,
+    for (inverse, relations) in [(false, relations), (true, inverse_relations)] {
+        for rel in nodes(relations) {
+            let kind = match (rel.kind.as_deref().unwrap_or("related"), inverse) {
+                ("blocks", false) => "blocks",
+                ("blocks", true) => "blocked by",
+                ("duplicate", false) => "duplicate of",
+                ("duplicate", true) => "duplicated by",
+                ("related", _) => "related to",
+                (kind, _) => kind,
             };
-            push(kind, other);
-        }
-    }
-    for rel in inverse_relations.unwrap_or_default() {
-        if let Some(other) = rel.issue {
-            let kind = match rel.kind.as_deref().unwrap_or("related") {
-                "blocks" => "blocked by",
-                "duplicate" => "duplicated by",
-                "related" => "related to",
-                other_kind => other_kind,
-            };
-            push(kind, other);
+            if let Some(other) = if inverse {
+                rel.issue
+            } else {
+                rel.related_issue
+            } {
+                push(kind, other);
+            }
         }
     }
     out

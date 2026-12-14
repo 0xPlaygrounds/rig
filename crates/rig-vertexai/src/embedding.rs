@@ -31,7 +31,7 @@ use rig_core::wire::{
     Body, Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire, WireFrame,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::VertexAi;
 use crate::client::{
@@ -326,36 +326,42 @@ impl Wire for PredictEmbedding {
             )));
         }
 
-        let instances: Vec<Value> = texts
-            .into_iter()
-            .map(|content| {
-                let mut obj = Map::new();
-                obj.insert("content".to_owned(), Value::String(content));
-                if let Some(ref task) = self.task_type {
-                    obj.insert(
-                        "task_type".to_owned(),
-                        Value::String(task.as_str().to_owned()),
-                    );
-                }
-                Value::Object(obj)
+        #[derive(Serialize)]
+        struct Instance<'a> {
+            content: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            task_type: Option<&'a VertexEmbeddingTaskType>,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Parameters {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            output_dimensionality: Option<usize>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            auto_truncate: Option<bool>,
+        }
+        #[derive(Serialize)]
+        struct Batch<'a> {
+            instances: Vec<Instance<'a>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            parameters: Option<Parameters>,
+        }
+        let instances = texts
+            .iter()
+            .map(|content| Instance {
+                content,
+                task_type: self.task_type.as_ref(),
             })
             .collect();
-
-        let mut root = Map::new();
-        root.insert("instances".to_owned(), Value::Array(instances));
-
-        let mut params = Map::new();
-        if let Some(dim) = self.dimensions {
-            params.insert("outputDimensionality".to_owned(), Value::from(dim));
-        }
-        if let Some(auto_truncate) = self.auto_truncate {
-            params.insert("autoTruncate".to_owned(), Value::Bool(auto_truncate));
-        }
-        if !params.is_empty() {
-            root.insert("parameters".to_owned(), Value::Object(params));
-        }
-
-        let bytes = serde_json::to_vec(&Value::Object(root))?;
+        let parameters =
+            (self.dimensions.is_some() || self.auto_truncate.is_some()).then_some(Parameters {
+                output_dimensionality: self.dimensions,
+                auto_truncate: self.auto_truncate,
+            });
+        let bytes = serde_json::to_vec(&Batch {
+            instances,
+            parameters,
+        })?;
         let request = http::Request::post(endpoint)
             .header(http::header::CONTENT_TYPE, "application/json")
             .body(Body::Bytes(bytes))?;

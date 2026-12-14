@@ -54,11 +54,55 @@ pub(crate) fn render_prompt(
 ) -> Result<String, CandleError> {
     validate_common_request(request)?;
     validate_protocol_inputs(request, protocol)?;
-    match protocol {
-        ConversationProtocol::Llama3 => render_plain_chat(request, ConversationProtocol::Llama3),
-        ConversationProtocol::SmolLm2 => render_plain_chat(request, ConversationProtocol::SmolLm2),
-        ConversationProtocol::Qwen3 => render_qwen3(request),
+    if !protocol.accepts_tools() {
+        if !request.tools.is_empty() {
+            return Err(CandleError::UnsupportedFeature(
+                "tools require the Qwen3 conversation protocol".to_string(),
+            ));
+        }
+        if request.tool_choice.is_some() {
+            return Err(CandleError::UnsupportedFeature(
+                "tool_choice requires the Qwen3 conversation protocol".to_string(),
+            ));
+        }
     }
+    let messages = &request.chat_history;
+    let (turn_start, role_suffix, turn_end, mut rendered): (&str, &str, &str, String) =
+        match protocol {
+            ConversationProtocol::Llama3 => (
+                START_HEADER,
+                "<|end_header_id|>\n\n",
+                END_OF_TURN,
+                String::from(BEGIN_OF_TEXT),
+            ),
+            ConversationProtocol::SmolLm2 => (
+                IM_START,
+                "\n",
+                "<|im_end|>\n",
+                if matches!(messages.first().map(|m| &**m), Some(Message::System { .. })) {
+                    String::new()
+                } else {
+                    format!("{IM_START}system\n{SMOLLM2_DEFAULT_SYSTEM_PROMPT}{IM_END}\n")
+                },
+            ),
+            ConversationProtocol::Qwen3 => return render_qwen3(request),
+        };
+    for message in messages {
+        let role = match &**message {
+            Message::System { .. } => "system",
+            Message::User { .. } => "user",
+            Message::Assistant(_) => "assistant",
+        };
+        rendered.push_str(turn_start);
+        rendered.push_str(role);
+        rendered.push_str(role_suffix);
+        write_plain_message_content(message, &mut rendered)?;
+        rendered.push_str(turn_end);
+    }
+    rendered.push_str(turn_start);
+    rendered.push_str("assistant");
+    rendered.push_str(role_suffix);
+    Ok(rendered)
 }
 
 fn reserved_markers(protocol: ConversationProtocol) -> &'static [&'static str] {
@@ -299,67 +343,6 @@ fn validate_tool_definition(tool: &ToolDefinition) -> Result<(), CandleError> {
     Ok(())
 }
 
-fn render_plain_chat(
-    request: &CompletionRequest,
-    family: ConversationProtocol,
-) -> Result<String, CandleError> {
-    if !request.tools.is_empty() {
-        return Err(CandleError::UnsupportedFeature(
-            "tools require the Qwen3 conversation protocol".to_string(),
-        ));
-    }
-    if request.tool_choice.is_some() {
-        return Err(CandleError::UnsupportedFeature(
-            "tool_choice requires the Qwen3 conversation protocol".to_string(),
-        ));
-    }
-    let messages = &request.chat_history;
-    let (turn_start, role_suffix, turn_end, mut rendered): (&str, &str, &str, String) = match family
-    {
-        ConversationProtocol::Llama3 => (
-            START_HEADER,
-            const_concat_llama3_role_suffix(),
-            END_OF_TURN,
-            String::from(BEGIN_OF_TEXT),
-        ),
-        ConversationProtocol::SmolLm2 => (
-            IM_START,
-            "\n",
-            const_concat_smollm2_turn_end(),
-            if matches!(messages.first().map(|m| &**m), Some(Message::System { .. })) {
-                String::new()
-            } else {
-                format!("{IM_START}system\n{SMOLLM2_DEFAULT_SYSTEM_PROMPT}{IM_END}\n")
-            },
-        ),
-        ConversationProtocol::Qwen3 => {
-            return Err(CandleError::UnsupportedModelFamily(
-                "Qwen3 requires its dedicated conversation renderer".to_string(),
-            ));
-        }
-    };
-    for message in messages {
-        let role = plain_message_role(message)?;
-        rendered.push_str(turn_start);
-        rendered.push_str(role);
-        rendered.push_str(role_suffix);
-        write_plain_message_content(message, &mut rendered)?;
-        rendered.push_str(turn_end);
-    }
-    rendered.push_str(turn_start);
-    rendered.push_str("assistant");
-    rendered.push_str(role_suffix);
-    Ok(rendered)
-}
-
-const fn const_concat_llama3_role_suffix() -> &'static str {
-    "<|end_header_id|>\n\n"
-}
-
-const fn const_concat_smollm2_turn_end() -> &'static str {
-    "<|im_end|>\n"
-}
-
 fn unsupported_user_content(item: &UserContent) -> CandleError {
     CandleError::UnsupportedPromptContent(match item {
         UserContent::Text(_) => "text content",
@@ -369,14 +352,6 @@ fn unsupported_user_content(item: &UserContent) -> CandleError {
         UserContent::Video(_) => "video content",
         UserContent::Document(_) => "message document content",
     })
-}
-
-fn plain_message_role(message: &Message) -> Result<&'static str, CandleError> {
-    match message {
-        Message::System { .. } => Ok("system"),
-        Message::User { .. } => Ok("user"),
-        Message::Assistant(_) => Ok("assistant"),
-    }
 }
 
 fn write_plain_message_content(message: &Message, out: &mut String) -> Result<(), CandleError> {

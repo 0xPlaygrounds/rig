@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::harness::{
     ContextSnapshot, Event, HANDSHAKE_TIMEOUT, Harness, Launch, Part, Prompt, Running, Steer,
-    ToolChannel, arm, failure, parse_effort, parse_usage, refusal, signed_out, spawn, spawn_driver,
+    ToolChannel, failure, mcp_blocks, parse_effort, parse_usage, refusal, signed_out, spawn_driver,
     sum_io,
 };
 use crate::rpc::{
@@ -196,52 +196,32 @@ impl<A: Agent> Harness for Acp<A> {
     }
 
     fn start(&self, launch: Launch<'_>) -> Result<Running, String> {
-        let Launch {
-            mut command,
-            dir,
-            resume,
-            system,
-            model,
-            effort,
-            mcp,
-            tools,
-        } = launch;
-        let (entry, calls) = mcp.open(Arc::clone(tools))?;
+        let mut command = launch.command;
+        let dir = launch.dir;
+        let (entry, calls) = launch.mcp.open(launch.tools.clone())?;
         let opening = Opening {
             dir: dir.to_path_buf(),
-            resume: resume.map(str::to_owned),
-            system: system.to_owned(),
-            model: model.to_owned(),
-            effort,
+            resume: launch.resume.map(str::to_owned),
+            system: launch.system.to_owned(),
+            model: launch.model.to_owned(),
+            effort: launch.effort,
             mcp_url: entry.url().to_owned(),
             mcp_token: entry.token().to_owned(),
-            tools: tools
+            tools: launch
+                .tools
                 .iter()
                 .map(|tool| tool.name.as_str().to_owned())
                 .collect(),
         };
         command.current_dir(dir);
         self.0.prepare(&mut command, &opening)?;
-        let (process, pipes) = spawn(command)?;
-        let (running, ends) = arm(
-            process,
-            pipes.stderr,
-            ToolChannel::mcp(entry, calls, self.0.relists()),
-        );
         let agent = self.0.clone();
-        let events = ends.events.clone();
-        spawn_driver(agent.name(), ends.stderr, ends.events, async move {
-            let mut peer = Peer::new(pipes.stdout, pipes.stdin, events, agent);
-            converse(
-                &mut peer,
-                opening,
-                ends.prompted,
-                ends.steered,
-                ends.stopped,
-            )
-            .await
-        });
-        Ok(running)
+        let tools = ToolChannel::mcp(entry, calls, agent.relists());
+        spawn_driver(Some(agent.name()), command, tools, |ends| async move {
+            let mut wire = Peer::new(ends.stdout, ends.stdin, ends.events, agent);
+            let (prompts, steers, stops) = (ends.prompted, ends.steered, ends.stopped);
+            converse(&mut wire, opening, prompts, steers, stops).await
+        })
     }
 }
 
@@ -308,31 +288,18 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
         }
     }
 
-    /// Returns the synthetic prompt completion payload if `message` is an
-    /// agent-specific notification ending the active prompt.
-    fn prompt_ended(&self, message: &Value) -> Option<Value> {
-        let prompt = self.prompt.as_deref()?;
-        let method = message.get("method")?.as_str()?;
-        let params = message.get("params").unwrap_or(&Value::Null);
-        self.agent.ended(method, params, prompt)
-    }
-
     /// Sends a request and waits for its answer, handling what the agent
     /// sends meanwhile.
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
         let id = self.transport.send_request(method, params, true).await?;
         loop {
             let message = self.transport.next_object().await?;
-            let answers = message.get("method").is_none()
-                && message.get("id").and_then(Value::as_u64) == Some(id);
-            if !answers {
-                if let Some(result) = self.prompt_ended(&message) {
-                    return Ok(result);
-                }
-                self.incoming(&message).await?;
-                continue;
+            if message.get("method").is_none()
+                && message.get("id").and_then(Value::as_u64) == Some(id)
+            {
+                return parse_response(&message);
             }
-            return parse_response(&message);
+            self.incoming(&message).await?;
         }
     }
 
@@ -349,9 +316,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
         steers: &mut mpsc::UnboundedReceiver<Steer>,
         (turn, stopped, stops): (u64, &mut u64, &mut mpsc::UnboundedReceiver<u64>),
     ) -> Result<Value, RpcError> {
-        enum PendingSteer {
-            Request(u64, oneshot::Sender<Result<(), String>>),
-            Prompt(u64, oneshot::Sender<Result<(), String>>),
+        struct PendingSteer {
+            id: u64,
+            prompt: bool,
+            taken: oneshot::Sender<Result<(), String>>,
         }
         let mut id = self
             .transport
@@ -376,61 +344,48 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
                     continue;
                 }
                 Some(steer) = steers.recv(), if steering.is_none() => {
-                    steering = Some(match self.agent.steer(&self.started, session, &steer.parts) {
-                        Some(Steering::Request(method, params)) => PendingSteer::Request(
-                            self.transport.send_request(method, params, true).await?,
-                            steer.taken,
-                        ),
-                        Some(Steering::Prompt) => {
-                            let asked = json!({ "sessionId": session, "prompt": blocks(&steer.parts) });
-                            PendingSteer::Prompt(
-                                self.transport.send_request("session/prompt", asked, true).await?,
-                                steer.taken,
-                            )
-                        }
+                    let (method, params, prompt) = match self.agent.steer(&self.started, session, &steer.parts) {
+                        Some(Steering::Request(method, params)) => (method, params, false),
+                        Some(Steering::Prompt) => ("session/prompt", json!({ "sessionId": session, "prompt": mcp_blocks(&steer.parts) }), true),
                         None => {
                             let _ = steer.taken.send(Err(format!("{} takes none", self.agent.name())));
                             continue;
                         }
-                    });
+                    };
+                    let id = self.transport.send_request(method, params, true).await?;
+                    steering = Some(PendingSteer { id, prompt, taken: steer.taken });
                     continue;
                 }
             };
-            let answers = message
-                .get("method")
-                .is_none()
-                .then(|| message.get("id").and_then(Value::as_u64))
-                .flatten();
-            if answers == Some(id) {
-                match (steering.take(), parse_response(&message)) {
+            if let Some(method) = message.get("method") {
+                // Some agents end the prompt by notification instead of answering it.
+                if let (Some(prompt), Some(method)) = (self.prompt.as_deref(), method.as_str())
+                    && let Some(result) = self.agent.ended(
+                        method,
+                        message.get("params").unwrap_or(&Value::Null),
+                        prompt,
+                    )
+                {
+                    return Ok(result);
+                }
+            } else if let Some(answer) = message.get("id").and_then(Value::as_u64) {
+                if answer == id {
+                    let result = parse_response(&message)?;
+                    let Some(next) = steering.take().filter(|next| next.prompt) else {
+                        return Ok(result);
+                    };
                     // The agent ended this prompt to go on under the next.
-                    (Some(PendingSteer::Prompt(next, taken)), Ok(result)) => {
-                        self.count(&result);
-                        let _ = taken.send(Ok(()));
-                        id = next;
-                        continue;
-                    }
-                    (_, result) => return result,
+                    self.count(&result);
+                    let _ = next.taken.send(Ok(()));
+                    id = next.id;
+                } else if let Some(steer) = steering.take_if(|steer| steer.id == answer) {
+                    let _ = steer.taken.send(match parse_response(&message) {
+                        Ok(result) if steer.prompt || self.agent.steered(&result) => Ok(()),
+                        Ok(_) => Err(format!("{} did not take the message", self.agent.name())),
+                        Err(refused) => Err(refused.to_string()),
+                    });
                 }
-            }
-            if let Some(pending) = steering.take_if(|steer| match steer {
-                PendingSteer::Request(sid, _) | PendingSteer::Prompt(sid, _) => {
-                    answers == Some(*sid)
-                }
-            }) {
-                let (taken, is_prompt) = match pending {
-                    PendingSteer::Prompt(_, taken) => (taken, true),
-                    PendingSteer::Request(_, taken) => (taken, false),
-                };
-                let _ = taken.send(match parse_response(&message) {
-                    Ok(result) if is_prompt || self.agent.steered(&result) => Ok(()),
-                    Ok(_) => Err(format!("{} did not take the message", self.agent.name())),
-                    Err(refused) => Err(refused.to_string()),
-                });
                 continue;
-            }
-            if let Some(result) = self.prompt_ended(&message) {
-                return Ok(result);
             }
             self.incoming(&message).await?;
         }
@@ -529,17 +484,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
             _ => None,
         }
     }
-}
-
-/// A prompt's parts as content blocks.
-fn blocks(parts: &[Part]) -> Vec<Value> {
-    let block = |part: &Part| match part {
-        Part::Text(text) => json!({ "type": "text", "text": text }),
-        Part::Image { media_type, data } => {
-            json!({ "type": "image", "mimeType": media_type, "data": data })
-        }
-    };
-    parts.iter().map(block).collect()
 }
 
 /// The outcome of a permission request: the first option that allows the
@@ -656,7 +600,7 @@ where
                 "text": format!("<instructions>\n{system}\n</instructions>\n"),
             }));
         }
-        blocks.extend(self::blocks(&prompt.parts));
+        blocks.extend(mcp_blocks(&prompt.parts));
         let named = uuid::Uuid::new_v4().to_string();
         let mut asked = json!({ "sessionId": session, "prompt": blocks });
         if let (Some(meta), Some(asked)) = (agent.prompt_meta(&named), asked.as_object_mut()) {

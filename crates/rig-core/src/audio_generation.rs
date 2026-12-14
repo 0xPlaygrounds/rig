@@ -2,11 +2,11 @@
 //!
 //! ```no_run
 //! use rig_core::DynModel;
-//! use rig_core::audio_generation::AudioGenerationRequestBuilder;
+//! use rig_core::audio_generation::AudioGenerationRequest;
 //! use rig_core::operation::AudioGeneration;
 //!
 //! # async fn example(model: DynModel<AudioGeneration>, voice: &str) -> Result<(), Box<dyn std::error::Error>> {
-//! let request = AudioGenerationRequestBuilder::new("Hello", voice).build();
+//! let request = AudioGenerationRequest::new("Hello", voice);
 //! let response = model.call(request).await?;
 //! # let _ = response;
 //! # Ok(())
@@ -110,54 +110,43 @@ pub struct AudioGenerationRequest {
 }
 
 /// Builds a speech request for a text and voice. The speed defaults to 1.0.
-pub struct AudioGenerationRequestBuilder {
-    request: AudioGenerationRequest,
-}
-
-impl AudioGenerationRequestBuilder {
+impl AudioGenerationRequest {
     /// A request to speak `text` in `voice`.
     pub fn new(text: impl Into<String>, voice: impl Into<String>) -> Self {
         Self {
-            request: AudioGenerationRequest {
-                text: text.into(),
-                voice: voice.into(),
-                speed: 1.0,
-                format: None,
-                instructions: None,
-                additional_params: None,
-            },
+            text: text.into(),
+            voice: voice.into(),
+            speed: 1.0,
+            format: None,
+            instructions: None,
+            additional_params: None,
         }
     }
 
     /// The speed of the generated audio.
     pub fn speed(mut self, speed: f32) -> Self {
-        self.request.speed = speed;
+        self.speed = speed;
         self
     }
 
     /// Sets the requested output [`AudioEncoding`].
     pub fn format(mut self, format: AudioEncoding) -> Self {
-        self.request.format = Some(format);
+        self.format = Some(format);
         self
     }
 
     /// Sets style or delivery instructions for instruction-capable speech models.
     pub fn instructions(mut self, instructions: impl Into<String>) -> Self {
-        self.request.instructions = Some(instructions.into());
+        self.instructions = Some(instructions.into());
         self
     }
 
     /// Merges provider-specific parameters over earlier ones, key by key for
     /// JSON objects; `None` clears existing parameters.
     pub fn additional_params(mut self, params: impl Into<Option<Value>>) -> Self {
-        self.request.additional_params =
-            crate::json_utils::merge_params(self.request.additional_params.take(), params.into());
+        self.additional_params =
+            crate::json_utils::merge_params(self.additional_params.take(), params.into());
         self
-    }
-
-    /// Builds the audio generation request.
-    pub fn build(self) -> AudioGenerationRequest {
-        self.request
     }
 }
 

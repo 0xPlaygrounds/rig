@@ -765,7 +765,7 @@ async fn no_gemini_wire_puts_the_key_in_its_url() {
     };
     use crate::providers::gemini::model_listing::Models;
     use crate::providers::gemini::{GeminiConfig, completion::GenerateContent};
-    use crate::transcription::TranscriptionRequestBuilder;
+    use crate::transcription::TranscriptionRequest;
     use crate::wire::{Mode, Wire};
 
     const KEY: &str = "not-a-real-gemini-key";
@@ -805,10 +805,9 @@ async fn no_gemini_wire_puts_the_key_in_its_url() {
         ),
         (
             "transcription",
-            gemini.transcription(MODEL).encode(
-                TranscriptionRequestBuilder::new(b"audio".to_vec()).build(),
-                Mode::Unary,
-            ),
+            gemini
+                .transcription(MODEL)
+                .encode(TranscriptionRequest::new(b"audio".to_vec()), Mode::Unary),
         ),
         (
             "cache create",
@@ -840,7 +839,7 @@ async fn no_gemini_wire_puts_the_key_in_its_url() {
     encoded.push((
         "image generation",
         gemini.image_generation(MODEL).encode(
-            crate::image_generation::ImageGenerationRequestBuilder::new("probe").build(),
+            crate::image_generation::ImageGenerationRequest::new("probe"),
             Mode::Unary,
         ),
     ));

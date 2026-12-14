@@ -237,12 +237,11 @@ impl SearchResult {
     pub fn into_result<T: DeserializeOwned>(
         self,
     ) -> Result<VectorSearchResult<T>, VectorStoreError> {
-        Ok(VectorSearchResult {
-            score: self.distance,
-            id: self.id.to_string(),
-            document: rig_core::json_utils::from_value(&self.document)
-                .map_err(VectorStoreError::JsonError)?,
-        })
+        Ok(VectorSearchResult::new(
+            self.distance,
+            self.id.to_string(),
+            rig_core::json_utils::from_value(&self.document)?,
+        ))
     }
 }
 
@@ -285,15 +284,7 @@ impl PostgresVectorStore {
             });
         }
 
-        let embedded_query: pgvector::Vector = self
-            .model
-            .embed_text(req.query())
-            .await?
-            .vec
-            .iter()
-            .map(|&x| x as f32)
-            .collect::<Vec<f32>>()
-            .into();
+        let embedded_query = pgvector::Vector::from(req.embed_f32(&self.model).await?);
 
         let (search_query, params) = render_search_query(
             &self.distance_function,
@@ -419,15 +410,10 @@ impl VectorStoreIndex for PostgresVectorStore {
     ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
         let rows: Vec<SearchResultOnlyId> = self.run_search(&req, false).await?;
 
-        let rows: Vec<VectorSearchIdResult> = rows
+        Ok(rows
             .into_iter()
-            .map(|row| VectorSearchIdResult {
-                score: row.distance,
-                id: row.id.to_string(),
-            })
-            .collect();
-
-        Ok(rows)
+            .map(|row| VectorSearchIdResult::new(row.distance, row.id.to_string()))
+            .collect())
     }
 }
 

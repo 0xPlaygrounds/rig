@@ -291,20 +291,25 @@ impl crate::completion::ReplayTarget for Responses {
     /// xAI's `input_image` takes none.
     fn encodes(&self, _model: &str, media: crate::completion::Media<'_>) -> bool {
         use crate::completion::{Media, Place};
-        use crate::message::{DocumentData, DocumentSourceKind as Source};
+        use crate::message::DocumentSourceKind as Source;
+        use crate::providers::openai::wire::{
+            Route,
+            route::{Document, Link},
+        };
         let quirks = &self.provider.dialect.quirks;
-        let file_ids = quirks.accepts_file_ids;
         match media {
             Media::Image(_, Place::Assistant) | Media::Audio(_) | Media::Video(_) => false,
-            Media::Image(image, _) => {
-                super::image_part(image).is_some()
-                    && (!matches!(image.data, Source::FileId(_))
-                        || file_ids && quirks.responses.contract != ResponsesContract::Xai)
-            }
-            Media::Document(document) => {
-                super::document_part(document).is_some()
-                    && (file_ids || !matches!(document.data, DocumentData::File(Source::FileId(_))))
-            }
+            Media::Image(image, _) => match image.data {
+                Source::FileId(_) => {
+                    quirks.accepts_file_ids && quirks.responses.contract != ResponsesContract::Xai
+                }
+                _ => Link::new(&image.data, image.media_type.as_ref()).is_some(),
+            },
+            Media::Document(document) => match Route::Responses.document(document) {
+                Some(Document::Id(_)) => quirks.accepts_file_ids,
+                Some(_) => true,
+                None => false,
+            },
         }
     }
 

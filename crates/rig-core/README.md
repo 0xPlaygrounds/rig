@@ -145,6 +145,10 @@ The built-in `rig_core::vector_store::in_memory_store::InMemoryVectorStore`
 stores serializable documents without requiring `Eq` or `Default`. Its custom
 ID callbacks accept closures that capture and mutate application state.
 
+Backends that can share a query between full and ID-only searches can implement
+`ProjectedIndex`. Select fields with `SearchProjection::WITH_DOCUMENT` and pass
+the document decoder to `SearchProjection::project`. ID searches skip it.
+
 Pass `VectorSearchRequest::new("guide", 5)` to `top_n` or `top_n_ids`.
 For several queries with the same filter, keep a
 `VectorSearchRequest::template().with_samples(5).with_filter(filter)` and
@@ -320,6 +324,12 @@ retargeted by an invalid handle. A 403 or 404 on an existing handle maps to
 `ProviderError::CacheExpired`, preserving the provider's reply because 403 can
 also indicate credential or quota problems. Cache creation does not apply this
 mapping, so authorization failures do not become recreation loops.
+
+## Media requests
+
+`AudioGenerationRequest::new(text, voice)`, `ImageGenerationRequest::new(prompt)`
+and `TranscriptionRequest::from_file(path)?` return the requests directly.
+Chain options on those values and pass them to `model.call` without `build()`.
 
 ## Decisions and original answers
 

@@ -184,6 +184,104 @@ pub struct VectorSearchIdResult {
     pub id: String,
 }
 
+impl<T> VectorSearchResult<T> {
+    /// Creates a match with its original score, ID and decoded document.
+    pub fn new(score: f64, id: String, document: T) -> Self {
+        Self {
+            score,
+            id,
+            document,
+        }
+    }
+}
+
+impl VectorSearchIdResult {
+    /// Creates a match with its original score and ID.
+    pub fn new(score: f64, id: String) -> Self {
+        Self { score, id }
+    }
+}
+
+/// An index that implements both [`VectorStoreIndex`] searches with one query.
+/// Select columns using [`SearchProjection::WITH_DOCUMENT`] and pass each
+/// result's document decoder to [`SearchProjection::project`].
+pub trait ProjectedIndex: WasmCompatSend + WasmCompatSync {
+    /// The backend's search filter.
+    type Filter: SearchFilter + WasmCompatSend + WasmCompatSync;
+
+    /// Runs the requested projection, preserving backend scores and order.
+    fn search<P: SearchProjection>(
+        &self,
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> impl std::future::Future<Output = Result<Vec<P>, VectorStoreError>> + WasmCompatSend;
+}
+
+mod sealed {
+    pub trait Projection {}
+    impl<T> Projection for super::VectorSearchResult<T> {}
+    impl Projection for super::VectorSearchIdResult {}
+}
+
+/// The fields needed by a vector search result. Only [`VectorSearchResult`]
+/// and [`VectorSearchIdResult`] select a projection.
+pub trait SearchProjection: sealed::Projection + Sized {
+    /// The type to decode when a document is requested.
+    type Document: DeserializeOwned;
+    /// Whether to request the document from the backend.
+    const WITH_DOCUMENT: bool;
+
+    /// Builds one hit. Only document projections invoke `decode`.
+    fn project(
+        score: f64,
+        id: String,
+        decode: impl FnOnce() -> Result<Self::Document, VectorStoreError>,
+    ) -> Result<Self, VectorStoreError>;
+}
+
+impl<T: DeserializeOwned> SearchProjection for VectorSearchResult<T> {
+    type Document = T;
+    const WITH_DOCUMENT: bool = true;
+
+    fn project(
+        score: f64,
+        id: String,
+        decode: impl FnOnce() -> Result<T, VectorStoreError>,
+    ) -> Result<Self, VectorStoreError> {
+        Ok(Self::new(score, id, decode()?))
+    }
+}
+
+impl SearchProjection for VectorSearchIdResult {
+    type Document = ();
+    const WITH_DOCUMENT: bool = false;
+
+    fn project(
+        score: f64,
+        id: String,
+        _: impl FnOnce() -> Result<(), VectorStoreError>,
+    ) -> Result<Self, VectorStoreError> {
+        Ok(Self::new(score, id))
+    }
+}
+
+impl<I: ProjectedIndex> VectorStoreIndex for I {
+    type Filter = I::Filter;
+
+    async fn top_n<T: DeserializeOwned + WasmCompatSend>(
+        &self,
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
+        self.search(req).await
+    }
+
+    async fn top_n_ids(
+        &self,
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
+        self.search(req).await
+    }
+}
+
 impl<T, F> Tool for T
 where
     F: SearchFilter<Value = serde_json::Value>

@@ -188,12 +188,11 @@ impl ChatDecoder {
                 held.push_str(content);
                 let trimmed = held.trim_start();
                 if let Some(rest) = trimmed.strip_prefix(THINK_OPEN) {
-                    let rest = rest.to_owned();
                     self.split = Split::Inside {
                         held: String::new(),
                         started: false,
                     };
-                    self.content(&rest, out)
+                    self.content(rest, out)
                 } else if THINK_OPEN.starts_with(trimmed) {
                     self.split = Split::Opening(held);
                     Ok(())
@@ -262,9 +261,7 @@ impl ChatDecoder {
         self.called = true;
         let id = out.call_id(call.str("id").unwrap_or_default());
         let index = out.fresh_index();
-        out.open(index, Block::Call { id, name }, call.clone())?;
-        out.push(index, &arguments)?;
-        out.finish(index)
+        out.whole(index, Block::Call { id, name }, call.clone(), &arguments)
     }
 }
 

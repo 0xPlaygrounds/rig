@@ -69,9 +69,9 @@ use crate::live::{
     LanguageTag, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveInput,
     LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket, LiveWire,
     Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies, ReplyEndReason,
-    ReplyStatus, SetupError, Voice, VoiceId, admitted, closed, decode, encode_audio_frame,
+    ReplyStatus, SetupError, Stop, Voice, VoiceId, closed, decode, encode_audio_frame,
     extra_overrides, merged, parse_object, send, send_mic_frame, text, validate_extra_object,
-    validate_named_voice, validate_tool_object_schema,
+    validate_tool_object_schema,
 };
 use crate::session::{Input, Machine, MainHandoff, Tx};
 
@@ -865,18 +865,7 @@ fn validate_realtime_setup_for_wire<W: LiveWire>(
 }
 
 fn validate_realtime_setup(setup: &LiveSetup) -> Result<(), SetupError> {
-    if let Some(voice) = &setup.voice {
-        match voice {
-            VoiceId::Named(name) => validate_named_voice(name)?,
-            VoiceId::Custom { id } => {
-                return Err(SetupError::new(
-                    "voice",
-                    id,
-                    "Realtime does not support custom voice ids",
-                ));
-            }
-        }
-    }
+    setup.validate_named_voice("Realtime")?;
     for tool in &setup.tools {
         validate_tool_object_schema(tool, "tools", false)?;
     }
@@ -952,7 +941,9 @@ impl<W: LiveWire> Realtime<W> {
     ) -> Result<ControlFlow<()>, ProviderError> {
         let frame = match input {
             Input::Frame(_, frame) => frame,
-            Input::Command(command) => return self.ask(now, command, out),
+            Input::Command(command) => {
+                return command.apply(self.ready, out, |input, out| self.ask(now, input, out));
+            }
             Input::Closed(close) => {
                 let close_err = LiveError::from_close(close.as_ref());
                 self.replies
@@ -992,6 +983,7 @@ impl<W: LiveWire> Realtime<W> {
             event.item_id.as_str(),
             event.content_index.0.unwrap_or_default(),
         );
+        let mut mirror = false;
         match event.kind.as_str() {
             "session.created" => self.configure(out)?,
             "conversation.created" if self.dialect == RealtimeDialect::Xai => {
@@ -1026,9 +1018,7 @@ impl<W: LiveWire> Realtime<W> {
                         done,
                     })?;
                 }
-                if !done {
-                    self.mirror(event.kind.as_str(), &frame, out)?;
-                }
+                mirror = !done;
             }
             "response.created" => {
                 let id = event.response.0.as_ref().map_or("", |r| r.id.as_str());
@@ -1072,9 +1062,7 @@ impl<W: LiveWire> Realtime<W> {
                         done,
                     })?;
                 }
-                if done {
-                    self.mirror(event.kind.as_str(), &frame, out)?;
-                }
+                mirror = done;
             }
             "response.function_call_arguments.done" => {
                 let call = (event.call_id.as_str(), event.name.as_str());
@@ -1194,33 +1182,15 @@ impl<W: LiveWire> Realtime<W> {
                 }
                 self.pending_language_updates.report(command, error, out)?;
             }
-            _ => {
-                if self.options.raw_events {
-                    out.emit(LiveEvent::Raw(RawFrame {
-                        kind: event.kind.into_owned(),
-                        body: frame,
-                    }))?;
-                }
-            }
+            _ => mirror = true,
         }
-        Ok(ControlFlow::Continue(()))
-    }
-
-    /// Tell a typed frame also as [`LiveEvent::Raw`] when raw events are on,
-    /// so an observer of raw frames keeps it.
-    fn mirror(
-        &self,
-        kind: &str,
-        frame: &str,
-        out: &mut Tx<W, LiveEvent>,
-    ) -> Result<(), ProviderError> {
-        if self.options.raw_events {
+        if mirror && self.options.raw_events {
             out.emit(LiveEvent::Raw(RawFrame {
-                kind: kind.to_owned(),
-                body: frame.to_owned(),
+                kind: event.kind.into_owned(),
+                body: frame,
             }))?;
         }
-        Ok(())
+        Ok(ControlFlow::Continue(()))
     }
 
     fn ask(
@@ -1228,10 +1198,7 @@ impl<W: LiveWire> Realtime<W> {
         now: Duration,
         input: LiveInput<RealtimeControl>,
         out: &mut Tx<W, LiveEvent>,
-    ) -> Result<ControlFlow<()>, ProviderError> {
-        if !admitted(W::AUDIO, self.ready, &input, out)? {
-            return Ok(ControlFlow::Continue(()));
-        }
+    ) -> Result<(), Stop> {
         match input {
             LiveInput::Media(LiveMedia::Track(data)) => {
                 // A frame is of the reply the provider said it plays: one handed over
@@ -1279,7 +1246,7 @@ impl<W: LiveWire> Realtime<W> {
                     r#"{"type":"response.create"}"#.to_owned(),
                 )?;
             }
-            LiveInput::Control(command, LiveControl::Cut { reply, played }) => {
+            LiveInput::Control(_, LiveControl::Cut { reply, played }) => {
                 let playing = self.playing.as_ref().filter(|playing| playing.0 == reply);
                 // The provider generates a reply until its `response.done`.
                 let generating = self.replies.open() == Some(reply)
@@ -1287,16 +1254,8 @@ impl<W: LiveWire> Realtime<W> {
                 let (playing, in_events) = (playing.is_some(), W::AUDIO == AudioRoute::Events);
                 // The provider says where a track's cut is: this side's guess rules out no part.
                 let played = if in_events { played } else { Duration::MAX };
-                let unheard = match self.replies.cut(reply, played) {
-                    Ok(Some(unheard)) => unheard,
-                    Ok(None) => return Ok(ControlFlow::Continue(())),
-                    Err(unknown) => {
-                        out.emit(LiveEvent::Refused {
-                            command,
-                            error: unknown,
-                        })?;
-                        return Ok(ControlFlow::Continue(()));
-                    }
+                let Some(unheard) = self.replies.cut(reply, played)? else {
+                    return Ok(());
                 };
                 self.replies.cut_calls(reply, out)?;
                 // A reply the provider is cancelling itself takes no cancel.
@@ -1330,36 +1289,26 @@ impl<W: LiveWire> Realtime<W> {
                 }
             }
             LiveInput::Control(
-                command,
+                _,
                 LiveControl::ToolResult {
                     reply,
                     call,
                     output,
                 },
-            ) => match self.replies.answer(reply, &call, output) {
-                Ok(()) => self.answer(out)?,
-                Err(error) => out.emit(LiveEvent::Refused { command, error })?,
-            },
+            ) => {
+                self.replies.answer(reply, &call, output)?;
+                self.answer(out)?;
+            }
             LiveInput::Control(command, LiveControl::Native(RealtimeControl::SetLanguage(tag))) => {
-                let Some(model) = self.transcription_model.as_deref() else {
-                    out.emit(LiveEvent::Refused {
-                        command,
-                        error: LiveError::Unsupported(
-                            "Realtime session cannot change transcription language when input transcription is disabled",
-                        ),
-                    })?;
-                    return Ok(ControlFlow::Continue(()));
-                };
-                let pending = &mut self.pending_language_updates;
-                let deadline = self.options.receipt_deadline;
-                let (wire_id, register) =
-                    match pending.prepare(&mut self.ids, command, now, deadline) {
-                        Ok(register) => register,
-                        Err(error) => {
-                            out.emit(LiveEvent::Refused { command, error })?;
-                            return Ok(ControlFlow::Continue(()));
-                        }
-                    };
+                let model = self.transcription_model.as_deref().ok_or(LiveError::Unsupported(
+                    "Realtime session cannot change transcription language when input transcription is disabled",
+                ))?;
+                let (wire_id, register) = self.pending_language_updates.prepare(
+                    &mut self.ids,
+                    command,
+                    now,
+                    self.options.receipt_deadline,
+                )?;
                 let transcription = transcription_json(self.dialect, model, &tag);
                 let audio = json!({"audio": {"input": {"transcription": transcription}}});
                 let session = match self.dialect {
@@ -1371,18 +1320,16 @@ impl<W: LiveWire> Realtime<W> {
                     "event_id": wire_id,
                     "session": session,
                 });
-                let Some(frame) = out.send_main_tracked(update.to_string())? else {
-                    out.emit(LiveEvent::Refused {
-                        command,
-                        error: LiveError::Unsupported("no more control frames can be tracked"),
-                    })?;
-                    return Ok(ControlFlow::Continue(()));
-                };
+                let frame =
+                    out.send_main_tracked(update.to_string())?
+                        .ok_or(LiveError::Unsupported(
+                            "no more control frames can be tracked",
+                        ))?;
                 register((tag, frame));
             }
             LiveInput::Control(_, LiveControl::Close) => self.replies.local_close(out)?,
         }
-        Ok(ControlFlow::Continue(()))
+        Ok(())
     }
 }
 

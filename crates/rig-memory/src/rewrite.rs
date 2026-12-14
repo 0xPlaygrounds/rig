@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::blobs::{BLOBS, blob_names, named_blobs, put_blob, read_blob, store_change};
 use crate::format::{Body, Header, LogLines, LogRewrite, Meta, Out, parse, write};
-use crate::session::{Fold, fold_lines, read_header, read_logs, torn};
+use crate::session::{Fold, read_header, read_logs, torn};
 use crate::writer::{refused, set_aside_tail};
 use crate::{Files, MemoryStore, SessionError, Stamp, Store};
 use rig_core::now_ms;
@@ -629,10 +629,8 @@ pub fn rewrite(
     with: &dyn Rewrite,
 ) -> Result<Rewritten, SessionError> {
     let mut logs = read_logs(store)?;
-    for (name, lines) in &logs {
-        fold_lines(name, lines, Fold::default(), &|_| {
-            Err(io::ErrorKind::NotFound.into())
-        })?;
+    for (name, lines) in &mut logs {
+        Fold::Whole.lines(name, lines, None)?;
     }
     logs.sort_by(|a, b| a.0.cmp(&b.0));
     let t = now_ms();
@@ -654,8 +652,8 @@ pub fn rewrite(
         write(&mut bytes, stamp, None, Out::Meta(&Meta::Header(header)))
             .map_err(io::Error::from)?;
         bytes.extend_from_slice(&mapped.body);
-        let new = LogLines::parse(bytes);
-        if fold_lines(name, &new, Fold::WHOLE, &blob)?.is_none() {
+        let mut new = LogLines::split(bytes);
+        if Fold::Whole.lines(name, &mut new, Some(&blob))?.is_none() {
             let why = "the rewritten log is empty".to_owned();
             return Err(SessionError::record(name, 1, why));
         }

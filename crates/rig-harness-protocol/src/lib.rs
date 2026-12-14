@@ -613,14 +613,15 @@ impl Home {
     /// order, with its directory: what every listing and [`Self::find`]
     /// read.
     pub fn saved_sessions(&self) -> Vec<(SessionId, SessionDir)> {
-        let entries = fs::read_dir(self.sessions()).into_iter().flatten();
-        let ids = entries.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok());
-        ids.map(|id| {
-            let dir = self.session(&id);
-            (id, dir)
-        })
-        .filter(|(_, dir)| dir.is_saved())
-        .collect()
+        fs::read_dir(self.sessions())
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let dir = SessionDir::at(entry.ok()?.path());
+                let id = dir.id()?;
+                dir.is_saved().then_some((id, dir))
+            })
+            .collect()
     }
 
     /// The saved session `name_or_id` names: the one with that id when it
@@ -1582,55 +1583,48 @@ fn read_args<'a, S: AsRef<str>>(
         &mut dyn Iterator<Item = &'a str>,
     ) -> Result<(String, Option<String>), String>,
 ) -> Result<(Invocation, Option<String>), String> {
-    let mut print = false;
-    let mut model = None;
+    let mut invocation = Invocation::default();
     let mut resume = None;
-    let mut flags = Vec::new();
-    let mut words: Vec<&str> = Vec::new();
+    let mut prompt = Vec::new();
     let mut args = args.iter().map(AsRef::as_ref);
     while let Some(arg) = args.next() {
         match arg {
-            "-p" | "--print" => print = true,
+            "-p" | "--print" => invocation.print = Some(String::new()),
             "-m" | "--model" => {
-                let name = args.next().ok_or("--model needs a vendor/model")?;
-                model = Some(name.to_owned());
-            }
-            "--" => words.extend(args.by_ref()),
-            flag if flag.starts_with("--model=") => {
-                model = flag.strip_prefix("--model=").map(str::to_owned);
+                let model = args.next().ok_or("--model needs a vendor/model")?;
+                invocation.model = Some(model.to_owned());
             }
             "-r" | "--resume" => {
                 let session = args.next().ok_or("--resume needs a session id or name")?;
                 resume = Some(session.to_owned());
             }
+            "--" => break,
+            flag if flag.starts_with("--model=") => {
+                invocation.model = flag.strip_prefix("--model=").map(str::to_owned);
+            }
             flag if flag.starts_with("--resume=") => {
                 resume = flag.strip_prefix("--resume=").map(str::to_owned);
             }
-            flag if flag.starts_with("--") => flags.push(option(flag, &mut args)?),
+            flag if flag.starts_with("--") => invocation.flags.push(option(flag, &mut args)?),
             flag if flag.starts_with('-') && flag.len() > 1 => {
                 return Err(format!("unknown option `{flag}`"));
             }
-            // A command takes every word after it as it is.
-            word if !print => {
-                words.push(word);
-                words.extend(args.by_ref());
+            word if invocation.print.is_some() => prompt.push(word),
+            word => {
+                invocation.command = Some(word.to_owned());
+                break;
             }
-            word => words.push(word),
         }
     }
-    let mut words = words.into_iter().map(str::to_owned);
-    let (print, command) = if print {
-        (Some(words.by_ref().collect::<Vec<_>>().join(" ")), None)
+    if let Some(text) = &mut invocation.print {
+        prompt.extend(args);
+        *text = prompt.join(" ");
     } else {
-        (None, words.next())
-    };
-    let invocation = Invocation {
-        print,
-        model,
-        flags,
-        command,
-        arguments: words.collect(),
-    };
+        if invocation.command.is_none() {
+            invocation.command = args.next().map(str::to_owned);
+        }
+        invocation.arguments = args.map(str::to_owned).collect();
+    }
     Ok((invocation, resume))
 }
 
@@ -1779,6 +1773,15 @@ pub struct DescribedFlag {
     pub help: String,
 }
 
+impl DescribedFlag {
+    fn option(&self) -> String {
+        match &self.value {
+            Some(value) => format!("--{} {value}", self.name),
+            None => format!("--{}", self.name),
+        }
+    }
+}
+
 /// A secret a plugin asks for, which reaches the agent as
 /// [`secret_variable`] of its name.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1842,51 +1845,51 @@ impl AgentDescription {
     /// breaks in a field become spaces. An empty usage or value name is
     /// written `-`, so a `-` of its own gets a `\` before it.
     pub fn write(&self) -> String {
-        let clean = |field: &str| field.replace(['\t', '\n', '\r'], " ");
+        let mut report = format!("{DESCRIBED_HEADER}\n");
+        let mut record = |kind: &str, fields: &[&str]| {
+            report.push_str(kind);
+            for &field in fields {
+                report.push('\t');
+                report.extend(field.chars().map(|ch| match ch {
+                    '\t' | '\n' | '\r' => ' ',
+                    _ => ch,
+                }));
+            }
+            report.push('\n');
+        };
         let or_dash = |field: &str| match field {
             "" => "-".to_owned(),
             field if is_dash(field) => format!("\\{field}"),
-            field => clean(field),
+            field => field.to_owned(),
         };
-        let mut lines = vec![DESCRIBED_HEADER.to_owned()];
         for command in &self.commands {
-            lines.push(format!(
-                "command\t{}\t{}\t{}\t{}\t{}",
-                clean(&command.name),
-                or_dash(&command.usage),
-                if command.terminal {
-                    "terminal"
-                } else {
-                    "headless"
-                },
-                if command.sessionless {
-                    "sessionless"
-                } else {
-                    "session"
-                },
-                clean(&command.help),
-            ));
+            let run = if command.terminal {
+                "terminal"
+            } else {
+                "headless"
+            };
+            let session = if command.sessionless {
+                "sessionless"
+            } else {
+                "session"
+            };
+            let usage = or_dash(&command.usage);
+            record(
+                "command",
+                &[&command.name, &usage, run, session, &command.help],
+            );
         }
         for flag in &self.flags {
-            lines.push(format!(
-                "flag\t{}\t{}\t{}",
-                clean(&flag.name),
-                or_dash(flag.value.as_deref().unwrap_or_default()),
-                clean(&flag.help),
-            ));
+            let value = or_dash(flag.value.as_deref().unwrap_or_default());
+            record("flag", &[&flag.name, &value, &flag.help]);
         }
         for secret in &self.secrets {
-            lines.push(format!(
-                "secret\t{}\t{}",
-                clean(&secret.name),
-                clean(&secret.help)
-            ));
+            record("secret", &[&secret.name, &secret.help]);
         }
         for conflict in &self.conflicts {
-            lines.push(format!("conflict\t{}", clean(conflict)));
+            record("conflict", &[conflict]);
         }
-        lines.push(String::new());
-        lines.join("\n")
+        report
     }
 
     /// The command `name`, if a plugin adds it.
@@ -1978,11 +1981,7 @@ impl AgentDescription {
             text.push_str("  (none)\n");
         }
         for flag in &self.flags {
-            let option = match &flag.value {
-                Some(value) => format!("--{} {value}", flag.name),
-                None => format!("--{}", flag.name),
-            };
-            text.push_str(&help_entry(&option, &flag.help));
+            text.push_str(&help_entry(&flag.option(), &flag.help));
         }
         if !self.secrets.is_empty() {
             text.push_str("\nPlugin secrets (of the last build), asked for when not set:\n");
@@ -2008,10 +2007,7 @@ impl AgentDescription {
         let options: Vec<String> = ["-p", "-m"]
             .into_iter()
             .map(str::to_owned)
-            .chain(self.flags.iter().map(|flag| match &flag.value {
-                Some(value) => format!("--{} {value}", flag.name),
-                None => format!("--{}", flag.name),
-            }))
+            .chain(self.flags.iter().map(DescribedFlag::option))
             .collect();
         format!("unknown option {flag}; options: {}", options.join(", "))
     }

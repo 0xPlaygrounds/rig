@@ -15,6 +15,8 @@
 //! SQL predicates, and inserts documents into it. The `rig` facade re-exports this crate as `rig::lancedb`
 //! under the `lancedb` feature.
 
+#[cfg(test)]
+use rig_core::vector_store::VectorStoreIndex;
 use std::ops::Range;
 
 use lancedb::{
@@ -25,13 +27,12 @@ use rig_core::{
     Embed,
     embeddings::Embedding,
     vector_store::{
-        InsertDocuments, VectorSearchIdResult, VectorSearchResult, VectorStoreError,
-        VectorStoreIndex, flatten_embedded,
+        InsertDocuments, ProjectedIndex, SearchProjection, VectorStoreError, flatten_embedded,
         request::{FilterError, SearchFilter, VectorSearchRequest},
     },
     wasm_compat::WasmCompatSend,
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
 use serde_json::Value;
 use utils::{
     distance, embedding_column, execute_query, filter_embeddings, invalid_input, rows_to_batch,
@@ -46,7 +47,7 @@ mod tests;
 /// Vector index over a LanceDB table.
 ///
 /// Queries are embedded with the same model that populated the table, so
-/// results are meaningless under another model. See [`LanceDbVectorIndex::top_n`]
+/// results are meaningless under another model. See [`LanceDbVectorIndex::search`]
 /// for a worked example.
 pub struct LanceDbVectorIndex {
     model: rig_core::DynModel<rig_core::operation::Embedding>,
@@ -71,26 +72,6 @@ impl LanceDbVectorIndex {
             id_field: id_field.to_string(),
             search_params,
         })
-    }
-
-    /// Runs `req`'s nearest-neighbour query, projecting `columns`.
-    async fn search(
-        &self,
-        req: &VectorSearchRequest<LanceDBFilter>,
-        columns: Vec<String>,
-    ) -> Result<Vec<Value>, VectorStoreError> {
-        let prompt_embedding = self.model.embed_text(req.query()).await?;
-        let mut query = self
-            .table
-            .vector_search(prompt_embedding.vec)
-            .map_err(VectorStoreError::datastore)?
-            .limit(req.samples() as usize)
-            .distance_range(None, req.threshold().map(|x| x as f32))
-            .select(lancedb::query::Select::Columns(columns));
-        if let Some(filter) = req.filter() {
-            query = query.only_if(filter.clone().into_inner()?);
-        }
-        execute_query(&self.build_query(query)).await
     }
 
     /// The row's id column as text (a number id in its decimal form), refused
@@ -452,7 +433,7 @@ impl InsertDocuments for LanceDbVectorIndex {
     }
 }
 
-impl VectorStoreIndex for LanceDbVectorIndex {
+impl ProjectedIndex for LanceDbVectorIndex {
     type Filter = LanceDBFilter;
 
     /// Returns matches scored by distance, with embedding columns projected
@@ -481,43 +462,40 @@ impl VectorStoreIndex for LanceDbVectorIndex {
     /// # Ok(())
     /// # }
     /// ```
-    async fn top_n<T: DeserializeOwned + WasmCompatSend>(
+    async fn search<P: SearchProjection>(
         &self,
-        req: VectorSearchRequest<LanceDBFilter>,
-    ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        let schema = self
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<P>, VectorStoreError> {
+        let columns = if P::WITH_DOCUMENT {
+            let schema = self
+                .table
+                .schema()
+                .await
+                .map_err(VectorStoreError::datastore)?;
+            filter_embeddings(&schema)
+        } else {
+            vec![self.id_field.clone()]
+        };
+        let prompt_embedding = self.model.embed_text(req.query()).await?;
+        let mut query = self
             .table
-            .schema()
-            .await
-            .map_err(VectorStoreError::datastore)?;
-
-        self.search(&req, filter_embeddings(&schema))
+            .vector_search(prompt_embedding.vec)
+            .map_err(VectorStoreError::datastore)?
+            .limit(req.samples() as usize)
+            .distance_range(None, req.threshold().map(|x| x as f32))
+            .select(lancedb::query::Select::Columns(columns));
+        if let Some(filter) = req.filter() {
+            query = query.only_if(filter.clone().into_inner()?);
+        }
+        execute_query(&self.build_query(query))
             .await?
             .into_iter()
             .map(|value| {
-                Ok(VectorSearchResult {
-                    score: distance(&value, &self.id_field)?,
-                    id: self.row_id(&value)?,
-                    document: rig_core::json_utils::from_value(&value)
-                        .map_err(VectorStoreError::JsonError)?,
-                })
-            })
-            .collect()
-    }
-
-    /// Like [`LanceDbVectorIndex::top_n`] but projects only the id column.
-    async fn top_n_ids(
-        &self,
-        req: VectorSearchRequest<LanceDBFilter>,
-    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        self.search(&req, vec![self.id_field.clone()])
-            .await?
-            .into_iter()
-            .map(|value| {
-                Ok(VectorSearchIdResult {
-                    score: distance(&value, &self.id_field)?,
-                    id: self.row_id(&value)?,
-                })
+                P::project(
+                    distance(&value, &self.id_field)?,
+                    self.row_id(&value)?,
+                    || Ok(rig_core::json_utils::from_value(&value)?),
+                )
             })
             .collect()
     }

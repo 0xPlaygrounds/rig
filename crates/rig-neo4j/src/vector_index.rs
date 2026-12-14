@@ -183,13 +183,13 @@ impl Neo4jVectorIndex {
     }
 
     /// Embeds the query and runs the search, deserializing each row as `R`.
-    /// Node data is always requested, even when `R` discards it.
     async fn run_search<R: for<'a> Deserialize<'a>>(
         &self,
         req: &VectorSearchRequest<Neo4jSearchFilter>,
+        return_node: bool,
     ) -> Result<Vec<R>, VectorStoreError> {
         let prompt_embedding = self.embedding_model.embed_text(req.query()).await?;
-        let query = self.build_vector_search_query(prompt_embedding, true, req);
+        let query = self.build_vector_search_query(prompt_embedding, return_node, req);
 
         Neo4jClient::execute_and_collect::<R>(&self.graph, query).await
     }
@@ -217,15 +217,11 @@ impl VectorStoreIndex for Neo4jVectorIndex {
         &self,
         req: VectorSearchRequest<Neo4jSearchFilter>,
     ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        let rows = self.run_search::<RowResultNode<T>>(&req).await?;
+        let rows = self.run_search::<RowResultNode<T>>(&req, true).await?;
 
         Ok(rows
             .into_iter()
-            .map(|row| VectorSearchResult {
-                score: row.score,
-                id: row.element_id.to_string(),
-                document: row.node,
-            })
+            .map(|row| VectorSearchResult::new(row.score, row.element_id.to_string(), row.node))
             .collect())
     }
 
@@ -234,14 +230,11 @@ impl VectorStoreIndex for Neo4jVectorIndex {
         &self,
         req: VectorSearchRequest<Neo4jSearchFilter>,
     ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        let rows = self.run_search::<RowResult>(&req).await?;
+        let rows = self.run_search::<RowResult>(&req, false).await?;
 
         Ok(rows
             .into_iter()
-            .map(|row| VectorSearchIdResult {
-                score: row.score,
-                id: row.element_id.to_string(),
-            })
+            .map(|row| VectorSearchIdResult::new(row.score, row.element_id.to_string()))
             .collect())
     }
 }

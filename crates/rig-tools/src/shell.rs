@@ -1,6 +1,5 @@
 //! The `shell` tool.
 
-use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -241,7 +240,7 @@ impl Shell {
             .map_err(|error| {
                 ToolExecutionError::other(format!("waiting for the command failed: {error}"))
             })?;
-        let silent = kept.written == 0;
+        let silent = !kept.written;
         let (mut output, cut) = kept.text();
         if matches!(end, Ended::EndedJobs(_)) {
             output.push_str(JOBS_ENDED);
@@ -413,8 +412,8 @@ const FAILURES: [&str; 8] = [
 /// test runners, scripts and git print them. Warnings are not kept, so a
 /// flood of them never crowds out an error.
 fn matters(line: &str) -> Option<Failure> {
-    let start = line.len() - line.trim_start().len();
-    let rest = line.get(start..).unwrap_or_default();
+    let rest = line.trim_start();
+    let start = line.len() - rest.len();
     if let Some(word) = ["error", "Error"]
         .into_iter()
         .find(|word| rest.starts_with(word))
@@ -446,9 +445,9 @@ struct Failure {
 /// `line` without the terminal escape sequences in it, such as the colours
 /// a program prints even when its output is no terminal, or a link's or a
 /// window title's markup: the text between them stays.
-fn plain(line: &str) -> Cow<'_, str> {
+fn plain(line: String) -> String {
     if !line.contains('\x1b') {
-        return Cow::Borrowed(line);
+        return line;
     }
     let mut text = String::with_capacity(line.len());
     let mut chars = line.chars().peekable();
@@ -477,7 +476,7 @@ fn plain(line: &str) -> Cow<'_, str> {
             _ => {}
         }
     }
-    Cow::Owned(text)
+    text
 }
 
 /// A line of the output [`Kept`] holds whole, or cut short once the
@@ -532,6 +531,7 @@ impl Line {
         });
         let (kept, mark) = (cut.kept().len(), cut.mark(&what, source));
         self.body.truncate(kept);
+        self.body.shrink_to_fit();
         self.mark = mark;
     }
 }
@@ -545,8 +545,8 @@ impl Line {
 /// the first cut on.
 #[derive(Default)]
 struct Kept {
-    /// Every byte received.
-    written: u64,
+    /// Whether any bytes arrived before filtering.
+    written: bool,
     /// How much is kept; `None` keeps everything.
     cut: Option<OutputLimit>,
     /// The start of each stream's line still being written: stdout's,
@@ -595,15 +595,14 @@ impl Kept {
     /// still being written waits for its end, so a line of one stream is
     /// never split by the other's.
     fn push(&mut self, piece: &OutputLine) {
-        self.written += piece.text().len() as u64;
-        let held = match piece {
-            OutputLine::Out(_) => 0,
-            OutputLine::Err(_) => 1,
+        let text = piece.text();
+        self.written |= !text.is_empty();
+        let [stdout, stderr] = &mut self.held;
+        let line = match piece {
+            OutputLine::Out(_) => stdout,
+            OutputLine::Err(_) => stderr,
         };
-        let Some(line) = self.held.get_mut(held) else {
-            return;
-        };
-        line.push_str(&piece.text());
+        line.push_str(&text);
         if line.ends_with('\n') || line.len() >= MAX_HELD {
             let line = std::mem::take(line);
             self.line(line);
@@ -613,10 +612,8 @@ impl Kept {
     /// Takes the lines both streams were still writing, once the output
     /// ended.
     fn flush(&mut self) {
-        for held in 0..self.held.len() {
-            if let Some(line) = self.held.get_mut(held).map(std::mem::take)
-                && !line.is_empty()
-            {
+        for line in std::mem::take(&mut self.held) {
+            if !line.is_empty() {
                 self.line(line);
             }
         }
@@ -626,10 +623,10 @@ impl Kept {
     /// ([`plain`]) and passed through the filter, reporting it live and
     /// spilling it, and cuts what no longer fits.
     fn line(&mut self, line: String) {
-        let line = plain(&line);
+        let line = plain(line);
         let mut line = match &self.filter {
             Some(filter) => filter.apply(&line),
-            None => line.into_owned(),
+            None => line,
         };
         if line.is_empty() {
             return;
@@ -646,12 +643,15 @@ impl Kept {
             let why = format!("writing {} failed: {error}", path.display());
             self.spilled = Some(Err(why));
         }
-        let body = line.strip_suffix('\n').unwrap_or(&line);
+        line.pop();
+        // A filter or a long escape sequence may leave a tiny visible line
+        // backed by a large allocation. Only keep the displayed bytes.
+        line.shrink_to_fit();
         let mut line = Line {
             at: self.lines,
-            matters: self.cut.and_then(|_| matters(body)),
-            bytes: body.trim_end_matches('\r').len(),
-            body: body.to_owned(),
+            matters: self.cut.and_then(|_| matters(&line)),
+            bytes: line.trim_end_matches('\r').len(),
+            body: line,
             mark: String::new(),
         };
         let spill = self.spill_path();
@@ -773,18 +773,18 @@ impl Kept {
             false => "lines with errors or failures",
         };
         let cut = self.lines - kept_lines;
-        let kept: Vec<&Line> = (self.head.iter().chain(&self.picked))
-            .chain(&self.later)
-            .chain(&self.tail)
-            .collect();
-        let long: Vec<usize> = kept
+        let kept = self
+            .head
             .iter()
-            .filter(|line| line.long())
-            .map(|line| line.at)
-            .collect();
+            .chain(&self.picked)
+            .chain(&self.later)
+            .chain(&self.tail);
+        let mut shortened = kept.clone().filter(|line| line.long());
+        let first_long = shortened.next();
+        let long = usize::from(first_long.is_some()) + shortened.count();
         let mut text = String::new();
         let mut fact = None;
-        if cut > 0 || !long.is_empty() {
+        if cut > 0 || long > 0 {
             let mut what = Vec::new();
             if cut > 0 {
                 what.push(format!(
@@ -792,27 +792,25 @@ impl Kept {
                     self.lines
                 ));
             }
-            if !long.is_empty() {
+            if long > 0 {
                 what.push(format!(
                     "{} long {} cut short",
-                    long.len(),
-                    if long.len() == 1 { "line" } else { "lines" }
+                    long,
+                    if long == 1 { "line" } else { "lines" }
                 ));
             }
             let what = what.join(", and ");
             match &self.spilled {
                 Some(Ok((path, _))) => {
                     // The first line cut, from 1, and how many follow it.
-                    let mut next = 0;
                     let (first, gap) = kept
-                        .iter()
-                        .find_map(|line| {
-                            let gap = (line.at > next).then(|| (next + 1, line.at - next));
-                            next = line.at + 1;
-                            gap
-                        })
-                        .unwrap_or((next + 1, cut));
-                    let read = match long.first() {
+                        .clone()
+                        .enumerate()
+                        .find(|(index, line)| line.at > *index)
+                        .map_or((kept_lines + 1, cut), |(index, line)| {
+                            (index + 1, line.at - index)
+                        });
+                    let read = match first_long.map(|line| line.at) {
                         Some(at) if cut == 0 => format!(
                             "with offset {} and limit 1 for the first long line, whose note says \
                              how to read on in it",
@@ -853,7 +851,9 @@ impl Kept {
                     line.at
                 ));
             }
-            text.push_str(&line.text());
+            text.push_str(&line.body);
+            text.push_str(&line.mark);
+            text.push('\n');
             next = line.at + 1;
         }
         (text, fact)

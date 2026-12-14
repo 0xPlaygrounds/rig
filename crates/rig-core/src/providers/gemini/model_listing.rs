@@ -41,20 +41,20 @@ fn list_models_path(page_token: Option<&str>) -> String {
 }
 
 /// A decoded model page with an optional nonempty continuation cursor.
-fn parse_models_page(body: &[u8], path: &str) -> Result<ModelList, ProviderError> {
-    let error =
-        |details: &dyn std::fmt::Display| listing::parse_error("Gemini", path, details, body);
-    let page: Value = serde_json::from_slice(body)
-        .map_err(|parse| error(&format_args!("parse_error={parse}")))?;
+fn models_page(page: &Value, body: &str) -> Result<ModelList, ProviderError> {
+    // Report the original bytes, but never a previous page's cursor.
+    let error = |details: &str| {
+        listing::parse_error("Gemini", &list_models_path(None), details, body.as_bytes())
+    };
     if page.get("models").is_some_and(|models| !models.is_array()) {
-        return Err(error(&"parse_error=`models` is not a list"));
+        return Err(error("parse_error=`models` is not a list"));
     }
     let models = page
         .arr("models")
         .iter()
         .map(|entry| {
             model_of(entry).ok_or_else(|| {
-                error(&"parse_error=model entry missing usable `baseModelId` and `name` values")
+                error("parse_error=model entry missing usable `baseModelId` and `name` values")
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -116,7 +116,7 @@ impl Wire for Models {
     type Op = ModelListing;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Decoder = DocumentDecoder<ModelListing, String>;
+    type Decoder = DocumentDecoder<ModelListing, Result<ModelList, ProviderError>>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -136,17 +136,14 @@ impl Wire for Models {
     }
 }
 
-/// Decode model pages and the cursor each names, keeping the page JSON for
-/// model-entry error context.
-fn models_decoder() -> DocumentDecoder<ModelListing, String> {
+/// Classify once, while the original page is still available for diagnostics.
+fn models_decoder() -> DocumentDecoder<ModelListing, Result<ModelList, ProviderError>> {
     DocumentDecoder::new(
         |body| {
-            classify_marker_keyed_frame::<Value>(body, MODEL_PAGE_MARKERS).map(|_| body.to_owned())
+            classify_marker_keyed_frame::<Value>(body, MODEL_PAGE_MARKERS)
+                .map(|page| models_page(&page, body))
         },
-        |payload| {
-            // Diagnostics identify the endpoint without retaining the previous page's cursor.
-            parse_models_page(payload.as_bytes(), &list_models_path(None))
-        },
+        std::convert::identity,
     )
 }
 

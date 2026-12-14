@@ -211,16 +211,7 @@ impl Catalog {
     /// by hand, so lay a fetched copy of models.dev on with
     /// [`Self::with_models_dev`] instead.
     pub fn with_overrides(&self, overrides: &Catalog) -> Catalog {
-        let mut catalog = self.clone();
-        for entry in overrides.entries.iter() {
-            catalog.put(
-                entry.spec.provider,
-                &entry.spec.id,
-                Row::clone(&entry.row),
-                Row::overlay,
-            );
-        }
-        catalog
+        self.overlay(overrides, Row::overlay)
     }
 
     /// This catalog with `fetched`, a newer copy of models.dev read with
@@ -232,18 +223,18 @@ impl Catalog {
     /// limits models.dev changes but keeps those. A model only in `fetched`
     /// is added as models.dev lists it.
     pub fn with_models_dev(&self, fetched: &Catalog) -> Catalog {
+        self.overlay(fetched, Row::refresh)
+    }
+
+    fn overlay(&self, other: &Catalog, merge: fn(Row, Row) -> Row) -> Catalog {
         let mut catalog = self.clone();
-        for entry in fetched.entries.iter() {
-            let (provider, id) = (entry.spec.provider, entry.spec.id.as_str());
-            let row = Row::clone(&entry.row);
-            let row = match catalog.position(provider.vendor(), id) {
-                Ok(index) => match catalog.entries.get(index) {
-                    Some(base) => row.without(base.row.pinned()),
-                    None => row,
-                },
-                Err(_) => row,
-            };
-            catalog.put(provider, id, row, Row::refresh);
+        for entry in other.entries.iter() {
+            catalog.put(
+                entry.spec.provider,
+                &entry.spec.id,
+                Row::clone(&entry.row),
+                merge,
+            );
         }
         catalog
     }

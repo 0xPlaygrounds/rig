@@ -41,10 +41,8 @@ impl Operation for Evaluation {
 
     fn fold(_request: &EvalRequest, _call: &mut Call<'_>) -> Whole<Self> {
         Whole::<Self>::stamping(|response, reply| {
-            response
-                .provider_request_id
-                .clone_from(&reply.provider_request_id);
-            response.raw.clone_from(&reply.raw);
+            response.provider_request_id = reply.provider_request_id;
+            response.raw = reply.raw;
         })
     }
 }
