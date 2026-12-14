@@ -676,8 +676,8 @@ mod wire;
 
 use crate::providers::openai::wire::backend::{BackendTerminal, decode_backend_response_event};
 use wire::{
-    ContextAppend, DecisionId, DecisionItemDelete, DecodedDecision, FunctionCallOutputItem, GptConfig,
-    GptLiveFrame, GptLiveSession, ItemCreate, MAX_APPEND_TOKENS, MAX_HISTORY_ITEMS,
+    ContextAppend, DecisionId, DecisionItemDelete, DecodedDecision, FunctionCallOutputItem,
+    GptConfig, GptLiveFrame, GptLiveSession, ItemCreate, MAX_APPEND_TOKENS, MAX_HISTORY_ITEMS,
     MAX_INSTRUCTION_TOKENS, SimpleCommand, TextItem, TextPart, context_channel_event,
     decode_decision_frame, decode_session_snapshot, decode_transport_event, decode_usage_event,
     encode_decision_item, encode_session_patch, is_size_refusal, parse_size_limit,
@@ -993,7 +993,12 @@ impl<W: LiveWire> GptLive<W> {
                     return Ok(ControlFlow::Continue(()));
                 }
                 let target = DelegationTarget::from_wire(delegation.target.as_str());
-                let response = nonempty(delegation.response_id.as_option().or(event.response_id.as_option()));
+                let response = nonempty(
+                    delegation
+                        .response_id
+                        .as_option()
+                        .or(event.response_id.as_option()),
+                );
                 let mut client_reply = None;
                 let evicted = match target {
                     DelegationTarget::Client => {
@@ -1007,7 +1012,8 @@ impl<W: LiveWire> GptLive<W> {
                         None
                     }
                     DelegationTarget::Decisions => {
-                        if self.pending_decisions.iter().any(|id| id == call) || self.decided(call) {
+                        if self.pending_decisions.iter().any(|id| id == call) || self.decided(call)
+                        {
                             return Ok(ControlFlow::Continue(()));
                         }
                         let evicted = if self.pending_decisions.len() == MAX_PENDING_DECISIONS {
@@ -1025,7 +1031,10 @@ impl<W: LiveWire> GptLive<W> {
                         evicted
                     }
                     DelegationTarget::Responses
-                        if !self.pending_backend_delegations.iter().any(|d| d.id == call) =>
+                        if !self
+                            .pending_backend_delegations
+                            .iter()
+                            .any(|d| d.id == call) =>
                     {
                         let full = self.pending_backend_delegations.len() == MAX_PENDING_DECISIONS;
                         let evicted = if full {
@@ -1256,7 +1265,10 @@ impl<W: LiveWire> GptLive<W> {
                     .map(|(command, _)| command);
                 let snapshot = event.session.and_then(decode_session_snapshot);
                 if command.is_some() || snapshot.is_some() {
-                    out.emit(LiveEvent::Native(GptLiveEvent::Described { command, snapshot }))?;
+                    out.emit(LiveEvent::Native(GptLiveEvent::Described {
+                        command,
+                        snapshot,
+                    }))?;
                 }
             }
             "decision.item.created"
@@ -1276,10 +1288,12 @@ impl<W: LiveWire> GptLive<W> {
                 })? {
                     let item = item.map(str::to_owned);
                     out.emit(LiveEvent::Native(match kind {
-                        PendingKind::RemoveDecisionItem(tracked) => GptLiveEvent::DecisionItemRemoved {
-                            command,
-                            item: item.unwrap_or(tracked),
-                        },
+                        PendingKind::RemoveDecisionItem(tracked) => {
+                            GptLiveEvent::DecisionItemRemoved {
+                                command,
+                                item: item.unwrap_or(tracked),
+                            }
+                        }
                         _ => GptLiveEvent::DecisionItemAdded { command, item },
                     }))?;
                 } else if self.options.raw_events {
@@ -1367,9 +1381,11 @@ impl<W: LiveWire> GptLive<W> {
         matches: impl Fn(&PendingKind) -> bool,
     ) -> Result<Option<(CommandId, PendingKind)>, ProviderError> {
         let wire = event.client_event_id.as_str();
-        let Some((command, kind)) = self.ids.parse_wire_id(wire).and_then(|id| {
-            self.receipts.take(|cmd, kind| cmd == id && matches(kind))
-        }) else {
+        let Some((command, kind)) = self
+            .ids
+            .parse_wire_id(wire)
+            .and_then(|id| self.receipts.take(|cmd, kind| cmd == id && matches(kind)))
+        else {
             return Ok(None);
         };
         let receipt = Receipt {
@@ -1404,9 +1420,9 @@ impl<W: LiveWire> GptLive<W> {
         let pending = &self.pending_backend_delegations;
         let owner = match delegation {
             Some(id) => pending.iter().position(|d| d.id == id),
-            None => response.and_then(|id| {
-                pending.iter().position(|d| d.response_ids.contains_key(id))
-            }),
+            None => {
+                response.and_then(|id| pending.iter().position(|d| d.response_ids.contains_key(id)))
+            }
         };
         if let Some(idx) = owner {
             return Some(BackendTarget::Delegation(idx));
@@ -1469,7 +1485,10 @@ impl<W: LiveWire> GptLive<W> {
             self.replies.cancel(call, why.clone(), out)?;
         }
         for id in entry.settled_calls.into_iter().chain(entry.waiting_calls) {
-            remember(&mut self.settled_backend_calls, BackendCall { id, response: None });
+            remember(
+                &mut self.settled_backend_calls,
+                BackendCall { id, response: None },
+            );
         }
         for id in entry.response_ids.into_keys() {
             self.retire_response(id);
@@ -1524,7 +1543,11 @@ impl<W: LiveWire> GptLive<W> {
                 return;
             }
         }
-        if let Some(pos) = self.standalone_backend_calls.iter().position(|c| c.id == call) {
+        if let Some(pos) = self
+            .standalone_backend_calls
+            .iter()
+            .position(|c| c.id == call)
+        {
             let removed = self.standalone_backend_calls.remove(pos);
             remember(&mut self.settled_backend_calls, removed);
         }
@@ -1628,7 +1651,10 @@ impl<W: LiveWire> GptLive<W> {
 
     /// Include recent terminals so a late refusal cannot be reassigned to a survivor.
     fn named_delegation(&self, param: Option<&str>, message: &str) -> Option<String> {
-        let recent = self.settled_decisions.iter().filter_map(|d| d.delegation.as_deref());
+        let recent = self
+            .settled_decisions
+            .iter()
+            .filter_map(|d| d.delegation.as_deref());
         let candidates = self
             .pending_decisions
             .iter()
@@ -1824,7 +1850,11 @@ impl<W: LiveWire> GptLive<W> {
             id.event = None;
         }
         let error = LiveError::Provider {
-            code: if local { Some("decode_error".into()) } else { code },
+            code: if local {
+                Some("decode_error".into())
+            } else {
+                code
+            },
             message,
             param,
             class,
@@ -1949,7 +1979,9 @@ impl<W: LiveWire> GptLive<W> {
                 }
                 return Ok(());
             }
-            Native(Context { about: Some(id), .. }) if id.trim().is_empty() => {
+            Native(Context {
+                about: Some(id), ..
+            }) if id.trim().is_empty() => {
                 return Err(LiveError::Invalid(SetupError::new(
                     "delegation_id",
                     "",
@@ -1995,7 +2027,13 @@ impl<W: LiveWire> GptLive<W> {
                         text: &said,
                     }],
                 };
-                send_typed(out, &ItemCreate { client_event_id, item })?;
+                send_typed(
+                    out,
+                    &ItemCreate {
+                        client_event_id,
+                        item,
+                    },
+                )?;
                 PendingKind::Text
             }
             ToolResult {
@@ -2010,7 +2048,13 @@ impl<W: LiveWire> GptLive<W> {
                         call_id: &call,
                         output: &output,
                     };
-                    send_typed(out, &ItemCreate { client_event_id, item })?;
+                    send_typed(
+                        out,
+                        &ItemCreate {
+                            client_event_id,
+                            item,
+                        },
+                    )?;
                     PendingKind::BackendItem
                 } else {
                     Self::append(
@@ -2024,7 +2068,11 @@ impl<W: LiveWire> GptLive<W> {
                 queued = Some(call);
                 kind
             }
-            Native(Context { channel, text, about }) => {
+            Native(Context {
+                channel,
+                text,
+                about,
+            }) => {
                 let kind = Self::append(out, client_event_id, channel, &text, about.as_deref())?;
                 if channel == ContextChannel::Commentary {
                     queued = about.filter(|id| self.replies.waiting_clients().any(|c| c == id));
@@ -2050,7 +2098,13 @@ impl<W: LiveWire> GptLive<W> {
                 } else {
                     "session.input_audio.unmute"
                 };
-                send_typed(out, &SimpleCommand { kind, client_event_id })?;
+                send_typed(
+                    out,
+                    &SimpleCommand {
+                        kind,
+                        client_event_id,
+                    },
+                )?;
                 PendingKind::Mute(muted)
             }
             Native(update @ (Update(_) | Describe)) => {
@@ -2068,12 +2122,24 @@ impl<W: LiveWire> GptLive<W> {
                 PendingKind::Update
             }
             Native(BackendItem(item)) => {
-                send_typed(out, &ItemCreate { client_event_id, item })?;
+                send_typed(
+                    out,
+                    &ItemCreate {
+                        client_event_id,
+                        item,
+                    },
+                )?;
                 PendingKind::BackendItem
             }
             Native(RunBackend) => {
                 let kind = "response.create";
-                send_typed(out, &SimpleCommand { kind, client_event_id })?;
+                send_typed(
+                    out,
+                    &SimpleCommand {
+                        kind,
+                        client_event_id,
+                    },
+                )?;
                 PendingKind::RunBackend
             }
             Cut { .. } | Close => return Ok(()),
@@ -2099,7 +2165,8 @@ impl<W: LiveWire> GptLive<W> {
         let append = ContextAppend {
             kind: context_channel_event(channel),
             client_event_id,
-            delegation_id: (channel == ContextChannel::Commentary || about.is_some()).then_some(about),
+            delegation_id: (channel == ContextChannel::Commentary || about.is_some())
+                .then_some(about),
             content,
         };
         send_typed(out, &append)?;

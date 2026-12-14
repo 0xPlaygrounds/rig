@@ -191,6 +191,33 @@ impl std::task::Wake for Order {
     }
 }
 
+#[test]
+fn cancelling_notified_front_passes_capacity_to_the_latest_waker() {
+    use std::pin::Pin;
+    use std::task::{Context, Waker};
+
+    let pool = PermitPool::new(1);
+    let held = pool.try_acquire();
+    let mut first = pool.acquire();
+    let mut next = pool.acquire();
+    let order = Arc::new(Order {
+        pool: pool.clone(),
+        events: Mutex::default(),
+    });
+    let waker = Waker::from(order.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(Pin::new(&mut first).poll(&mut cx).is_pending());
+    let mut stale = Context::from_waker(Waker::noop());
+    assert!(Pin::new(&mut next).poll(&mut stale).is_pending());
+    drop(held);
+    assert!(pool.try_acquire().is_none());
+    assert!(Pin::new(&mut next).poll(&mut cx).is_pending());
+    drop(first);
+    assert_eq!(*crate::lock(&order.events), [("wake", 1); 2]);
+    assert!(Pin::new(&mut next).poll(&mut cx).is_ready());
+    assert_eq!(pool.available(), 1);
+}
+
 struct Primary {
     order: Arc<Order>,
     waiter: Arc<Mutex<crate::driver::AcquirePermit>>,

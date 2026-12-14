@@ -87,7 +87,9 @@ pub(super) fn decode_distribution<K: Ord>(
                     .iter()
                     .find_map(|&alias| row.get(alias).copied())
                     .ok_or_else(|| error("missing_field"))?;
-                let p = row.get("probability").ok_or_else(|| error("missing_field"))?;
+                let p = row
+                    .get("probability")
+                    .ok_or_else(|| error("missing_field"))?;
                 insert(value(key), p)?;
             }
         }

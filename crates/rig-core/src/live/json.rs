@@ -1,6 +1,7 @@
 //! Lenient zero-copy JSON frame decoding helpers for live voice wires.
 
 use std::borrow::Cow;
+use std::marker::PhantomData;
 
 use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
@@ -35,79 +36,73 @@ pub(crate) fn parse_object<'a, T: Deserialize<'a>>(
     }
 }
 
-/// Serde visitor helper that skips any JSON token not overridden, yielding
-/// `Self::Value::default()` without allocating.
-trait Lenient<'de>: Sized {
-    type Value: Default;
+/// A field accepts one JSON shape. Consume other shapes and return the default,
+/// but propagate errors within a matching object or array.
+trait Field<'de>: Default {
+    fn read<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(FieldVisitor::<Self>(PhantomData))
+    }
 
-    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-        Ok(Self::Value::default())
+    fn from_bool(_: bool) -> Self {
+        Self::default()
     }
-    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-        Ok(Self::Value::default())
+    fn from_u64(_: u64) -> Self {
+        Self::default()
     }
-    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-        Ok(Self::Value::default())
+    // Defer copying a transient string until the field accepts it.
+    fn from_text(_: impl FnOnce() -> Cow<'de, str>) -> Self {
+        Self::default()
     }
-    fn visit_borrowed_str<E: de::Error>(self, _: &'de str) -> Result<Self::Value, E> {
-        Ok(Self::Value::default())
+    fn from_seq<A: SeqAccess<'de>>(seq: A) -> Result<Self, A::Error> {
+        IgnoredAny.visit_seq(seq)?;
+        Ok(Self::default())
     }
-    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-        Ok(Self::Value::default())
-    }
-    fn visit_string<E: de::Error>(self, _: String) -> Result<Self::Value, E> {
-        Ok(Self::Value::default())
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(Self::Value::default())
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-        Ok(Self::Value::default())
+    fn from_map<A: MapAccess<'de>>(map: A) -> Result<Self, A::Error> {
+        IgnoredAny.visit_map(map)?;
+        Ok(Self::default())
     }
 }
 
-struct LenientVisitor<L>(L);
+struct FieldVisitor<T>(PhantomData<T>);
 
-impl<'de, L: Lenient<'de>> Visitor<'de> for LenientVisitor<L> {
-    type Value = L::Value;
+impl<'de, T: Field<'de>> Visitor<'de> for FieldVisitor<T> {
+    type Value = T;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("any JSON value")
     }
-    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
-        self.0.visit_bool(v)
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<T, E> {
+        Ok(T::from_bool(v))
     }
-    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-        self.0.visit_i64(v)
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<T, E> {
+        Ok(u64::try_from(v).map(T::from_u64).unwrap_or_default())
     }
-    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-        self.0.visit_u64(v)
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<T, E> {
+        Ok(T::from_u64(v))
     }
-    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-        Ok(Self::Value::default())
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<T, E> {
+        Ok(T::default())
     }
-    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
-        self.0.visit_borrowed_str(v)
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<T, E> {
+        Ok(T::from_text(|| Cow::Borrowed(v)))
     }
-    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-        self.0.visit_str(v)
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<T, E> {
+        Ok(T::from_text(|| Cow::Owned(v.to_owned())))
     }
-    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-        self.0.visit_string(v)
+    fn visit_string<E: de::Error>(self, v: String) -> Result<T, E> {
+        Ok(T::from_text(|| Cow::Owned(v)))
     }
-    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-        Ok(Self::Value::default())
+    fn visit_unit<E: de::Error>(self) -> Result<T, E> {
+        Ok(T::default())
     }
-    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-        Ok(Self::Value::default())
+    fn visit_none<E: de::Error>(self) -> Result<T, E> {
+        Ok(T::default())
     }
-    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-        self.0.visit_seq(seq)
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<T, A::Error> {
+        T::from_seq(seq)
     }
-    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-        self.0.visit_map(map)
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+        T::from_map(map)
     }
 }
 
@@ -130,23 +125,15 @@ impl<'a> OptStr<'a> {
     }
 }
 
+impl<'de: 'a, 'a> Field<'de> for OptStr<'a> {
+    fn from_text(text: impl FnOnce() -> Cow<'de, str>) -> Self {
+        Self(Some(text()))
+    }
+}
+
 impl<'de: 'a, 'a> Deserialize<'de> for OptStr<'a> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct StrOrIgnore;
-        impl<'de> Lenient<'de> for StrOrIgnore {
-            type Value = OptStr<'de>;
-
-            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
-                Ok(OptStr(Some(Cow::Borrowed(v))))
-            }
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(OptStr(Some(Cow::Owned(v.to_owned()))))
-            }
-            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-                Ok(OptStr(Some(Cow::Owned(v))))
-            }
-        }
-        deserializer.deserialize_any(LenientVisitor(StrOrIgnore))
+        Self::read(deserializer)
     }
 }
 
@@ -155,20 +142,15 @@ impl<'de: 'a, 'a> Deserialize<'de> for OptStr<'a> {
 #[derive(Default)]
 pub(crate) struct OptU64(pub(crate) Option<u64>);
 
+impl<'de> Field<'de> for OptU64 {
+    fn from_u64(v: u64) -> Self {
+        Self(Some(v))
+    }
+}
+
 impl<'de> Deserialize<'de> for OptU64 {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct U64OrIgnore;
-        impl<'de> Lenient<'de> for U64OrIgnore {
-            type Value = OptU64;
-
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(OptU64(Some(v)))
-            }
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                Ok(OptU64(u64::try_from(v).ok()))
-            }
-        }
-        deserializer.deserialize_any(LenientVisitor(U64OrIgnore))
+        Self::read(deserializer)
     }
 }
 
@@ -177,17 +159,15 @@ impl<'de> Deserialize<'de> for OptU64 {
 #[derive(Default)]
 pub(crate) struct OptBool(pub(crate) bool);
 
+impl<'de> Field<'de> for OptBool {
+    fn from_bool(v: bool) -> Self {
+        Self(v)
+    }
+}
+
 impl<'de> Deserialize<'de> for OptBool {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct BoolOrIgnore;
-        impl<'de> Lenient<'de> for BoolOrIgnore {
-            type Value = OptBool;
-
-            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
-                Ok(OptBool(v))
-            }
-        }
-        deserializer.deserialize_any(LenientVisitor(BoolOrIgnore))
+        Self::read(deserializer)
     }
 }
 
@@ -201,17 +181,15 @@ impl<T> Default for OptObj<T> {
     }
 }
 
+impl<'de, T: Deserialize<'de>> Field<'de> for OptObj<T> {
+    fn from_map<A: MapAccess<'de>>(map: A) -> Result<Self, A::Error> {
+        T::deserialize(de::value::MapAccessDeserializer::new(map)).map(|v| Self(Some(v)))
+    }
+}
+
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for OptObj<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ObjOrIgnore<T>(std::marker::PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> Lenient<'de> for ObjOrIgnore<T> {
-            type Value = OptObj<T>;
-
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-                T::deserialize(de::value::MapAccessDeserializer::new(map)).map(|v| OptObj(Some(v)))
-            }
-        }
-        deserializer.deserialize_any(LenientVisitor(ObjOrIgnore(std::marker::PhantomData)))
+        Self::read(deserializer)
     }
 }
 
@@ -236,28 +214,26 @@ impl<T> InlineList<T> {
     }
 }
 
+impl<'de, T: Deserialize<'de>> Field<'de> for InlineList<T> {
+    fn from_seq<A: SeqAccess<'de>>(mut seq: A) -> Result<Self, A::Error> {
+        let Some(first) = seq.next_element::<T>()? else {
+            return Ok(Self::Empty);
+        };
+        let Some(second) = seq.next_element::<T>()? else {
+            return Ok(Self::One(first));
+        };
+        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).saturating_add(2));
+        items.push(first);
+        items.push(second);
+        while let Some(item) = seq.next_element::<T>()? {
+            items.push(item);
+        }
+        Ok(Self::Many(items))
+    }
+}
+
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for InlineList<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ListOrIgnore<T>(std::marker::PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> Lenient<'de> for ListOrIgnore<T> {
-            type Value = InlineList<T>;
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let Some(first) = seq.next_element::<T>()? else {
-                    return Ok(InlineList::Empty);
-                };
-                let Some(second) = seq.next_element::<T>()? else {
-                    return Ok(InlineList::One(first));
-                };
-                let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).saturating_add(2));
-                items.push(first);
-                items.push(second);
-                while let Some(item) = seq.next_element::<T>()? {
-                    items.push(item);
-                }
-                Ok(InlineList::Many(items))
-            }
-        }
-        deserializer.deserialize_any(LenientVisitor(ListOrIgnore(std::marker::PhantomData)))
+        Self::read(deserializer)
     }
 }

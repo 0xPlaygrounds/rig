@@ -387,7 +387,10 @@ const CODES: &[(&str, FailureClass)] = &[
     ("quota_exceeded", FailureClass::Final),
     ("billing_hard_limit_reached", FailureClass::Final),
     ("invalid_prompt", FailureClass::Final),
-    (crate::error::CONTEXT_OVERFLOW, FailureClass::ContextOverflow),
+    (
+        crate::error::CONTEXT_OVERFLOW,
+        FailureClass::ContextOverflow,
+    ),
     ("authentication_error", FailureClass::Auth),
     ("permission_error", FailureClass::Auth),
     ("invalid_api_key", FailureClass::Auth),

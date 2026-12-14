@@ -554,6 +554,21 @@ fn alaw_event_silence_floor_and_pcm16_track_alignment_invariants() {
 }
 
 #[test]
+fn lenient_fields_skip_wrong_shapes_but_reject_invalid_contents() {
+    type Object = OptObj<std::collections::BTreeMap<String, u64>>;
+    assert!(matches!(
+        serde_json::from_str::<Object>(r#"[{"n":false}]"#),
+        Ok(OptObj(None))
+    ));
+    assert!(serde_json::from_str::<Object>(r#"{"n":false}"#).is_err());
+    assert!(serde_json::from_str::<InlineList<u64>>("[1,2,false]").is_err());
+    assert!(matches!(
+        serde_json::from_str::<InlineList<OptU64>>("[-1,2.0,3]"),
+        Ok(items) if matches!(items.as_slice(), [OptU64(None), OptU64(None), OptU64(Some(3))])
+    ));
+}
+
+#[test]
 fn parse_object_and_encode_audio_frame_handle_edge_cases() {
     #[derive(serde::Deserialize)]
     struct Sample<'a> {

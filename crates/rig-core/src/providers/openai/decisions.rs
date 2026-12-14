@@ -227,7 +227,13 @@ fn alternative(value: Value, description: Option<Value>) -> Value {
 pub(super) fn validate_questions(questions: &[Question]) -> Result<(), (&str, ProviderError)> {
     crate::decision::validate_questions(questions, |question| {
         validate_question(question)?;
-        if matches!(question, Question::Predicate { criteria: Some(_), .. }) {
+        if matches!(
+            question,
+            Question::Predicate {
+                criteria: Some(_),
+                ..
+            }
+        ) {
             return Err(ProviderError::request(
                 "OpenAI Decisions predicate questions do not accept criteria",
             ));
@@ -239,7 +245,9 @@ pub(super) fn validate_questions(questions: &[Question]) -> Result<(), (&str, Pr
 /// Encode a member of a batch accepted by `validate_questions`.
 pub(super) fn encode_question(question: Question) -> Result<Value, EncodeError> {
     let (kind, name, instructions, options) = match question {
-        Question::Predicate { name, instructions, .. } => ("predicate", name, instructions, None),
+        Question::Predicate {
+            name, instructions, ..
+        } => ("predicate", name, instructions, None),
         Question::Choice {
             name,
             instructions,
@@ -334,7 +342,10 @@ fn decode_usage(usage: &Value) -> Result<Usage, ProviderError> {
     let count = |path: &str| {
         usage
             .at(path)
-            .map(|v| v.as_u64().ok_or_else(|| decode_error(path, "expected_count")))
+            .map(|v| {
+                v.as_u64()
+                    .ok_or_else(|| decode_error(path, "expected_count"))
+            })
             .transpose()
     };
     let cached = match count("/input_tokens_details/cached_tokens")? {
@@ -424,9 +435,8 @@ impl WireAnswer {
     fn decode(self, index: usize) -> Result<Answer, ProviderError> {
         let name = self.name;
         let mut fields = self.fields;
-        let error = |field: &str, category| {
-            decode_error(&format!("answers[{index}].{field}"), category)
-        };
+        let error =
+            |field: &str, category| decode_error(&format!("answers[{index}].{field}"), category);
         let refusal = remove_preserving_order(&mut fields, "refusal").filter(|v| !v.is_null());
         if refusal.is_some() || fields.get("type").and_then(Value::as_str) == Some("refusal") {
             let outer = take_refusal_reason(&mut fields);

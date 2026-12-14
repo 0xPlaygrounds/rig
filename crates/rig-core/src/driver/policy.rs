@@ -12,7 +12,7 @@ use std::fmt;
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
@@ -126,7 +126,34 @@ pub struct PermitPool {
 struct PoolState {
     available: usize,
     next_waiter: u64,
-    waiters: VecDeque<(u64, Waker)>,
+    waiters: VecDeque<(u64, Option<Waker>)>,
+}
+
+impl PoolState {
+    fn take_permit(&mut self, waiter_id: Option<u64>) -> bool {
+        if self.available == 0 || self.waiters.front().map(|(id, _)| *id) != waiter_id {
+            return false;
+        }
+        self.available -= 1;
+        true
+    }
+
+    fn remove(mut state: MutexGuard<'_, Self>, position: usize) {
+        let removed = state.waiters.remove(position);
+        Self::wake_front(state);
+        drop(removed);
+    }
+
+    // A notified waiter keeps its place until it acquires or cancels. Either
+    // way it passes any remaining capacity to the next waiter.
+    fn wake_front(mut state: MutexGuard<'_, Self>) {
+        if state.available > 0
+            && let Some(waker) = state.waiters.front_mut().and_then(|(_, slot)| slot.take())
+        {
+            drop(state);
+            waker.wake();
+        }
+    }
 }
 
 impl fmt::Debug for PermitPool {
@@ -172,31 +199,21 @@ impl PermitPool {
         AcquirePermit {
             pool: self.clone(),
             waiter_id: None,
-            acquired: false,
         }
     }
 
     /// Try to acquire one [`Permit`] immediately without waiting.
     #[must_use]
     pub fn try_acquire(&self) -> Option<Permit> {
-        let mut state = crate::lock(&self.inner);
-        if state.available > 0 && state.waiters.is_empty() {
-            state.available = state.available.saturating_sub(1);
-            Some(Permit { pool: self.clone() })
-        } else {
-            None
-        }
+        crate::lock(&self.inner)
+            .take_permit(None)
+            .then(|| Permit { pool: self.clone() })
     }
 
     fn release(&self) {
-        let waker = {
-            let mut state = crate::lock(&self.inner);
-            state.available = state.available.saturating_add(1);
-            state.waiters.front().map(|(_, waker)| waker.clone())
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+        let mut state = crate::lock(&self.inner);
+        state.available = state.available.saturating_add(1);
+        PoolState::wake_front(state);
     }
 }
 
@@ -219,7 +236,6 @@ impl Drop for Permit {
 pub struct AcquirePermit {
     pool: PermitPool,
     waiter_id: Option<u64>,
-    acquired: bool,
 }
 
 impl Future for AcquirePermit {
@@ -227,93 +243,41 @@ impl Future for AcquirePermit {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let (outcome, wake_next, dropped_waker) = {
-            let mut state = crate::lock(&this.pool.inner);
-            let at_front = match this.waiter_id {
-                None => state.waiters.is_empty(),
-                Some(id) => state.waiters.front().is_none_or(|(front, _)| *front == id),
+        // Waker clone, drop and wake can all re-enter the pool.
+        let waker = cx.waker().clone();
+        let mut state = crate::lock(&this.pool.inner);
+        if state.take_permit(this.waiter_id) {
+            let permit = Permit {
+                pool: this.pool.clone(),
             };
-            if state.available > 0 && at_front {
-                state.available = state.available.saturating_sub(1);
-                let removed = this.waiter_id.take().and_then(|id| {
-                    state
-                        .waiters
-                        .iter()
-                        .position(|(w, _)| *w == id)
-                        .and_then(|pos| state.waiters.remove(pos))
-                        .map(|(_, waker)| waker)
-                });
-                this.acquired = true;
-                // Pass wakeups along when multiple permits were released before
-                // the front waiter polled, preventing lost wakeups for waiters
-                // behind it.
-                let next = if state.available > 0 {
-                    state.waiters.front().map(|(_, waker)| waker.clone())
-                } else {
-                    None
-                };
-                (
-                    Poll::Ready(Permit {
-                        pool: this.pool.clone(),
-                    }),
-                    next,
-                    removed,
-                )
-            } else {
-                let replaced = match this.waiter_id {
-                    Some(id) => {
-                        if let Some((_, slot)) = state.waiters.iter_mut().find(|(w, _)| *w == id) {
-                            Some(std::mem::replace(slot, cx.waker().clone()))
-                        } else {
-                            state.waiters.push_back((id, cx.waker().clone()));
-                            None
-                        }
-                    }
-                    None => {
-                        let id = state.next_waiter;
-                        state.next_waiter = state.next_waiter.saturating_add(1);
-                        this.waiter_id = Some(id);
-                        state.waiters.push_back((id, cx.waker().clone()));
-                        None
-                    }
-                };
-                (Poll::Pending, None, replaced)
+            if this.waiter_id.take().is_some() {
+                PoolState::remove(state, 0);
             }
-        };
-        drop(dropped_waker);
-        if let Some(waker) = wake_next {
-            waker.wake();
+            return Poll::Ready(permit);
         }
-        outcome
+        if let Some(id) = this.waiter_id
+            && let Some((_, slot)) = state.waiters.iter_mut().find(|(w, _)| *w == id)
+        {
+            let old = slot.replace(waker);
+            drop(state);
+            drop(old);
+        } else {
+            let id = state.next_waiter;
+            state.next_waiter = state.next_waiter.saturating_add(1);
+            this.waiter_id = Some(id);
+            state.waiters.push_back((id, Some(waker)));
+        }
+        Poll::Pending
     }
 }
 
 impl Drop for AcquirePermit {
     fn drop(&mut self) {
-        if self.acquired {
-            return;
-        }
-        let Some(id) = self.waiter_id.take() else {
-            return;
-        };
-        let (next, removed) = {
-            let mut state = crate::lock(&self.pool.inner);
-            let removed = state
-                .waiters
-                .iter()
-                .position(|(w, _)| *w == id)
-                .and_then(|pos| state.waiters.remove(pos))
-                .map(|(_, waker)| waker);
-            let next = if state.available > 0 {
-                state.waiters.front().map(|(_, waker)| waker.clone())
-            } else {
-                None
-            };
-            (next, removed)
-        };
-        drop(removed);
-        if let Some(waker) = next {
-            waker.wake();
+        if let Some(id) = self.waiter_id {
+            let state = crate::lock(&self.pool.inner);
+            if let Some(pos) = state.waiters.iter().position(|(w, _)| *w == id) {
+                PoolState::remove(state, pos);
+            }
         }
     }
 }
@@ -1459,12 +1423,7 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
         match &mut self.stage {
             Stage::Committed(attempt) => {
                 attempt.finish_cancelled(now);
-                LinkSession::abort(&mut attempt.session);
-                attempt.session.tx.events.clear();
-                (
-                    attempt.session.machine.decoder,
-                    attempt.session.machine.reassembler,
-                ) = (None, None);
+                Reading::abort(&mut attempt.session);
             }
             _ => {
                 if let Stage::Racing { primary, hedge, .. } = &mut self.stage {

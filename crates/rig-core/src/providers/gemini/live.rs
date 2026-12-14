@@ -1057,7 +1057,11 @@ impl GeminiLive {
         &mut self,
         out: Option<&mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>>,
     ) -> Result<bool, ProviderError> {
-        let SetupPhase::AwaitingInitial { recovery: Some(fallback), .. } = &self.phase else {
+        let SetupPhase::AwaitingInitial {
+            recovery: Some(fallback),
+            ..
+        } = &self.phase
+        else {
             return Ok(false);
         };
         if self.ready {

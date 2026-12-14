@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use crate::catalog::ModelFacts;
 use crate::completion::options::{BaseInput, RawAt, Rewrite, request_params};
-use crate::completion::{CompletionRequest, Cost, FinishReason, ProviderCapabilities, Replay, Usage};
+use crate::completion::{
+    CompletionRequest, Cost, FinishReason, ProviderCapabilities, Replay, Usage,
+};
 use crate::error::{EncodeError, ProviderError};
 use crate::json_utils::Lenient;
 use crate::json_utils::remove_preserving_order;
