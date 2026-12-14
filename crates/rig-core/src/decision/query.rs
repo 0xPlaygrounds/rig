@@ -4,7 +4,7 @@
 //! [`Answer`]s into strongly typed Rust values, so the same query runs
 //! unchanged on OpenAI Decisions, TypeSafe Jev, or any other [`Wire<Op = Decide>`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::marker::PhantomData;
 
@@ -306,6 +306,7 @@ impl Query for Predicate {
 
 /// A choice question whose successful answer contains `T`.
 /// Values serialize to strings or booleans, keeping `true` distinct from `"true"`.
+/// Alternatives must be unique both as serialized labels and as keys in the probability map.
 #[derive(Debug)]
 pub struct Choice<T> {
     question: Question,
@@ -368,6 +369,7 @@ impl<T: Serialize + DeserializeOwned + Ord> Choice<T> {
         D: Serialize,
     {
         let mut choices = Vec::new();
+        let mut keys = BTreeSet::new();
         for (value, desc) in alternatives.into_iter().take(MAX_CHOICES + 1) {
             let choice_value =
                 serde_json::from_value(serde_json::to_value(&value)?).map_err(|_| {
@@ -380,6 +382,9 @@ impl<T: Serialize + DeserializeOwned + Ord> Choice<T> {
                 return Err(ProviderError::request(
                     "choice labels must round-trip without changing values",
                 ));
+            }
+            if !keys.insert(decoded) {
+                return Err(ProviderError::request("choice alternatives must be unique"));
             }
             choices.push(ChoiceOption {
                 value: choice_value,
@@ -423,7 +428,12 @@ impl<T: Serialize + DeserializeOwned + Ord + WasmCompatSend + WasmCompatSync> Qu
         };
         let mut probabilities = BTreeMap::new();
         for (label, &p) in distribution.iter().flatten() {
-            probabilities.insert(decode_choice_value(label)?, p);
+            let key = decode_choice_value(label)?;
+            if probabilities.insert(key, p).is_some() {
+                return Err(ProviderError::Response(
+                    "choice distribution contains duplicate alternatives".into(),
+                ));
+            }
         }
         let output = ChoiceAnswer {
             choice: decode_choice_value(choice)?,

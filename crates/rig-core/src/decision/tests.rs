@@ -85,6 +85,33 @@ fn typed_choice_supports_booleans_strings_and_enums() -> anyhow::Result<()> {
 }
 
 #[test]
+fn distinct_choice_labels_must_remain_distinct_probability_keys() -> anyhow::Result<()> {
+    use std::path::PathBuf;
+
+    let paths = [PathBuf::from("PRIVATE"), PathBuf::from("PRIVATE/")];
+    let [a, b] = &paths;
+    ensure!(a == b && serde_json::to_value(a)? != serde_json::to_value(b)?);
+    let Err(err) = Choice::from_values("Pick", paths) else {
+        anyhow::bail!("accepted two labels for one probability key");
+    };
+    ensure!(!format!("{err} {err:?}").contains("PRIVATE"));
+
+    let keys = [ChoiceValue::from(true), ChoiceValue::from("true")];
+    let query = Choice::from_values("Pick", keys.clone())?;
+    let [flag, text] = keys;
+    let distribution = BTreeMap::from([(flag.clone(), 0.8), (text, 0.2)]);
+    let (answer, _) = query.decode(&[Answer::Choice {
+        name: None,
+        extra: Default::default(),
+        choice: flag,
+        confidence: None,
+        distribution: Some(distribution.clone()),
+    }])?;
+    ensure!(answer.probabilities == distribution);
+    Ok(())
+}
+
+#[test]
 fn joined_and_mapped_queries_collect_and_decode_in_order() -> anyhow::Result<()> {
     let q = Predicate::new("Approve?")?
         .named("approve")?

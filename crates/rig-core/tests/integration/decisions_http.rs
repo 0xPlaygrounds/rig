@@ -342,8 +342,8 @@ async fn distribution_keys_are_unique_before_and_after_conversion() -> Result<()
     ));
     for answer in [
         r#""type":"refusal","reason":"policy","distribution":null"#,
-        r#""type":"score","distribution":false,"refusal":"policy"#,
-        r#""type":"score","distribution":{},"distribution":[],"refusal":"policy"#,
+        r#""type":"score","distribution":false,"refusal":"policy""#,
+        r#""type":"score","distribution":{},"distribution":[],"refusal":"policy""#,
     ] {
         let reply = call(score.clone(), answer, r#"{"0":0,"0":1}"#).await?;
         ensure!(matches!(
