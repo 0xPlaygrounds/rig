@@ -306,6 +306,14 @@ fn timed_out() -> io::Error {
     )
 }
 
+fn receive<T>(answer: mpsc::Receiver<io::Result<T>>, deadline: Instant) -> io::Result<T> {
+    match answer.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(output) => output,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(timed_out()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(stopped()),
+    }
+}
+
 impl DbRuntime {
     /// Starts the thread and its runtime, waiting until `deadline`.
     pub(crate) fn start(deadline: Instant) -> io::Result<Self> {
@@ -338,12 +346,7 @@ impl DbRuntime {
                     catch_unwind(AssertUnwindSafe(|| (job.work)(Some(&runtime)))).ok();
                 }
             })?;
-        let wait = deadline.saturating_duration_since(Instant::now());
-        match started.recv_timeout(wait) {
-            Ok(started) => started?,
-            Err(mpsc::RecvTimeoutError::Timeout) => return Err(timed_out()),
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(stopped()),
-        }
+        receive(started, deadline)?;
         Ok(Self { jobs })
     }
 
@@ -358,25 +361,20 @@ impl DbRuntime {
         let (reply, answer) = mpsc::sync_channel(1);
         let work = Box::new(move |runtime: Option<&tokio::runtime::Runtime>| {
             let Some(runtime) = runtime else {
-                reply.send(Err(())).ok();
+                reply.send(Err(timed_out())).ok();
                 return;
             };
             // The timer is made inside the runtime, which it needs.
             let until = tokio::time::Instant::from_std(deadline);
             let done = runtime
                 .block_on(async move { tokio::time::timeout_at(until, work).await })
-                .map_err(|_| ());
+                .map_err(|_| timed_out());
             reply.send(done).ok();
         });
         self.jobs
             .send(Job { deadline, work })
             .map_err(|_| stopped())?;
-        let wait = deadline.saturating_duration_since(Instant::now());
-        match answer.recv_timeout(wait) {
-            Ok(Ok(output)) => Ok(output),
-            Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Timeout) => Err(timed_out()),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(stopped()),
-        }
+        receive(answer, deadline)
     }
 }
 
@@ -394,71 +392,6 @@ impl Db {
             Self::Sqlite(db) => db.session(id).map(Self::Sqlite),
             Self::Postgres(db) => db.session(id).map(Self::Postgres),
         }
-    }
-
-    async fn destroy_async(&self) -> io::Result<()> {
-        match self {
-            Self::Sqlite(db) => db.destroy_async().await,
-            Self::Postgres(db) => db.destroy_async().await,
-        }
-    }
-}
-
-/// Each call goes to the backend's own store.
-macro_rules! both {
-    ($self:ident, $db:ident => $call:expr) => {
-        match $self {
-            Db::Sqlite($db) => $call.await,
-            Db::Postgres($db) => $call.await,
-        }
-    };
-}
-
-impl AsyncStore for Db {
-    async fn logs_async(&self) -> io::Result<Vec<String>> {
-        both!(self, db => db.logs_async())
-    }
-
-    async fn files_async(&self) -> io::Result<Vec<String>> {
-        both!(self, db => db.files_async())
-    }
-
-    async fn append_file_async(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        both!(self, db => db.append_file_async(name, bytes))
-    }
-
-    async fn remove_file_async(&self, name: &str) -> io::Result<()> {
-        both!(self, db => db.remove_file_async(name))
-    }
-
-    async fn read_log_async(&self, name: &str) -> io::Result<Vec<u8>> {
-        both!(self, db => db.read_log_async(name))
-    }
-
-    async fn append_log_async(
-        &self,
-        name: &str,
-        len: u64,
-        bytes: &[u8],
-    ) -> Result<(), LogWriteError> {
-        both!(self, db => db.append_log_async(name, len, bytes))
-    }
-
-    async fn replace_log_async(
-        &self,
-        name: &str,
-        len: u64,
-        bytes: &[u8],
-    ) -> Result<(), LogWriteError> {
-        both!(self, db => db.replace_log_async(name, len, bytes))
-    }
-
-    async fn read_file_async(&self, name: &str) -> io::Result<Vec<u8>> {
-        both!(self, db => db.read_file_async(name))
-    }
-
-    async fn write_file_async(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        both!(self, db => db.write_file_async(name, bytes))
     }
 }
 
@@ -556,6 +489,13 @@ pub struct BlockingStore {
     marker: Marker,
 }
 
+/// How to handle a database that has not been made yet.
+enum Absent<T> {
+    Create,
+    Empty(T),
+    NotFound,
+}
+
 impl BlockingStore {
     /// The runtime and this session of the database, connected by
     /// `deadline`; `None` for a SQLite database not made yet, which only
@@ -569,56 +509,31 @@ impl BlockingStore {
         Ok(Some((runtime, db)))
     }
 
-    /// The output of `call` on this session within [`BUDGET`]; `absent`
-    /// when the database is not made yet. With `write` it is made first,
-    /// and the marker written.
-    fn call<T, F>(
-        &self,
-        write: bool,
-        absent: impl FnOnce() -> io::Result<T>,
-        call: impl FnOnce(Db) -> F,
-    ) -> io::Result<T>
+    /// A read supplies its result for an absent database. A write instead
+    /// creates the database and publishes the marker before its call.
+    fn call<T, F>(&self, absent: Absent<T>, call: impl FnOnce(Db) -> F) -> io::Result<T>
     where
         T: Send + 'static,
         F: Future<Output = io::Result<T>> + Send + 'static,
     {
         let deadline = Instant::now() + BUDGET;
+        let write = matches!(absent, Absent::Create);
         let Some((runtime, db)) = self.db(write, deadline)? else {
-            return absent();
+            return match absent {
+                Absent::Empty(value) => Ok(value),
+                Absent::NotFound => Err(io::ErrorKind::NotFound.into()),
+                Absent::Create => Err(io::Error::other("the session database was not made")),
+            };
         };
         if write {
             self.marker.ensure(&self.sessions.marker())?;
         }
-        let done = runtime.run(call(db), deadline);
-        done.and_then(|output| output)
+        runtime
+            .run(call(db), deadline)
+            .and_then(|output| output)
             .map_err(|failure| self.sessions.scrub.error(failure))
     }
 
-    /// A read: nothing when the database is not made yet.
-    fn read<T, F>(
-        &self,
-        absent: impl FnOnce() -> io::Result<T>,
-        call: impl FnOnce(Db) -> F,
-    ) -> io::Result<T>
-    where
-        T: Send + 'static,
-        F: Future<Output = io::Result<T>> + Send + 'static,
-    {
-        self.call(false, absent, call)
-    }
-
-    /// A write, which makes the database.
-    fn write<T, F>(&self, call: impl FnOnce(Db) -> F) -> io::Result<T>
-    where
-        T: Send + 'static,
-        F: Future<Output = io::Result<T>> + Send + 'static,
-    {
-        let absent = || Err(io::Error::other("the session database was not made"));
-        self.call(true, absent, call)
-    }
-
-    /// Appends to, or with `replace` replaces, the log `name` if it is
-    /// `len` bytes long.
     fn write_log(
         &self,
         name: &str,
@@ -627,69 +542,86 @@ impl BlockingStore {
         replace: bool,
     ) -> Result<(), LogWriteError> {
         let (name, bytes) = (name.to_owned(), bytes.to_vec());
-        let written = self.write(move |db| async move {
-            let written = match replace {
-                true => db.replace_log_async(&name, len, &bytes).await,
-                false => db.append_log_async(&name, len, &bytes).await,
-            };
-            // A refused write is no failure of the call.
-            Ok(written)
-        });
-        match written {
-            Ok(written) => written.map_err(|failure| self.sessions.scrub.write(failure)),
-            Err(failure) => Err(LogWriteError::Io(failure)),
-        }
+        let written = self.call(Absent::Create, move |db| async move {
+            Ok(match (db, replace) {
+                (Db::Sqlite(db), true) => db.replace_log_async(&name, len, &bytes).await,
+                (Db::Sqlite(db), false) => db.append_log_async(&name, len, &bytes).await,
+                (Db::Postgres(db), true) => db.replace_log_async(&name, len, &bytes).await,
+                (Db::Postgres(db), false) => db.append_log_async(&name, len, &bytes).await,
+            })
+        })?;
+        written.map_err(|failure| self.sessions.scrub.write(failure))
     }
-}
-
-/// What a read of a session not made yet finds.
-fn not_found<T>() -> io::Result<T> {
-    Err(io::ErrorKind::NotFound.into())
 }
 
 impl Files for BlockingStore {
     fn write_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         let (name, bytes) = (name.to_owned(), bytes.to_vec());
-        self.write(move |db| async move { db.write_file_async(&name, &bytes).await })
+        self.call(Absent::Create, move |db| async move {
+            match db {
+                Db::Sqlite(db) => db.write_file_async(&name, &bytes).await,
+                Db::Postgres(db) => db.write_file_async(&name, &bytes).await,
+            }
+        })
     }
 
     fn append_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         let (name, bytes) = (name.to_owned(), bytes.to_vec());
-        self.write(move |db| async move { db.append_file_async(&name, &bytes).await })
+        self.call(Absent::Create, move |db| async move {
+            match db {
+                Db::Sqlite(db) => db.append_file_async(&name, &bytes).await,
+                Db::Postgres(db) => db.append_file_async(&name, &bytes).await,
+            }
+        })
     }
 
     fn read_file(&self, name: &str) -> io::Result<Vec<u8>> {
         let name = name.to_owned();
-        self.read(not_found, move |db| async move {
-            db.read_file_async(&name).await
+        self.call(Absent::NotFound, move |db| async move {
+            match db {
+                Db::Sqlite(db) => db.read_file_async(&name).await,
+                Db::Postgres(db) => db.read_file_async(&name).await,
+            }
         })
     }
 
     fn remove_file(&self, name: &str) -> io::Result<()> {
         let name = name.to_owned();
-        self.read(
-            || Ok(()),
-            move |db| async move { db.remove_file_async(&name).await },
-        )
+        self.call(Absent::Empty(()), move |db| async move {
+            match db {
+                Db::Sqlite(db) => db.remove_file_async(&name).await,
+                Db::Postgres(db) => db.remove_file_async(&name).await,
+            }
+        })
     }
 
     fn files(&self) -> io::Result<Vec<String>> {
-        self.read(
-            || Ok(Vec::new()),
-            |db| async move { db.files_async().await },
-        )
+        self.call(Absent::Empty(Vec::new()), move |db| async move {
+            match db {
+                Db::Sqlite(db) => db.files_async().await,
+                Db::Postgres(db) => db.files_async().await,
+            }
+        })
     }
 }
 
 impl Store for BlockingStore {
     fn logs(&self) -> io::Result<Vec<String>> {
-        self.read(|| Ok(Vec::new()), |db| async move { db.logs_async().await })
+        self.call(Absent::Empty(Vec::new()), move |db| async move {
+            match db {
+                Db::Sqlite(db) => db.logs_async().await,
+                Db::Postgres(db) => db.logs_async().await,
+            }
+        })
     }
 
     fn read_log(&self, name: &str) -> io::Result<Vec<u8>> {
         let name = name.to_owned();
-        self.read(not_found, move |db| async move {
-            db.read_log_async(&name).await
+        self.call(Absent::NotFound, move |db| async move {
+            match db {
+                Db::Sqlite(db) => db.read_log_async(&name).await,
+                Db::Postgres(db) => db.read_log_async(&name).await,
+            }
         })
     }
 
@@ -704,6 +636,11 @@ impl Store for BlockingStore {
     /// Removes the session's rows; its directory, and the marker in it,
     /// are the harness's to remove.
     fn destroy(&self) -> io::Result<()> {
-        self.read(|| Ok(()), |db| async move { db.destroy_async().await })
+        self.call(Absent::Empty(()), move |db| async move {
+            match db {
+                Db::Sqlite(db) => db.destroy_async().await,
+                Db::Postgres(db) => db.destroy_async().await,
+            }
+        })
     }
 }

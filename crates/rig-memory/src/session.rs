@@ -547,12 +547,12 @@ impl Session {
         book.start();
         let mut staged = Vec::with_capacity(self.agents.len());
         for agent in &self.agents {
-            let _ = book.opened(&agent.id, agent.parent.as_deref());
             let put = &mut |name: String, bytes: Vec<u8>| put_blob(store, &name, &bytes);
-            staged.push(book.stage(put, &agent.id, &agent.conversation));
-            let known = had(&agent.id).map(|log| &log.state);
-            book.states(&agent.id, known, &agent.saved);
-            if agent.retired && !had(&agent.id).is_some_and(|log| log.retired) {
+            let changes = book.stage(put, &agent.id, agent.parent.as_deref(), &agent.conversation);
+            staged.push(changes.map(|changes| changes.revision));
+            let known = had(&agent.id);
+            book.states(&agent.id, known.map(|log| &log.state), &agent.saved);
+            if agent.retired && !known.is_some_and(|log| log.retired) {
                 book.retire(&agent.id);
             }
         }
@@ -737,13 +737,14 @@ pub async fn save_async<S: crate::AsyncStore + ?Sized>(
     let mut book = Book::after(folded.as_slice());
     book.set_aside(torn(log, &lines));
     book.start();
-    let _ = book.opened(log, None);
     let mut blobs = Vec::new();
     let put = &mut |name, bytes| {
         blobs.push((name, bytes));
         Ok(())
     };
-    let committed = book.stage(put, log, conversation);
+    let committed = book
+        .stage(put, log, None, conversation)
+        .map(|changes| changes.revision);
     for (name, bytes) in blobs {
         store
             .write_file_async(&format!("{BLOBS}{name}"), &bytes)

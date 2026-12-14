@@ -25,7 +25,7 @@ use rig_harness_protocol::fs;
 use rig_harness_protocol::launch::{Launch, Purpose};
 use rig_harness_protocol::{AgentDescription, BUILD_SAYS, Home, RunDir, config, first_errors};
 
-use super::project::{self, Manifest, PACKAGE, RigSource, path_crates, workspace_dependency};
+use super::project::{self, Manifest, PACKAGE, RigSource, path_crates};
 use super::{BEVY_VERSION, COMMIT, LONG_VERSION, locks};
 
 /// Whether a build that is already known gets staged again.
@@ -227,12 +227,11 @@ fn compile_logged(
     source.check(COMMIT)?;
     let home = &launch.home();
     check_distinct_projects(home)?;
-    project::generate(home, dir, plugins, source, || {
+    let rig_crates = project::generate(home, dir, plugins, source, || {
         if let Some(warning) = super::plugin::skill::write_if_new(home) {
             log.say(&warning);
         }
     })?;
-    let rig_crates = project::rig_crates(plugins, source)?;
     check_bevy(
         launch,
         dir,
@@ -1295,19 +1294,11 @@ fn bevy_pins<'a>(
         let Ok(manifest) = Manifest::read(directory) else {
             continue;
         };
-        for (table, dependencies) in manifest.dependency_tables(&KINDS) {
-            for (key, item) in dependencies.iter() {
-                let pin = if item.get("workspace").and_then(Item::as_bool) == Some(true) {
-                    workspace_dependency(&manifest, directory, key).and_then(|(workspace, item)| {
-                        workspace.refused("workspace.dependencies", key, &item, bevy)
-                    })
-                } else {
-                    manifest.refused(&table, key, item, bevy)
-                };
-                // Crates of one workspace inherit the same line.
-                pins.extend(pin.filter(|pin| !pins.contains(pin)));
-            }
-        }
+        manifest.visit_dependencies(&KINDS, |origin, table, key, item| {
+            let pin = origin.refused(table, key, item, bevy);
+            // Crates of one workspace inherit the same line.
+            pins.extend(pin.filter(|pin| !pins.contains(pin)));
+        });
     }
     pins
 }

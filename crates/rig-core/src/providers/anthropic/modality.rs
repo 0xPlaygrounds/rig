@@ -22,20 +22,6 @@ use crate::operation::{ModelListing, Verify as VerifyOp};
 use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
 
 impl AnthropicConfig {
-    /// The model-listing wire.
-    pub(crate) fn models(&self) -> Models {
-        Models {
-            provider: self.clone(),
-        }
-    }
-
-    /// The credential-check wire.
-    pub(crate) fn verify(&self) -> Verify {
-        Verify {
-            provider: self.clone(),
-        }
-    }
-
     /// One `GET /v1/models` page's request, after `cursor` when the previous
     /// page named one.
     fn models_request(&self, cursor: Option<&str>) -> Result<http::Request<Body>, EncodeError> {

@@ -1,5 +1,6 @@
 use super::*;
 use crate::message::{AssistantContent, Message};
+use crate::providers::gemini::GeminiConfig;
 use crate::streaming::{Item, StreamEvent};
 use crate::test_utils::history::{assert_every_variant, assert_restated_agrees, decode};
 use crate::wire::Mode;
@@ -8,7 +9,7 @@ use serde_json::json;
 use super::super::{Interactions, create_request_body};
 
 fn wire() -> Interactions {
-    crate::providers::gemini::GeminiConfig::new("test-key").interactions("gemini-2.5-pro")
+    Interactions::new(GeminiConfig::new("test-key"), "gemini-2.5-pro")
 }
 
 fn frame(value: serde_json::Value) -> WireFrame {
@@ -209,11 +210,8 @@ async fn resume_points_yield_cursors() -> anyhow::Result<()> {
             .collect::<String>(),
     );
     let resumed = crate::driver::Model::new(
-        super::super::InteractionResume::new(
-            crate::providers::gemini::GeminiConfig::new("test-key"),
-            "int_1",
-        )
-        .after_event("e2"),
+        super::super::InteractionResume::new(GeminiConfig::new("test-key"), "int_1")
+            .after_event("e2"),
         crate::test_utils::MockStreamingClient { sse_bytes },
     );
     let mut stream = resumed.stream(crate::completion::CompletionRequest::new("hello"))?;

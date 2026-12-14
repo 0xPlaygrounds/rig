@@ -125,13 +125,8 @@ impl Quirks {
             option_policy: &super::options::ANTHROPIC,
             max_tokens: MaxTokens::ByModel,
             strict_tool_schemas: true,
-            unsigned_thinking: false,
-            tool_input_streaming: ToolInputStreaming::Eager,
-            auth: Auth::ApiKey,
-            session_header: None,
-            supports_output_format: true,
-            catalog_priced: true,
             cache_ttl_pricing: true,
+            ..Self::gateway()
         }
     }
 

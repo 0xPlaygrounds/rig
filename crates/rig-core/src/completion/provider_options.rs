@@ -176,24 +176,6 @@ impl<P: ProviderExtension> KeyTarget for On<P> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Slot {
-    provider: &'static str,
-    section: &'static str,
-    path: &'static [&'static str],
-}
-
-impl Slot {
-    fn new(target: impl KeyTarget, path: &'static [&'static str]) -> Self {
-        let (provider, section) = target.destination();
-        Self {
-            provider,
-            section,
-            path,
-        }
-    }
-}
-
 // A key copies its target, path and codec, never the values it addresses.
 macro_rules! key_impls {
     ($key:ident<$($value:ident),+>, $codec:ident) => {
@@ -420,11 +402,11 @@ pub(crate) fn read_extra<V>(
     api: &Api,
     raw: &Value,
 ) -> Result<Option<V>, serde_json::Error> {
-    let slot = Slot::new(key.target, key.path);
-    if slot.provider != provider || (slot.section != SHARED && slot.section != api.as_str()) {
+    let (owner, section) = key.target.destination();
+    if owner != provider || (section != SHARED && section != api.as_str()) {
         return Ok(None);
     }
-    let found = slot
+    let found = key
         .path
         .iter()
         .try_fold(raw, |value, key| crate::json_utils::member(value, key));
@@ -471,10 +453,10 @@ pub enum OptionsError {
 }
 
 /// One provider's entry: its sections, none empty, or the error a value
-/// failed to be stored with.
+/// failed to be stored with. Cloned requests share a provider's sections until a write.
 #[derive(Clone, PartialEq)]
 enum Entry {
-    Sections(BTreeMap<String, BTreeMap<String, Value>>),
+    Sections(Arc<BTreeMap<String, BTreeMap<String, Value>>>),
     Failed(Failure),
 }
 
@@ -528,69 +510,90 @@ impl ProviderOptions {
     ///     .set(openai::LOGPROBS.on::<AzureExt>(), true);
     /// assert!(options.contains::<AzureExt>());
     /// ```
-    pub fn set<V>(mut self, key: OptionKey<impl KeyTarget, V>, value: impl IntoOpt<V>) -> Self {
-        let slot = Slot::new(key.target, key.path);
-        let pointer = pointer(slot.path, None);
-        match (key.encode)(&value.into_opt()) {
-            Ok(value) => self.put(slot, pointer, value),
-            Err(source) => self.fail_serialize(slot.provider, pointer, source),
-        }
-        self
+    pub fn set<V>(self, key: OptionKey<impl KeyTarget, V>, value: impl IntoOpt<V>) -> Self {
+        self.write(
+            key.target.destination(),
+            pointer(key.path, None),
+            (key.encode)(&value.into_opt()),
+            false,
+        )
     }
 
     /// `self` with `item` appended to the list `key` sets. Unset, the list
     /// is not sent; each push adds one item, in order. An overlay replaces
     /// the list whole.
-    pub fn push<T>(
-        mut self,
-        key: OptionKey<impl KeyTarget, Vec<T>>,
-        item: impl IntoOpt<T>,
-    ) -> Self {
-        let slot = Slot::new(key.target, key.path);
-        let pointer = pointer(slot.path, None);
-        match (key.encode)(&vec![item.into_opt()]) {
-            Ok(encoded @ Value::Array(_)) => {
-                if let Err(reason) = check_leaf(&pointer, &encoded) {
-                    let error = OptionsError::InvalidPointer {
-                        provider: slot.provider,
-                        pointer,
-                        reason,
-                    };
-                    self.fail(slot.provider, error);
-                } else if let Value::Array(items) = encoded {
-                    match self.leaf_mut(slot, &pointer) {
-                        Some(Value::Array(list)) => list.extend(items),
-                        _ => self.put(slot, pointer, Value::Array(items)),
-                    }
-                }
-            }
-            Ok(_) => self.fail(
-                slot.provider,
-                OptionsError::NotAList {
-                    provider: slot.provider,
-                    pointer,
-                },
-            ),
-            Err(source) => self.fail_serialize(slot.provider, pointer, source),
-        }
-        self
+    pub fn push<T>(self, key: OptionKey<impl KeyTarget, Vec<T>>, item: impl IntoOpt<T>) -> Self {
+        self.write(
+            key.target.destination(),
+            pointer(key.path, None),
+            (key.encode)(&vec![item.into_opt()]),
+            true,
+        )
     }
 
     /// `self` with entry `name` of the map `key` set to `value`, beside the
     /// map's other entries. Unset, the map is not sent; an overlay replaces
     /// entry by entry.
     pub fn insert<K: ToString, V: Serialize>(
-        mut self,
+        self,
         key: MapOptionKey<impl KeyTarget, K, V>,
         name: impl IntoOpt<K>,
         value: impl IntoOpt<V>,
     ) -> Self {
-        let slot = Slot::new(key.target, key.path);
-        let pointer = pointer(slot.path, Some(&name.into_opt().to_string()));
-        match serde_json::to_value(value.into_opt()) {
-            Ok(value) => self.put(slot, pointer, value),
-            Err(source) => self.fail_serialize(slot.provider, pointer, source),
-        }
+        self.write(
+            key.target.destination(),
+            pointer(key.path, Some(&name.into_opt().to_string())),
+            serde_json::to_value(value.into_opt()),
+            false,
+        )
+    }
+
+    fn write(
+        mut self,
+        (provider, section): (&'static str, &'static str),
+        pointer: String,
+        encoded: Result<Value, serde_json::Error>,
+        append: bool,
+    ) -> Self {
+        let entry = self
+            .0
+            .entry(provider.to_owned())
+            .or_insert_with(|| Entry::Sections(Arc::default()));
+        let Entry::Sections(sections) = entry else {
+            return self;
+        };
+        let error = match encoded {
+            Err(source) => OptionsError::Serialize {
+                provider,
+                pointer,
+                source,
+            },
+            Ok(value) if append && !value.is_array() => {
+                OptionsError::NotAList { provider, pointer }
+            }
+            Ok(value) => match check_leaf(&pointer, &value) {
+                Err(reason) => OptionsError::InvalidPointer {
+                    provider,
+                    pointer,
+                    reason,
+                },
+                Ok(()) => {
+                    let leaves = Arc::make_mut(sections)
+                        .entry(section.to_owned())
+                        .or_default();
+                    if append
+                        && let Some(Value::Array(list)) = leaves.get_mut(&pointer)
+                        && let Value::Array(items) = value
+                    {
+                        list.extend(items);
+                    } else {
+                        leaves.insert(pointer, value);
+                    }
+                    return self;
+                }
+            },
+        };
+        *entry = Entry::Failed(Failure(Arc::new(error)));
         self
     }
 
@@ -624,7 +627,8 @@ impl ProviderOptions {
             match (self.0.get_mut(provider), entry) {
                 (Some(Entry::Failed(_)), _) => {}
                 (Some(Entry::Sections(under)), Entry::Sections(sections)) => {
-                    for (name, leaves) in sections {
+                    let under = Arc::make_mut(under);
+                    for (name, leaves) in sections.iter() {
                         under
                             .entry(name.clone())
                             .or_default()
@@ -639,14 +643,21 @@ impl ProviderOptions {
         self
     }
 
+    pub(super) fn routes(
+        &self,
+        provider: &str,
+    ) -> Option<&BTreeMap<String, BTreeMap<String, Value>>> {
+        match self.0.get(provider)? {
+            Entry::Sections(sections) => Some(sections),
+            Entry::Failed(_) => None,
+        }
+    }
+
     /// The sections of `provider`'s entry, each expanded into an object of
     /// body keys.
     pub(crate) fn sections(&self, provider: &str) -> Option<Map<String, Value>> {
-        let Some(Entry::Sections(sections)) = self.0.get(provider) else {
-            return None;
-        };
         Some(
-            sections
+            self.routes(provider)?
                 .iter()
                 .map(|(name, leaves)| (name.clone(), Value::Object(expand(leaves))))
                 .collect(),
@@ -655,10 +666,7 @@ impl ProviderOptions {
 
     /// The value set at `pointer` in `section` of `provider`'s entry.
     pub(crate) fn leaf(&self, provider: &str, section: &str, pointer: &str) -> Option<&Value> {
-        match self.0.get(provider)? {
-            Entry::Sections(sections) => sections.get(section)?.get(pointer),
-            Entry::Failed(_) => None,
-        }
+        self.routes(provider)?.get(section)?.get(pointer)
     }
 
     /// The error of the first entry that failed.
@@ -671,11 +679,8 @@ impl ProviderOptions {
 
     /// Whether any pointer in `section` writes under the body key `field`.
     pub(crate) fn has_field(&self, provider: &str, section: &str, field: &str) -> bool {
-        let Some(Entry::Sections(entry)) = self.0.get(provider) else {
-            return false;
-        };
-        entry
-            .get(section)
+        self.routes(provider)
+            .and_then(|entry| entry.get(section))
             .is_some_and(|leaves| leaves.keys().any(|at| head(at) == field))
     }
 
@@ -686,6 +691,7 @@ impl ProviderOptions {
         let Some(Entry::Sections(entry)) = self.0.get_mut(provider) else {
             return;
         };
+        let entry = Arc::make_mut(entry);
         for section in sections {
             if let Some(leaves) = entry.get_mut(*section) {
                 leaves.retain(|at, _| head(at) != field);
@@ -698,61 +704,6 @@ impl ProviderOptions {
             self.0.remove(provider);
         }
     }
-
-    /// The value at `pointer` of `slot`, when the entry holds one.
-    fn leaf_mut(&mut self, slot: Slot, pointer: &str) -> Option<&mut Value> {
-        match self.0.get_mut(slot.provider)? {
-            Entry::Sections(sections) => sections.get_mut(slot.section)?.get_mut(pointer),
-            Entry::Failed(_) => None,
-        }
-    }
-
-    /// Set `value` at `pointer` of `slot`, unless the entry failed. A
-    /// pointer or value a body does not take fails the entry instead.
-    fn put(&mut self, slot: Slot, pointer: String, value: Value) {
-        if let Err(reason) = check_leaf(&pointer, &value) {
-            let error = OptionsError::InvalidPointer {
-                provider: slot.provider,
-                pointer,
-                reason,
-            };
-            return self.fail(slot.provider, error);
-        }
-        let entry = self
-            .0
-            .entry(slot.provider.to_owned())
-            .or_insert_with(|| Entry::Sections(BTreeMap::new()));
-        if let Entry::Sections(sections) = entry {
-            sections
-                .entry(slot.section.to_owned())
-                .or_default()
-                .insert(pointer, value);
-        }
-    }
-
-    /// Fail `provider`'s entry with the error `source` serializing the
-    /// value at `pointer`.
-    fn fail_serialize(
-        &mut self,
-        provider: &'static str,
-        pointer: String,
-        source: serde_json::Error,
-    ) {
-        let error = OptionsError::Serialize {
-            provider,
-            pointer,
-            source,
-        };
-        self.fail(provider, error);
-    }
-
-    /// Fail `provider`'s entry with `error`, unless it failed already.
-    fn fail(&mut self, provider: &'static str, error: OptionsError) {
-        if !matches!(self.0.get(provider), Some(Entry::Failed(_))) {
-            self.0
-                .insert(provider.to_owned(), Entry::Failed(Failure(Arc::new(error))));
-        }
-    }
 }
 
 /// The most segments a pointer has.
@@ -762,45 +713,27 @@ const MAX_POINTER_DEPTH: usize = 32;
 /// the body, counting one per pointer segment.
 const MAX_EXPANDED_DEPTH: usize = 64;
 
-/// Whether `at` is an RFC 6901 pointer to a body key: it starts with `/`,
-/// each `~` begins `~0` or `~1`, and it has at most [`MAX_POINTER_DEPTH`]
-/// segments. `/` points at the empty key.
-fn valid_pointer(at: &str) -> bool {
-    let Some(rest) = at.strip_prefix('/') else {
-        return false;
-    };
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        if c == '~' && !matches!(chars.next(), Some('0' | '1')) {
-            return false;
-        }
+/// Check depth with a bounded walk. A wide list does not need a second list of references.
+fn fits(value: &Value, remaining: usize) -> bool {
+    match value {
+        Value::Array(items) => remaining > 0 && items.iter().all(|item| fits(item, remaining - 1)),
+        Value::Object(map) => remaining > 0 && map.values().all(|item| fits(item, remaining - 1)),
+        _ => true,
     }
-    rest.split('/').count() <= MAX_POINTER_DEPTH
 }
 
-/// The levels of objects and lists in `value`: 0 for a scalar.
-fn value_depth(value: &Value) -> usize {
-    let mut deepest = 0;
-    let mut stack = vec![(value, 0_usize)];
-    while let Some((value, depth)) = stack.pop() {
-        let depth = depth.saturating_add(1);
-        match value {
-            Value::Array(items) => stack.extend(items.iter().map(|child| (child, depth))),
-            Value::Object(map) => stack.extend(map.values().map(|child| (child, depth))),
-            _ => continue,
-        }
-        deepest = deepest.max(depth);
-    }
-    deepest
-}
-
-/// Why `value` cannot be set at `at`, when it cannot.
 fn check_leaf(at: &str, value: &Value) -> Result<(), &'static str> {
-    if !valid_pointer(at) {
+    let depth = at.bytes().filter(|&byte| byte == b'/').count();
+    if !at.starts_with('/')
+        || depth > MAX_POINTER_DEPTH
+        || at
+            .split('~')
+            .skip(1)
+            .any(|suffix| !suffix.starts_with(['0', '1']))
+    {
         return Err("is not a JSON pointer of 1 to 32 body keys");
     }
-    let segments = at.split('/').count().saturating_sub(1);
-    if segments.saturating_add(value_depth(value)) > MAX_EXPANDED_DEPTH {
+    if !fits(value, MAX_EXPANDED_DEPTH - depth) {
         return Err("nests deeper than 64 levels");
     }
     Ok(())
@@ -816,25 +749,24 @@ fn pointer(path: &[&str], last: Option<&str>) -> String {
 }
 
 /// The unescaped segments of `pointer`.
-fn segments(pointer: &str) -> impl Iterator<Item = String> + '_ {
+fn segments(pointer: &str) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
     crate::json_utils::pointer_tokens(pointer)
         .into_iter()
         .flatten()
-        .map(std::borrow::Cow::into_owned)
 }
 
 /// The body key `pointer` writes under.
-fn head(pointer: &str) -> String {
+fn head(pointer: &str) -> std::borrow::Cow<'_, str> {
     segments(pointer).next().unwrap_or_default()
 }
 
 /// `leaves` as nested body objects. A pointer below a value that is not an
 /// object replaces it with one.
-fn expand(leaves: &BTreeMap<String, Value>) -> Map<String, Value> {
+pub(super) fn expand(leaves: &BTreeMap<String, Value>) -> Map<String, Value> {
     let mut root = Map::new();
     for (at, value) in leaves {
         let mut cursor = &mut root;
-        let mut keys = segments(at).peekable();
+        let mut keys = segments(at).map(std::borrow::Cow::into_owned).peekable();
         while let Some(key) = keys.next() {
             if keys.peek().is_none() {
                 cursor.insert(key, value.clone());
@@ -897,7 +829,7 @@ impl<'de> Deserialize<'de> for ProviderOptions {
             }
             sections.retain(|_, leaves| !leaves.is_empty());
             if !sections.is_empty() {
-                options.insert(provider, Entry::Sections(sections));
+                options.insert(provider, Entry::Sections(Arc::new(sections)));
             }
         }
         Ok(Self(options))

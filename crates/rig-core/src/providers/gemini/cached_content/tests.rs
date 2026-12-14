@@ -1,4 +1,5 @@
 use super::*;
+use crate::providers::gemini::GeminiConfig;
 use crate::test_utils::{MockHttpResponse, SequencedHttpClient};
 
 /// The destructive path, end to end: a handle that would mis-target must
@@ -136,10 +137,7 @@ async fn pagination_percent_encodes_the_cursor() {
 fn bound_caches(
     http: SequencedHttpClient,
 ) -> crate::driver::Model<CachedContents, SequencedHttpClient> {
-    crate::driver::Model::new(
-        crate::providers::gemini::GeminiConfig::new("test-key").cached_contents(),
-        http,
-    )
+    crate::driver::Model::new(CachedContents::new(GeminiConfig::new("test-key")), http)
 }
 
 #[tokio::test]
@@ -187,9 +185,8 @@ async fn the_bound_cache_sends_each_recorded_path() {
 /// and what comes back must be the same wire.
 #[test]
 fn a_serialized_wire_carries_no_key_material_and_round_trips() {
-    let wire = crate::providers::gemini::GeminiConfig::new("AIzaSyNOTAREALKEY-0123456789")
-        .cached_contents()
-        .with_page_size(7);
+    let wire =
+        CachedContents::new(GeminiConfig::new("AIzaSyNOTAREALKEY-0123456789")).with_page_size(7);
     let json = serde_json::to_string(&wire).expect("the wire serializes");
     assert!(
         !json.contains("AIzaSyNOTAREALKEY"),
@@ -259,7 +256,7 @@ async fn a_reply_of_the_other_shape_names_the_shape_it_carried() {
 fn every_cache_write_sends_its_json_content_type() {
     use crate::wire::{Mode, Wire};
 
-    let wire = crate::providers::gemini::GeminiConfig::new("test-key").cached_contents();
+    let wire = CachedContents::new(GeminiConfig::new("test-key"));
     let content_type = |request: CachedContentRequest| {
         let encoded = wire
             .encode(request, Mode::Unary)

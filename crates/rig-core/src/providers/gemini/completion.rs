@@ -41,7 +41,7 @@ use crate::error::{EncodeError, ProviderError};
 use crate::json_utils::Lenient;
 use crate::json_utils::remove_preserving_order;
 use crate::message::{
-    AssistantContent, DocumentData, DocumentMediaType, DocumentSourceKind as Source, Message,
+    AssistantContent, Attachment, DocumentData, DocumentSourceKind as Source, MediaLink, Message,
     MimeType, ToolChoice, ToolResultContent, UserContent,
 };
 use crate::operation::Completion;
@@ -403,46 +403,36 @@ pub(crate) fn accepts(model: &str) -> Accepts {
 /// needs no media type and a file id is never taken. A function response
 /// takes image data, and a URL only when `response_files`: Vertex AI declares
 /// `fileData` there and the Gemini API does not.
-fn encodes(media: Media<'_>, response_files: bool) -> bool {
+pub(super) fn encodes(media: Media<'_>, response_files: bool) -> bool {
+    use crate::message::ImageMediaType::{HEIC, HEIF, JPEG, PNG, WEBP};
     match media {
         Media::Image(image, place) => {
-            reads_image(image.media_type.as_ref(), place)
-                && match image.data {
-                    Source::Base64(_) => true,
-                    Source::Url(_) => place != Place::ToolResult || response_files,
-                    _ => false,
+            let reads = match image.media_type {
+                Some(JPEG | PNG | WEBP) => true,
+                Some(HEIC | HEIF) => place != Place::ToolResult,
+                _ => false,
+            };
+            reads
+                && match image.link() {
+                    Some(MediaLink::Inline(..)) => true,
+                    Some(MediaLink::Url(_)) => place != Place::ToolResult || response_files,
+                    None => false,
                 }
         }
         Media::Audio(audio) => {
-            audio.media_type.is_some() && matches!(audio.data, Source::Url(_) | Source::Base64(_))
+            audio.media_type.is_some() && audio.data.link(audio.media_type.as_ref()).is_some()
         }
-        Media::Video(video) => match &video.data {
-            Source::Url(url) if url.starts_with("https://www.youtube.com") => true,
-            data => {
-                video.media_type.is_some() && matches!(data, Source::Url(_) | Source::Base64(_))
+        Media::Video(video) => match video.data.link(video.media_type.as_ref()) {
+            Some(MediaLink::Url(url)) => {
+                video.media_type.is_some() || url.starts_with("https://www.youtube.com")
             }
+            Some(MediaLink::Inline(..)) => true,
+            None => false,
         },
-        Media::Document(document) => match (&document.media_type, &document.data) {
-            (_, DocumentData::Text(_)) => true,
-            (Some(_), DocumentData::File(Source::Url(_))) => true,
-            (Some(media_type), DocumentData::File(Source::Base64(_))) => {
-                *media_type == DocumentMediaType::PDF
-            }
-            _ => false,
-        },
-    }
-}
-
-/// Whether Gemini reads an image of `media_type` at `place`: JPEG, PNG,
-/// WEBP, HEIC or HEIF, and only the first three in a function response.
-pub(crate) fn reads_image(
-    media_type: Option<&crate::message::ImageMediaType>,
-    place: Place,
-) -> bool {
-    use crate::message::ImageMediaType::{HEIC, HEIF, JPEG, PNG, WEBP};
-    match place {
-        Place::ToolResult => matches!(media_type, Some(JPEG | PNG | WEBP)),
-        _ => matches!(media_type, Some(JPEG | PNG | WEBP | HEIC | HEIF)),
+        Media::Document(document) => matches!(
+            document.attachment(document.media_type.is_some()),
+            Some(Attachment::Text(_) | Attachment::Link(_))
+        ),
     }
 }
 
@@ -682,42 +672,32 @@ fn text_part(text: &str) -> Value {
     json!({ "text": text, "thought": false })
 }
 
-pub(super) fn mime<M: MimeType>(media_type: Option<M>) -> Option<String> {
-    media_type.map(|media_type| media_type.to_mime_type().to_owned())
+pub(super) fn unsendable() -> EncodeError {
+    EncodeError::request("Gemini cannot receive this media in its form")
 }
 
-/// Where `source` puts media on every Gemini wire, REST and Interactions
-/// alike: a URL by reference (`true`) and base64 data inline. Each wire's
-/// `encodes` refuses every other form, so the adapter passes none.
-pub(super) fn carried(source: &Source) -> Result<(bool, &str), EncodeError> {
-    match source {
-        Source::Url(uri) => Ok((true, uri)),
-        Source::Base64(data) => Ok((false, data)),
-        _ => Err(EncodeError::request(
-            "Gemini cannot receive this media in its form",
-        )),
-    }
-}
-
-/// `source` of `mime_type` as GenerateContent part data, file data by URI
-/// or inline data, which needs a media type; a whole `part` is marked as no
-/// thought.
+/// GenerateContent accepts a URL without a MIME type, but not untyped data.
 pub(super) fn media(
-    mime_type: Option<String>,
+    mime: Option<&impl MimeType>,
     source: &Source,
     part: bool,
 ) -> Result<Value, EncodeError> {
-    let (uri, data) = carried(source)?;
-    if !uri {
-        return inline_data(mime_type, data, part);
+    match source.link(mime) {
+        Some(MediaLink::Inline(data, mime)) => inline_data(Some(mime.to_owned()), data, part),
+        Some(MediaLink::Url(uri)) => Ok(Value::Object(set_fields([
+            (
+                "fileData",
+                Some(json!({ "mimeType": mime.map(MimeType::to_mime_type), "fileUri": uri })),
+            ),
+            ("thought", part.then_some(Value::Bool(false))),
+        ]))),
+        None if matches!(source, Source::Base64(_)) => Err(missing_type()),
+        None => Err(unsendable()),
     }
-    Ok(Value::Object(set_fields([
-        (
-            "fileData",
-            Some(json!({ "mimeType": mime_type, "fileUri": data })),
-        ),
-        ("thought", part.then_some(Value::Bool(false))),
-    ])))
+}
+
+fn missing_type() -> EncodeError {
+    EncodeError::request("Gemini cannot receive media without its type")
 }
 
 /// Move a base64 payload into its part without copying the encoded bytes.
@@ -726,8 +706,7 @@ pub(super) fn inline_data(
     data: impl Into<String>,
     part: bool,
 ) -> Result<Value, EncodeError> {
-    let mime =
-        mime.ok_or_else(|| EncodeError::request("Gemini cannot receive media without its type"))?;
+    let mime = mime.ok_or_else(missing_type)?;
     let data = data.into();
     let blob = object! { "mimeType": mime, "data": data };
     Ok(Value::Object(set_fields([
@@ -752,7 +731,7 @@ fn user_part(part: &UserContent, ids: &WireIds, with_ids: bool) -> Result<Value,
                     ToolResultContent::Text(text) => values.push(Value::from(text.text.as_str())),
                     ToolResultContent::Json { value } => values.push(value.clone()),
                     ToolResultContent::Image(image) => {
-                        parts.push(media(mime(image.media_type.clone()), &image.data, false)?);
+                        parts.push(media(image.media_type.as_ref(), &image.data, false)?);
                     }
                 }
             }
@@ -776,15 +755,15 @@ fn user_part(part: &UserContent, ids: &WireIds, with_ids: bool) -> Result<Value,
                 ("thought", Some(Value::Bool(false))),
             ]))
         }
-        UserContent::Image(image) => media(mime(image.media_type.clone()), &image.data, true)?,
+        UserContent::Image(image) => media(image.media_type.as_ref(), &image.data, true)?,
         // A text document goes as text, so that RAG context reads as prose.
         UserContent::Document(document) => match &document.data {
             DocumentData::Text(text) => text_part(text),
-            DocumentData::File(data) => media(mime(document.media_type.clone()), data, true)?,
+            DocumentData::File(data) => media(document.media_type.as_ref(), data, true)?,
         },
-        UserContent::Audio(audio) => media(mime(audio.media_type.clone()), &audio.data, true)?,
+        UserContent::Audio(audio) => media(audio.media_type.as_ref(), &audio.data, true)?,
         UserContent::Video(video) => {
-            let mut part = media(mime(video.media_type.clone()), &video.data, true)?;
+            let mut part = media(video.media_type.as_ref(), &video.data, true)?;
             if let (Some(Value::Object(extra)), Some(part)) =
                 (&video.additional_params, part.as_object_mut())
             {
@@ -849,7 +828,7 @@ fn assistant_part(
                 ("thoughtSignature", signature),
             ]))
         }
-        AssistantContent::Image(image) => media(mime(image.media_type.clone()), &image.data, true)?,
+        AssistantContent::Image(image) => media(image.media_type.as_ref(), &image.data, true)?,
         AssistantContent::Opaque(opaque) => opaque.item.clone(),
     }))
 }

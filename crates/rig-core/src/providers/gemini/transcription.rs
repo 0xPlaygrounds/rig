@@ -129,15 +129,5 @@ pub fn transcript_of(reply: &Value) -> Result<transcription::TranscriptionRespon
     })
 }
 
-impl super::GeminiConfig {
-    /// The audio transcription wire.
-    pub(crate) fn transcription(&self, model: impl Into<String>) -> Transcriptions {
-        Transcriptions {
-            provider: self.clone(),
-            model: model.into(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests;

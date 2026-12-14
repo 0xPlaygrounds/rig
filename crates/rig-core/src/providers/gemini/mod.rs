@@ -116,16 +116,6 @@ impl GeminiConfig {
 
     /// The header that authenticates every request.
     pub(crate) const API_KEY_HEADER: &'static str = "x-goog-api-key";
-
-    /// The `generateContent` / `streamGenerateContent` completion wire.
-    pub(crate) fn completion(&self, model: impl Into<String>) -> completion::GenerateContent {
-        completion::GenerateContent::new(self.clone(), model)
-    }
-
-    /// The Interactions API completion wire.
-    pub(crate) fn interactions(&self, model: impl Into<String>) -> interactions_api::Interactions {
-        interactions_api::Interactions::new(self.clone(), model)
-    }
 }
 
 /// Merges a request's `additional_params` over `body`: objects deep merge,

@@ -23,6 +23,7 @@ use rig_core::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use rusqlite::OptionalExtension;
 use rusqlite::types::{Type, Value, ValueRef};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::ops::RangeInclusive;
 use tokio_rusqlite::Connection;
@@ -354,24 +355,16 @@ fn sqlite_metadata_columns(
         .collect()
 }
 
-enum BoundMetadata {
-    RowIndex(usize),
-    Real(f64),
-}
-
-fn sqlite_metadata_value_ref(
-    row_index: usize,
-    value: &Value,
+fn metadata_value<'a>(
+    value: &'a Value,
     column: &SqliteMetadataColumn,
-) -> rusqlite::Result<BoundMetadata> {
+) -> rusqlite::Result<Cow<'a, Value>> {
     match (column.metadata_type, value) {
         (SqliteMetadataType::Text, Value::Text(_))
         | (SqliteMetadataType::Integer, Value::Integer(_))
         | (SqliteMetadataType::Float, Value::Real(_))
-        | (SqliteMetadataType::Boolean, Value::Integer(0 | 1)) => {
-            Ok(BoundMetadata::RowIndex(row_index))
-        }
-        (SqliteMetadataType::Float, Value::Integer(n)) => Ok(BoundMetadata::Real(*n as f64)),
+        | (SqliteMetadataType::Boolean, Value::Integer(0 | 1)) => Ok(Cow::Borrowed(value)),
+        (SqliteMetadataType::Float, Value::Integer(n)) => Ok(Cow::Owned(Value::Real(*n as f64))),
         (_, value) => Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
             SqliteInternalError::MetadataValueError {
                 column_name: column.name,
@@ -496,7 +489,6 @@ where
         let embedding_map_table_name_for_sql = format!("{table_name}_embedding_map");
         let schema = T::schema();
         let metadata_columns = sqlite_metadata_columns(&schema)?;
-        let metadata_columns_for_schema_check = metadata_columns.clone();
         let distance_metric_name = distance_metric.vec0_name();
         let mut embeddings_columns =
             format!("embedding float[{ndims}] distance_metric={distance_metric_name}");
@@ -600,8 +592,8 @@ where
                 },
             ));
         }
-        for column in metadata_columns_for_schema_check {
-            if !sqlite_schema_contains_metadata_column(&schema_sql, &column) {
+        for column in &metadata_columns {
+            if !sqlite_schema_contains_metadata_column(&schema_sql, column) {
                 return Err(VectorStoreError::datastore(
                     SqliteInternalError::MetadataSchemaMismatch {
                         table_name: embeddings_table_name.clone(),
@@ -683,8 +675,18 @@ where
         let mut row_values: Vec<Value> = Vec::new();
         let mut stale_rowids: Vec<i64> = Vec::new();
         let mut embedding_rowids: Vec<i64> = Vec::new();
-        let mut bound_metadata: Vec<BoundMetadata> =
-            Vec::with_capacity(self.metadata_columns.len());
+        // Finish the DELETE ... RETURNING before changing the vector table.
+        let mut delete_embeddings = |mut rows: rusqlite::Rows<'_>| -> rusqlite::Result<()> {
+            embedding_rowids.clear();
+            while let Some(row) = rows.next()? {
+                embedding_rowids.push(row.get(0)?);
+            }
+            drop(rows);
+            for &id in &embedding_rowids {
+                delete_embeddings_stmt.execute([id])?;
+            }
+            Ok(())
+        };
         let mut embed_buf: Vec<u8> = Vec::new();
 
         for (doc, embeddings) in documents {
@@ -696,8 +698,7 @@ where
                     && cached
                         .columns
                         .iter()
-                        .zip(values.iter())
-                        .all(|(col, (name, _))| col == name)
+                        .eq(values.iter().map(|(name, _)| name))
             });
             if !cache_hit {
                 let columns: Vec<&'static str> = values.iter().map(|(col, _)| *col).collect();
@@ -763,30 +764,24 @@ where
                 stale_rowids.push(last_id);
             }
             for &rowid in &stale_rowids {
-                embedding_rowids.clear();
-                {
-                    let mut rows = delete_embedding_map_stmt.query([rowid])?;
-                    while let Some(row) = rows.next()? {
-                        embedding_rowids.push(row.get::<_, i64>(0)?);
-                    }
-                }
-                for &embedding_rowid in &embedding_rowids {
-                    delete_embeddings_stmt.execute([embedding_rowid])?;
-                }
+                delete_embeddings(delete_embedding_map_stmt.query([rowid])?)?;
             }
 
-            bound_metadata.clear();
-            for (&col_idx, column) in cached
+            // SQLite retains raw bindings across resets. Only rowid and the
+            // vector vary between embeddings of the same document.
+            for (i, (index, column)) in cached
                 .metadata_indices
                 .iter()
-                .zip(self.metadata_columns.iter())
+                .zip(&self.metadata_columns)
+                .enumerate()
             {
-                let (idx, value) = col_idx
-                    .and_then(|idx| row_values.get(idx).map(|value| (idx, value)))
-                    .ok_or_else(|| {
-                        rusqlite::Error::InvalidParameterName(column.name.to_string())
-                    })?;
-                bound_metadata.push(sqlite_metadata_value_ref(idx, value, column)?);
+                let value = index.and_then(|idx| row_values.get(idx)).ok_or_else(|| {
+                    rusqlite::Error::InvalidParameterName(column.name.to_string())
+                })?;
+                let value = metadata_value(value, column)?;
+                if !embeddings.is_empty() {
+                    embeddings_stmt.raw_bind_parameter(3 + i, value.as_ref())?;
+                }
             }
 
             for (i, embedding) in embeddings.iter().enumerate() {
@@ -801,18 +796,6 @@ where
                 let embedding_rowid = txn.last_insert_rowid();
                 embeddings_stmt.raw_bind_parameter(1, embedding_rowid)?;
                 embeddings_stmt.raw_bind_parameter(2, embed_buf.as_slice())?;
-                for (meta_idx, meta_val) in bound_metadata.iter().enumerate() {
-                    match meta_val {
-                        BoundMetadata::RowIndex(idx) => {
-                            if let Some(value) = row_values.get(*idx) {
-                                embeddings_stmt.raw_bind_parameter(3 + meta_idx, value)?;
-                            }
-                        }
-                        BoundMetadata::Real(real) => {
-                            embeddings_stmt.raw_bind_parameter(3 + meta_idx, *real)?;
-                        }
-                    }
-                }
                 embeddings_stmt.raw_execute()?;
             }
         }
@@ -821,17 +804,7 @@ where
             let sweep_sql = format!(
                 "DELETE FROM {embedding_map_table_name} WHERE document_rowid NOT IN (SELECT rowid FROM {table_name}) RETURNING embedding_rowid"
             );
-            embedding_rowids.clear();
-            {
-                let mut sweep_stmt = txn.prepare(&sweep_sql)?;
-                let mut rows = sweep_stmt.query([])?;
-                while let Some(row) = rows.next()? {
-                    embedding_rowids.push(row.get::<_, i64>(0)?);
-                }
-            }
-            for &embedding_rowid in &embedding_rowids {
-                delete_embeddings_stmt.execute([embedding_rowid])?;
-            }
+            delete_embeddings(txn.prepare(&sweep_sql)?.query([])?)?;
         }
 
         Ok(last_id)

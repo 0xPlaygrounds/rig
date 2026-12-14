@@ -261,20 +261,22 @@ impl Catalog {
 
     /// [`Self::get`] by vendor name.
     pub(crate) fn get_vendor(&self, vendor: &str, model: &str) -> Option<Resolved<'_>> {
-        if let Some(shared) = self.entry(vendor, model) {
-            return Some(Resolved {
-                spec: shared,
-                matched: Matched::Exact,
-                shared,
-            });
-        }
-        lookup::snapshot_bases(model).find_map(|base| {
-            self.entry(vendor, base).map(|shared| Resolved {
-                spec: shared,
-                matched: Matched::SnapshotOf(shared.id.clone()),
-                shared,
-            })
+        let shared = self.matching_entry(vendor, model)?;
+        Some(Resolved {
+            spec: shared,
+            matched: if shared.id == model {
+                Matched::Exact
+            } else {
+                Matched::SnapshotOf(shared.id.clone())
+            },
+            shared,
         })
+    }
+
+    // Facts need the shared spec without an owned description of the match.
+    fn matching_entry(&self, vendor: &str, model: &str) -> Option<&Arc<ModelSpec>> {
+        self.entry(vendor, model)
+            .or_else(|| lookup::snapshot_bases(model).find_map(|base| self.entry(vendor, base)))
     }
 
     fn exact(&self, vendor: &str, model: &str) -> Option<&ModelSpec> {

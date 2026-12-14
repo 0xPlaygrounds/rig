@@ -468,21 +468,14 @@ impl AgentBuilder {
 
     /// Build the agent.
     pub fn build(self) -> Agent {
-        let Self {
-            mut config,
-            tools,
-            shared,
-            owner,
-            pending,
-            recorder,
-        } = self;
+        let mut config = self.config;
         // Named agents need stable keys across processes for replay.
         config.owner = Arc::from(
-            owner
+            self.owner
                 .or_else(|| config.name.clone())
                 .unwrap_or_else(default_owner),
         );
-        for (binding, handler) in pending {
+        for (binding, handler) in self.pending {
             let key = match binding {
                 Binding::Default(label) => {
                     config.model_key = config.model_key_for(label.as_str());
@@ -503,17 +496,17 @@ impl AgentBuilder {
             };
             register_generated(config.handlers.register_erased(key, handler));
         }
-        if let Some(recorder) = recorder {
+        if let Some(recorder) = self.recorder {
             config.handlers.record_with(recorder);
         }
-        let tool_server_handle = match shared {
+        let tool_server_handle = match self.shared {
             Some(handle) => {
-                handle.extend(tools);
+                handle.extend(self.tools);
                 handle
             }
             // The builder's own registry takes the agent's owner, so a
             // named agent's tool keys are stable too.
-            None => tools.owner(config.owner.to_string()).run(),
+            None => self.tools.owner(config.owner.to_string()).run(),
         };
         tool_server_handle.attach(&config.handlers);
         Agent {

@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use crate::completion::CompletionResponse;
 use crate::json_utils::remove_preserving_order;
 use crate::message::{AssistantContent, Source, SourceLocation, Text};
+use crate::providers::gemini::{GeminiConfig, completion::GenerateContent};
 use crate::test_utils::history::{assert_restated_agrees, decode};
 use crate::wire::{Mode, WireFrame};
 
@@ -13,8 +14,8 @@ use crate::wire::{Mode, WireFrame};
 /// and one character, so a span read in the wrong unit misses.
 const ANSWER: &str = "Spain won \u{2014} 2\u{2013}1. Nico Williams scored first. Oyarzabal won it.";
 
-fn wire() -> crate::providers::gemini::completion::GenerateContent {
-    crate::providers::gemini::GeminiConfig::new("k").completion("gemini-2.5-flash")
+fn wire() -> GenerateContent {
+    GenerateContent::new(GeminiConfig::new("k"), "gemini-2.5-flash")
 }
 
 fn frame(value: Value) -> WireFrame {

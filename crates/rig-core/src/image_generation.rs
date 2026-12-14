@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Generated image bytes and normalized provider metadata.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImageGenerationResponse {
     /// The generated image, decoded to bytes.
     pub image: Vec<u8>,
@@ -53,12 +53,7 @@ impl ImageGenerationResponse {
     pub fn new(image: Vec<u8>) -> Self {
         Self {
             image,
-            usage: Usage::default(),
-            provider: String::new(),
-            model: None,
-            response_id: None,
-            provider_request_id: None,
-            raw: serde_json::Value::Null,
+            ..Self::default()
         }
     }
 }

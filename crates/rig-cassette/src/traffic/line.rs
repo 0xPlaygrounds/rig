@@ -7,7 +7,7 @@ use std::time::Duration;
 use rig_core::http_client::{Bytes, HeaderMap, MultipartForm, multipart::PartContent};
 use serde_json::{Map, Value, json};
 
-use super::{End, Exchange, RequestBody};
+use super::{End, Exchange, Reply, RequestBody};
 use crate::scrub::{OpaqueBody, PreparedBody, Purpose, ScrubbedEvent, Scrubber};
 
 /// The version of the line format, the `v` of every line. A change that
@@ -43,25 +43,11 @@ pub(super) fn line(exchange: &Exchange, pid: u32, bases: &mut Bases) -> Value {
         raw_response.as_deref(),
     );
     let request_uninspected = prepared.request_withheld().is_some();
-    let request_metadata = prepared
-        .request_body
-        .as_ref()
-        .map(|body| body.summary().clone());
-    let response_metadata = prepared
-        .response_body
-        .as_ref()
-        .map(|body| body.summary().clone());
-    let request_sized = request_uninspected
-        || prepared
-            .request_body
-            .as_ref()
-            .is_some_and(PreparedBody::is_binary);
     let response_uninspected = prepared.response_withheld().is_some()
-        || prepared
-            .response_body
-            .as_ref()
-            .is_some_and(PreparedBody::is_binary)
-        || exchange.incomplete().is_some();
+        || exchange
+            .incomplete(raw_response.as_deref().unwrap_or_default())
+            .is_some();
+    drop(raw_response);
     let response_headers = response_headers.map(|original| {
         headers(original, |name, value| {
             prepared.scrub_response_header(&mut scrubber, name, value)
@@ -70,14 +56,20 @@ pub(super) fn line(exchange: &Exchange, pid: u32, bases: &mut Bases) -> Value {
     if request_uninspected {
         bases.0.clear();
     }
-    let request_body = if request_sized {
-        None
-    } else {
-        prepared
+    // Scrub the body before the URL and headers to keep placeholder order.
+    let request_sized = request_uninspected
+        || prepared
             .request_body
-            .map(|body| scrubber.scrub_prepared(body))
-    };
-    let response_body = prepared.response_body;
+            .as_ref()
+            .is_some_and(PreparedBody::is_binary);
+    let request_body = prepared.request_body.and_then(|body| {
+        if request_sized {
+            return Some(body.summary().value());
+        }
+        let metadata = body.summary().clone();
+        let bytes = scrubber.scrub_prepared(body);
+        (!bytes.is_empty()).then(|| body_value(&bytes, Some(&metadata)))
+    });
 
     let mut line = Map::new();
     line.insert("v".into(), json!(LINE_VERSION));
@@ -101,52 +93,44 @@ pub(super) fn line(exchange: &Exchange, pid: u32, bases: &mut Bases) -> Value {
             scrubber.scrub_header_value(name, value)
         }),
     );
-    match (&exchange.request_body, &request_body) {
-        _ if request_sized => {
-            if let Some(metadata) = request_metadata {
-                request.insert("body".into(), metadata.value());
-            }
+    match (request_body, &exchange.request_body, &exchange.serving) {
+        (Some(summary), _, _) if request_sized => {
+            request.insert("body".into(), summary);
         }
-        (RequestBody::Bytes(_), Some(bytes)) if bytes.is_empty() => {}
-        (RequestBody::Bytes(_), Some(bytes)) => {
-            let body = body_value(bytes, request_metadata.as_ref());
-            match (&exchange.serving, body) {
-                (Some(serving), Value::Object(full)) => {
-                    let chain = format!("{}\n{}", serving.handler.as_str(), exchange.uri);
-                    let heads = bases.0.entry(chain).or_default();
-                    // The base it shares the most with, the newest of equals.
-                    let best = heads
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(at, (after, base))| {
-                            Delta::of(*after, base, &full).map(|delta| (at, delta))
-                        })
-                        .max_by_key(|(at, delta)| (delta.kept, Reverse(*at)));
-                    match best {
-                        Some((at, delta)) => {
-                            // A body that extends its base whole continues
-                            // that conversation, so it takes the base's place.
-                            if delta.extends {
-                                heads.remove(at);
-                            }
-                            delta.write_into(&mut request, &full);
-                        }
-                        None => {
-                            request.insert("body".into(), Value::Object(full.clone()));
-                        }
-                    }
-                    heads.push_front((exchange.number, full));
-                    heads.truncate(HEADS);
-                }
-                (_, body) => {
-                    request.insert("body".into(), body);
-                }
-            }
-        }
-        (RequestBody::Multipart(form), _) => {
+        (_, RequestBody::Multipart(form), _) => {
             request.insert("parts".into(), parts(&mut scrubber, form));
         }
-        (RequestBody::Bytes(_), None) => {}
+        (Some(Value::Object(full)), _, Some(serving)) => {
+            let chain = format!("{}\n{}", serving.handler.as_str(), exchange.uri);
+            let heads = bases.0.entry(chain).or_default();
+            // The base it shares the most with, the newest of equals.
+            let best = heads
+                .iter()
+                .enumerate()
+                .filter_map(|(at, (after, base))| {
+                    Delta::of(*after, base, &full).map(|delta| (at, delta))
+                })
+                .max_by_key(|(at, delta)| (delta.kept, Reverse(*at)));
+            match best {
+                Some((at, delta)) => {
+                    // A body that extends its base whole continues
+                    // that conversation, so it takes the base's place.
+                    if delta.extends {
+                        heads.remove(at);
+                    }
+                    delta.write_into(&mut request, &full);
+                }
+                None => {
+                    request.insert("body".into(), Value::Object(full.clone()));
+                }
+            }
+            heads.push_front((exchange.number, full));
+            heads.truncate(HEADS);
+        }
+        (Some(body), _, _) => {
+            request.insert("body".into(), body);
+        }
+        _ => {}
     }
     line.insert("request".into(), Value::Object(request));
 
@@ -156,33 +140,34 @@ pub(super) fn line(exchange: &Exchange, pid: u32, bases: &mut Bases) -> Value {
         if let Some(headers) = response_headers {
             response.insert("headers".into(), headers);
         }
-        if let (Some(prepared), Some(response_metadata)) = (response_body, response_metadata) {
-            if let Some(chunks) = &exchange.chunks {
-                response.insert(
-                    "events".into(),
-                    events(
-                        &mut scrubber,
-                        chunks,
-                        prepared,
-                        !response_uninspected,
-                        &response_metadata,
-                    ),
-                );
-            } else if response_uninspected {
-                response.insert("body".into(), response_metadata.value());
-            } else {
-                let bytes = scrubber.scrub_prepared(prepared);
-                response.insert("body".into(), body_value(&bytes, Some(&response_metadata)));
-            }
+        if let Some(body) = prepared.response_body {
+            let withheld = response_uninspected || body.is_binary();
+            let (name, value) = match &exchange.reply {
+                Reply::Stream(chunks) => ("events", events(&mut scrubber, chunks, body, !withheld)),
+                Reply::Unary(_) if withheld => ("body", body.summary().value()),
+                Reply::Unary(_) => {
+                    let metadata = body.summary().clone();
+                    (
+                        "body",
+                        body_value(&scrubber.scrub_prepared(body), Some(&metadata)),
+                    )
+                }
+            };
+            response.insert(name.into(), value);
         }
         line.insert("response".into(), Value::Object(response));
     }
 
+    let (first, last) = match &exchange.reply {
+        Reply::Stream(chunks) => (chunks.first().map(|c| c.0), chunks.last().map(|c| c.0)),
+        Reply::Unary(_) if exchange.end == End::Complete => (None, exchange.ended_at),
+        Reply::Unary(_) => (None, None),
+    };
     let mut timings = Map::new();
     for (name, at) in [
         ("headers_ms", exchange.headers_at),
-        ("first_byte_ms", exchange.first_byte_at),
-        ("last_byte_ms", exchange.last_byte_at),
+        ("first_byte_ms", first),
+        ("last_byte_ms", last),
         ("end_ms", exchange.ended_at),
     ] {
         if let Some(at) = at {
@@ -369,7 +354,6 @@ fn events(
     chunks: &[(Duration, Bytes)],
     body: PreparedBody,
     inspected: bool,
-    metadata: &OpaqueBody,
 ) -> Value {
     let mut ends = Vec::new();
     let mut end = 0;
@@ -389,7 +373,7 @@ fn events(
             end,
             event: None,
             id: None,
-            data: metadata.value(),
+            data: body.summary().value(),
         }]
     };
     Value::Array(

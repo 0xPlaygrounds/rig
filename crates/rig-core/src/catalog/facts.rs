@@ -36,11 +36,11 @@ pub struct ModelFacts {
     catalog: Option<Catalog>,
 }
 
-/// The model a wire was connected to: the id it addresses and its spec.
 #[derive(Debug)]
 struct Bound {
-    id: String,
     spec: Arc<ModelSpec>,
+    // Only a dated snapshot has an addressed id different from the spec's.
+    snapshot: Option<String>,
 }
 
 impl ModelFacts {
@@ -57,11 +57,10 @@ impl ModelFacts {
     /// The facts of `spec`, for the model it lists. Any other model is
     /// answered from [`Catalog::builtin`].
     pub fn new(spec: impl Into<Arc<ModelSpec>>) -> Self {
-        let spec = spec.into();
         Self {
             bound: Some(Arc::new(Bound {
-                id: spec.id.clone(),
-                spec,
+                spec: spec.into(),
+                snapshot: None,
             })),
             catalog: None,
         }
@@ -99,13 +98,13 @@ impl ModelFacts {
     pub fn for_model(&self, vendor: &str, model: &str) -> Option<&ModelSpec> {
         if let Some(bound) = self.bound.as_deref()
             && (bound.spec.provider.is_declared() || bound.spec.provider.vendor() == vendor)
-            && (bound.id == model || bound.spec.id == model)
+            && (bound.spec.id == model || bound.snapshot.as_deref() == Some(model))
         {
             return Some(&bound.spec);
         }
         self.catalog()
-            .get_vendor(vendor, model)
-            .map(|resolved| resolved.spec)
+            .matching_entry(vendor, model)
+            .map(Arc::as_ref)
     }
 
     /// Whether `vendor`'s `model` reads images: what its facts list, or, for
@@ -144,10 +143,10 @@ impl Catalog {
         provider: crate::providers::registry::ProviderId,
         model: &str,
     ) -> ModelFacts {
-        let bound = self.get_vendor(provider.vendor(), model).map(|found| {
+        let bound = self.matching_entry(provider.vendor(), model).map(|spec| {
             Arc::new(Bound {
-                id: model.to_owned(),
-                spec: found.shared(),
+                spec: Arc::clone(spec),
+                snapshot: (spec.id != model).then(|| model.to_owned()),
             })
         });
         ModelFacts {

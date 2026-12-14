@@ -165,14 +165,10 @@ impl RequestPatch {
         self.tool_choice = merge_last_wins(self.tool_choice, later.tool_choice, "tool_choice");
         self.history = merge_last_wins(self.history, later.history, "history");
         self.active_tools = match (self.active_tools.take(), later.active_tools) {
-            (Some(earlier), Some(later)) => {
+            (Some(mut earlier), Some(later)) => {
                 let later: std::collections::BTreeSet<_> = later.iter().collect();
-                Some(
-                    earlier
-                        .into_iter()
-                        .filter(|name| later.contains(name))
-                        .collect(),
-                )
+                earlier.retain(|name| later.contains(name));
+                Some(earlier)
             }
             (earlier, later) => earlier.or(later),
         };

@@ -25,10 +25,10 @@ use std::{
         Arc, PoisonError, RwLock,
         atomic::{AtomicU64, Ordering},
     },
-    task::{Poll, ready},
+    task::Poll,
 };
 
-use futures::StreamExt;
+use futures::{StreamExt, TryFutureExt, stream::FusedStream};
 use serde::de::DeserializeOwned;
 use tracing::Instrument;
 
@@ -40,14 +40,14 @@ use rig_core::{
     },
     error::{ErrorKind, ErrorReport},
     operation::Completion,
-    serve::{Dispatch, DispatchContext, ErasedHandler, Recorder, Reply, Serve, catch_panics},
+    serve::{Dispatch, DispatchContext, ErasedHandler, Recorder, Serve, catch_panics},
     streaming::{Relayed, Streamed},
     tool::{PublishedContext, ToolContext, ToolResult},
     vector_store::{
         VectorSearchIdResult, VectorSearchResult,
         request::{Filter, VectorSearchRequest},
     },
-    wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend},
+    wasm_compat::{WasmBoxedStream, WasmCompatSend},
 };
 
 /// A keyed table of effect handlers, dispatched inline. Clones share the
@@ -146,8 +146,14 @@ struct Shared {
 
 #[derive(Default)]
 struct Table {
-    handlers: BTreeMap<HandlerKey, (ErasedHandler, HandlerDescriptor)>,
+    handlers: BTreeMap<HandlerKey, (ErasedHandler, Arc<HandlerDescriptor>)>,
     recorder: Option<Arc<dyn Recorder + Send + Sync>>,
+}
+
+impl Table {
+    fn descriptors(&self) -> Vec<HandlerDescriptor> {
+        self.handlers.values().map(|(_, d)| (**d).clone()).collect()
+    }
 }
 
 impl std::fmt::Debug for Handlers {
@@ -193,12 +199,8 @@ impl Handlers {
     ) -> Result<(), ErrorReport> {
         let key = key.into();
         // User code (the descriptor) runs outside the lock.
-        let described = handler.descriptor();
-        let descriptor = HandlerDescriptor {
-            key: key.clone(),
-            family: described.family,
-            layers: described.layers,
-        };
+        let mut descriptor = handler.descriptor();
+        descriptor.key = key.clone();
         let mut table = self.write();
         if let Some((_, current)) = table.handlers.get(&key) {
             let (current, family) = (current.family.family(), descriptor.family.family());
@@ -215,7 +217,7 @@ impl Handlers {
         if let Some(recorder) = &table.recorder {
             recorder.handlers(vec![descriptor.clone()]);
         }
-        let displaced = table.handlers.insert(key, (handler, descriptor));
+        let displaced = table.handlers.insert(key, (handler, Arc::new(descriptor)));
         drop(table);
         // A handler's destructor may reenter the table.
         drop(displaced);
@@ -245,22 +247,22 @@ impl Handlers {
 
     pub(crate) fn record_with(&self, recorder: Arc<dyn Recorder + Send + Sync>) {
         let mut table = self.write();
-        recorder.handlers(table.handlers.values().map(|(_, d)| d.clone()).collect());
+        recorder.handlers(table.descriptors());
         table.recorder = Some(recorder);
     }
 
     /// The descriptor of the handler serving `key`, if any.
     pub fn descriptor(&self, key: &HandlerKey) -> Option<HandlerDescriptor> {
+        self.snapshot(key).map(Arc::unwrap_or_clone)
+    }
+
+    fn snapshot(&self, key: &HandlerKey) -> Option<Arc<HandlerDescriptor>> {
         self.read().handlers.get(key).map(|(_, d)| d.clone())
     }
 
     /// Every registered descriptor, in key order.
     pub fn descriptors(&self) -> Vec<HandlerDescriptor> {
-        self.read()
-            .handlers
-            .values()
-            .map(|(_, d)| d.clone())
-            .collect()
+        self.read().descriptors()
     }
 
     /// Every registered key, in key order.
@@ -447,7 +449,7 @@ impl Handlers {
             return Box::pin(futures::stream::iter([Err(report)]));
         }
         let handlers = self.clone();
-        let events = ServeStream::Opening(Box::pin(async move {
+        let opening = async move {
             yield_once().await;
             let beside = Beside {
                 handler,
@@ -458,10 +460,34 @@ impl Handlers {
             } = handlers.open(id, &key, &kind, beside)?;
             drop(handlers);
             drop(key);
-            Ok(handler.handle(kind, dispatch).await)
-        }));
+            let mut stream = handler.handle(kind, dispatch).await.into_stream().fuse();
+            let mut ahead = VecDeque::with_capacity(READ_AHEAD);
+            let mut ended = false;
+            let events = futures::stream::poll_fn(move |cx| {
+                // Record all readily available events up to the read-ahead limit
+                // before handing the next one to the consumer.
+                while ahead.len() < READ_AHEAD {
+                    let Poll::Ready(Some(item)) = stream.poll_next_unpin(cx) else {
+                        break;
+                    };
+                    ahead.push_back(item);
+                }
+                if let Some(item) = ahead.pop_front() {
+                    ended |= matches!(item, Ok(Relayed::Done(_)) | Err(_));
+                    return Poll::Ready(Some(item));
+                }
+                if !stream.is_terminated() {
+                    return Poll::Pending;
+                }
+                Poll::Ready(
+                    (!std::mem::replace(&mut ended, true))
+                        .then(|| Err(rig_core::serve::stream_truncated())),
+                )
+            });
+            Ok::<_, ErrorReport>(events)
+        };
         Box::pin(tracing_futures::Instrument::instrument(
-            events,
+            opening.try_flatten_stream(),
             tracing::Span::current(),
         ))
     }
@@ -471,9 +497,7 @@ impl Handlers {
     /// [`CustomEffect`](rig_core::effect::CustomEffect) the handler must also
     /// serve its kind label.
     pub fn handle<F: Family>(&self, key: &HandlerKey) -> Result<Handle<F>, ErrorReport> {
-        let descriptor = self
-            .descriptor(key)
-            .ok_or_else(|| handler_unavailable(key))?;
+        let descriptor = self.snapshot(key).ok_or_else(|| handler_unavailable(key))?;
         if !F::served_by(&descriptor.family) {
             return Err(family_mismatch::<F>(key, &descriptor.family));
         }
@@ -531,78 +555,6 @@ struct OpenedDispatch {
 
 /// How many items of a streamed reply are read ahead of its consumer.
 const READ_AHEAD: usize = 64;
-
-/// Concrete stream powering [`Handlers::serve_stream`] without an extra
-/// `async_stream` generator layer per streamed delta.
-enum ServeStream {
-    Opening(WasmBoxedFuture<'static, Result<Reply, ErrorReport>>),
-    Streaming {
-        events: WasmBoxedStream<'static, Result<Relayed, ErrorReport>>,
-        ahead: VecDeque<Result<Relayed, ErrorReport>>,
-        drained: bool,
-        ended: bool,
-    },
-    Done,
-}
-
-impl futures::Stream for ServeStream {
-    type Item = Result<Relayed, ErrorReport>;
-
-    fn poll_next(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        loop {
-            match this {
-                Self::Opening(fut) => match ready!(fut.as_mut().poll(cx)) {
-                    Err(report) => {
-                        *this = Self::Done;
-                        return Poll::Ready(Some(Err(report)));
-                    }
-                    Ok(reply) => {
-                        *this = Self::Streaming {
-                            events: reply.into_stream(),
-                            ahead: VecDeque::with_capacity(READ_AHEAD),
-                            drained: false,
-                            ended: false,
-                        };
-                    }
-                },
-                Self::Streaming {
-                    events,
-                    ahead,
-                    drained,
-                    ended,
-                } => {
-                    // What the handler has ready is read, and recorded, before
-                    // the next item is handed on, up to `READ_AHEAD` items.
-                    while !*drained && ahead.len() < READ_AHEAD {
-                        match events.poll_next_unpin(cx) {
-                            Poll::Ready(Some(item)) => ahead.push_back(item),
-                            Poll::Ready(None) => *drained = true,
-                            Poll::Pending => break,
-                        }
-                    }
-                    if let Some(item) = ahead.pop_front() {
-                        *ended |= matches!(item, Ok(Relayed::Done(_)) | Err(_));
-                        return Poll::Ready(Some(item));
-                    }
-                    if *drained {
-                        let was_ended = *ended;
-                        *this = Self::Done;
-                        if !was_ended {
-                            return Poll::Ready(Some(Err(rig_core::serve::stream_truncated())));
-                        }
-                        return Poll::Ready(None);
-                    }
-                    return Poll::Pending;
-                }
-                Self::Done => return Poll::Ready(None),
-            }
-        }
-    }
-}
 
 /// Pending once, waking itself: the dispatches a caller makes in one pass
 /// all begin, in the order made, before any of them is answered.
@@ -666,7 +618,7 @@ fn family_mismatch<F: Family>(key: &HandlerKey, found: &FamilyDescriptor) -> Err
 /// A typed view over a [`Handlers`] key for the family `F`.
 pub struct Handle<F: Family> {
     handlers: Handlers,
-    descriptor: HandlerDescriptor,
+    descriptor: Arc<HandlerDescriptor>,
     _family: PhantomData<fn() -> F>,
 }
 
@@ -714,8 +666,12 @@ impl<F: Family> Handle<F> {
     /// visible. Falls back to the bind-time snapshot when nothing serves the
     /// key any more.
     pub fn descriptor(&self) -> HandlerDescriptor {
+        Arc::unwrap_or_clone(self.snapshot())
+    }
+
+    fn snapshot(&self) -> Arc<HandlerDescriptor> {
         self.handlers
-            .descriptor(&self.descriptor.key)
+            .snapshot(self.key())
             .unwrap_or_else(|| self.descriptor.clone())
     }
 
@@ -745,11 +701,11 @@ impl<F: Family> Handle<F> {
 
 impl Handle<CompletionRequest> {
     fn family(&self) -> Option<(ModelRef, ProviderCapabilities)> {
-        match self.descriptor().family {
+        match &self.snapshot().family {
             FamilyDescriptor::Completion {
                 model,
                 capabilities,
-            } => Some((model, capabilities)),
+            } => Some((model.clone(), *capabilities)),
             _ => None,
         }
     }
@@ -782,12 +738,7 @@ impl Handle<CompletionRequest> {
             request: request.into(),
             stream: true,
         };
-        let events = self.handlers.serve_stream(
-            self.handlers.mint_id(),
-            self.descriptor.key.clone(),
-            kind,
-            None,
-        );
+        let events = self.handlers.dispatch_stream(self.key(), kind);
         Streamed::<Completion>::relay(self.label().to_string(), events)
     }
 }

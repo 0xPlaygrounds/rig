@@ -171,16 +171,6 @@ impl Sink {
             Self::Cassette(recorder) => recorder.next_number(),
         }
     }
-
-    fn finished(&self, exchange: Box<Exchange>) {
-        match self {
-            Self::Log(shared) => {
-                shared.send(Message::Exchange(exchange));
-            }
-            #[cfg(feature = "http")]
-            Self::Cassette(recorder) => recorder.record_exchange(&exchange),
-        }
-    }
 }
 
 /// `inner`, every exchange through it handed to `sink`.
@@ -200,16 +190,18 @@ pub(crate) struct Exchange {
     pub(crate) request_body: RequestBody,
     pub(crate) status: Option<StatusCode>,
     pub(crate) response_headers: Option<HeaderMap>,
-    /// A unary reply or a stream the ledger already joined.
-    pub(crate) response_body: Option<Bytes>,
-    /// A streamed reply's chunks, each with when it came.
-    pub(crate) chunks: Option<Vec<(Duration, Bytes)>>,
+    pub(crate) reply: Reply,
     pub(crate) headers_at: Option<Duration>,
-    pub(crate) first_byte_at: Option<Duration>,
-    pub(crate) last_byte_at: Option<Duration>,
     pub(crate) ended_at: Option<Duration>,
     pub(crate) error: Option<String>,
     pub(crate) end: End,
+}
+
+/// Unary bytes are accumulated in place. A streamed reply keeps its timing
+/// and cheap handles until its sink needs a contiguous body.
+pub(crate) enum Reply {
+    Unary(Vec<u8>),
+    Stream(Vec<(Duration, Bytes)>),
 }
 
 /// Whether the caller of `request` reads its reply as it arrives: what
@@ -234,16 +226,15 @@ impl Exchange {
     /// ([`crate::scrub::stopped_at_frame_boundary`]: a provider's reader stops
     /// at its final event or record), a unary body that failed or was never
     /// read, and no reply at all are not whole.
-    pub(crate) fn incomplete(&self) -> Option<&'static str> {
+    pub(crate) fn incomplete(&self, body: &[u8]) -> Option<&'static str> {
         if self.status.is_none() {
             return Some("got no reply");
         }
-        match (&self.chunks, self.end) {
+        match (&self.reply, self.end) {
             (_, End::Complete) => None,
-            (Some(_), End::Error) => Some("failed midway"),
-            (Some(chunks), End::Stopped) if chunks.is_empty() => Some("was never read"),
-            (Some(_), End::Stopped) => {
-                let body = self.response_bytes().unwrap_or_default();
+            (Reply::Stream(_), End::Error) => Some("failed midway"),
+            (Reply::Stream(chunks), End::Stopped) if chunks.is_empty() => Some("was never read"),
+            (Reply::Stream(_), End::Stopped) => {
                 let headers = self
                     .response_headers
                     .as_ref()
@@ -251,34 +242,30 @@ impl Exchange {
                     .flat_map(crate::scrub::header_pairs);
                 (!crate::scrub::stopped_at_frame_boundary(
                     crate::scrub::recordable_pairs(headers),
-                    &body,
+                    body,
                 ))
                 .then_some("stopped before it was complete")
             }
-            (None, End::Error) => Some("failed while its body was read"),
-            (None, End::Stopped) => Some("was never read"),
+            (Reply::Unary(_), End::Error) => Some("failed while its body was read"),
+            (Reply::Unary(_), End::Stopped) => Some("was never read"),
         }
     }
 
-    /// How a streamed reply is framed ([`framing`]); `None` for a unary one.
-    #[cfg(feature = "http")]
-    pub(crate) fn stream_framing(&self) -> Option<rig_core::http_client::framing::Framing> {
-        self.chunks.as_ref()?;
-        self.response_headers.as_ref().and_then(framing)
-    }
-
-    /// The reply's body as one buffer: the unary body or the chunks joined.
-    pub(crate) fn response_bytes(&self) -> Option<Bytes> {
-        match (&self.response_body, &self.chunks) {
-            (Some(body), _) => Some(body.clone()),
-            (None, Some(chunks)) => Some(
-                chunks
-                    .iter()
-                    .flat_map(|(_, chunk)| chunk.iter().copied())
-                    .collect::<Vec<u8>>()
-                    .into(),
-            ),
-            (None, None) => None,
+    /// The ledger, frame-boundary check and scrubber share this one join.
+    pub(crate) fn response_bytes(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
+        use std::borrow::Cow;
+        match &self.reply {
+            Reply::Unary(body) if body.is_empty() && self.end != End::Complete => None,
+            Reply::Unary(body) => Some(Cow::Borrowed(body)),
+            Reply::Stream(chunks) => Some(match chunks.as_slice() {
+                [(_, chunk)] => Cow::Borrowed(chunk),
+                _ => Cow::Owned(
+                    chunks
+                        .iter()
+                        .flat_map(|(_, chunk)| chunk.iter().copied())
+                        .collect(),
+                ),
+            }),
         }
     }
 }
@@ -296,8 +283,6 @@ struct Recording {
     sink: Sink,
     started: Instant,
     exchange: Option<Box<Exchange>>,
-    /// A whole reply's body so far, kept on the exchange when it ends.
-    unary: Vec<u8>,
     /// A cassette's created-resource ledger of the reply, fed each chunk
     /// before the caller reads it.
     #[cfg(feature = "http")]
@@ -331,17 +316,13 @@ impl Recording {
                     request_body,
                     status: None,
                     response_headers: None,
-                    response_body: None,
-                    chunks: None,
+                    reply: Reply::Unary(Vec::new()),
                     headers_at: None,
-                    first_byte_at: None,
-                    last_byte_at: None,
                     ended_at: None,
                     error: None,
                     end: End::Stopped,
                 })),
                 sink,
-                unary: Vec::new(),
                 #[cfg(feature = "http")]
                 ledger: None,
             }
@@ -357,7 +338,9 @@ impl Recording {
         exchange.headers_at = Some(self.started.elapsed());
         exchange.status = Some(response.status());
         exchange.response_headers = Some(response.headers().clone());
-        exchange.chunks = streamed.then(Vec::new);
+        if streamed {
+            exchange.reply = Reply::Stream(Vec::new());
+        }
         #[cfg(feature = "http")]
         if let Sink::Cassette(recorder) = &self.sink {
             self.ledger = recorder.reply_ledger(exchange);
@@ -366,8 +349,10 @@ impl Recording {
 
     /// Records `error`, which ended the exchange before its body did.
     fn failed(&mut self, error: &http_client::Error) {
-        self.unary = Vec::new();
         if let Some(exchange) = &mut self.exchange {
+            if let Reply::Unary(body) = &mut exchange.reply {
+                *body = Vec::new();
+            }
             exchange.error = Some(error.to_string());
         }
         self.end(End::Error);
@@ -376,13 +361,9 @@ impl Recording {
     fn chunk(&mut self, chunk: &Bytes) {
         let at = self.started.elapsed();
         if let Some(exchange) = self.exchange.as_deref_mut() {
-            match &mut exchange.chunks {
-                Some(chunks) => {
-                    exchange.first_byte_at.get_or_insert(at);
-                    exchange.last_byte_at = Some(at);
-                    chunks.push((at, chunk.clone()));
-                }
-                None => self.unary.extend_from_slice(chunk),
+            match &mut exchange.reply {
+                Reply::Stream(chunks) => chunks.push((at, chunk.clone())),
+                Reply::Unary(body) => body.extend_from_slice(chunk),
             }
         }
         #[cfg(feature = "http")]
@@ -395,24 +376,17 @@ impl Recording {
     fn end(&mut self, end: End) {
         let at = self.started.elapsed();
         if let Some(mut exchange) = self.exchange.take() {
-            let whole = exchange.chunks.is_none() && end == End::Complete;
-            if whole {
-                exchange.last_byte_at = Some(at);
-            }
-            if whole || !self.unary.is_empty() {
-                exchange.response_body = Some(std::mem::take(&mut self.unary).into());
-            }
             exchange.ended_at = Some(at);
             exchange.end = end;
-            #[cfg(feature = "http")]
-            if let Some(ledger) = self.ledger.take() {
-                exchange.response_body = exchange.response_bytes();
-                ledger.finish(exchange.response_body.as_deref().unwrap_or_default());
-            }
-            self.sink.finished(exchange);
-            #[cfg(feature = "http")]
-            if let Sink::Cassette(recorder) = &self.sink {
-                recorder.exchange_closed();
+            match &self.sink {
+                Sink::Log(shared) => {
+                    shared.send(Message::Exchange(exchange));
+                }
+                #[cfg(feature = "http")]
+                Sink::Cassette(recorder) => {
+                    recorder.record_exchange(&exchange, self.ledger.take());
+                    recorder.exchange_closed();
+                }
             }
         }
     }
@@ -507,8 +481,10 @@ fn write_lines(receiver: &Receiver<Message>, mut out: impl Write) {
     while let Ok(message) = receiver.recv() {
         match message {
             Message::Exchange(exchange) => {
-                let mut text = if torn { "\n".to_owned() } else { String::new() };
-                text.push_str(&line::line(&exchange, pid, &mut bases).to_string());
+                let mut text = line::line(&exchange, pid, &mut bases).to_string();
+                if torn {
+                    text.insert(0, '\n');
+                }
                 text.push('\n');
                 torn = out
                     .write_all(text.as_bytes())

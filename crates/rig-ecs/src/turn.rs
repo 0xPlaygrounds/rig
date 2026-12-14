@@ -58,9 +58,7 @@ use super::agent::{
     LastUsage, Notice, Partial, Spawned, Stop, StopReached, StopScope, StopTurn, SystemPrompt,
     ToolAccess, Turn, TurnFailure, TurnOf, TurnOutcome,
 };
-use super::inbox::{
-    DeliveryMode, Inboxes, Incoming, Unanswered, carry_on, deliver, keep_on_the_way,
-};
+use super::inbox::{DeliveryMode, Inboxes, Incoming, Unanswered, deliver, keep_on_the_way};
 use super::model::{Connection, ReasoningSetting};
 use super::prompt::{PromptSection, SectionOf};
 use super::requests::Requests;
@@ -74,7 +72,7 @@ use super::stage::{
     Settled, Started, SupersededBy, Supersedes, Waiting, apply_decision, cancel, release,
     stop_running,
 };
-use super::tasks::{Draining, Leaving, Running, Wake};
+use super::tasks::{Draining, Leaving, Running, Wake, arrived};
 use super::tools::{
     Footprint, HostsProgram, InReply, NoProgramTools, ResultFilter, ToolDef, ToolRequest, offered,
 };
@@ -359,9 +357,9 @@ pub(crate) fn model_pool() -> &'static IoTaskPool {
     IoTaskPool::get_or_init(TaskPool::default)
 }
 
-/// Spawns the next model call of `turn`, for `agent`.
-pub(crate) fn spawn_turn_call(commands: &mut Commands, turn: Entity, agent: Entity) {
-    commands.spawn((TurnCall, CallOf(turn), ForAgent(agent)));
+/// The next model call of `turn`, for `agent`.
+pub(crate) fn turn_call(turn: Entity, agent: Entity) -> impl Bundle {
+    (TurnCall, CallOf(turn), ForAgent(agent))
 }
 
 /// Fills in a new turn's [`Turn`] from a turn record it opens in its
@@ -586,13 +584,13 @@ pub(crate) fn on_stop_turn(
             && !ending
                 .get(active.turn())
                 .is_ok_and(TurnOutcome::is_stopping)
-            && let Some(next) = carry_on(inboxes.of(root))
+            && let Some(next) = inboxes.carry_on(root)
         {
             let (turn, connection) = (active.turn(), connections.get(root).ok());
             let into = (Some(turn), &mut stopper.commands);
             let notices = &mut stopper.notices;
             deliver(root, connection, next, &mut conversation, notices, into);
-            spawn_turn_call(&mut stopper.commands, turn, root);
+            stopper.commands.spawn(turn_call(turn, root));
         } else if stopper.stop(root, cause.clone(), true) {
             // A plugin ending one turn alone stops no agent: nothing to tell.
             stopper.flush();
@@ -1407,28 +1405,26 @@ pub(crate) async fn stream_reply(
 ) -> Result<effect::Answered, ErrorReport> {
     let mut events = reply.into_stream();
     while let Some(item) = events.next().await {
-        let event = match item {
-            Err(report) => return Err(report),
+        let fed = match item? {
             // Where the reply is from, before its first item.
-            Ok(Relayed::Origin(_)) => continue,
-            Ok(Relayed::Done(response)) => {
+            Relayed::Origin(_) => continue,
+            Relayed::Done(response) => {
                 // The call may be gone, which closes the feed; the reply
                 // still finishes.
                 let end = Fed::Item(web_time::SystemTime::now(), None);
                 feed.send(end).await.ok();
                 return Ok(effect::Answered::Completion(response));
             }
-            Ok(Relayed::Usage(usage)) => {
-                feed.send(Fed::Usage(usage)).await.ok();
-                wake.wake();
-                continue;
+            Relayed::Usage(usage) => Fed::Usage(usage),
+            Relayed::Item(item) => {
+                let event = match item {
+                    Item::Event(event) => Some(event),
+                    _ => None,
+                };
+                Fed::Item(web_time::SystemTime::now(), event)
             }
-            Ok(Relayed::Item(Item::Event(event))) => Some(event),
-            Ok(Relayed::Item(_)) => None,
         };
-        feed.send(Fed::Item(web_time::SystemTime::now(), event))
-            .await
-            .ok();
+        feed.send(fed).await.ok();
         wake.wake();
     }
     Err(stream_truncated())
@@ -1482,10 +1478,7 @@ pub(crate) fn stream_partials(
         let mut written = was.copied().unwrap_or_default();
         // The stamp of a call whose first item came now.
         let mut first: Option<StreamTiming> = None;
-        // What came before this look, so a stream that keeps feeding never
-        // holds the frame; a finished reply sent all of it before it did.
-        let came = feed.0.len();
-        for fed in std::iter::from_fn(|| feed.0.try_recv().ok()).take(came) {
+        for fed in arrived(&feed.0) {
             let (at, event) = match fed {
                 Fed::Item(at, event) => (at, event),
                 Fed::Usage(usage) => {
@@ -1843,7 +1836,7 @@ pub(crate) fn commit_turn_calls(
                 }
                 if failed.is_none()
                     && !continued.contains(&turn)
-                    && let Some(next) = carry_on(inboxes.of(agent))
+                    && let Some(next) = inboxes.carry_on(agent)
                 {
                     let into = (Some(turn), &mut commands);
                     deliver(
@@ -1855,7 +1848,7 @@ pub(crate) fn commit_turn_calls(
                         into,
                     );
                     continued.insert(turn);
-                    spawn_turn_call(&mut commands, turn, agent);
+                    commands.spawn(turn_call(turn, agent));
                     continue;
                 }
                 let last = answered
@@ -1957,16 +1950,11 @@ pub(crate) fn spawn_reply(
                 why,
             )))
         });
-        let mut call = commands.spawn((
-            ToolRequest { call },
-            InReply::new(CallRef {
-                reply: asked,
-                index,
-            }),
-            Effect::with_parent_id(Some(reply)),
-            CallOf(turn),
-            ForAgent(agent),
-        ));
+        let at = CallRef {
+            reply: asked,
+            index,
+        };
+        let mut call = commands.spawn(ToolRequest { call }.in_reply(at, reply, turn, agent));
         if let Some(refused) = refused {
             call.insert(refused);
         }
@@ -2197,7 +2185,7 @@ pub(crate) fn commit_replies(
             commit_results(&mut conversation, results);
         }
         if !ending.is_some_and(TurnOutcome::is_stopping) {
-            spawn_turn_call(&mut commands, turn, agent);
+            commands.spawn(turn_call(turn, agent));
         }
     }
 }

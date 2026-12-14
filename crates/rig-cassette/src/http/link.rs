@@ -35,7 +35,7 @@ use serde_json::Value;
 
 use super::{
     CassetteError, CassetteInteraction, CassetteResponse, DirectRecorder, IncomingRequest,
-    LinkFault, ReplayBody, ReplayState, recorded_request, recorded_response, request_line_matches,
+    LinkFault, ReplayState, recorded_request, recorded_response, request_line_matches,
     unplayed_matching_index,
 };
 use crate::lock;
@@ -878,23 +878,26 @@ async fn replay(
         let found = unplayed_matching_index(policy, &state.interactions, dialled, |_| 0);
         let found = found.and_then(|index| {
             let interaction = state.interactions.get_mut(index)?;
-            Some((index, interaction.link.clone()?, interaction))
+            let withheld = interaction.withheld().is_some();
+            Some((
+                index,
+                interaction.link.take()?,
+                interaction.reply.take()?,
+                withheld,
+            ))
         });
-        let Some((index, link, interaction)) = found else {
+        let Some((index, link, reply, withheld)) = found else {
             // The dial's request line is not named: no fixture vouches for it.
             let unnamed = "a dial matches no unplayed interaction that holds a link";
             return Err(missed(&mut state, unnamed.to_owned()));
         };
-        interaction.consumed = true;
-        let (reply, asked) = (&interaction.reply, &interaction.when.withheld);
-        // A dial's reply is parsed whole, never in chunks: the other arm is no reply.
-        let (ReplayBody::Whole(body), None, None) = (&reply.body, asked, &reply.withheld) else {
+        if withheld {
             // Refused as an HTTP exchange recorded without a body is.
             let bodiless = format!("interaction {index}, a dial, was recorded without a body");
             return Err(missed(&mut state, bodiless));
-        };
-        let body = String::from_utf8_lossy(body).into_owned();
-        let reply = (reply.status, reply.headers.clone(), body);
+        }
+        let body = String::from_utf8_lossy(&reply.body).into_owned();
+        let reply = (reply.status, reply.headers, body);
         // An `end` is a tape's only where the wire's rules keep one.
         let ended =
             |tape: &[Entry]| matches!(tape.last().map(|it| &it.what), Some(What::End { .. }));

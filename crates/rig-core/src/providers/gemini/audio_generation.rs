@@ -388,15 +388,5 @@ fn speech_of(event: Value) -> Result<AudioGenerationResponse, ProviderError> {
     })
 }
 
-impl super::GeminiConfig {
-    /// The text-to-speech wire.
-    pub(crate) fn audio_generation(&self, model: impl Into<String>) -> Speech {
-        Speech {
-            provider: self.clone(),
-            model: model.into(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests;

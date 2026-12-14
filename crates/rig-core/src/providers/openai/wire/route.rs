@@ -16,8 +16,8 @@ use crate::catalog::ModelFacts;
 use crate::completion::{CompletionRequest, Strictness};
 use crate::error::{EncodeError, ProviderError};
 use crate::message::{
-    DocumentContent, DocumentData, DocumentMediaType, DocumentSourceKind as Source, Image,
-    ImageDetail, MimeType, ToolResultContent,
+    Attachment, DocumentContent, DocumentSourceKind as Source, Image, ImageDetail, MediaLink,
+    ToolResultContent,
 };
 use crate::operation::Completion;
 use crate::providers::internal::object;
@@ -51,46 +51,11 @@ pub enum Route {
     Responses,
 }
 
-/// Check whether a URL can be sent without building a data URI during
-/// history preparation. Only typed inline data has a URL representation.
-pub(in crate::providers::openai) enum Link<'a> {
-    Url(&'a str),
-    Inline(&'a str, &'static str),
-}
-
-impl<'a> Link<'a> {
-    pub(in crate::providers::openai) fn new(
-        source: &'a Source,
-        media_type: Option<&impl MimeType>,
-    ) -> Option<Self> {
-        match source {
-            Source::Url(url) => Some(Self::Url(url)),
-            Source::Base64(data) => Some(Self::Inline(data, media_type?.to_mime_type())),
-            _ => None,
-        }
-    }
-
-    pub(super) fn url(self) -> String {
-        match self {
-            Self::Url(url) => url.to_owned(),
-            Self::Inline(data, mime) => format!("data:{mime};base64,{data}"),
-        }
-    }
-}
-
-/// Borrow the document source for both history checks and encoding.
-pub(in crate::providers::openai) enum Document<'a> {
-    Text(&'a str),
-    Id(&'a str),
-    Remote(&'a str),
-    Pdf(Link<'a>),
-}
-
 impl Route {
     pub(in crate::providers::openai) fn image(self, image: &Image, user: bool) -> Option<Value> {
         let default = ImageDetail::default();
         let detail = image.detail.as_ref().unwrap_or(&default).as_str();
-        let link = || Link::new(&image.data, image.media_type.as_ref()).map(Link::url);
+        let link = || image.link().map(MediaLink::url);
         Some(match self {
             Self::Chat => {
                 let fields = if user || image.detail.is_some() {
@@ -109,25 +74,6 @@ impl Route {
         })
     }
 
-    /// Responses infers the type of remote files. Chat requires even a
-    /// remote PDF to name its file type. Inline documents are always PDF.
-    pub(in crate::providers::openai) fn document(
-        self,
-        document: &DocumentContent,
-    ) -> Option<Document<'_>> {
-        Some(match &document.data {
-            DocumentData::Text(text) => Document::Text(text),
-            DocumentData::File(Source::FileId(id)) => Document::Id(id),
-            DocumentData::File(Source::Url(url)) if self == Self::Responses => {
-                Document::Remote(url)
-            }
-            DocumentData::File(source) if document.media_type == Some(DocumentMediaType::PDF) => {
-                Document::Pdf(Link::new(source, document.media_type.as_ref())?)
-            }
-            DocumentData::File(_) => return None,
-        })
-    }
-
     pub(in crate::providers::openai) fn document_part(
         self,
         document: &DocumentContent,
@@ -136,15 +82,15 @@ impl Route {
         if self == Self::Responses {
             fields.insert("type".to_owned(), Value::from("input_file"));
         }
-        match self.document(document)? {
-            Document::Text(text) => return Some(self.text_part(text.to_owned())),
-            Document::Id(id) => {
+        match document.attachment(self == Self::Responses)? {
+            Attachment::Text(text) => return Some(self.text_part(text.into_owned())),
+            Attachment::Id(id) => {
                 fields.insert("file_id".to_owned(), Value::from(id));
             }
-            Document::Remote(url) => {
+            Attachment::Link(MediaLink::Url(url)) if self == Self::Responses => {
                 fields.insert("file_url".to_owned(), Value::from(url));
             }
-            Document::Pdf(link) => {
+            Attachment::Link(link) => {
                 fields.insert("file_data".to_owned(), Value::String(link.url()));
                 fields.insert("filename".to_owned(), Value::from("document.pdf"));
             }

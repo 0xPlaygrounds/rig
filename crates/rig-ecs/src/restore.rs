@@ -57,16 +57,16 @@ use serde_json::Value;
 use web_time::SystemTime;
 
 use super::agent::{
-    Agent, AgentId, CallOf, Calls, Conversation, Notice, SpawnedBy, Turn, TurnOf, TurnOutcome,
+    Agent, AgentId, Calls, Conversation, Notice, SpawnedBy, Turn, TurnOf, TurnOutcome,
 };
 use super::effects::Effects;
 use super::inbox::{Unsent, kept};
 use super::session_log::{
     Opened, ReflectSaved, SessionLog, SessionRestored, SessionStore, open_session,
 };
-use super::stage::{Admitted, Decision, Effect, ForAgent, Holds, Outcome, Settled, Started};
-use super::tools::{Footprint, InReply, ToolRequest};
-use super::turn::{Stopper, TurnCall, not_finished};
+use super::stage::{Admitted, Decision, ForAgent, Holds, Outcome, Settled, Started};
+use super::tools::{Footprint, ToolRequest};
+use super::turn::{Stopper, not_finished, turn_call};
 
 /// The kind of the aside that marks a call that may change something from
 /// its start, and any call once it settled, until its reply's results are
@@ -536,8 +536,7 @@ fn read_saved<'r>(
     key: &str,
     saved: &Value,
 ) -> Result<(&'r ReflectComponent, Box<dyn Reflect>), Unread> {
-    let path = keys.path(key).unwrap_or(key);
-    let (registration, component) = saved_type(path, registry)?;
+    let (registration, component) = saved_type(Some(keys), key, registry)?;
     let value = reflected(registration, saved, registry).map_err(Unread::Failed)?;
     Ok((component, value))
 }
@@ -568,12 +567,13 @@ pub(crate) enum Unread {
     Failed(String),
 }
 
-/// The registration of the saved component of the type path
-/// `path`, with the reflection that inserts and removes it.
+/// Resolves a stable key or type path to a saved component.
 pub(crate) fn saved_type<'r>(
-    path: &str,
+    keys: Option<&SavedKeys>,
+    key: &str,
     registry: &'r TypeRegistry,
 ) -> Result<(&'r TypeRegistration, &'r ReflectComponent), Unread> {
+    let path = keys.and_then(|keys| keys.path(key)).unwrap_or(key);
     let registration = registry
         .get_with_type_path(path)
         .filter(|registration| registration.data::<ReflectSaved>().is_some())
@@ -642,14 +642,8 @@ fn carry_on_restored(
         };
         let turn = commands.spawn((TurnOf(agent), state, Restored)).id();
         for ((at, call), mark) in pending.into_iter().zip(owed) {
-            let mut restored = commands.spawn((
-                ToolRequest { call },
-                InReply::new(at),
-                Effect::with_parent_id(Some(reply)),
-                CallOf(turn),
-                ForAgent(agent),
-                Restored,
-            ));
+            let call = ToolRequest { call }.in_reply(at, reply, turn, agent);
+            let mut restored = commands.spawn((call, Restored));
             if let Some((_, mark)) = mark {
                 match mark {
                     CallMark::Started { .. } => restored.insert(Interrupted::Started),
@@ -661,7 +655,7 @@ fn carry_on_restored(
         }
     } else if conversation.awaits_model() {
         let turn = commands.spawn((TurnOf(agent), Restored)).id();
-        commands.spawn((TurnCall, CallOf(turn), ForAgent(agent), Restored));
+        commands.spawn((turn_call(turn, agent), Restored));
     }
     let at = SystemTime::now();
     for (mark, message) in kept(&conversation) {

@@ -68,22 +68,6 @@ fn models_page(page: &Value, body: &str) -> Result<ModelList, ProviderError> {
     })
 }
 
-impl super::GeminiConfig {
-    /// The GenerateContent model-listing wire.
-    pub(crate) fn models(&self) -> Models {
-        Models {
-            provider: self.clone(),
-        }
-    }
-
-    /// The credential-check wire.
-    pub(crate) fn verify(&self) -> VerifyKey {
-        VerifyKey {
-            provider: self.clone(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests;
 

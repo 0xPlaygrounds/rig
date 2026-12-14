@@ -56,23 +56,22 @@ use std::num::NonZeroU32;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 
 use super::{OpenAIConfig, encode_audio_format};
 use crate::error::{EncodeError, ProviderError};
 use crate::http_client::{MultipartForm, NoBody, Request};
-#[cfg(test)]
-use crate::live::encode;
 use crate::live::{
     Answer, AudioFormat, AudioRoute, CallClosed, CommandId, CommandIds, CutSupport, ErrorClass,
     LanguageTag, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveInput,
     LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket, LiveWire,
-    Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies, ReplyEndReason,
-    ReplyStatus, SetupError, Stop, Voice, VoiceId, closed, decode, encode_audio_frame,
-    extra_overrides, merged, parse_object, send, send_mic_frame, text, validate_extra_object,
-    validate_tool_object_schema,
+    Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies, ReplyStatus, SetupError,
+    Stop, Voice, VoiceId, closed, decode, encode_audio_frame, extra_overrides, merged,
+    parse_object, send, send_mic_frame, text, validate_extra_object, validate_tool_object_schema,
 };
+#[cfg(test)]
+use crate::live::{ReplyEndReason, encode};
 use crate::session::{Input, Machine, MainHandoff, Tx};
 
 /// OpenAI Realtime–specific control commands sent via
@@ -625,17 +624,7 @@ impl<W: LiveWire> Realtime<W> {
         self.playing.take_if(|playing| playing.0 == reply);
         // A reply the provider cancelled takes no result for its calls.
         let retire = status == ReplyStatus::Cut;
-        let why = if status == ReplyStatus::Cut {
-            ReplyEndReason::Cut
-        } else {
-            ReplyEndReason::Provider
-        };
-        if let Some(ended) = self.replies.end(reply, status, why) {
-            if retire {
-                self.replies.retire(reply, CallClosed::ReplyEnded, out)?;
-            }
-            out.emit(ended)?;
-        }
+        self.replies.provider_end(reply, status, retire, out)?;
         self.answer(out)
     }
 
@@ -643,17 +632,11 @@ impl<W: LiveWire> Realtime<W> {
     /// reply is asked to go on once none of that reply's calls is left.
     fn answer(&mut self, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
         while let Some(due) = self.replies.due() {
-            send(
-                out,
-                json!({
-                    "type": "conversation.item.create",
-                    "item": {
-                        "type": "function_call_output",
-                        "call_id": due.call,
-                        "output": due.output,
-                    }
-                }),
-            )?;
+            let item = ResponseItem::FunctionCallOutput {
+                call_id: &due.call,
+                output: due.output,
+            };
+            send(out, ConversationCreate { item })?;
             let last = due.last;
             self.replies.queued(&due.call, out)?;
             if last {
@@ -665,6 +648,42 @@ impl<W: LiveWire> Realtime<W> {
         }
         Ok(())
     }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum ResponseItem<'a> {
+    Message {
+        role: &'static str,
+        content: [TextPart<'a>; 1],
+    },
+    FunctionCallOutput {
+        call_id: &'a str,
+        output: &'a str,
+    },
+    #[serde(untagged)]
+    Backend(&'a Value),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename = "input_text")]
+pub(super) struct TextPart<'a> {
+    text: &'a str,
+}
+
+impl<'a> ResponseItem<'a> {
+    pub(super) fn user(text: &'a str) -> Self {
+        Self::Message {
+            role: "user",
+            content: [TextPart { text }],
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename = "conversation.item.create")]
+struct ConversationCreate<'a> {
+    item: ResponseItem<'a>,
 }
 
 /// The provider's `error` object as an event, parsed lazily from its raw slice.
@@ -695,47 +714,33 @@ pub(super) fn parse_provider_error(error: Option<&RawValue>) -> ParsedProviderEr
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct RealtimeFrame<'a> {
-    #[serde(rename = "type", default, borrow)]
+    #[serde(rename = "type", borrow)]
     kind: OptStr<'a>,
-    #[serde(default, borrow)]
     event_id: OptStr<'a>,
-    #[serde(default, borrow)]
     response_id: OptStr<'a>,
-    #[serde(default, borrow)]
     item_id: OptStr<'a>,
-    #[serde(default)]
     content_index: OptU64,
-    #[serde(default, borrow)]
     delta: OptStr<'a>,
-    #[serde(default, borrow)]
     transcript: OptStr<'a>,
-    #[serde(default, borrow)]
     call_id: OptStr<'a>,
-    #[serde(default, borrow)]
     name: OptStr<'a>,
-    #[serde(default, borrow)]
     arguments: OptStr<'a>,
-    #[serde(default)]
     audio_end_ms: OptU64,
-    #[serde(default, borrow)]
     response: OptObj<RealtimeResponse<'a>>,
-    #[serde(default, borrow)]
     part: OptObj<RealtimePart<'a>>,
-    #[serde(default, borrow)]
     item: OptObj<RealtimeItem<'a>>,
-    #[serde(default, borrow)]
     session: Option<&'a RawValue>,
-    #[serde(default, borrow)]
     error: Option<&'a RawValue>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct RealtimeResponse<'a> {
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     id: OptStr<'a>,
-    #[serde(default, borrow)]
     status: OptStr<'a>,
 }
 
@@ -745,11 +750,11 @@ struct RealtimePart<'a> {
     kind: OptStr<'a>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct RealtimeItem<'a> {
-    #[serde(rename = "type", default, borrow)]
+    #[serde(rename = "type", borrow)]
     kind: OptStr<'a>,
-    #[serde(default, borrow)]
     call_id: OptStr<'a>,
 }
 
@@ -1127,8 +1132,7 @@ impl<W: LiveWire> Realtime<W> {
                 if kind == "output_audio_buffer.cleared"
                     && let Some(reply) = self.replies.saying(response_id)
                 {
-                    let _unheard = self.replies.cut(reply, Duration::MAX);
-                    self.replies.cut_calls(reply, out)?;
+                    self.replies.interrupt(reply, out)?;
                 }
                 let named = self.replies.of(response_id);
                 // A stop that names another reply than the one playing is late: that one goes on.
@@ -1230,17 +1234,8 @@ impl<W: LiveWire> Realtime<W> {
                 out.send(lane, r#"{"type":"response.create"}"#.to_owned())?;
             }
             LiveInput::Control(_, LiveControl::Text(said)) => {
-                send(
-                    out,
-                    json!({
-                        "type": "conversation.item.create",
-                        "item": {
-                            "type": "message",
-                            "role": "user",
-                            "content": [{"type": "input_text", "text": said}],
-                        }
-                    }),
-                )?;
+                let item = ResponseItem::user(&said);
+                send(out, ConversationCreate { item })?;
                 out.send(
                     LiveLane::Control,
                     r#"{"type":"response.create"}"#.to_owned(),

@@ -13,6 +13,8 @@ use std::{fs, path::PathBuf, string::FromUtf8Error};
 
 use thiserror::Error;
 
+use super::Source;
+
 #[derive(Error, Debug)]
 pub enum FileLoaderError {
     #[error("Invalid glob pattern: {0}")]
@@ -31,27 +33,16 @@ pub enum FileLoaderError {
     StringUtf8Error(#[from] FromUtf8Error),
 }
 
-loadable_trait!(Readable, FileLoaderError, String, read, read_with_path);
-
-impl Readable for PathBuf {
-    fn read(self) -> Result<String, FileLoaderError> {
-        fs::read_to_string(self).map_err(FileLoaderError::IoError)
-    }
-    fn read_with_path(self) -> Result<(PathBuf, String), FileLoaderError> {
-        let contents = fs::read_to_string(&self);
-        Ok((self, contents?))
+impl Source<String, FileLoaderError> for PathBuf {
+    fn open(self) -> Result<(impl Into<PathBuf>, String), FileLoaderError> {
+        let doc = fs::read_to_string(&self)?;
+        Ok((self, doc))
     }
 }
 
-impl Readable for Vec<u8> {
-    fn read(self) -> Result<String, FileLoaderError> {
-        Ok(String::from_utf8(self)?)
-    }
-
-    fn read_with_path(self) -> Result<(PathBuf, String), FileLoaderError> {
-        let res = String::from_utf8(self)?;
-
-        Ok((PathBuf::from("<memory>"), res))
+impl Source<String, FileLoaderError> for Vec<u8> {
+    fn open(self) -> Result<(impl Into<PathBuf>, String), FileLoaderError> {
+        Ok(("<memory>", String::from_utf8(self)?))
     }
 }
 
@@ -61,8 +52,8 @@ pub struct FileLoader<'a, T> {
     iterator: Box<dyn Iterator<Item = T> + 'a>,
 }
 
-#[allow(private_bounds)] // `Readable` deliberately seals which states expose these methods
-impl<'a, T: Readable + 'a> FileLoader<'a, T> {
+#[allow(private_bounds)] // `Source` deliberately seals which states expose these methods
+impl<'a, T: Source<String, FileLoaderError> + 'a> FileLoader<'a, T> {
     /// Decodes each input as UTF-8 during iteration, yielding I/O or decoding errors.
     ///
     /// ```no_run
@@ -80,7 +71,7 @@ impl<'a, T: Readable + 'a> FileLoader<'a, T> {
     /// ```
     pub fn read(self) -> FileLoader<'a, Result<String, FileLoaderError>> {
         FileLoader {
-            iterator: Box::new(self.iterator.map(Readable::read)),
+            iterator: Box::new(self.iterator.map(Source::load)),
         }
     }
     /// Decodes each input as UTF-8 and pairs it with its source path, yielding
@@ -101,7 +92,7 @@ impl<'a, T: Readable + 'a> FileLoader<'a, T> {
     /// ```
     pub fn read_with_path(self) -> FileLoader<'a, Result<(PathBuf, String), FileLoaderError>> {
         FileLoader {
-            iterator: Box::new(self.iterator.map(Readable::read_with_path)),
+            iterator: Box::new(self.iterator.map(Source::load_with_path)),
         }
     }
 }

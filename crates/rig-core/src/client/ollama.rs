@@ -7,7 +7,7 @@ use crate::error::ProviderError;
 use crate::model::ModelList;
 
 use crate::providers::anthropic::Messages;
-use crate::providers::ollama::{self, Embeddings, OllamaConfig};
+use crate::providers::ollama::{self, Embeddings, Models, OllamaConfig};
 use crate::providers::openai::wire::Chat;
 
 http_client!(
@@ -68,6 +68,7 @@ impl Ollama {
 
     /// The models the daemon serves.
     pub async fn list_models(&self) -> Result<ModelList, ProviderError> {
-        self.model(self.config.models()).list().await
+        let provider = self.config.clone();
+        self.model(Models { provider }).list().await
     }
 }

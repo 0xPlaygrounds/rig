@@ -484,10 +484,10 @@ fn plain(line: String) -> String {
 struct Line {
     /// Its number, from 0.
     at: usize,
-    /// Its text, or the start of it kept, without its line end.
-    body: String,
-    /// What marks its cut, once it was cut short.
-    mark: String,
+    /// The displayed line, including any cut mark and the final newline.
+    text: String,
+    /// End of the original text, before the mark and newline.
+    kept: usize,
     /// Its length, without its line end.
     bytes: usize,
     /// The word that makes it [`matter`](matters), when the output may be
@@ -496,19 +496,13 @@ struct Line {
 }
 
 impl Line {
-    /// The line as kept, ending in `\n`.
-    fn text(&self) -> String {
-        format!("{}{}\n", self.body, self.mark)
-    }
-
-    /// The bytes of [`text`](Self::text).
     fn len(&self) -> usize {
-        self.body.len() + self.mark.len() + 1
+        self.text.len()
     }
 
     /// Whether it was cut short.
     fn long(&self) -> bool {
-        !self.mark.is_empty()
+        self.kept < self.bytes
     }
 
     /// Cuts the line at `chars` characters, marked, when it is longer: a
@@ -517,7 +511,8 @@ impl Line {
     /// `sh`) that has the whole output, when there is one.
     fn shorten(&mut self, chars: usize, spill: Option<&str>) {
         let span = self.matters.as_ref().map(|failure| failure.span.clone());
-        let cut = Excerpt::within(&self.body, self.bytes, span, chars);
+        let (body, _) = self.text.split_at(self.kept);
+        let cut = Excerpt::within(body, self.bytes, span, chars);
         if !cut.is_cut() {
             return;
         }
@@ -529,10 +524,12 @@ impl Line {
             path,
             line: self.at + 1,
         });
-        let (kept, mark) = (cut.kept().len(), cut.mark(&what, source));
-        self.body.truncate(kept);
-        self.body.shrink_to_fit();
-        self.mark = mark;
+        self.kept = cut.kept().len();
+        let mark = cut.mark(&what, source);
+        self.text.truncate(self.kept);
+        self.text.push_str(&mark);
+        self.text.push('\n');
+        self.text.shrink_to_fit();
     }
 }
 
@@ -643,18 +640,18 @@ impl Kept {
             let why = format!("writing {} failed: {error}", path.display());
             self.spilled = Some(Err(why));
         }
-        line.pop();
         // A filter or a long escape sequence may leave a tiny visible line
         // backed by a large allocation. Only keep the displayed bytes.
         line.shrink_to_fit();
+        let body = line.strip_suffix('\n').unwrap_or(&line);
         let mut line = Line {
             at: self.lines,
-            matters: self.cut.and_then(|_| matters(&line)),
-            bytes: line.trim_end_matches('\r').len(),
-            body: line,
-            mark: String::new(),
+            matters: self.cut.and_then(|_| matters(body)),
+            bytes: body.trim_end_matches('\r').len(),
+            kept: body.len(),
+            text: line,
         };
-        let spill = self.spill_path();
+        let mut spill = self.spill_path();
         if self.cutting {
             line.shorten(MAX_LINE_CHARS, spill.as_deref());
         }
@@ -670,7 +667,7 @@ impl Kept {
             }
             self.cutting = true;
             self.spill();
-            let spill = self.spill_path();
+            spill = self.spill_path();
             for line in &mut self.tail {
                 line.shorten(MAX_LINE_CHARS, spill.as_deref());
             }
@@ -688,7 +685,6 @@ impl Kept {
             }
         }
         // The last lines take what the first and the picked ones leave.
-        let spill = self.spill_path();
         while self.tail.len()
             > limit
                 .lines
@@ -747,7 +743,7 @@ impl Kept {
         };
         let spilled = spill.create("shell").and_then(|(path, mut file)| {
             (self.tail.iter())
-                .try_for_each(|line| file.write_all(line.text().as_bytes()))
+                .try_for_each(|line| file.write_all(line.text.as_bytes()))
                 .map(|()| (path, file))
         });
         self.spilled = Some(spilled.map_err(|error| format!("making its file failed: {error}")));
@@ -851,9 +847,7 @@ impl Kept {
                     line.at
                 ));
             }
-            text.push_str(&line.body);
-            text.push_str(&line.mark);
-            text.push('\n');
+            text.push_str(&line.text);
             next = line.at + 1;
         }
         (text, fact)

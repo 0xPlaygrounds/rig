@@ -22,6 +22,7 @@
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rig_core::json_utils::remove_preserving_order;
 
@@ -121,29 +122,16 @@ fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, 
 }
 
 enum SnapshotState {
-    Check {
-        expected: Vec<Value>,
-        differences: Vec<String>,
-    },
-    Write {
-        recorded: Vec<Value>,
-        sent: Vec<Option<Value>>,
-    },
-}
-
-impl SnapshotState {
-    fn expected(&self) -> &[Value] {
-        match self {
-            Self::Check { expected, .. } => expected,
-            Self::Write { recorded, .. } => recorded,
-        }
-    }
+    Check(Vec<String>),
+    Write(Vec<Option<Value>>),
 }
 
 /// The snapshot state of one replay session in `Check` or `Write` mode.
 pub(super) struct RequestSnapshots {
     cassette_path: PathBuf,
     snapshot_path: PathBuf,
+    /// The recorded bodies, with the snapshot applied in check mode.
+    pub(super) expected: Arc<[Value]>,
     state: SnapshotState,
 }
 
@@ -156,15 +144,12 @@ impl RequestSnapshots {
     pub(super) fn load(
         mode: SnapshotMode,
         cassette_path: &Path,
-        mut recorded: Vec<Value>,
+        mut recorded: Arc<[Value]>,
     ) -> Result<Option<Self>, CassetteError> {
         let snapshot_path = request_snapshot(cassette_path);
         let state = match mode {
             SnapshotMode::Off => return Ok(None),
-            SnapshotMode::Write => {
-                let sent = vec![None; recorded.len()];
-                SnapshotState::Write { recorded, sent }
-            }
+            SnapshotMode::Write => SnapshotState::Write(vec![None; recorded.len()]),
             SnapshotMode::Check => {
                 let invalid = |reason: String| CassetteError::InvalidSnapshot {
                     path: cassette_path.to_path_buf(),
@@ -188,12 +173,14 @@ impl RequestSnapshots {
                             entry.index
                         )));
                     }
-                    let slot = recorded.get_mut(entry.index).ok_or_else(|| {
-                        invalid(format!(
-                            "interaction {} is not in the fixture's {count} interaction(s)",
-                            entry.index
-                        ))
-                    })?;
+                    let slot = Arc::make_mut(&mut recorded)
+                        .get_mut(entry.index)
+                        .ok_or_else(|| {
+                            invalid(format!(
+                                "interaction {} is not in the fixture's {count} interaction(s)",
+                                entry.index
+                            ))
+                        })?;
                     *slot = apply(slot, &entry.changes).map_err(|reason| {
                         invalid(format!(
                             "interaction {} does not apply to the recording: {reason}",
@@ -201,15 +188,13 @@ impl RequestSnapshots {
                         ))
                     })?;
                 }
-                SnapshotState::Check {
-                    expected: recorded,
-                    differences: Vec::new(),
-                }
+                SnapshotState::Check(Vec::new())
             }
         };
         Ok(Some(Self {
             cassette_path: cassette_path.to_path_buf(),
             snapshot_path,
+            expected: recorded,
             state,
         }))
     }
@@ -223,36 +208,17 @@ impl RequestSnapshots {
         normalize: impl Fn(&Value) -> Value,
     ) {
         match &mut self.state {
-            SnapshotState::Check {
-                expected,
-                differences,
-            } => {
-                if let Some(expected) = expected.get(index) {
-                    let lines = describe(&normalize(expected), &sent);
-                    if !lines.is_empty() {
-                        differences.push(format!("interaction {index}:\n{}", lines.join("\n")));
-                    }
+            SnapshotState::Check(differences) => {
+                if let Some(difference) = difference(&self.expected, index, &sent, normalize) {
+                    differences.push(difference);
                 }
             }
-            SnapshotState::Write { sent: slots, .. } => {
+            SnapshotState::Write(slots) => {
                 if let Some(slot) = slots.get_mut(index) {
                     *slot = Some(sent);
                 }
             }
         }
-    }
-
-    /// How a request whose body reads as `sent` differs from interaction
-    /// `index`'s expected body, as readable lines, or `None` when it does not.
-    pub(super) fn difference(
-        &self,
-        index: usize,
-        sent: &Value,
-        normalize: impl Fn(&Value) -> Value,
-    ) -> Option<String> {
-        let expected = self.state.expected().get(index)?;
-        let lines = describe(&normalize(expected), sent);
-        (!lines.is_empty()).then(|| format!("interaction {index}:\n{}", lines.join("\n")))
     }
 
     /// How many changes turn interaction `index`'s expected body into
@@ -263,12 +229,9 @@ impl RequestSnapshots {
         sent: &Value,
         normalize: impl Fn(&Value) -> Value,
     ) -> usize {
-        self.state
-            .expected()
-            .get(index)
-            .map_or(usize::MAX, |expected| {
-                diff(&normalize(expected), sent).len()
-            })
+        self.expected.get(index).map_or(usize::MAX, |expected| {
+            diff(&normalize(expected), sent).len()
+        })
     }
 
     /// End the session: in `Check` mode fail when a request differed; in
@@ -276,20 +239,21 @@ impl RequestSnapshots {
     /// every request equalled its recording.
     pub(super) fn finish(&self) -> Result<(), CassetteError> {
         match &self.state {
-            SnapshotState::Check { differences, .. } if !differences.is_empty() => {
+            SnapshotState::Check(differences) if !differences.is_empty() => {
                 Err(CassetteError::SnapshotMismatch {
                     path: self.cassette_path.clone(),
                     snapshot: self.snapshot_path.clone(),
                     differences: differences.clone(),
                 })
             }
-            SnapshotState::Check { .. } => Ok(()),
-            SnapshotState::Write { recorded, sent } => self.write(recorded, sent),
+            SnapshotState::Check(_) => Ok(()),
+            SnapshotState::Write(sent) => self.write(sent),
         }
     }
 
-    fn write(&self, recorded: &[Value], sent: &[Option<Value>]) -> Result<(), CassetteError> {
-        let interactions: Vec<InteractionChanges> = recorded
+    fn write(&self, sent: &[Option<Value>]) -> Result<(), CassetteError> {
+        let interactions: Vec<InteractionChanges> = self
+            .expected
             .iter()
             .zip(sent)
             .enumerate()
@@ -314,6 +278,16 @@ impl RequestSnapshots {
         text.push('\n');
         write_atomically(&self.snapshot_path, text.as_bytes()).map_err(failed)
     }
+}
+
+pub(super) fn difference(
+    expected: &[Value],
+    index: usize,
+    sent: &Value,
+    normalize: impl Fn(&Value) -> Value,
+) -> Option<String> {
+    let lines = describe(&normalize(expected.get(index)?), sent);
+    (!lines.is_empty()).then(|| format!("interaction {index}:\n{}", lines.join("\n")))
 }
 
 /// Write `contents` to a temporary file beside `path`, sync it, then rename

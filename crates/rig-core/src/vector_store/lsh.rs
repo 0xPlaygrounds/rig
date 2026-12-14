@@ -11,6 +11,8 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+use indexmap::IndexMap;
+
 /// The hyperplanes' seed. A fixed seed makes an index, and so its candidates,
 /// the same on every run.
 const SEED: u64 = 0x5eed_fade_cafe_beef;
@@ -129,20 +131,12 @@ impl LSH {
     }
 }
 
-/// An interned document ID inside [`LSHIndex`], optionally carrying its
-/// caller-owned slot index for direct O(1) lookup.
-#[derive(Clone, Debug)]
-struct Interned {
-    id: String,
-    external: u32,
-}
-
 /// Document IDs by bucket, one table of buckets per [`LSH`] table.
 #[derive(Clone, Debug, Default)]
 pub struct LSHIndex {
     lsh: LSH,
-    interned: Vec<Interned>,
-    by_id: HashMap<String, u32>,
+    // Bucket slots are insertion indices. Removing a vector never shifts them.
+    interned: IndexMap<String, u32>,
     tables: Vec<HashMap<u64, Vec<u32>, BuildHasherDefault<BucketHasher>>>,
 }
 
@@ -159,26 +153,19 @@ impl LSHIndex {
         };
         Self {
             lsh: LSH::new(dim, num_tables, num_hyperplanes),
-            interned: Vec::new(),
-            by_id: HashMap::new(),
+            interned: IndexMap::new(),
             tables: vec![HashMap::default(); num_tables],
         }
     }
 
     fn intern(&mut self, id: &str, external: u32) -> u32 {
-        if let Some(&slot) = self.by_id.get(id) {
-            if let Some(entry) = self.interned.get_mut(slot as usize) {
-                entry.external = external;
-            }
-            return slot;
-        }
-        let slot = u32::try_from(self.interned.len()).unwrap_or(u32::MAX);
-        self.interned.push(Interned {
-            id: id.to_owned(),
-            external,
-        });
-        self.by_id.insert(id.to_owned(), slot);
-        slot
+        let slot = if let Some((slot, _, stored)) = self.interned.get_full_mut(id) {
+            *stored = external;
+            slot
+        } else {
+            self.interned.insert_full(id.to_owned(), external).0
+        };
+        u32::try_from(slot).unwrap_or(u32::MAX)
     }
 
     /// Adds `id` to the bucket `embedding` falls in, in every table.
@@ -203,9 +190,10 @@ impl LSHIndex {
     /// Removes `id` from the buckets `embedding` falls in, undoing
     /// [`Self::insert`] of the same pair.
     pub fn remove(&mut self, id: &str, embedding: &[f64]) {
-        let Some(&slot) = self.by_id.get(id) else {
+        let Some(slot) = self.interned.get_index_of(id) else {
             return;
         };
+        let slot = u32::try_from(slot).unwrap_or(u32::MAX);
         let lsh = &self.lsh;
         let tables = &mut self.tables;
         with_f32(embedding, lsh.dim, |v| {
@@ -225,7 +213,7 @@ impl LSHIndex {
 
     /// Visits every deduplicated interned slot sharing a bucket with
     /// `embedding`, using a dense bitset instead of a string hash set.
-    fn visit_unique<'a>(&'a self, embedding: &[f64], mut visit: impl FnMut(&'a Interned)) {
+    fn visit_unique<'a>(&'a self, embedding: &[f64], mut visit: impl FnMut(&'a str, u32)) {
         const INLINE_WORDS: usize = 128;
         let words = self.interned.len().div_ceil(64);
         let mut inline_seen = [0u64; INLINE_WORDS];
@@ -248,8 +236,8 @@ impl LSHIndex {
                             && (*mask & bit) == 0
                         {
                             *mask |= bit;
-                            if let Some(entry) = self.interned.get(idx) {
-                                visit(entry);
+                            if let Some((id, &external)) = self.interned.get_index(idx) {
+                                visit(id, external);
                             }
                         }
                     }
@@ -262,21 +250,20 @@ impl LSHIndex {
     /// unspecified order.
     pub fn query(&self, embedding: &[f64]) -> Vec<&str> {
         let mut candidates = Vec::new();
-        self.visit_unique(embedding, |entry| candidates.push(entry.id.as_str()));
+        self.visit_unique(embedding, |id, _| candidates.push(id));
         candidates
     }
 
     /// Visits the caller-owned external slot of each unique candidate sharing
     /// a bucket with `embedding`.
     pub(crate) fn visit_external_slots(&self, embedding: &[f64], mut visit: impl FnMut(usize)) {
-        self.visit_unique(embedding, |entry| visit(entry.external as usize));
+        self.visit_unique(embedding, |_, slot| visit(slot as usize));
     }
 
     /// Removes every ID.
     pub fn clear(&mut self) {
         self.tables.iter_mut().for_each(HashMap::clear);
         self.interned.clear();
-        self.by_id.clear();
     }
 }
 

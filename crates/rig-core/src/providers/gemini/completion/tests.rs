@@ -1,4 +1,5 @@
 use crate::message;
+use crate::providers::gemini::GeminiConfig;
 
 use super::*;
 use serde_json::json;
@@ -568,7 +569,7 @@ fn wire_request(prompt: &str) -> CompletionRequest {
 }
 
 fn wire(model: &str) -> GenerateContent {
-    crate::providers::gemini::GeminiConfig::new("test-key").completion(model)
+    GenerateContent::new(GeminiConfig::new("test-key"), model)
 }
 
 /// Fold one `generateContent` reply body through the bound wire, the way a
@@ -1028,10 +1029,7 @@ fn a_rig_issued_call_id_is_spelled_as_a_request_local_alias() {
 fn a_request_model_override_decides_call_id_normalization() {
     use crate::completion::ReplayTarget;
 
-    let wire = GenerateContent::new(
-        crate::providers::gemini::GeminiConfig::new("k"),
-        "gemini-2.5-flash",
-    );
+    let wire = GenerateContent::new(GeminiConfig::new("k"), "gemini-2.5-flash");
     assert_eq!(
         wire.normalize_tool_call_id("a.b", "gemini-2.5-flash", None),
         "a.b"

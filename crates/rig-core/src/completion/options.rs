@@ -204,35 +204,22 @@ impl GenerationOptions {
     /// field keeps `self`'s value. An agent's options overlaid with a run's
     /// give the run's where it sets one.
     pub fn overlay(self, over: &GenerationOptions) -> GenerationOptions {
-        let GenerationOptions {
-            reasoning,
-            cache,
-            cache_mode,
-            service_tier,
-            verbosity,
-            parallel_tool_calls,
-            top_p,
-            seed,
-            stop,
-            cache_key,
-            on_unsupported,
-        } = over;
         GenerationOptions {
-            reasoning: reasoning.or(self.reasoning),
-            cache: cache.or(self.cache),
-            cache_mode: cache_mode.or(self.cache_mode),
-            service_tier: service_tier.or(self.service_tier),
-            verbosity: verbosity.or(self.verbosity),
-            parallel_tool_calls: parallel_tool_calls.or(self.parallel_tool_calls),
-            top_p: top_p.or(self.top_p),
-            seed: seed.or(self.seed),
-            stop: if stop.is_empty() {
+            reasoning: over.reasoning.or(self.reasoning),
+            cache: over.cache.or(self.cache),
+            cache_mode: over.cache_mode.or(self.cache_mode),
+            service_tier: over.service_tier.or(self.service_tier),
+            verbosity: over.verbosity.or(self.verbosity),
+            parallel_tool_calls: over.parallel_tool_calls.or(self.parallel_tool_calls),
+            top_p: over.top_p.or(self.top_p),
+            seed: over.seed.or(self.seed),
+            stop: if over.stop.is_empty() {
                 self.stop
             } else {
-                stop.clone()
+                over.stop.clone()
             },
-            cache_key: cache_key.clone().or(self.cache_key),
-            on_unsupported: on_unsupported.or(self.on_unsupported),
+            cache_key: over.cache_key.clone().or(self.cache_key),
+            on_unsupported: over.on_unsupported.or(self.on_unsupported),
         }
     }
 }

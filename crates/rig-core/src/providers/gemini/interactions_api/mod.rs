@@ -17,7 +17,7 @@ use url::form_urlencoded;
 use crate::completion::{CompletionRequest, Media, Replay, ReplayTarget};
 use crate::error::EncodeError;
 use crate::message::{
-    AssistantContent, DocumentData, DocumentMediaType, DocumentSourceKind as Source, Message,
+    AssistantContent, Attachment, DocumentData, DocumentSourceKind as Source, MediaLink, Message,
     MimeType, ToolChoice as Choice, ToolResultContent, UserContent,
 };
 use crate::providers::internal::wire_ids::WireIds;
@@ -219,7 +219,15 @@ impl ReplayTarget for Interactions {
     }
 
     fn encodes(&self, _model: &str, media: Media<'_>) -> bool {
-        encodes(media)
+        // Interactions requires a type even for YouTube and PDF even by URL.
+        match media {
+            Media::Video(video) if video.media_type.is_none() => false,
+            Media::Document(document) => matches!(
+                document.attachment(false),
+                Some(Attachment::Text(_) | Attachment::Link(_))
+            ),
+            _ => super::completion::encodes(media, true),
+        }
     }
 
     /// A request naming `previous_interaction_id` continues an interaction
@@ -257,25 +265,6 @@ impl ReplayTarget for Interactions {
         item.get("id")
             .map(|id| Map::from_iter([("id".to_owned(), id.clone())]))
             .unwrap_or_default()
-    }
-}
-
-/// Whether this API takes `media`: data or a URL with a media type, an
-/// image of a type Gemini reads, a PDF, and a text document, which is sent
-/// as text. A file id is never taken.
-fn encodes(media: Media<'_>) -> bool {
-    let carried = |source: &Source| matches!(source, Source::Url(_) | Source::Base64(_));
-    match media {
-        Media::Image(image, place) => {
-            super::completion::reads_image(image.media_type.as_ref(), place) && carried(&image.data)
-        }
-        Media::Audio(audio) => audio.media_type.is_some() && carried(&audio.data),
-        Media::Video(video) => video.media_type.is_some() && carried(&video.data),
-        Media::Document(document) => match (&document.media_type, &document.data) {
-            (_, DocumentData::Text(_)) => true,
-            (Some(DocumentMediaType::PDF), DocumentData::File(data)) => carried(data),
-            _ => false,
-        },
     }
 }
 
@@ -620,7 +609,7 @@ fn result_content(content: &ToolResultContent) -> Result<Value, EncodeError> {
     Ok(match content {
         ToolResultContent::Text(text) => json!({ "type": "text", "text": text.text }),
         ToolResultContent::Json { value } => json!({ "type": "text", "text": value.to_string() }),
-        ToolResultContent::Image(image) => media("image", image.media_type.clone(), &image.data)?,
+        ToolResultContent::Image(image) => media("image", image.media_type.as_ref(), &image.data)?,
     })
 }
 
@@ -629,12 +618,12 @@ fn result_content(content: &ToolResultContent) -> Result<Value, EncodeError> {
 fn user_content(part: &UserContent) -> Result<Value, EncodeError> {
     match part {
         UserContent::Text(text) => Ok(json!({ "type": "text", "text": text.text })),
-        UserContent::Image(image) => media("image", image.media_type.clone(), &image.data),
-        UserContent::Audio(audio) => media("audio", audio.media_type.clone(), &audio.data),
-        UserContent::Video(video) => media("video", video.media_type.clone(), &video.data),
+        UserContent::Image(image) => media("image", image.media_type.as_ref(), &image.data),
+        UserContent::Audio(audio) => media("audio", audio.media_type.as_ref(), &audio.data),
+        UserContent::Video(video) => media("video", video.media_type.as_ref(), &video.data),
         UserContent::Document(document) => match &document.data {
             DocumentData::Text(text) => Ok(json!({ "type": "text", "text": text })),
-            DocumentData::File(data) => media("document", document.media_type.clone(), data),
+            DocumentData::File(data) => media("document", document.media_type.as_ref(), data),
         },
         UserContent::ToolResult(_) => {
             Err(EncodeError::request("a tool result is a step of its own"))
@@ -643,10 +632,10 @@ fn user_content(part: &UserContent) -> Result<Value, EncodeError> {
 }
 
 /// A media content item of `kind`: a URL as its `uri`, and base64 data as its
-/// `data`. [`encodes`] refuses every other form, so the adapter passes none.
-fn media<M: MimeType>(
+/// `data`. Both forms require a media type.
+fn media(
     kind: &str,
-    media_type: Option<M>,
+    media_type: Option<&impl MimeType>,
     source: &Source,
 ) -> Result<Value, EncodeError> {
     let unsendable = || {
@@ -654,12 +643,15 @@ fn media<M: MimeType>(
             "Gemini Interactions cannot receive this {kind} in its form"
         ))
     };
-    let mime_type = media_type.ok_or_else(unsendable)?.to_mime_type().to_owned();
-    let key = match super::completion::carried(source)? {
-        (true, uri) => ("uri", uri),
-        (false, data) => ("data", data),
+    let mime_type = media_type.ok_or_else(unsendable)?.to_mime_type();
+    let (key, data) = match source
+        .link(media_type)
+        .ok_or_else(super::completion::unsendable)?
+    {
+        MediaLink::Url(uri) => ("uri", uri),
+        MediaLink::Inline(data, _) => ("data", data),
     };
-    Ok(json!({ "type": kind, key.0: key.1, "mime_type": mime_type }))
+    Ok(json!({ "type": kind, key: data, "mime_type": mime_type }))
 }
 
 /// An assistant block as its step: the provider's step while the block is
@@ -692,7 +684,7 @@ fn assistant_step(
             "arguments": call.function.arguments,
         }),
         AssistantContent::Image(image) => {
-            output(media("image", image.media_type.clone(), &image.data)?)
+            output(media("image", image.media_type.as_ref(), &image.data)?)
         }
         AssistantContent::Opaque(opaque) => return Ok(Some(opaque.item.clone())),
     };

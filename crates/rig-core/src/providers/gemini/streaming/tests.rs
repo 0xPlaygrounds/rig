@@ -1,6 +1,7 @@
 use super::*;
 use crate::completion::FinishReason;
 use crate::message::AssistantContent;
+use crate::providers::gemini::{GeminiConfig, completion::GenerateContent};
 use serde_json::json;
 
 /// The request every stream test below sends. The decoder is what they
@@ -16,10 +17,7 @@ fn streaming_request() -> crate::completion::CompletionRequest {
 fn streamed(
     model: &str,
     frames: &[&str],
-) -> crate::driver::Model<
-    crate::providers::gemini::completion::GenerateContent,
-    crate::test_utils::MockStreamingClient,
-> {
+) -> crate::driver::Model<GenerateContent, crate::test_utils::MockStreamingClient> {
     let sse_bytes = bytes::Bytes::from(
         frames
             .iter()
@@ -27,7 +25,7 @@ fn streamed(
             .collect::<String>(),
     );
     crate::driver::Model::new(
-        crate::providers::gemini::GeminiConfig::new("test-key").completion(model),
+        GenerateContent::new(GeminiConfig::new("test-key"), model),
         crate::test_utils::MockStreamingClient { sse_bytes },
     )
 }
@@ -36,8 +34,7 @@ fn streamed(
 fn decoded(
     reply: serde_json::Value,
 ) -> Result<crate::completion::CompletionResponse, ProviderError> {
-    let wire =
-        crate::providers::gemini::GeminiConfig::new("test-key").completion("gemini-2.5-flash");
+    let wire = GenerateContent::new(GeminiConfig::new("test-key"), "gemini-2.5-flash");
     crate::test_utils::history::decode(
         &wire,
         crate::wire::Mode::Unary,
@@ -61,8 +58,7 @@ fn test_deserialize_stream_response_with_usage_only_chunk() {
     let finish = json!({
         "candidates": [{ "content": { "parts": [{ "text": "ok" }], "role": "model" }, "finishReason": "STOP" }]
     });
-    let wire =
-        crate::providers::gemini::GeminiConfig::new("test-key").completion("gemini-2.5-flash");
+    let wire = GenerateContent::new(GeminiConfig::new("test-key"), "gemini-2.5-flash");
     let response = crate::test_utils::history::decode(
         &wire,
         crate::wire::Mode::Streaming,
@@ -376,8 +372,7 @@ async fn in_band_opaque_or_invalid_codes_do_not_invent_http_status() {
 #[test]
 fn a_signature_only_part_joins_the_text_before_it() {
     use crate::wire::{Operation, Wire};
-    let wire =
-        crate::providers::gemini::GeminiConfig::new("k").completion("gemini-3-flash-preview");
+    let wire = GenerateContent::new(GeminiConfig::new("k"), "gemini-3-flash-preview");
     let chunk = |parts: serde_json::Value, finish: Option<&str>| {
         let mut candidate = json!({"content": {"role": "model", "parts": parts}});
         if let Some(finish) = finish {
@@ -416,7 +411,7 @@ fn a_signature_only_part_joins_the_text_before_it() {
 /// The request body the REST wire sends `model` to continue `response`.
 fn replayed(model: &str, response: &crate::completion::CompletionResponse) -> serde_json::Value {
     use crate::wire::{Operation, Wire};
-    let wire = crate::providers::gemini::GeminiConfig::new("k").completion(model);
+    let wire = GenerateContent::new(GeminiConfig::new("k"), model);
     let mut history = vec![
         crate::message::Message::user("q"),
         response.message().expect("a turn"),
@@ -462,8 +457,7 @@ fn replayed(model: &str, response: &crate::completion::CompletionResponse) -> se
 /// call before it, or the text after it when it comes first.
 #[test]
 fn a_signature_only_part_signs_the_block_beside_it() {
-    let wire =
-        crate::providers::gemini::GeminiConfig::new("k").completion("gemini-3-flash-preview");
+    let wire = GenerateContent::new(GeminiConfig::new("k"), "gemini-3-flash-preview");
     let chunk = |parts: serde_json::Value, finish: Option<&str>| {
         let mut candidate = json!({"content": {"role": "model", "parts": parts}});
         if let Some(finish) = finish {
@@ -587,8 +581,7 @@ async fn a_reply_cut_short_relays_the_usage_its_chunks_reported() {
 /// real usage reported by an earlier chunk.
 #[test]
 fn null_usage_metadata_does_not_clobber_earlier_usage() {
-    let wire =
-        crate::providers::gemini::GeminiConfig::new("test-key").completion("gemini-2.5-flash");
+    let wire = GenerateContent::new(GeminiConfig::new("test-key"), "gemini-2.5-flash");
     let first = json!({
         "candidates": [{
             "content": { "parts": [{ "text": "ok" }], "role": "model" },

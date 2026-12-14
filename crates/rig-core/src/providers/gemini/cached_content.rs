@@ -441,13 +441,6 @@ pub fn with_cached_content(
     ))
 }
 
-impl super::GeminiConfig {
-    /// Build a wire for Gemini's explicit context cache (`cachedContents`).
-    pub(crate) fn cached_contents(&self) -> CachedContents {
-        CachedContents::new(self.clone())
-    }
-}
-
 impl Wire for CachedContents {
     type Op = ContextCache;
     type Payload = crate::wire::Encoded;

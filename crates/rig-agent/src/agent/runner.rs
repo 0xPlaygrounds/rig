@@ -316,7 +316,8 @@ impl<O> AgentRunner<O> {
     /// for those fields, and a shortcut called after it sets its one field
     /// on top.
     pub fn options(mut self, options: rig_core::completion::GenerationOptions) -> Self {
-        self.config.spec_mut().options = self.config.spec.options.clone().overlay(&options);
+        let spec = self.config.spec_mut();
+        spec.options = std::mem::take(&mut spec.options).overlay(&options);
         self
     }
 
@@ -462,27 +463,17 @@ impl<O> AgentRunner<O> {
 
     /// This runner recovering `output` instead, and the output it replaced.
     pub(crate) fn replace_output<P>(self, output: P) -> (AgentRunner<P>, O) {
-        let Self {
-            config,
-            origin,
-            chat_history,
-            tool_server_handle,
-            tool_context,
-            concurrency,
-            ordered,
-            output: replaced,
-        } = self;
         let runner = AgentRunner {
-            config,
-            origin,
-            chat_history,
-            tool_server_handle,
-            tool_context,
-            concurrency,
-            ordered,
+            config: self.config,
+            origin: self.origin,
+            chat_history: self.chat_history,
+            tool_server_handle: self.tool_server_handle,
+            tool_context: self.tool_context,
+            concurrency: self.concurrency,
+            ordered: self.ordered,
             output,
         };
-        (runner, replaced)
+        (runner, self.output)
     }
 
     pub(crate) fn agent_name_or_default(&self) -> &str {

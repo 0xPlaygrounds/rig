@@ -33,16 +33,16 @@ use serde_json::{Value, json, value::RawValue};
 use super::GeminiConfig;
 use crate::error::{EncodeError, ProviderError};
 use crate::http_client::{NoBody, Request};
-#[cfg(test)]
-use crate::live::encode;
 use crate::live::{
     AudioFormat, CallClosed, CommandId, CommandIds, CutSupport, ErrorClass, HistoryItem,
     InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveInput, LiveLane,
     LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool, OptObj,
-    OptStr, RawFrame, Replies, ReplyEndReason, ReplyStatus, SetupError, Stop, Voice, VoiceId,
-    closed, decode, encode_audio_frame, merged, parse_object, send, send_mic_frame, send_typed,
-    text, validate_extra_object, validate_tool_object_schema,
+    OptStr, RawFrame, Replies, ReplyStatus, SetupError, Stop, Voice, VoiceId, closed, decode,
+    encode_audio_frame, merged, parse_object, send, send_mic_frame, text, validate_extra_object,
+    validate_tool_object_schema,
 };
+#[cfg(test)]
+use crate::live::{ReplyEndReason, encode};
 use crate::session::{Input, Machine, Tx};
 
 /// Gemini Live–specific events emitted inside [`LiveEvent::Native`].
@@ -319,26 +319,6 @@ impl GeminiLive {
     #[must_use]
     pub fn held(&self) -> u64 {
         self.replies.held()
-    }
-
-    /// End the reply in progress, if one is, and with it the wait of its
-    /// calls. It ends as cut when the provider `interrupted` it.
-    fn end(
-        &mut self,
-        interrupted: bool,
-        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
-    ) -> Result<(), crate::ProviderError> {
-        let (status, why) = match interrupted {
-            true => (ReplyStatus::Cut, ReplyEndReason::Cut),
-            false => (ReplyStatus::Completed, ReplyEndReason::Provider),
-        };
-        if let Some(reply) = self.replies.open()
-            && let Some(ended) = self.replies.end(reply, status, why)
-        {
-            self.replies.retire(reply, CallClosed::ReplyEnded, out)?;
-            out.emit(ended)?;
-        }
-        Ok(())
     }
 
     fn validate_all(&self) -> Result<(), SetupError> {
@@ -624,31 +604,24 @@ fn is_setup_refusal_close(close: Option<&crate::link::Close>) -> bool {
     matches!(close.map(|c| c.code), Some(1003 | 1007 | 1008))
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct GeminiFrame<'a> {
-    #[serde(default)]
     setup_complete: Option<IgnoredAny>,
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     tool_call: OptObj<GeminiToolCall<'a>>,
-    #[serde(default, borrow)]
     tool_call_cancellation: OptObj<GeminiToolCancel<'a>>,
-    #[serde(default, borrow)]
     server_content: OptObj<GeminiServerContent<'a>>,
-    #[serde(default, borrow)]
     session_resumption_update: OptObj<GeminiResumptionUpdate<'a>>,
-    #[serde(default, borrow)]
     go_away: OptObj<GeminiGoAway<'a>>,
-    #[serde(default, borrow)]
     error: OptObj<GeminiError<'a>>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct GeminiResumptionUpdate<'a> {
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     new_handle: OptStr<'a>,
-    #[serde(default)]
     resumable: Option<bool>,
 }
 
@@ -659,13 +632,12 @@ struct GeminiGoAway<'a> {
     time_left: OptStr<'a>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct GeminiError<'a> {
-    #[serde(default)]
     code: Option<i64>,
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     status: OptStr<'a>,
-    #[serde(default, borrow)]
     message: OptStr<'a>,
 }
 
@@ -676,13 +648,12 @@ struct GeminiToolCall<'a> {
     function_calls: InlineList<GeminiFunctionCall<'a>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct GeminiFunctionCall<'a> {
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     id: OptStr<'a>,
-    #[serde(default, borrow)]
     name: OptStr<'a>,
-    #[serde(default, borrow)]
     args: Option<&'a RawValue>,
 }
 
@@ -692,20 +663,15 @@ struct GeminiToolCancel<'a> {
     ids: InlineList<OptStr<'a>>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct GeminiServerContent<'a> {
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     input_transcription: OptObj<GeminiTranscription<'a>>,
-    #[serde(default, borrow)]
     output_transcription: OptObj<GeminiTranscription<'a>>,
-    #[serde(default, borrow)]
     model_turn: OptObj<GeminiModelTurn<'a>>,
-    #[serde(default)]
     interrupted: OptBool,
-    #[serde(default)]
     generation_complete: OptBool,
-    #[serde(default)]
     turn_complete: OptBool,
 }
 
@@ -735,16 +701,15 @@ struct GeminiInlineData<'a> {
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ClientContentFrame<'a> {
-    client_content: ClientContent<'a>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ClientContent<'a> {
-    turns: [ClientTurn<'a>; 1],
-    turn_complete: bool,
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+enum ClientFrame<'a> {
+    ClientContent {
+        turns: [ClientTurn<'a>; 1],
+        turn_complete: bool,
+    },
+    ToolResponse {
+        function_responses: [FunctionResponse<'a>; 1],
+    },
 }
 
 #[derive(Serialize)]
@@ -756,18 +721,6 @@ struct ClientTurn<'a> {
 #[derive(Serialize)]
 struct ClientTextPart<'a> {
     text: &'a str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ToolResponseFrame<'a> {
-    tool_response: ToolResponseBody<'a>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ToolResponseBody<'a> {
-    function_responses: [FunctionResponse<'a>; 1],
 }
 
 #[derive(Serialize)]
@@ -1148,32 +1101,30 @@ impl GeminiLive {
             // Filter out malformed entries (missing id or name) and deduplicate
             // against both previously known calls and earlier entries in this
             // batch before opening a reply or mutating `Replies`.
-            let mut candidates: Vec<(&str, &str, String)> = Vec::new();
+            let capacity = self.replies.remaining_call_capacity();
+            let mut candidates = Vec::new();
             for call in tool_call.function_calls.as_slice() {
                 let (id, name) = (call.id.as_str(), call.name.as_str());
-                if id.is_empty() || name.is_empty() {
+                if id.is_empty()
+                    || name.is_empty()
+                    || self.replies.made(id)
+                    || candidates.iter().any(|(seen, _, _)| *seen == id)
+                {
                     continue;
                 }
-                if self.replies.made(id) || candidates.iter().any(|(seen, _, _)| *seen == id) {
-                    continue;
-                }
-                let arguments = call
-                    .args
-                    .map(|raw| raw.get().to_owned())
-                    .unwrap_or_default();
-                candidates.push((id, name, arguments));
-            }
-            if !candidates.is_empty() {
-                if candidates.len() > self.replies.remaining_call_capacity() {
+                if candidates.len() == capacity {
                     return Err(ProviderError::Response(
                         "too many tool calls in one reply".to_owned(),
                     ));
                 }
+                candidates.push((id, name, call.args.map_or("", RawValue::get)));
+            }
+            if !candidates.is_empty() {
                 let reply = self.replies.current(out)?;
                 let mut admitted: Vec<LiveEvent<GeminiLiveEvent>> =
                     Vec::with_capacity(candidates.len());
                 for (id, name, arguments) in candidates {
-                    if let Some(ev) = self.replies.call(reply, (id, name), arguments)? {
+                    if let Some(ev) = self.replies.call(reply, (id, name), arguments.to_owned())? {
                         admitted.push(ev);
                     }
                 }
@@ -1259,10 +1210,16 @@ impl GeminiLive {
         // The provider heard the person over its reply and stopped it.
         if content.interrupted.0 {
             out.emit(LiveEvent::PersonStarted { item: None })?;
-            self.end(true, out)?;
         }
-        if content.turn_complete.0 {
-            self.end(false, out)?;
+        if (content.interrupted.0 || content.turn_complete.0)
+            && let Some(reply) = self.replies.open()
+        {
+            let status = if content.interrupted.0 {
+                ReplyStatus::Cut
+            } else {
+                ReplyStatus::Completed
+            };
+            self.replies.provider_end(reply, status, true, out)?;
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -1292,16 +1249,14 @@ impl GeminiLive {
                 )?;
             }
             LiveInput::Control(_, LiveControl::Text(said)) => {
-                send_typed(
+                send(
                     out,
-                    &ClientContentFrame {
-                        client_content: ClientContent {
-                            turns: [ClientTurn {
-                                role: "user",
-                                parts: [ClientTextPart { text: &said }],
-                            }],
-                            turn_complete: true,
-                        },
+                    ClientFrame::ClientContent {
+                        turns: [ClientTurn {
+                            role: "user",
+                            parts: [ClientTextPart { text: &said }],
+                        }],
+                        turn_complete: true,
                     },
                 )?;
             }
@@ -1326,16 +1281,14 @@ impl GeminiLive {
                 } else {
                     ToolOutput::Text { output: &output }
                 };
-                send_typed(
+                send(
                     out,
-                    &ToolResponseFrame {
-                        tool_response: ToolResponseBody {
-                            function_responses: [FunctionResponse {
-                                id: &call,
-                                name,
-                                response,
-                            }],
-                        },
+                    ClientFrame::ToolResponse {
+                        function_responses: [FunctionResponse {
+                            id: &call,
+                            name,
+                            response,
+                        }],
                     },
                 )?;
                 self.replies.queued(&call, out)?;

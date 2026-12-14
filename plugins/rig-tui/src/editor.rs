@@ -494,23 +494,11 @@ impl Editor {
         self.up_from(history, true);
     }
 
-    /// Ctrl+P: as [`up`](Self::up), but from anywhere on the first line
-    /// straight to the history.
-    pub(crate) fn line_up(&mut self, history: &[String]) {
-        self.up_from(history, false);
-    }
-
-    /// Up, going first to the start of the first line if `to_start`. A
-    /// question's answer is not a prompt, so Up stays in it.
-    fn up_from(&mut self, history: &[String], to_start: bool) {
-        let history = if self.answering().is_some() {
-            &[]
-        } else {
-            history
-        };
+    /// Up goes to the start of the first line first. Ctrl+P skips that stop.
+    pub(crate) fn up_from(&mut self, history: &[String], to_start: bool) {
         let start = self.line_start();
         if self.walking() || (start == 0 && (self.cursor == 0 || !to_start)) {
-            self.history_back(history);
+            self.browse(history, true);
             return;
         }
         if start == 0 {
@@ -531,7 +519,7 @@ impl Editor {
     /// line.
     pub fn down(&mut self, history: &[String]) {
         if self.walking() {
-            self.history_forward(history);
+            self.browse(history, false);
             return;
         }
         let end = self.line_end();
@@ -543,41 +531,32 @@ impl Editor {
         self.move_to_column(end + 1, column);
     }
 
-    fn history_back(&mut self, history: &[String]) {
+    /// Step through history, moving the draft with us until we pass the newest entry.
+    fn browse(&mut self, history: &[String], back: bool) {
         if !self.recalled() {
             self.stop_browsing();
         }
-        let (index, draft) = match &self.mode {
-            Mode::Browsing(index, entry, draft) => match place(*index, entry, history) {
-                0 => return,
-                index => (index - 1, draft.clone()),
-            },
+        let (at, draft) = match &mut self.mode {
             Mode::Answering { .. } => return,
-            Mode::Composing if history.is_empty() => return,
-            Mode::Composing => (history.len() - 1, self.text.clone()),
+            Mode::Browsing(index, entry, draft) => (place(*index, entry, history), draft),
+            Mode::Composing => (history.len(), &mut self.text),
         };
-        self.browse(history, index, draft);
-    }
-
-    fn history_forward(&mut self, history: &[String]) {
-        let Mode::Browsing(index, entry, draft) = &mut self.mode else {
-            return;
+        let index = if back {
+            let Some(previous) = at.checked_sub(1) else {
+                return;
+            };
+            previous
+        } else {
+            at + 1
         };
-        let next = place(*index, entry, history) + 1;
         let draft = std::mem::take(draft);
-        if next < history.len() {
-            self.browse(history, next, draft);
+        if let Some(entry) = history.get(index) {
+            self.mode = Mode::Browsing(index, entry.clone(), draft);
+            self.show(entry.clone());
         } else {
             self.mode = Mode::Composing;
             self.show(draft);
         }
-    }
-
-    /// Shows the history entry at `index`.
-    fn browse(&mut self, history: &[String], index: usize, draft: String) {
-        let text = history.get(index).cloned().unwrap_or_default();
-        self.mode = Mode::Browsing(index, text.clone(), draft);
-        self.show(text);
     }
 
     /// The rows it fits its text in, `width` columns wide with its border:

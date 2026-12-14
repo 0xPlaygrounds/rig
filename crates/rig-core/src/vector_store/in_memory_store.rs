@@ -132,6 +132,28 @@ impl<D: Serialize> InMemoryVectorStore<D> {
         }
     }
 
+    fn visit_candidates<'a, E>(
+        &'a self,
+        prompt: &[f64],
+        mut visit: impl FnMut(&'a String, &'a Stored<D>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if let Some(lsh) = &self.lsh {
+            let mut result = Ok(());
+            lsh.visit_external_slots(prompt, |slot| {
+                if result.is_ok()
+                    && let Some((id, stored)) = self.embeddings.get_index(slot)
+                {
+                    result = visit(id, stored);
+                }
+            });
+            result
+        } else {
+            self.embeddings
+                .iter()
+                .try_for_each(|(id, stored)| visit(id, stored))
+        }
+    }
+
     /// Implement vector search on [InMemoryVectorStore].
     /// Selects documents by descending score, then ascending ID.
     ///
@@ -153,42 +175,18 @@ impl<D: Serialize> InMemoryVectorStore<D> {
         let prompt_magnitude = magnitude(prompt);
         let mut scorer = BatchScorer::new(prompt, prompt_magnitude, limit, threshold);
 
-        match &self.lsh {
-            Some(lsh) => {
-                if filter.is_none() {
-                    lsh.visit_external_slots(prompt, |slot| {
-                        if let Some((id, stored)) = self.embeddings.get_index(slot) {
-                            scorer.push_unfiltered(id, stored);
-                        }
-                    });
-                } else {
-                    let mut filter_err = None;
-                    lsh.visit_external_slots(prompt, |slot| {
-                        if filter_err.is_some() {
-                            return;
-                        }
-                        if let Some((id, stored)) = self.embeddings.get_index(slot)
-                            && let Err(err) = scorer.push(id, stored, filter)
-                        {
-                            filter_err = Some(err);
-                        }
-                    });
-                    if let Some(err) = filter_err {
-                        return Err(err);
-                    }
+        if let Some(filter) = filter {
+            self.visit_candidates(prompt, |id, stored| {
+                if filter.satisfies(&serde_json::to_value(&stored.doc)?) {
+                    scorer.push(id, stored);
                 }
-            }
-            None => {
-                if filter.is_none() {
-                    for (id, stored) in &self.embeddings {
-                        scorer.push_unfiltered(id, stored);
-                    }
-                } else {
-                    for (id, stored) in &self.embeddings {
-                        scorer.push(id, stored, filter)?;
-                    }
-                }
-            }
+                Ok::<_, serde_json::Error>(())
+            })?;
+        } else {
+            let Ok(()) = self.visit_candidates(prompt, |id, stored| {
+                scorer.push(id, stored);
+                Ok::<_, std::convert::Infallible>(())
+            });
         }
 
         let docs = scorer.finish();
@@ -383,23 +381,8 @@ impl<'p, 'a, D: Serialize> BatchScorer<'p, 'a, D> {
         }
     }
 
-    fn push(
-        &mut self,
-        id: &'a String,
-        stored: &'a Stored<D>,
-        filter: Option<&Filter<serde_json::Value>>,
-    ) -> Result<(), VectorStoreError> {
-        if let Some(filter) = filter
-            && !filter.satisfies(&serde_json::to_value(&stored.doc)?)
-        {
-            return Ok(());
-        }
-        self.push_unfiltered(id, stored);
-        Ok(())
-    }
-
     #[inline]
-    fn push_unfiltered(&mut self, id: &'a String, stored: &'a Stored<D>) {
+    fn push(&mut self, id: &'a String, stored: &'a Stored<D>) {
         if let ([emb], [mag]) = (stored.embeddings.as_slice(), stored.magnitudes.as_slice())
             && emb.vec.len() == self.prompt.len()
         {

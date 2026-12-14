@@ -25,7 +25,6 @@ path = "src/lib.rs"
 doctest = true
 
 [dependencies]
-async-stream = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 epub = { workspace = true, optional = true }
@@ -80,6 +79,7 @@ uuid = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
 anyhow = { workspace = true }
+async-stream = { workspace = true }
 # Self-dependency: feature unification compiles the lib with `test-utils`
 # for every rig-core test target (unit, integration, doctest), so the
 # sequence laws panic in ALL of rig's own suites while staying log-only in

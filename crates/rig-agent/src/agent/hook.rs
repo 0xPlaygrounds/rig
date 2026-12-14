@@ -1164,6 +1164,10 @@ impl HookStack {
         self.names.clone()
     }
 
+    fn observing(&self, kind: StepEventKind) -> impl Iterator<Item = &Arc<dyn DynAgentHook>> {
+        self.hooks.iter().filter(move |hook| hook.observes(kind))
+    }
+
     /// Returns `true` when the stack contains no hooks.
     pub fn is_empty(&self) -> bool {
         self.hooks.is_empty()
@@ -1195,10 +1199,7 @@ macro_rules! stack_first_non_continue {
 impl AgentHook for HookStack {
     async fn on_run_start(&self, ctx: &HookContext, event: RunStart<'_>) -> HookAction<Message> {
         let mut rewritten: Option<Message> = None;
-        for hook in &self.hooks {
-            if !hook.observes(StepEventKind::RunStart) {
-                continue;
-            }
+        for hook in self.observing(StepEventKind::RunStart) {
             let current = RunStart {
                 prompt: rewritten.as_ref().unwrap_or(event.prompt),
                 ..event
@@ -1213,10 +1214,8 @@ impl AgentHook for HookStack {
     }
 
     async fn on_run_settled(&self, ctx: &HookContext, event: RunSettled<'_>) {
-        for hook in &self.hooks {
-            if hook.observes(StepEventKind::RunSettled) {
-                hook.run_settled(ctx, event).await;
-            }
+        for hook in self.observing(StepEventKind::RunSettled) {
+            hook.run_settled(ctx, event).await;
         }
     }
 
@@ -1285,10 +1284,7 @@ impl AgentHook for HookStack {
     async fn on_dispatch(&self, ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
         let kind = StepEventKind::for_family(event.kind.family());
         let mut patched: Option<EffectKind> = None;
-        for hook in &self.hooks {
-            if !hook.observes(kind) {
-                continue;
-            }
+        for hook in self.observing(kind) {
             let current = DispatchEvent {
                 kind: patched.as_ref().unwrap_or(event.kind),
                 ..event
@@ -1323,10 +1319,7 @@ impl AgentHook for HookStack {
     async fn on_outcome(&self, ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
         let kind = StepEventKind::for_family(event.kind.family());
         let mut replaced: Option<Result<Answered, ErrorReport>> = None;
-        for hook in &self.hooks {
-            if !hook.observes(kind) {
-                continue;
-            }
+        for hook in self.observing(kind) {
             let current = OutcomeEvent {
                 outcome: replaced.as_ref().unwrap_or(event.outcome),
                 ..event
@@ -1345,7 +1338,7 @@ impl AgentHook for HookStack {
     }
 
     fn observes(&self, kind: StepEventKind) -> bool {
-        self.hooks.iter().any(|hook| hook.observes(kind))
+        self.observing(kind).next().is_some()
     }
 }
 

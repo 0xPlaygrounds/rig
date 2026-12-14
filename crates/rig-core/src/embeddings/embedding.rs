@@ -44,7 +44,7 @@ fn last_embedding(response: EmbeddingResponse) -> Result<Embedding, ProviderErro
 }
 
 /// Text or image embeddings and normalized provider metadata.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EmbeddingResponse {
     /// The embeddings returned by the provider, one per input, in input order.
     pub embeddings: Vec<Embedding>,
@@ -76,12 +76,7 @@ impl EmbeddingResponse {
     pub fn new(embeddings: Vec<Embedding>) -> Self {
         Self {
             embeddings,
-            usage: Usage::default(),
-            provider: String::new(),
-            model: None,
-            response_id: None,
-            provider_request_id: None,
-            raw: serde_json::Value::Null,
+            ..Self::default()
         }
     }
 

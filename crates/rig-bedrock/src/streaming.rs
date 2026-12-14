@@ -296,7 +296,7 @@ impl StreamState {
         kind: &str,
         body: &Value,
     ) -> Result<(), ProviderError> {
-        if !self.open.contains_key(&index) {
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.open.entry(index) {
             if let Some(open) = Open::implicit(kind) {
                 let block = if kind == "reasoningContent" {
                     Block::Reasoning {
@@ -306,7 +306,7 @@ impl StreamState {
                     Block::Text
                 };
                 out.open(index, block, Value::Null)?;
-                self.open.insert(index, open);
+                entry.insert(open);
             } else if kind == "toolUse" {
                 self.start(out, index, &json!({ "toolUse": {} }))?;
             } else {

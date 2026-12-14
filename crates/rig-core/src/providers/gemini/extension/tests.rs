@@ -13,12 +13,12 @@ use crate::completion::{
 use crate::error::ProviderError;
 use crate::message::{ToolChoice, ToolName};
 use crate::operation::Completion;
-use crate::providers::gemini::GeminiConfig;
 use crate::providers::gemini::completion::GenerateContent;
 use crate::providers::gemini::interactions_api::{
     DEEP_RESEARCH_PREVIEW_04_2026, InteractionResume, InteractionSpeech, InteractionSpeechConfig,
     Interactions,
 };
+use crate::providers::gemini::{GeminiConfig, ImageSize};
 use crate::test_utils::provider_extensions::extra_of;
 use crate::wire::{Body, Mode, Operation, Wire};
 

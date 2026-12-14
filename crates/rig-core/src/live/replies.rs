@@ -452,14 +452,37 @@ impl Replies {
             .is_some_and(Reply::waits)
     }
 
-    /// Total audio duration emitted so far for `reply`.
-    pub(crate) fn reply_audio_duration(&self, reply: u64) -> Duration {
-        let bytes = self
-            .kept
-            .iter()
-            .find(|kept| kept.number == reply)
-            .map_or(0, Reply::bytes);
-        self.format.duration(bytes)
+    /// A provider interruption applies to the whole reply as received so far.
+    pub(crate) fn interrupt<W: LiveWire, E>(
+        &mut self,
+        reply: u64,
+        out: &mut Tx<W, LiveEvent<E>>,
+    ) -> Result<(), ProviderError> {
+        let _ = self.cut(reply, Duration::MAX);
+        self.cut_calls(reply, out)
+    }
+
+    /// Retire calls before reporting the first provider end, unless their
+    /// results are due after this reply.
+    pub(crate) fn provider_end<W: LiveWire, E>(
+        &mut self,
+        reply: u64,
+        status: ReplyStatus,
+        retire: bool,
+        out: &mut Tx<W, LiveEvent<E>>,
+    ) -> Result<(), ProviderError> {
+        let why = if status == ReplyStatus::Cut {
+            ReplyEndReason::Cut
+        } else {
+            ReplyEndReason::Provider
+        };
+        if let Some(ended) = self.end(reply, status, why) {
+            if retire {
+                self.retire(reply, CallClosed::ReplyEnded, out)?;
+            }
+            out.emit(ended)?;
+        }
+        Ok(())
     }
 
     /// Whether `reply` was cut and has not ended.
@@ -662,7 +685,7 @@ impl Replies {
         self.finish(|_, call| call.id == id, Some(&why), out)
     }
 
-    pub(crate) fn retire<W: LiveWire, E>(
+    fn retire<W: LiveWire, E>(
         &mut self,
         reply: u64,
         why: CallClosed,

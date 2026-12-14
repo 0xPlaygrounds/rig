@@ -1,11 +1,11 @@
 //! Lenient zero-copy JSON frame decoding helpers for live voice wires.
 
 use std::borrow::Cow;
-use std::marker::PhantomData;
 
-use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess};
 
 use crate::error::ProviderError;
+use crate::json_utils::Field;
 
 /// Parse a live JSON frame directly into a borrowed typed object `T` without
 /// building a `serde_json::Value` DOM tree. Valid non-object JSON (such as
@@ -33,76 +33,6 @@ pub(crate) fn parse_object<'a, T: Deserialize<'a>>(
         serde_json::from_str::<IgnoredAny>(frame)
             .map(|_| None)
             .map_err(err)
-    }
-}
-
-/// A field accepts one JSON shape. Consume other shapes and return the default,
-/// but propagate errors within a matching object or array.
-trait Field<'de>: Default {
-    fn read<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(FieldVisitor::<Self>(PhantomData))
-    }
-
-    fn from_bool(_: bool) -> Self {
-        Self::default()
-    }
-    fn from_u64(_: u64) -> Self {
-        Self::default()
-    }
-    // Defer copying a transient string until the field accepts it.
-    fn from_text(_: impl FnOnce() -> Cow<'de, str>) -> Self {
-        Self::default()
-    }
-    fn from_seq<A: SeqAccess<'de>>(seq: A) -> Result<Self, A::Error> {
-        IgnoredAny.visit_seq(seq)?;
-        Ok(Self::default())
-    }
-    fn from_map<A: MapAccess<'de>>(map: A) -> Result<Self, A::Error> {
-        IgnoredAny.visit_map(map)?;
-        Ok(Self::default())
-    }
-}
-
-struct FieldVisitor<T>(PhantomData<T>);
-
-impl<'de, T: Field<'de>> Visitor<'de> for FieldVisitor<T> {
-    type Value = T;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("any JSON value")
-    }
-    fn visit_bool<E: de::Error>(self, v: bool) -> Result<T, E> {
-        Ok(T::from_bool(v))
-    }
-    fn visit_i64<E: de::Error>(self, v: i64) -> Result<T, E> {
-        Ok(u64::try_from(v).map(T::from_u64).unwrap_or_default())
-    }
-    fn visit_u64<E: de::Error>(self, v: u64) -> Result<T, E> {
-        Ok(T::from_u64(v))
-    }
-    fn visit_f64<E: de::Error>(self, _: f64) -> Result<T, E> {
-        Ok(T::default())
-    }
-    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<T, E> {
-        Ok(T::from_text(|| Cow::Borrowed(v)))
-    }
-    fn visit_str<E: de::Error>(self, v: &str) -> Result<T, E> {
-        Ok(T::from_text(|| Cow::Owned(v.to_owned())))
-    }
-    fn visit_string<E: de::Error>(self, v: String) -> Result<T, E> {
-        Ok(T::from_text(|| Cow::Owned(v)))
-    }
-    fn visit_unit<E: de::Error>(self) -> Result<T, E> {
-        Ok(T::default())
-    }
-    fn visit_none<E: de::Error>(self) -> Result<T, E> {
-        Ok(T::default())
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<T, A::Error> {
-        T::from_seq(seq)
-    }
-    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
-        T::from_map(map)
     }
 }
 

@@ -18,8 +18,8 @@
 
 use bevy_ecs::prelude::*;
 use bevy_ecs::reflect::{AppTypeRegistry, ReflectComponent};
-use bevy_reflect::PartialReflect;
 use bevy_reflect::prelude::*;
+use bevy_reflect::{PartialReflect, TypePath};
 use rig_core::conversation::{Lineage, MessageId};
 use rig_memory::SessionError;
 use rig_memory::fork::ForkPoint;
@@ -238,10 +238,6 @@ fn fork_now(world: &mut World, from: Entity, point: ForkPoint) -> Result<Entity,
     }
     let to = AgentId::default();
     let keys = world.get_resource::<SavedKeys>();
-    let saved_key = |path: &str| {
-        keys.and_then(|keys| keys.key(path))
-            .map_or_else(|| path.to_owned(), str::to_owned)
-    };
     let older = world.get::<ForkedFrom>(from).cloned();
     let mut metadata = None;
     let copy = log
@@ -265,16 +261,8 @@ fn fork_now(world: &mut World, from: Entity, point: ForkPoint) -> Result<Entity,
                     .chain(older.into_iter().flat_map(|older| older.0))
                     .collect(),
                 );
-                let state = BTreeMap::from([
-                    (
-                        saved_key(ForkBase::type_path()),
-                        serde_json::to_value(&base).map_err(std::io::Error::from)?,
-                    ),
-                    (
-                        saved_key(ForkedFrom::type_path()),
-                        serde_json::to_value(&lineage).map_err(std::io::Error::from)?,
-                    ),
-                ]);
+                let state =
+                    BTreeMap::from([saved_entry(keys, &base)?, saved_entry(keys, &lineage)?]);
                 metadata = Some((base, lineage));
                 Ok(state)
             },
@@ -349,19 +337,25 @@ fn fork_now(world: &mut World, from: Entity, point: ForkPoint) -> Result<Entity,
     // the fork too.
     let keys = world.get_resource::<SavedKeys>();
     for key in copy.saved.keys() {
-        let path = keys.and_then(|keys| keys.path(key)).unwrap_or(key);
-        let component = saved_type(path, &registry)
-            .ok()
-            .map(|(_, component)| component);
-        let held = |component: &ReflectComponent| {
-            let entity = world.get_entity(fork).ok();
-            entity.is_some_and(|entity| component.contains(entity))
-        };
-        if component.is_some_and(|component| !held(component)) {
+        if let Ok((_, component)) = saved_type(keys, key, &registry)
+            && !world
+                .get_entity(fork)
+                .is_ok_and(|entity| component.contains(entity))
+        {
             log.0.save_value(&to.0, key, None, false);
         }
     }
     Ok(fork)
+}
+
+/// Keeps each branch record under the key of its own saved type.
+fn saved_entry<T: TypePath + Serialize>(
+    keys: Option<&SavedKeys>,
+    value: &T,
+) -> std::io::Result<(String, serde_json::Value)> {
+    let path = T::type_path();
+    let key = keys.and_then(|keys| keys.key(path)).unwrap_or(path);
+    Ok((key.to_owned(), serde_json::to_value(value)?))
 }
 
 #[cfg(test)]

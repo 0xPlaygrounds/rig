@@ -45,6 +45,27 @@ CREATE TABLE IF NOT EXISTS rig_memory_files (
 );
 ";
 
+fn log_length(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<Option<i64>> {
+    conn.prepare_cached("SELECT len FROM rig_memory_logs WHERE name = ?1")?
+        .query_row([name], |row| row.get(0))
+        .optional()
+}
+
+fn file(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<Option<Vec<u8>>> {
+    conn.prepare_cached("SELECT bytes FROM rig_memory_files WHERE name = ?1")?
+        .query_row([name], |row| row.get(0))
+        .optional()
+}
+
+fn put_file(conn: &rusqlite::Connection, name: &str, bytes: &[u8]) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO rig_memory_files (name, bytes) VALUES (?1, ?2)
+         ON CONFLICT (name) DO UPDATE SET bytes = excluded.bytes",
+    )?
+    .execute(params![name, bytes])?;
+    Ok(())
+}
+
 /// rig-memory sessions in a SQLite database: one log per conversation and
 /// the files, such as image blobs, they name. Cloning shares the
 /// connection.
@@ -178,11 +199,7 @@ impl SqliteSessionStore {
             .conn
             .call(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let now: Option<i64> = tx
-                    .prepare_cached("SELECT len FROM rig_memory_logs WHERE name = ?1")?
-                    .query_row([&name], |row| row.get(0))
-                    .optional()?;
-                if now.unwrap_or(0) != held {
+                if log_length(&tx, &name)?.unwrap_or(0) != held {
                     return Ok(false);
                 }
                 if replace {
@@ -246,11 +263,7 @@ impl AsyncStore for SqliteSessionStore {
             .conn
             .call(move |conn| {
                 let tx = conn.transaction()?;
-                let len: Option<i64> = tx
-                    .prepare_cached("SELECT len FROM rig_memory_logs WHERE name = ?1")?
-                    .query_row([&name], |row| row.get(0))
-                    .optional()?;
-                let Some(len) = len else {
+                let Some(len) = log_length(&tx, &name)? else {
                     return Ok(None);
                 };
                 let mut chunks = tx.prepare_cached(
@@ -305,12 +318,7 @@ impl AsyncStore for SqliteSessionStore {
         check_name(name)?;
         let name = self.key(name);
         self.conn
-            .call(move |conn| {
-                Ok(conn
-                    .prepare_cached("SELECT bytes FROM rig_memory_files WHERE name = ?1")?
-                    .query_row([&name], |row| row.get::<_, Vec<u8>>(0))
-                    .optional()?)
-            })
+            .call(move |conn| Ok(file(conn, &name)?))
             .await
             .map_err(io::Error::other)?
             .ok_or_else(|| io::ErrorKind::NotFound.into())
@@ -320,14 +328,7 @@ impl AsyncStore for SqliteSessionStore {
         check_name(name)?;
         let (name, bytes) = (self.key(name), bytes.to_vec());
         self.conn
-            .call(move |conn| {
-                conn.prepare_cached(
-                    "INSERT INTO rig_memory_files (name, bytes) VALUES (?1, ?2)
-                     ON CONFLICT (name) DO UPDATE SET bytes = excluded.bytes",
-                )?
-                .execute(params![name, bytes])?;
-                Ok(())
-            })
+            .call(move |conn| Ok(put_file(conn, &name, &bytes)?))
             .await
             .map_err(io::Error::other)
     }
@@ -338,19 +339,11 @@ impl AsyncStore for SqliteSessionStore {
         self.conn
             .call(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                if let Some(mut prior) = tx
-                    .prepare_cached("SELECT bytes FROM rig_memory_files WHERE name = ?1")?
-                    .query_row([&name], |row| row.get::<_, Vec<u8>>(0))
-                    .optional()?
-                {
+                if let Some(mut prior) = file(&tx, &name)? {
                     prior.append(&mut bytes);
                     bytes = prior;
                 }
-                tx.prepare_cached(
-                    "INSERT INTO rig_memory_files (name, bytes) VALUES (?1, ?2)
-                 ON CONFLICT (name) DO UPDATE SET bytes = excluded.bytes",
-                )?
-                .execute(params![name, bytes])?;
+                put_file(&tx, &name, &bytes)?;
                 Ok(tx.commit()?)
             })
             .await

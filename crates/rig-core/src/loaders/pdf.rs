@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use lopdf::{Document, Error as LopdfError};
 use thiserror::Error;
 
-use super::file::FileLoaderError;
+use super::{Source, file::FileLoaderError};
 
 #[derive(Error, Debug)]
 pub enum PdfLoaderError {
@@ -28,26 +28,16 @@ pub enum PdfLoaderError {
     PdfError(#[from] LopdfError),
 }
 
-loadable_trait!(Loadable, PdfLoaderError, Document, load, load_with_path);
-
-impl Loadable for PathBuf {
-    fn load(self) -> Result<Document, PdfLoaderError> {
-        Document::load(self).map_err(PdfLoaderError::PdfError)
-    }
-    fn load_with_path(self) -> Result<(PathBuf, Document), PdfLoaderError> {
-        let contents = Document::load(&self);
-        Ok((self, contents?))
+impl Source<Document, PdfLoaderError> for PathBuf {
+    fn open(self) -> Result<(impl Into<PathBuf>, Document), PdfLoaderError> {
+        let doc = Document::load(&self)?;
+        Ok((self, doc))
     }
 }
 
-impl Loadable for Vec<u8> {
-    fn load(self) -> Result<Document, PdfLoaderError> {
-        Document::load_mem(&self).map_err(PdfLoaderError::PdfError)
-    }
-
-    fn load_with_path(self) -> Result<(PathBuf, Document), PdfLoaderError> {
-        let doc = Document::load_mem(&self).map_err(PdfLoaderError::PdfError)?;
-        Ok((PathBuf::from("<memory>"), doc))
+impl Source<Document, PdfLoaderError> for Vec<u8> {
+    fn open(self) -> Result<(impl Into<PathBuf>, Document), PdfLoaderError> {
+        Ok(("<memory>", Document::load_mem(&self)?))
     }
 }
 
@@ -57,8 +47,8 @@ pub struct PdfFileLoader<'a, T> {
     iterator: Box<dyn Iterator<Item = T> + 'a>,
 }
 
-#[allow(private_bounds)] // `Loadable` deliberately seals which states expose these methods
-impl<'a, T: Loadable + 'a> PdfFileLoader<'a, T> {
+#[allow(private_bounds)] // `Source` deliberately seals which states expose these methods
+impl<'a, T: Source<Document, PdfLoaderError> + 'a> PdfFileLoader<'a, T> {
     /// Parses each input as a PDF during iteration, yielding document-loading errors.
     ///
     /// ```no_run
@@ -76,7 +66,7 @@ impl<'a, T: Loadable + 'a> PdfFileLoader<'a, T> {
     /// ```
     pub fn load(self) -> PdfFileLoader<'a, Result<Document, PdfLoaderError>> {
         PdfFileLoader {
-            iterator: Box::new(self.iterator.map(Loadable::load)),
+            iterator: Box::new(self.iterator.map(Source::load)),
         }
     }
 
@@ -98,7 +88,7 @@ impl<'a, T: Loadable + 'a> PdfFileLoader<'a, T> {
     /// ```
     pub fn load_with_path(self) -> PdfFileLoader<'a, Result<(PathBuf, Document), PdfLoaderError>> {
         PdfFileLoader {
-            iterator: Box::new(self.iterator.map(Loadable::load_with_path)),
+            iterator: Box::new(self.iterator.map(Source::load_with_path)),
         }
     }
 }
@@ -136,8 +126,8 @@ fn all_text_with(
         .collect()
 }
 
-#[allow(private_bounds)] // `Loadable` deliberately seals which states expose these methods
-impl<'a, T: Loadable + 'a> PdfFileLoader<'a, T> {
+#[allow(private_bounds)] // `Source` deliberately seals which states expose these methods
+impl<'a, T: Source<Document, PdfLoaderError> + 'a> PdfFileLoader<'a, T> {
     /// Loads each PDF and concatenates its page text without separators.
     /// Yields a loading error or the first page-extraction error for each document.
     ///
@@ -274,13 +264,7 @@ impl<'a> PdfFileLoader<'a, (PathBuf, Vec<(usize, Result<String, PdfLoaderError>)
     /// ```
     pub fn ignore_errors(self) -> PdfFileLoader<'a, (PathBuf, Vec<(usize, String)>)> {
         PdfFileLoader {
-            iterator: Box::new(self.iterator.map(|(path, pages)| {
-                let pages = pages
-                    .into_iter()
-                    .filter_map(|(page_no, res)| res.ok().map(|content| (page_no, content)))
-                    .collect::<Vec<_>>();
-                (path, pages)
-            })),
+            iterator: Box::new(self.iterator.map(super::successful)),
         }
     }
 }

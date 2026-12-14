@@ -72,6 +72,15 @@ pub(crate) struct Book {
     torn: HashMap<String, u64>,
 }
 
+/// The revision to acknowledge after a flush. A running writer also publishes
+/// the queued prefix, including a reset in place of a detached outbox.
+pub(crate) struct Staged {
+    pub revision: (Lineage, u64),
+    queued: usize,
+    reset: Option<ChangeRecord>,
+    at: u64,
+}
+
 impl Book {
     /// A book that goes on after the logs `folded`, each as it ends.
     pub fn after(folded: &[Folded]) -> Self {
@@ -178,130 +187,57 @@ impl Book {
         }
     }
 
-    /// Queues the unsaved changes of `conversation` for the log `name`, or
-    /// one reset when it does not continue the log
-    /// ([`Conversation::continues`]), empties its outbox and marks it as
-    /// continuing the log; the changes queued, each stamped with when it
-    /// was made. While nothing is logged the outbox is emptied all the
-    /// same, and the next save writes a reset. Each image is stored as a
-    /// blob through `put`.
-    pub fn save(
-        &mut self,
-        put: &mut dyn FnMut(String, Vec<u8>) -> io::Result<()>,
-        name: &str,
-        conversation: &mut Conversation,
-    ) -> Vec<ChangeRecord> {
-        let Some(log) = self.opened(name, None) else {
-            return stamp_all(conversation.take_unsaved());
-        };
-        let (lineage, held) = (log.lineage, log.changes);
-        let continues = conversation.continues(lineage, held);
-        let unsaved = conversation.take_unsaved();
-        let changes = if continues {
-            unsaved
-        } else {
-            vec![ChangeRecord {
-                change: Change::Reset {
-                    state: Box::new(conversation.view()),
-                },
-                by: None,
-                at: None,
-            }]
-        };
-        if changes.is_empty() {
-            conversation.continue_log(lineage, held);
-            return changes;
-        }
-        let mut queued = Vec::with_capacity(changes.len());
-        for recorded in stamp_all(changes) {
-            if !self.queue(put, name, &recorded) {
-                break;
-            }
-            queued.push(recorded);
-        }
-        let held = held.saturating_add(queued.len() as u64);
-        if let Some(log) = self.logs.get_mut(name) {
-            log.started = true;
-            log.changes = held;
-        }
-        conversation.continue_log(lineage, held);
-        queued
-    }
-
-    /// Queues `conversation`'s unsaved changes (or one reset when it does not
-    /// continue the log) without cloning or mutating `conversation`. Returns
-    /// the `(lineage, changes)` to apply via [`Conversation::take_unsaved`] and
-    /// [`Conversation::continue_log`] once flushed.
+    /// Stages a conversation without consuming its outbox. A running writer
+    /// acknowledges the queued prefix immediately. A session waits for flush.
     pub fn stage(
         &mut self,
         put: &mut dyn FnMut(String, Vec<u8>) -> io::Result<()>,
         name: &str,
+        parent: Option<&str>,
         conversation: &Conversation,
-    ) -> Option<(Lineage, u64)> {
-        let log = self.opened(name, None)?;
+    ) -> Option<Staged> {
+        let log = self.opened(name, parent)?;
         let (lineage, held) = (log.lineage, log.changes);
-        let continues = conversation.continues(lineage, held);
-        let mut queued = 0u64;
-        if continues {
-            let unsaved = conversation.unsaved();
-            if unsaved.is_empty() {
-                return Some((lineage, held));
-            }
-            let now = now_ms();
-            for recorded in unsaved {
-                let at = recorded.at.unwrap_or(now);
-                if !self.queue_ref(put, name, &recorded.change, recorded.by.as_ref(), at) {
+        let reset = (!conversation.continues(lineage, held)).then(|| ChangeRecord {
+            change: Change::Reset {
+                state: Box::new(conversation.view()),
+            },
+            by: None,
+            at: None,
+        });
+        let changes = if reset.is_some() {
+            reset.as_slice()
+        } else {
+            conversation.unsaved()
+        };
+        let at = if changes.is_empty() { 0 } else { now_ms() };
+        let mut queued = 0;
+        for record in changes {
+            let stored = match store_change(&record.change, put) {
+                Ok(stored) => stored,
+                Err(failure) => {
+                    self.failure = Some(format!("storing an image failed: {failure}"));
                     break;
                 }
-                queued += 1;
-            }
-        } else {
-            let reset = Change::Reset {
-                state: Box::new(conversation.view()),
             };
-            if self.queue_ref(put, name, &reset, None, now_ms()) {
-                queued = 1;
+            let body = Out::Change(stored.as_ref().unwrap_or(&record.change));
+            if !self.append(name, record.at.unwrap_or(at), record.by.as_ref(), body) {
+                break;
             }
+            queued += 1;
         }
-        let held = held.saturating_add(queued);
-        if let Some(log) = self.logs.get_mut(name) {
+        let held = held.saturating_add(queued as u64);
+        if !changes.is_empty() {
+            let log = self.logs.get_mut(name)?;
             log.started = true;
             log.changes = held;
         }
-        Some((lineage, held))
-    }
-
-    /// Queues `recorded`, its images stored as blobs, for the log `name`;
-    /// whether it was queued.
-    fn queue(
-        &mut self,
-        put: &mut dyn FnMut(String, Vec<u8>) -> io::Result<()>,
-        name: &str,
-        recorded: &ChangeRecord,
-    ) -> bool {
-        let at = recorded.at.unwrap_or_default();
-        self.queue_ref(put, name, &recorded.change, recorded.by.as_ref(), at)
-    }
-
-    /// Queues one change by reference, storing inline images as blobs.
-    fn queue_ref(
-        &mut self,
-        put: &mut dyn FnMut(String, Vec<u8>) -> io::Result<()>,
-        name: &str,
-        change: &Change,
-        by: Option<&Author>,
-        at: u64,
-    ) -> bool {
-        match store_change(change, put) {
-            Ok(stored) => {
-                let change = Out::Change(stored.as_ref().unwrap_or(change));
-                self.append(name, at, by, change)
-            }
-            Err(failure) => {
-                self.failure = Some(format!("storing an image failed: {failure}"));
-                false
-            }
-        }
+        Some(Staged {
+            revision: (lineage, held),
+            queued,
+            reset,
+            at,
+        })
     }
 
     /// Queues the saved value `key` of the log `name` when it changed;
@@ -337,12 +273,8 @@ impl Book {
         values: &BTreeMap<String, Value>,
     ) {
         let removed = known.into_iter().flat_map(BTreeMap::keys);
-        let removed: Vec<String> = removed
-            .filter(|key| !values.contains_key(*key))
-            .cloned()
-            .collect();
-        for key in removed {
-            self.save_value(name, &key, None, true);
+        for key in removed.filter(|key| !values.contains_key(*key)) {
+            self.save_value(name, key, None, true);
         }
         for (key, value) in values {
             self.save_value(name, key, Some(value.clone()), true);
@@ -462,28 +394,24 @@ impl Book {
             return Err(io::Error::other(failure.clone()).into());
         }
         let any = self.logs.values().any(|log| log.started);
-        let mut due: Vec<(usize, String)> = self
+        let mut due: Vec<_> = self
             .logs
-            .iter()
+            .iter_mut()
             .filter(|(name, log)| log.started || any && name.as_str() == SESSION)
             .filter(|(_, log)| !log.pending.is_empty())
-            .map(|(name, log)| (log.depth, name.clone()))
             .collect();
-        due.sort_by(|a, b| b.cmp(a));
-        for (_, name) in due {
-            let Some(log) = self.logs.get_mut(&name) else {
-                continue;
-            };
-            let mut written = Ok(());
-            if let Some(cut) = self.torn.remove(&name) {
-                written = set_aside_tail_async(store, &name, log.len, cut)
-                    .await
-                    .map(drop);
+        due.sort_unstable_by_key(|(name, log)| std::cmp::Reverse((log.depth, *name)));
+        for (name, log) in due {
+            let written = async {
+                if let Some(cut) = self.torn.remove(name) {
+                    set_aside_tail_async(store, name, log.len, cut).await?;
+                }
+                refused(
+                    name,
+                    store.append_log_async(name, log.len, &log.pending).await,
+                )
             }
-            if written.is_ok() {
-                let appended = store.append_log_async(&name, log.len, &log.pending).await;
-                written = refused(&name, appended);
-            }
+            .await;
             if let Err(failure) = written {
                 let why = format!("writing the log {name} failed: {failure}");
                 self.failure = Some(why.clone());
@@ -591,13 +519,31 @@ impl Writer {
     pub fn save(&self, log: &str, conversation: &mut Conversation) -> Vec<ChangeRecord> {
         let mut inner = self.inner();
         let Inner { store, book } = &mut *inner;
-        match store {
-            Some(store) => {
-                let put = &mut |name: String, bytes: Vec<u8>| put_blob(&**store, &name, &bytes);
-                book.save(put, log, conversation)
+        let staged = store.as_deref().and_then(|store| {
+            let mut put = |name: String, bytes: Vec<u8>| put_blob(store, &name, &bytes);
+            book.stage(&mut put, log, None, conversation)
+        });
+        let mut changes = conversation.take_unsaved();
+        let at = if let Some(Staged {
+            revision: (lineage, held),
+            queued,
+            reset,
+            at,
+        }) = staged
+        {
+            if let Some(reset) = reset {
+                changes = vec![reset];
             }
-            None => stamp_all(conversation.take_unsaved()),
+            changes.truncate(queued);
+            conversation.continue_log(lineage, held);
+            at
+        } else {
+            now_ms()
+        };
+        for change in &mut changes {
+            change.at.get_or_insert(at);
         }
+        changes
     }
 
     /// Queues the saved value `key` of the log `log`, an agent's id or
@@ -754,14 +700,4 @@ pub(crate) fn refused(log: &str, written: Result<(), LogWriteError>) -> Result<(
         },
         LogWriteError::Io(failure) => failure.into(),
     })
-}
-
-/// `changes`, each stamped with now unless it says when it was made.
-fn stamp_all(changes: Vec<ChangeRecord>) -> Vec<ChangeRecord> {
-    let now = now_ms();
-    let stamp = |recorded: ChangeRecord| ChangeRecord {
-        at: Some(recorded.at.unwrap_or(now)),
-        ..recorded
-    };
-    changes.into_iter().map(stamp).collect()
 }

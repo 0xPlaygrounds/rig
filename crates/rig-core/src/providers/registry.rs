@@ -23,7 +23,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::catalog::{Catalog, ModelFacts, ModelSpec, NotFound, Reference};
 use crate::client::env::{self, EnvError};
-use crate::driver::DynModel;
+use crate::driver::{DynModel, Model};
 use crate::http_client::{DynHttpClient, HttpClientExt};
 use crate::operation::Completion;
 use crate::providers::{anthropic, gemini, openai};
@@ -257,14 +257,7 @@ impl ProviderId {
     /// The selection `vendor` names in `format`, or `None` when this build
     /// registers no such pair.
     pub fn new(vendor: &str, format: Format) -> Option<Self> {
-        match format {
-            Format::OpenAi => openai::wire::by_name(vendor).map(Kind::OpenAi),
-            Format::Anthropic => anthropic::wire::all()
-                .find(|dialect| dialect.name == vendor)
-                .map(Kind::Anthropic),
-            Format::Gemini => (vendor == gemini::PROVIDER_NAME).then_some(Kind::Gemini),
-        }
-        .map(Self)
+        Self::vendor_selections(vendor).find(|id| id.format() == Some(format))
     }
 
     /// The id the model catalog files `vendor`'s models under: its
@@ -815,21 +808,19 @@ impl ProviderConfig {
         facts: ModelFacts,
     ) -> DynModel<Completion> {
         match self {
-            Self::OpenAi(provider) => {
-                let wire = openai::wire::OpenAiWire::routed(provider.clone(), model, &facts)
-                    .with_facts(facts);
-                provider.clone().connect(http).model(wire).erase()
-            }
+            Self::OpenAi(provider) => Model::new(
+                openai::wire::OpenAiWire::routed(provider.clone(), model, &facts).with_facts(facts),
+                http,
+            )
+            .erase(),
             Self::Anthropic(provider) => {
-                let mut model = provider.clone().connect(http).completion(model);
-                model.wire = model.wire.with_facts(facts);
-                model.erase()
+                Model::new(provider.completion(model).with_facts(facts), http).erase()
             }
-            Self::Gemini(provider) => {
-                let mut model = provider.clone().connect(http).completion(model);
-                model.wire = model.wire.with_facts(facts);
-                model.erase()
-            }
+            Self::Gemini(provider) => Model::new(
+                gemini::completion::GenerateContent::new(provider.clone(), model).with_facts(facts),
+                http,
+            )
+            .erase(),
         }
     }
 }

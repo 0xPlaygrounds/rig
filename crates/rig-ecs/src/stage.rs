@@ -74,7 +74,7 @@ use super::restore::{Interrupted, answer_interrupted, mark_call, stop_restored};
 use super::session_log::{Drain, SessionLog, save_now};
 use super::tasks::{Running, Wake, drain_or_drop, finish};
 use super::tools::{
-    CallHandler, Footprint, InReply, ToolRequest, ToolStart, ToolStarts, complete_calls,
+    CallHandler, Footprint, InReply, Serves, ToolRequest, ToolStarts, complete_calls,
     compute_footprints, refuse_calls,
 };
 use super::turn::{
@@ -1428,9 +1428,14 @@ fn start(
                 _,
             ) => (handler.clone(), kind.clone()),
             (_, Some(ToolRequest { call })) => {
-                match tools.start(call, item.handler, agent, item.from_caller) {
-                    ToolStart::Run(handler, kind) => (handler, kind),
-                    ToolStart::Open(open, tool) => {
+                // Recheck access at Start, even for a handler replaced in Prepare.
+                match (tools.tool(call, agent, item.from_caller), item.handler) {
+                    (Ok(_), Some(CallHandler(handler)))
+                    | (Ok((_, Serves::Handler(handler))), None) => {
+                        (handler.clone(), EffectKind::from(call))
+                    }
+                    (Ok((tool, Serves::Open(open))), None) => {
+                        let open = *open;
                         commands.queue(move |world: &mut World| {
                             if let Err(report) = open(world, tool, entity, Started { at })
                                 && let Ok(mut call) = world.get_entity_mut(entity)
@@ -1440,7 +1445,7 @@ fn start(
                         });
                         continue;
                     }
-                    ToolStart::Refused(report) => {
+                    (Err((report, _)), _) => {
                         started.try_insert_if_new(Outcome(Err(report)));
                         continue;
                     }

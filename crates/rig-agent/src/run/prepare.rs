@@ -134,40 +134,26 @@ pub(crate) fn prepare_agent_request(
             .and_then(serde_json::Value::as_array)
             .is_some_and(|tools| !tools.is_empty());
 
-    // Reserve output names against the full tool set because filtered tools may
-    // return on later turns while the output name remains pinned.
-    let pre_filter_tool_names: Option<BTreeSet<String>> =
-        active_tools.map(|_| tools.iter().map(|tool| tool.name.to_string()).collect());
-
-    // Filter before computing executable names so request advertisements and
-    // runtime validation agree. Synthetic output remains independent of this filter.
+    // Reserve against all real tools. Filtered tools may return while the name stays pinned.
+    let available: BTreeSet<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
     let mut tooldefs = tools;
-    if let Some(allow) = active_tools {
-        if let Some(missing) = allow
-            .iter()
-            .find(|name| !tooldefs.iter().any(|tool| tool.name == **name))
-        {
+    let (executable_tool_names, pre_filter_tool_names) = if let Some(allow) = active_tools {
+        if let Some(missing) = allow.iter().find(|name| !available.contains(*name)) {
             return Err(ProviderError::request(format!(
                 "active_tools requested tool `{missing}`, which is not available this turn"
             )));
         }
         let allowed: BTreeSet<String> = allow.iter().cloned().collect();
         tooldefs.retain(|tool| allowed.contains(tool.name.as_str()));
-    }
-
-    // The synthetic output tool must never enter the executable set.
-    let executable_tool_names: BTreeSet<String> =
-        tooldefs.iter().map(|tool| tool.name.to_string()).collect();
-
-    // Resolve against the actual candidate name so Specific choices can permit
-    // the output tool. A committed name prevents changing output mode mid-run.
+        (allowed, Some(available))
+    } else {
+        (available, None)
+    };
+    let taken = pre_filter_tool_names
+        .as_ref()
+        .unwrap_or(&executable_tool_names);
     let candidate_output_tool = committed_output_tool.map_or_else(
-        || {
-            let taken = pre_filter_tool_names
-                .as_ref()
-                .unwrap_or(&executable_tool_names);
-            output_tool_name(|name| taken.contains(name))
-        },
+        || output_tool_name(|name| taken.contains(name)),
         str::to_owned,
     );
     let resolved_mode = if native_fallback {

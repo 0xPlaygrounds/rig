@@ -105,7 +105,7 @@ pub fn infer_audio_mime(filename: &str) -> Option<&'static str> {
 /// [`TranscriptionRequest::additional_params`], such as
 /// `{"response_format": "verbose_json", "timestamp_granularities": ["segment", "word"]}`
 /// on OpenAI-compatible endpoints.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TranscriptionResponse {
     /// The transcribed text.
     pub text: String,
@@ -156,17 +156,7 @@ impl TranscriptionResponse {
     pub fn new(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
-            usage: Usage::default(),
-            provider: String::new(),
-            model: None,
-            response_id: None,
-            provider_request_id: None,
-            language: None,
-            duration: None,
-            confidence: None,
-            segments: Vec::new(),
-            words: Vec::new(),
-            raw: serde_json::Value::Null,
+            ..Self::default()
         }
     }
 }

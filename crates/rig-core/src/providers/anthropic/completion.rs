@@ -14,7 +14,6 @@
 //! # let _ = (ttl, CLAUDE_SONNET_4_6);
 //! ```
 
-use base64::{Engine as _, prelude::BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
@@ -28,12 +27,14 @@ use crate::completion::{self, CompletionRequest, Replay, ReplayTarget};
 use crate::error::EncodeError;
 use crate::json_utils::Lenient;
 use crate::json_utils::remove_preserving_order;
+#[cfg(test)]
+use crate::message::DocumentMediaType;
 use crate::message::{
-    self, AssistantContent, DocumentData, DocumentMediaType, DocumentSourceKind, ImageMediaType,
-    Message, ToolResultContent, UserContent,
+    self, AssistantContent, Attachment, DocumentSourceKind, ImageMediaType, MediaLink, Message,
+    ToolResultContent, UserContent,
 };
-use crate::providers::internal::set_fields;
 use crate::providers::internal::wire_ids::WireIds;
+use crate::providers::internal::{object, set_fields};
 use crate::wire::Mode;
 
 /// Claude Fable 5.2, API ID `claude-fable-5-2`: 128K default `max_tokens`,
@@ -452,11 +453,7 @@ fn user_part(
 }
 
 fn image_part(image: &message::Image) -> Result<Value, EncodeError> {
-    let source = image_source(image).ok_or_else(unsendable)?;
-    Ok(Value::Object(set_fields([
-        ("type", Some(Value::from("image"))),
-        ("source", Some(source)),
-    ])))
+    Ok(object! { "type": "image", "source": source(image_source(image))? })
 }
 
 /// A document block: its source, and the `title`, `context` and
@@ -473,10 +470,7 @@ fn document_part(document: &message::DocumentContent) -> Result<Value, EncodeErr
     };
     Ok(Value::Object(set_fields([
         ("type", Some(json!("document"))),
-        (
-            "source",
-            Some(document_source(document).ok_or_else(unsendable)?),
-        ),
+        ("source", Some(source(document_source(document))?)),
         ("title", text("title")),
         ("context", text("context")),
         ("citations", citations),
@@ -531,49 +525,36 @@ fn unsendable() -> EncodeError {
     EncodeError::request("Anthropic cannot receive this media in its form")
 }
 
-/// An image's source on the wire, in a user turn or a tool result: base64
-/// data of a type Anthropic reads, a URL, or a Files API id. `None` for any
-/// other form.
-pub(super) fn image_source(image: &message::Image) -> Option<Value> {
-    Some(match &image.data {
-        DocumentSourceKind::Base64(data) => {
-            let media_type = image.media_type.as_ref().filter(|media_type| {
-                use ImageMediaType::{GIF, JPEG, PNG, WEBP};
-                matches!(media_type, JPEG | PNG | GIF | WEBP)
-            })?;
-            let media_type = message::MimeType::to_mime_type(media_type);
-            json!({ "type": "base64", "media_type": media_type, "data": data })
-        }
-        DocumentSourceKind::Url(url) => json!({ "type": "url", "url": url }),
-        DocumentSourceKind::FileId(file_id) => json!({ "type": "file", "file_id": file_id }),
-        DocumentSourceKind::Raw(_) | DocumentSourceKind::Unknown => return None,
-    })
+/// Resolve the source without constructing its JSON during history checks.
+pub(super) fn image_source(image: &message::Image) -> Option<Attachment<'_>> {
+    use ImageMediaType::{GIF, JPEG, PNG, WEBP};
+    if let DocumentSourceKind::FileId(id) = &image.data {
+        return Some(Attachment::Id(id));
+    }
+    let mime = image
+        .media_type
+        .as_ref()
+        .filter(|kind| matches!(kind, JPEG | PNG | GIF | WEBP));
+    image.data.link(mime).map(Attachment::Link)
 }
 
-/// A document's source on the wire: a Files API id, a PDF as data or by
-/// URL, or any other document as the text it holds. `None` for any other
-/// form.
-pub(super) fn document_source(document: &message::DocumentContent) -> Option<Value> {
-    let text = |data: &str| json!({ "type": "text", "media_type": "text/plain", "data": data });
-    let source = match &document.data {
-        DocumentData::Text(data) => return Some(text(data)),
-        DocumentData::File(source) => source,
-    };
-    Some(match (source, &document.media_type) {
-        (DocumentSourceKind::FileId(file_id), _) => json!({ "type": "file", "file_id": file_id }),
-        // Anthropic's URL source is defined for PDFs and has no media-type
-        // field, so an untyped URL is one.
-        (DocumentSourceKind::Url(url), None | Some(DocumentMediaType::PDF)) => {
-            json!({ "type": "url", "url": url })
+/// A URL source names a PDF even without a declared media type.
+pub(super) fn document_source(document: &message::DocumentContent) -> Option<Attachment<'_>> {
+    document
+        .attachment(document.media_type.is_none())
+        .or_else(|| document.text().map(Attachment::Text))
+}
+
+fn source(attachment: Option<Attachment<'_>>) -> Result<Value, EncodeError> {
+    Ok(match attachment.ok_or_else(unsendable)? {
+        Attachment::Id(id) => object! { "type": "file", "file_id": id },
+        Attachment::Link(MediaLink::Url(url)) => object! { "type": "url", "url": url },
+        Attachment::Link(MediaLink::Inline(data, mime)) => {
+            object! { "type": "base64", "media_type": mime, "data": data }
         }
-        (DocumentSourceKind::Base64(data), Some(DocumentMediaType::PDF)) => {
-            json!({ "type": "base64", "media_type": "application/pdf", "data": data })
+        Attachment::Text(text) => {
+            object! { "type": "text", "media_type": "text/plain", "data": text.into_owned() }
         }
-        (DocumentSourceKind::Base64(data), Some(_)) => {
-            let bytes = BASE64_STANDARD.decode(data).ok()?;
-            text(&String::from_utf8(bytes).ok()?)
-        }
-        _ => return None,
     })
 }
 

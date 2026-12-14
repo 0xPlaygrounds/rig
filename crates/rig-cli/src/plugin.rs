@@ -246,7 +246,7 @@ fn add(
         .map(str::to_owned)
         .or_else(|| {
             let manifest = Manifest::read(path.as_deref()?).ok()?;
-            manifest_string(&manifest, &["package", "name"])
+            manifest.string(&["package", "name"])
         })
         .unwrap_or_else(|| type_path.split("::").next().unwrap_or_default().to_owned());
     let mut extra = Table::new();
@@ -794,15 +794,6 @@ fn holds_any(file: &config::SettingsFile, name: &str) -> bool {
         })
 }
 
-/// The string at `keys` in `manifest`, such as its `package.name`.
-fn manifest_string(manifest: &Manifest, keys: &[&str]) -> Option<String> {
-    let mut item = manifest.document.as_item();
-    for key in keys {
-        item = item.get(key)?;
-    }
-    item.as_str().map(str::to_owned)
-}
-
 /// A name `rig plugin new` takes: a crate name in lowercase that is not
 /// the agent's own, one of its core crates or a crate of the rig checkout
 /// `source` names.
@@ -963,7 +954,7 @@ fn check_plugin(extra: &Extra, source: &RigSource) -> Option<String> {
         Ok(manifest) => manifest,
         Err(why) => return Some(format!("{what}: {why}")),
     };
-    let Some(name) = manifest_string(&manifest, &["package", "name"]) else {
+    let Some(name) = manifest.string(&["package", "name"]) else {
         return Some(format!(
             "{what}: {} has no [package] name",
             directory.join("Cargo.toml").display()
@@ -975,16 +966,18 @@ fn check_plugin(extra: &Extra, source: &RigSource) -> Option<String> {
             extra.krate
         ));
     }
-    let library =
-        manifest_string(&manifest, &["lib", "name"]).unwrap_or_else(|| name.replace('-', "_"));
+    let library = manifest
+        .string(&["lib", "name"])
+        .unwrap_or_else(|| name.replace('-', "_"));
     let root = extra.plugin.split("::").next().unwrap_or_default();
     if root != library {
         return Some(format!(
             "{what}: the plugin type starts with `{root}`, but the crate's library is `{library}`"
         ));
     }
-    let lib =
-        manifest_string(&manifest, &["lib", "path"]).unwrap_or_else(|| "src/lib.rs".to_owned());
+    let lib = manifest
+        .string(&["lib", "path"])
+        .unwrap_or_else(|| "src/lib.rs".to_owned());
     if !directory.join(lib).is_file() {
         return Some(format!("{what}: the crate has no library (src/lib.rs)"));
     }

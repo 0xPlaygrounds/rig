@@ -23,12 +23,11 @@
 
 use super::ImageSize;
 use super::completion::usage_of;
-use super::extension::ImageConfig;
 use crate::error::{EncodeError, ProviderError};
 use crate::image_generation;
 use crate::image_generation::ImageGenerationRequest;
 use crate::json_utils::Lenient;
-use crate::message::{DocumentSourceKind, Image};
+use crate::message::{DocumentSourceKind, Image, MimeType};
 use crate::operation::ImageGeneration;
 use crate::providers::internal::object;
 use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
@@ -64,6 +63,38 @@ const ASPECT_RATIOS: [(u32, u32); 14] = [
     (16, 9),
     (21, 9),
 ];
+
+/// How generated images are shaped.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageConfig {
+    /// `aspectRatio`, such as `"16:9"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
+    /// `imageSize`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_size: Option<ImageSize>,
+}
+
+impl ImageConfig {
+    /// No entry set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `aspectRatio`.
+    pub fn aspect_ratio(mut self, ratio: impl Into<String>) -> Self {
+        self.aspect_ratio = Some(ratio.into());
+        self
+    }
+
+    /// `imageSize`.
+    pub fn image_size(mut self, size: ImageSize) -> Self {
+        self.image_size = Some(size);
+        self
+    }
+}
 
 /// Gemini's image options, sent as the request's `additional_params`
 /// through [`params`](Self::params).
@@ -211,13 +242,13 @@ fn create_request_body(request: ImageGenerationRequest) -> Result<Value, EncodeE
 
 /// A reference image as a part: a URL by reference, and data inline.
 fn reference(image: Image) -> Result<Value, EncodeError> {
-    let mime = super::completion::mime(image.media_type);
+    let mime = image.media_type.as_ref();
     let data = match image.data {
         DocumentSourceKind::Raw(bytes) => BASE64_STANDARD.encode(bytes),
         DocumentSourceKind::Base64(data) => data,
         source => return super::completion::media(mime, &source, false),
     };
-    super::completion::inline_data(mime, data, false)
+    super::completion::inline_data(mime.map(|kind| kind.to_mime_type().to_owned()), data, false)
 }
 
 /// The aspect ratio the API takes that `width` by `height` has; `None` for
@@ -265,16 +296,6 @@ impl Wire for Images {
     /// are response errors.
     fn decoder(&self) -> Self::Decoder {
         DocumentDecoder::new(super::completion::classify_reply, |reply| image_of(&reply))
-    }
-}
-
-impl super::GeminiConfig {
-    /// The image generation wire.
-    pub(crate) fn image_generation(&self, model: impl Into<String>) -> Images {
-        Images {
-            provider: self.clone(),
-            model: model.into(),
-        }
     }
 }
 

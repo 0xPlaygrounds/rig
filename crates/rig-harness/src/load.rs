@@ -115,21 +115,14 @@ impl PluginSystems {
         before: &HashSet<(InternedScheduleLabel, SystemKey)>,
         plugin: Entity,
     ) {
-        let mut added = HashMap::<_, Vec<_>>::new();
-        for (key, system) in systems(world) {
-            if !before.contains(&key) {
-                added
-                    .entry(key.0)
-                    .or_default()
-                    .push(system.name().to_string());
-            }
-        }
+        let added: Vec<_> = systems(world)
+            .filter(|(key, _)| !before.contains(key))
+            .map(|((label, _), system)| (label, system.name().to_string()))
+            .collect();
         let mut owners = world.get_resource_or_init::<PluginSystems>();
-        for (label, names) in added {
+        for (label, name) in added {
             let schedule = owners.0.entry(format!("{label:?}")).or_default();
-            for name in names {
-                record_owner(schedule, name, plugin);
-            }
+            record_owner(schedule, name, plugin);
         }
     }
 }

@@ -54,7 +54,7 @@ impl AudioEncoding {
 }
 
 /// Generated audio and normalized provider metadata.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AudioGenerationResponse {
     /// The generated audio bytes.
     pub audio: Vec<u8>,
@@ -87,12 +87,7 @@ impl AudioGenerationResponse {
     pub fn new(audio: Vec<u8>) -> Self {
         Self {
             audio,
-            usage: Usage::default(),
-            provider: String::new(),
-            model: None,
-            response_id: None,
-            provider_request_id: None,
-            raw: serde_json::Value::Null,
+            ..Self::default()
         }
     }
 }

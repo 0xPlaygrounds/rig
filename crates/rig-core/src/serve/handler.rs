@@ -8,10 +8,7 @@
 //! ```
 
 use std::{
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex, OnceLock},
     task::Poll,
 };
 
@@ -128,12 +125,18 @@ impl<T: Serve> Handler for T {
         self.descriptor()
     }
 
-    fn dispatch(&self, kind: EffectKind, dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply> {
+    fn dispatch(&self, kind: EffectKind, mut dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply> {
         let streaming = dispatch.is_stream();
-        let level = dispatch.observer.clone().map(Level::enter);
+        // Forwarding passes the same dispatch. Only the outermost call claims
+        // its reply, unless a layer transfers observation to a fresh slot.
+        let observer = if std::mem::replace(&mut dispatch.forwarded, true) {
+            None
+        } else {
+            dispatch.observer.clone()
+        };
         Box::pin(async move {
             let reply = self.serve(kind, dispatch).await;
-            let seen = level.as_ref().and_then(Level::take_observer);
+            let seen = observer.and_then(|slot| lock(&slot).take());
             reply.observed(streaming, seen)
         })
     }
@@ -186,32 +189,6 @@ impl<H: Serve + ?Sized> Serve for Arc<H> {
 
     fn checks_requests(&self) -> bool {
         (**self).checks_requests()
-    }
-}
-
-/// One handler serving a dispatch, counted in the dispatch's observer slot
-/// until it answers or is dropped.
-struct Level(Arc<ObserverSlot>);
-
-impl Level {
-    fn enter(slot: Arc<ObserverSlot>) -> Self {
-        slot.serving.fetch_add(1, Ordering::AcqRel);
-        Self(slot)
-    }
-
-    /// Only the outermost handler records, including what it publishes
-    /// after its inner handler answers.
-    fn take_observer(&self) -> Option<Observed> {
-        if self.0.serving.load(Ordering::Acquire) != 1 {
-            return None;
-        }
-        lock(&self.0.observed).take()
-    }
-}
-
-impl Drop for Level {
-    fn drop(&mut self) {
-        self.0.serving.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -526,30 +503,14 @@ impl Reply {
     }
 }
 
-/// Shared recording state and nesting counter for an observed dispatch.
-struct ObserverSlot {
-    observed: Mutex<Option<Observed>>,
-    /// How many handlers serve this dispatch now, one inside another: only the
-    /// outermost tells the observer, once it answered.
-    serving: AtomicUsize,
-}
-
-impl ObserverSlot {
-    fn new(observed: Observed) -> Arc<Self> {
-        Arc::new(Self {
-            observed: Mutex::new(Some(observed)),
-            serving: AtomicUsize::new(0),
-        })
-    }
-}
-
 /// An effect's identity, requested delivery mode, and driver-provided scopes.
 /// Reply transport and cancellation remain owned by the driver.
 pub struct Dispatch {
     id: EffectId,
     streaming: bool,
     scopes: Vec<Arc<dyn std::any::Any + Send + Sync>>,
-    observer: Option<Arc<ObserverSlot>>,
+    observer: Option<Arc<Mutex<Option<Observed>>>>,
+    forwarded: bool,
 }
 
 impl Dispatch {
@@ -560,6 +521,7 @@ impl Dispatch {
             streaming,
             scopes: Vec::new(),
             observer: None,
+            forwarded: false,
         }
     }
 
@@ -603,19 +565,20 @@ impl Dispatch {
     /// it wraps.
     pub fn recorded_by(mut self, recorder: Arc<dyn super::Recorder + Send + Sync>) -> Self {
         let published = self.scope::<crate::tool::PublishedContext>();
-        self.observer = Some(ObserverSlot::new(Observed {
+        self.forwarded = false;
+        self.observer = Some(Arc::new(Mutex::new(Some(Observed {
             recorder,
             id: self.id,
             published,
             streamed: false,
             told: false,
-        }));
+        }))));
         self
     }
 
     pub(crate) fn patched(&mut self, kind: &EffectKind) {
         if let Some(slot) = &self.observer
-            && let Some(seen) = lock(&slot.observed).as_mut()
+            && let Some(seen) = lock(slot).as_mut()
         {
             seen.recorder.patch(seen.id, kind.clone());
         }
@@ -625,24 +588,19 @@ impl Dispatch {
     /// is dropped, since replay reruns the layers.
     pub(crate) fn discard(&mut self) {
         if let Some(slot) = &self.observer
-            && let Some(mut seen) = lock(&slot.observed).take()
+            && let Some(mut seen) = lock(slot).take()
         {
             seen.told = true;
             seen.recorder.discard(seen.id);
         }
     }
 
-    pub(crate) fn inner(&mut self) -> Self {
-        let observer = self
-            .observer
-            .as_ref()
-            .and_then(|slot| lock(&slot.observed).take());
-        Self {
-            id: self.id,
-            streaming: self.streaming,
-            scopes: self.scopes.clone(),
-            observer: observer.map(ObserverSlot::new),
+    pub(crate) fn inner(mut self) -> Self {
+        if let Some(slot) = self.observer.take() {
+            self.observer = Some(Arc::new(Mutex::new(lock(&slot).take())));
         }
+        self.forwarded = false;
+        self
     }
 }
 

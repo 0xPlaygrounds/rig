@@ -1067,6 +1067,13 @@ async fn live_multiple_embeddings_per_document_use_best_embedding() -> anyhow::R
         "top_n_ids should return each document once using its best embedding: {id_results:?}"
     );
 
+    let docs = SqliteSearchFilter::eq("category", serde_json::json!("docs"));
+    let filtered = top_ids(&index, Some(docs)).await?;
+    anyhow::ensure!(
+        filtered.as_slice() == ["multi"],
+        "the second embedding must carry its document's indexed metadata: {filtered:?}"
+    );
+
     let threshold_req =
         VectorSearchRequest::<SqliteSearchFilter>::new("needle", 2).with_threshold(1.0);
     let threshold_results = index.top_n::<TestDocument>(threshold_req.clone()).await?;

@@ -1213,21 +1213,12 @@ fn admit<C>(route: AudioRoute, ready: bool, input: &LiveInput<C>) -> Result<(), 
     Err(LiveError::Unsupported(why))
 }
 
-/// Queue `event` on the control lane.
+/// Serialize `event` directly onto the control lane.
 pub(crate) fn send<W: LiveWire, E>(
     out: &mut Tx<W, LiveEvent<E>>,
-    event: Value,
+    event: impl Serialize,
 ) -> Result<(), ProviderError> {
-    out.send(LiveLane::Control, event.to_string())
-}
-
-/// Serialize `event` directly to JSON and queue it on the control lane without
-/// allocating an intermediate `serde_json::Value`.
-pub(crate) fn send_typed<W: LiveWire, E, T: Serialize>(
-    out: &mut Tx<W, LiveEvent<E>>,
-    event: &T,
-) -> Result<(), ProviderError> {
-    let frame = serde_json::to_string(event).map_err(|error| {
+    let frame = serde_json::to_string(&event).map_err(|error| {
         ProviderError::Response(format!("live event serialization failed: {error}"))
     })?;
     out.send(LiveLane::Control, frame)

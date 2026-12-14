@@ -556,16 +556,14 @@ fn a_debug_printed_request_hides_the_key_it_sends() {
             bearer.as_str(),
         ),
         (
-            gemini
-                .completion("gemini-3.8-flash")
+            gemini::completion::GenerateContent::new(gemini.clone(), "gemini-3.8-flash")
                 .encode(probe(), Mode::Unary)
                 .map(|e| e.request),
             "x-goog-api-key",
             KEY,
         ),
         (
-            gemini
-                .interactions("gemini-3.8-flash")
+            gemini::interactions_api::Interactions::new(gemini, "gemini-3.8-flash")
                 .encode(probe(), Mode::Unary)
                 .map(|e| e.request),
             "x-goog-api-key",

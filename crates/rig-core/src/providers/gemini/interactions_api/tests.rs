@@ -2,12 +2,12 @@ use super::*;
 use crate::completion::{CompletionRequest, Message, ToolDefinition};
 use crate::json_utils::remove_preserving_order;
 use crate::message::{self, ToolChoice as MessageToolChoice};
+use crate::providers::gemini::{GeminiConfig, completion::GenerateContent};
 use serde_json::json;
 
 /// The body `request` builds on the Gemini 2.5 wire.
 fn body_of(request: CompletionRequest) -> Value {
-    let wire =
-        crate::providers::gemini::GeminiConfig::new("test-key").interactions("gemini-2.5-flash");
+    let wire = Interactions::new(GeminiConfig::new("test-key"), "gemini-2.5-flash");
     json_of(&wire, request, None).expect("request should build")
 }
 
@@ -49,8 +49,7 @@ fn test_create_request_body_simple() {
         .max_tokens(128)
         .tool_choice(MessageToolChoice::Required);
 
-    let wire =
-        crate::providers::gemini::GeminiConfig::new("test-key").interactions("gemini-2.5-flash");
+    let wire = Interactions::new(GeminiConfig::new("test-key"), "gemini-2.5-flash");
     let result = json_of(&wire, request, Some(false)).expect("request should build");
 
     assert_eq!(result["model"], "gemini-2.5-flash");
@@ -139,8 +138,7 @@ fn test_tool_result_without_provider_id_sends_minted_call_id() {
             content: vec![message::ToolResultContent::text("ok")],
         },
     ))];
-    let wire =
-        crate::providers::gemini::GeminiConfig::new("test-key").interactions("gemini-2.5-flash");
+    let wire = Interactions::new(GeminiConfig::new("test-key"), "gemini-2.5-flash");
     let spelled = crate::providers::internal::wire_ids::WireIds::for_target(
         &history,
         &wire,
@@ -326,8 +324,7 @@ fn encoded_steps(wire: &Interactions, history: Vec<Message>) -> Vec<Value> {
 /// and the call is rebuilt from its canonical fields.
 #[test]
 fn another_model_gets_the_canonical_turn() {
-    let wire = crate::providers::gemini::GeminiConfig::new("test-key")
-        .interactions("gemini-3-pro-preview");
+    let wire = Interactions::new(GeminiConfig::new("test-key"), "gemini-3-pro-preview");
     let steps = encoded_steps(
         &wire,
         vec![
@@ -402,7 +399,7 @@ use crate::wire::{Mode, Wire};
 const UNARY_INTERACTION: &str = r#"{"created":"1970-01-01T00:00:00Z","id":"v1_REDACTED_1","model":"gemini-3-flash-preview","object":"interaction","service_tier":"standard","status":"completed","steps":[{"signature":"signature_REDACTED_1","type":"thought"},{"content":[{"text":"1. Hummingbirds are the only birds capable of flying **backwards**.\n2. Their hearts can beat up to **1,260 times per minute**.","type":"text"}],"type":"model_output"}],"updated":"1970-01-01T00:00:00Z","usage":{"input_tokens_by_modality":[{"modality":"text","tokens":14}],"raw_prompt_token":39,"total_cached_tokens":0,"total_input_tokens":14,"total_output_tokens":34,"total_thought_tokens":222,"total_tokens":270,"total_tool_use_tokens":0}}"#;
 
 fn interactions_wire() -> Interactions {
-    crate::providers::gemini::GeminiConfig::new("test-key").interactions("gemini-3-flash-preview")
+    Interactions::new(GeminiConfig::new("test-key"), "gemini-3-flash-preview")
 }
 
 fn probe() -> CompletionRequest {
@@ -446,7 +443,7 @@ fn sole(encoded: &crate::wire::Encoded) -> &http::Request<crate::wire::Body> {
 /// onward. These are byte for byte the two requests the client layer sent.
 #[test]
 fn one_interaction_is_polled_unary_and_resumed_streamed() {
-    let gemini = crate::providers::gemini::GeminiConfig::new("test-key");
+    let gemini = GeminiConfig::new("test-key");
 
     let poll = InteractionResume::new(gemini.clone(), "v1_REDACTED_1")
         .encode(probe(), Mode::Unary)
@@ -495,10 +492,7 @@ fn one_interaction_is_polled_unary_and_resumed_streamed() {
 #[tokio::test]
 async fn a_polled_interaction_folds_its_steps_and_keeps_the_document() {
     let response = crate::driver::Model::new(
-        InteractionResume::new(
-            crate::providers::gemini::GeminiConfig::new("test-key"),
-            "v1_REDACTED_1",
-        ),
+        InteractionResume::new(GeminiConfig::new("test-key"), "v1_REDACTED_1"),
         RecordingHttpClient::new(UNARY_INTERACTION),
     )
     .call(probe())
@@ -595,9 +589,12 @@ fn a_string_source_is_the_same_inline_data_on_both_gemini_wires() -> anyhow::Res
             ],
         })
     };
-    let config = crate::providers::gemini::GeminiConfig::new("test-key");
-    let generate = sent_data(&config.completion("gemini-2.5-flash"), request())?;
-    let interactions = sent_data(&config.interactions("gemini-2.5-flash"), request())?;
+    let config = GeminiConfig::new("test-key");
+    let generate = sent_data(
+        &GenerateContent::new(config.clone(), "gemini-2.5-flash"),
+        request(),
+    )?;
+    let interactions = sent_data(&Interactions::new(config, "gemini-2.5-flash"), request())?;
 
     anyhow::ensure!(
         generate == vec![png.to_owned(), pdf.to_owned()],
@@ -622,8 +619,7 @@ fn the_wire_answers_from_the_facts_it_is_given() {
 
     let vendor = crate::providers::registry::ProviderId::catalog("gcp.gemini").expect("a vendor");
     let spec = ModelSpec::new(vendor, "gemini-2.5-flash").with_max_output_tokens(1_234);
-    let wire = crate::providers::gemini::GeminiConfig::new("test-key")
-        .interactions("gemini-2.5-flash")
+    let wire = Interactions::new(GeminiConfig::new("test-key"), "gemini-2.5-flash")
         .with_facts(ModelFacts::new(spec));
     let bound = wire.facts().and_then(ModelFacts::spec);
     assert_eq!(bound.and_then(|spec| spec.max_output_tokens), Some(1_234));
@@ -644,11 +640,8 @@ fn a_resume_keeps_the_facts_it_is_given() {
 
     let vendor = crate::providers::registry::ProviderId::catalog("gcp.gemini").expect("a vendor");
     let spec = ModelSpec::new(vendor, "gemini-2.5-flash").with_max_output_tokens(1_234);
-    let resume = InteractionResume::new(
-        crate::providers::gemini::GeminiConfig::new("test-key"),
-        "v1_REDACTED_1",
-    )
-    .with_facts(ModelFacts::new(spec));
+    let resume = InteractionResume::new(GeminiConfig::new("test-key"), "v1_REDACTED_1")
+        .with_facts(ModelFacts::new(spec));
     let facts = resume.facts().expect("a resume has facts");
     assert_eq!(
         facts
@@ -660,7 +653,7 @@ fn a_resume_keeps_the_facts_it_is_given() {
 
 #[test]
 fn resume_refuses_an_id_that_retargets_the_path() {
-    let gemini = crate::providers::gemini::GeminiConfig::new("test-key");
+    let gemini = GeminiConfig::new("test-key");
     for id in ["../cachedContents/abc", "abc?alt=json", "a/b", "abc#frag"] {
         let encoded = InteractionResume::new(gemini.clone(), id).encode(probe(), Mode::Unary);
         assert!(

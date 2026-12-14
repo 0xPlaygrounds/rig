@@ -21,8 +21,8 @@ use crate::json_utils::remove_preserving_order;
 #[cfg(test)]
 use crate::message::DocumentMediaType;
 use crate::message::{
-    AssistantContent, AssistantMessage, DocumentSourceKind as Source, Message, MimeType, ToolCall,
-    ToolResult, UserContent,
+    AssistantContent, AssistantMessage, Attachment, DocumentSourceKind as Source, MediaLink,
+    Message, MimeType, ToolCall, ToolResult, UserContent,
 };
 use crate::operation::{Block, CallFragment, Completion, Finish};
 use crate::providers::internal::object;
@@ -36,7 +36,7 @@ use crate::wire::{
 use finish::{envelope_message, finish_reason, native_finish_reason, provider_error_envelope};
 
 use super::dto::{merge_fields, merge_fields_excluding};
-use super::route::{Document, Link, strict_flag};
+use super::route::strict_flag;
 use super::{BodyRewrite, OpenAIConfig, OutputCap, Quirks, Route};
 
 /// The chat-completions wire: a provider configuration, a model, and the
@@ -83,7 +83,9 @@ fn user_part(part: &UserContent) -> Result<Value, EncodeError> {
             _ => return Err(unsendable("audio")),
         },
         UserContent::Video(video) => {
-            let url = Link::new(&video.data, video.media_type.as_ref())
+            let url = video
+                .data
+                .link(video.media_type.as_ref())
                 .ok_or_else(|| unsendable("a video"))?
                 .url();
             object! {"type": "video_url", "video_url": object! {"url": url}}
@@ -889,7 +891,7 @@ impl crate::completion::ReplayTarget for Chat {
             Media::Image(image, place) => {
                 parts
                     && place != crate::completion::Place::Assistant
-                    && Link::new(&image.data, image.media_type.as_ref()).is_some()
+                    && image.link().is_some()
                     // Ollama reads an image as data and never fetches a URL.
                     && !(dialect.name == super::dialects::OLLAMA.name
                         && matches!(image.data, Source::Url(_)))
@@ -900,16 +902,16 @@ impl crate::completion::ReplayTarget for Chat {
                     && rewrite != BodyRewrite::Mistral
                     && ![super::dialects::OPENAI.name, super::dialects::AZURE.name]
                         .contains(&dialect.name)
-                    && Link::new(&video.data, video.media_type.as_ref()).is_some()
+                    && video.data.link(video.media_type.as_ref()).is_some()
             }
-            Media::Document(document) => match Route::Chat.document(document) {
-                Some(Document::Text(_)) => true,
-                Some(Document::Id(_)) => files && dialect.quirks.accepts_file_ids,
-                Some(Document::Pdf(Link::Inline(..))) => files,
-                Some(Document::Pdf(Link::Url(_))) => {
+            Media::Document(document) => match document.attachment(false) {
+                Some(Attachment::Text(_)) => true,
+                Some(Attachment::Id(_)) => files && dialect.quirks.accepts_file_ids,
+                Some(Attachment::Link(MediaLink::Inline(..))) => files,
+                Some(Attachment::Link(MediaLink::Url(_))) => {
                     matches!(rewrite, BodyRewrite::OpenRouter | BodyRewrite::Mistral)
                 }
-                Some(Document::Remote(_)) | None => false,
+                None => false,
             },
         }
     }

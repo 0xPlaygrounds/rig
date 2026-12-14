@@ -69,9 +69,9 @@ use base64::Engine as _;
 use base64::prelude::{BASE64_STANDARD, BASE64_STANDARD_NO_PAD};
 
 use crate::message::{
-    Api, AssistantContent, AssistantMessage, CallId, DocumentData, DocumentMediaType,
+    Api, AssistantContent, AssistantMessage, Audio, CallId, DocumentContent, DocumentData,
     DocumentSourceKind, ImageMediaType, Message, Origin, StopReason, Text, ToolResult,
-    ToolResultContent, UserContent,
+    ToolResultContent, UserContent, Video,
 };
 use crate::tool::feedback;
 use crate::wasm_compat::WasmCompatSync;
@@ -1630,66 +1630,47 @@ fn user<'a>(
 ) {
     let mut attached = Vec::new();
     let content = rewrite(content, |part, previous| {
-        let placeholder = match part {
+        let part = encoded_part(part).map_or(Cow::Borrowed(part), Cow::Owned);
+        let placeholder = match &*part {
             UserContent::Text(text) => {
-                return (!text.text.trim().is_empty()).then_some(Cow::Borrowed(part));
+                return (!text.text.trim().is_empty()).then_some(part);
             }
             UserContent::Image(_) if !form.accepts.user_images => IMAGE_OMITTED,
             UserContent::Image(image) => {
                 let image = normalized_image(image);
                 if form.sends(&image, Place::User) {
                     return Some(match image {
-                        Cow::Borrowed(_) => Cow::Borrowed(part),
+                        Cow::Borrowed(_) => part,
                         Cow::Owned(image) => Cow::Owned(UserContent::Image(image)),
                     });
                 }
                 IMAGE_UNSENDABLE
             }
             UserContent::Audio(audio) => {
-                let mut audio = audio.clone();
-                audio.data = sendable(audio.data);
                 if !matches!(audio.data, DocumentSourceKind::Unknown)
-                    && form.target.encodes(form.model, Media::Audio(&audio))
+                    && form.target.encodes(form.model, Media::Audio(audio))
                 {
-                    return Some(Cow::Owned(UserContent::Audio(audio)));
+                    return Some(part);
                 }
                 AUDIO_UNSENDABLE
             }
             UserContent::Video(video) => {
-                let mut video = video.clone();
-                video.data = sendable(video.data);
                 if !matches!(video.data, DocumentSourceKind::Unknown)
-                    && form.target.encodes(form.model, Media::Video(&video))
+                    && form.target.encodes(form.model, Media::Video(video))
                 {
-                    return Some(Cow::Owned(UserContent::Video(video)));
+                    return Some(part);
                 }
                 VIDEO_UNSENDABLE
             }
             UserContent::Document(document) => {
-                let mut document = document.clone();
-                if let DocumentData::File(source) = document.data {
-                    document.data = DocumentData::File(sendable(source));
-                }
-                if document.data != DocumentData::File(DocumentSourceKind::Unknown)
-                    && form.target.encodes(form.model, Media::Document(&document))
+                if !matches!(
+                    document.data,
+                    DocumentData::File(DocumentSourceKind::Unknown)
+                ) && form.target.encodes(form.model, Media::Document(document))
                 {
-                    return Some(Cow::Owned(UserContent::Document(document)));
+                    return Some(part);
                 }
-                // Base64 of a media type other than PDF that decodes as
-                // UTF-8 is text the wire can still read.
-                let text = match document.data {
-                    DocumentData::Text(text) => Some(text),
-                    DocumentData::File(DocumentSourceKind::Base64(data))
-                        if !matches!(document.media_type, None | Some(DocumentMediaType::PDF)) =>
-                    {
-                        BASE64_STANDARD
-                            .decode(data.as_bytes())
-                            .ok()
-                            .and_then(|bytes| String::from_utf8(bytes).ok())
-                    }
-                    DocumentData::File(_) => None,
-                };
-                if let Some(text) = text {
+                if let Some(text) = document.text() {
                     return Some(Cow::Owned(UserContent::text(text)));
                 }
                 DOCUMENT_UNSENDABLE
@@ -1698,7 +1679,7 @@ fn user<'a>(
                 let renamed = ids.answer(&result.call).filter(|id| **id != result.call);
                 let content = result_parts(result, form, &mut attached);
                 if renamed.is_none() && matches!(content, Cow::Borrowed(_)) {
-                    return Some(Cow::Borrowed(part));
+                    return Some(part);
                 }
                 return Some(Cow::Owned(UserContent::ToolResult(ToolResult {
                     call: renamed.map_or_else(|| result.call.clone(), Cow::into_owned),
@@ -1800,22 +1781,52 @@ fn result_text(result: &ToolResult) -> String {
     )
 }
 
-/// `source` with raw bytes given as base64, which every wire that takes
-/// inline data reads.
-fn sendable(source: DocumentSourceKind) -> DocumentSourceKind {
-    match source {
-        DocumentSourceKind::Raw(bytes) => DocumentSourceKind::Base64(BASE64_STANDARD.encode(bytes)),
-        source => source,
-    }
+/// Convert only raw payloads. A normalized message can keep its original Arc.
+fn encoded_part(part: &UserContent) -> Option<UserContent> {
+    let inline = |source: &DocumentSourceKind| match source {
+        DocumentSourceKind::Raw(bytes) => {
+            Some(DocumentSourceKind::Base64(BASE64_STANDARD.encode(bytes)))
+        }
+        _ => None,
+    };
+    Some(match part {
+        UserContent::Audio(audio) => UserContent::Audio(Audio {
+            data: inline(&audio.data)?,
+            media_type: audio.media_type.clone(),
+        }),
+        UserContent::Video(video) => UserContent::Video(Video {
+            data: inline(&video.data)?,
+            media_type: video.media_type.clone(),
+            additional_params: video.additional_params.clone(),
+        }),
+        UserContent::Document(document) => {
+            let DocumentData::File(data) = &document.data else {
+                return None;
+            };
+            UserContent::Document(DocumentContent {
+                data: inline(data)?.into(),
+                media_type: document.media_type.clone(),
+                additional_params: document.additional_params.clone(),
+            })
+        }
+        _ => return None,
+    })
 }
 
 /// Encode raw bytes and infer missing inline image types only once.
 fn normalized_image(image: &crate::message::Image) -> Cow<'_, crate::message::Image> {
-    let mut image = Cow::Borrowed(image);
     if let DocumentSourceKind::Raw(bytes) = &image.data {
-        let encoded = BASE64_STANDARD.encode(bytes);
-        image.to_mut().data = DocumentSourceKind::Base64(encoded);
+        return Cow::Owned(crate::message::Image {
+            data: DocumentSourceKind::Base64(BASE64_STANDARD.encode(bytes)),
+            media_type: image
+                .media_type
+                .clone()
+                .or_else(|| ImageMediaType::sniff(bytes)),
+            detail: image.detail.clone(),
+            native: image.native.clone(),
+        });
     }
+    let mut image = Cow::Borrowed(image);
     if image.media_type.is_none()
         && let DocumentSourceKind::Base64(data) = &image.data
         && let Some(kind) = sniffed(data)

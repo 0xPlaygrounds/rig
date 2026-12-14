@@ -32,7 +32,7 @@
 use std::ffi::OsString;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -355,35 +355,28 @@ fn start(
     };
     let args = called.args.clone();
     let top_scoped = args.dir.is_some() || args.tools.is_some();
-    let (chain, jobs) = match (args.task, args.tasks, args.chain) {
-        (Some(task), None, None) => (
-            false,
-            Ok(vec![Job {
-                task,
-                dir: args.dir,
-                tools: args.tools,
-            }]),
+    let chain = args.chain.is_some();
+    let jobs = match (args.task, args.tasks, args.chain) {
+        (Some(task), None, None) => Ok(vec![Job {
+            task,
+            dir: args.dir,
+            tools: args.tools,
+        }]),
+        (None, Some(_), None) | (None, None, Some(_)) if top_scoped => Err(
+            "`dir` and `tools` only apply to `task`; set them on each entry of `tasks` or `chain`"
+                .to_owned(),
         ),
-        (None, Some(_), None) | (None, None, Some(_)) if top_scoped => (
-            false,
-            Err(
-                "`dir` and `tools` only apply to `task`; set them on each entry of `tasks` or \
-                 `chain`"
-                    .to_owned(),
-            ),
-        ),
-        (None, Some(jobs), None) if !jobs.is_empty() => (false, Ok(jobs)),
-        (None, None, Some(jobs)) if !jobs.is_empty() => (true, Ok(jobs)),
-        _ => (
-            false,
-            Err("give one of `task`, `tasks` or `chain`".to_owned()),
-        ),
+        (None, Some(jobs), None) | (None, None, Some(jobs)) if !jobs.is_empty() => Ok(jobs),
+        _ => Err("give one of `task`, `tasks` or `chain`".to_owned()),
     };
     let timeout = timeout(args.timeout, set.timeout_secs);
     let planned: Result<Vec<_>, String> = jobs.and_then(|jobs| {
         timeout.as_ref().map_err(Clone::clone)?;
-        jobs.iter()
-            .map(|job| Ok((job.task.clone(), lent.child(job)?)))
+        jobs.into_iter()
+            .map(|job| {
+                let child = lent.child(&job)?;
+                Ok((job.task, child))
+            })
             .collect()
     });
     let mut launcher = processes.launcher();
@@ -515,45 +508,39 @@ impl Runner {
         // The call's, so a stop reaches the children of every thread.
         let call = Scope::current().unwrap_or_default();
         // `at_once` threads each take the next task until none is left.
-        let next = AtomicUsize::new(0);
-        let done: Vec<_> = jobs.iter().map(|_| Mutex::new(None)).collect();
-        std::thread::scope(|scope| {
-            let mut workers = Vec::new();
-            for _ in 0..self.at_once.get().min(jobs.len()) {
-                let (call, next, done, jobs) = (&call, &next, &done, &jobs);
-                let worker = move || loop {
-                    let at = next.fetch_add(1, Ordering::Relaxed);
-                    let (Some((_, (args, dir))), Some(slot)) = (jobs.get(at), done.get(at)) else {
-                        break;
-                    };
-                    let report = call.enter(|| self.child(args, dir));
-                    if let Ok(mut slot) = slot.lock() {
-                        *slot = Some(report);
+        let mut done = vec![None; jobs.len()];
+        {
+            let queue = Mutex::new(jobs.iter().zip(&mut done));
+            // Release the queue before running the child. Each job owns its result slot.
+            let next = || queue.lock().ok()?.next();
+            std::thread::scope(|scope| {
+                let worker = || {
+                    while let Some(((_, (args, dir)), slot)) = next() {
+                        *slot = Some(call.enter(|| self.child(args, dir)));
                     }
                 };
-                workers.extend(std::thread::Builder::new().spawn_scoped(scope, worker).ok());
-            }
-            // Joined, so a task's crash fails only that task.
-            for worker in workers {
-                worker.join().ok();
-            }
-        });
-        let reports: Vec<_> = (done.into_iter())
-            .map(|slot| slot.into_inner().ok().flatten())
-            .map(|report| {
-                let crashed = "its thread crashed or could not start".to_owned();
-                report.unwrap_or_else(|| (Err(crashed), String::new()))
-            })
-            .collect();
-        if let [(answer, note)] = reports.as_slice() {
-            return answer
-                .clone()
-                .map(|text| text + note)
-                .map_err(|why| why + note);
+                let workers: Vec<_> = (0..self.at_once.get().min(jobs.len()))
+                    .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, worker).ok())
+                    .collect();
+                // Joined, so a task's crash fails only that task.
+                for worker in workers {
+                    worker.join().ok();
+                }
+            });
         }
-        let answered = reports.iter().filter(|(answer, _)| answer.is_ok()).count();
-        let mut text = format!("{answered} of {} helpers answered.", reports.len());
-        for (index, ((task, _), (answer, note))) in jobs.iter().zip(&reports).enumerate() {
+        let crashed = || {
+            let why = "its thread crashed or could not start".to_owned();
+            (Err(why), String::new())
+        };
+        if let [slot] = done.as_mut_slice() {
+            let (answer, note) = slot.take().unwrap_or_else(crashed);
+            return answer.map(|text| text + &note).map_err(|why| why + &note);
+        }
+        let reports = done.iter().flatten();
+        let answered = reports.filter(|(answer, _)| answer.is_ok()).count();
+        let mut text = format!("{answered} of {} helpers answered.", jobs.len());
+        for (index, ((task, _), slot)) in jobs.iter().zip(done).enumerate() {
+            let (answer, note) = slot.unwrap_or_else(crashed);
             let task: String = task
                 .lines()
                 .next()
@@ -676,16 +663,17 @@ impl Read {
         let Ok(event) = serde_json::from_slice::<Value>(&line) else {
             return;
         };
-        let field = |key: &str| event.get(key).and_then(Value::as_str).map(str::to_owned);
+        let field = |key: &str| event.get(key).and_then(Value::as_str);
+        let owned = |key| field(key).map(str::to_owned);
         self.version = self.version.or(event.get("v").and_then(Value::as_u64));
-        match field("type").as_deref() {
-            Some("ready") => self.session = field("session"),
+        match field("type") {
+            Some("ready") => self.session = owned("session"),
             Some("usage") if self.version == Some(VERSION) => {
-                let usage = event.get("usage").cloned().unwrap_or_default();
-                match rig_core::json_utils::from_value::<Usage>(&usage) {
+                let usage = event.get("usage").unwrap_or(&Value::Null);
+                match rig_core::json_utils::from_value::<Usage>(usage) {
                     Ok(usage) => {
                         self.spent.record(&usage);
-                        reports.send(field("model"), usage);
+                        reports.send(owned("model"), usage);
                     }
                     Err(_) => self.unread = true,
                 }
@@ -693,13 +681,13 @@ impl Read {
             Some("exit") => {
                 let code = event.get("code").and_then(Value::as_u64).unwrap_or(1);
                 let complete = event.get("usage_complete") == Some(&Value::Bool(true));
-                self.exit = Some((code, field("answer"), complete));
-                self.error = field("error").or(self.error.take());
+                self.exit = Some((code, owned("answer"), complete));
+                self.error = owned("error").or(self.error.take());
             }
-            Some("notice") if field("level").as_deref() == Some("error") => {
-                self.error = field("text");
+            Some("notice") if field("level") == Some("error") => {
+                self.error = owned("text");
             }
-            Some("turn_end") if field("error").is_some() => self.error = field("error"),
+            Some("turn_end") if field("error").is_some() => self.error = owned("error"),
             _ => {}
         }
     }
@@ -737,18 +725,16 @@ impl Read {
 
     /// Its session and what it spent, for the end of its text.
     fn note(&self) -> String {
-        let session = self
-            .session
-            .as_ref()
-            .map(|session| format!("session {session}"));
         let spent = match (self.known(), self.spent.calls) {
             (true, 0) => "no model call".to_owned(),
             (true, _) => self.spent.cost_or_tokens(),
             (false, 0) => "spend unknown".to_owned(),
             (false, _) => format!("at least {}, the rest unknown", self.spent.cost_or_tokens()),
         };
-        let said: Vec<String> = session.into_iter().chain([spent]).collect();
-        format!("\n[helper {}]", said.join(", "))
+        match &self.session {
+            Some(session) => format!("\n[helper session {session}, {spent}]"),
+            None => format!("\n[helper {spent}]"),
+        }
     }
 }
 

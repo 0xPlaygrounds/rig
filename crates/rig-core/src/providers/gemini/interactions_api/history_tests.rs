@@ -10,18 +10,19 @@ use crate::message::{
     AssistantContent, CallId, Image, ImageMediaType, Message, StopReason, ToolName, ToolResult,
     ToolResultContent, UserContent,
 };
+use crate::providers::gemini::{GeminiConfig, completion::GenerateContent};
 use crate::test_utils::history::{assert_restated_agrees, decode};
 use crate::wire::{Mode, Wire, WireFrame};
 use serde_json::{Value, json};
 
 const MODEL: &str = "gemini-3-flash-preview";
 
-fn config() -> crate::providers::gemini::GeminiConfig {
-    crate::providers::gemini::GeminiConfig::new("test-key")
+fn config() -> GeminiConfig {
+    GeminiConfig::new("test-key")
 }
 
 fn wire(model: &str) -> Interactions {
-    config().interactions(model)
+    Interactions::new(config(), model)
 }
 
 fn frame(value: Value) -> WireFrame {
@@ -351,7 +352,7 @@ fn a_multi_part_result_reaches_gemini_2_as_one_string() {
 /// and a `models/` prefix does not hide the version.
 #[test]
 fn every_gemini_wire_classifies_a_model_alike() {
-    let rest = crate::providers::gemini::GeminiConfig::new("k").completion(MODEL);
+    let rest = GenerateContent::new(GeminiConfig::new("k"), MODEL);
     for model in [
         "gemini-flash-latest",
         "models/gemini-2.5-flash",

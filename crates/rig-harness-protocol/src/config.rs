@@ -603,15 +603,6 @@ pub fn renamed(plugin: &str) -> Option<&'static str> {
         .map(|(_, now)| *now)
 }
 
-/// The `[plugins]` table of one file, checked.
-#[derive(Default)]
-struct Changes {
-    enable: Vec<String>,
-    disable: Vec<String>,
-    off: Vec<String>,
-    extra: Vec<Extra>,
-}
-
 /// The plugins the home's settings file `home` turns on, over
 /// [`BUILT_IN`]'s defaults: its `disable`, then its `enable`, then those
 /// its `off` branches hold turned off.
@@ -627,50 +618,8 @@ pub fn plugins(home: &SettingsFile) -> Result<Plugins, Error> {
         table: "plugins".to_owned(),
         problem,
     };
-    let changes = changes(home).map_err(invalid)?;
-    let mut choices = HashMap::new();
-    for (list, plugins) in [("enable", &changes.enable), ("disable", &changes.disable)] {
-        for plugin in plugins {
-            if built_in(plugin).is_some()
-                || changes.extra.iter().any(|extra| extra.plugin == *plugin)
-            {
-                choices.insert(plugin.as_str(), list == "enable");
-                continue;
-            }
-            let fix = format!("`rig plugin disable {plugin}` takes it out");
-            let problem = if is_branch(plugin, &changes.extra) {
-                format!(
-                    "`{plugin}` in `{list}` is a branch, and branches go in [plugins] off: {fix}"
-                )
-            } else if let Some(now) = renamed(plugin) {
-                format!(
-                    "unknown plugin `{plugin}` in `{list}`, now `{now}`: {fix}, then \
-                     `rig plugin {list} {now}` sets the new one"
-                )
-            } else if list == "enable" && extra_path(plugin).is_ok() {
-                format!(
-                    "unknown plugin `{plugin}` in `{list}`: {fix}, or `rig plugin add {plugin}` \
-                     with its crate's source adds it"
-                )
-            } else {
-                format!("unknown plugin `{plugin}` in `{list}`: {fix}")
-            };
-            return Err(invalid(problem));
-        }
-    }
-    for branch in &changes.off {
-        if !is_branch(branch, &changes.extra) {
-            return Err(invalid(format!(
-                "unknown branch `{branch}` in `off`, which holds no plugin: \
-                 `rig plugin disable {branch}` takes it out"
-            )));
-        }
-    }
-    let mut chosen = Plugins {
-        off: changes.off,
-        extra: changes.extra,
-        ..Plugins::default()
-    };
+    let mut chosen = Plugins::default();
+    let choices = choices(home, &mut chosen).map_err(invalid)?;
     for (krate, name, builtin) in catalog(&chosen.extra) {
         let default = builtin.is_none_or(|it| it.on);
         if !choices.get(name).copied().unwrap_or(default) {
@@ -700,18 +649,23 @@ pub fn chosen(home: &crate::Home) -> Result<Plugins, Error> {
     plugins(&SettingsFile::read(&home.settings())?)
 }
 
-/// The `[plugins]` table of `file`.
-fn changes(file: &SettingsFile) -> Result<Changes, String> {
+/// Reads the branches and extras into `chosen` and borrows the individual
+/// overrides from the document until the catalog has been checked.
+fn choices<'a>(
+    file: &'a SettingsFile,
+    chosen: &mut Plugins,
+) -> Result<HashMap<&'a str, bool>, String> {
     let Some(item) = file.document.get("plugins") else {
-        return Ok(Changes::default());
+        return Ok(HashMap::new());
     };
     let table = item.as_table_like().ok_or("not a table")?;
-    let mut changes = Changes::default();
+    let mut enable = Vec::new();
+    let mut disable = Vec::new();
     for (key, value) in table.iter() {
         match key {
-            "enable" => changes.enable = names(key, value)?,
-            "disable" => changes.disable = names(key, value)?,
-            "off" => changes.off = names(key, value)?,
+            "enable" => enable = names(key, value)?,
+            "disable" => disable = names(key, value)?,
+            "off" => chosen.off = names(key, value)?.into_iter().map(str::to_owned).collect(),
             "extra" => {
                 let tables = value
                     .as_array_of_tables()
@@ -719,14 +673,14 @@ fn changes(file: &SettingsFile) -> Result<Changes, String> {
                 for (index, table) in tables.iter().enumerate() {
                     let extra = self::extra(table, file.directory())
                         .map_err(|why| format!("[[plugins.extra]] {}: {why}", index + 1))?;
-                    if changes
+                    if chosen
                         .extra
                         .iter()
                         .any(|other| other.plugin == extra.plugin)
                     {
                         return Err(format!("`{}` is listed twice", extra.plugin));
                     }
-                    if (changes.extra.iter())
+                    if (chosen.extra.iter())
                         .any(|other| other.krate == extra.krate && other.source != extra.source)
                     {
                         return Err(format!(
@@ -734,7 +688,7 @@ fn changes(file: &SettingsFile) -> Result<Changes, String> {
                             extra.krate
                         ));
                     }
-                    changes.extra.push(extra);
+                    chosen.extra.push(extra);
                 }
             }
             other => {
@@ -744,20 +698,56 @@ fn changes(file: &SettingsFile) -> Result<Changes, String> {
             }
         }
     }
-    if let Some(both) = (changes.enable.iter()).find(|plugin| changes.disable.contains(plugin)) {
+    if let Some(both) = (enable.iter()).find(|plugin| disable.contains(plugin)) {
         return Err(format!("`{both}` is in both `enable` and `disable`"));
     }
-    Ok(changes)
+    let mut choices = HashMap::new();
+    for (list, plugins) in [("enable", enable), ("disable", disable)] {
+        for plugin in plugins {
+            if chosen.krate(plugin).is_some() {
+                choices.insert(plugin, list == "enable");
+                continue;
+            }
+            let fix = format!("`rig plugin disable {plugin}` takes it out");
+            let problem = if is_branch(plugin, &chosen.extra) {
+                format!(
+                    "`{plugin}` in `{list}` is a branch, and branches go in [plugins] off: {fix}"
+                )
+            } else if let Some(now) = renamed(plugin) {
+                format!(
+                    "unknown plugin `{plugin}` in `{list}`, now `{now}`: {fix}, then \
+                     `rig plugin {list} {now}` sets the new one"
+                )
+            } else if list == "enable" && extra_path(plugin).is_ok() {
+                format!(
+                    "unknown plugin `{plugin}` in `{list}`: {fix}, or `rig plugin add {plugin}` \
+                     with its crate's source adds it"
+                )
+            } else {
+                format!("unknown plugin `{plugin}` in `{list}`: {fix}")
+            };
+            return Err(problem);
+        }
+    }
+    for branch in &chosen.off {
+        if !is_branch(branch, &chosen.extra) {
+            return Err(format!(
+                "unknown branch `{branch}` in `off`, which holds no plugin: \
+                 `rig plugin disable {branch}` takes it out"
+            ));
+        }
+    }
+    Ok(choices)
 }
 
 /// The plugin names of the list `key`.
-fn names(key: &str, item: &Item) -> Result<Vec<String>, String> {
+fn names<'a>(key: &str, item: &'a Item) -> Result<Vec<&'a str>, String> {
     let list = item
         .as_array()
         .ok_or_else(|| format!("`{key}` is not a list of plugin names"))?;
     list.iter()
         .map(|value| {
-            value.as_str().map(str::to_owned).ok_or_else(|| {
+            value.as_str().ok_or_else(|| {
                 format!(
                     "`{key}` holds `{}`, not a plugin name",
                     value.to_string().trim()

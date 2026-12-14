@@ -25,7 +25,7 @@ use crate::providers::openai::decisions::{
     Members, decode_response, encode_question, validate_questions,
 };
 use crate::providers::openai::encode_audio_format;
-use crate::providers::openai::realtime::parse_provider_error;
+use crate::providers::openai::realtime::{ResponseItem, parse_provider_error};
 use crate::providers::openai::responses_api::{ResponsesToolDefinition, tool_choice};
 
 /// Internal GPT Live–specific session configuration attached to [`super::GptLive`].
@@ -533,72 +533,49 @@ pub(super) fn start_with_history<W: LiveWire>(
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 pub(super) struct GptLiveFrame<'a> {
-    #[serde(rename = "type", default, borrow)]
+    #[serde(rename = "type", borrow)]
     pub(super) kind: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) event_id: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) client_event_id: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) delta: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) reason: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) item_id: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) response_id: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) delegation_id: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) call_id: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) digit: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) digits: OptStr<'a>,
-    #[serde(default)]
     pub(super) duration_ms: OptU64,
-    #[serde(default, borrow)]
     pub(super) code: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) message: OptStr<'a>,
-    #[serde(default)]
     pub(super) start_ms: OptU64,
-    #[serde(default)]
     pub(super) end_ms: OptU64,
-    #[serde(default, borrow)]
     pub(super) session: Option<&'a RawValue>,
-    #[serde(default, borrow)]
     pub(super) delegation: OptObj<GptLiveDelegation<'a>>,
-    #[serde(default, borrow)]
     pub(super) item: OptObj<GptLiveId<'a>>,
-    #[serde(default, borrow)]
     pub(super) response: OptObj<GptLiveId<'a>>,
-    #[serde(default, borrow)]
     pub(super) event: Option<&'a RawValue>,
-    #[serde(default, borrow)]
     pub(super) usage: Option<&'a RawValue>,
-    #[serde(default, borrow)]
     pub(super) context_window: Option<&'a RawValue>,
-    #[serde(default, borrow)]
     pub(super) error: Option<&'a RawValue>,
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 pub(super) struct GptLiveSession<'a> {
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     pub(super) id: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) model: OptStr<'a>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 pub(super) struct GptLiveDelegation<'a> {
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     pub(super) id: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) target: OptStr<'a>,
-    #[serde(default, borrow)]
     pub(super) response_id: OptStr<'a>,
 }
 
@@ -611,29 +588,9 @@ pub(super) struct GptLiveId<'a> {
 #[derive(Serialize)]
 #[serde(tag = "type", rename = "response.item.create")]
 pub(super) struct ItemCreate<'a> {
-    pub(super) client_event_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) client_event_id: Option<&'a str>,
     pub(super) item: ResponseItem<'a>,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub(super) enum ResponseItem<'a> {
-    Message {
-        role: &'static str,
-        content: [TextPart<'a>; 1],
-    },
-    FunctionCallOutput {
-        call_id: &'a str,
-        output: &'a str,
-    },
-    #[serde(untagged)]
-    Backend(&'a Value),
-}
-
-#[derive(Serialize)]
-#[serde(tag = "type", rename = "input_text")]
-pub(super) struct TextPart<'a> {
-    pub(super) text: &'a str,
 }
 
 #[derive(Serialize)]

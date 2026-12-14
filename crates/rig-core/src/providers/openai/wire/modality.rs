@@ -1172,9 +1172,9 @@ impl Decoder<crate::operation::AudioGeneration> for SpeechDecoder {
         out: Out<'_, crate::operation::AudioGeneration>,
     ) -> Result<Flow, ProviderError> {
         match self.body {
-            SpeechBody::OpenAi | SpeechBody::Xai => Ok(out.end(
-                crate::audio_generation::AudioGenerationResponse::new(Vec::new()),
-            )),
+            SpeechBody::OpenAi | SpeechBody::Xai => {
+                Ok(out.end(crate::audio_generation::AudioGenerationResponse::default()))
+            }
             SpeechBody::MiniMax | SpeechBody::Hyperbolic => Ok(Flow::More),
         }
     }

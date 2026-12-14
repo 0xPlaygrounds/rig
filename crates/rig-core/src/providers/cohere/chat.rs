@@ -22,9 +22,11 @@ use crate::completion::{CompletionRequest, Document, ProviderCapabilities, Repla
 use crate::error::EncodeError;
 use crate::json_utils::Lenient;
 use crate::json_utils::remove_preserving_order;
+#[cfg(test)]
+use crate::message::DocumentSourceKind as Source;
 use crate::message::{
-    AssistantContent, AssistantMessage, DocumentData, DocumentSourceKind as Source, MimeType,
-    ToolChoice, ToolResult, ToolResultContent, UserContent,
+    AssistantContent, AssistantMessage, DocumentData, ToolChoice, ToolResult, ToolResultContent,
+    UserContent,
 };
 use crate::operation::Completion;
 use crate::providers::internal::chat;
@@ -285,12 +287,7 @@ fn user_part(part: &UserContent) -> Result<Value, EncodeError> {
     Ok(match part {
         UserContent::Text(text) => json!({"type": "text", "text": text.text}),
         UserContent::Image(image) => {
-            let mime = image.media_type.as_ref().map(MimeType::to_mime_type);
-            let url = match (&image.data, mime) {
-                (Source::Url(url), _) => url.clone(),
-                (Source::Base64(data), Some(mime)) => format!("data:{mime};base64,{data}"),
-                _ => return Err(unsendable("an image")),
-            };
+            let url = image.link().ok_or_else(|| unsendable("an image"))?.url();
             object! {"type": "image_url", "image_url": object! {"url": url}}
         }
         UserContent::Document(document) => match &document.data {
@@ -467,11 +464,7 @@ impl crate::completion::ReplayTarget for NativeChat {
     fn encodes(&self, _model: &str, media: crate::completion::Media<'_>) -> bool {
         use crate::completion::{Media, Place};
         match media {
-            Media::Image(image, Place::User) => match &image.data {
-                Source::Url(_) => true,
-                Source::Base64(_) => image.media_type.is_some(),
-                _ => false,
-            },
+            Media::Image(image, Place::User) => image.link().is_some(),
             Media::Document(document) => matches!(document.data, DocumentData::Text(_)),
             Media::Image(..) | Media::Audio(_) | Media::Video(_) => false,
         }

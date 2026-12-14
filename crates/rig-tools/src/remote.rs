@@ -33,6 +33,7 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -460,13 +461,9 @@ impl Workspace for Remote {
         );
         let out = self.checked(&script, None, Again::Once)?;
         let mut rest = out.as_slice();
-        let mut line = || {
-            let (line, after) = split_line(rest)?;
-            rest = after;
-            Some(line.trim().to_owned())
-        };
+        let mut line = || take_line(&mut rest);
         let size: u64 = line()
-            .and_then(|size| size.parse().ok())
+            .and_then(|size| size.trim().parse().ok())
             .ok_or_else(|| io::Error::other("the remote read said no size"))?;
         if size > MAX_FILE_BYTES {
             return Err(too_large(size));
@@ -474,18 +471,18 @@ impl Workspace for Remote {
         let (Some(newlines), Some(ends_in_newline), Some(hash)) = (line(), line(), line()) else {
             return Err(io::Error::other("the remote read stopped short"));
         };
-        let text = String::from_utf8(rest.to_vec()).map_err(|_| not_text());
+        let text = str::from_utf8(rest).map_err(|_| not_text());
         if size <= MAX_BYTES as u64 {
-            return Ok(Excerpt::of(&text?, first, count));
+            return Ok(Excerpt::of(text?, first, count));
         }
         let hash = hash.split_whitespace().next().unwrap_or_default();
         if hash.len() != 64 {
             return excerpt_of(self, path, first, count);
         }
-        let newlines: usize = newlines.parse().map_err(io::Error::other)?;
-        let unended = size > 0 && ends_in_newline == "0";
+        let newlines: usize = newlines.trim().parse().map_err(io::Error::other)?;
+        let unended = size > 0 && ends_in_newline.trim() == "0";
         Ok(Excerpt {
-            text: text?,
+            text: text?.to_owned(),
             total: newlines + usize::from(unended),
             hash: ContentHash(hash.to_ascii_lowercase()),
             whole: None,
@@ -529,13 +526,12 @@ impl Workspace for Remote {
             };
             let mut rest = out.as_slice();
             for _ in chunk {
-                let Some((first, after)) = split_line(rest) else {
+                let Some(first) = take_line(&mut rest) else {
                     read.push(Observation::Failed(io::Error::other(
                         "the remote read stopped short",
                     )));
                     continue;
                 };
-                rest = after;
                 read.push(match first.trim() {
                     "m" => Observation::Missing,
                     "x" => Observation::Excluded,
@@ -549,7 +545,7 @@ impl Workspace for Remote {
                         let file = size
                             .parse::<usize>()
                             .ok()
-                            .and_then(|size| after.split_at_checked(size));
+                            .and_then(|size| rest.split_at_checked(size));
                         // After a file that came short, what follows may
                         // be its bytes, not the next file's line.
                         rest = file.map_or(&[], |(_, after)| after);
@@ -1011,24 +1007,21 @@ fn compared(out: &[u8]) -> io::Result<Option<Contents>> {
 }
 
 /// The file a script sent as `out`: its size on a line, then its bytes.
-fn sized(out: &[u8]) -> io::Result<Contents> {
-    let (size, bytes) =
-        split_line(out).ok_or_else(|| io::Error::other("the remote file came with no size"))?;
+fn sized(mut out: &[u8]) -> io::Result<Contents> {
+    let size =
+        take_line(&mut out).ok_or_else(|| io::Error::other("the remote file came with no size"))?;
     Ok(Contents {
-        bytes: bytes.to_vec(),
+        bytes: out.to_vec(),
         size: size.trim().parse().map_err(io::Error::other)?,
     })
 }
 
-/// `bytes` split at its first `\n`: the line before it, as text, and
-/// what follows.
-fn split_line(bytes: &[u8]) -> Option<(String, &[u8])> {
+/// Takes a newline-terminated header, leaving the payload untouched.
+fn take_line<'a>(bytes: &mut &'a [u8]) -> Option<Cow<'a, str>> {
     let newline = bytes.iter().position(|&byte| byte == b'\n')?;
     let (line, rest) = bytes.split_at(newline);
-    Some((
-        String::from_utf8_lossy(line).into_owned(),
-        rest.get(1..).unwrap_or_default(),
-    ))
+    *bytes = rest.get(1..)?;
+    Some(String::from_utf8_lossy(line))
 }
 
 /// A script that runs the command line `run` there, with an empty stdin,

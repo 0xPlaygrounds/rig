@@ -31,7 +31,6 @@ pub fn register_all_checking(
     handlers: &Handlers,
     check: RequestCheck,
 ) -> Result<(), ErrorReport> {
-    EffectLogReplayer::check_header(log)?;
     for replayer in EffectLogReplayer::for_log(log)? {
         let key = replayer.key().clone();
         handlers.register_erased(

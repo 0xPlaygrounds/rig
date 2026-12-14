@@ -200,8 +200,9 @@ impl<I: Intercept> Around for Arc<I> {
                 patched
             }
         };
+        let streaming = dispatch.is_stream();
         let reply = inner.handle(kind.clone(), dispatch.inner()).await;
-        if !dispatch.is_stream() {
+        if !streaming {
             let outcome = reply.into_outcome().await;
             return Reply::Outcome(match self.after(id, &kind, &outcome).await {
                 AfterServe::Keep => outcome,
