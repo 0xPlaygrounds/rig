@@ -144,6 +144,22 @@ pub fn canonical(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// Serializes borrowed fields in key order. The wrapper determines how
+/// nested values (notably numbers) are serialized.
+pub(crate) fn serialize_sorted_object<'a, S: serde::Serializer, T: Serialize>(
+    fields: &'a serde_json::Map<String, serde_json::Value>,
+    serializer: S,
+    wrap: impl Fn(&'a serde_json::Value) -> T,
+) -> Result<S::Ok, S::Error> {
+    let entries = fields.iter().map(|(key, value)| (key, wrap(value)));
+    if fields.keys().is_sorted() {
+        return serializer.collect_map(entries);
+    }
+    let mut entries: Vec<_> = entries.collect();
+    entries.sort_unstable_by_key(|(key, _)| *key);
+    serializer.collect_map(entries)
+}
+
 /// Borrows a [`serde_json::Value`] and serializes object keys in
 /// lexicographic order without cloning or rebuilding the value tree.
 struct CanonicalRef<'a>(&'a serde_json::Value);
@@ -151,23 +167,7 @@ struct CanonicalRef<'a>(&'a serde_json::Value);
 impl Serialize for CanonicalRef<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0 {
-            serde_json::Value::Object(map) => {
-                if map.len() <= 1
-                    || map
-                        .keys()
-                        .zip(map.keys().skip(1))
-                        .all(|(left, right)| left <= right)
-                {
-                    return serializer
-                        .collect_map(map.iter().map(|(key, value)| (key, Self(value))));
-                }
-                let mut entries: Vec<(&str, &serde_json::Value)> = map
-                    .iter()
-                    .map(|(key, value)| (key.as_str(), value))
-                    .collect();
-                entries.sort_unstable_by_key(|(left, _)| *left);
-                serializer.collect_map(entries.into_iter().map(|(key, value)| (key, Self(value))))
-            }
+            serde_json::Value::Object(map) => serialize_sorted_object(map, serializer, Self),
             serde_json::Value::Array(items) => serializer.collect_seq(items.iter().map(Self)),
             other => other.serialize(serializer),
         }

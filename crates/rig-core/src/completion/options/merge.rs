@@ -562,7 +562,10 @@ fn report_fields(
     for (field, reason) in refused {
         let provider = target.provider();
         let api = target.api();
-        let section = if request.provider_options.has_field(provider, api.as_str(), field) {
+        let section = if request
+            .provider_options
+            .has_field(provider, api.as_str(), field)
+        {
             api.as_str()
         } else {
             SHARED

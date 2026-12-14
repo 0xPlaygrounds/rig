@@ -629,7 +629,7 @@ pub(crate) fn context_of(
             "context",
             canonical_tools,
             &system,
-            CanonicalValues(raw),
+            crate::message::Canonical(raw),
         ))
     }
 }
@@ -659,14 +659,6 @@ impl serde::Serialize for CanonicalTool<'_> {
             map.serialize_entry("strict", &strict)?;
         }
         map.end()
-    }
-}
-
-struct CanonicalValues<'a>(&'a [serde_json::Value]);
-
-impl serde::Serialize for CanonicalValues<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.iter().map(crate::message::Canonical))
     }
 }
 
@@ -1369,9 +1361,7 @@ fn assistant<'a>(
         .is_some_and(|origin| same_model.is(origin));
     ids.turn();
 
-    // Fast path for the common case where every block is a plain non-blank
-    // text (or, on `same`, a kept native text/reasoning/call without id rename
-    // or hosted pairing). Avoids populating the scratch buffer.
+    // Plain foreign text and accepted reasoning need no scratch buffer.
     if !same
         && turn.content.iter().all(|block| match block {
             AssistantContent::Text(text) => text.native.is_none() && !text.text.trim().is_empty(),
@@ -1428,6 +1418,14 @@ fn assistant<'a>(
                 block => Cow::Borrowed(block),
             }
         } else {
+            // Even stale items carry provider identity, so strip them too.
+            let canonical = |has_native: bool| {
+                if has_native {
+                    Cow::Owned(block.canonical())
+                } else {
+                    Cow::Borrowed(block)
+                }
+            };
             match block {
                 AssistantContent::Reasoning(reasoning) => {
                     if reasoning.redacted || reasoning.text.trim().is_empty() {
@@ -1435,11 +1433,7 @@ fn assistant<'a>(
                         continue;
                     }
                     if accepts.foreign_reasoning {
-                        if reasoning.native.is_none() {
-                            Cow::Borrowed(block)
-                        } else {
-                            Cow::Owned(block.canonical())
-                        }
+                        canonical(reasoning.native.is_some())
                     } else {
                         Cow::Owned(AssistantContent::Text(Text::new(reasoning.text.clone())))
                     }
@@ -1451,20 +1445,8 @@ fn assistant<'a>(
                 AssistantContent::Image(_) if !accepts.assistant_images => {
                     Cow::Owned(AssistantContent::Text(Text::new(IMAGE_OMITTED)))
                 }
-                AssistantContent::Image(image) => {
-                    if image.native.is_none() {
-                        Cow::Borrowed(block)
-                    } else {
-                        Cow::Owned(block.canonical())
-                    }
-                }
-                AssistantContent::Text(text) => {
-                    if text.native.is_none() {
-                        Cow::Borrowed(block)
-                    } else {
-                        Cow::Owned(block.canonical())
-                    }
-                }
+                AssistantContent::Image(image) => canonical(image.native.is_some()),
+                AssistantContent::Text(text) => canonical(text.native.is_some()),
                 AssistantContent::ToolCall(call) => {
                     let wire = call.id.wire();
                     let normalized =
@@ -1475,15 +1457,13 @@ fn assistant<'a>(
                         Cow::Owned(normalized)
                     };
                     let id = ids.claim(Cow::Borrowed(&call.id), wanted);
-                    if *id == call.id && call.native.is_none() {
-                        Cow::Borrowed(block)
+                    if *id == call.id {
+                        canonical(call.native.is_some())
                     } else {
-                        let mut canonical = match block.canonical() {
-                            AssistantContent::ToolCall(c) => c,
-                            _ => call.clone(),
-                        };
-                        canonical.id = id.into_owned();
-                        Cow::Owned(AssistantContent::ToolCall(canonical))
+                        Cow::Owned(AssistantContent::ToolCall(crate::message::ToolCall::new(
+                            id.into_owned(),
+                            call.function.clone(),
+                        )))
                     }
                 }
             }
@@ -1685,65 +1665,17 @@ fn filter_paired<'a>(
                 .map(|(item, _)| item),
         }
     }
-    let len = content.len();
-    if len <= 8 {
-        let mut kept = [false; 8];
-        let mut needs = [false; 8];
-        let mut any_needs = false;
-        for (i, block) in content.iter().enumerate() {
-            let item = block.as_deref().and_then(|b| item_of(target, b));
-            if let Some(k) = kept.get_mut(i) {
-                *k = item.is_some();
-            }
-            let n = item.is_some_and(|item| target.needs_next(item));
-            any_needs |= n;
-            if let Some(slot) = needs.get_mut(i) {
-                *slot = n;
-            }
-        }
-        if !any_needs {
-            return;
-        }
-        for i in (0..len).rev() {
-            let next_gone = content
-                .get(i + 1)
-                .and_then(Option::as_deref)
-                .is_none_or(|next| {
-                    !kept.get(i + 1).copied().unwrap_or_default()
-                        || (!tools && matches!(next, AssistantContent::ToolCall(_)))
-                });
-            if needs.get(i).copied().unwrap_or_default()
-                && next_gone
-                && let Some(slot) = content.get_mut(i)
-            {
-                *slot = None;
-            }
-        }
-        return;
-    }
-    let (kept, needs): (Vec<bool>, Vec<bool>) = content
-        .iter()
-        .map(|block| {
-            let item = block.as_deref().and_then(|b| item_of(target, b));
-            (
-                item.is_some(),
-                item.is_some_and(|item| target.needs_next(item)),
-            )
-        })
-        .unzip();
-    for i in (0..len).rev() {
-        let next_gone = content
-            .get(i + 1)
-            .and_then(Option::as_deref)
-            .is_none_or(|next| {
-                !kept.get(i + 1).copied().unwrap_or_default()
-                    || (!tools && matches!(next, AssistantContent::ToolCall(_)))
-            });
-        if needs.get(i).copied().unwrap_or_default()
-            && next_gone
-            && let Some(slot) = content.get_mut(i)
-        {
+    // Only the immediate successor can satisfy a dependency. A gap breaks the chain.
+    let mut next_replays = false;
+    for slot in content.iter_mut().rev() {
+        let Some(item) = slot.as_deref().and_then(|block| item_of(target, block)) else {
+            next_replays = false;
+            continue;
+        };
+        if target.needs_next(item) && !next_replays {
             *slot = None;
+        } else {
+            next_replays = tools || !matches!(slot.as_deref(), Some(AssistantContent::ToolCall(_)));
         }
     }
 }

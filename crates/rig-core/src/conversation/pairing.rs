@@ -354,9 +354,8 @@ pub fn normalize(entries: Vec<Entry>) -> Normalized {
 /// An entry without its message: author, id, made-time and facts.
 type Meta = (Option<Author>, Option<MessageId>, Option<u64>, ResultFacts);
 
-/// Messages after [`pair`]'s walk and [`merge_turns`], each with the input
-/// indices it holds anything of (the first is the one it stands for), and
-/// what the first walk repaired.
+/// Messages after pairing, with the first walk's repairs. Only normalization
+/// tracks the input indices each message holds anything of.
 struct Shaped {
     messages: Vec<Message>,
     sources: Vec<Vec<usize>>,
@@ -423,9 +422,10 @@ fn turns_merge(first: &AssistantMessage, later: &AssistantMessage) -> bool {
 fn merge_turns(shaped: &mut Shaped) -> bool {
     let before = shaped.messages.len();
     let mut messages: Vec<Message> = Vec::with_capacity(before);
-    let mut sources: Vec<Vec<usize>> = Vec::with_capacity(before);
-    let all = shaped.messages.drain(..).zip(shaped.sources.drain(..));
-    for (mut message, mut from) in all {
+    let mut sources: Vec<Vec<usize>> = Vec::with_capacity(shaped.sources.len());
+    let mut origins = std::mem::take(&mut shaped.sources).into_iter();
+    for mut message in shaped.messages.drain(..) {
+        let from = origins.next();
         if let Message::Assistant(turn) = &mut message
             && let Some(Message::Assistant(previous)) = messages.last_mut()
             && turns_merge(previous, turn)
@@ -438,13 +438,13 @@ fn merge_turns(shaped: &mut Shaped) -> bool {
                 previous.stop = turn.stop.take();
             }
             previous.content.append(&mut turn.content);
-            if let Some(into) = sources.last_mut() {
-                into.append(&mut from);
+            if let (Some(into), Some(from)) = (sources.last_mut(), from) {
+                into.extend(from);
             }
             continue;
         }
         messages.push(message);
-        sources.push(from);
+        sources.extend(from);
     }
     shaped.messages = messages;
     shaped.sources = sources;
@@ -471,7 +471,7 @@ pub fn pair(history: Vec<Option<Message>>, pairing: Pairing) -> Paired {
     }
 }
 
-/// [`pair`]'s walk, noting where each message came from when `sourced`.
+/// [`pair`]'s walk, omitting parting turns for canonical histories.
 /// Without `merge_users`, the content of adjacent user messages answers
 /// calls as one but stays in the message it came from, and a held system
 /// message goes after them whole.
@@ -479,24 +479,23 @@ fn walk(
     history: Vec<Option<Message>>,
     pairing: Pairing,
     merge_users: bool,
-    sourced: bool,
+    canonical: bool,
 ) -> Shaped {
     let capacity = history.len();
     let mut walk = Walk {
         stored: pairing.stored.then(Vec::new),
         answers: pairing.answers,
         merge_users,
-        sourced,
         shaped: Vec::with_capacity(capacity),
-        sources: if sourced {
-            Vec::with_capacity(capacity)
-        } else {
+        sources: if merge_users {
             Vec::new()
+        } else {
+            Vec::with_capacity(capacity)
         },
         ..Walk::default()
     };
     let mut parting = Vec::new();
-    if sourced {
+    if canonical {
         for (index, why) in parting_turns(history.iter().map(Option::as_ref)) {
             parting.push(index);
             walk.repairs.push(why);
@@ -509,7 +508,7 @@ fn walk(
         .filter(|(index, _)| parting.pop_if(|at| *at == *index).is_none())
         .peekable();
 
-    'history: while let Some((index, message)) = iter.next() {
+    while let Some((index, message)) = iter.next() {
         match message {
             None => {
                 walk.close();
@@ -533,13 +532,13 @@ fn walk(
                 if !turn.content.is_empty() || prev_after.is_none() {
                     walk.after_turn = Some(walk.shaped.len());
                 }
-                walk.put(Message::Assistant(turn), [index]);
+                walk.put(Message::Assistant(turn), Some(index));
             }
             Some(system @ Message::System { .. }) => {
                 walk.after_turn = None;
                 if walk.waiting.is_empty() {
                     walk.gap = false;
-                    walk.put(system, [index]);
+                    walk.put(system, Some(index));
                 } else {
                     walk.held.push((index, system));
                 }
@@ -547,46 +546,33 @@ fn walk(
             Some(Message::User { content }) if content.is_empty() => {
                 walk.after_turn = None;
                 walk.close();
-                walk.put(Message::User { content }, [index]);
+                walk.put(Message::User { content }, Some(index));
                 walk.gap = false;
             }
             Some(Message::User { mut content }) => {
                 walk.after_turn = None;
                 let mut source = index;
-                let start = walk.pending.len();
+                let mut kept = false;
                 let mut saw_non_result = false;
                 loop {
                     saw_non_result |= walk.resolve(source, &mut content);
-                    let next = iter.next_if(|(_, next)| continues_step(next.as_ref()));
-                    // Keep a complete, isolated message in its original allocation.
-                    if next.is_none()
-                        && walk.pending.is_empty()
-                        && walk.waiting.is_empty()
-                        && walk.held.is_empty()
-                        && !walk.gap
-                    {
-                        if !content.is_empty() {
-                            content.sort_by_key(|part| !is_result(part));
-                            walk.put(Message::User { content }, [source]);
+                    if !content.is_empty() {
+                        kept = true;
+                        if merge_users
+                            && let Some((_, first)) = walk.pending.first_mut()
+                        {
+                            first.extend(content);
+                        } else {
+                            walk.pending.push((Some(source), content));
                         }
-                        continue 'history;
                     }
-                    walk.pending
-                        .extend(content.into_iter().map(|part| (Some(source), part)));
+                    let next = iter.next_if(|(_, next)| continues_step(next.as_ref()));
                     let Some((at, Some(Message::User { content: more }))) = next else {
                         break;
                     };
                     source = at;
                     content = more;
                 }
-                let kept = walk.pending.len() > start;
-                if !kept && walk.waiting.is_empty() {
-                    continue;
-                }
-                if start == 0 {
-                    walk.pending_gap = walk.gap;
-                }
-                walk.gap = false;
                 // Only a non-empty batch of results can continue across a system.
                 if !kept || saw_non_result || walk.waiting.is_empty() {
                     walk.close();
@@ -737,11 +723,8 @@ struct Walk {
     answers: bool,
     /// Whether the content of adjacent user messages becomes one message.
     merge_users: bool,
-    /// Whether `sources` is kept.
-    sourced: bool,
     shaped: Vec<Message>,
-    /// Parallel to `shaped` when `sourced`: the input indices each holds
-    /// anything of.
+    /// Parallel to `shaped` only when preserving individual entries.
     sources: Vec<Vec<usize>>,
     repairs: Vec<PairingError>,
     waiting: Waiting,
@@ -749,20 +732,18 @@ struct Walk {
     held: Vec<(usize, Message)>,
     /// Whether a turn was emptied since the last message pushed.
     gap: bool,
-    /// Results answering some waiting calls while others still wait, and
-    /// content after them, each with its index (none for one made up).
-    pending: Vec<(Option<usize>, UserContent)>,
-    pending_gap: bool,
+    /// Non-empty user messages in the step, at most one when merging.
+    pending: Vec<(Option<usize>, Vec<UserContent>)>,
     /// Index in `shaped` of the turn just walked, when the last step was a
     /// turn. An empty turn after another leaves that one here.
     after_turn: Option<usize>,
 }
 
 impl Walk {
-    fn put(&mut self, message: Message, sources: impl IntoIterator<Item = usize>) {
+    fn put(&mut self, message: Message, source: Option<usize>) {
         self.shaped.push(message);
-        if self.sourced {
-            self.sources.push(sources.into_iter().collect());
+        if !self.merge_users {
+            self.sources.push(source.into_iter().collect());
         }
     }
 
@@ -805,8 +786,7 @@ impl Walk {
         if self.pending.is_empty() && self.waiting.is_empty() && self.held.is_empty() {
             return;
         }
-        let mut content = std::mem::take(&mut self.pending);
-        let merge = std::mem::take(&mut self.pending_gap);
+        let mut pending = std::mem::take(&mut self.pending);
         let missing = if self.answers {
             let outstanding = self.waiting.missing(self.shaped.last());
             let calls = outstanding.map(|(why, call)| {
@@ -818,96 +798,42 @@ impl Walk {
             Vec::new()
         };
         self.waiting.blocks.clear();
-        if !self.merge_users {
-            self.close_apart(content, missing);
-            return;
-        }
-        let at = content
-            .iter()
-            .position(|(_, part)| !is_result(part))
-            .unwrap_or(content.len());
-        content.splice(at..at, missing.into_iter().map(|part| (None, part)));
-        // Results come first: Anthropic requires it, and Chat sends them as
-        // tool messages that must follow the turn directly.
-        content.sort_by_key(|(_, part)| !is_result(part));
-        // A held system message goes right after the results, before the
-        // user's own text, as pi places it.
-        let at = content
-            .iter()
-            .position(|(_, part)| !is_result(part))
-            .unwrap_or(content.len());
-        let text = if self.held.is_empty() {
-            Vec::new()
-        } else {
-            content.split_off(at)
-        };
-        if !content.is_empty() {
-            let (sources, content) = sourced(content);
-            match self.shaped.last_mut() {
-                // Only `pair` leaves a gap to merge across, and it keeps no
-                // sources.
-                Some(Message::User { content: previous }) if merge => previous.extend(content),
-                _ => self.put(Message::User { content }, sources),
-            }
-        }
-        for (index, system) in std::mem::take(&mut self.held) {
-            self.put(system, [index]);
-        }
-        if !text.is_empty() {
-            let (sources, content) = sourced(text);
-            self.put(Message::User { content }, sources);
-        }
-    }
-
-    /// [`close`](Self::close) without `merge_users`: each input message's
-    /// pending content as its own message, results first, the `missing`
-    /// results in the first (else a message of their own), then the held
-    /// system messages.
-    fn close_apart(
-        &mut self,
-        content: Vec<(Option<usize>, UserContent)>,
-        missing: Vec<UserContent>,
-    ) {
-        let mut messages: Vec<(Option<usize>, Vec<UserContent>)> = Vec::new();
-        for (source, part) in content {
-            match messages.last_mut() {
-                Some((last, parts)) if *last == source => parts.push(part),
-                _ => messages.push((source, vec![part])),
-            }
-        }
-        match messages.first_mut() {
-            Some((_, parts)) => {
+        if !missing.is_empty() {
+            if let Some((_, parts)) = pending.first_mut() {
                 let at = parts.iter().position(|part| !is_result(part));
                 let at = at.unwrap_or(parts.len());
                 parts.splice(at..at, missing);
+            } else {
+                pending.push((None, missing));
             }
-            None if !missing.is_empty() => messages.push((None, missing)),
-            None => {}
         }
-        for (source, mut content) in messages {
+        let mut text = Vec::new();
+        for (source, mut content) in pending.drain(..) {
             content.sort_by_key(|part| !is_result(part));
-            self.put(Message::User { content }, source);
+            // Only merged messages split around a held system message.
+            if self.merge_users
+                && !self.held.is_empty()
+                && let Some(at) = content.iter().position(|part| !is_result(part))
+            {
+                text = content.split_off(at);
+            }
+            if content.is_empty() {
+                continue;
+            }
+            match self.shaped.last_mut() {
+                Some(Message::User { content: previous }) if self.gap => previous.extend(content),
+                _ => self.put(Message::User { content }, source),
+            }
         }
+        self.pending = pending;
+        self.gap = false;
         for (index, system) in std::mem::take(&mut self.held) {
-            self.put(system, [index]);
+            self.put(system, Some(index));
+        }
+        if !text.is_empty() {
+            self.put(Message::User { content: text }, None);
         }
     }
-}
-
-/// `content` without its indices, and the indices it holds, each once in
-/// the order first met.
-fn sourced(content: Vec<(Option<usize>, UserContent)>) -> (Vec<usize>, Vec<UserContent>) {
-    let mut sources: Vec<usize> = Vec::new();
-    let parts = content.into_iter().map(|(source, part)| {
-        if let Some(source) = source
-            && !sources.contains(&source)
-        {
-            sources.push(source);
-        }
-        part
-    });
-    let parts = parts.collect();
-    (sources, parts)
 }
 
 /// The tool calls of the last assistant message in `messages` that no
