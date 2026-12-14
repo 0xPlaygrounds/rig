@@ -162,11 +162,16 @@ impl HttpClientExt for SseHttp {
                 SseScript::Headless => return std::future::pending().await,
                 SseScript::DelayedAnswer(delay) => {
                     clock.sleep_until(start + delay).await;
-                    Box::pin(futures::stream::iter([Ok(sse_delta("winner", Some("stop")))]))
+                    Box::pin(futures::stream::iter([Ok(sse_delta(
+                        "winner",
+                        Some("stop"),
+                    ))]))
                 }
                 SseScript::AnonymousRefusal => {
                     let body: BoxedStream = Box::pin(futures::stream::pending());
-                    return Ok(Response::builder().status(StatusCode::FORBIDDEN).body(body)?);
+                    return Ok(Response::builder()
+                        .status(StatusCode::FORBIDDEN)
+                        .body(body)?);
                 }
                 SseScript::Refused(status, retry_after) => {
                     let prefix = Bytes::from_static(br#"{"error":{"message":"private-prefix"#);
@@ -305,7 +310,12 @@ async fn hedged_stall_cannot_bypass_retry_after_or_replay_auth() -> Result<()> {
                 true,
                 None,
             ),
-            (SseScript::AnonymousRefusal, SseScript::CommentsOnly, false, None),
+            (
+                SseScript::AnonymousRefusal,
+                SseScript::CommentsOnly,
+                false,
+                None,
+            ),
             (
                 SseScript::Refused(StatusCode::FORBIDDEN, "0"),
                 SseScript::CommentsOnly,
@@ -364,7 +374,10 @@ async fn hedge_can_still_win_after_primary_refusal() -> Result<()> {
 
     let clock = ManualClock::default();
     let tick = Duration::from_millis(500);
-    let scripts = vec![SseScript::AnonymousRefusal, SseScript::DelayedAnswer(tick * 3)];
+    let scripts = vec![
+        SseScript::AnonymousRefusal,
+        SseScript::DelayedAnswer(tick * 3),
+    ];
     let http = SseHttp::new(clock.clone(), scripts);
     let model = OpenAIConfig::new("sk-test")
         .connect(DynHttpClient::new(http.clone()))

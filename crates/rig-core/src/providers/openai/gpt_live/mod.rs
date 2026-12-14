@@ -1077,10 +1077,11 @@ impl<W: LiveWire> GptLive<W> {
                         };
                         let idx = known.unwrap_or_else(|| {
                             let idx = self.pending_backend_delegations.len();
-                            self.pending_backend_delegations.push_back(BackendDelegation {
-                                id: call.to_owned(),
-                                ..BackendDelegation::default()
-                            });
+                            self.pending_backend_delegations
+                                .push_back(BackendDelegation {
+                                    id: call.to_owned(),
+                                    ..BackendDelegation::default()
+                                });
                             idx
                         });
                         if let Some(id) = response.as_deref() {
@@ -1175,7 +1176,11 @@ impl<W: LiveWire> GptLive<W> {
             }
             "response.created" => {
                 let outer = event.response_id.as_option().filter(|id| !id.is_empty());
-                let body = event.response.0.as_ref().and_then(|r| r.id.as_option())
+                let body = event
+                    .response
+                    .0
+                    .as_ref()
+                    .and_then(|r| r.id.as_option())
                     .filter(|id| !id.is_empty());
                 if matches!((outer, body), (Some(a), Some(b)) if a != b) {
                     return Ok(ControlFlow::Continue(()));
@@ -1435,7 +1440,11 @@ impl<W: LiveWire> GptLive<W> {
         use BackendTarget::{Delegation, Ignore, Provisional, Standalone};
         let id = response?;
         let failed = terminal == BackendTerminal::Failed;
-        let standalone = if delegation.is_some() { Ignore } else { Standalone };
+        let standalone = if delegation.is_some() {
+            Ignore
+        } else {
+            Standalone
+        };
         if let Some(end) = self.response_ends.get(id) {
             return match *end {
                 ResponseEnd::Provisional { through, round } => {
@@ -1459,7 +1468,10 @@ impl<W: LiveWire> GptLive<W> {
         if self.standalone_responses.iter().any(|r| r == id) {
             return Some(standalone);
         }
-        let (idx, owner) = self.pending_backend_delegations.iter().enumerate()
+        let (idx, owner) = self
+            .pending_backend_delegations
+            .iter()
+            .enumerate()
             .find(|(_, d)| d.response_ids.contains_key(id))?;
         let round = owner.response_ids.get(id)?;
         if delegation.is_some_and(|name| owner.id != name)
@@ -1479,7 +1491,10 @@ impl<W: LiveWire> GptLive<W> {
         terminal: BackendTerminal,
     ) -> Result<BackendRound, ProviderError> {
         let Some(owner) = self.pending_backend_delegations.get_mut(idx) else {
-            return Ok(BackendRound { tools: tool, terminal });
+            return Ok(BackendRound {
+                tools: tool,
+                terminal,
+            });
         };
         if let Some(round) = owner.response_ids.get_mut(id) {
             round.tools |= tool;
@@ -1491,8 +1506,12 @@ impl<W: LiveWire> GptLive<W> {
                 "too many backend responses for one delegation".into(),
             ));
         }
-        let mut round = BackendRound { tools: tool, terminal };
-        if let Some(ResponseEnd::Provisional { round: prior, .. }) = self.response_ends.shift_remove(id)
+        let mut round = BackendRound {
+            tools: tool,
+            terminal,
+        };
+        if let Some(ResponseEnd::Provisional { round: prior, .. }) =
+            self.response_ends.shift_remove(id)
             && terminal != BackendTerminal::Failed
         {
             round = prior;
@@ -1515,10 +1534,12 @@ impl<W: LiveWire> GptLive<W> {
     }
 
     fn pending_runs(&self) -> impl Iterator<Item = (CommandId, Option<&str>)> {
-        self.receipts.pending().filter_map(|(cmd, kind)| match kind {
-            PendingKind::RunBackend(name) => Some((cmd, name.as_deref())),
-            _ => None,
-        })
+        self.receipts
+            .pending()
+            .filter_map(|(cmd, kind)| match kind {
+                PendingKind::RunBackend(name) => Some((cmd, name.as_deref())),
+                _ => None,
+            })
     }
 
     /// Both creation envelopes and streamed events use the same ownership and
@@ -1554,11 +1575,15 @@ impl<W: LiveWire> GptLive<W> {
             }
             target
         } else if let Some(name) = delegation {
-            pending.iter().position(|d| d.id == name).map_or(Provisional, Delegation)
+            pending
+                .iter()
+                .position(|d| d.id == name)
+                .map_or(Provisional, Delegation)
         } else if terminal != BackendTerminal::Failed
             && pending.len() == 1
             && pending.front().is_some_and(|d| {
-                self.pending_runs().all(|(_, name)| name == Some(d.id.as_str()))
+                self.pending_runs()
+                    .all(|(_, name)| name == Some(d.id.as_str()))
             })
             && !tools()
         {
@@ -1571,7 +1596,10 @@ impl<W: LiveWire> GptLive<W> {
             Delegation(idx) => {
                 let round = match response {
                     Some(id) => self.bind_response(idx, id, tool, terminal)?,
-                    None => BackendRound { tools: tool, terminal },
+                    None => BackendRound {
+                        tools: tool,
+                        terminal,
+                    },
                 };
                 terminal = round.terminal;
                 if tool && terminal != BackendTerminal::None {
@@ -1579,14 +1607,18 @@ impl<W: LiveWire> GptLive<W> {
                 }
                 let complete = terminal == BackendTerminal::Completed
                     && !round.tools
-                    && self.pending_backend_delegations.get(idx)
+                    && self
+                        .pending_backend_delegations
+                        .get(idx)
                         .is_some_and(|d| d.waiting_calls.is_empty());
                 if terminal == BackendTerminal::Failed || complete {
                     self.retire_backend(idx, CallClosed::Withdrawn, out)?;
                 }
             }
             Standalone | Provisional => {
-                let Some(id) = response else { return Ok(target) };
+                let Some(id) = response else {
+                    return Ok(target);
+                };
                 if delegation.is_some() && self.response_ends.contains_key(id) {
                     return Ok(Ignore);
                 }
@@ -1612,7 +1644,10 @@ impl<W: LiveWire> GptLive<W> {
                     };
                     ResponseEnd::Provisional {
                         through,
-                        round: BackendRound { tools: tools(), terminal },
+                        round: BackendRound {
+                            tools: tools(),
+                            terminal,
+                        },
                     }
                 };
                 if terminal == BackendTerminal::Failed {
@@ -1681,10 +1716,16 @@ impl<W: LiveWire> GptLive<W> {
     /// per outstanding call survives beyond the replay window.
     fn end_response(&mut self, id: String, end: ResponseEnd) {
         self.response_ends.insert(id, end);
-        let old = self.response_ends.len().saturating_sub(MAX_PENDING_DECISIONS);
+        let old = self
+            .response_ends
+            .len()
+            .saturating_sub(MAX_PENDING_DECISIONS);
         for pos in (0..old).rev() {
             if let Some((id, _)) = self.response_ends.get_index(pos)
-                && !self.standalone_backend_calls.iter().any(|c| c.response.as_ref() == Some(id))
+                && !self
+                    .standalone_backend_calls
+                    .iter()
+                    .any(|c| c.response.as_ref() == Some(id))
                 && let Some((_, ResponseEnd::Provisional { through, .. })) =
                     self.response_ends.shift_remove_index(pos)
             {

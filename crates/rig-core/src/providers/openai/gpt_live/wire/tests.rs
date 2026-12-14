@@ -124,7 +124,10 @@ fn flat_decisions_keep_metadata_but_neither_shadowed_wrapper() {
     });
     for (kind, frame) in [
         ("decision.completed", body.clone()),
-        ("decision.event", json!({"type":"decision.event", "event":body})),
+        (
+            "decision.event",
+            json!({"type":"decision.event", "event":body}),
+        ),
     ] {
         let DecodedDecision::Completed { decision, .. } =
             decode_decision_frame(kind, &frame.to_string())

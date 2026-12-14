@@ -345,8 +345,16 @@ async fn jev_restores_distribution_score_and_mixed_boolean_invariants() -> anyho
     }
     let sq = DynamicScore::new("rate", ["low", "high"])?.named("s")?;
     for (path, probabilities, legend) in [
-        ("/repeat_score", r#""0":0,"1":2,"1":1"#, r#""0":"low","1":"high""#),
-        ("/repeat_legend", r#""0":0,"1":1"#, r#""0":"low","1":"PRIVATE","\u0031":"high""#),
+        (
+            "/repeat_score",
+            r#""0":0,"1":2,"1":1"#,
+            r#""0":"low","1":"high""#,
+        ),
+        (
+            "/repeat_legend",
+            r#""0":0,"1":1"#,
+            r#""0":"low","1":"PRIVATE","\u0031":"high""#,
+        ),
     ] {
         let answers = format!(
             r#"{{"s":{{"type":"score","score":1,"confidence":1,

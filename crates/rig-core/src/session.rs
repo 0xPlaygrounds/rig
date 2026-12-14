@@ -761,7 +761,9 @@ impl HealthTracker {
                 }
             }
         }
-        if hb.ping_unflushed && let Poll::Ready(flushed) = link.link().poll_flush(cx) {
+        if hb.ping_unflushed
+            && let Poll::Ready(flushed) = link.link().poll_flush(cx)
+        {
             hb.ping_unflushed = false;
             flushed?;
         }
@@ -1491,7 +1493,9 @@ impl<M: Machine> LinkSession<M> {
 }
 
 fn observe_turn<P: Protocol, E>(tap: Option<&mut TapCell<P, E>>, turn: &Turn) {
-    if !matches!(turn, Ok(ControlFlow::Continue(()))) && let Some(cell) = tap {
+    if !matches!(turn, Ok(ControlFlow::Continue(())))
+        && let Some(cell) = tap
+    {
         cell.0.on_session_ended(turn.as_ref().err());
     }
 }

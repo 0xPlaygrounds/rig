@@ -380,7 +380,10 @@ fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupEr
     obj.insert("type".to_owned(), Value::String("responses".to_owned()));
     obj.insert("model".to_owned(), Value::String(backend.model.clone()));
     if let Some(instructions) = &backend.instructions {
-        obj.insert("instructions".to_owned(), Value::from(instructions.as_str()));
+        obj.insert(
+            "instructions".to_owned(),
+            Value::from(instructions.as_str()),
+        );
     }
     if !backend.tools.is_empty() {
         obj.insert(
@@ -886,9 +889,8 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
                 }
             }
         }
-        tool_choice(choice.clone()).map_err(|err| {
-            SetupError::new(field, format!("{choice:?}"), err.to_string()).into()
-        })
+        tool_choice(choice.clone())
+            .map_err(|err| SetupError::new(field, format!("{choice:?}"), err.to_string()).into())
     })?;
     apply_patch(
         &mut obj,
@@ -896,9 +898,12 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
         &patch.parallel_tool_calls,
         |&parallel| Ok(Value::Bool(parallel)),
     )?;
-    apply_patch(&mut obj, "max_output_tokens", &patch.max_output_tokens, |n| {
-        Ok(json!(n.get()))
-    })?;
+    apply_patch(
+        &mut obj,
+        "max_output_tokens",
+        &patch.max_output_tokens,
+        |n| Ok(json!(n.get())),
+    )?;
     apply_patch(&mut obj, "service_tier", &patch.service_tier, |tier| {
         Ok(Value::from(tier.as_str()))
     })?;
@@ -936,7 +941,10 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
         session.insert("delegation".to_owned(), Value::Object(obj));
     }
     if let Some(instructions) = &patch.session_instructions {
-        session.insert("instructions".to_owned(), Value::from(instructions.as_str()));
+        session.insert(
+            "instructions".to_owned(),
+            Value::from(instructions.as_str()),
+        );
     }
     if let Some(voice) = &patch.voice {
         session.insert(

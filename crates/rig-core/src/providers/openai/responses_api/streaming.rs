@@ -140,9 +140,11 @@ pub(super) fn done_body(body: &Value) -> WireEvent<ResponsesEvent> {
 pub(in crate::providers::openai) fn is_response_error(body: &Value) -> bool {
     match body.str("type") {
         Some(kind) => kind == "error",
-        None => body.get("error").is_some_and(|error| !error.is_null())
-            && body.get("output").is_none()
-            && body.get("status").is_none(),
+        None => {
+            body.get("error").is_some_and(|error| !error.is_null())
+                && body.get("output").is_none()
+                && body.get("status").is_none()
+        }
     }
 }
 

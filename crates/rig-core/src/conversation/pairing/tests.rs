@@ -666,7 +666,12 @@ fn normalize_puts_a_system_entry_after_the_results_it_waited_for() {
     let history = vec![turn.clone(), first.clone(), note.clone(), last.clone()];
     assert_eq!(
         repair(history).messages,
-        vec![turn.clone(), results(&["c1", "c2"]), note.clone(), Message::user("more")]
+        vec![
+            turn.clone(),
+            results(&["c1", "c2"]),
+            note.clone(),
+            Message::user("more")
+        ]
     );
     let normalized = normalize(vec![
         entry(0, turn.clone()),

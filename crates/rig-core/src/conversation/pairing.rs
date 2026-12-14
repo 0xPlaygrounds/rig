@@ -558,9 +558,7 @@ fn walk(
                     saw_non_result |= walk.resolve(source, &mut content);
                     if !content.is_empty() {
                         kept = true;
-                        if merge_users
-                            && let Some((_, first)) = walk.pending.first_mut()
-                        {
+                        if merge_users && let Some((_, first)) = walk.pending.first_mut() {
                             first.extend(content);
                         } else {
                             walk.pending.push((Some(source), content));

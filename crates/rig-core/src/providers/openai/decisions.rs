@@ -401,15 +401,22 @@ impl Members<&RawValue> {
             }
             let known = matches!(
                 key.as_str(),
-                "name" | "type" | "probability" | "choice" | "score" | "confidence"
-                    | "refusal" | "reason" | "message"
+                "name"
+                    | "type"
+                    | "probability"
+                    | "choice"
+                    | "score"
+                    | "confidence"
+                    | "refusal"
+                    | "reason"
+                    | "message"
             );
             if known && fields.contains_key(&key) {
                 return Err(error(&key, "duplicate_key"));
             }
             let value = if key == "refusal" && raw.get().starts_with('{') {
-                let Members(entries) = decode_known::<Members>(raw.get().as_bytes())
-                    .map_err(scrubbed_json_error)?;
+                let Members(entries) =
+                    decode_known::<Members>(raw.get().as_bytes()).map_err(scrubbed_json_error)?;
                 let mut obj = Map::new();
                 for (key, value) in entries {
                     if matches!(key.as_str(), "reason" | "message") && obj.contains_key(&key) {

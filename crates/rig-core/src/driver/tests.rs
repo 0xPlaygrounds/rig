@@ -554,7 +554,10 @@ async fn a_scrubbed_chunk_error_does_not_inherit_the_opening_request_id() {
         };
         let partial = stream.partial();
         assert_eq!(partial.text(), "hi");
-        assert_eq!(partial.provider_request_id.as_deref(), Some("private-opening"));
+        assert_eq!(
+            partial.provider_request_id.as_deref(),
+            Some("private-opening")
+        );
         assert!(!error.is_retryable());
         let report = error.report();
         assert_eq!(report.http_status, Some(429));

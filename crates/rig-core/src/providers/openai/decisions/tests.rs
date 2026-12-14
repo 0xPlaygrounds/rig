@@ -22,9 +22,11 @@ fn repeated_answer_fields_cannot_change_the_interpretation() {
         }));
     }
     let raw = br#"{"answers":[{"type":"choice","choice":true,"vendor":0,"vendor":1}]}"#;
-    assert!(super::decode_response(raw).is_ok_and(|r| r.answers.first().is_some_and(|answer| {
-        json!(answer.extra()) == json!({"vendor":1})
-    })));
+    assert!(super::decode_response(raw).is_ok_and(|r| {
+        r.answers
+            .first()
+            .is_some_and(|answer| json!(answer.extra()) == json!({"vendor":1}))
+    }));
 }
 
 #[test]

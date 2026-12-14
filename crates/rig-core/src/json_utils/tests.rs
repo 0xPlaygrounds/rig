@@ -311,7 +311,10 @@ fn to_canonical_string_matches_canonical_value() {
     use serde_json::json;
     let mut big = serde_json::Map::new();
     for i in (0..25).rev() {
-        big.insert(format!("k{i:02}"), json!({ "z": i, "a": [i, null, true, 20.0, -0.0] }));
+        big.insert(
+            format!("k{i:02}"),
+            json!({ "z": i, "a": [i, null, true, 20.0, -0.0] }),
+        );
     }
     let value = serde_json::Value::Object(big);
     assert_eq!(

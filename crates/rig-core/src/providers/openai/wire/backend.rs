@@ -65,13 +65,18 @@ pub(crate) fn decode_backend_response_event(
     };
     // Unknown and unary payloads are opaque. Only the envelope can bind them.
     let mut response = top_response;
-    if known && frame.get("type").is_some()
+    if known
+        && frame.get("type").is_some()
         && (frame.get("response_id").is_some() || frame.get("response").is_some())
     {
         let ids: ResponseIds<'_> = decode_known(raw_event.get().as_bytes()).ok()?;
         let nested = ids.response_id.as_option();
         let body = ids.response.0.as_ref().and_then(|r| r.id.as_option());
-        for id in [nested, body].into_iter().flatten().filter(|s| !s.is_empty()) {
+        for id in [nested, body]
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.is_empty())
+        {
             match response.as_deref() {
                 Some(known) if known != id => return None,
                 None => response = Some(id.to_owned()),
