@@ -36,12 +36,13 @@ use crate::http_client::{NoBody, Request};
 #[cfg(test)]
 use crate::live::encode;
 use crate::live::{
-    AudioFormat, AudioRoute, CommandId, CommandIds, CutSupport, ErrorClass, HistoryItem,
-    InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveExtension, LiveInput,
-    LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool,
-    OptObj, OptStr, RawFrame, Replies, ReplyEndReason, ReplyStatus, SetupError, Voice, VoiceId,
-    admitted, closed, decode, encode_audio_frame, merged, parse_object, send, send_mic_frame,
-    send_typed, text, validate_extra_object, validate_named_voice, validate_tool_object_schema,
+    AudioFormat, AudioRoute, CallClosed, CommandId, CommandIds, CutSupport, ErrorClass,
+    HistoryItem, InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveExtension,
+    LiveInput, LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket,
+    OptBool, OptObj, OptStr, RawFrame, Replies, ReplyEndReason, ReplyStatus, SetupError, Voice,
+    VoiceId, admitted, closed, decode, encode_audio_frame, merged, parse_object, send,
+    send_mic_frame, send_typed, text, validate_extra_object, validate_named_voice,
+    validate_tool_object_schema,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -383,8 +384,10 @@ impl GeminiLive {
             true => (ReplyStatus::Cut, ReplyEndReason::Cut),
             false => (ReplyStatus::Completed, ReplyEndReason::Provider),
         };
-        let open = self.replies.open();
-        if let Some(ended) = open.and_then(|reply| self.replies.end(reply, status, why, true)) {
+        if let Some(reply) = self.replies.open()
+            && let Some(ended) = self.replies.end(reply, status, why)
+        {
+            self.replies.retire(reply, CallClosed::ReplyEnded, out)?;
             out.emit(ended)?;
         }
         Ok(())
@@ -1036,6 +1039,26 @@ impl Machine for GeminiLive {
         input: Input<LiveInput, LiveSocket>,
         out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
     ) -> Turn {
+        let turn = self.advance(now, input, out);
+        if turn.is_err() {
+            self.replies.close_calls(CallClosed::MachineFailed, out)?;
+        }
+        turn
+    }
+
+    fn deadline(&self) -> Option<Duration> {
+        self.last_activity
+            .and_then(|at| self.silent_timeout.map(|limit| at.saturating_add(limit)))
+    }
+}
+
+impl GeminiLive {
+    fn advance(
+        &mut self,
+        now: Duration,
+        input: Input<LiveInput, LiveSocket>,
+        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
+    ) -> Turn {
         let frame = match input {
             Input::Frame(_, frame) => {
                 self.last_activity = Some(now);
@@ -1079,7 +1102,8 @@ impl Machine for GeminiLive {
                     self.phase = SetupPhase::AwaitingRecovered { sent: fallback };
                 }
                 let close_err = LiveError::from_close(close.as_ref());
-                self.replies.fail_unsettled(&close_err, out)?;
+                self.replies
+                    .close_calls(CallClosed::Session(close_err), out)?;
                 return closed(close, out);
             }
             Input::Failed(error) => {
@@ -1087,7 +1111,8 @@ impl Machine for GeminiLive {
                     code: 1006,
                     reason: "link failed".to_owned(),
                 };
-                self.replies.fail_unsettled(&fail_err, out)?;
+                self.replies
+                    .close_calls(CallClosed::Session(fail_err), out)?;
                 return Err(error);
             }
             Input::Tick => {
@@ -1099,7 +1124,8 @@ impl Machine for GeminiLive {
                         code: 1006,
                         reason: "silent timeout".to_owned(),
                     };
-                    self.replies.fail_unsettled(&timeout_err, out)?;
+                    self.replies
+                        .close_calls(CallClosed::Session(timeout_err), out)?;
                     return Err(ProviderError::Stalled(limit));
                 }
                 return Ok(ControlFlow::Continue(()));
@@ -1152,12 +1178,8 @@ impl Machine for GeminiLive {
                 class,
             };
             if class == ErrorClass::EndsSession {
-                for call in self.replies.drain_unsettled_calls() {
-                    out.emit(LiveEvent::ToolCallFailed {
-                        call,
-                        error: live_error.clone(),
-                    })?;
-                }
+                self.replies
+                    .close_calls(CallClosed::Session(live_error.clone()), out)?;
             }
             out.emit(LiveEvent::Error(live_error))?;
             if class == ErrorClass::EndsSession {
@@ -1279,7 +1301,7 @@ impl Machine for GeminiLive {
             recognized = true;
             for id in cancel.ids.as_slice() {
                 if let Some(id) = id.as_option() {
-                    self.replies.cancel(id);
+                    self.replies.cancel(id, CallClosed::Withdrawn, out)?;
                 }
             }
         }
@@ -1348,13 +1370,6 @@ impl Machine for GeminiLive {
         Ok(ControlFlow::Continue(()))
     }
 
-    fn deadline(&self) -> Option<Duration> {
-        self.last_activity
-            .and_then(|at| self.silent_timeout.map(|limit| at.saturating_add(limit)))
-    }
-}
-
-impl GeminiLive {
     fn ask(
         &mut self,
         now: Duration,
@@ -1410,7 +1425,10 @@ impl GeminiLive {
             // The provider takes no cut: the rest of the reply is held back here.
             LiveInput::Control(command, LiveControl::Cut { reply, played }) => {
                 match self.replies.cut(reply, played) {
-                    Ok(Some(_)) => out.emit(LiveEvent::NotTruncated { reply })?,
+                    Ok(Some(_)) => {
+                        self.replies.cut_calls(reply, out)?;
+                        out.emit(LiveEvent::NotTruncated { reply })?;
+                    }
                     Ok(None) => {}
                     Err(unknown) => out.emit(LiveEvent::Refused {
                         command,
@@ -1419,7 +1437,7 @@ impl GeminiLive {
                 }
             }
             LiveInput::Control(command, LiveControl::ToolResult { call, output }) => {
-                match self.replies.take(&call) {
+                match self.replies.name(&call) {
                     Ok(name) => {
                         // The provider takes an object: pass valid JSON objects through
                         // directly as raw JSON without DOM parsing; wrap anything else.
@@ -1453,6 +1471,7 @@ impl GeminiLive {
                                 },
                             )?;
                         }
+                        self.replies.queued(&call, out)?;
                     }
                     Err(unknown) => out.emit(LiveEvent::Refused {
                         command,
@@ -1461,7 +1480,10 @@ impl GeminiLive {
                 }
             }
             LiveInput::Control(_, LiveControl::Native(never)) => match never {},
-            LiveInput::Control(_, LiveControl::Close) => out.close(None),
+            LiveInput::Control(_, LiveControl::Close) => {
+                self.replies.close_calls(CallClosed::LocalClose, out)?;
+                out.close(None);
+            }
         }
         Ok(ControlFlow::Continue(()))
     }

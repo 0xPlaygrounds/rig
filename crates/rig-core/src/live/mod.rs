@@ -638,13 +638,17 @@ pub enum LiveEvent<E = Infallible> {
         /// Its arguments as JSON text, empty where the provider gives none.
         arguments: String,
     },
-    /// A pending tool call failed because the session ended in error before
-    /// the call settled.
-    ToolCallFailed {
-        /// The unsettled tool call id.
+    /// The machine finished tracking an announced call. Match both ids to
+    /// [`Self::ToolCall`]. A reply can end before its calls do. Built-in
+    /// machines emit this once per call on settlement or shutdown. Drain events
+    /// on the final turn, including on error. Dropping a session emits nothing.
+    ToolCallEnded {
+        /// The reply that announced the call.
+        reply: u64,
+        /// The provider's call id.
         call: String,
-        /// Why it failed.
-        error: LiveError,
+        /// Whether the result entered the local send queue or the call closed.
+        end: CallEnd,
     },
     /// A reply ended.
     ReplyEnded {
@@ -772,7 +776,9 @@ impl<E> LiveEvent<E> {
                 name,
                 arguments,
             },
-            Self::ToolCallFailed { call, error } => LiveEvent::ToolCallFailed { call, error },
+            Self::ToolCallEnded { reply, call, end } => {
+                LiveEvent::ToolCallEnded { reply, call, end }
+            }
             Self::ReplyEnded { reply, status, why } => LiveEvent::ReplyEnded { reply, status, why },
             Self::InputBacklog { queued } => LiveEvent::InputBacklog { queued },
             Self::PersonSaid { text, why } => LiveEvent::PersonSaid { text, why },
@@ -820,8 +826,8 @@ pub enum LiveError {
         reason: String,
     },
     /// A tool result for a call that is not waiting for one: it was never
-    /// announced, was answered or taken back, its reply was cut before it
-    /// ended, or its reply ended in a way that retires its calls on that machine.
+    /// announced, was answered or taken back, or the machine retired it
+    /// when its reply was cut or ended.
     #[error("no tool call `{0}` is waiting for a result")]
     UnknownCall(String),
     /// A cut of a reply that never began or is no longer kept.
@@ -1027,7 +1033,7 @@ pub use control::{
     LiveOptions, LiveUsage, MAX_PENDING_RECEIPTS, RawFrame, Receipt, split_at_lines,
 };
 pub use observer::{LinkObservation, LinkObserver, ObserverOptions, StartupOutcome, StartupPhase};
-pub use replies::{ReplyBoundary, ReplyEndReason};
+pub use replies::{CallClosed, CallEnd, ReplyBoundary, ReplyEndReason};
 pub use setup::{CutSupport, HistoryItem, LiveCapabilities, LiveLimits, SetupError, VoiceId};
 pub use track::{DEFAULT_INPUT_TRACK_CAPACITY_BYTES, InputTrack, MIC_STALE, Pacing, TrackAt};
 pub use transcript::TranscriptFilter;

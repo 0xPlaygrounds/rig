@@ -1,5 +1,6 @@
 use super::*;
 use crate::completion::ToolDefinition;
+use crate::live::CallEnd;
 use crate::live::LiveError;
 use crate::live::tests::{Bench, audio};
 
@@ -289,10 +290,17 @@ fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio()
     // A call the provider took back waits for no result.
     assert_eq!(
         bench.told(),
-        [LiveEvent::Refused {
-            command: c2_cmd,
-            error: LiveError::UnknownCall("c2".into()),
-        }]
+        [
+            LiveEvent::ToolCallEnded {
+                reply: 1,
+                call: "c1".into(),
+                end: CallEnd::Queued
+            },
+            LiveEvent::Refused {
+                command: c2_cmd,
+                error: LiveError::UnknownCall("c2".into()),
+            }
+        ]
     );
     bench.control(LiveControl::Text("hi".into()));
     assert_eq!(
@@ -443,7 +451,7 @@ fn setup_recovery_close_promotion_validation_and_fatal_call_draining() {
     assert_eq!(parse_proto_duration("315576000001s"), None);
     assert_eq!(parse_proto_duration("+5s"), None);
 
-    // 4. Fatal post-ready error drains pending tool calls as ToolCallFailed.
+    // 4. Fatal post-ready error drains pending tool calls as ToolCallEnded.
     let mut bench = Bench::open(GeminiLive::new(setup()).with_options(LiveOptions {
         error_policy: crate::live::ErrorPolicy::strict(),
         ..LiveOptions::default()
@@ -463,8 +471,8 @@ fn setup_recovery_close_promotion_validation_and_fatal_call_draining() {
     assert!(
         told.iter().any(|ev| matches!(
             ev,
-            LiveEvent::ToolCallFailed { call, .. } if call == "c_pending"
+            LiveEvent::ToolCallEnded {call, end: CallEnd::Closed {why: CallClosed::Session(_), ..}, ..} if call == "c_pending"
         )),
-        "fatal error must drain pending tool calls as ToolCallFailed: {told:?}"
+        "fatal error must drain pending tool calls as ToolCallEnded: {told:?}"
     );
 }

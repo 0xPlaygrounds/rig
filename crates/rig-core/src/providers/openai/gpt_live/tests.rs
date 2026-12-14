@@ -1,5 +1,6 @@
 use super::*;
 use crate::completion::ToolDefinition;
+use crate::live::CallEnd;
 use crate::live::tests::{Bench, audio};
 use crate::live::{CommandId, LiveError, LiveLane, VoiceId};
 
@@ -319,15 +320,22 @@ fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
     };
     let told = bench.told();
     assert_eq!(
-        told.get(1..),
-        Some(
-            &[
-                cut,
-                LiveEvent::ReplyStarted { reply: 3 },
-                delegated(3, "d3"),
-                call(3, "d3"),
-            ][..]
-        )
+        told.as_slice(),
+        &[
+            LiveEvent::ToolCallEnded {
+                reply: 2,
+                call: "d2".into(),
+                end: CallEnd::Closed {
+                    why: CallClosed::Cut,
+                    unsent: false
+                }
+            },
+            LiveEvent::NotTruncated { reply: 2 },
+            cut,
+            LiveEvent::ReplyStarted { reply: 3 },
+            delegated(3, "d3"),
+            call(3, "d3"),
+        ][..]
     );
     let before = bench.sent().len();
     let mut d2_cmd = None;
@@ -339,10 +347,22 @@ fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
     }
     assert_eq!(
         bench.told(),
-        [LiveEvent::Refused {
-            command: d2_cmd.expect("d2 command"),
-            error: LiveError::UnknownCall("d2".into()),
-        }]
+        [
+            LiveEvent::ToolCallEnded {
+                reply: 1,
+                call: "d1".into(),
+                end: CallEnd::Queued
+            },
+            LiveEvent::Refused {
+                command: d2_cmd.expect("d2 command"),
+                error: LiveError::UnknownCall("d2".into()),
+            },
+            LiveEvent::ToolCallEnded {
+                reply: 3,
+                call: "d3".into(),
+                end: CallEnd::Queued
+            }
+        ]
     );
     assert_eq!(
         bench.sent().len(),
@@ -414,10 +434,17 @@ fn a_delegation_is_a_tool_call_answered_once_as_commentary() {
     );
     assert_eq!(
         bench.told(),
-        [LiveEvent::Refused {
-            command: dup_cmd,
-            error: LiveError::UnknownCall("d1".into()),
-        }]
+        [
+            LiveEvent::ToolCallEnded {
+                reply: 1,
+                call: "d1".into(),
+                end: CallEnd::Queued
+            },
+            LiveEvent::Refused {
+                command: dup_cmd,
+                error: LiveError::UnknownCall("d1".into()),
+            }
+        ]
     );
 }
 
@@ -1376,7 +1403,7 @@ fn live_controls_monster_barring_regressions() {
         .expect("dec_1 failed on close");
     let c_idx = close_events
         .iter()
-        .position(|ev| matches!(ev, LiveEvent::ToolCallFailed { call, .. } if call == "cli_1"))
+        .position(|ev| matches!(ev, LiveEvent::ToolCallEnded {call, end: CallEnd::Closed {why: CallClosed::Session(_), ..}, ..} if call == "cli_1"))
         .expect("cli_1 failed on close");
     let desc_idx = close_events
         .iter()
@@ -1856,7 +1883,10 @@ fn refusals_preserve_pending_receipts_and_answerable_calls() {
         if at_capacity {
             let client = bench.control(result("client"));
             let backend = bench.control(result("backend"));
-            assert!(bench.told().is_empty());
+            assert!(matches!(bench.told().as_slice(), [
+                LiveEvent::ToolCallEnded {call: a,end:CallEnd::Queued,..},
+                LiveEvent::ToolCallEnded {call: b,end:CallEnd::Queued,..},
+            ] if a == "client" && b == "backend"));
             let frames = bench.sent();
             let Some([commentary, item]) = frames.get(sent..) else {
                 panic!("expected two answers")
@@ -2025,7 +2055,9 @@ fn a_replayed_completion_cannot_release_another_delegations_reply() {
                 call: "x".into(),
                 output: "ok".into(),
             });
-            assert!(bench.told().is_empty());
+            assert!(
+                matches!(bench.told().as_slice(), [LiveEvent::ToolCallEnded {reply:1, call, end:CallEnd::Queued}] if call == "x")
+            );
             // If the first replay attached b to A, the second can now release it.
             bench.read([backend_completion("a"), backend_completion("b")]);
             held(&mut bench);
@@ -2078,7 +2110,7 @@ fn retired_response_ids_are_forgotten_oldest_first() {
     );
 }
 
-fn cut_call(bench: &mut Bench<GptLive>) {
+fn cut_call(bench: &mut Bench<GptLive>, backend: bool) {
     assert!(bench.told().iter().any(|ev| matches!(ev,
         LiveEvent::ToolCall { reply: 1, call, .. } if call == "x"
     )));
@@ -2086,7 +2118,19 @@ fn cut_call(bench: &mut Bench<GptLive>) {
         reply: 1,
         played: Duration::ZERO,
     });
-    assert_eq!(bench.told(), [LiveEvent::NotTruncated { reply: 1 }]);
+    let mut expected = Vec::new();
+    if !backend {
+        expected.push(LiveEvent::ToolCallEnded {
+            reply: 1,
+            call: "x".into(),
+            end: CallEnd::Closed {
+                why: CallClosed::Cut,
+                unsent: false,
+            },
+        });
+    }
+    expected.push(LiveEvent::NotTruncated { reply: 1 });
+    assert_eq!(bench.told(), expected);
 }
 
 fn refused_result(bench: &mut Bench<GptLive>) {
@@ -2111,7 +2155,7 @@ fn cutting_an_open_reply_retires_its_client_delegation() {
     bench.read([
         json!({"type":"session.delegation.created","delegation":{"id":"x","target":"client"}}),
     ]);
-    cut_call(&mut bench);
+    cut_call(&mut bench, false);
     refused_result(&mut bench);
 }
 
@@ -2119,7 +2163,7 @@ fn cutting_an_open_reply_retires_its_client_delegation() {
 fn a_backend_call_outlives_a_cut_and_takes_one_result() {
     let mut bench = holding_backend();
     bench.read([backend_owner("A", "a"), backend_call()]);
-    cut_call(&mut bench);
+    cut_call(&mut bench, true);
     // Silence ends the cut reply. The backend holds the next one.
     bench.read(stream(1, false));
     bench.read(stream(1, true));
@@ -2131,7 +2175,9 @@ fn a_backend_call_outlives_a_cut_and_takes_one_result() {
         call: "x".into(),
         output: "ok".into(),
     });
-    assert!(bench.told().is_empty());
+    assert!(
+        matches!(bench.told().as_slice(), [LiveEvent::ToolCallEnded {reply: 1, call, end: CallEnd::Queued}] if call == "x")
+    );
     let frames = bench.sent();
     let Some([frame]) = frames.get(before..) else {
         panic!("expected one result")
@@ -2165,6 +2211,32 @@ fn a_backend_call_outlives_a_cut_and_takes_one_result() {
             }
         ]
     ));
+}
+
+#[test]
+fn commentary_and_native_failure_do_not_settle_a_backend_tool_with_the_same_id() {
+    let mut bench = holding_backend();
+    bench.read([backend_owner("A", "a"), backend_call()]);
+    let _ = bench.told();
+    bench.native(GptLiveControl::Context {
+        channel: ContextChannel::Commentary,
+        text: "checking".into(),
+        about: Some("x".into()),
+    });
+    bench.read([json!({"type":"decision.failed", "delegation_id":"x",
+        "error":{"code":"decision_failed","message":"refused"}})]);
+    assert!(matches!(
+        bench.told().as_slice(),
+        [LiveEvent::Native(GptLiveEvent::DecisionFailed { .. })]
+    ));
+    bench.control(LiveControl::ToolResult {
+        call: "x".into(),
+        output: "ok".into(),
+    });
+    assert!(
+        matches!(bench.told().as_slice(), [LiveEvent::ToolCallEnded {reply:1,call,end:CallEnd::Queued}] if call == "x")
+    );
+    refused_result(&mut bench);
 }
 
 #[test]
@@ -2211,7 +2283,7 @@ fn session_failure_reports_each_unanswered_backend_call_once_even_after_a_cut() 
             }
             bench.read([backend_call()]);
             if cut {
-                cut_call(&mut bench);
+                cut_call(&mut bench, true);
             }
             bench.read([json!({"type":"error","error":{"code":"fatal","message":"over"}})]);
             let events = bench.told();
@@ -2221,7 +2293,7 @@ fn session_failure_reports_each_unanswered_backend_call_once_even_after_a_cut() 
             assert_eq!(decision_failed, collision);
             let failures = events.iter().filter(|e| {
                 matches!(e,
-                    LiveEvent::ToolCallFailed { call, .. } if call == "x"
+                    LiveEvent::ToolCallEnded {call, end: CallEnd::Closed {why: CallClosed::Session(_), ..}, ..} if call == "x"
                 )
             });
             assert_eq!(

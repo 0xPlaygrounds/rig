@@ -307,6 +307,13 @@ and `providers::gemini::live::GeminiLive`. A `LinkSession` runs a machine on a
 link; `link::socket::Sockets` opens one over a WebSocket backend, and the
 provider's configuration builds the handshake request.
 
+Track a tool call by `(reply, call)` until `LiveEvent::ToolCallEnded`, not
+`ReplyEnded`. `CallEnd::Queued` means the outgoing queue took the result,
+not that the provider accepted it. `CallEnd::Closed { why, unsent }` means
+the machine stopped waiting without queueing it. `unsent` identifies a
+result held for the reply's end. Drain events even on the final turn or an
+error. Dropping the session cannot deliver events.
+
 ```rust,no_run
 use rig_core::link::socket::Sockets;
 use rig_core::live::{LiveControl, LiveEvent, LiveSetup};
@@ -318,19 +325,24 @@ let (config, model) = (OpenAIConfig::from_env()?, "gpt-realtime-mini");
 let setup = LiveSetup { model: model.into(), instructions: "Be brief.".into(), ..LiveSetup::default() };
 let clock = web_time::Instant::now();
 let mut session = LinkSession::open(Realtime::new(setup), &Sockets::new(backend), config.realtime_socket(model)?);
-while session.turn(&clock).await?.is_continue() {
+loop {
+    let turn = session.turn(&clock).await;
+    let active = turn.as_ref().is_ok_and(|flow| flow.is_continue());
     while let Some(event) = session.event() {
         match event {
             // A request before `Ready` is refused, all but a close and a
             // call's track frame: the setup is the first frame.
-            LiveEvent::Ready { .. } => {
+            LiveEvent::Ready { .. } if active => {
                 drop(session.control(clock.now(), LiveControl::Text("Say hello.".into()))?);
             }
             LiveEvent::Said { text, .. } => print!("{text}"),
-            LiveEvent::ReplyEnded { .. } => drop(session.control(clock.now(), LiveControl::Close)?),
+            LiveEvent::ReplyEnded { .. } if active => {
+                drop(session.control(clock.now(), LiveControl::Close)?);
+            }
             _ => {}
         }
     }
+    if turn?.is_break() { break; }
 }
 # Ok(())
 # }
@@ -341,8 +353,9 @@ send it ahead, GPT Live at the pace of speech. When the person speaks over a
 reply, the app drops what its player has queued and sends `LiveControl::Cut`
 with how much was heard: the machine emits no more audio of that reply and
 announces no new tool call of it, and where the provider keeps what was said
-(Realtime) it is truncated there, item by item. The calls the reply made take
-no result if it has not ended. A cut after the reply's end changes none of
+(Realtime) it is truncated there, item by item. Cutting an open reply retires
+its calls except GPT Live backend tools, which still need a result.
+A cut after the reply's end changes none of
 its calls: those the end left waiting still wait, and those it retired take
 no result. Every end of a turn retires them on Gemini Live, the provider's
 cancelling on Realtime, no end on GPT Live. A transcript that comes for a cut
