@@ -48,6 +48,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::marker::PhantomData;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 use std::time::Duration;
 
 use indexmap::IndexMap;
@@ -294,8 +295,7 @@ pub struct GptLive<W = LiveSocket> {
     output_filter: TranscriptFilter,
     ids: CommandIds,
     receipts: Receipts<PendingKind>,
-    decision_source_limit: usize,
-    pending_decisions: VecDeque<String>,
+    pending_decisions: IndexMap<String, Arc<Delegation>>,
     settled_decisions: VecDeque<DecisionId>,
     pending_backend_delegations: VecDeque<BackendDelegation>,
     response_ends: IndexMap<String, ResponseEnd>,
@@ -390,10 +390,12 @@ impl GptLive {
     }
 
     /// Configure where GPT Live delegates work it does not answer directly
-    /// (client, Decisions model, or Responses backend).
+    /// (client, Decisions model, or Responses backend). On a machine recovered
+    /// after startup this changes only the local contract for future delegations.
+    /// It sends no update and does not replace questions for pending work.
     #[must_use]
     pub fn with_delegation(mut self, delegation: Delegation) -> Self {
-        self.config.delegation = delegation;
+        self.config.delegation = Arc::new(delegation);
         self
     }
 
@@ -417,7 +419,8 @@ impl GptLive {
     /// data-channel machine together with the session object for
     /// [`OpenAIConfig::live_offer`]. The returned machine sends no
     /// `session.start` and preserves options, command-ID prefix and counter,
-    /// input track, reply boundary, utterances, and transcript filters.
+    /// decision source limit, input track, reply boundary, utterances, and
+    /// transcript filters.
     ///
     /// # Errors
     /// Returns [`SetupError`] when the configured setup fails pre-connect
@@ -533,8 +536,7 @@ impl<W: LiveWire> GptLive<W> {
             output_filter: TranscriptFilter::None,
             ids: CommandIds::new(prefix),
             receipts: Receipts::default(),
-            decision_source_limit: 0,
-            pending_decisions: VecDeque::new(),
+            pending_decisions: IndexMap::new(),
             settled_decisions: VecDeque::new(),
             pending_backend_delegations: VecDeque::new(),
             standalone_responses: VecDeque::new(),
@@ -655,7 +657,7 @@ impl<W: LiveWire> GptLive<W> {
     /// tokens total at most `limit` bytes per event. Zero (default) disables this.
     #[must_use]
     pub fn with_decision_source_limit(mut self, limit: usize) -> Self {
-        self.decision_source_limit = limit;
+        self.config.decision_source_limit = limit;
         self
     }
 
@@ -692,10 +694,12 @@ impl<W: LiveWire> GptLive<W> {
     }
 
     /// Override the `client_event_id` prefix for this machine so primary and
-    /// sideband connections on one session never collide.
+    /// sideband connections on one session never collide. This does not reset
+    /// command numbering. Change it only when no receipts are outstanding:
+    /// receipts with a different prefix do not match.
     #[must_use]
     pub fn with_command_prefix(mut self, prefix: &'static str) -> Self {
-        self.ids = CommandIds::new(prefix);
+        self.ids.set_prefix(prefix);
         self
     }
 
@@ -1040,12 +1044,11 @@ impl<W: LiveWire> GptLive<W> {
                         None
                     }
                     DelegationTarget::Decisions => {
-                        if self.pending_decisions.iter().any(|id| id == call) || self.decided(call)
-                        {
+                        if self.pending_decisions.contains_key(call) || self.decided(call) {
                             return Ok(ControlFlow::Continue(()));
                         }
                         let evicted = if self.pending_decisions.len() == MAX_PENDING_DECISIONS {
-                            let id = self.pending_decisions.pop_front();
+                            let id = self.pending_decisions.shift_remove_index(0).map(|(id, _)| id);
                             let terminal = DecisionId {
                                 delegation: id.clone(),
                                 event: None,
@@ -1055,7 +1058,8 @@ impl<W: LiveWire> GptLive<W> {
                         } else {
                             None
                         };
-                        self.pending_decisions.push_back(call.to_owned());
+                        self.pending_decisions
+                            .insert(call.to_owned(), Arc::clone(&self.config.delegation));
                         evicted
                     }
                     DelegationTarget::Responses => {
@@ -1206,19 +1210,11 @@ impl<W: LiveWire> GptLive<W> {
                 out.emit(LiveEvent::Native(GptLiveEvent::Info { code, message }))?;
             }
             "decision.event" | "decision.completed" | "decision.failed" => {
-                let questions = |id: &str| match &self.config.delegation {
-                    Delegation::Decisions { questions, .. }
-                        if self.pending_decisions.iter().any(|pending| pending == id) =>
-                    {
-                        Some(questions.as_slice())
-                    }
-                    _ => None,
-                };
                 let decoded = decode_decision_frame(
                     event.kind.as_str(),
                     &frame,
-                    self.decision_source_limit,
-                    questions,
+                    self.config.decision_source_limit,
+                    |id| self.pending_decisions.get(id)?.questions(),
                 );
                 match decoded {
                     DecodedDecision::Completed {
@@ -1797,7 +1793,12 @@ impl<W: LiveWire> GptLive<W> {
         }
         let mut seen = HashSet::new();
         let backend = self.pending_backend_delegations.drain(..).map(|d| d.id);
-        let pending = self.pending_decisions.drain(..).chain(backend).map(Some);
+        let pending = self
+            .pending_decisions
+            .drain(..)
+            .map(|(id, _)| id)
+            .chain(backend)
+            .map(Some);
         for delegation in native.into_iter().map(|id| id.delegation).chain(pending) {
             if seen.insert(delegation.clone()) {
                 out.emit(LiveEvent::Native(GptLiveEvent::DecisionFailed {
@@ -1842,9 +1843,7 @@ impl<W: LiveWire> GptLive<W> {
                 && let Some(name) = &id.delegation
             {
                 // Only the replay could have been checked against this question set.
-                if matches!(self.config.delegation, Delegation::Decisions { .. })
-                    && self.pending_decisions.contains(name)
-                {
+                if self.pending_decisions.get(name).and_then(|d| d.questions()).is_some() {
                     if !checked_completion {
                         return Ok(DecisionMatch::Replay);
                     }
@@ -1876,7 +1875,7 @@ impl<W: LiveWire> GptLive<W> {
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
         if let Some(name) = name {
-            self.pending_decisions.retain(|d| d != name);
+            self.pending_decisions.shift_remove(name);
             if self.replies.waiting_clients().any(|client| client == name) {
                 self.replies.cancel(name, CallClosed::Withdrawn, out)?;
             }
@@ -1892,7 +1891,7 @@ impl<W: LiveWire> GptLive<W> {
             .filter_map(|d| d.delegation.as_deref());
         let candidates = self
             .pending_decisions
-            .iter()
+            .keys()
             .map(String::as_str)
             .chain(self.replies.waiting_clients())
             .chain(recent);
@@ -2233,7 +2232,7 @@ impl<W: LiveWire> GptLive<W> {
                 .into());
             }
             Native(Update(patch))
-                if matches!(self.config.delegation, Delegation::Decisions { .. })
+                if self.config.delegation.questions().is_some()
                     && patch
                         .extra
                         .as_ref()

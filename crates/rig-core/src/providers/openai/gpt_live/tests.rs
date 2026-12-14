@@ -3996,3 +3996,72 @@ fn an_update_sets_the_voice_and_its_instructions_and_each_report_names_its_comma
         ]
     );
 }
+
+#[test]
+fn restoring_a_prefix_never_recycles_a_wire_id() {
+    let mut first = ready();
+    let old = first.native(GptLiveControl::Describe);
+    let echo = json!({"type":"session.updated","client_event_id":format!("c-{old}")});
+    first.read([echo.clone()]);
+    assert!(matches!(first.told().first(), Some(LiveEvent::Accepted { .. })));
+    let machine = first
+        .session
+        .into_machine()
+        .with_command_prefix("other")
+        .with_command_prefix("c");
+    let mut resumed = Bench::open(machine);
+    let new = resumed.native(GptLiveControl::Describe);
+    resumed.read([echo]);
+    assert!(resumed.told().is_empty(), "late echo accepted after reconfiguration");
+    assert!(new > old);
+    let sent = resumed.sent();
+    let wire = sent.last().and_then(|frame| frame.get("client_event_id"));
+    resumed.read([json!({"type":"session.updated","client_event_id":wire})]);
+    assert!(matches!(resumed.told().first(), Some(LiveEvent::Accepted { command, .. }) if *command == new));
+}
+
+#[test]
+fn decision_contract_survives_replacing_the_machine_configuration() {
+    let named = |name: &str| crate::decision::Question::predicate(Some(name.into()), "Ready?");
+    let first = strict_predicate(named("old"));
+    let machine = first.session.into_machine().with_delegation(Delegation::Decisions {
+        model: "gpt-6-luna".into(),
+        questions: vec![named("new")],
+    });
+    let mut bench = Bench::open(machine);
+    assert!(bench.sent().is_empty());
+    bench.read([decision_owner("b"), decision_owner("a")]);
+    assert!(matches!(bench.told().as_slice(), [
+        LiveEvent::Native(GptLiveEvent::Delegated { delegation, .. })
+    ] if delegation == "b"));
+    bench.read([
+        predicate_answer("first", Some("a"), "old"),
+        predicate_answer("second", Some("b"), "new"),
+    ]);
+    let events = bench.told();
+    assert!(matches!(events.as_slice(), [
+        LiveEvent::Native(GptLiveEvent::Decided { delegation: Some(a), decision: left, .. }),
+        LiveEvent::Native(GptLiveEvent::Decided { delegation: Some(b), decision: right, .. }),
+    ] if a == "a" && b == "b" && left.answers.is_matched() && right.answers.is_matched()),
+        "pending delegation lost its original questions");
+}
+
+#[test]
+fn decision_contract_survives_converting_to_a_call() {
+    let (machine, _) = GptLive::new(setup(false))
+        .with_decision_source_limit(512)
+        .into_call(AudioFormat::PCM_8K)
+        .expect("valid call setup");
+    let mut bench = Bench::open(machine);
+    bench.read([json!({"type":"session.started"})]);
+    let _ = bench.told();
+    let event = predicate_answer("first", None, "q");
+    bench.read([event.clone()]);
+    let events = bench.told();
+    let [LiveEvent::Native(GptLiveEvent::Decided { decision, .. })] = events.as_slice() else {
+        panic!("expected an unsolicited decision");
+    };
+    let source = decision.answers.sources().expect("call lost decision source policy");
+    assert!(source.document().is_none());
+    assert_eq!(source.read::<Value>(0).ok().as_ref(), event.pointer("/answers/0"));
+}

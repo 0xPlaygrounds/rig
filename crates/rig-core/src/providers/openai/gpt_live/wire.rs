@@ -2,6 +2,7 @@
 //! OpenAI GPT Live.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json, value::RawValue};
@@ -30,7 +31,8 @@ use crate::providers::openai::responses_api::{ResponsesToolDefinition, tool_choi
 /// Internal GPT Live–specific session configuration attached to [`super::GptLive`].
 #[derive(Clone, Debug, Default)]
 pub(super) struct GptConfig {
-    pub(super) delegation: Delegation,
+    pub(super) delegation: Arc<Delegation>,
+    pub(super) decision_source_limit: usize,
     pub(super) client: Option<ClientPermissions>,
     pub(super) store: Option<bool>,
 }
@@ -125,7 +127,7 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
         ));
     }
     if !setup.tools.is_empty()
-        && !matches!(config.delegation, Delegation::Auto | Delegation::Client)
+        && !matches!(config.delegation.as_ref(), Delegation::Auto | Delegation::Client)
     {
         return Err(SetupError::new(
             "tools",
@@ -144,7 +146,7 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
             format!("at most {MAX_HISTORY_ITEMS} startup history items are supported"),
         ));
     }
-    let responses = matches!(config.delegation, Delegation::Responses(_));
+    let responses = matches!(config.delegation.as_ref(), Delegation::Responses(_));
     for item in &setup.history {
         match item {
             HistoryItem::Person(_) | HistoryItem::Assistant(_) => {}
@@ -181,7 +183,7 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
         }
     }
 
-    match &config.delegation {
+    match config.delegation.as_ref() {
         Delegation::Auto | Delegation::None | Delegation::Client => {}
         Delegation::Decisions { model, questions } => {
             if model.trim().is_empty() {
@@ -206,7 +208,7 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
         return Ok(());
     };
     let why = "must be set through the typed GptLive / LiveSetup field, not `extra`";
-    let explicit = config.delegation != Delegation::Auto;
+    let explicit = !matches!(config.delegation.as_ref(), Delegation::Auto);
     let rules: &[(&[&str], bool)] = &[
         (&["store"], true),
         (&["input"], true),
@@ -413,7 +415,7 @@ fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupEr
 }
 
 fn encode_delegation(setup: &LiveSetup, config: &GptConfig) -> Result<Option<Value>, SetupError> {
-    match &config.delegation {
+    match config.delegation.as_ref() {
         Delegation::Auto => Ok((!setup.tools.is_empty()).then(|| json!({"type": "client"}))),
         Delegation::None => Ok(None),
         Delegation::Client => Ok(Some(json!({"type": "client"}))),

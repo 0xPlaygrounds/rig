@@ -71,6 +71,10 @@ impl CommandIds {
         self.prefix
     }
 
+    pub(crate) fn set_prefix(&mut self, prefix: &'static str) {
+        self.prefix = prefix;
+    }
+
     pub(crate) fn next(&self) -> CommandId {
         let raw = self
             .next

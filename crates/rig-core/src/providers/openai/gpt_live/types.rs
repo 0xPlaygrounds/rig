@@ -107,6 +107,13 @@ pub enum Delegation {
 }
 
 impl Delegation {
+    pub(super) fn questions(&self) -> Option<&[Question]> {
+        match self {
+            Self::Decisions { questions, .. } => Some(questions),
+            _ => None,
+        }
+    }
+
     /// Delegate to a backend Responses model.
     #[must_use]
     pub fn responses(backend: ResponsesBackend) -> Self {
@@ -311,7 +318,7 @@ pub struct SessionPatch {
     /// may not set or replace a field the typed fields above set. With
     /// [`Delegation::Decisions`], `delegation.questions` is also reserved:
     /// replies matched to tracked delegations are checked against the
-    /// questions configured at startup.
+    /// questions configured when each delegation started.
     pub extra: Option<Value>,
 }
 

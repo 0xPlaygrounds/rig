@@ -46,9 +46,8 @@ fn tool_history_diagnostics_keep_their_order_and_tiers_their_names() {
             ..LiveSetup::default()
         };
         let config = GptConfig {
-            delegation,
-            client: None,
-            store: None,
+            delegation: delegation.into(),
+            ..GptConfig::default()
         };
         let reason = validate_setup(&setup, &config).err().map(|e| e.reason);
         let named = reason.map(|r| said.is_some_and(|s| r.contains(s)));
