@@ -91,7 +91,9 @@ fn official_requests_preserve_native_structured_output() {
         "additionalProperties": false
     });
     let request = CompletionRequest {
-        output_schema: Some(schema.clone()),
+        output_schema: Some(
+            crate::completion::OutputSchema::new(schema.clone()).with_sanitize(false),
+        ),
         ..CompletionRequest::new("Say hello")
     };
     let encoded = wire
