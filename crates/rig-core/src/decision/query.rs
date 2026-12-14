@@ -4,7 +4,7 @@
 //! [`Answer`]s into strongly typed Rust values, so the same query runs
 //! unchanged on OpenAI Decisions, TypeSafe Jev, or any other [`Wire<Op = Decide>`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::marker::PhantomData;
 
@@ -19,7 +19,8 @@ use crate::wire::Wire;
 
 use super::types::{
     Answer, ChoiceOption, ChoiceValue, Decide, DecisionInput, DecisionRequest, MAX_CHOICES,
-    MAX_LEVELS, Question, ScoreLevel, valid_content, validate_answer, validate_question,
+    MAX_LEVELS, Question, ScoreLevel, valid_content, validate_answer, validate_level_count,
+    validate_question, validate_questions,
 };
 
 /// Typed answers together with provider metadata.
@@ -38,6 +39,8 @@ pub struct EvaluationResult<A> {
 /// Typed evaluation of a [`Query`] over any [`Model`] whose wire serves [`Decide`].
 pub trait Evaluate {
     /// Evaluate `state` against `questions` in one call and validate the typed answers.
+    /// Reject empty batches, invalid questions and repeated names before serializing
+    /// `state`, including for custom queries and wires.
     ///
     /// ```compile_fail
     /// use rig_core::decision::{DynamicScoreAnswer, Evaluate, EvaluationResult, Predicate, Query};
@@ -74,20 +77,7 @@ where
     {
         let mut definitions = Vec::new();
         questions.collect(None, &mut definitions)?;
-        if definitions.is_empty() {
-            return Err(ProviderError::request("at least one question is required"));
-        }
-        let mut names = BTreeSet::new();
-        for question in &definitions {
-            validate_question(question)?;
-            if let Some(name) = question.name()
-                && !names.insert(name)
-            {
-                return Err(ProviderError::request(
-                    "question IDs must be nonempty and unique",
-                ));
-            }
-        }
+        validate_questions(&definitions, validate_question).map_err(|(_, err)| err)?;
         let state_value = serde_json::to_value(state)
             .map_err(|_| ProviderError::request("failed to serialize decision input"))?;
         let input = match state_value {
@@ -218,9 +208,8 @@ fn content(value: impl Serialize) -> Result<Value, ProviderError> {
     Ok(value)
 }
 
-fn description(value: impl Serialize) -> Result<Option<Value>, ProviderError> {
-    let value = serde_json::to_value(value)?;
-    Ok((!value.is_null()).then_some(value))
+fn description(value: Value) -> Option<Value> {
+    (!value.is_null()).then_some(value)
 }
 
 impl Question {
@@ -376,7 +365,7 @@ impl<T: Serialize + DeserializeOwned + Ord> Choice<T> {
             }
             choices.push(ChoiceOption {
                 value: choice_value,
-                description: description(desc)?,
+                description: description(serde_json::to_value(desc)?),
             });
         }
         let question = Question::Choice {
@@ -461,15 +450,15 @@ impl<L: Ord> Score<L> {
             labels.push(label);
             rubric.push(ScoreLevel {
                 value,
-                description: description(desc)?,
+                description: description(content(desc)?),
             });
         }
+        validate_level_count(rubric.len())?;
         let question = Question::Score {
             name: None,
-            instructions: serde_json::to_value(instructions)?,
+            instructions: content(instructions)?,
             levels: rubric,
         };
-        validate_question(&question)?;
         Ok(Self { question, labels })
     }
 
@@ -582,22 +571,15 @@ pub struct DynamicQuery {
 
 impl DynamicQuery {
     /// Validate runtime question definitions before accepting them.
-    pub fn new(definitions: BTreeMap<String, Question>) -> Result<Self, ProviderError> {
+    pub fn new(mut definitions: BTreeMap<String, Question>) -> Result<Self, ProviderError> {
         if definitions.is_empty() {
             return Err(ProviderError::request("at least one question is required"));
         }
-        let mut normalized = BTreeMap::new();
-        for (id, question) in definitions {
-            if id.is_empty() {
-                return Err(ProviderError::request("question ID cannot be empty"));
-            }
-            let named = question.with_name(id.clone());
-            validate_question(&named)?;
-            normalized.insert(id, named);
+        for (id, question) in &mut definitions {
+            question.set_name(id.clone());
+            validate_question(question)?;
         }
-        Ok(Self {
-            definitions: normalized,
-        })
+        Ok(Self { definitions })
     }
 }
 

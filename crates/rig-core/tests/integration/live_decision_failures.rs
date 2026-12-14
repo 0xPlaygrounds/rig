@@ -174,6 +174,7 @@ async fn decision_failed_fails_only_named_delegation_and_keeps_session_open() ->
             choice: ChoiceValue::String(label),
             confidence: Some(conf),
             distribution: Some(dist),
+            ..
         }) => {
             ensure!(name.as_deref() == Some("helper"));
             ensure!(label == "HEAVY");

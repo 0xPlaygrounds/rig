@@ -1,7 +1,7 @@
 //! Wire payload builders, pre-connect validation, and borrowed frame types for
 //! OpenAI GPT Live.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json, value::RawValue};
@@ -12,7 +12,7 @@ use super::types::{
     SessionSnapshot, TransportEvent,
 };
 use crate::completion::Reasoning;
-use crate::decision::{DecisionResponse, Question, validate_question};
+use crate::decision::{DecisionResponse, Question};
 use crate::json_utils::remove_preserving_order;
 use crate::live::{
     AudioFormat, AudioRoute, ContextFill, HistoryItem, LiveError, LiveSetup, LiveUsage, LiveWire,
@@ -20,7 +20,7 @@ use crate::live::{
     validate_extra_object, validate_named_voice, validate_tool_object_schema,
 };
 use crate::message::ToolChoice;
-use crate::providers::openai::decisions::{decode_response, encode_question};
+use crate::providers::openai::decisions::{decode_response, encode_question, validate_questions};
 use crate::providers::openai::encode_audio_format;
 use crate::providers::openai::realtime::parse_provider_error;
 use crate::providers::openai::responses_api::{ResponsesToolDefinition, tool_choice};
@@ -196,32 +196,9 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
                     "Decisions delegation model must not be empty",
                 ));
             }
-            if questions.is_empty() {
-                return Err(SetupError::new(
-                    "delegation.questions",
-                    "0",
-                    "Decisions delegation requires at least one question",
-                ));
-            }
-            let mut seen_ids = HashSet::with_capacity(questions.len());
-            for question in questions {
-                if let Some(name) = question.name()
-                    && !seen_ids.insert(name)
-                {
-                    return Err(SetupError::new(
-                        "delegation.questions",
-                        name,
-                        "duplicate Decisions question id",
-                    ));
-                }
-                let q_label = question.name().unwrap_or("unnamed");
-                validate_question(question).map_err(|err| {
-                    SetupError::new("delegation.questions", q_label, err.to_string())
-                })?;
-                encode_question(question.clone()).map_err(|err| {
-                    SetupError::new("delegation.questions", q_label, err.to_string())
-                })?;
-            }
+            validate_questions(questions).map_err(|(label, err)| {
+                SetupError::new("delegation.questions", label, err.to_string())
+            })?;
         }
         Delegation::Responses(backend) => validate_responses_backend(backend)?,
     }
@@ -1130,37 +1107,40 @@ pub(super) enum DecodedDecision {
     Ignore,
 }
 
-fn non_empty_str(obj: &Map<String, Value>, key: &str) -> Option<String> {
-    obj.get(key)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+// Borrow payloads so repeated distribution keys reach the Decisions decoder intact.
+type Envelope<'a> = BTreeMap<String, &'a RawValue>;
+
+fn raw_string(value: &RawValue) -> Option<String> {
+    serde_json::from_str(value.get()).ok()
+}
+
+fn non_empty_str(obj: &Envelope<'_>, key: &str) -> Option<String> {
+    raw_string(obj.get(key)?).filter(|s| !s.is_empty())
 }
 
 fn decode_decision_source(
-    outer: &Map<String, Value>,
-    inner: Option<&Map<String, Value>>,
+    outer: &Envelope<'_>,
+    inner: Option<&Envelope<'_>>,
 ) -> Option<DecisionSource> {
-    let lookup = |key: &str| outer.get(key).or_else(|| inner.and_then(|m| m.get(key)));
-    if let Some(Value::Object(src)) = lookup("source") {
-        let kind = src.get("type").and_then(Value::as_str).unwrap_or_default();
-        let event = non_empty_str(src, "event")
-            .or_else(|| non_empty_str(src, "event_id"))
-            .unwrap_or_else(|| kind.to_owned());
-        return classify_decision_source(kind, event);
+    let lookup = |key: &str| outer.get(key).or_else(|| inner.and_then(|m| m.get(key))).copied();
+    if let Some(src) = lookup("source").and_then(|s| serde_json::from_str::<Envelope>(s.get()).ok()) {
+        let kind = non_empty_str(&src, "type").unwrap_or_default();
+        let event = non_empty_str(&src, "event")
+            .or_else(|| non_empty_str(&src, "event_id"))
+            .unwrap_or_else(|| kind.clone());
+        return classify_decision_source(&kind, event);
     }
     let kind = lookup("source_event_type")
         .or_else(|| lookup("source_type"))
         .or_else(|| lookup("source"))
-        .and_then(Value::as_str)?;
+        .and_then(raw_string)?;
     let event = lookup("source_event_id")
         .or_else(|| lookup("source_event"))
         .or_else(|| lookup("event_id"))
-        .and_then(Value::as_str)
+        .and_then(raw_string)
         .filter(|s| !s.is_empty())
-        .unwrap_or(kind)
-        .to_owned();
-    classify_decision_source(kind, event)
+        .unwrap_or_else(|| kind.clone());
+    classify_decision_source(&kind, event)
 }
 
 fn classify_decision_source(kind: &str, event: String) -> Option<DecisionSource> {
@@ -1177,22 +1157,16 @@ fn classify_decision_source(kind: &str, event: String) -> Option<DecisionSource>
     }
 }
 
-fn decode_decision_failure(
-    id: DecisionId,
-    obj: &Map<String, Value>,
-) -> DecodedDecision {
-    let err_obj = obj.get("error").and_then(Value::as_object);
-    let code = err_obj
-        .and_then(|e| non_empty_str(e, "code"))
-        .or_else(|| non_empty_str(obj, "code"))
-        .or_else(|| Some("decision_failed".to_owned()));
-    let message = err_obj
-        .and_then(|e| non_empty_str(e, "message"))
-        .or_else(|| non_empty_str(obj, "message"))
-        .unwrap_or_else(|| "decision failed".to_owned());
-    let param = err_obj
-        .and_then(|e| non_empty_str(e, "param"))
-        .or_else(|| non_empty_str(obj, "param"));
+fn decode_decision_failure(id: DecisionId, obj: &Envelope<'_>) -> DecodedDecision {
+    let error = obj.get("error").and_then(|e| serde_json::from_str::<Envelope>(e.get()).ok());
+    let field = |key| {
+        error.as_ref()
+            .and_then(|e| non_empty_str(e, key))
+            .or_else(|| non_empty_str(obj, key))
+    };
+    let code = field("code").or_else(|| Some("decision_failed".to_owned()));
+    let message = field("message").unwrap_or_else(|| "decision failed".to_owned());
+    let param = field("param");
     DecodedDecision::Failed {
         id,
         code,
@@ -1239,16 +1213,25 @@ impl DecodedDecision {
 /// instead of returning an error that would terminate the live session, and
 /// explicit non-terminal sub-events (such as `decision.created`) are ignored.
 pub(super) fn decode_decision_frame(kind: &str, frame: &str) -> DecodedDecision {
-    let Ok(Value::Object(mut outer)) = serde_json::from_str::<Value>(frame) else {
+    let Ok(outer) = serde_json::from_str::<Envelope>(frame) else {
         return DecodedDecision::decode_error(DecisionId::default(), "invalid decision frame JSON");
     };
 
-    let inner_ref = outer.get("event").and_then(Value::as_object);
+    let nested_event = outer.get("event").and_then(|raw| {
+        let event = raw.get();
+        Some((event, serde_json::from_str::<Envelope>(event).ok()?))
+    });
+    let inner_ref = nested_event.as_ref().map(|(_, obj)| obj);
 
-    let field = |key| non_empty_str(&outer, key).or_else(|| non_empty_str(inner_ref?, key));
+    let inner = |key| non_empty_str(inner_ref?, key);
+    let delegation = non_empty_str(&outer, "delegation_id");
+    let nested = inner("delegation_id");
+    if delegation.is_some() && nested.is_some() && delegation != nested {
+        return DecodedDecision::Ignore;
+    }
     let id = DecisionId {
-        delegation: field("delegation_id"),
-        event: field("event_id"),
+        delegation: delegation.or(nested),
+        event: inner("event_id").or_else(|| non_empty_str(&outer, "event_id")),
     };
     let trigger = non_empty_str(&outer, "trigger_id")
         .or_else(|| non_empty_str(&outer, "trigger"))
@@ -1260,47 +1243,46 @@ pub(super) fn decode_decision_frame(kind: &str, frame: &str) -> DecodedDecision 
         return decode_decision_failure(id, &outer);
     }
 
-    let (mut body, completed) = if inner_ref.is_some()
-        && let Some(Value::Object(inner)) = remove_preserving_order(&mut outer, "event")
-    {
-        let Some(kind) = inner.get("type").map_or(Some(""), Value::as_str) else {
-            return DecodedDecision::Ignore;
-        };
-        match kind {
-            "decision.failed" | "error" => return decode_decision_failure(id, &inner),
-            "decision.completed" => (inner, true),
-            "" => (inner, false),
-            // Explicitly typed non-terminal sub-events (e.g. `decision.created`,
-            // `decision.in_progress`) are ignored even if they carry placeholder fields.
+    let (body, raw, completed) = if let Some((event, inner)) = nested_event.as_ref() {
+        let kind = inner.get("type").copied().map_or(Some(String::new()), raw_string);
+        match kind.as_deref() {
+            Some("decision.failed" | "error") => return decode_decision_failure(id, inner),
+            Some("decision.completed") => (inner, *event, true),
+            Some("") => (inner, *event, false),
+            // Explicitly typed non-terminal sub-events are ignored even with placeholder fields.
             _ => return DecodedDecision::Ignore,
         }
     } else {
-        (outer, kind == "decision.completed")
+        (&outer, frame, kind == "decision.completed")
     };
-    let value = match remove_preserving_order(&mut body, "decision")
-        .or_else(|| remove_preserving_order(&mut body, "response"))
-        .filter(Value::is_object)
-    {
-        Some(nested) => nested,
-        None if body.contains_key("answers") || completed => {
-            strip_decision_envelope(&mut body);
-            Value::Object(body)
+    let wrapper = if body.contains_key("decision") {
+        "decision"
+    } else {
+        "response"
+    };
+    let nested = body.get(wrapper).map(|v| v.get()).filter(|v| v.starts_with('{'));
+    if nested.is_none() && !body.contains_key("answers") && !completed {
+        return DecodedDecision::Ignore;
+    }
+    match decode_response(nested.unwrap_or(raw).as_bytes()) {
+        Ok(mut decision) => {
+            if nested.is_none() {
+                strip_decision_envelope(&mut decision.extra, wrapper);
+            }
+            DecodedDecision::Completed {
+                id,
+                trigger,
+                source,
+                decision,
+            }
         }
-        None => return DecodedDecision::Ignore,
-    };
-    match decode_response(value) {
-        Ok(decision) => DecodedDecision::Completed {
-            id,
-            trigger,
-            source,
-            decision,
-        },
         Err(err) => DecodedDecision::decode_error(id, err),
     }
 }
 
-fn strip_decision_envelope(obj: &mut Map<String, Value>) {
+fn strip_decision_envelope(obj: &mut BTreeMap<String, Value>, wrapper: &str) {
     for key in [
+        wrapper,
         "type",
         "event_id",
         "client_event_id",
@@ -1313,7 +1295,7 @@ fn strip_decision_envelope(obj: &mut Map<String, Value>) {
         "source_event_type",
         "source_event_id",
     ] {
-        remove_preserving_order(obj, key);
+        obj.remove(key);
     }
 }
 

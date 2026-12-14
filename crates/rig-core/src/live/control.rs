@@ -589,6 +589,9 @@ pub struct LiveOptions {
     /// [`LiveError::ReceiptTimedOut`]. Timed commands refuse admission at
     /// capacity. `None` is best effort: at capacity the oldest untimed
     /// receipt is forgotten without notification. Timed entries never roll off.
+    /// Deadlines apply only while the session is running. A fatal provider
+    /// error refuses outstanding commands. On orderly close or link failure,
+    /// stop waiting for receipts when the session ends.
     pub receipt_deadline: Option<Duration>,
     /// Policy deciding which provider errors the session survives.
     pub error_policy: ErrorPolicy,

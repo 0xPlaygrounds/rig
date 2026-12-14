@@ -1,6 +1,7 @@
 //! TypeSafe's JSON protocol. Prefer the typed question constructors for application code.
 use rig_core::completion::Cost;
 use rig_core::json_utils::Lenient;
+use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -88,6 +89,40 @@ pub struct Response {
     pub raw: Value,
 }
 
+// Decode the wire directly. The public Response instead keeps answers as raw JSON.
+#[derive(Deserialize)]
+pub(super) struct Reply {
+    pub model: String,
+    #[serde(deserialize_with = "unique_answers")]
+    pub answers: BTreeMap<String, Answer>,
+    #[serde(default, deserialize_with = "reported_usage")]
+    pub usage: Option<Usage>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+fn unique_answers<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Answer>, D::Error> {
+    struct Answers;
+    impl<'de> Visitor<'de> for Answers {
+        type Value = BTreeMap<String, Answer>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object of named Jev answers")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut answers = BTreeMap::new();
+            while let Some((id, answer)) = map.next_entry::<String, Answer>()? {
+                if id.is_empty() || answers.insert(id, answer).is_some() {
+                    return Err(serde::de::Error::custom("empty or duplicate Jev answer ID"));
+                }
+            }
+            Ok(answers)
+        }
+    }
+    d.deserialize_map(Answers)
+}
+
 /// Jev's `usage`: its token counters and, through OpenRouter, a `cost` in
 /// USD. A counter or cost of another shape is unreported rather than failing
 /// the reply, whose answers do not depend on it.
@@ -97,12 +132,7 @@ fn reported_usage<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<U
         Usage::new()
             .input_tokens(usage.u64("input_tokens"))
             .output_tokens(usage.u64("output_tokens"))
-            .cost(
-                usage
-                    .f64("cost")
-                    .filter(|cost| cost.is_finite())
-                    .map(Cost::from_total),
-            )
+            .cost(usage.f64("cost").map(Cost::from_total))
     }))
 }
 

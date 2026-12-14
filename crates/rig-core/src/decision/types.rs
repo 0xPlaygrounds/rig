@@ -84,7 +84,8 @@ impl Operation for Decide {
 pub struct DecisionRequest {
     /// The shared text, messages, or structured state evaluated by every question.
     pub input: DecisionInput,
-    /// Questions to evaluate in order.
+    /// Nonempty batch in evaluation order. Names are optional, but each supplied
+    /// name must be nonempty and unique. Providers may require all names.
     pub questions: Vec<Question>,
     /// Optional provider safety identifier.
     pub safety_identifier: Option<String>,
@@ -383,13 +384,16 @@ impl Question {
     /// Return a copy of this question with its name set to `name`.
     #[must_use]
     pub fn with_name(mut self, new_name: impl Into<String>) -> Self {
-        let target = Some(new_name.into());
-        match &mut self {
+        self.set_name(new_name.into());
+        self
+    }
+
+    pub(super) fn set_name(&mut self, id: String) {
+        match self {
             Self::Predicate { name, .. } | Self::Choice { name, .. } | Self::Score { name, .. } => {
-                *name = target
+                *name = Some(id);
             }
         }
-        self
     }
 
     /// Convenience constructor for a string-instructed predicate question.
@@ -428,13 +432,33 @@ impl Question {
     }
 }
 
+/// Provider fields attached to an individual answer, redacted in debug output.
+#[derive(Clone, Default, PartialEq)]
+pub struct AnswerExtra(serde_json::Map<String, Value>);
+
+impl From<serde_json::Map<String, Value>> for AnswerExtra {
+    fn from(fields: serde_json::Map<String, Value>) -> Self {
+        Self(fields)
+    }
+}
+
+impl fmt::Debug for AnswerExtra {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AnswerExtra([redacted])")
+    }
+}
+
 /// One answer returned by a [`Decide`] call or a live native delegation.
+/// Use `extra: Default::default()` when constructing answers without provider
+/// fields and `..` in patterns that ignore them.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Answer {
     /// Answer to a [`Question::Predicate`].
     Predicate {
         /// Question identifier when present.
         name: Option<String>,
+        /// Provider fields available through [`Answer::extra`].
+        extra: AnswerExtra,
         /// Probability that the predicate holds (`0.0..=1.0`).
         probability: f64,
         /// Optional distribution over alternatives when reported.
@@ -444,6 +468,8 @@ pub enum Answer {
     Choice {
         /// Question identifier when present.
         name: Option<String>,
+        /// Provider fields available through [`Answer::extra`].
+        extra: AnswerExtra,
         /// Selected alternative, preserving boolean vs string identity.
         choice: ChoiceValue,
         /// Provider-reported concentration (`None` when omitted by a wire).
@@ -455,6 +481,8 @@ pub enum Answer {
     Score {
         /// Question identifier when present.
         name: Option<String>,
+        /// Provider fields available through [`Answer::extra`].
+        extra: AnswerExtra,
         /// Expected numeric score or selected level value.
         score: f64,
         /// Provider-reported concentration (`None` when omitted by a wire).
@@ -468,12 +496,24 @@ pub enum Answer {
     Refusal {
         /// Question identifier when present.
         name: Option<String>,
+        /// Provider fields available through [`Answer::extra`].
+        extra: AnswerExtra,
         /// Optional refusal reason.
         reason: Option<String>,
     },
 }
 
 impl Answer {
+    /// Borrow unmodeled provider fields. Treat both keys and values as sensitive.
+    pub fn extra(&self) -> &serde_json::Map<String, Value> {
+        match self {
+            Self::Predicate { extra, .. }
+            | Self::Choice { extra, .. }
+            | Self::Score { extra, .. }
+            | Self::Refusal { extra, .. } => &extra.0,
+        }
+    }
+
     /// Return the optional name of this answer.
     pub fn name(&self) -> Option<&str> {
         match self {
@@ -615,11 +655,39 @@ pub(super) fn valid_content(value: &Value) -> bool {
     )
 }
 
-/// Validate a [`Question`] before sending.
+/// Check a batch with the caller's per-question rules. Keep the label separate
+/// from the error so only Live's scrubbed setup diagnostics can include it.
+pub(crate) fn validate_questions(
+    questions: &[Question],
+    check: fn(&Question) -> Result<(), ProviderError>,
+) -> Result<(), (&str, ProviderError)> {
+    if questions.is_empty() {
+        return Err(("0", ProviderError::request("at least one question is required")));
+    }
+    let mut names = BTreeSet::new();
+    for question in questions {
+        let name = question.name();
+        check(question).map_err(|err| (name.unwrap_or("unnamed"), err))?;
+        if let Some(id) = name
+            && !names.insert(id)
+        {
+            return Err((id, ProviderError::request("question IDs must be nonempty and unique")));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_level_count(count: usize) -> Result<(), ProviderError> {
+    if !(2..=MAX_LEVELS).contains(&count) {
+        return Err(ProviderError::request("score requires 2 to 10 levels"));
+    }
+    Ok(())
+}
+
+/// Check one question's name, content, predicate criteria and alternatives.
+/// Batch uniqueness and provider-specific restrictions are checked separately.
 pub fn validate_question(question: &Question) -> Result<(), ProviderError> {
-    if let Some(name) = question.name()
-        && name.is_empty()
-    {
+    if question.name() == Some("") {
         return Err(ProviderError::request("question name cannot be empty"));
     }
     let instructions = match question {
@@ -636,9 +704,8 @@ pub fn validate_question(question: &Question) -> Result<(), ProviderError> {
         Question::Predicate { criteria, .. } => {
             if let Some(criteria) = criteria
                 && (criteria.len() != 2
-                    || !criteria.contains_key("true")
-                    || !criteria.contains_key("false")
-                    || criteria.values().any(|value| !valid_content(value)))
+                    || !criteria.get("true").is_some_and(valid_content)
+                    || !criteria.get("false").is_some_and(valid_content))
             {
                 return Err(ProviderError::request(
                     "predicate criteria must define valid `true` and `false` entries",
@@ -671,9 +738,7 @@ pub fn validate_question(question: &Question) -> Result<(), ProviderError> {
             Ok(())
         }
         Question::Score { levels, .. } => {
-            if !(2..=MAX_LEVELS).contains(&levels.len()) {
-                return Err(ProviderError::request("score requires 2 to 10 levels"));
-            }
+            validate_level_count(levels.len())?;
             let mut seen = BTreeSet::new();
             for level in levels {
                 if !seen.insert(level.value) {

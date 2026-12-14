@@ -9,7 +9,9 @@
 //! must match the question count, kinds, alternatives and rubrics. Fully named
 //! batches align by ID. Other batches are positional and any echoed ID must
 //! match. A string such as `"true"` resolves to a declared boolean only if the
-//! literal string is not an alternative. Refusals retain their slots.
+//! literal string is not an alternative. Refusals retain their slots. OpenAI
+//! preserves unmodeled fields on each [`Answer`] through alignment. Read them
+//! with [`Answer::extra`] on the raw response, not the typed projections.
 //!
 //! Without a matching delegation, Live preserves wire order and choice types.
 //! Scores must still be finite and probabilities and confidence in `0..=1`.
@@ -40,9 +42,11 @@ pub use query::{
     EvaluationResult, JoinedQuery, MappedQuery, NamedQuery, Predicate, PredicateAnswer, Query,
     Score, ScoreAnswer,
 };
+pub(crate) use types::validate_questions;
 pub use types::{
-    Answer, ChoiceOption, ChoiceValue, Decide, DecisionInput, DecisionMessage, DecisionPart,
-    DecisionRequest, DecisionResponse, Question, ScoreLevel, validate_answer, validate_question,
+    Answer, AnswerExtra, ChoiceOption, ChoiceValue, Decide, DecisionInput, DecisionMessage,
+    DecisionPart, DecisionRequest, DecisionResponse, Question, ScoreLevel, validate_answer,
+    validate_question,
 };
 
 #[cfg(test)]

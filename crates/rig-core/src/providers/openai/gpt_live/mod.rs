@@ -241,11 +241,22 @@ enum BackendTarget {
 /// items accept only the former. Context requires its own channel. Describe and
 /// Update both send `session.update`. Decision items accept both `decision.item`
 /// and `session.decision_item` prefixes. A mismatch leaves the receipt pending.
+/// `session.closed` retires outstanding receipts without refusals. Their
+/// deadlines cannot emit timeouts after [`LiveEvent::Ended`].
 ///
 /// The first native decision terminal wins for the last 256 identifiable
-/// outcomes, including evictions. A matching delegation or event id is a replay.
-/// Trigger and transcript metadata alone do not identify an evaluation.
-/// Provider failures follow the session's error policy even on native frames.
+/// outcomes, including evictions. A replay may supply a missing delegation or
+/// event id without extending the window. It cannot replace a known id or join
+/// two outcomes. An event-only terminal cannot retire a pending evaluation
+/// with configured questions. Diagnostic hints never establish aliases.
+/// Conflicting envelope and nested delegations are ignored.
+/// The nested event id takes precedence over the envelope id. Trigger and
+/// transcript metadata alone do not identify an evaluation.
+///
+/// Only fresh provider failures apply the session's error policy. A fatal native
+/// failure flushes the utterance, reports the triggering decision and remaining
+/// delegations, closes calls, refuses pending commands in admission order, then
+/// reports the session error and requests link close.
 /// Local decision decode failures are survivable and never use diagnostic text
 /// to select a delegation.
 pub struct GptLive<W = LiveSocket> {
@@ -834,7 +845,7 @@ impl<W: LiveWire> GptLive<W> {
             Input::Command(command) => return self.ask(now, command, out),
             Input::Closed(close) => {
                 let close_err = LiveError::from_close(close.as_ref());
-                self.fail_all_pending_delegations(&close_err, out)?;
+                self.shutdown(&close_err, None, out)?;
                 return closed(close, out);
             }
             Input::Failed(error) => {
@@ -842,7 +853,7 @@ impl<W: LiveWire> GptLive<W> {
                     code: 1006,
                     reason: "link failed".to_owned(),
                 };
-                self.fail_all_pending_delegations(&fail_err, out)?;
+                self.shutdown(&fail_err, None, out)?;
                 return Err(error);
             }
             Input::Tick => {
@@ -869,7 +880,7 @@ impl<W: LiveWire> GptLive<W> {
                         code: 1006,
                         reason: "close timed out".to_owned(),
                     };
-                    self.fail_all_pending_delegations(&timeout_err, out)?;
+                    self.shutdown(&timeout_err, None, out)?;
                     return Err(LinkError::CloseTimedOut(self.options.close_wait).into());
                 }
                 return Ok(ControlFlow::Continue(()));
@@ -1213,12 +1224,15 @@ impl<W: LiveWire> GptLive<W> {
                         source,
                         decision,
                     } => {
-                        self.settle_decision(id, out, |delegation| GptLiveEvent::Decided {
-                            delegation,
-                            trigger,
-                            source,
-                            decision,
-                        })?;
+                        if !self.replayed(&id, out)? {
+                            out.emit(LiveEvent::Native(GptLiveEvent::Decided {
+                                delegation: id.delegation.clone(),
+                                trigger,
+                                source,
+                                decision,
+                            }))?;
+                            self.finish_decision(id, out)?;
+                        }
                     }
                     DecodedDecision::Failed {
                         id,
@@ -1310,7 +1324,8 @@ impl<W: LiveWire> GptLive<W> {
                     code: 1000,
                     reason: reason.clone(),
                 };
-                self.fail_all_pending_delegations(&close_err, out)?;
+                self.shutdown(&close_err, None, out)?;
+                self.receipts = Receipts::default();
                 if let Some(snapshot) = event.session.and_then(decode_session_snapshot) {
                     out.emit(LiveEvent::Native(GptLiveEvent::Described {
                         command: None,
@@ -1319,7 +1334,6 @@ impl<W: LiveWire> GptLive<W> {
                 }
                 // The provider sends no close frame: this side's close ends the link.
                 out.emit(LiveEvent::Ended(reason))?;
-                self.closing = None;
                 out.close(None);
             }
             "error" => self.handle_error(&event, None, parse_provider_error(event.error), out)?,
@@ -1556,11 +1570,13 @@ impl<W: LiveWire> GptLive<W> {
         }
     }
 
-    fn fail_all_pending_delegations(
+    fn shutdown(
         &mut self,
         error: &LiveError,
+        native: Option<DecisionId>,
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
+        self.closing = None;
         if let Some(tracker) = self.utterances.as_mut()
             && let Some((text, why)) = tracker.on_session_close()
         {
@@ -1568,10 +1584,11 @@ impl<W: LiveWire> GptLive<W> {
         }
         let mut seen = HashSet::new();
         let backend = self.pending_backend_delegations.drain(..).map(|d| d.id);
-        for id in self.pending_decisions.drain(..).chain(backend) {
-            if seen.insert(id.clone()) {
+        let pending = self.pending_decisions.drain(..).chain(backend).map(Some);
+        for delegation in native.into_iter().map(|id| id.delegation).chain(pending) {
+            if seen.insert(delegation.clone()) {
                 out.emit(LiveEvent::Native(GptLiveEvent::DecisionFailed {
-                    delegation: Some(id),
+                    delegation,
                     error: error.clone(),
                 }))?;
             }
@@ -1591,27 +1608,60 @@ impl<W: LiveWire> GptLive<W> {
             .any(|d| d.delegation.as_deref() == Some(id))
     }
 
-    fn settle_decision(
+    fn replayed(
+        &mut self,
+        id: &DecisionId,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
+    ) -> Result<bool, ProviderError> {
+        let mut matches = self.settled_decisions.iter_mut().filter(|seen| {
+            (id.delegation.is_some() && seen.delegation == id.delegation)
+                || (id.event.is_some() && seen.event == id.event)
+        });
+        let Some(seen) = matches.next() else {
+            return Ok(false);
+        };
+        // Two matches would splice together independent terminals.
+        if matches.next().is_none() {
+            if seen.event.is_none() {
+                seen.event.clone_from(&id.event);
+            } else if seen.delegation.is_none()
+                && let Some(name) = &id.delegation
+            {
+                // The original terminal was never checked against this question set.
+                if matches!(self.config.delegation, Delegation::Decisions { .. })
+                    && self.pending_decisions.contains(name)
+                {
+                    return Ok(true);
+                }
+                seen.delegation.clone_from(&id.delegation);
+                self.finish_delegation(Some(name), out)?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn finish_decision(
         &mut self,
         id: DecisionId,
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
-        terminal: impl FnOnce(Option<String>) -> GptLiveEvent,
     ) -> Result<(), ProviderError> {
-        if self.settled_decisions.iter().any(|seen| {
-            (id.delegation.is_some() && seen.delegation == id.delegation)
-                || (id.event.is_some() && seen.event == id.event)
-        }) {
-            return Ok(());
+        self.finish_delegation(id.delegation.as_deref(), out)?;
+        if id.delegation.is_some() || id.event.is_some() {
+            remember(&mut self.settled_decisions, id);
         }
-        out.emit(LiveEvent::Native(terminal(id.delegation.clone())))?;
-        if let Some(name) = &id.delegation {
+        Ok(())
+    }
+
+    fn finish_delegation(
+        &mut self,
+        name: Option<&str>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
+    ) -> Result<(), ProviderError> {
+        if let Some(name) = name {
             self.pending_decisions.retain(|d| d != name);
             if self.replies.waiting_clients().any(|client| client == name) {
                 self.replies.cancel(name, CallClosed::Withdrawn, out)?;
             }
-        }
-        if id.delegation.is_some() || id.event.is_some() {
-            remember(&mut self.settled_decisions, id);
         }
         self.maybe_release_held_reply(out)
     }
@@ -1797,24 +1847,6 @@ impl<W: LiveWire> GptLive<W> {
                 .error_policy
                 .classify(code.as_deref(), param.as_deref(), &message)
         };
-        let (command, kind) = event
-            .client_event_id
-            .as_option()
-            .or(client_event_id.as_deref())
-            .or(event_id.as_deref())
-            .filter(|_| generic)
-            .and_then(|wire| self.ids.parse_wire_id(wire))
-            .and_then(|id| self.receipts.take(|cmd, _| cmd == id))
-            .unzip();
-        if class == ErrorClass::Survivable
-            && matches!(kind, Some(PendingKind::Context(_)))
-            && is_size_refusal(code.as_deref(), &message)
-        {
-            let error = LiveError::TooLong {
-                limit: parse_size_limit(&message),
-            };
-            return self.receipts.report(command, error, out);
-        }
         let mut decision = native.or_else(|| {
             (code.as_deref() == Some("decision_failed")).then(|| DecisionId {
                 delegation: nonempty(event.delegation_id.as_option()),
@@ -1824,8 +1856,12 @@ impl<W: LiveWire> GptLive<W> {
         if !local
             && let Some(id) = &mut decision
             && id.delegation.is_none()
+            && !(id.event.is_some() && self.settled_decisions.iter().any(|d| d.event == id.event))
+            && let Some(name) = self.named_delegation(param.as_deref(), &message)
         {
-            id.delegation = self.named_delegation(param.as_deref(), &message);
+            // A diagnostic may identify a refusal, but cannot link two wire ids.
+            id.delegation = Some(name);
+            id.event = None;
         }
         let error = LiveError::Provider {
             code: if local { Some("decode_error".into()) } else { code },
@@ -1833,14 +1869,40 @@ impl<W: LiveWire> GptLive<W> {
             param,
             class,
         };
+        if let Some(id) = &decision
+            && self.replayed(id, out)?
+        {
+            if !generic || class == ErrorClass::EndsSession {
+                return Ok(());
+            }
+            // A generic refusal may independently acknowledge a command.
+            decision = None;
+        }
+        let (command, kind) = event
+            .client_event_id
+            .as_option()
+            .or(client_event_id.as_deref())
+            .or(event_id.as_deref())
+            .filter(|_| generic)
+            .and_then(|wire| self.ids.parse_wire_id(wire))
+            .and_then(|id| self.receipts.take(|cmd, _| cmd == id))
+            .unzip();
         if class == ErrorClass::EndsSession {
-            self.fail_all_pending_delegations(&error, out)?;
-            self.closing = None;
+            self.shutdown(&error, decision.filter(|_| !generic), out)?;
+        } else if matches!(kind, Some(PendingKind::Context(_)))
+            && let LiveError::Provider { code, message, .. } = &error
+            && is_size_refusal(code.as_deref(), message)
+        {
+            let error = LiveError::TooLong {
+                limit: parse_size_limit(message),
+            };
+            return self.receipts.report(command, error, out);
         } else if let Some(id) = decision {
-            self.settle_decision(id, out, |delegation| GptLiveEvent::DecisionFailed {
-                delegation,
+            out.emit(LiveEvent::Native(GptLiveEvent::DecisionFailed {
+                delegation: id.delegation.clone(),
                 error: error.clone(),
-            })?;
+            }))?;
+            self.finish_decision(id, out)?;
             if !generic {
                 return Ok(());
             }

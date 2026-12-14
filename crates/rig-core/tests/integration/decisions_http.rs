@@ -152,7 +152,7 @@ async fn openai_decisions_batch_handles_booleans_refusals_images_and_extra_field
     ));
     ensure!(matches!(
         response.answers.get(3),
-        Some(Answer::Refusal { name: Some(n), reason: Some(r) })
+        Some(Answer::Refusal { name: Some(n), reason: Some(r), .. })
             if n == "blocked" && r == "policy"
     ));
     ensure!(
@@ -304,10 +304,46 @@ async fn distribution_keys_are_unique_before_and_after_conversion() -> Result<()
         r#"{"0":0.25,"1":0,"1":0.75}"#,
         r#"{"0":0.25,"01":0,"1":0.75}"#,
         r#"{"-0":0.25,"0":0,"1":0.75}"#,
-        r#"[{"level":0,"value":1,"probability":1}]"#,
+        r#"[{"level":0,"level":1,"probability":1}]"#,
+        r#"[{"level":0,"value":1,"value":0,"probability":1}]"#,
+        r#"[{"level":0,"probability":0,"probability":1}]"#,
+        r#"[{"level":0,"value":1,"probability":1},{"score":0,"probability":0}]"#,
+        r#"null,"distribution":{"0":1}"#,
     ] {
         let result = call(score.clone(), selected, distribution).await;
         ensure!(result.is_err_and(|e| e.to_string().contains("duplicate")));
+    }
+    for distribution in [
+        r#"[{"level":0,"vendor":1,"vendor":2,"probability":1}]"#,
+        r#"[{"level":0,"value":1,"probability":1}]"#,
+        r#"[{"value":1,"score":0,"probability":1}]"#,
+        r#"[{"score":1,"level":0,"probability":1}]"#,
+    ] {
+        let reply = call(score.clone(), selected, distribution).await?;
+        ensure!(matches!(
+            reply.answers.first(),
+            Some(Answer::Score { distribution: Some(d), .. }) if d.get(&0) == Some(&1.0)
+        ));
+    }
+    let missing = call(score.clone(), selected, r#"[{"probability":1}]"#).await;
+    ensure!(missing.is_err_and(|e| e.to_string().contains("missing_field")));
+    let reply = call(score.clone(), selected, "null").await?;
+    ensure!(matches!(
+        reply.answers.first(),
+        Some(Answer::Score { distribution: None, .. })
+    ));
+    let refused = call(score.clone(), r#""refusal":"policy""#, "false").await?;
+    ensure!(matches!(refused.answers.first(), Some(Answer::Refusal { .. })));
+    for answer in [
+        r#""type":"refusal","reason":"policy","distribution":null"#,
+        r#""type":"score","distribution":false,"refusal":"policy"#,
+        r#""type":"score","distribution":{},"distribution":[],"refusal":"policy"#,
+    ] {
+        let reply = call(score.clone(), answer, r#"{"0":0,"0":1}"#).await?;
+        ensure!(matches!(
+            reply.answers.first(),
+            Some(Answer::Refusal { reason: Some(reason), .. }) if reason == "policy"
+        ));
     }
     let choice = Question::choice(
         None,
@@ -318,14 +354,18 @@ async fn distribution_keys_are_unique_before_and_after_conversion() -> Result<()
     let repeated = r#"{"true":0.5,"\u0074rue":0.5}"#;
     let result = call(choice.clone(), selected, repeated).await;
     ensure!(result.is_err_and(|e| e.to_string().contains("duplicate")));
-    let distinct = r#"[{"choice":true,"probability":0.1},{"value":"true","probability":0.7}]"#;
-    let reply = call(choice, selected, distinct).await?;
-    ensure!(matches!(
-        reply.answers.first(),
-        Some(Answer::Choice { distribution: Some(d), .. })
-            if d.get(&ChoiceValue::from(true)) == Some(&0.1)
-                && d.get(&ChoiceValue::from("true")) == Some(&0.7)
-    ));
+    for distinct in [
+        r#"[{"choice":true,"probability":0.1},{"value":"true","probability":0.7}]"#,
+        r#"[{"value":"true","choice":true,"probability":0.1},{"value":"true","probability":0.7}]"#,
+    ] {
+        let reply = call(choice.clone(), selected, distinct).await?;
+        ensure!(matches!(
+            reply.answers.first(),
+            Some(Answer::Choice { distribution: Some(d), .. })
+                if d.get(&ChoiceValue::from(true)) == Some(&0.1)
+                    && d.get(&ChoiceValue::from("true")) == Some(&0.7)
+        ));
+    }
     Ok(())
 }
 

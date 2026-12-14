@@ -105,6 +105,14 @@ Confidence measures concentration, not correctness. Keep distributions and put
 threshold policy in application code. Validation preserves the provider's values,
 including bounded hundredth-rounding error; it does not silently renormalize them.
 
+`types::Response` retains the original `answers` JSON, including repeated keys.
+For `call` and `evaluate`, Jev instead decodes the response object directly.
+It rejects empty and repeated answer IDs, checks distribution totals, winning
+choices and score means, and reads score keys as consecutive zero-based indices.
+The shared `Decide` fold aligns answers with the request and checks numeric
+bounds, alternatives and legend contents. Unknown top-level fields are returned
+in `DecisionResponse::extra`. Missing or malformed usage counters stay absent.
+
 ## Examples and verification
 
 Run the interactive console from the repository root with `JEV_TOKEN` already

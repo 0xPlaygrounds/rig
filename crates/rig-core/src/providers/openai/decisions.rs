@@ -28,8 +28,8 @@ use serde_json::{Map, Value, json};
 
 use crate::completion::Usage;
 use crate::decision::{
-    Answer, ChoiceValue, Decide, DecisionInput, DecisionMessage, DecisionPart, DecisionRequest,
-    DecisionResponse, Question, validate_question,
+    Answer, AnswerExtra, ChoiceValue, Decide, DecisionInput, DecisionMessage, DecisionPart,
+    DecisionRequest, DecisionResponse, Question, validate_question,
 };
 use crate::error::{EncodeError, ProviderError};
 use crate::http_client::NoRedirects;
@@ -41,6 +41,8 @@ use super::OpenAIConfig;
 use super::wire::{chat::reported, encoded};
 
 /// OpenAI's Decisions wire (`POST .../decisions`).
+/// Direct encoding and GPT Live setup both reject predicate criteria in
+/// addition to the provider-neutral batch checks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Decisions {
     /// Provider configuration (base URL, credentials, dialect).
@@ -62,13 +64,16 @@ impl Decisions {
 /// Scrubbed decoder for OpenAI Decisions JSON replies.
 ///
 /// Distribution keys must be unique after conversion to the answer's key type.
-/// HTTP checks repeated distribution members before they collapse into a map.
-/// Weights need not sum to one or favor the selected alternative.
+/// Rows prefer `level`, then `score`, then `value` for scores, and `choice`
+/// before `value` otherwise. Repeated distribution members are rejected, but
+/// refusals ignore distribution errors. Weights need not sum to one or favor
+/// the selected alternative.
 ///
-/// Missing token counts stay absent. Reported counts must be unsigned integers,
-/// including detail counts. A nested cache read takes precedence over a flat one.
-/// Unknown root fields are retained. A non-null refusal takes precedence over
-/// answer data. Errors never quote rejected input values.
+/// Missing or null usage fields stay absent. Selected counts must be unsigned
+/// integers. Only a missing or null nested cache count selects the flat count.
+/// Unknown root fields stay on the response. [`Answer::extra`] retains unknown
+/// answer fields, including nested refusal extensions under `refusal`. A non-null
+/// refusal takes precedence over answer data. Errors never quote rejected values.
 #[derive(Default)]
 pub struct DecisionsDecoder;
 
@@ -80,9 +85,7 @@ impl Decoder<Decide> for DecisionsDecoder {
     }
 
     fn decode(&mut self, event: Self::Event, out: Out<'_, Decide>) -> Result<Flow, ProviderError> {
-        let reply: Reply = serde_json::from_slice(&event).map_err(scrubbed_json_error)?;
-        let response = reply.decode()?;
-        Ok(out.end(response))
+        Ok(out.end(decode_response(&event)?))
     }
 }
 
@@ -102,20 +105,7 @@ impl Wire for Decisions {
         if self.model.trim().is_empty() {
             return Err(EncodeError::request("decisions model must be nonempty"));
         }
-        if request.questions.is_empty() {
-            return Err(EncodeError::request("at least one question is required"));
-        }
-        let mut seen_names = std::collections::BTreeSet::new();
-        for question in &request.questions {
-            validate_question(question).map_err(|error| EncodeError::request(error.to_string()))?;
-            if let Some(name) = question.name()
-                && !seen_names.insert(name)
-            {
-                return Err(EncodeError::request(
-                    "question IDs must be nonempty and unique",
-                ));
-            }
-        }
+        validate_questions(&request.questions).map_err(|(_, err)| EncodeError::request(err))?;
         let uri = decisions_uri(&self.provider.base_url)?;
         let mut body = Map::new();
         body.insert("model".into(), Value::String(self.model.clone()));
@@ -229,20 +219,22 @@ fn alternative(value: Value, description: Option<Value>) -> Value {
     }
 }
 
-pub(crate) fn encode_question(question: Question) -> Result<Value, EncodeError> {
-    let (kind, name, instructions, options) = match question {
-        Question::Predicate {
-            name,
-            instructions,
-            criteria,
-        } => {
-            if criteria.is_some() {
-                return Err(EncodeError::request(
-                    "OpenAI Decisions predicate questions do not accept criteria",
-                ));
-            }
-            ("predicate", name, instructions, None)
+pub(super) fn validate_questions(questions: &[Question]) -> Result<(), (&str, ProviderError)> {
+    crate::decision::validate_questions(questions, |question| {
+        validate_question(question)?;
+        if matches!(question, Question::Predicate { criteria: Some(_), .. }) {
+            return Err(ProviderError::request(
+                "OpenAI Decisions predicate questions do not accept criteria",
+            ));
         }
+        Ok(())
+    })
+}
+
+/// Encode a member of a batch accepted by `validate_questions`.
+pub(super) fn encode_question(question: Question) -> Result<Value, EncodeError> {
+    let (kind, name, instructions, options) = match question {
+        Question::Predicate { name, instructions, .. } => ("predicate", name, instructions, None),
         Question::Choice {
             name,
             instructions,
@@ -309,8 +301,8 @@ struct Reply {
     extra: BTreeMap<String, Value>,
 }
 
-pub(crate) fn decode_response(value: Value) -> Result<DecisionResponse, ProviderError> {
-    crate::json_utils::from_value::<Reply>(&value)
+pub(crate) fn decode_response(payload: &[u8]) -> Result<DecisionResponse, ProviderError> {
+    serde_json::from_slice::<Reply>(payload)
         .map_err(scrubbed_json_error)?
         .decode()
 }
@@ -336,20 +328,23 @@ fn decode_usage(usage: &Value) -> Result<Usage, ProviderError> {
     if !usage.is_object() {
         return Err(decode_error("usage", "expected_object"));
     }
-    for key in ["input_tokens_details", "output_tokens_details"] {
-        if usage.get(key).is_some_and(|v| !v.is_object()) {
+    let field = |path: &str| usage.pointer(path).filter(|v| !v.is_null());
+    for key in ["/input_tokens_details", "/output_tokens_details"] {
+        if field(key).is_some_and(|v| !v.is_object()) {
             return Err(decode_error(key, "expected_object"));
         }
     }
     let count = |path: &str| {
-        usage
-            .pointer(path)
+        field(path)
             .map(|v| v.as_u64().ok_or_else(|| decode_error(path, "expected_count")))
             .transpose()
     };
-    let cached = count("/input_tokens_details/cached_tokens")?.or(count("/cached_input_tokens")?);
+    let cached = match count("/input_tokens_details/cached_tokens")? {
+        None => count("/cached_input_tokens")?,
+        nested => nested,
+    };
     let cost = reported::cost(Some(usage), &Map::new());
-    if usage.get("cost").is_some() && cost.is_none() {
+    if field("/cost").is_some() && cost.is_none() {
         return Err(decode_error("usage.cost", "invalid_cost"));
     }
     Ok(Usage::new()
@@ -362,12 +357,51 @@ fn decode_usage(usage: &Value) -> Result<Usage, ProviderError> {
         .cost(cost))
 }
 
-#[derive(Deserialize)]
 struct WireAnswer {
     name: Option<String>,
     distribution: Option<Distribution>,
-    #[serde(flatten)]
     fields: Map<String, Value>,
+}
+
+impl<'de> Deserialize<'de> for WireAnswer {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Collect;
+        impl<'de> Visitor<'de> for Collect {
+            type Value = WireAnswer;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an answer object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<WireAnswer, A::Error> {
+                let mut name: Option<Option<String>> = None;
+                let mut distribution = None;
+                let mut fields = Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "name" if name.is_some() => {
+                            return Err(serde::de::Error::duplicate_field("name"));
+                        }
+                        "name" => name = Some(map.next_value()?),
+                        "distribution" if distribution.is_some() => {
+                            map.next_value::<Value>()?;
+                            distribution = Some(Distribution::Duplicate);
+                        }
+                        "distribution" => distribution = Some(map.next_value()?),
+                        _ => {
+                            fields.insert(key, map.next_value()?);
+                        }
+                    }
+                }
+                Ok(WireAnswer {
+                    name: name.flatten(),
+                    distribution,
+                    fields,
+                })
+            }
+        }
+        d.deserialize_map(Collect)
+    }
 }
 
 fn refusal_reason(fields: &Map<String, Value>) -> Option<String> {
@@ -382,6 +416,14 @@ fn number(value: &Value) -> Option<f64> {
     value.as_f64().filter(|n| n.is_finite())
 }
 
+fn answer_extra(mut fields: Map<String, Value>, known: &[&str]) -> AnswerExtra {
+    fields.remove("type");
+    for key in known {
+        fields.remove(*key);
+    }
+    fields.into()
+}
+
 impl WireAnswer {
     fn decode(self, index: usize) -> Result<Answer, ProviderError> {
         let name = self.name;
@@ -392,10 +434,22 @@ impl WireAnswer {
         if let Some(refusal) = fields.remove("refusal").filter(|v| !v.is_null()) {
             let reason = match refusal {
                 Value::String(reason) => Some(reason),
-                Value::Object(obj) => refusal_reason(&obj),
+                Value::Object(mut obj) => {
+                    let reason = refusal_reason(&obj);
+                    obj.remove("reason");
+                    obj.remove("message");
+                    if !obj.is_empty() {
+                        fields.insert("refusal".into(), Value::Object(obj));
+                    }
+                    reason
+                }
                 _ => return Err(error("refusal", "expected_string_or_object")),
             };
-            return Ok(Answer::Refusal { name, reason });
+            return Ok(Answer::Refusal {
+                name,
+                reason,
+                extra: answer_extra(fields, &["choice", "score", "probability", "confidence"]),
+            });
         }
         let required = |key: &str| {
             fields
@@ -420,6 +474,7 @@ impl WireAnswer {
             Some("refusal") => Ok(Answer::Refusal {
                 name,
                 reason: refusal_reason(&fields),
+                extra: answer_extra(fields, &["reason", "message"]),
             }),
             Some("predicate") => Ok(Answer::Predicate {
                 name,
@@ -429,6 +484,7 @@ impl WireAnswer {
                     ChoiceValue::String(s) if s == "false" => false.into(),
                     other => other,
                 })?,
+                extra: answer_extra(fields, &["probability"]),
             }),
             Some("choice") => Ok(Answer::Choice {
                 name,
@@ -438,6 +494,7 @@ impl WireAnswer {
                     .ok_or_else(|| error("choice", "expected_boolean_or_string"))?,
                 confidence: confidence()?,
                 distribution: choices(std::convert::identity)?,
+                extra: answer_extra(fields, &["choice", "confidence"]),
             }),
             Some("score") => Ok(Answer::Score {
                 name,
@@ -451,6 +508,7 @@ impl WireAnswer {
                     Value::as_i64,
                 )?,
                 legend: None,
+                extra: answer_extra(fields, &["score", "confidence"]),
             }),
             _ => Err(error("type", "unknown_answer_type")),
         }
@@ -462,8 +520,11 @@ impl WireAnswer {
 enum Distribution {
     Rows(Vec<Members>),
     Object(Members),
-    // Defer the shape error until we know the answer is not a refusal.
+    Null,
+    // A refusal can follow even a malformed or repeated distribution.
     Invalid(IgnoredAny),
+    #[serde(skip)]
+    Duplicate,
 }
 
 // A JSON map would discard repeated members before the typed key check.
@@ -509,7 +570,8 @@ fn decode_distribution<K: Ord>(
         Ok(())
     };
     match distribution {
-        None => return Ok(None),
+        None | Some(Distribution::Null) => return Ok(None),
+        Some(Distribution::Duplicate) => return Err(error("duplicate_key")),
         Some(Distribution::Object(Members(entries))) => {
             for (key, p) in entries {
                 insert(label(key), p)?;
@@ -517,15 +579,20 @@ fn decode_distribution<K: Ord>(
         }
         Some(Distribution::Rows(rows)) => {
             for Members(fields) in rows {
-                let field = |names: &[&str]| {
-                    let mut found = fields.iter().filter(|(k, _)| names.contains(&k.as_str()));
-                    let (_, v) = found.next().ok_or_else(|| error("missing_field"))?;
-                    if found.next().is_some() {
+                let mut row = BTreeMap::new();
+                for (key, v) in fields {
+                    if (key == "probability" || aliases.contains(&key.as_str()))
+                        && row.insert(key.as_str(), v).is_some()
+                    {
                         return Err(error("duplicate_key"));
                     }
-                    Ok(v)
-                };
-                insert(value(field(aliases)?), field(&["probability"])?)?;
+                }
+                let key = aliases
+                    .iter()
+                    .find_map(|&alias| row.get(alias).copied())
+                    .ok_or_else(|| error("missing_field"))?;
+                let p = row.get("probability").ok_or_else(|| error("missing_field"))?;
+                insert(value(key), p)?;
             }
         }
         Some(Distribution::Invalid(_)) => return Err(error("expected_object_or_array")),
