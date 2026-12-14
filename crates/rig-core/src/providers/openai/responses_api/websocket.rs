@@ -729,6 +729,9 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
     }
 
     /// Return the response ID retained for automatic chaining, if any.
+    /// `Some` does not confirm that the decoder accepted the latest turn.
+    /// A `response.done` with status `queued` or `in_progress` leaves the
+    /// prior ID unchanged.
     #[must_use]
     pub fn previous_response_id(&self) -> Option<&str> {
         self.session.as_ref()?.machine().previous_response_id()
@@ -823,11 +826,13 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
     ///
     /// This reader and the reply share one classification of each streaming
     /// frame. Lifecycle events expose the body as sent, even when the event
-    /// tag determines a different final status in the reply. Reading by hand
-    /// still keeps the reply's parts until the terminal event. An event of an
-    /// unknown kind is reported in the log by that reply, and not once a
-    /// frame has failed it. Dropping this call leaves the turn in flight
-    /// with its reply: read on with this method, or close.
+    /// tag determines a different final status in the reply. For the decoded
+    /// result, use [`Self::completion`] instead of [`Self::send`] and
+    /// `next_event`. It starts its own turn and cannot decode a prior turn.
+    /// Reading by hand still keeps the reply's parts until the terminal event.
+    /// The reply logs unknown event kinds until a frame fails it. Dropping
+    /// this call leaves the turn in flight with its reply: read on with this
+    /// method, or close.
     pub async fn next_event(&mut self) -> Result<ResponsesWebSocketEvent, ProviderError> {
         let told = self.told().await?;
         if let Some(reply) = told.reply {

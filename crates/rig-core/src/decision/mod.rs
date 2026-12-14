@@ -10,12 +10,15 @@
 //! batches align by ID. Other batches are positional and any echoed ID must
 //! match. A string such as `"true"` resolves to a declared boolean only if the
 //! literal string is not an alternative. Refusals retain their slots. OpenAI
-//! preserves unmodeled fields on each [`Answer`] through alignment. Read them
-//! with [`Answer::extra`] on the raw response, not the typed projections.
+//! preserves unmodeled answer fields through alignment. [`Answer::extra`]
+//! exposes sensitive keys and values on raw answers, including those returned
+//! by [`DynamicQuery`]. Typed leaf projections omit them.
 //!
 //! Without a matching delegation, Live preserves wire order and choice types.
 //! Scores must still be finite and probabilities and confidence in `0..=1`.
-//! Invalid completions emit `DecisionFailed` without closing the session.
+//! Both OpenAI paths reject malformed non-null usage counts, invalid detail
+//! objects and a non-null `cost` with no recoverable total. Decode or validation
+//! errors fail the HTTP call or emit `DecisionFailed` without closing Live.
 //!
 //! ```no_run
 //! use rig_core::decision::{Choice, Evaluate, Query};

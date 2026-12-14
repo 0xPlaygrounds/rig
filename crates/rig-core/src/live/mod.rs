@@ -961,6 +961,8 @@ impl<M: LiveMachine> LinkSession<M> {
 
     /// Step the live machine with a control command, assigning a fresh
     /// [`CommandId`] and returning it when the session remains open.
+    /// The ID correlates events, not acceptance: even a local refusal can
+    /// return `Continue(id)` with a queued [`LiveEvent::Refused`].
     pub fn control(
         &mut self,
         now: Duration,

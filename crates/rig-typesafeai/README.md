@@ -9,13 +9,12 @@ There are no Jev derive macros or schema-generation traits.
 ## One structure for questions and answers
 
 Implement `Query` on a generic named struct. Its associated `Output` replaces
-question fields with their answer types while preserving their names and layout:
+question fields with their answer types while preserving their names and layout.
+This example requires the `reqwest` feature and `JEV_TOKEN`.
 
-```rust
-use std::collections::BTreeMap;
-
+```rust,no_run
 use rig_core::error::ProviderError;
-use rig_typesafeai::{Answer, Predicate, PredicateAnswer, Query, Question};
+use rig_typesafeai::{Answer, Evaluate, Jev, Predicate, PredicateAnswer, Query, Question};
 
 // The fields are declared once, for both questions and answers.
 struct Assessment<R, V> {
@@ -26,36 +25,35 @@ struct Assessment<R, V> {
 impl<R: Query, V: Query> Query for Assessment<R, V> {
     type Output = Assessment<R::Output, V::Output>;
 
-    fn collect(&self, out: &mut BTreeMap<String, Question>) -> Result<(), ProviderError> {
-        self.ready.collect(out)?;
-        self.needs_review.collect(out)
+    fn collect(&self, _name: Option<&str>, out: &mut Vec<Question>) -> Result<(), ProviderError> {
+        self.ready.collect(Some("ready"), out)?;
+        self.needs_review.collect(Some("needs_review"), out)
     }
 
-    fn decode(&self, answers: &BTreeMap<String, Answer>) -> Result<Self::Output, ProviderError> {
-        Ok(Assessment {
-            ready: self.ready.decode(answers)?,
-            needs_review: self.needs_review.decode(answers)?,
-        })
+    fn decode<'a>(
+        &self,
+        answers: &'a [Answer],
+    ) -> Result<(Self::Output, &'a [Answer]), ProviderError> {
+        let (ready, rest) = self.ready.decode(answers)?;
+        let (needs_review, rest) = self.needs_review.decode(rest)?;
+        Ok((Assessment { ready, needs_review }, rest))
     }
 }
 
-let query = Assessment {
-    ready: Predicate::new("Is this ready to ship?")?.named("ready")?,
-    needs_review: Predicate::new("Does this need human review?")?.named("needs_review")?,
-};
-# Ok::<(), ProviderError>(())
+async fn assess(
+    state: &str,
+) -> Result<Assessment<PredicateAnswer, PredicateAnswer>, Box<dyn std::error::Error>> {
+    let query = Assessment {
+        ready: Predicate::new("Is this ready to ship?")?,
+        needs_review: Predicate::new("Does this need human review?")?,
+    };
+    let jev = Jev::from_env()?.evaluation();
+    Ok(jev.evaluate(&state, &query).await?.answers)
+}
 ```
 
-With a Jev model (`Jev::from_env()?.evaluation()`), evaluate it directly:
-
-```rust,ignore
-let answers: Assessment<PredicateAnswer, PredicateAnswer> =
-    jev.evaluate(&state, &query).await?.answers;
-```
-
-The query is reusable by reference and provider-neutral: the same `Query` runs
-on both `Jev` and `OpenAI::decisions(...)`. `.await?` handles transport and
-response errors once; the result contains ordinary typed fields.
+Decode in collection order, passing the remaining slice to the next field.
+This query can also run on a model built with `OpenAI::decisions(...)`.
 See [triage](../../examples/typesafeai_triage/src/main.rs) for a complete example
 using `Choice`, `Score`, and `Predicate` in the same generic struct. Its query
 and answer forms are concrete instantiations of one type, with no type erasure.
@@ -65,7 +63,8 @@ and answer forms are concrete instantiations of one type, with no type erasure.
 - `Choice::new(instructions, [(variant, description), ...])` returns
   `ChoiceAnswer<T>` on evaluation. Values implement `Serialize`,
   `DeserializeOwned`, and `Ord`; their Serde representation must be a string or
-  boolean (`bool` choices are supported directly).
+  boolean and must round-trip. Jev uses string keys, so `true` and `"true"`
+  cannot be alternatives in the same Jev question.
 - `Score::new(instructions, [(level, description), ...])` returns
   `ScoreAnswer<L>` with enum-keyed probabilities. **Array order** determines
   numeric positions, independently of enum discriminants and `Ord`.
@@ -74,14 +73,17 @@ and answer forms are concrete instantiations of one type, with no type erasure.
   with numeric indices and a legend when rubric identities are runtime-defined.
 - `Predicate::new(instructions)` returns `PredicateAnswer`, the probability of
   yes (serialized as Jev's `noul` primitive on the wire). `.criteria(yes, no)?`
-  accepts structured descriptions for both outcomes.
+  accepts structured descriptions for both outcomes on Jev. Omit criteria
+  for OpenAI Decisions.
 
 Fixed arrays check choice counts (2–255) and score counts (2–10) at compile time.
 `try_from_iter` constructors check runtime collections and reject duplicate
 labels or levels. Builders accept serializable descriptions, including structs,
-JSON objects, arrays, strings, and null. State accepts strings, objects, or arrays.
+JSON objects, arrays, strings, and null. Jev accepts any non-null JSON state,
+not `DecisionInput::Messages`.
 
-For runtime IDs, maps of questions implement `Query`, and `.named("ready")?`
+Jev requires a unique, nonempty ID for every question.
+`BTreeMap<String, Q>` implements `Query` for `Q: Query`, and `.named("ready")?`
 gives a standalone question an ID. `.join(other)` flattens two query objects;
 `.map(...)` projects validated answers. Empty or duplicate IDs and missing or
 unexpected response IDs are rejected at the evaluation boundary.
@@ -89,10 +91,10 @@ For a fully runtime-defined question set, use `DynamicQuery::new(definitions)?`.
 Its output is explicitly `BTreeMap<String, Answer>`; construction validates
 the definitions and evaluation validates the provider's answers.
 
-`Jev::from_env()` reads `JEV_TOKEN` without loading a secrets file. Its default
-model is `jev-latest`; `JevConfig::model(...)` selects another provider model
-identifier. Configure timeouts and retry middleware on the Rig transport and
-pass it with `JevConfig::connect`. A serialized `JevConfig` stores no
+`JevConfig::from_env()` reads `JEV_TOKEN` without loading a secrets file.
+Use `.model(...)` to override `jev-latest` and `.connect(http)` to supply your
+own transport. Apply deadline and retry policies with `.evaluation().layer(...)`.
+A serialized `JevConfig` stores no
 credential; set it again with `JevConfig::with_token(...)` after loading.
 
 To reach Jev through OpenRouter, pass an OpenRouter key and set the endpoint
@@ -130,13 +132,9 @@ Both modes support `/reset`, `/quit`, and conversational history.
   batched judgments over conversation state.
 - [Mixed triage](../../examples/typesafeai_triage): all three primitives in one call.
 
-Run `cargo test -p rig-typesafeai` to replay the synthetic, live-recorded
-[plain](fixtures/triage.json), [structured](fixtures/structured.json), and
-[rounded matrix](fixtures/rounded.json) fixtures
-offline, check local validation invariants, and run compile-fail doctests.
-The fixtures contain no authentication headers. They were recorded against
-`jev-1.13.0`; replay checks request JSON and decoded answers, not future model
-accuracy or calibration. Mutation tests exercise invalid responses separately.
+`cargo test -p rig-typesafeai` replays the [triage fixture](fixtures/triage.json)
+against a local mock and checks the request JSON and typed answers. Separate
+tests exercise invalid responses.
 
 Protocol sources: [API](https://docs.typesafe.ai/api),
 [Choice](https://docs.typesafe.ai/primitives/choice),

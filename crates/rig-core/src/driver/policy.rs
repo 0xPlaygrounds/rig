@@ -39,6 +39,8 @@ pub trait PolicyClock: WasmCompatSend + WasmCompatSync + 'static {
     fn sleep_until(&self, at: Duration) -> WasmBoxedFuture<'static, ()>;
 
     /// Wall time at the retry decision, including for scrubbed HTTP dates.
+    /// Override this as well as [`Self::now`] to simulate absolute retry dates.
+    /// The default reads the system clock.
     fn system_time(&self) -> std::time::SystemTime {
         RetryPolicy::wall_system_time()
     }
@@ -202,7 +204,8 @@ impl PermitPool {
         }
     }
 
-    /// Try to acquire one [`Permit`] immediately without waiting.
+    /// Try to acquire one [`Permit`] immediately. Returns `None` if a waiter
+    /// is queued, even when [`Self::available`] is positive.
     #[must_use]
     pub fn try_acquire(&self) -> Option<Permit> {
         crate::lock(&self.inner)
