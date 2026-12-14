@@ -33,6 +33,16 @@ jobs:
           cargo test --locked -p rig --no-default-features \
             --features rig-core/kit,typesafeai,test-utils,reqwest,rustls \
             --test immutable -- --nocapture --test-threads=1
+      - name: Measure Decisions replay without additional retention
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          probe=.github/semantic-probes
+          cp "$probe/cost.rs" "$RUNNER_TEMP/cost.rs"
+          sed -n '/^#\[derive(Clone, Copy, Default)\]/,/^fn jev()/ { /^fn jev()/!p; }' "$probe/immutable/main.rs" >> "$RUNNER_TEMP/cost.rs"
+          cp "$RUNNER_TEMP/cost.rs" crates/rig-core/tests/immutable_cost.rs
+          STUDY=control cargo test --locked -p rig-core --test immutable_cost -- --nocapture --test-threads=1
+
       - name: Test the bounded source candidate at the HTTP and offline decode boundary
         if: ${{ !cancelled() }}
         shell: bash
@@ -59,12 +69,37 @@ jobs:
           trap 'git worktree remove --force "$tree"' EXIT
           cd "$tree"
           git apply --unidiff-zero --index "$GITHUB_WORKSPACE/.github/semantic-probes/proof.patch"
+          sed 's@None; // READ@reply.original(i);@;s@// EXPECT@assert!(token.is_some());@' "$RUNNER_TEMP/cost.rs" > crates/rig-core/tests/immutable_cost.rs
+          STUDY=proof cargo test --locked -p rig-core --test immutable_cost -- --nocapture --test-threads=1
           cargo test --locked -p rig-core --lib --test integration -- \
             live_uses_the_http_contract_only_for_the_matching_delegation \
             decisions_http:: --test-threads=1 | tee "$RUNNER_TEMP/proof.log"
           grep -q 'live_uses_the_http_contract_only_for_the_matching_delegation .* ok' "$RUNNER_TEMP/proof.log"
           grep -q 'mapped_answers_keep_the_original_aligned_json .* ok' "$RUNNER_TEMP/proof.log"
           cargo test --locked -p rig-typesafeai --lib -- --test-threads=1
+
+      - name: Check opt-in indexed evidence on a separate checkout
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          tree="$RUNNER_TEMP/indexed"
+          git worktree add --detach "$tree" b214124b64edd7d1f7335023503a27510a3760a9
+          trap 'git worktree remove --force "$tree"' EXIT
+          cd "$tree"
+          git apply --unidiff-zero --index "$GITHUB_WORKSPACE/.github/semantic-probes/indexed.patch"
+          cargo fmt -p rig-core -p rig-typesafeai
+          git diff HEAD -- '*.rs' > "$RUNNER_TEMP/indexed-formatted.patch"
+          sed 's@// CONFIGURE@request.source_limit = if enabled { input.len() } else { 0 };@;s@None; // READ@reply.answers.sources().and_then(|s| s.answer(i));@;s@// EXPECT@assert_eq!(token.is_some(), enabled);@' "$RUNNER_TEMP/cost.rs" > crates/rig-core/tests/immutable_cost.rs
+          STUDY=indexed cargo test --locked -p rig-core --test immutable_cost -- --nocapture --test-threads=1
+          cargo test --locked -p rig-core --lib --test integration -- decision gpt_live --test-threads=1
+          cargo test --locked -p rig-typesafeai --lib -- --test-threads=1
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: indexed-formatted
+          path: ${{ runner.temp }}/indexed-formatted.patch
+          if-no-files-found: error
+          retention-days: 1
 
   compare:
     if: >-
