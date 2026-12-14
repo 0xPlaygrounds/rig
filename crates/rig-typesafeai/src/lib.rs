@@ -9,8 +9,9 @@ pub mod types;
 mod wire;
 
 pub use rig_core::decision::{
-    Answer, AnswerExtra, Choice, ChoiceAnswer, ChoiceOption, ChoiceValue, Decide, DecisionInput,
-    DecisionRequest, DecisionResponse, DynamicQuery, DynamicScore, DynamicScoreAnswer, Evaluate,
+    Answer, AnswerExtra, CheckedAnswers, Choice, ChoiceAnswer, ChoiceOption, ChoiceValue, Decide,
+    DecisionInput, DecisionRequest, DecisionResponse, DecisionSources, DynamicQuery, DynamicScore,
+    DynamicScoreAnswer, Evaluate,
     EvaluationResult, JoinedQuery, MappedQuery, NamedQuery, Predicate, PredicateAnswer, Query,
     Question, Score, ScoreAnswer, ScoreLevel,
 };

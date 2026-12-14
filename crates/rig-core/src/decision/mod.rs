@@ -12,7 +12,9 @@
 //! literal string is not an alternative. Refusals retain their slots. OpenAI
 //! preserves unmodeled answer fields through alignment. [`Answer::extra`]
 //! exposes sensitive keys and values on raw answers, including those returned
-//! by [`DynamicQuery`]. Typed leaf projections omit them.
+//! by [`DynamicQuery`]. Typed leaf projections omit them. Set
+//! [`DecisionRequest::source_limit`] or use [`crate::Model::evaluate_with_sources`]
+//! to retain sensitive original JSON independently of the projection.
 //!
 //! Without a matching delegation, Live preserves wire order and choice types.
 //! Scores must still be finite and probabilities and confidence in `0..=1`.

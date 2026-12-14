@@ -372,6 +372,7 @@ async fn live_uses_the_http_contract_only_for_the_matching_delegation() -> anyho
                     };
                     ensure!(last.extra().get("trace") == Some(&json!([null, "PRIVATE"])));
                     if matches!(first, Answer::Refusal { .. }) {
+                        ensure!(source.read::<Value>(0)?.get("refusal") == Some(&json!("no")));
                         ensure!(first.extra().get("trace") == Some(&json!(false)));
                     } else {
                         ensure!(first.extra().is_empty());

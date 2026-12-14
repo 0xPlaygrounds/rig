@@ -679,6 +679,39 @@ async fn decisions_monster_barring_regressions() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn source_capture_preserves_labels_without_changing_the_wire_dialect() -> Result<()> {
+    use rig_core::wire::{Mode, WireFrame, decode_reply};
+
+    let wire = OpenAIConfig::new("offline").decisions("gpt-6-luna");
+    let score = Question::score(None, "rate", vec![ScoreLevel::new(1), ScoreLevel::new(2)]);
+    for field in ["distribution", "probabilities"] {
+        let row = json!({"type":"score", "score":1, (field):[
+            {"level":1, "label":"low", "probability":0.9},
+            {"level":2, "label":"high", "probability":0.1}
+        ]});
+        let body = json!({"answers":[row], "usage":{"future_counter":42}});
+        let mut request = DecisionRequest::new("state", vec![score.clone()]);
+        let frame = WireFrame::Bytes(serde_json::to_vec(&body)?);
+        let decode = |r: &DecisionRequest| {
+            decode_reply(&wire, r, Mode::Unary, [frame.clone()]).map_err(|e| anyhow::anyhow!("{e}"))
+        };
+        let ordinary = decode(&request)?;
+        request.source_limit = frame.as_bytes().len();
+        let captured = decode(&request)?;
+        ensure!(ordinary == captured);
+        let sources = captured
+            .answers
+            .sources()
+            .ok_or_else(|| anyhow::anyhow!("missing source"))?;
+        ensure!(sources.read::<serde_json::Value>(0).is_ok_and(|raw| raw == row));
+        ensure!(sources.document() == Some(frame.as_bytes()));
+        ensure!(matches!(captured.answers.first(), Some(Answer::Score { distribution, .. })
+            if distribution.is_some() == (field == "distribution")));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn sources_follow_questions_not_lossy_projection_outputs() -> Result<()> {
     use rig_core::decision::Predicate;

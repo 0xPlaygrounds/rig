@@ -116,6 +116,13 @@ The shared `Decide` fold aligns answers with the request and checks numeric
 bounds, alternatives and legend contents. Unknown top-level fields are returned
 in `DecisionResponse::extra`. Missing or malformed usage counters stay absent.
 
+For a bounded, sensitive copy of the original JSON, set `DecisionRequest::source_limit`
+in bytes or call `jev.evaluation().evaluate_with_sources(&state, query, limit)`.
+The latter returns sources through `result.sources()` in collected question order,
+not Jev object order or the order of a mapped output. `sources.read::<T>(i)`
+decodes just that original answer. Retention is disabled by default. An oversized
+reply still yields its ordinary result without sources.
+
 ## Examples and verification
 
 Run the interactive console from the repository root with `JEV_TOKEN` already

@@ -301,6 +301,33 @@ retargeted by an invalid handle. A 403 or 404 on an existing handle maps to
 also indicate credential or quota problems. Cache creation does not apply this
 mapping, so authorization failures do not become recreation loops.
 
+## Decisions and original answers
+
+OpenAI Decisions and TypeSafe Jev return a read-only `CheckedAnswers` batch.
+`call` and `wire::decode_reply` check the same question contract. On GPT Live,
+`decision.answers.is_matched()` distinguishes a result checked against the
+questions of a tracked delegation from one checked only for intrinsic bounds.
+
+Original JSON retention is off by default. Set `DecisionRequest::source_limit`
+for a call or offline replay, or use `model.evaluate_with_sources(state, query,
+limit)` for typed evaluation. The limit covers the whole reply frame in bytes.
+An oversized reply is still decoded, without sources. On GPT Live,
+`with_decision_source_limit` instead limits the sum of the original answer
+tokens per event and excludes the surrounding frame.
+
+`response.answers.sources()` and `evaluation.sources()` expose retained data.
+`read::<T>(i)` deserializes the original answer at question index `i` even if
+named answers were reordered or a query mapped them to a single value. For
+unsolicited Live results the index is in provider order. `answer(i)` borrows
+the exact JSON token and `document()` borrows the HTTP or replay frame. The
+source can include sensitive fields. A projection is not provider validation.
+The byte limit does not bound normalized values or temporary parsing memory.
+
+OpenAI interprets `distribution`. A provider-specific `probabilities` array,
+row labels and unknown usage counters remain readable in the retained JSON.
+Jev interprets its own `probabilities` and `legend` fields. To inspect a
+refusal, use `call`: a typed leaf rejects it rather than inventing an answer.
+
 ## Live voice
 
 `rig_core::live` is the vocabulary of a live voice session: an app sends
