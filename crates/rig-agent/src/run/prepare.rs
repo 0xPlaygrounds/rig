@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use rig_core::completion::{CompletionRequest, Message, ProviderCapabilities, ToolDefinition};
 use rig_core::error::ProviderError;
-use rig_core::message::ToolName;
+use rig_core::message::{ToolChoice, ToolName};
 use rig_core::structured_output::{
     AUGMENTATION_SEPARATOR, OUTPUT_TOOL_DESCRIPTION, output_tool_augmentation,
     output_tool_callable, output_tool_name, prompted_augmentation,
@@ -69,15 +69,43 @@ pub fn prepare_request(
     committed_output_tool: Option<&str>,
     patch: Option<&RequestPatch>,
 ) -> Result<PreparedRequest, ProviderError> {
+    // Stepper callers own their forced choices, even for a named output tool.
+    prepare_agent_request(
+        spec,
+        capabilities.with_forced_tool_choice_rejected(false),
+        prompt,
+        history,
+        tools,
+        committed_output_tool,
+        patch,
+    )
+}
+
+pub(crate) fn prepare_agent_request(
+    spec: &RunSpec,
+    capabilities: ProviderCapabilities,
+    prompt: impl Into<Message>,
+    history: &[Arc<Message>],
+    tools: Vec<Arc<ToolDefinition>>,
+    committed_output_tool: Option<&str>,
+    patch: Option<&RequestPatch>,
+) -> Result<PreparedRequest, ProviderError> {
     let output_schema = spec.output_schema.as_ref();
-    let preamble = patch
-        .and_then(|o| o.preamble.as_deref())
-        .or(spec.preamble.as_deref());
-    let temperature = patch.and_then(|o| o.temperature).or(spec.temperature);
-    let max_tokens = patch.and_then(|o| o.max_tokens).or(spec.max_tokens);
+    // Only relax the agent's named output flow, before applying hook overrides.
+    let fallback = spec.output_tool_name.as_deref().filter(|_| {
+        capabilities.rejects_forced_tool_choice
+            && output_schema.is_some()
+            && matches!(
+                spec.tool_choice,
+                Some(ToolChoice::Required | ToolChoice::Specific { .. })
+            )
+    });
+    let native_fallback = fallback.is_some() && capabilities.composes_native_output_with_tools;
     let tool_choice = patch
         .and_then(|o| o.tool_choice.as_ref())
-        .or(spec.tool_choice.as_ref());
+        .or(spec.tool_choice.as_ref().filter(|_| fallback.is_none()));
+    let temperature = patch.and_then(|o| o.temperature).or(spec.temperature);
+    let max_tokens = patch.and_then(|o| o.max_tokens).or(spec.max_tokens);
     let additional_params = overlay_params(
         spec.additional_params.clone(),
         patch.and_then(|o| o.additional_params.clone()),
@@ -142,7 +170,9 @@ pub fn prepare_request(
         },
         str::to_owned,
     );
-    let resolved_mode = if committed_output_tool.is_some() && output_schema.is_some() {
+    let resolved_mode = if native_fallback {
+        OutputMode::Native
+    } else if committed_output_tool.is_some() && output_schema.is_some() {
         OutputMode::Tool
     } else {
         resolve_output_mode(
@@ -183,7 +213,18 @@ pub fn prepare_request(
     }
 
     let effective_preamble: Option<String> = {
-        let base = preamble.map(str::to_owned);
+        let patched = patch.and_then(|o| o.preamble.as_ref());
+        let base = patched.or(spec.preamble.as_ref()).cloned();
+        let guidance = fallback.filter(|_| patched.is_none()).map(|name| {
+            if native_fallback {
+                format!(
+                    "The `{name}` tool is not available for this model. Reply with only the JSON \
+                     object you would have passed to it."
+                )
+            } else {
+                format!("Call the `{name}` tool with your answer instead of replying in text.")
+            }
+        });
         let instruction = match &resolved_mode {
             OutputMode::Tool if spec.augment_output_preamble => {
                 output_tool_name.as_deref().map(output_tool_augmentation)
@@ -196,12 +237,10 @@ pub fn prepare_request(
             }),
             OutputMode::Native | OutputMode::Auto => None,
         };
-        match (base, instruction) {
-            (Some(b), Some(i)) => Some(format!("{b}{AUGMENTATION_SEPARATOR}{i}")),
-            (Some(b), None) => Some(b),
-            (None, Some(i)) => Some(i),
-            (None, None) => None,
-        }
+        [base, guidance, instruction]
+            .into_iter()
+            .flatten()
+            .reduce(|text, line| format!("{text}{AUGMENTATION_SEPARATOR}{line}"))
     };
 
     // Request history replacement must not mutate persisted conversation history.
