@@ -311,7 +311,9 @@ impl<Op: Operation> Streamed<Op> {
         let path = std::mem::take(&mut state.route);
         let ended = match self.progress {
             Progress::Failed(error) => Err(error),
-            Progress::AwaitingOrigin | Progress::Running | Progress::Draining(_) => state.conclude(&self.provider),
+            Progress::AwaitingOrigin | Progress::Running | Progress::Draining(_) => {
+                state.conclude(&self.provider)
+            }
         };
         ended.map_err(|error| (error, path))
     }
@@ -388,7 +390,9 @@ impl Streamed<Completion> {
                 Progress::AwaitingOrigin | Progress::Running | Progress::Draining(_) => None,
             },
         );
-        if shared.end.is_none() && let Some(usage) = shared.usage {
+        if shared.end.is_none()
+            && let Some(usage) = shared.usage
+        {
             partial.usage = usage;
         }
         partial
@@ -479,7 +483,10 @@ impl Stream for RelayStream {
             }
             this.send_origin = false;
             let state = stream.reading.state();
-            let origin = state.response.as_ref().map_or_else(|| state.fold.origin(), |reply| &reply.origin);
+            let origin = state
+                .response
+                .as_ref()
+                .map_or_else(|| state.fold.origin(), |reply| &reply.origin);
             return Poll::Ready(Some(Ok(Relayed::Origin(origin.clone()))));
         }
         match ready!(stream.poll_taken(cx, true)) {

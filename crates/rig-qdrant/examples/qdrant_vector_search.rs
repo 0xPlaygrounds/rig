@@ -84,8 +84,8 @@ async fn main() -> Result<(), anyhow::Error> {
 
     println!("Results: {results:?}");
 
-    let filtered_req = VectorSearchRequest::<QdrantFilter>::new(query, 1)
-        .with_filter(QdrantFilter::eq(
+    let filtered_req =
+        VectorSearchRequest::<QdrantFilter>::new(query, 1).with_filter(QdrantFilter::eq(
             "id",
             serde_json::json!("f9e17d59-32e5-440c-be02-b2759a654824"),
         ));

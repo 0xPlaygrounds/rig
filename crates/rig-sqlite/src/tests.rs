@@ -378,11 +378,9 @@ fn or_filter_uses_document_filter_to_preserve_boolean_semantics() -> anyhow::Res
 
 #[test]
 fn indexed_filter_uses_vec0_metadata_constraint() -> anyhow::Result<()> {
-    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 5)
-        .with_filter(SqliteSearchFilter::eq(
-            "category",
-            serde_json::json!("docs"),
-        ));
+    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 5).with_filter(
+        SqliteSearchFilter::eq("category", serde_json::json!("docs")),
+    );
 
     let (where_clause, params) = build_where_clause(
         &req,
@@ -520,11 +518,9 @@ fn negated_between_filter_uses_document_filter() -> anyhow::Result<()> {
 
 #[test]
 fn boolean_range_filter_is_rejected() -> anyhow::Result<()> {
-    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 5)
-        .with_filter(SqliteSearchFilter::gt(
-            "published",
-            serde_json::json!(false),
-        ));
+    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 5).with_filter(
+        SqliteSearchFilter::gt("published", serde_json::json!(false)),
+    );
 
     let err = filter_error(
         build_where_clause(
@@ -691,11 +687,9 @@ fn nonindexed_filters_use_document_filter() -> anyhow::Result<()> {
 
 #[test]
 fn json_metadata_expression_uses_document_filter() -> anyhow::Result<()> {
-    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 5)
-        .with_filter(SqliteSearchFilter::eq(
-            "metadata->>'$.xxx'",
-            serde_json::json!("vvv"),
-        ));
+    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 5).with_filter(
+        SqliteSearchFilter::eq("metadata->>'$.xxx'", serde_json::json!("vvv")),
+    );
 
     let filters =
         render_search_filters(&req, SqliteDistanceMetric::Cosine, &test_metadata_columns())?;
@@ -726,11 +720,9 @@ fn json_metadata_expression_uses_document_filter() -> anyhow::Result<()> {
 
 #[test]
 fn json_metadata_arrow_expression_binds_rhs_as_json_text() -> anyhow::Result<()> {
-    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 5)
-        .with_filter(SqliteSearchFilter::eq(
-            "metadata->'$.xxx'",
-            serde_json::json!("vvv"),
-        ));
+    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 5).with_filter(
+        SqliteSearchFilter::eq("metadata->'$.xxx'", serde_json::json!("vvv")),
+    );
 
     let filters =
         render_search_filters(&req, SqliteDistanceMetric::Cosine, &test_metadata_columns())?;
@@ -752,11 +744,9 @@ fn json_metadata_arrow_expression_binds_rhs_as_json_text() -> anyhow::Result<()>
 
 #[test]
 fn chained_json_metadata_expression_uses_final_operator_for_param_mode() -> anyhow::Result<()> {
-    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 5)
-        .with_filter(SqliteSearchFilter::eq(
-            "metadata->'$.nested'->>'$.xxx'",
-            serde_json::json!("vvv"),
-        ));
+    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 5).with_filter(
+        SqliteSearchFilter::eq("metadata->'$.nested'->>'$.xxx'", serde_json::json!("vvv")),
+    );
 
     let filters =
         render_search_filters(&req, SqliteDistanceMetric::Cosine, &test_metadata_columns())?;
@@ -778,11 +768,9 @@ fn chained_json_metadata_expression_uses_final_operator_for_param_mode() -> anyh
 
 #[test]
 fn unsupported_document_filter_expressions_are_rejected() -> anyhow::Result<()> {
-    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 5)
-        .with_filter(SqliteSearchFilter::eq(
-            "metadata) OR 1 = 1 --",
-            serde_json::json!("vvv"),
-        ));
+    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 5).with_filter(
+        SqliteSearchFilter::eq("metadata) OR 1 = 1 --", serde_json::json!("vvv")),
+    );
 
     let err = filter_error(
         render_search_filters(&req, SqliteDistanceMetric::Cosine, &test_metadata_columns()),
@@ -1079,8 +1067,8 @@ async fn live_multiple_embeddings_per_document_use_best_embedding() -> anyhow::R
         "top_n_ids should return each document once using its best embedding: {id_results:?}"
     );
 
-    let threshold_req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 2)
-        .with_threshold(1.0);
+    let threshold_req =
+        VectorSearchRequest::<SqliteSearchFilter>::new("needle", 2).with_threshold(1.0);
     let threshold_results = index.top_n::<TestDocument>(threshold_req.clone()).await?;
     let threshold_ids = threshold_results
         .iter()
@@ -1186,11 +1174,9 @@ async fn live_post_filter_search_beyond_knn_k_cap_succeeds() -> anyhow::Result<(
     )
     .await?;
 
-    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 1)
-        .with_filter(SqliteSearchFilter::eq(
-            "title",
-            serde_json::json!("wanted title"),
-        ));
+    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 1).with_filter(
+        SqliteSearchFilter::eq("title", serde_json::json!("wanted title")),
+    );
 
     let results = index.top_n::<TestDocument>(req.clone()).await?;
     let ids = results
@@ -1457,11 +1443,9 @@ async fn live_indexed_filter_is_applied_during_candidate_search() -> anyhow::Res
     )
     .await?;
 
-    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 1)
-        .with_filter(SqliteSearchFilter::eq(
-            "category",
-            serde_json::json!("docs"),
-        ));
+    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 1).with_filter(
+        SqliteSearchFilter::eq("category", serde_json::json!("docs")),
+    );
 
     let results = index.top_n::<TestDocument>(req.clone()).await?;
     let ids = results
@@ -1500,11 +1484,9 @@ async fn live_nonindexed_filter_is_applied_after_candidate_search() -> anyhow::R
     )
     .await?;
 
-    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 1)
-        .with_filter(SqliteSearchFilter::eq(
-            "title",
-            serde_json::json!("wanted title"),
-        ));
+    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 1).with_filter(
+        SqliteSearchFilter::eq("title", serde_json::json!("wanted title")),
+    );
 
     let results = index.top_n::<TestDocument>(req.clone()).await?;
     let ids = results
@@ -1541,11 +1523,9 @@ async fn live_json_metadata_filter_is_applied_after_candidate_search() -> anyhow
     )
     .await?;
 
-    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 1)
-        .with_filter(SqliteSearchFilter::eq(
-            "metadata->>'$.xxx'",
-            serde_json::json!("vvv"),
-        ));
+    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 1).with_filter(
+        SqliteSearchFilter::eq("metadata->>'$.xxx'", serde_json::json!("vvv")),
+    );
 
     let results = index.top_n::<JsonMetadataDocument>(req.clone()).await?;
     let ids = results
@@ -1582,11 +1562,9 @@ async fn live_json_arrow_filter_compares_against_json_text() -> anyhow::Result<(
     )
     .await?;
 
-    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 1)
-        .with_filter(SqliteSearchFilter::eq(
-            "metadata->'$.xxx'",
-            serde_json::json!("vvv"),
-        ));
+    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 1).with_filter(
+        SqliteSearchFilter::eq("metadata->'$.xxx'", serde_json::json!("vvv")),
+    );
 
     let results = index.top_n::<JsonMetadataDocument>(req.clone()).await?;
     let ids = results
@@ -1922,11 +1900,9 @@ async fn live_boolean_range_filter_is_rejected() -> anyhow::Result<()> {
     )
     .await?;
 
-    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 2)
-        .with_filter(SqliteSearchFilter::gt(
-            "published",
-            serde_json::json!(false),
-        ));
+    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 2).with_filter(
+        SqliteSearchFilter::gt("published", serde_json::json!(false)),
+    );
 
     ensure_vector_store_filter_error(
         index.top_n::<TypedTestDocument>(req.clone()).await,
@@ -1954,11 +1930,9 @@ async fn live_mismatched_metadata_filter_value_type_is_rejected() -> anyhow::Res
     )
     .await?;
 
-    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 1)
-        .with_filter(SqliteSearchFilter::eq(
-            "published",
-            serde_json::json!("true"),
-        ));
+    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 1).with_filter(
+        SqliteSearchFilter::eq("published", serde_json::json!("true")),
+    );
 
     ensure_vector_store_filter_error(
         index.top_n::<TypedTestDocument>(req.clone()).await,

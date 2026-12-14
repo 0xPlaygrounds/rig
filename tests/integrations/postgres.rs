@@ -327,11 +327,10 @@ async fn vector_search_test() {
     );
     assert_eq!(results[0].document.name, "glarb-glarb");
 
-    let similar = VectorSearchRequest::new(query, 3)
-        .with_filter(PgSearchFilter::similar_to(
-            "document->>'name'",
-            "(flurbo|linglingdong)",
-        ));
+    let similar = VectorSearchRequest::new(query, 3).with_filter(PgSearchFilter::similar_to(
+        "document->>'name'",
+        "(flurbo|linglingdong)",
+    ));
     let mut results = vector_store
         .top_n::<Word>(similar)
         .await

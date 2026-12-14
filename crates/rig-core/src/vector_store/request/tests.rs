@@ -108,10 +108,11 @@ fn a_saved_template_can_be_completed_and_reused() -> anyhow::Result<()> {
         .with_samples(8);
     let saved = serde_json::to_value(&template)?;
     anyhow::ensure!(
-        saved == json!({
-            "query": null, "samples": 8, "threshold": 0.5,
-            "filter": {"eq": ["category", "fruit"]}
-        }),
+        saved
+            == json!({
+                "query": null, "samples": 8, "threshold": 0.5,
+                "filter": {"eq": ["category", "fruit"]}
+            }),
         "unexpected template: {saved}"
     );
     anyhow::ensure!(serde_json::from_value::<VectorSearchRequest>(saved.clone()).is_err());
@@ -121,7 +122,11 @@ fn a_saved_template_can_be_completed_and_reused() -> anyhow::Result<()> {
     let second = restored.with_query("pear");
     anyhow::ensure!(first.query() == "apple" && second.query() == "pear");
     anyhow::ensure!(second.samples() == 8 && second.threshold() == Some(0.5));
-    anyhow::ensure!(second.filter().is_some_and(|f| f.satisfies(&json!({"category": "fruit"}))));
+    anyhow::ensure!(
+        second
+            .filter()
+            .is_some_and(|f| f.satisfies(&json!({"category": "fruit"})))
+    );
     Ok(())
 }
 
@@ -143,6 +148,10 @@ fn a_saved_query_accepts_late_samples_and_replacements() -> anyhow::Result<()> {
     let restored: VectorSearchRequest = serde_json::from_value(serde_json::to_value(request)?)?;
     anyhow::ensure!(restored.query().is_empty() && restored.samples() == 0);
     anyhow::ensure!(restored.threshold() == Some(-2.0));
-    anyhow::ensure!(restored.filter().is_some_and(|f| f.satisfies(&json!({"id": 2}))));
+    anyhow::ensure!(
+        restored
+            .filter()
+            .is_some_and(|f| f.satisfies(&json!({"id": 2})))
+    );
     Ok(())
 }
