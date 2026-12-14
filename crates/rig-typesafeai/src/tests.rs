@@ -463,6 +463,117 @@ async fn jev_restores_distribution_score_and_mixed_boolean_invariants() -> anyho
     Ok(())
 }
 
+fn inspection_request(limit: usize) -> DecisionRequest {
+    let question = Question::predicate(Some("ready".into()), "Ready?");
+    let mut request = DecisionRequest::new("state", vec![question]);
+    request.source_limit = limit;
+    request
+}
+
+fn check_private_error(error: &ProviderError) -> anyhow::Result<()> {
+    let report = error.report();
+    ensure!(!format!("{report:?} {}", serde_json::to_string(&report)?).contains("PRIVATE"));
+    let mut cause: Option<&dyn std::error::Error> = Some(error);
+    while let Some(current) = cause {
+        ensure!(!format!("{current:?} {current}").contains("PRIVATE"));
+        cause = current.source();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn inspect_keeps_only_in_budget_rejected_documents_without_rows() -> anyhow::Result<()> {
+    let server = httpmock::MockServer::start_async().await;
+    let row = r#"{"type":"noul","noul":3e-1,"note":"PRIVATE"}"#;
+    for (path, body) in [
+        (
+            "/malformed",
+            r#" {"model":"PRIVATE","answers": "#.to_owned(),
+        ),
+        (
+            "/duplicate",
+            format!(r#"{{"model":"jev","answers":{{"ready":{row},"re\u0061dy":{row}}}}}"#),
+        ),
+        (
+            "/empty",
+            format!(r#"{{"model":"jev","answers":{{"":{row}}}}}"#),
+        ),
+        (
+            "/wrong-id",
+            format!(r#" {{"model":"jev","answers":{{"PRIVATE":{row}}}}} "#),
+        ),
+    ] {
+        let mock = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::POST).path(path);
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(body.clone());
+            })
+            .await;
+        let model = JevConfig::new("tok")
+            .with_endpoint(server.url(path))
+            .connect(rig_reqwest::ReqwestClient::default())
+            .evaluation();
+        let Err(ordinary) = model.call(inspection_request(0)).await else {
+            anyhow::bail!("ordinary call accepted {path}");
+        };
+        for limit in [0, body.len() - 1, body.len()] {
+            let (result, rejected) = model.inspect(inspection_request(limit)).await;
+            let Err(error) = result else {
+                anyhow::bail!("inspection accepted {path}");
+            };
+            ensure!(matches!(error, ProviderError::Response(_)));
+            ensure!(error.to_string() == ordinary.to_string());
+            check_private_error(&error)?;
+            ensure!(!format!("{rejected:?}").contains("PRIVATE"));
+            ensure!(rejected.is_some() == (limit == body.len()));
+            if let Some(source) = rejected {
+                ensure!(source.document() == Some(body.as_bytes()));
+                ensure!(source.answer(0).is_none());
+            }
+        }
+        mock.assert_calls_async(4).await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_rejection_keeps_verdict_and_wait_but_no_evidence() -> anyhow::Result<()> {
+    use std::time::{Duration, SystemTime};
+
+    let server = httpmock::MockServer::start_async().await;
+    let body = r#"{"error":{"type":"insufficient_quota","message":"PRIVATE"}}"#;
+    let mock = server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::POST).path("/quota");
+            then.status(429)
+                .header("content-type", "application/json")
+                .header("x-typesafe-request-id", "PRIVATE-id")
+                .header("retry-after", "7")
+                .body(body);
+        })
+        .await;
+    let model = JevConfig::new("tok")
+        .with_endpoint(server.url("/quota"))
+        .connect(rig_reqwest::ReqwestClient::default())
+        .evaluation();
+    let (result, rejected) = model.inspect(inspection_request(body.len())).await;
+    mock.assert_async().await;
+    ensure!(rejected.is_none());
+    let Err(error) = result else {
+        anyhow::bail!("accepted quota rejection");
+    };
+    check_private_error(&error)?;
+    ensure!(error.provider_response_headers().is_none());
+    ensure!(error.provider_request_id().is_none());
+    let report = error.report();
+    ensure!(report.http_status == Some(429));
+    ensure!(report.failure_class() == rig_core::error::FailureClass::Final);
+    ensure!(report.retry_after(SystemTime::now()) == Some(Duration::from_secs(7)));
+    Ok(())
+}
+
 #[test]
 fn keyed_source_is_not_sorted_or_request_position() -> anyhow::Result<()> {
     use rig_core::wire::{Mode, WireFrame, decode_reply};

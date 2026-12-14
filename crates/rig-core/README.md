@@ -343,6 +343,15 @@ the exact JSON token and `document()` borrows the HTTP or replay frame. The
 source can include sensitive fields. A projection is not provider validation.
 The byte limit does not bound normalized values or temporary parsing memory.
 
+For a rejected reply, use `let (result, rejected) = model.inspect(request).await;`
+or `decision::inspect_reply(&wire, &request, frames)` offline. When decoding
+or validation fails, `rejected` can hold the selected attempt's exact document,
+even malformed bytes, but no answer rows. On success it is `None`; read the
+checked answers instead. Losing attempts, plan deadlines and non-success HTTP
+bodies do not supply evidence. Set `source_limit` per document, not as a total
+budget across concurrent attempts. Custom Decisions decoders should pass the
+whole frame and a borrowing parser to `Out::decode_json` to retain parse errors.
+
 OpenAI interprets `distribution`. A provider-specific `probabilities` array,
 row labels and unknown usage counters remain readable in the retained JSON.
 Jev interprets its own `probabilities` and `legend` fields. To inspect a

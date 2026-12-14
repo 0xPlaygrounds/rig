@@ -123,6 +123,17 @@ not Jev object order or the order of a mapped output. `sources.read::<T>(i)`
 decodes just that original answer. Retention is disabled by default. An oversized
 reply still yields its ordinary result without sources.
 
+To inspect a rejected reply, set `request.source_limit` and call
+`let (result, rejected) = jev.evaluation().inspect(request).await;`.
+If decoding or validation rejects the selected HTTP success reply within the
+limit, `rejected` contains its exact document, even for malformed JSON, but no
+answer rows. Treat the bytes as sensitive. On success, read sources from
+`response.answers.sources()` instead.
+
+Jev never returns non-success HTTP bodies as decision sources. For all call
+paths, these errors omit the original body, headers and request ID. They keep
+the status, failure classification and in-memory retry hint.
+
 ## Examples and verification
 
 Run the interactive console from the repository root with `JEV_TOKEN` already

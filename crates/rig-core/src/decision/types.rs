@@ -10,8 +10,10 @@ use serde_json::value::RawValue;
 
 use crate::completion::Usage;
 use crate::completion::message::ImageDetail;
+use crate::driver::{Exchange, Model, Transport};
 use crate::error::ProviderError;
-use crate::wire::{Call, Fold, Free, Operation, Reply};
+use crate::wasm_compat::WasmCompatSend;
+use crate::wire::{Call, Fold, Free, Mode, Operation, Reply, Wire};
 
 /// A batch of independent questions evaluated against one shared input.
 pub struct Decide;
@@ -21,6 +23,14 @@ pub struct DecideFold {
     source_limit: usize,
     document: Option<Bytes>,
     questions: Vec<Question>,
+}
+
+impl DecideFold {
+    fn retain(&mut self, frame: Vec<u8>) {
+        if self.source_limit != 0 && frame.len() <= self.source_limit {
+            self.document = Some(Bytes::from(frame.into_boxed_slice()));
+        }
+    }
 }
 
 impl Fold<Decide> for DecideFold {
@@ -39,6 +49,68 @@ impl Fold<Decide> for DecideFold {
             .and_then(|doc| DecisionSources::http(doc, &response.answers));
         response.checked(Some(&self.questions), sources)
     }
+}
+
+impl<W: Wire<Op = Decide>, T: Transport<W>> Model<W, T> {
+    /// Run [`Self::call`] and separately return the selected rejected document.
+    /// Set [`DecisionRequest::source_limit`] to opt in. Only complete frames from
+    /// participating decoders qualify, including malformed JSON. Transport errors
+    /// and lost attempts contribute no document. Rejected sources have no rows.
+    /// On success read [`CheckedAnswers::sources`] instead.
+    pub fn inspect(
+        &self,
+        request: DecisionRequest,
+    ) -> impl Future<
+        Output = (
+            Result<DecisionResponse, ProviderError>,
+            Option<DecisionSources>,
+        ),
+    > + WasmCompatSend
+    + 'static {
+        let model = self.clone();
+        async move {
+            let reply = model.open_with(request, Exchange::new(Mode::Unary), |fold| {
+                let document = fold.document.clone();
+                move |selected: &mut DecideFold| selected.document = document
+            });
+            let result = match reply {
+                Ok(stream) => {
+                    stream
+                        .finish_with(|state, _| state.fold.document.take())
+                        .await
+                }
+                Err(error) => Err((error, None)),
+            };
+            match result {
+                Ok(response) => (Ok(response), None),
+                Err((error, document)) => (Err(error), document.map(DecisionSources::rejected)),
+            }
+        }
+    }
+}
+
+/// Inspect one offline unary reply with the same source budget and validation
+/// as [`Model::inspect`]. Frames after the end are not read. The second value
+/// contains only a rejected document, never validated answers.
+pub fn inspect_reply<W: Wire<Op = Decide>>(
+    wire: &W,
+    request: &DecisionRequest,
+    frames: impl IntoIterator<Item = W::Frame>,
+) -> (
+    Result<DecisionResponse, ProviderError>,
+    Option<DecisionSources>,
+) {
+    let mut document = None;
+    let result =
+        crate::driver::decode_reply_with(wire, request, Mode::Unary, frames, Value::Null, |fold| {
+            document = fold.document.clone()
+        });
+    let rejected = if result.is_err() {
+        document.map(DecisionSources::rejected)
+    } else {
+        None
+    };
+    (result, rejected)
 }
 
 impl Operation for Decide {
@@ -538,15 +610,29 @@ impl Answer {
     }
 }
 
-/// Original answer tokens in question order (wire order for unsolicited Live).
-/// Retained bytes are sensitive. Live never retains the surrounding frame.
+/// A bounded original document or answer tokens in question order (wire order for unsolicited Live).
+/// Rejected documents have no answer rows. Retained bytes are sensitive.
+/// Live never retains the surrounding frame.
 #[derive(Clone)]
 pub struct DecisionSources {
     document: Option<Bytes>,
     rows: Vec<Bytes>,
 }
 
+impl fmt::Debug for DecisionSources {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecisionSources").finish_non_exhaustive()
+    }
+}
+
 impl DecisionSources {
+    fn rejected(document: Bytes) -> Self {
+        Self {
+            document: Some(document),
+            rows: Vec::new(),
+        }
+    }
+
     /// Exact HTTP reply frame, including whitespace. Absent for Live.
     pub fn document(&self) -> Option<&[u8]> {
         self.document.as_deref()
@@ -615,6 +701,19 @@ impl DecisionSources {
 }
 
 impl crate::wire::Out<'_, Decide> {
+    /// Decode one complete document, retaining its bytes even on failure when
+    /// [`DecisionRequest::source_limit`] permits. Follow [`Self::end_json`]'s
+    /// ordering rules and return errors that do not expose the input.
+    pub fn decode_json(
+        self,
+        frame: Vec<u8>,
+        decode: impl FnOnce(&[u8]) -> Result<DecisionResponse<Vec<Answer>>, ProviderError>,
+    ) -> Result<crate::wire::Flow, ProviderError> {
+        let response = decode(&frame);
+        self.state.fold.retain(frame);
+        Ok(self.end(response?))
+    }
+
     /// End a decoded reply with its original JSON frame. The decoder must
     /// reject repeated answer IDs and emit array answers in wire order, or
     /// keyed answers named by their original object keys.
@@ -623,9 +722,7 @@ impl crate::wire::Out<'_, Decide> {
         frame: Vec<u8>,
         response: DecisionResponse<Vec<Answer>>,
     ) -> crate::wire::Flow {
-        if frame.len() <= self.state.fold.source_limit {
-            self.state.fold.document = Some(Bytes::from(frame.into_boxed_slice()));
-        }
+        self.state.fold.retain(frame);
         self.end(response)
     }
 }

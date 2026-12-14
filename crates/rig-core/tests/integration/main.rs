@@ -4,6 +4,7 @@
 
 mod custom_token_store;
 mod decisions_http;
+mod decisions_inspect;
 mod fallback;
 mod layers;
 #[cfg(all(feature = "reqwest", not(target_family = "wasm")))]

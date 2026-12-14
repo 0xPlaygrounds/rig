@@ -291,31 +291,40 @@ impl<Op: Operation> Streamed<Op> {
     /// `None` means no such delay was recorded, not necessarily that retries
     /// were exhausted. Relays do not carry this information.
     pub async fn finish_with_omitted_retry_delay(
-        mut self,
+        self,
     ) -> Result<Op::Response, (ProviderError, Option<Duration>)> {
-        while self.next().await.is_some() {}
-        let delay = self.reading.omitted_retry_delay();
-        self.finish_drained_routed()
-            .map_err(|(error, _)| (error, delay))
+        self.finish_with(|_, delay| delay).await
     }
 
     /// [`Self::finish`], with a failure paired with the request path of the
     /// reply that failed.
-    pub(crate) async fn finish_routed(mut self) -> Result<Op::Response, (ProviderError, String)> {
-        while self.next().await.is_some() {}
-        self.finish_drained_routed()
+    pub(crate) async fn finish_routed(self) -> Result<Op::Response, (ProviderError, String)> {
+        self.finish_with(|state, _| std::mem::take(&mut state.route))
+            .await
     }
 
-    fn finish_drained_routed(self) -> Result<Op::Response, (ProviderError, String)> {
+    pub(crate) async fn finish_with<T>(
+        mut self,
+        metadata: impl FnOnce(&mut State<Op>, Option<Duration>) -> T,
+    ) -> Result<Op::Response, (ProviderError, T)> {
+        while self.next().await.is_some() {}
+        self.finish_drained(metadata)
+    }
+
+    fn finish_drained<T>(
+        self,
+        metadata: impl FnOnce(&mut State<Op>, Option<Duration>) -> T,
+    ) -> Result<Op::Response, (ProviderError, T)> {
+        let delay = self.reading.omitted_retry_delay();
         let mut state = self.reading.into_state();
-        let path = std::mem::take(&mut state.route);
+        let data = metadata(&mut state, delay);
         let ended = match self.progress {
             Progress::Failed(error) => Err(error),
             Progress::AwaitingOrigin | Progress::Running | Progress::Draining(_) => {
                 state.conclude(&self.provider)
             }
         };
-        ended.map_err(|error| (error, path))
+        ended.map_err(|error| (error, data))
     }
 }
 
@@ -505,7 +514,10 @@ impl Stream for RelayStream {
                 let Some(stream) = this.stream.take() else {
                     return Poll::Ready(None);
                 };
-                match stream.finish_drained_routed().map_err(|(error, _)| error) {
+                match stream
+                    .finish_drained(|_, _| ())
+                    .map_err(|(error, ())| error)
+                {
                     Ok(response) => Poll::Ready(Some(Ok(Relayed::Done(Arc::new(response))))),
                     Err(ProviderError::Truncated) => Poll::Ready(None),
                     Err(error) => Poll::Ready(Some(Err(ErrorReport::from(&error)))),

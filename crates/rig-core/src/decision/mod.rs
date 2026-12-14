@@ -15,6 +15,8 @@
 //! by [`DynamicQuery`]. Typed leaf projections omit them. Set
 //! [`DecisionRequest::source_limit`] or use [`crate::Model::evaluate_with_sources`]
 //! to retain sensitive original JSON independently of the projection.
+//! [`crate::Model::inspect`] and [`inspect_reply`] also return bounded source
+//! documents on decoding and validation failures.
 //!
 //! Without a matching delegation, Live preserves wire order and choice types.
 //! Scores must still be finite and probabilities and confidence in `0..=1`.
@@ -51,7 +53,7 @@ pub(crate) use types::validate_questions;
 pub use types::{
     Answer, AnswerExtra, CheckedAnswers, ChoiceOption, ChoiceValue, Decide, DecisionInput,
     DecisionMessage, DecisionPart, DecisionRequest, DecisionResponse, DecisionSources, Question,
-    ScoreLevel, validate_answer, validate_question,
+    ScoreLevel, inspect_reply, validate_answer, validate_question,
 };
 
 #[cfg(test)]
