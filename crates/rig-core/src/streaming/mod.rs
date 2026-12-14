@@ -29,7 +29,6 @@ use crate::driver::{Reply, record_request_id};
 use crate::error::{ErrorReport, ProviderError};
 pub use crate::json_utils::parse_partial_arguments;
 use crate::operation::{Completion, ReplyFold};
-use crate::providers::internal::{LogTarget, trace_json};
 use crate::session::{LinkSession, Turn};
 use crate::wasm_compat::{WasmBoxedStream, WasmCompatSend};
 use crate::wire::document::Reassemble;
@@ -237,10 +236,6 @@ impl<Op: Operation> Streamed<Op> {
                 record_request_id(&self.span, state.request_id.as_deref());
             }
             self.ended = !matches!(turn, Ok(ControlFlow::Continue(())));
-            let whole = state.raw.as_ref().or(state.document.as_ref());
-            if let (Ok(ControlFlow::Break(())), Some(document)) = (&turn, whole) {
-                trace_json(LogTarget::Completions, "reply", document);
-            }
             // The error is the reply's last item.
             items.extend(turn.err().map(Err));
         }

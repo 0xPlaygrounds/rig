@@ -192,18 +192,12 @@ impl Wire for GenerateContent {
                 }
             },
         )?;
-        use crate::providers::internal::LogTarget;
         // `alt=sse` is what makes the streamed reply an event stream rather
         // than a JSON array of the same chunks.
-        let (verb, framing, target) = match mode {
-            Mode::Unary => ("generateContent", Framing::Whole, LogTarget::Completions),
-            Mode::Streaming => (
-                "streamGenerateContent?alt=sse",
-                Framing::Sse,
-                LogTarget::Streaming,
-            ),
+        let (verb, framing) = match mode {
+            Mode::Unary => ("generateContent", Framing::Whole),
+            Mode::Streaming => ("streamGenerateContent?alt=sse", Framing::Sse),
         };
-        crate::providers::internal::trace_json(target, "Gemini completion request", &body);
         let request = self
             .provider
             .post_json(&format!("/v1beta/models/{model}:{verb}"), body.into_body())?;

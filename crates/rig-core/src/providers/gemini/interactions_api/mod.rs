@@ -167,28 +167,15 @@ impl crate::wire::Wire for Interactions {
         request: CompletionRequest,
         mode: Mode,
     ) -> Result<crate::wire::Encoded, EncodeError> {
-        use crate::providers::internal::LogTarget;
         // `stream` is part of the request body on this wire, so the mode is
         // in the bytes as well as in the path.
         let streaming = matches!(mode, Mode::Streaming);
         let body = create_request_body(self, &request, Some(streaming))?;
-        let (path, framing, target) = match streaming {
-            true => (
-                "/v1beta/interactions?alt=sse",
-                crate::wire::Framing::Sse,
-                LogTarget::Streaming,
-            ),
-            false => (
-                "/v1beta/interactions",
-                crate::wire::Framing::Whole,
-                LogTarget::Completions,
-            ),
+        let (path, framing) = if streaming {
+            ("/v1beta/interactions?alt=sse", crate::wire::Framing::Sse)
+        } else {
+            ("/v1beta/interactions", crate::wire::Framing::Whole)
         };
-        crate::providers::internal::trace_json(
-            target,
-            "Gemini interactions completion request",
-            &body,
-        );
         let request = self.provider.post_json(path, body.into_body())?;
         // Gemini supplies no transport request-id response header.
         Ok(crate::wire::Encoded::new(request, framing))

@@ -551,11 +551,6 @@ impl ResponsesTurns {
             self.wire
                 .responses_request(&completion_request, super::Delivery::WebSocket)?,
         );
-        crate::providers::internal::trace_json(
-            crate::providers::internal::LogTarget::Completions,
-            "OpenAI websocket request",
-            &payload,
-        );
         let payload = serde_json::to_string(&payload)?;
         let span = call.span;
         Ok(ResponsesCreate {

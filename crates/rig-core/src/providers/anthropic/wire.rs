@@ -697,11 +697,6 @@ impl Messages {
         .into_iter()
         .flatten()
         .collect();
-        crate::providers::internal::trace_json(
-            crate::providers::internal::LogTarget::Completions,
-            "Anthropic completion request",
-            &body,
-        );
         let request = envelope(Prepared {
             model,
             body,

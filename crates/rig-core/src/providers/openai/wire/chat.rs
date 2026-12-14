@@ -830,11 +830,6 @@ impl Wire for Chat {
             body,
             crate::providers::openai::options::Endpoint::ChatCompletions,
         )?;
-        crate::providers::internal::trace_json(
-            crate::providers::internal::LogTarget::Completions,
-            "OpenAI Chat Completions request",
-            &body,
-        );
         let request = builder.body(body.into_body())?;
         let framing = match mode {
             Mode::Streaming => Framing::Sse,
