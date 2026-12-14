@@ -762,7 +762,12 @@ impl AttemptSpanGuard {
     ) {
         self.telemetry.finish(
             now.saturating_sub(self.started_at),
-            status.or_else(|| outcome.err()?.provider_response_status().map(|s| s.as_u16())),
+            status.or_else(|| {
+                outcome
+                    .err()?
+                    .provider_response_status()
+                    .map(|s| s.as_u16())
+            }),
             response,
             outcome.unwrap_or_else(|error| error.failure_class().as_str()),
         );

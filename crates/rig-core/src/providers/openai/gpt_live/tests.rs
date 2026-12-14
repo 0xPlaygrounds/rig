@@ -1975,9 +1975,12 @@ fn assert_decision_accepted(bench: &mut Bench<GptLive>, id: &str, event: &str) {
         "type":"decision.completed", "delegation_id":id, "event_id":event, "answers":[]
     })]);
     let events = bench.told();
-    assert!(matches!(events.as_slice(), [LiveEvent::Native(
+    assert!(
+        matches!(events.as_slice(), [LiveEvent::Native(
         GptLiveEvent::Decided { delegation: Some(name), .. }
-    )] if name == id), "{id}, {event}: {events:?}");
+    )] if name == id),
+        "{id}, {event}: {events:?}"
+    );
 }
 
 #[test]
