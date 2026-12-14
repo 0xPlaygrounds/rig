@@ -14,6 +14,8 @@
 //! wire to a [`driver::Transport`]; a [`DynModel`] is a model erased to
 //! its operation, for consumers that store one. Companion crates supply
 //! transports, agent runtimes, and external storage integrations.
+//! [`tool::Review`] checks local decisions against cancellation and a deadline
+//! on the caller's [`session::Clock`].
 //!
 //! `rig-core` does not force serde_json's `preserve_order` or `float_roundtrip`.
 //! Without them, schema properties and JSON text in prompts, embeddings and

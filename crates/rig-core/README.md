@@ -15,6 +15,7 @@ More information about this crate can be found in the [crate documentation](http
 
 ## Features
 - Portable contracts for agent runtimes, including completions, messages, conversations, and tools
+- `tool::Review`: accept one local decision before a deadline on the session clock. Cancellation and expiry are checked when someone answers, even if the waiter has not run.
 - `conversation`: one conversation type with stable message ids, authors, asides, branches and a change log a store replays; `rig-memory` saves it
 - Provider facts a host acts on: calls a provider cut off, prefill support, foreign reasoning
 - `Model::check`: a dry run that lists the options a model would drop

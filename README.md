@@ -111,7 +111,7 @@ model line becomes
 and the tool stay as they are.
 
 - A dozen vector stores behind one interface.
-- Agents with tools, streaming and typed hooks.
+- Agents with tools, streaming and typed hooks. `rig::tool::Review` lets a supervisor answer once before a deadline, even when the agent is paused.
 - Completion, embedding, transcription, audio and image models.
 - OpenTelemetry GenAI conventions.
 - `rig-core` and `rig-agent` build for browser WASM.
