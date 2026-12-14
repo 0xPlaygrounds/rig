@@ -12,7 +12,7 @@ use super::types::{
     SessionSnapshot, TransportEvent,
 };
 use crate::completion::Reasoning;
-use crate::decision::{DecisionResponse, validate_question};
+use crate::decision::{DecisionResponse, Question, validate_question};
 use crate::json_utils::remove_preserving_order;
 use crate::live::{
     AudioFormat, AudioRoute, ContextFill, HistoryItem, LiveError, LiveSetup, LiveUsage, LiveWire,
@@ -630,11 +630,10 @@ pub(super) struct GptLiveId<'a> {
 }
 
 #[derive(Serialize)]
-pub(super) struct TextItemCreate<'a> {
-    #[serde(rename = "type")]
-    pub(super) kind: &'static str,
+#[serde(tag = "type", rename = "response.item.create")]
+pub(super) struct ItemCreate<'a, T> {
     pub(super) client_event_id: &'a str,
-    pub(super) item: TextItem<'a>,
+    pub(super) item: T,
 }
 
 #[derive(Serialize)]
@@ -653,21 +652,13 @@ pub(super) struct TextPart<'a> {
 }
 
 #[derive(Serialize)]
-pub(super) struct CommentaryAppend<'a> {
-    #[serde(rename = "type")]
-    pub(super) kind: &'static str,
-    pub(super) client_event_id: &'a str,
-    pub(super) delegation_id: Option<&'a str>,
-    pub(super) content: &'a str,
-}
-
-#[derive(Serialize)]
 pub(super) struct ContextAppend<'a> {
     #[serde(rename = "type")]
     pub(super) kind: &'static str,
     pub(super) client_event_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) delegation_id: Option<&'a str>,
+    // An unaddressed commentary sends null. Other channels omit the field.
+    pub(super) delegation_id: Option<Option<&'a str>>,
     pub(super) content: &'a str,
 }
 
@@ -680,27 +671,11 @@ pub(super) struct DecisionItemDelete<'a> {
 }
 
 #[derive(Serialize)]
-pub(super) struct FunctionCallOutputCreate<'a> {
-    #[serde(rename = "type")]
-    pub(super) kind: &'static str,
-    pub(super) client_event_id: &'a str,
-    pub(super) item: FunctionCallOutputItem<'a>,
-}
-
-#[derive(Serialize)]
 pub(super) struct FunctionCallOutputItem<'a> {
     #[serde(rename = "type")]
     pub(super) kind: &'static str,
     pub(super) call_id: &'a str,
     pub(super) output: &'a str,
-}
-
-#[derive(Serialize)]
-pub(super) struct RawItemCreate<'a> {
-    #[serde(rename = "type")]
-    pub(super) kind: &'static str,
-    pub(super) client_event_id: &'a str,
-    pub(super) item: &'a Value,
 }
 
 /// Decode a `transport.*` event from a [`GptLiveFrame`].
@@ -829,7 +804,7 @@ const TYPED_PATCH_DELEGATION_KEYS: &[&str] = &[
     "text",
 ];
 
-fn json_value_kind(value: &Value) -> &'static str {
+pub(super) fn json_value_kind(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
         Value::Bool(_) => "bool",
@@ -1130,16 +1105,24 @@ pub(super) fn decode_usage_event(
     Some((usage.unwrap_or_default(), context))
 }
 
+/// A trigger describes why a decision ran, not which evaluation finished.
+#[derive(Default)]
+pub(super) struct DecisionId {
+    pub(super) delegation: Option<String>,
+    pub(super) event: Option<String>,
+}
+
 /// Decoded outcome of a `decision.event` or `decision.completed` frame.
 pub(super) enum DecodedDecision {
     Completed {
-        delegation: Option<String>,
+        id: DecisionId,
         trigger: Option<String>,
         source: Option<DecisionSource>,
         decision: DecisionResponse,
     },
     Failed {
-        delegation: Option<String>,
+        id: DecisionId,
+        // Only local decode failures lack a provider code.
         code: Option<String>,
         message: String,
         param: Option<String>,
@@ -1195,7 +1178,7 @@ fn classify_decision_source(kind: &str, event: String) -> Option<DecisionSource>
 }
 
 fn decode_decision_failure(
-    delegation: Option<String>,
+    id: DecisionId,
     obj: &Map<String, Value>,
 ) -> DecodedDecision {
     let err_obj = obj.get("error").and_then(Value::as_object);
@@ -1211,32 +1194,41 @@ fn decode_decision_failure(
         .and_then(|e| non_empty_str(e, "param"))
         .or_else(|| non_empty_str(obj, "param"));
     DecodedDecision::Failed {
-        delegation,
+        id,
         code,
         message,
         param,
     }
 }
 
-fn decode_terminal_decision(
-    delegation: Option<String>,
-    trigger: Option<String>,
-    source: Option<DecisionSource>,
-    value: Value,
-) -> DecodedDecision {
-    match decode_response(value) {
-        Ok(decision) => DecodedDecision::Completed {
-            delegation,
+impl DecodedDecision {
+    fn decode_error(id: DecisionId, error: impl ToString) -> Self {
+        Self::Failed {
+            id,
+            code: None,
+            message: error.to_string(),
+            param: None,
+        }
+    }
+
+    pub(super) fn checked<'a>(self, questions: impl FnOnce(&str) -> Option<&'a [Question]>) -> Self {
+        let Self::Completed {
+            id,
             trigger,
             source,
             decision,
-        },
-        Err(err) => DecodedDecision::Failed {
-            delegation,
-            code: Some("decode_error".to_owned()),
-            message: err.to_string(),
-            param: None,
-        },
+        } = self else {
+            return self;
+        };
+        match decision.checked(id.delegation.as_deref().and_then(questions)) {
+            Ok(decision) => Self::Completed {
+                id,
+                trigger,
+                source,
+                decision,
+            },
+            Err(err) => Self::decode_error(id, err),
+        }
     }
 }
 
@@ -1248,18 +1240,16 @@ fn decode_terminal_decision(
 /// explicit non-terminal sub-events (such as `decision.created`) are ignored.
 pub(super) fn decode_decision_frame(kind: &str, frame: &str) -> DecodedDecision {
     let Ok(Value::Object(mut outer)) = serde_json::from_str::<Value>(frame) else {
-        return DecodedDecision::Failed {
-            delegation: None,
-            code: Some("decode_error".to_owned()),
-            message: "invalid decision frame JSON".to_owned(),
-            param: None,
-        };
+        return DecodedDecision::decode_error(DecisionId::default(), "invalid decision frame JSON");
     };
 
     let inner_ref = outer.get("event").and_then(Value::as_object);
 
-    let delegation = non_empty_str(&outer, "delegation_id")
-        .or_else(|| inner_ref.and_then(|m| non_empty_str(m, "delegation_id")));
+    let field = |key| non_empty_str(&outer, key).or_else(|| non_empty_str(inner_ref?, key));
+    let id = DecisionId {
+        delegation: field("delegation_id"),
+        event: field("event_id"),
+    };
     let trigger = non_empty_str(&outer, "trigger_id")
         .or_else(|| non_empty_str(&outer, "trigger"))
         .or_else(|| inner_ref.and_then(|m| non_empty_str(m, "trigger_id")))
@@ -1267,7 +1257,7 @@ pub(super) fn decode_decision_frame(kind: &str, frame: &str) -> DecodedDecision 
     let source = decode_decision_source(&outer, inner_ref);
 
     if kind == "decision.failed" {
-        return decode_decision_failure(delegation, &outer);
+        return decode_decision_failure(id, &outer);
     }
 
     let (mut body, completed) = if inner_ref.is_some()
@@ -1277,7 +1267,7 @@ pub(super) fn decode_decision_frame(kind: &str, frame: &str) -> DecodedDecision 
             return DecodedDecision::Ignore;
         };
         match kind {
-            "decision.failed" | "error" => return decode_decision_failure(delegation, &inner),
+            "decision.failed" | "error" => return decode_decision_failure(id, &inner),
             "decision.completed" => (inner, true),
             "" => (inner, false),
             // Explicitly typed non-terminal sub-events (e.g. `decision.created`,
@@ -1298,7 +1288,15 @@ pub(super) fn decode_decision_frame(kind: &str, frame: &str) -> DecodedDecision 
         }
         None => return DecodedDecision::Ignore,
     };
-    decode_terminal_decision(delegation, trigger, source, value)
+    match decode_response(value) {
+        Ok(decision) => DecodedDecision::Completed {
+            id,
+            trigger,
+            source,
+            decision,
+        },
+        Err(err) => DecodedDecision::decode_error(id, err),
+    }
 }
 
 fn strip_decision_envelope(obj: &mut Map<String, Value>) {

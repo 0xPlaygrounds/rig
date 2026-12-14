@@ -50,10 +50,11 @@ use std::marker::PhantomData;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
+use indexmap::IndexMap;
 use serde_json::{Value, json};
 
 use super::OpenAIConfig;
-use super::realtime::parse_provider_error;
+use super::realtime::{ParsedProviderError, parse_provider_error};
 use crate::error::{EncodeError, LinkError, ProviderError};
 use crate::http_client::{NoBody, Request};
 #[cfg(test)]
@@ -84,17 +85,27 @@ const DEFAULT_FORMAT: AudioFormat = AudioFormat::PCM_24K;
 /// Maximum number of in-flight native Decisions delegations tracked at once.
 const MAX_PENDING_DECISIONS: usize = 256;
 
+fn nonempty(value: Option<&str>) -> Option<String> {
+    value.filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+fn remember<T>(recent: &mut VecDeque<T>, entry: T) {
+    if recent.len() == MAX_PENDING_DECISIONS {
+        recent.pop_front();
+    }
+    recent.push_back(entry);
+}
+
 /// Kind of in-flight receipted command, stored inside the bounded [`Receipts`]
 /// table so eviction, timeout, refusal, and ack-kind matching stay unified.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum PendingKind {
     Text,
-    Context,
+    Context(ContextChannel),
     AddDecisionItem,
     RemoveDecisionItem(String),
     Mute(bool),
     Update,
-    Describe,
     BackendItem,
     RunBackend,
 }
@@ -190,15 +201,16 @@ impl OpenAIConfig {
 #[derive(Clone, Debug, Default)]
 struct BackendDelegation {
     id: String,
-    response_ids: Vec<String>,
-    tool_round_responses: Vec<String>,
+    /// Whether each response issued tools, in binding order for retirement.
+    response_ids: IndexMap<String, bool>,
     waiting_calls: Vec<String>,
-    settled_calls: Vec<String>,
+    settled_calls: VecDeque<String>,
 }
 
 impl BackendDelegation {
-    fn bind_response(&mut self, id: &str) -> Result<(), ProviderError> {
-        if self.response_ids.iter().any(|known| known == id) {
+    fn bind_response(&mut self, id: &str, tool_round: bool) -> Result<(), ProviderError> {
+        if let Some(issued_tools) = self.response_ids.get_mut(id) {
+            *issued_tools |= tool_round;
             return Ok(());
         }
         if self.response_ids.len() >= MAX_PENDING_DECISIONS {
@@ -206,7 +218,7 @@ impl BackendDelegation {
                 "too many backend responses for one delegation".into(),
             ));
         }
-        self.response_ids.push(id.to_owned());
+        self.response_ids.insert(id.to_owned(), tool_round);
         Ok(())
     }
 }
@@ -223,6 +235,19 @@ enum BackendTarget {
 }
 
 /// The GPT Live machine.
+///
+/// A receipt needs the command's canonical wire id and a matching acknowledgment.
+/// Text accepts `response.item.created` or `session.thinking.appended`. Backend
+/// items accept only the former. Context requires its own channel. Describe and
+/// Update both send `session.update`. Decision items accept both `decision.item`
+/// and `session.decision_item` prefixes. A mismatch leaves the receipt pending.
+///
+/// The first native decision terminal wins for the last 256 identifiable
+/// outcomes, including evictions. A matching delegation or event id is a replay.
+/// Trigger and transcript metadata alone do not identify an evaluation.
+/// Provider failures follow the session's error policy even on native frames.
+/// Local decision decode failures are survivable and never use diagnostic text
+/// to select a delegation.
 pub struct GptLive<W = LiveSocket> {
     setup: Option<LiveSetup>,
     config: GptConfig,
@@ -237,6 +262,7 @@ pub struct GptLive<W = LiveSocket> {
     ids: CommandIds,
     receipts: Receipts<PendingKind>,
     pending_decisions: VecDeque<String>,
+    settled_decisions: VecDeque<DecisionId>,
     pending_backend_delegations: VecDeque<BackendDelegation>,
     retired_responses: VecDeque<String>,
     /// Responses a receipted `RunBackend` began outside every delegation.
@@ -473,6 +499,7 @@ impl<W: LiveWire> GptLive<W> {
             ids: CommandIds::new(prefix),
             receipts: Receipts::default(),
             pending_decisions: VecDeque::new(),
+            settled_decisions: VecDeque::new(),
             pending_backend_delegations: VecDeque::new(),
             standalone_responses: VecDeque::new(),
             retired_responses: VecDeque::new(),
@@ -587,7 +614,8 @@ impl<W: LiveWire> GptLive<W> {
         self
     }
 
-    /// Override the [`ErrorPolicy`] classifying provider error events.
+    /// Override the [`ErrorPolicy`] for both `error` and `decision.failed`.
+    /// Native failures without a provider code use `decision_failed`.
     #[must_use]
     pub fn with_error_policy(mut self, policy: ErrorPolicy) -> Self {
         self.options.error_policy = policy;
@@ -595,7 +623,8 @@ impl<W: LiveWire> GptLive<W> {
     }
 
     /// Set the deadline for command receipts before emitting
-    /// [`LiveError::ReceiptTimedOut`]. `None` disables receipt timeouts.
+    /// [`LiveError::ReceiptTimedOut`]. `None` uses the best-effort rolling
+    /// window described by [`LiveOptions::receipt_deadline`].
     #[must_use]
     pub fn with_receipt_deadline(mut self, deadline: Option<Duration>) -> Self {
         self.options.receipt_deadline = deadline;
@@ -636,13 +665,12 @@ mod wire;
 
 use crate::providers::openai::wire::backend::{BackendTerminal, decode_backend_response_event};
 use wire::{
-    CommentaryAppend, ContextAppend, DecisionItemDelete, DecodedDecision, FunctionCallOutputCreate,
-    FunctionCallOutputItem, GptConfig, GptLiveFrame, GptLiveSession, MAX_APPEND_TOKENS,
-    MAX_HISTORY_ITEMS, MAX_INSTRUCTION_TOKENS, RawItemCreate, SimpleCommand, TextItem,
-    TextItemCreate, TextPart, context_channel_event, decode_decision_frame,
-    decode_session_snapshot, decode_transport_event, decode_usage_event, encode_decision_item,
-    encode_session_patch, is_size_refusal, parse_size_limit, start_with_history, startup_session,
-    validate_setup, validate_setup_for_wire,
+    ContextAppend, DecisionId, DecisionItemDelete, DecodedDecision, FunctionCallOutputItem, GptConfig,
+    GptLiveFrame, GptLiveSession, ItemCreate, MAX_APPEND_TOKENS, MAX_HISTORY_ITEMS,
+    MAX_INSTRUCTION_TOKENS, SimpleCommand, TextItem, TextPart, context_channel_event,
+    decode_decision_frame, decode_session_snapshot, decode_transport_event, decode_usage_event,
+    encode_decision_item, encode_session_patch, is_size_refusal, parse_size_limit,
+    start_with_history, startup_session, validate_setup, validate_setup_for_wire,
 };
 
 impl<W: LiveWire> LiveMachine for GptLive<W> {
@@ -805,13 +833,11 @@ impl<W: LiveWire> GptLive<W> {
             }
             Input::Command(command) => return self.ask(now, command, out),
             Input::Closed(close) => {
-                self.flush_utterance_on_close(out)?;
                 let close_err = LiveError::from_close(close.as_ref());
                 self.fail_all_pending_delegations(&close_err, out)?;
                 return closed(close, out);
             }
             Input::Failed(error) => {
-                self.flush_utterance_on_close(out)?;
                 let fail_err = LiveError::Closed {
                     code: 1006,
                     reason: "link failed".to_owned(),
@@ -820,12 +846,7 @@ impl<W: LiveWire> GptLive<W> {
                 return Err(error);
             }
             Input::Tick => {
-                for command in self.receipts.drain_expired(now) {
-                    out.emit(LiveEvent::Refused {
-                        command,
-                        error: LiveError::ReceiptTimedOut,
-                    })?;
-                }
+                self.receipts.expire(now, out)?;
                 if self.ready
                     && self.closing.is_none()
                     && W::AUDIO == AudioRoute::Events
@@ -844,7 +865,6 @@ impl<W: LiveWire> GptLive<W> {
                     out.emit(LiveEvent::PersonSaid { text, why })?;
                 }
                 if self.closing.is_some_and(|due| now >= due) {
-                    self.flush_utterance_on_close(out)?;
                     let timeout_err = LiveError::Closed {
                         code: 1006,
                         reason: "close timed out".to_owned(),
@@ -968,108 +988,81 @@ impl<W: LiveWire> GptLive<W> {
                     return Ok(ControlFlow::Continue(()));
                 }
                 let target = DelegationTarget::from_wire(delegation.target.as_str());
-                let response = delegation
-                    .response_id
-                    .as_option()
-                    .or_else(|| event.response_id.as_option())
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_owned);
-                match target {
+                let response = nonempty(delegation.response_id.as_option().or(event.response_id.as_option()));
+                let mut client_reply = None;
+                let evicted = match target {
                     DelegationTarget::Client => {
-                        // A delegation named again is no new one, and begins no reply.
                         if self.settled_backend_call(call)
-                            || (self.replies.made(call) && !self.replies.awaits_backend(call))
+                            || ((self.replies.made(call) || self.decided(call))
+                                && !self.replies.awaits_backend(call))
                         {
                             return Ok(ControlFlow::Continue(()));
                         }
-                        // A reply that was cut delegates nothing: the next one does.
-                        let reply = self.speaking(true, out)?;
-                        out.emit(LiveEvent::Native(GptLiveEvent::Delegated {
-                            delegation: call.to_owned(),
-                            target,
-                            reply: Some(reply),
-                            response,
-                        }))?;
-                        if let Some(called) = self.replies.call(reply, (call, ""), String::new())? {
-                            out.emit(called)?;
-                        }
+                        client_reply = Some(self.speaking(true, out)?);
+                        None
                     }
                     DelegationTarget::Decisions => {
-                        if self.pending_decisions.iter().any(|id| id == call) {
+                        if self.pending_decisions.iter().any(|id| id == call) || self.decided(call) {
                             return Ok(ControlFlow::Continue(()));
                         }
-                        if self.pending_decisions.len() >= MAX_PENDING_DECISIONS
-                            && let Some(evicted) = self.pending_decisions.pop_front()
-                        {
-                            out.emit(LiveEvent::Native(GptLiveEvent::DecisionFailed {
-                                delegation: Some(evicted),
-                                error: LiveError::TooManyPendingCommands {
-                                    limit: MAX_PENDING_DECISIONS,
-                                },
-                            }))?;
-                        }
-                        self.pending_decisions.push_back(call.to_owned());
-                        out.emit(LiveEvent::Native(GptLiveEvent::Delegated {
-                            delegation: call.to_owned(),
-                            target,
-                            reply: self.replies.open(),
-                            response,
-                        }))?;
-                    }
-                    DelegationTarget::Responses => {
-                        if !self
-                            .pending_backend_delegations
-                            .iter()
-                            .any(|d| d.id == call)
-                        {
-                            if self.pending_backend_delegations.len() >= MAX_PENDING_DECISIONS
-                                && let Some(evicted) =
-                                    self.retire_backend(0, CallClosed::Evicted, out)?
-                            {
-                                out.emit(LiveEvent::Native(GptLiveEvent::DecisionFailed {
-                                    delegation: Some(evicted),
-                                    error: LiveError::TooManyPendingCommands {
-                                        limit: MAX_PENDING_DECISIONS,
-                                    },
-                                }))?;
-                            }
-                            let mut entry = BackendDelegation {
-                                id: call.to_owned(),
-                                ..BackendDelegation::default()
+                        let evicted = if self.pending_decisions.len() == MAX_PENDING_DECISIONS {
+                            let id = self.pending_decisions.pop_front();
+                            let terminal = DecisionId {
+                                delegation: id.clone(),
+                                event: None,
                             };
-                            if let Some(ref rid) = response {
-                                entry.bind_response(rid)?;
-                            }
-                            self.pending_backend_delegations.push_back(entry);
+                            remember(&mut self.settled_decisions, terminal);
+                            id
+                        } else {
+                            None
+                        };
+                        self.pending_decisions.push_back(call.to_owned());
+                        evicted
+                    }
+                    DelegationTarget::Responses
+                        if !self.pending_backend_delegations.iter().any(|d| d.id == call) =>
+                    {
+                        let full = self.pending_backend_delegations.len() == MAX_PENDING_DECISIONS;
+                        let evicted = if full {
+                            self.retire_backend(0, CallClosed::Evicted, out)?
+                        } else {
+                            None
+                        };
+                        let mut entry = BackendDelegation {
+                            id: call.to_owned(),
+                            ..BackendDelegation::default()
+                        };
+                        if let Some(id) = &response {
+                            entry.bind_response(id, false)?;
                         }
-                        out.emit(LiveEvent::Native(GptLiveEvent::Delegated {
-                            delegation: call.to_owned(),
-                            target,
-                            reply: self.replies.open(),
-                            response,
-                        }))?;
+                        self.pending_backend_delegations.push_back(entry);
+                        evicted
                     }
-                    DelegationTarget::Other(_) => {
-                        out.emit(LiveEvent::Native(GptLiveEvent::Delegated {
-                            delegation: call.to_owned(),
-                            target,
-                            reply: self.replies.open(),
-                            response,
-                        }))?;
-                    }
+                    _ => None,
+                };
+                if let Some(id) = evicted {
+                    out.emit(LiveEvent::Native(GptLiveEvent::DecisionFailed {
+                        delegation: Some(id),
+                        error: LiveError::TooManyPendingCommands {
+                            limit: MAX_PENDING_DECISIONS,
+                        },
+                    }))?;
+                }
+                out.emit(LiveEvent::Native(GptLiveEvent::Delegated {
+                    delegation: call.to_owned(),
+                    target,
+                    reply: self.replies.open(),
+                    response,
+                }))?;
+                if let Some(reply) = client_reply
+                    && let Some(called) = self.replies.call(reply, (call, ""), String::new())?
+                {
+                    out.emit(called)?;
                 }
             }
             "response.event" => {
-                let delegation = event
-                    .delegation_id
-                    .as_option()
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_owned);
-                let top_response = event
-                    .response_id
-                    .as_option()
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_owned);
+                let delegation = nonempty(event.delegation_id.as_option());
+                let top_response = nonempty(event.response_id.as_option());
                 if let Some(raw_event) = event.event
                     && let Some(decoded) =
                         decode_backend_response_event(delegation, top_response, raw_event)
@@ -1086,13 +1079,13 @@ impl<W: LiveWire> GptLive<W> {
                     };
                     if let BackendEvent::Lifecycle { kind, .. } = &decoded.event
                         && kind == "response.created"
-                        && self
-                            .accept(&event, out, |k| matches!(k, PendingKind::RunBackend))?
-                            .is_some()
-                        && decoded.delegation.is_none()
-                        && let Some(id) = &decoded.response
                     {
-                        self.own_run_response(id)?;
+                        self.accept_run(
+                            &event,
+                            decoded.delegation.as_deref(),
+                            decoded.response.as_deref(),
+                            out,
+                        )?;
                     }
                     let response_id = decoded.response.clone();
                     let terminal = decoded.terminal;
@@ -1120,10 +1113,10 @@ impl<W: LiveWire> GptLive<W> {
                         BackendTarget::Delegation(idx) => Some(idx),
                     };
                     if let Some(idx) = target_idx
-                        && let Some(ref rid) = response_id
+                        && let Some(id) = &response_id
                         && let Some(entry) = self.pending_backend_delegations.get_mut(idx)
                     {
-                        entry.bind_response(rid)?;
+                        entry.bind_response(id, backend_call.is_some())?;
                     }
                     if let Some((call, name, arguments)) = backend_call {
                         let reply = self.speaking(true, out)?;
@@ -1140,25 +1133,20 @@ impl<W: LiveWire> GptLive<W> {
                             out.emit(called)?;
                         }
                     }
-                    let finished = match terminal {
-                        BackendTerminal::None => None,
-                        BackendTerminal::Failed => target_idx,
-                        BackendTerminal::Completed => target_idx.filter(|&idx| {
-                            self.pending_backend_delegations
-                                .get(idx)
-                                .is_some_and(|entry| {
-                                    let tool_round = response_id
-                                        .as_ref()
-                                        .is_some_and(|id| entry.tool_round_responses.contains(id));
-                                    entry.waiting_calls.is_empty() && !tool_round
-                                })
-                        }),
-                    };
-                    if let Some(idx) = finished {
-                        self.retire_backend(idx, CallClosed::Withdrawn, out)?;
-                    } else if terminal != BackendTerminal::None
-                        && let Some(id) = response_id
-                    {
+                    if terminal == BackendTerminal::None {
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                    if let Some(idx) = target_idx {
+                        let complete = |owner: &BackendDelegation| {
+                            let tools = response_id.as_ref().and_then(|id| owner.response_ids.get(id));
+                            owner.waiting_calls.is_empty() && tools != Some(&true)
+                        };
+                        if terminal == BackendTerminal::Failed
+                            || self.pending_backend_delegations.get(idx).is_some_and(complete)
+                        {
+                            self.retire_backend(idx, CallClosed::Withdrawn, out)?;
+                        }
+                    } else if let Some(id) = response_id {
                         let owned = self.standalone_responses.iter().position(|r| *r == id);
                         if let Some(pos) = owned {
                             self.standalone_responses.remove(pos);
@@ -1171,7 +1159,7 @@ impl<W: LiveWire> GptLive<W> {
                             && let Some(call) = self.standalone_backend_calls.remove(pos)
                         {
                             self.replies.cancel(&call.id, CallClosed::Withdrawn, out)?;
-                            self.remember_backend_call(call);
+                            remember(&mut self.settled_backend_calls, call);
                         }
                         // A finished standalone response is retired, so its replay
                         // cannot fall back to the sole pending delegation.
@@ -1182,24 +1170,16 @@ impl<W: LiveWire> GptLive<W> {
                             self.retire_response(id);
                         }
                     }
-                    if terminal != BackendTerminal::None {
-                        self.maybe_release_held_reply(out)?;
-                    }
+                    self.maybe_release_held_reply(out)?;
                 }
             }
             "response.created" => {
-                let accepted =
-                    self.accept(&event, out, |k| matches!(k, PendingKind::RunBackend))?;
-                if accepted.is_some() && event.delegation_id.as_option().is_none_or(str::is_empty) {
-                    let nested = event.response.0.as_ref();
-                    if let Some(id) = (event.response_id.as_option())
-                        .filter(|id| !id.is_empty())
-                        .or_else(|| nested.and_then(|response| response.id.as_option()))
-                        .filter(|id| !id.is_empty())
-                    {
-                        self.own_run_response(id)?;
-                    }
-                }
+                let response = event
+                    .response_id
+                    .as_option()
+                    .filter(|id| !id.is_empty())
+                    .or_else(|| event.response.0.as_ref()?.id.as_option());
+                self.accept_run(&event, event.delegation_id.as_option(), response, out)?;
             }
             "transport.ringing"
             | "transport.answered"
@@ -1211,57 +1191,48 @@ impl<W: LiveWire> GptLive<W> {
                 }
             }
             "info" => {
-                let code = event
-                    .code
-                    .as_option()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
+                let code = nonempty(event.code.as_option());
                 let message = event.message.into_owned();
                 out.emit(LiveEvent::Native(GptLiveEvent::Info { code, message }))?;
             }
             "decision.event" | "decision.completed" | "decision.failed" => {
-                match decode_decision_frame(event.kind.as_str(), &frame) {
+                let decoded = decode_decision_frame(event.kind.as_str(), &frame).checked(|id| {
+                    match &self.config.delegation {
+                        Delegation::Decisions { questions, .. }
+                            if self.pending_decisions.iter().any(|pending| pending == id) =>
+                        {
+                            Some(questions.as_slice())
+                        }
+                        _ => None,
+                    }
+                });
+                match decoded {
                     DecodedDecision::Completed {
-                        delegation,
+                        id,
                         trigger,
                         source,
                         decision,
                     } => {
-                        if let Some(ref id) = delegation {
-                            self.remove_pending_decision(id);
-                        }
-                        out.emit(LiveEvent::Native(GptLiveEvent::Decided {
-                            delegation: delegation.clone(),
+                        self.settle_decision(id, out, |delegation| GptLiveEvent::Decided {
+                            delegation,
                             trigger,
                             source,
                             decision,
-                        }))?;
-                        self.finish_decision(delegation.as_deref(), out)?;
+                        })?;
                     }
                     DecodedDecision::Failed {
-                        delegation,
+                        id,
                         code,
                         message,
                         param,
                     } => {
-                        let resolved = match delegation {
-                            Some(id) => {
-                                self.remove_pending_decision(&id);
-                                Some(id)
-                            }
-                            None => self.fail_named_delegation(param.as_deref(), &message),
-                        };
-                        let error = LiveError::Provider {
+                        let error = ParsedProviderError {
                             code,
                             message,
                             param,
-                            class: ErrorClass::Survivable,
+                            ..Default::default()
                         };
-                        out.emit(LiveEvent::Native(GptLiveEvent::DecisionFailed {
-                            delegation: resolved.clone(),
-                            error,
-                        }))?;
-                        self.finish_decision(resolved.as_deref(), out)?;
+                        self.handle_error(&event, Some(id), error, out)?;
                     }
                     DecodedDecision::Ignore => {}
                 }
@@ -1273,65 +1244,42 @@ impl<W: LiveWire> GptLive<W> {
                     out.emit(LiveEvent::Usage { usage, context })?;
                 }
             }
-            "session.muted" => {
-                self.accept(&event, out, |k| matches!(k, PendingKind::Mute(true)))?;
-                out.emit(LiveEvent::Native(GptLiveEvent::Muted(true)))?;
-            }
-            "session.unmuted" => {
-                self.accept(&event, out, |k| matches!(k, PendingKind::Mute(false)))?;
-                out.emit(LiveEvent::Native(GptLiveEvent::Muted(false)))?;
+            "session.muted" | "session.unmuted" => {
+                let muted = event.kind.as_str() == "session.muted";
+                self.accept(&event, out, |k| *k == PendingKind::Mute(muted))?;
+                out.emit(LiveEvent::Native(GptLiveEvent::Muted(muted)))?;
             }
             "session.updated" => {
                 let command = self
-                    .accept(&event, out, |k| {
-                        matches!(k, PendingKind::Update | PendingKind::Describe)
-                    })?
+                    .accept(&event, out, |k| *k == PendingKind::Update)?
                     .map(|(command, _)| command);
                 let snapshot = event.session.and_then(decode_session_snapshot);
                 if command.is_some() || snapshot.is_some() {
-                    out.emit(LiveEvent::Native(GptLiveEvent::Described {
-                        command,
-                        snapshot,
-                    }))?;
+                    out.emit(LiveEvent::Native(GptLiveEvent::Described { command, snapshot }))?;
                 }
             }
-            "decision.item.created" | "session.decision_item.created" => {
+            "decision.item.created"
+            | "session.decision_item.created"
+            | "decision.item.deleted"
+            | "session.decision_item.deleted" => {
+                let created = event.kind.as_str().ends_with(".created");
                 let item = event
                     .item_id
                     .as_option()
                     .or_else(|| event.item.0.as_ref().and_then(|i| i.id.as_option()))
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_owned);
-                if let Some((command, _)) =
-                    self.accept(&event, out, |k| matches!(k, PendingKind::AddDecisionItem))?
-                {
-                    out.emit(LiveEvent::Native(GptLiveEvent::DecisionItemAdded {
-                        command,
-                        item,
-                    }))?;
-                } else if self.options.raw_events {
-                    out.emit(LiveEvent::Raw(RawFrame {
-                        kind: event.kind.into_owned(),
-                        body: frame,
-                    }))?;
-                }
-            }
-            "decision.item.deleted" | "session.decision_item.deleted" => {
-                let wire_item = event
-                    .item_id
-                    .as_option()
-                    .or_else(|| event.item.0.as_ref().and_then(|i| i.id.as_option()))
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_owned);
-                if let Some((command, PendingKind::RemoveDecisionItem(tracked))) =
-                    self.accept(&event, out, |k| {
-                        matches!(k, PendingKind::RemoveDecisionItem(_))
-                    })?
-                {
-                    let item = wire_item.unwrap_or(tracked);
-                    out.emit(LiveEvent::Native(GptLiveEvent::DecisionItemRemoved {
-                        command,
-                        item,
+                    .filter(|id| !id.is_empty());
+                if let Some((command, kind)) = self.accept(&event, out, |kind| match kind {
+                    PendingKind::AddDecisionItem => created,
+                    PendingKind::RemoveDecisionItem(_) => !created,
+                    _ => false,
+                })? {
+                    let item = item.map(str::to_owned);
+                    out.emit(LiveEvent::Native(match kind {
+                        PendingKind::RemoveDecisionItem(tracked) => GptLiveEvent::DecisionItemRemoved {
+                            command,
+                            item: item.unwrap_or(tracked),
+                        },
+                        _ => GptLiveEvent::DecisionItemAdded { command, item },
                     }))?;
                 } else if self.options.raw_events {
                     out.emit(LiveEvent::Raw(RawFrame {
@@ -1344,15 +1292,19 @@ impl<W: LiveWire> GptLive<W> {
             | "session.thinking.appended"
             | "session.instructions.appended"
             | "response.item.created" => {
-                self.accept(&event, out, |k| {
+                use ContextChannel::{Commentary, Instructions, Thinking};
+                use PendingKind::{BackendItem, Context, Text};
+                self.accept(&event, out, |kind| {
                     matches!(
-                        k,
-                        PendingKind::Context | PendingKind::Text | PendingKind::BackendItem
+                        (event.kind.as_str(), kind),
+                        ("session.commentary.appended", Context(Commentary))
+                            | ("session.instructions.appended", Context(Instructions))
+                            | ("session.thinking.appended", Context(Thinking) | Text)
+                            | ("response.item.created", BackendItem | Text)
                     )
                 })?;
             }
             "session.closed" => {
-                self.flush_utterance_on_close(out)?;
                 let reason = event.reason.into_owned();
                 let close_err = LiveError::Closed {
                     code: 1000,
@@ -1370,7 +1322,7 @@ impl<W: LiveWire> GptLive<W> {
                 self.closing = None;
                 out.close(None);
             }
-            "error" => self.handle_error(event.client_event_id.as_option(), event.error, out)?,
+            "error" => self.handle_error(&event, None, parse_provider_error(event.error), out)?,
             _ => {
                 if self.options.raw_events {
                     out.emit(LiveEvent::Raw(RawFrame {
@@ -1411,35 +1363,21 @@ impl<W: LiveWire> GptLive<W> {
         &mut self,
         event: &GptLiveFrame<'_>,
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
-        matches: impl FnOnce(&PendingKind) -> bool,
+        matches: impl Fn(&PendingKind) -> bool,
     ) -> Result<Option<(CommandId, PendingKind)>, ProviderError> {
-        let Some(command) = event
-            .client_event_id
-            .as_option()
-            .and_then(|wire| self.ids.parse_wire_id(wire))
-        else {
-            return Ok(None);
-        };
-        let Some(kind) = self.receipts.take_if(command, matches) else {
+        let wire = event.client_event_id.as_str();
+        let Some((command, kind)) = self.ids.parse_wire_id(wire).and_then(|id| {
+            self.receipts.take(|cmd, kind| cmd == id && matches(kind))
+        }) else {
             return Ok(None);
         };
         let receipt = Receipt {
-            event_id: event
-                .event_id
-                .as_option()
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned),
+            event_id: nonempty(event.event_id.as_option()),
             start_ms: event.start_ms.0,
             end_ms: event.end_ms.0,
         };
         out.emit(LiveEvent::Accepted { command, receipt })?;
         Ok(Some((command, kind)))
-    }
-
-    fn remove_pending_decision(&mut self, id: &str) {
-        if let Some(pos) = self.pending_decisions.iter().position(|d| d == id) {
-            self.pending_decisions.remove(pos);
-        }
     }
 
     fn has_standalone_call(&self, response: &str) -> bool {
@@ -1478,7 +1416,7 @@ impl<W: LiveWire> GptLive<W> {
             None => response.and_then(|id| {
                 pending
                     .iter()
-                    .position(|d| d.response_ids.iter().any(|r| r == id))
+                    .position(|d| d.response_ids.contains_key(id))
             }),
         };
         if let Some(idx) = owner {
@@ -1496,16 +1434,29 @@ impl<W: LiveWire> GptLive<W> {
 
     /// Bind a receipted `RunBackend` at creation. Only a sole delegation with
     /// an answered tool round can resume without an explicit delegation id.
-    fn own_run_response(&mut self, id: &str) -> Result<(), ProviderError> {
-        let mut known = self
+    fn accept_run(
+        &mut self,
+        event: &GptLiveFrame<'_>,
+        delegation: Option<&str>,
+        response: Option<&str>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
+    ) -> Result<(), ProviderError> {
+        let accepted = self.accept(event, out, |kind| *kind == PendingKind::RunBackend)?;
+        let Some(id) = response.filter(|id| !id.is_empty()) else {
+            return Ok(());
+        };
+        if accepted.is_none() || delegation.is_some_and(|id| !id.is_empty()) {
+            return Ok(());
+        }
+        let known = self
             .pending_backend_delegations
             .iter()
-            .flat_map(|d| &d.response_ids);
+            .any(|d| d.response_ids.contains_key(id));
         let mut seen = self
             .retired_responses
             .iter()
             .chain(&self.standalone_responses);
-        if known.any(|r| r == id) || seen.any(|r| r == id) || self.has_standalone_call(id) {
+        if known || seen.any(|r| r == id) || self.has_standalone_call(id) {
             return Ok(());
         }
         let pending = &mut self.pending_backend_delegations;
@@ -1514,7 +1465,7 @@ impl<W: LiveWire> GptLive<W> {
             && owner.waiting_calls.is_empty()
             && !owner.settled_calls.is_empty()
         {
-            return owner.bind_response(id);
+            return owner.bind_response(id, false);
         }
         if self.standalone_responses.len() >= MAX_PENDING_DECISIONS {
             return Err(ProviderError::Response(
@@ -1539,9 +1490,9 @@ impl<W: LiveWire> GptLive<W> {
             self.replies.cancel(call, why.clone(), out)?;
         }
         for id in entry.settled_calls.into_iter().chain(entry.waiting_calls) {
-            self.remember_backend_call(BackendCall { id, response: None });
+            remember(&mut self.settled_backend_calls, BackendCall { id, response: None });
         }
-        for id in entry.response_ids {
+        for id in entry.response_ids.into_keys() {
             self.retire_response(id);
         }
         Ok(Some(entry.id))
@@ -1551,17 +1502,7 @@ impl<W: LiveWire> GptLive<W> {
         if self.retired_responses.contains(&id) {
             return;
         }
-        if self.retired_responses.len() == MAX_PENDING_DECISIONS {
-            self.retired_responses.pop_front();
-        }
-        self.retired_responses.push_back(id);
-    }
-
-    fn remember_backend_call(&mut self, call: BackendCall) {
-        if self.settled_backend_calls.len() == MAX_PENDING_DECISIONS {
-            self.settled_backend_calls.pop_front();
-        }
-        self.settled_backend_calls.push_back(call);
+        remember(&mut self.retired_responses, id);
     }
 
     fn settled_backend_call(&self, call: &str) -> bool {
@@ -1581,21 +1522,14 @@ impl<W: LiveWire> GptLive<W> {
         if let Some(idx) = target_idx
             && let Some(entry) = self.pending_backend_delegations.get_mut(idx)
         {
-            if !entry.waiting_calls.iter().any(|c| c == &call) {
-                entry.waiting_calls.push(call);
-            }
-            if let Some(rid) = response_id
-                && !entry.tool_round_responses.iter().any(|r| r == rid)
-            {
-                entry.tool_round_responses.push(rid.to_owned());
-            }
+            entry.waiting_calls.push(call);
             return Ok(());
         }
         if self.standalone_backend_calls.len() >= MAX_PENDING_DECISIONS
             && let Some(evicted) = self.standalone_backend_calls.pop_front()
         {
             self.replies.cancel(&evicted.id, CallClosed::Evicted, out)?;
-            self.remember_backend_call(evicted);
+            remember(&mut self.settled_backend_calls, evicted);
         }
         self.standalone_backend_calls.push_back(BackendCall {
             id: call,
@@ -1604,15 +1538,12 @@ impl<W: LiveWire> GptLive<W> {
         Ok(())
     }
 
-    fn take_pending_backend_call(&mut self, call: &str) -> bool {
+    fn take_pending_backend_call(&mut self, call: &str) {
         for entry in &mut self.pending_backend_delegations {
             if let Some(pos) = entry.waiting_calls.iter().position(|c| c == call) {
                 let removed = entry.waiting_calls.remove(pos);
-                if entry.settled_calls.len() >= MAX_PENDING_DECISIONS {
-                    let _ = entry.settled_calls.remove(0);
-                }
-                entry.settled_calls.push(removed);
-                return true;
+                remember(&mut entry.settled_calls, removed);
+                return;
             }
         }
         if let Some(pos) = self
@@ -1621,10 +1552,7 @@ impl<W: LiveWire> GptLive<W> {
             .position(|c| c.id == call)
             && let Some(removed) = self.standalone_backend_calls.remove(pos)
         {
-            self.remember_backend_call(removed);
-            true
-        } else {
-            false
+            remember(&mut self.settled_backend_calls, removed);
         }
     }
 
@@ -1633,22 +1561,22 @@ impl<W: LiveWire> GptLive<W> {
         error: &LiveError,
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
-        let mut delegations = HashSet::new();
-        let mut fail = |id: String| -> Result<(), ProviderError> {
-            if delegations.insert(id.clone()) {
+        if let Some(tracker) = self.utterances.as_mut()
+            && let Some((text, why)) = tracker.on_session_close()
+        {
+            out.emit(LiveEvent::PersonSaid { text, why })?;
+        }
+        let mut seen = HashSet::new();
+        let backend = self.pending_backend_delegations.drain(..).map(|d| d.id);
+        for id in self.pending_decisions.drain(..).chain(backend) {
+            if seen.insert(id.clone()) {
                 out.emit(LiveEvent::Native(GptLiveEvent::DecisionFailed {
                     delegation: Some(id),
                     error: error.clone(),
                 }))?;
             }
-            Ok(())
-        };
-        while let Some(id) = self.pending_decisions.pop_front() {
-            fail(id)?;
         }
-        while let Some(entry) = self.pending_backend_delegations.pop_front() {
-            fail(entry.id)?;
-        }
+        self.settled_decisions.clear();
         self.retired_responses.clear();
         self.standalone_responses.clear();
         self.settled_backend_calls.clear();
@@ -1657,62 +1585,58 @@ impl<W: LiveWire> GptLive<W> {
             .close_calls(CallClosed::Session(error.clone()), out)
     }
 
-    fn finish_decision(
+    fn decided(&self, id: &str) -> bool {
+        self.settled_decisions
+            .iter()
+            .any(|d| d.delegation.as_deref() == Some(id))
+    }
+
+    fn settle_decision(
         &mut self,
-        id: Option<&str>,
+        id: DecisionId,
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
+        terminal: impl FnOnce(Option<String>) -> GptLiveEvent,
     ) -> Result<(), ProviderError> {
-        if let Some(id) = id.filter(|id| self.replies.waiting_clients().any(|client| client == *id))
-        {
-            self.replies.cancel(id, CallClosed::Withdrawn, out)?;
+        if self.settled_decisions.iter().any(|seen| {
+            (id.delegation.is_some() && seen.delegation == id.delegation)
+                || (id.event.is_some() && seen.event == id.event)
+        }) {
+            return Ok(());
+        }
+        out.emit(LiveEvent::Native(terminal(id.delegation.clone())))?;
+        if let Some(name) = &id.delegation {
+            self.pending_decisions.retain(|d| d != name);
+            if self.replies.waiting_clients().any(|client| client == name) {
+                self.replies.cancel(name, CallClosed::Withdrawn, out)?;
+            }
+        }
+        if id.delegation.is_some() || id.event.is_some() {
+            remember(&mut self.settled_decisions, id);
         }
         self.maybe_release_held_reply(out)
     }
 
-    /// Resolve a `decision_failed` refusal against the union of distinct
-    /// waiting delegation IDs across both native Decisions and client calls
-    /// before mutating either store, settling any unique match in both.
-    fn fail_named_delegation(&mut self, param: Option<&str>, message: &str) -> Option<String> {
-        let mut candidates: Vec<String> = self.pending_decisions.iter().cloned().collect();
-        for id in self.replies.waiting_clients() {
-            if !candidates.iter().any(|seen| seen == id) {
-                candidates.push(id.to_owned());
-            }
-        }
-        if let Some(param) = param.filter(|p| !p.is_empty())
-            && candidates.iter().any(|id| id == param)
-        {
-            self.remove_pending_decision(param);
-            return Some(param.to_owned());
-        }
-        if message.is_empty() {
-            return None;
-        }
-        let mut matched: Option<String> = None;
+    /// Include recent terminals so a late refusal cannot be reassigned to a survivor.
+    fn named_delegation(&self, param: Option<&str>, message: &str) -> Option<String> {
+        let recent = self.settled_decisions.iter().filter_map(|d| d.delegation.as_deref());
+        let candidates = self
+            .pending_decisions
+            .iter()
+            .map(String::as_str)
+            .chain(self.replies.waiting_clients())
+            .chain(recent);
+        let mut matched = None;
+        let mut ambiguous = false;
         for id in candidates {
-            if !id.is_empty() && contains_token(message, &id) {
-                if matched.is_some() {
-                    return None;
-                }
+            if param == Some(id) {
+                return Some(id.to_owned());
+            }
+            if contains_token(message, id) {
+                ambiguous |= matched.is_some_and(|previous| previous != id);
                 matched = Some(id);
             }
         }
-        if let Some(ref id) = matched {
-            self.remove_pending_decision(id);
-        }
-        matched
-    }
-
-    fn flush_utterance_on_close(
-        &mut self,
-        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
-    ) -> Result<(), ProviderError> {
-        if let Some(tracker) = self.utterances.as_mut()
-            && let Some((text, why)) = tracker.on_session_close()
-        {
-            out.emit(LiveEvent::PersonSaid { text, why })?;
-        }
-        Ok(())
+        matched.filter(|_| !ambiguous).map(str::to_owned)
     }
 
     /// The reply the provider speaks in now. With `next`, a reply that was
@@ -1852,86 +1776,76 @@ impl<W: LiveWire> GptLive<W> {
 
     fn handle_error(
         &mut self,
-        top_client_event_id: Option<&str>,
-        raw_error: Option<&serde_json::value::RawValue>,
+        event: &GptLiveFrame<'_>,
+        native: Option<DecisionId>,
+        parsed: ParsedProviderError,
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
-        let parsed = parse_provider_error(raw_error);
-        let wire_id = top_client_event_id
-            .or(parsed.client_event_id.as_deref())
-            .or(parsed.event_id.as_deref());
-        let taken = wire_id
-            .and_then(|id| self.ids.parse_wire_id(id))
-            .and_then(|cmd| self.receipts.take_meta(cmd).map(|kind| (cmd, kind)));
-        let (command, command_kind) = match taken {
-            Some((cmd, kind)) => (Some(cmd), Some(kind)),
-            None => (None, None),
-        };
-        let class = self.options.error_policy.classify(
-            parsed.code.as_deref(),
-            parsed.param.as_deref(),
-            &parsed.message,
-        );
-        let is_decision_failed = parsed.code.as_deref() == Some("decision_failed");
-        let error = if class == ErrorClass::Survivable
-            && matches!(command_kind, Some(PendingKind::Context))
-            && is_size_refusal(parsed.code.as_deref(), &parsed.message)
-        {
-            LiveError::TooLong {
-                limit: parse_size_limit(&parsed.message),
-            }
+        let ParsedProviderError {
+            code,
+            message,
+            param,
+            client_event_id,
+            event_id,
+        } = parsed;
+        let generic = native.is_none();
+        let local = native.is_some() && code.is_none();
+        let class = if local {
+            ErrorClass::Survivable
         } else {
-            LiveError::Provider {
-                code: parsed.code,
-                message: parsed.message,
-                param: parsed.param,
-                class,
-            }
+            self.options
+                .error_policy
+                .classify(code.as_deref(), param.as_deref(), &message)
         };
-        match class {
-            ErrorClass::EndsSession => {
-                self.flush_utterance_on_close(out)?;
-                self.fail_all_pending_delegations(&error, out)?;
-                for pending_cmd in self.receipts.drain_all() {
-                    out.emit(LiveEvent::Refused {
-                        command: pending_cmd,
-                        error: error.clone(),
-                    })?;
-                }
-                match command {
-                    Some(cmd) => out.emit(LiveEvent::Refused {
-                        command: cmd,
-                        error,
-                    })?,
-                    None => out.emit(LiveEvent::Error(error))?,
-                }
-                self.closing = None;
-                out.close(None);
-            }
-            ErrorClass::Survivable => {
-                if is_decision_failed {
-                    let matched = match &error {
-                        LiveError::Provider { param, message, .. } => {
-                            self.fail_named_delegation(param.as_deref(), message)
-                        }
-                        _ => None,
-                    };
-                    out.emit(LiveEvent::Native(GptLiveEvent::DecisionFailed {
-                        delegation: matched.clone(),
-                        error: error.clone(),
-                    }))?;
-                    self.finish_decision(matched.as_deref(), out)?;
-                }
-                match command {
-                    Some(cmd) => out.emit(LiveEvent::Refused {
-                        command: cmd,
-                        error,
-                    })?,
-                    None => out.emit(LiveEvent::Error(error))?,
-                }
+        let (command, kind) = event
+            .client_event_id
+            .as_option()
+            .or(client_event_id.as_deref())
+            .or(event_id.as_deref())
+            .filter(|_| generic)
+            .and_then(|wire| self.ids.parse_wire_id(wire))
+            .and_then(|id| self.receipts.take(|cmd, _| cmd == id))
+            .unzip();
+        if class == ErrorClass::Survivable
+            && matches!(kind, Some(PendingKind::Context(_)))
+            && is_size_refusal(code.as_deref(), &message)
+        {
+            let error = LiveError::TooLong {
+                limit: parse_size_limit(&message),
+            };
+            return self.receipts.report(command, error, out);
+        }
+        let mut decision = native.or_else(|| {
+            (code.as_deref() == Some("decision_failed")).then(|| DecisionId {
+                delegation: nonempty(event.delegation_id.as_option()),
+                event: nonempty(event.event_id.as_option()),
+            })
+        });
+        if !local
+            && let Some(id) = &mut decision
+            && id.delegation.is_none()
+        {
+            id.delegation = self.named_delegation(param.as_deref(), &message);
+        }
+        let error = LiveError::Provider {
+            code: if local { Some("decode_error".into()) } else { code },
+            message,
+            param,
+            class,
+        };
+        if class == ErrorClass::EndsSession {
+            self.fail_all_pending_delegations(&error, out)?;
+            self.closing = None;
+        } else if let Some(id) = decision {
+            self.settle_decision(id, out, |delegation| GptLiveEvent::DecisionFailed {
+                delegation,
+                error: error.clone(),
+            })?;
+            if !generic {
+                return Ok(());
             }
         }
-        Ok(())
+        self.receipts.report(command, error, out)
     }
 
     fn ask(
@@ -1985,17 +1899,6 @@ impl<W: LiveWire> GptLive<W> {
         Ok(ControlFlow::Continue(()))
     }
 
-    /// Register the command and its expected acknowledgment before sending.
-    fn receipt(
-        &mut self,
-        command: CommandId,
-        now: Duration,
-        kind: PendingKind,
-    ) -> Result<(), LiveError> {
-        self.receipts
-            .register_with(command, now, self.options.receipt_deadline, kind)
-    }
-
     /// Apply an admitted control, distinguishing refusal from session failure.
     fn apply_control(
         &mut self,
@@ -2004,242 +1907,182 @@ impl<W: LiveWire> GptLive<W> {
         control: LiveControl<GptLiveControl>,
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), Stop> {
-        match control {
-            LiveControl::Text(said) => {
-                self.receipt(command, now, PendingKind::Text)?;
-                send_typed(
-                    out,
-                    &TextItemCreate {
-                        kind: "response.item.create",
-                        client_event_id: &self.ids.wire_id(command),
-                        item: TextItem {
-                            kind: "message",
-                            role: "user",
-                            content: [TextPart {
-                                kind: "input_text",
-                                text: &said,
-                            }],
-                        },
-                    },
-                )?;
-            }
-            // The provider takes no cut: the rest of the reply is held back here.
-            LiveControl::Cut { reply, played } => {
-                if self.replies.cut(reply, played)?.is_some() {
-                    self.replies.cut_calls(reply, out)?;
-                    out.emit(LiveEvent::NotTruncated { reply })?;
+        use GptLiveControl::*;
+        use LiveControl::{Close, Cut, Native, Text, ToolResult};
+
+        match &control {
+            Cut { reply, played } => {
+                if self.replies.cut(*reply, *played)?.is_some() {
+                    self.replies.cut_calls(*reply, out)?;
+                    out.emit(LiveEvent::NotTruncated { reply: *reply })?;
                 }
+                return Ok(());
             }
-            LiveControl::ToolResult {
+            Close => {
+                if !self.ready {
+                    self.replies.close_calls(CallClosed::LocalClose, out)?;
+                    out.close(None);
+                } else if self.closing.is_none() {
+                    out.send(LiveLane::Control, r#"{"type":"session.close"}"#.to_owned())?;
+                    self.closing = Some(now.saturating_add(self.options.close_wait));
+                }
+                return Ok(());
+            }
+            Native(Context { about: Some(id), .. }) if id.trim().is_empty() => {
+                return Err(LiveError::Invalid(SetupError::new(
+                    "delegation_id",
+                    "",
+                    "delegation id must not be empty",
+                ))
+                .into());
+            }
+            Native(RemoveDecisionItem(id)) if id.trim().is_empty() => {
+                return Err(LiveError::Invalid(SetupError::new(
+                    "decision_item_id",
+                    id,
+                    "decision item id must not be empty",
+                ))
+                .into());
+            }
+            Native(BackendItem(item)) if text(item, "/type").trim().is_empty() => {
+                let kind = if item.is_object() {
+                    "object missing non-empty `type`"
+                } else {
+                    wire::json_value_kind(item)
+                };
+                return Err(LiveError::Invalid(SetupError::new(
+                    "backend_item",
+                    kind,
+                    "backend item must be a JSON object with a non-empty string `type`",
+                ))
+                .into());
+            }
+            _ => {}
+        }
+        let register = self
+            .receipts
+            .prepare(command, now, self.options.receipt_deadline)?;
+        let client_event_id = &self.ids.wire_id(command);
+        let mut queued = None;
+        let pending = match control {
+            Text(said) => {
+                let item = TextItem {
+                    kind: "message",
+                    role: "user",
+                    content: [TextPart {
+                        kind: "input_text",
+                        text: &said,
+                    }],
+                };
+                send_typed(out, &ItemCreate { client_event_id, item })?;
+                PendingKind::Text
+            }
+            ToolResult {
                 reply,
                 call,
                 output,
             } => {
-                self.receipts
-                    .check_register(command, self.options.receipt_deadline)?;
                 self.replies.name(reply, &call)?;
-                if self.take_pending_backend_call(&call) {
-                    self.receipt(command, now, PendingKind::BackendItem)?;
-                    // Responses delegation requires `response.item.create` WITHOUT
-                    // `delegation_id`, because the endpoint refuses that field there.
-                    send_typed(
-                        out,
-                        &FunctionCallOutputCreate {
-                            kind: "response.item.create",
-                            client_event_id: &self.ids.wire_id(command),
-                            item: FunctionCallOutputItem {
-                                kind: "function_call_output",
-                                call_id: &call,
-                                output: &output,
-                            },
-                        },
-                    )?;
-                } else {
-                    self.receipt(command, now, PendingKind::Context)?;
-                    send_typed(
-                        out,
-                        &CommentaryAppend {
-                            kind: "session.commentary.append",
-                            client_event_id: &self.ids.wire_id(command),
-                            delegation_id: Some(&call),
-                            content: &output,
-                        },
-                    )?;
-                }
-                self.replies.queued(&call, out)?;
-                self.maybe_release_held_reply(out)?;
-            }
-            LiveControl::Native(GptLiveControl::Context {
-                channel,
-                text,
-                about,
-            }) => {
-                if about.as_deref().is_some_and(|id| id.trim().is_empty()) {
-                    return Err(LiveError::Invalid(SetupError::new(
-                        "delegation_id",
-                        "",
-                        "delegation id must not be empty",
-                    ))
-                    .into());
-                }
-                self.receipt(command, now, PendingKind::Context)?;
-                match channel {
-                    ContextChannel::Commentary => {
-                        send_typed(
-                            out,
-                            &CommentaryAppend {
-                                kind: context_channel_event(channel),
-                                client_event_id: &self.ids.wire_id(command),
-                                delegation_id: about.as_deref(),
-                                content: &text,
-                            },
-                        )?;
-                        if let Some(ref id) = about
-                            && self.replies.waiting_clients().any(|client| client == id)
-                        {
-                            self.replies.queued(id, out)?;
-                            self.maybe_release_held_reply(out)?;
-                        }
-                    }
-                    ContextChannel::Instructions | ContextChannel::Thinking => {
-                        send_typed(
-                            out,
-                            &ContextAppend {
-                                kind: context_channel_event(channel),
-                                client_event_id: &self.ids.wire_id(command),
-                                delegation_id: about.as_deref(),
-                                content: &text,
-                            },
-                        )?;
-                    }
-                }
-            }
-            LiveControl::Native(GptLiveControl::AddDecisionItem(item)) => {
-                self.receipts
-                    .check_register(command, self.options.receipt_deadline)?;
-                let wire_id = self.ids.wire_id(command);
-                let payload = encode_decision_item(&wire_id, &item)?;
-                self.receipt(command, now, PendingKind::AddDecisionItem)?;
-                send(out, payload)?;
-            }
-            LiveControl::Native(GptLiveControl::RemoveDecisionItem(item_id)) => {
-                if item_id.trim().is_empty() {
-                    return Err(LiveError::Invalid(SetupError::new(
-                        "decision_item_id",
-                        &item_id,
-                        "decision item id must not be empty",
-                    ))
-                    .into());
-                }
-                self.receipt(
-                    command,
-                    now,
-                    PendingKind::RemoveDecisionItem(item_id.clone()),
-                )?;
-                send_typed(
-                    out,
-                    &DecisionItemDelete {
-                        kind: "decision.item.delete",
-                        client_event_id: &self.ids.wire_id(command),
-                        item_id: &item_id,
-                    },
-                )?;
-            }
-            LiveControl::Native(GptLiveControl::Mute(muted)) => {
-                self.receipt(command, now, PendingKind::Mute(muted))?;
-                send_typed(
-                    out,
-                    &SimpleCommand {
-                        kind: if muted {
-                            "session.input_audio.mute"
-                        } else {
-                            "session.input_audio.unmute"
-                        },
-                        client_event_id: &self.ids.wire_id(command),
-                    },
-                )?;
-            }
-            LiveControl::Native(GptLiveControl::Update(patch)) => {
-                self.receipts
-                    .check_register(command, self.options.receipt_deadline)?;
-                let session = encode_session_patch(&patch)?;
-                self.receipt(command, now, PendingKind::Update)?;
-                send(
-                    out,
-                    json!({
-                        "type": "session.update",
-                        "client_event_id": self.ids.wire_id(command),
-                        "session": session,
-                    }),
-                )?;
-            }
-            LiveControl::Native(GptLiveControl::Describe) => {
-                self.receipt(command, now, PendingKind::Describe)?;
-                send(
-                    out,
-                    json!({
-                        "type": "session.update",
-                        "client_event_id": self.ids.wire_id(command),
-                        "session": {},
-                    }),
-                )?;
-            }
-            LiveControl::Native(GptLiveControl::BackendItem(item)) => {
-                let valid_item = item
-                    .as_object()
-                    .and_then(|obj| obj.get("type"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|kind| !kind.trim().is_empty());
-                if !valid_item {
-                    let kind = match &item {
-                        Value::Object(_) => "object missing non-empty `type`",
-                        Value::Null => "null",
-                        Value::Bool(_) => "bool",
-                        Value::Number(_) => "number",
-                        Value::String(_) => "string",
-                        Value::Array(_) => "array",
+                let kind = if self.replies.awaits_backend(&call) {
+                    let item = FunctionCallOutputItem {
+                        kind: "function_call_output",
+                        call_id: &call,
+                        output: &output,
                     };
-                    return Err(LiveError::Invalid(SetupError::new(
-                        "backend_item",
-                        kind,
-                        "backend item must be a JSON object with a non-empty string `type`",
-                    ))
-                    .into());
+                    send_typed(out, &ItemCreate { client_event_id, item })?;
+                    PendingKind::BackendItem
+                } else {
+                    Self::append(
+                        out,
+                        client_event_id,
+                        ContextChannel::Commentary,
+                        &output,
+                        Some(&call),
+                    )?
+                };
+                queued = Some(call);
+                kind
+            }
+            Native(Context { channel, text, about }) => {
+                let kind = Self::append(out, client_event_id, channel, &text, about.as_deref())?;
+                if channel == ContextChannel::Commentary {
+                    queued = about.filter(|id| self.replies.waiting_clients().any(|c| c == id));
                 }
-                self.receipt(command, now, PendingKind::BackendItem)?;
-                send_typed(
-                    out,
-                    &RawItemCreate {
-                        kind: "response.item.create",
-                        client_event_id: &self.ids.wire_id(command),
-                        item: &item,
-                    },
-                )?;
+                kind
             }
-            LiveControl::Native(GptLiveControl::RunBackend) => {
-                self.receipt(command, now, PendingKind::RunBackend)?;
-                send_typed(
-                    out,
-                    &SimpleCommand {
-                        kind: "response.create",
-                        client_event_id: &self.ids.wire_id(command),
-                    },
-                )?;
+            Native(AddDecisionItem(item)) => {
+                send(out, encode_decision_item(client_event_id, &item)?)?;
+                PendingKind::AddDecisionItem
             }
-            LiveControl::Close if self.ready => {
-                if self.closing.is_some() {
-                    return Ok(());
-                }
-                out.send(LiveLane::Control, r#"{"type":"session.close"}"#.to_owned())?;
-                self.closing = Some(now.saturating_add(self.options.close_wait));
+            Native(RemoveDecisionItem(item_id)) => {
+                let delete = DecisionItemDelete {
+                    client_event_id,
+                    kind: "decision.item.delete",
+                    item_id: &item_id,
+                };
+                send_typed(out, &delete)?;
+                PendingKind::RemoveDecisionItem(item_id)
             }
-            // Before the session started there is none to close: the link is closed.
-            LiveControl::Close => {
-                self.replies.close_calls(CallClosed::LocalClose, out)?;
-                out.close(None);
+            Native(Mute(muted)) => {
+                let kind = if muted {
+                    "session.input_audio.mute"
+                } else {
+                    "session.input_audio.unmute"
+                };
+                send_typed(out, &SimpleCommand { kind, client_event_id })?;
+                PendingKind::Mute(muted)
             }
+            Native(update @ (Update(_) | Describe)) => {
+                let session = if let Update(patch) = update {
+                    encode_session_patch(&patch)?
+                } else {
+                    json!({})
+                };
+                let update = json!({
+                    "type": "session.update",
+                    "client_event_id": client_event_id,
+                    "session": session,
+                });
+                send(out, update)?;
+                PendingKind::Update
+            }
+            Native(BackendItem(item)) => {
+                send_typed(out, &ItemCreate { client_event_id, item })?;
+                PendingKind::BackendItem
+            }
+            Native(RunBackend) => {
+                let kind = "response.create";
+                send_typed(out, &SimpleCommand { kind, client_event_id })?;
+                PendingKind::RunBackend
+            }
+            Cut { .. } | Close => return Ok(()),
+        };
+        register(pending);
+        if let Some(call) = queued {
+            if self.replies.awaits_backend(&call) {
+                self.take_pending_backend_call(&call);
+            }
+            self.replies.queued(&call, out)?;
+            self.maybe_release_held_reply(out)?;
         }
         Ok(())
+    }
+
+    fn append(
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
+        client_event_id: &str,
+        channel: ContextChannel,
+        content: &str,
+        about: Option<&str>,
+    ) -> Result<PendingKind, ProviderError> {
+        let append = ContextAppend {
+            kind: context_channel_event(channel),
+            client_event_id,
+            delegation_id: (channel == ContextChannel::Commentary || about.is_some()).then_some(about),
+            content,
+        };
+        send_typed(out, &append)?;
+        Ok(PendingKind::Context(channel))
     }
 }
 
