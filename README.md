@@ -114,7 +114,6 @@ For Sign in with ChatGPT inference, use
 `rig::providers::chatgpt::siwc::from_env()` with `CHATGPT_SIWC_ACCESS_TOKEN`.
 Your application must obtain and refresh the token through
 [OpenAI's sign-in flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in).
-This library integration leaves the coding agent's `/login` unchanged.
 
 - A dozen vector stores behind one interface.
 - Agents with tools, streaming and typed hooks.

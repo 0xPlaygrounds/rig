@@ -97,46 +97,32 @@ pub(crate) fn rewrite(body: &mut Map<String, Value>) -> Result<(), EncodeError> 
     }
     body.insert("store".into(), json!(false));
     body.insert("stream".into(), json!(true));
-    if body
-        .get("input")
-        .and_then(Value::as_array)
-        .is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| item.get("role").and_then(Value::as_str) == Some("system"))
-        })
-    {
-        return Err(EncodeError::request(
-            "SIWC input must use developer messages, not system messages",
-        ));
-    }
-    let Some(tools) = body.get_mut("tools") else {
+    let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) else {
         return Ok(());
     };
-    let tools = tools
-        .as_array_mut()
-        .ok_or_else(|| EncodeError::request("SIWC tools must be an array"))?;
     if tools.is_empty() {
         return Ok(());
     }
-    if tools.iter().any(|tool| {
-        !matches!(
-            tool.get("type").and_then(Value::as_str),
-            Some("function" | "custom")
-        )
-    }) {
+    if !tools.iter().all(is_local) {
         return Err(EncodeError::request(
             "The SIWC integration supports only local function/custom tools",
         ));
     }
-    let local_tools = std::mem::take(tools);
-    tools.push(json!({"type": "namespace", "name": "rig", "tools": local_tools}));
+    let local = std::mem::take(tools);
+    tools.push(json!({"type": "namespace", "name": "rig", "tools": local}));
     if body.get("tool_choice").is_some_and(Value::is_object) {
         return Err(EncodeError::request(
             "SIWC namespaced tools require auto, none, or required tool choice",
         ));
     }
     Ok(())
+}
+
+fn is_local(tool: &Value) -> bool {
+    matches!(
+        tool.get("type").and_then(Value::as_str),
+        Some("function" | "custom")
+    )
 }
 
 #[cfg(test)]

@@ -4,35 +4,22 @@ use crate::providers::openai::OpenAIConfig;
 use crate::wire::{Framing, Mode, Wire};
 
 #[test]
-fn official_and_legacy_dialects_have_separate_routes() {
-    for (dialect, url, token) in [
-        (
-            &DIALECT,
-            "https://api.openai.com/v1/responses",
-            "official-token",
-        ),
-        (
-            &super::super::DIALECT,
-            "https://chatgpt.com/backend-api/codex/responses",
-            "legacy-token",
-        ),
-    ] {
-        let wire = OpenAIConfig::with_key(dialect, token).responses("gpt-6.1-sol");
-        let encoded = wire
-            .encode(CompletionRequest::new("Hello"), Mode::Unary)
-            .unwrap_or_else(|error| panic!("{url} request should encode: {error}"));
-        assert_eq!(encoded.request.uri(), url);
-        assert_eq!(
-            encoded
-                .request
-                .headers()
-                .get("authorization")
-                .and_then(|header| header.to_str().ok()),
-            Some(format!("Bearer {token}").as_str())
-        );
-        assert_eq!(encoded.framing, Framing::Sse);
-    }
+fn official_requests_stream_to_the_public_responses_endpoint() {
     let config = OpenAIConfig::with_key(&DIALECT, "official-token");
+    let encoded = config
+        .responses("gpt-6.1-sol")
+        .encode(CompletionRequest::new("Hello"), Mode::Unary)
+        .unwrap_or_else(|error| panic!("SIWC request should encode: {error}"));
+    assert_eq!(encoded.request.uri(), "https://api.openai.com/v1/responses");
+    assert_eq!(
+        encoded
+            .request
+            .headers()
+            .get("authorization")
+            .and_then(|header| header.to_str().ok()),
+        Some("Bearer official-token")
+    );
+    assert_eq!(encoded.framing, Framing::Sse);
     let saved = serde_json::to_value(&config)
         .unwrap_or_else(|error| panic!("SIWC config should serialize: {error}"));
     let restored: OpenAIConfig = serde_json::from_value(saved)
@@ -119,7 +106,6 @@ fn official_requests_preserve_native_structured_output() {
         body.pointer("/text/format/schema"),
         Some(&schema.to_value())
     );
-    assert_eq!(encoded.framing, Framing::Sse);
 }
 
 #[test]

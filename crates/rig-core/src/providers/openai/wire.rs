@@ -199,6 +199,13 @@ pub enum ResponsesContract {
     Siwc,
 }
 
+impl ResponsesContract {
+    /// Whether every request streams and stores nothing, whatever the caller asked.
+    pub(crate) const fn stateless_stream(self) -> bool {
+        matches!(self, Self::Codex | Self::Siwc)
+    }
+}
+
 /// What a dialect's Responses endpoint is: where it lives, where the system
 /// preamble goes, and which contract it speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

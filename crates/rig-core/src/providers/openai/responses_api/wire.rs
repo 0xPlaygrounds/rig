@@ -156,11 +156,7 @@ impl Wire for Responses {
         mode: Mode,
     ) -> Result<Encoded, EncodeError> {
         let quirks = &self.provider.dialect.quirks.responses;
-        let streaming = matches!(mode, Mode::Streaming)
-            || matches!(
-                quirks.contract,
-                ResponsesContract::Codex | ResponsesContract::Siwc
-            );
+        let streaming = matches!(mode, Mode::Streaming) || quirks.contract.stateless_stream();
         let builder = self.provider.completion_headers(
             &request,
             http::Request::post(self.provider.uri(quirks.path, None)),

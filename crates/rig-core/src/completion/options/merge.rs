@@ -183,6 +183,8 @@ pub enum Rewrite {
     #[doc(hidden)]
     CodexStore,
     /// Official ChatGPT plan request constraints, applied after all caller options.
+    ///
+    /// For rig's own crates; not covered by semver.
     #[doc(hidden)]
     Siwc,
     /// The Chat Completions dialect's own rewrite.

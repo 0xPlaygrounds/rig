@@ -453,10 +453,7 @@ impl wire::Responses {
         }
         // Reasoning replays without stored state only with its ciphertext.
         if self.provider.dialect.quirks.responses.reasoning_ciphertext {
-            rewrites.push(Rewrite::ReasoningCiphertext(matches!(
-                contract,
-                wire::ResponsesContract::Codex | wire::ResponsesContract::Siwc
-            )));
+            rewrites.push(Rewrite::ReasoningCiphertext(contract.stateless_stream()));
         }
         // The fields that stay the same turn to turn first, then the
         // conversation, then the output cap, which one call may change: a
@@ -535,8 +532,7 @@ impl wire::Responses {
             calls: Default::default(),
         };
         let store = self.store.map(Value::Bool);
-        let stateless = codex
-            || contract == wire::ResponsesContract::Siwc
+        let stateless = contract.stateless_stream()
             || layers.param("store").or(store.as_ref()) == Some(&json!(false));
         let caller = match layers.claim("input") {
             None | Some(Value::Null) => Vec::new(),
