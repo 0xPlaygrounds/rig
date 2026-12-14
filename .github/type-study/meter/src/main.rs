@@ -275,8 +275,8 @@ impl<'a> Visit<'a> for Meter {
         match n.ident.to_string().as_str() {
             "Box" => self.count(|c| c.boxes += 1),
             "Arc" => self.count(|c| c.arcs += 1),
-            "Sync" | "WasmSync" => self.count(|c| c.sync += 1),
-            "Send" | "WasmSend" => self.count(|c| c.send += 1),
+            "Sync" | "WasmSync" | "WasmCompatSync" => self.count(|c| c.sync += 1),
+            "Send" | "WasmSend" | "WasmCompatSend" => self.count(|c| c.send += 1),
             "Mutex" | "RwLock" => self.count(|c| c.locks += 1),
             _ => (),
         }

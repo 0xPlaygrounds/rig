@@ -8,12 +8,12 @@
 use futures::executor::block_on;
 use rig_core::completion::CompletionRequest;
 use rig_core::http_client::{
-    Bytes, DynHttpClient, Error, HttpClientExt, Method, Request, RequestBody, Response, read_all,
+    Bytes, DynHttpClient, Error, HttpClientExt, Method, Request, RequestBody, Response, ResponseBody,
 };
-use rig_core::providers::auth::{DeviceCodeHandler, MemoryTokenStore, StoreLock, TokenStore};
+use rig_core::providers::auth::{DeviceCodeHandler, MemoryTokenStore, StoreError, StoreLock, TokenStore};
 use rig_core::providers::chatgpt::auth::{AuthSource, Authenticator};
 use rig_core::providers::openai::{OpenAIConfig, Route};
-use rig_core::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend};
+use rig_core::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -60,7 +60,7 @@ impl HttpClientExt for Gateway {
         &self,
         request: Request<RequestBody>,
     ) -> impl Future<
-        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
+        Output = Result<Response<ResponseBody>, Error>,
     > + WasmCompatSend + 'static {
         let requests = self.requests.clone();
         let delivered = self.delivered.clone();
@@ -78,7 +78,7 @@ impl HttpClientExt for Gateway {
                 let (a, b) = SSE.as_bytes().split_at(cut);
                 ("text/event-stream", vec![Bytes::from_static(a), Bytes::from_static(b)])
             };
-            let body: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(async_stream::stream! {
+            let body = ResponseBody::stream(async_stream::stream! {
                 for chunk in chunks {
                     suspend().await;
                     *delivered.lock().unwrap_or_else(|e| e.into_inner()) += 1;
@@ -131,7 +131,7 @@ fn move_erased_send_after_dropping_client() {
     let reply = std::thread::spawn(move || block_on(pending))
         .join().unwrap_or_else(|_| panic!("sender panicked"))
         .unwrap_or_else(|e| panic!("send: {e}"));
-    let bytes = block_on(read_all(reply.into_body())).unwrap_or_else(|e| panic!("read: {e}"));
+    let bytes = block_on(reply.into_body().read_all()).unwrap_or_else(|e| panic!("read: {e}"));
     assert_eq!(bytes.as_ref(), UNARY.as_bytes());
 }
 
@@ -176,45 +176,15 @@ impl Records {
 }
 
 impl TokenStore for Records {
-    #[cfg(not(target_family = "wasm"))]
-    fn load<'a>(&'a self, key: &'a str)
-        -> WasmBoxedFuture<'a, Result<Option<String>, Box<dyn std::error::Error + Send + Sync>>>
-    {
-        Box::pin(async move { Ok(self.read(key).await?) })
+    fn load<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, StoreError>> {
+        Box::pin(async move { self.read(key).await.map_err(StoreError::new) })
     }
 
-    #[cfg(target_family = "wasm")]
-    fn load<'a>(&'a self, key: &'a str)
-        -> WasmBoxedFuture<'a, Result<Option<String>, Box<dyn std::error::Error>>>
-    {
-        Box::pin(async move { Ok(self.read(key).await?) })
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    fn save<'a>(&'a self, key: &'a str, record: &'a str)
-        -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>>
-    {
+    fn save<'a>(&'a self, key: &'a str, record: &'a str) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
         Box::pin(async move { Ok(self.write(key, Some(record)).await) })
     }
 
-    #[cfg(target_family = "wasm")]
-    fn save<'a>(&'a self, key: &'a str, record: &'a str)
-        -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error>>>
-    {
-        Box::pin(async move { Ok(self.write(key, Some(record)).await) })
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    fn delete<'a>(&'a self, key: &'a str)
-        -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>>
-    {
-        Box::pin(async move { Ok(self.write(key, None).await) })
-    }
-
-    #[cfg(target_family = "wasm")]
-    fn delete<'a>(&'a self, key: &'a str)
-        -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error>>>
-    {
+    fn delete<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
         Box::pin(async move { Ok(self.write(key, None).await) })
     }
 }
@@ -261,7 +231,7 @@ fn sign_in_storage_without_signing_in() {
     assert_eq!(observed.iter().map(Option::as_deref).collect::<Vec<_>>(),
         [None, Some("initial"), Some("replacement"), None, None, Some("independent")]);
     let Err(error) = block_on(store.load("fault")) else { panic!("read fault lost") };
-    assert!(error.is::<ReadFault>());
+    assert!(error.downcast_ref::<ReadFault>().is_some());
 }
 
 #[test]

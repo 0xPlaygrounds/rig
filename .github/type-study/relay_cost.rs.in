@@ -1,0 +1,49 @@
+use rig_core::{Model, driver::RetryPolicy, operation::Completion, test_utils::MockStreamEvent as Step, streaming::{Item, Part, PartKind, StreamEvent, Streamed, Relayed}};
+use futures::StreamExt;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::mem::size_of_val;
+thread_local! { static COST: Cell<(usize,usize)> = const { Cell::new((0,0)) }; }
+struct Counted;
+#[global_allocator]
+static COUNT: Counted = Counted;
+// SAFETY: storage, alignment and lifetime are delegated unchanged to System.
+unsafe impl GlobalAlloc for Counted {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = COST.try_with(|c| {let (n,b)=c.get();c.set((n+1,b+layout.size()))});
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {unsafe{System.dealloc(p,l)}}
+}
+fn take() -> (usize,usize) { COST.replace((0,0)) }
+
+#[tokio::test]
+async fn compare_delivery() {
+    for pass in 0..4 {
+        for n in [0, 1, 128] {
+            for mode in ["direct", "planned", "relay"] {
+                let mut events = (0..n).map(|_| Step::text("x")).collect::<Vec<_>>();
+                events.push(Step::error("stopped"));
+                let model=Model::from_stream_turns([events]);
+                let model=if mode=="planned" {model.layer(RetryPolicy::new(1))} else {model};
+                let part=Part::new(0);
+                let mut raw=vec![];
+                if n>0 {raw.push(Ok(Relayed::Item(Item::Event(StreamEvent::Start{part,kind:PartKind::Text,name:None}))));}
+                raw.extend((0..n).map(|_| Ok(Relayed::Item(Item::Event(StreamEvent::Text{part,text:"x".into()})))));
+                let raw=Box::pin(futures::stream::iter(raw));
+                take();
+                let mut stream=if mode=="relay" {Streamed::<Completion>::relay("source",raw)} else {model.stream("hi").unwrap()};
+                let size=size_of_val(&stream);
+                let init=take();
+                let mut count=0;
+                while let Some(item)=stream.next().await {if item.is_ok(){count+=1;}}
+                let drain=take();
+                assert_eq!(stream.partial().text(),"x".repeat(n));
+                let finish=stream.finish();
+                let final_size=size_of_val(&finish);
+                assert!(finish.await.is_err());
+                if pass!=0 {println!("DELIVERY {mode} n={n} items={count} init={init:?} drain={drain:?} size={size} finish={final_size}");}
+            }
+        }
+    }
+}

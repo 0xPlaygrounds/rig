@@ -1,0 +1,142 @@
+use std::sync::mpsc;
+use std::time::Duration;
+
+use futures::{FutureExt, StreamExt};
+use rig_core::completion::{FinishReason, Usage};
+use rig_core::operation::Completion;
+use rig_core::streaming::{Item, Relayed, StreamEvent, Streamed};
+use rig_core::test_utils::{MockStreamEvent, mock_final};
+use rig_core::wasm_compat::WasmBoxedStream;
+use rig_core::{ErrorReport, Model, ProviderError};
+
+#[derive(Clone, Copy, Debug)]
+enum End {
+    Disconnect,
+    Complete,
+    Cancel,
+}
+
+async fn exercise(forward: bool, end: End) {
+    let report = |n| Usage::new().input_tokens(11).output_tokens(n);
+    let mut finish = mock_final(report(5));
+    finish.reason = Some(FinishReason::Stop);
+    let model = Model::from_stream_turns([[
+        MockStreamEvent::text("draft"),
+        MockStreamEvent::text(" extended"),
+        MockStreamEvent::FinalResponse(finish),
+    ]]);
+    let Ok(source) = model.stream("hi") else {
+        panic!("source did not open");
+    };
+    let mut source = source.into_relay();
+    let Some(Ok(Relayed::Origin(expected))) = source.next().await else {
+        panic!("missing source origin");
+    };
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let incoming: WasmBoxedStream<'static, Result<Relayed, ErrorReport>> = if forward {
+        Streamed::<Completion>::relay("middle", Box::pin(rx)).into_relay()
+    } else {
+        Box::pin(rx)
+    };
+    let (meter, readings) = mpsc::channel();
+    let observed = incoming.inspect(move |frame| {
+        if let Ok(frame) = frame {
+            assert!(meter.send(frame.clone()).is_ok());
+        }
+    });
+    let mut receiver = Streamed::<Completion>::relay("destination", Box::pin(observed));
+
+    // Neither the source nor the reports have arrived at this poll.
+    assert!(receiver.next().now_or_never().is_none());
+    let early = readings.try_recv().ok();
+    assert!(tx.unbounded_send(Ok(Relayed::Origin(expected.clone()))).is_ok());
+    assert!(tx.unbounded_send(Ok(Relayed::Usage(report(0)))).is_ok());
+    assert!(receiver.next().now_or_never().is_none());
+    let first = early.clone().or_else(|| readings.try_recv().ok());
+    let Some(Relayed::Origin(actual)) = first else {
+        panic!("missing origin before first report: {first:?}");
+    };
+    assert_eq!(readings.try_recv(), Ok(Relayed::Usage(report(0))));
+    assert!(readings.try_recv().is_err());
+
+    // The mock has a terminal usage but no intermediate counters. Inject
+    // those at the typed boundary, pausing with a text part still open.
+    loop {
+        let Some(Ok(Relayed::Item(item))) = source.next().await else {
+            panic!("source ended before text");
+        };
+        let frame = Relayed::Item(item.clone());
+        assert!(tx.unbounded_send(Ok(frame.clone())).is_ok());
+        assert!(matches!(receiver.next().now_or_never(), Some(Some(Ok(taken))) if taken == item));
+        assert_eq!(readings.try_recv(), Ok(frame));
+        if matches!(item, Item::Event(StreamEvent::Text { .. })) {
+            break;
+        }
+    }
+    assert!(tx.unbounded_send(Ok(Relayed::Usage(report(2)))).is_ok());
+    assert!(receiver.next().now_or_never().is_none());
+    let Ok(Relayed::Usage(latest)) = readings.try_recv() else {
+        panic!("second report unavailable while waiting for the next item");
+    };
+    assert_eq!(latest, report(2));
+    assert!(readings.try_recv().is_err());
+    let draft = receiver.partial();
+    assert_eq!(draft.text(), "draft");
+    assert_eq!(draft.origin, actual);
+    if !forward {
+        assert_eq!(actual, expected);
+    }
+    eprintln!(
+        "forward={forward} end={end:?} premature={} origin_preserved={} expected={expected:?} actual={actual:?} partial_has_latest={}",
+        early.is_some(), actual == expected, draft.usage == latest
+    );
+    match end {
+        End::Disconnect => {
+            drop(tx);
+            assert!(matches!(receiver.next().now_or_never(), Some(None)));
+            assert!(readings.try_recv().is_err());
+            let retained = receiver.partial();
+            assert!(matches!(
+                receiver.finish().now_or_never(),
+                Some(Err(ProviderError::Truncated))
+            ));
+            assert_eq!(retained.text(), draft.text());
+            assert_eq!(retained.origin, actual);
+        }
+        End::Complete => {
+            let terminal = loop {
+                let Some(Ok(frame)) = source.next().await else {
+                    panic!("source did not complete");
+                };
+                assert!(tx.unbounded_send(Ok(frame.clone())).is_ok());
+                if let Relayed::Done(response) = frame {
+                    break response;
+                }
+            };
+            assert_eq!(terminal.text(), "draft extended");
+            assert_eq!(terminal.usage.output_tokens, Some(5));
+            assert!(terminal.error.is_none());
+            let Some(Ok(response)) = receiver.finish().now_or_never() else {
+                panic!("Done must suffice with the sender still open");
+            };
+            assert_eq!(response.text(), terminal.text());
+            assert_eq!(response.origin, terminal.origin);
+            assert_eq!(response.usage, terminal.usage);
+        }
+        End::Cancel => {
+            assert!(!tx.is_closed());
+            drop(receiver);
+            assert!(tx.is_closed());
+        }
+    }
+}
+
+#[tokio::test]
+async fn metered_relay() {
+    for forward in [false, true] {
+        for end in [End::Disconnect, End::Complete, End::Cancel] {
+            let result = tokio::time::timeout(Duration::from_secs(3), exercise(forward, end)).await;
+            assert!(result.is_ok(), "timeout: forward={forward} end={end:?}");
+        }
+    }
+}

@@ -64,21 +64,24 @@ jobs:
       - name: Direct and erased response allocation controls
         shell: bash
         run: |
-          cd "$RUNNER_TEMP/base"
-          cp "$GITHUB_WORKSPACE/.github/type-study/probe.rs.in" crates/rig-http/tests/grand.rs
-          cargo test --locked -p rig-http --features test-utils --test grand --no-run
-          cargo check --locked -p rig-http --features test-utils
+          for label in base head; do
+            dir="$RUNNER_TEMP/base"
+            if [[ $label == head ]]; then dir="$GITHUB_WORKSPACE"; fi
+            cd "$dir"
+            cp "$GITHUB_WORKSPACE/.github/type-study/probe.rs.in" crates/rig-http/tests/grand.rs
+            cargo check --locked -p rig-http --features test-utils
+          done
           failed=0
-          for label in base mono fold alternate domain plain; do
+          for label in head base base head min; do
             echo "::group::candidate $label"
-            patch="$GITHUB_WORKSPACE/.github/type-study/$label.patch"
-            if [[ $label != base ]]; then git apply --unidiff-zero "$patch"; fi
+            dir="$RUNNER_TEMP/base"
+            if [[ $label == head ]]; then dir="$GITHUB_WORKSPACE"; fi
+            cd "$dir"
+            if [[ $label == min ]]; then git apply --unidiff-zero "$GITHUB_WORKSPACE/.github/type-study/min.patch"; fi
             cargo clean -p rig-http
             /usr/bin/time -f "$label check elapsed=%e peakKiB=%M" cargo check --locked -p rig-http --features test-utils || failed=1
             cargo test --locked -p rig-http --features test-utils --test grand -- --nocapture --test-threads=1 || failed=1
             cargo test --locked -p rig-http --features test-utils --lib --test integration || failed=1
-            if [[ $label != base ]]; then git apply -R --unidiff-zero "$patch"; fi
-            git diff --exit-code --stat
             echo '::endgroup::'
           done
           exit "$failed"
@@ -105,7 +108,6 @@ jobs:
       - name: Test external portable adapters
         shell: bash
         run: |
-          cd "$RUNNER_TEMP/base"
           cp -R "$GITHUB_WORKSPACE/.github/type-study/portable" portable
           cp Cargo.lock portable/
           cargo test --manifest-path portable/Cargo.toml
@@ -119,6 +121,44 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
-          cd "$RUNNER_TEMP/base"
           cp "$GITHUB_WORKSPACE/.github/type-study/observe.rs.in" crates/rig-core/tests/observe.rs
           cargo test --locked -p rig-core --features kit,test-utils --test observe -- --nocapture
+      - name: Check external decoder must feed its own reassembler
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          testfile=crates/rig-core/tests/wrong_document.rs
+          cp crates/rig-core/tests/integration/out_of_tree_decoder.rs "$testfile"
+          cargo check --locked -p rig-core --features kit,test-utils --test wrong_document
+          sed -i 's/impl Reassemble<Frame> for VendorDocument/impl Reassemble<Option<Frame>> for VendorDocument/;s/fn absorb(\&mut self, frame: \&Frame) {/fn absorb(\&mut self, item: \&Option<Frame>) { let Some(frame) = item else {return};/' "$testfile"
+          if cargo check --locked -p rig-core --features kit,test-utils --test wrong_document > "$RUNNER_TEMP/wrong.log" 2>&1; then exit 1; fi
+          grep -E 'Reassemble<Frame>|E0271' "$RUNNER_TEMP/wrong.log"
+      - name: Compare relay ownership and agent API consumers
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          failed=0
+          for dir in "$RUNNER_TEMP/base" "$GITHUB_WORKSPACE"; do
+            cd "$dir"
+            echo "::group::$(git rev-parse HEAD)"
+            for probe in relay_cost relay_probe; do
+              cp "$GITHUB_WORKSPACE/.github/type-study/$probe.rs.in" "crates/rig-core/tests/$probe.rs"
+              cargo test --locked -p rig-core --features kit,test-utils --test "$probe" -- --nocapture || failed=1
+            done
+            suite=crates/rig-agent/tests/application.rs
+            cp "$GITHUB_WORKSPACE/.github/type-study/application.rs.in" "$suite"
+            if cargo test --locked -p rig-agent --features derive,test-utils --test application; then
+              sed 's/\.set(REGION, "eu")/.set(REGION, true)/' "$suite" > crates/rig-agent/tests/bad_region.rs
+              cp "$suite" crates/rig-agent/tests/forged.rs
+              echo 'const FORGED: OptionKey<Schema<OpenAiShared>, bool> = OptionKey::new(OpenAiShared(()), &["forged"]);' >> crates/rig-agent/tests/forged.rs
+              for probe in bad_region forged; do
+                log="$RUNNER_TEMP/$probe.log"
+                if cargo test --locked -p rig-agent --features derive,test-utils --test "$probe" --no-run >"$log" 2>&1; then failed=1; fi
+                if [[ $probe == bad_region ]]; then grep -E 'IntoOpt|E0277' "$log" || failed=1; else grep -E 'private fields|E0423' "$log" || failed=1; fi
+              done
+            else
+              failed=1
+            fi
+            echo '::endgroup::'
+          done
+          exit "$failed"
