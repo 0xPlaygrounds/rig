@@ -89,6 +89,16 @@ jobs:
           done
           rustup show active-toolchain
 
+      - name: Include the PR choice regression in the draft baseline build
+        if: github.event.pull_request.draft
+        shell: bash
+        run: |
+          file=crates/rig-core/src/decision/tests.rs
+          {
+            printf '\n#[test]\n'
+            sed -n '/^fn distinct_choice_labels_must_remain_distinct_probability_keys(/,/^}/ { /extra: Default::default(),/d; p; }' "$file"
+          } >> "$RUNNER_TEMP/baseline/$file"
+
       - name: Compare pinned main and PR head
         shell: bash
         run: |
@@ -127,6 +137,27 @@ jobs:
             echo '::endgroup::'
           done
           exit "$failed"
+
+      - name: Verify the choice key collision fails only on pinned main
+        if: success() && github.event.pull_request.draft
+        shell: bash
+        run: |
+          test_name=decision::tests::distinct_choice_labels_must_remain_distinct_probability_keys
+          for revision in baseline head; do
+            if [[ $revision == baseline ]]; then cd "$RUNNER_TEMP/baseline"; else cd "$GITHUB_WORKSPACE"; fi
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/target-$revision"
+            log="$RUNNER_TEMP/choice-$revision.log"
+            status=0
+            cargo test --locked -p rig-core --lib -- --exact "$test_name" --format=pretty 2>&1 | tee "$log" || status=$?
+            if [[ $revision == baseline ]]; then
+              [[ $status == 101 ]]
+              grep -Fxq "test $test_name ... FAILED" "$log"
+              grep -Fxq 'Error: accepted two labels for one probability key' "$log"
+            else
+              [[ $status == 0 ]]
+              grep -Fxq "test $test_name ... ok" "$log"
+            fi
+          done
 
       - name: Verify ordinary regression tests detect two independent faults
         if: success() && github.event.pull_request.draft
