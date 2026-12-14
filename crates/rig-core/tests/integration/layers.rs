@@ -257,7 +257,9 @@ async fn omitted_retry_delay_distinguishes_deadline_from_exhaustion() -> Result<
                 omitted == expected,
                 "{retries} retries, {total_ms}ms: {omitted:?}"
             );
-            ensure!(http.seen().get(1).is_some_and(|(at, _, _)| *at == first));
+            let sends = http.seen();
+            ensure!(sends.len() == 2);
+            ensure!(sends.get(1).is_some_and(|(at, _, _)| *at == first));
         }
     }
     Ok(())

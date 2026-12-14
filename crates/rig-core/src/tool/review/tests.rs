@@ -25,6 +25,25 @@ fn deadline_is_exclusive_even_before_first_poll() {
 }
 
 #[test]
+fn cancellation_alone_wakes_and_settles_a_pending_review() {
+    let scope = CancelScope::new();
+    let clock = Manual::default();
+    let (review, wait) = Review::open(clock.clone(), AT, scope.token());
+    let mut task = tokio_test::task::spawn(wait);
+    assert!(task.poll().is_pending());
+    assert_eq!(clock.timers(), [AT]);
+    assert!(!task.is_woken());
+
+    let reason = CancelReason::Stopped(StopCause::User);
+    assert!(scope.cancel(reason.clone()));
+    assert!(task.is_woken());
+    let end = Arc::new(ReviewEnd::Cancelled(reason));
+    assert_eq!(task.poll(), Poll::Ready(end.clone()));
+    assert!(clock.timers().is_empty());
+    assert_eq!(review.decide(true), Err(end));
+}
+
+#[test]
 fn cancellation_wakes_and_beats_unobserved_expiry() {
     let scope = CancelScope::new();
     let clock = Manual::default();

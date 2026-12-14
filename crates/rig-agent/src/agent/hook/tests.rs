@@ -263,9 +263,17 @@ fn nested_selection_threads_candidates_and_stops_both_stacks() {
     let mut success = outer.clone();
     success.push(inner.clone());
     success.push(Route(HookAction::Continue));
+    let success_ctx = ctx();
     assert_eq!(
-        success.on_model_select(&ctx(), event),
+        success.on_model_select(&success_ctx, event),
         HookAction::select("inner")
+    );
+    assert_eq!(
+        success_ctx
+            .scratchpad()
+            .get::<Vec<String>>()
+            .unwrap_or_default(),
+        ["default", "outer", "inner", "inner"]
     );
 
     inner.push(Route(HookAction::stop("veto")));

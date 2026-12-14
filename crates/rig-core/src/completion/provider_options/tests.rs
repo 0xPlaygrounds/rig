@@ -40,6 +40,9 @@ impl Supports<FakeResponses> for Fake {
 impl Supports<FakeShared> for Other {
     const SECTION: &'static str = SHARED;
 }
+impl Supports<FakeChat> for Other {
+    const SECTION: &'static str = "other.chat";
+}
 impl OptionSchema for FakeShared {
     type Provider = Fake;
 }
@@ -247,6 +250,22 @@ fn a_bound_key_writes_the_other_providers_entry() {
     );
     // Bound to its own provider, a key writes what the unbound key writes.
     assert_eq!(ProviderOptions::new().set(TOP_K.on::<Fake>(), 5), top_k(5));
+}
+
+#[test]
+fn bound_map_and_list_keys_write_the_other_providers_sections() {
+    let set = ProviderOptions::new()
+        .insert(LOGIT_BIAS.on::<Other>(), 42, -1)
+        .push(TAGS.on::<Other>(), "a")
+        .push(TAGS.on::<Other>(), "b");
+    assert!(!set.contains::<Fake>());
+    assert_eq!(
+        set.get::<Other>(),
+        Some(sections(json!({
+            "other.chat": {"logit_bias": {"42": -1}},
+            "*": {"tags": ["a", "b"]}
+        })))
+    );
 }
 
 #[test]
@@ -721,6 +740,20 @@ fn a_reply_key_reads_its_field_of_its_providers_reply_on_its_routes() {
             .extra(COST)
             .is_err()
     );
+}
+
+#[test]
+fn a_bound_reply_key_uses_the_other_providers_route() {
+    let key = CHAT_ONLY.on::<Other>();
+    let raw = json!({"other": "value"});
+    let chat = CompletionResponse::new(
+        Vec::new(),
+        Usage::new(),
+        Origin::new("other.chat", "other", "fake-1"),
+        raw.clone(),
+    );
+    assert_eq!(chat.extra(key).ok().flatten().as_deref(), Some("value"));
+    assert!(matches!(reply("other", raw).extra(key), Ok(None)));
 }
 
 const ODD_KEY: Extra<FakeShared, String> = Extra::new(FakeShared(()), &["a~b", "c/d"]);
