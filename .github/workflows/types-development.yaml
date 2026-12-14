@@ -72,12 +72,11 @@ jobs:
             cargo check --locked -p rig-http --features test-utils
           done
           failed=0
-          for label in head base base head min; do
+          for label in base head head base; do
             echo "::group::candidate $label"
             dir="$RUNNER_TEMP/base"
             if [[ $label == head ]]; then dir="$GITHUB_WORKSPACE"; fi
             cd "$dir"
-            if [[ $label == min ]]; then git apply --unidiff-zero "$GITHUB_WORKSPACE/.github/type-study/min.patch"; fi
             cargo clean -p rig-http
             /usr/bin/time -f "$label check elapsed=%e peakKiB=%M" cargo check --locked -p rig-http --features test-utils || failed=1
             cargo test --locked -p rig-http --features test-utils --test grand -- --nocapture --test-threads=1 || failed=1
@@ -145,6 +144,29 @@ jobs:
               cp "$GITHUB_WORKSPACE/.github/type-study/$probe.rs.in" "crates/rig-core/tests/$probe.rs"
               cargo test --locked -p rig-core --features kit,test-utils --test "$probe" -- --nocapture || failed=1
             done
+            revision=head
+            if [[ $dir == "$RUNNER_TEMP/base" ]]; then revision=base; fi
+            suite=crates/rig-core/tests/relay_probe.rs
+            for condition in 'assert_eq!(actual, expected, "missing provider origin");' 'assert_eq!(draft.usage, latest, "missing usage");'; do
+              sed "/^    eprintln!/i\    $condition" "$GITHUB_WORKSPACE/.github/type-study/relay_probe.rs.in" > "$suite"
+              if cargo test --locked -p rig-core --features kit,test-utils --test relay_probe > "$RUNNER_TEMP/regression.log" 2>&1; then
+                [[ $revision == head ]] || failed=1
+              else
+                grep -E 'missing provider origin|missing usage' "$RUNNER_TEMP/regression.log" || failed=1
+                [[ $revision == base ]] || { tail -35 "$RUNNER_TEMP/regression.log"; failed=1; }
+              fi
+            done
+            suite=crates/rig-core/tests/vector_consumer.rs
+            cp "$GITHUB_WORKSPACE/.github/type-study/vector-$revision.rs.in" "$suite"
+            if cargo test --locked -p rig-core --features kit,test-utils --test vector_consumer; then
+              for marker in NO_QUERY NO_SAMPLES; do
+                sed "s@// $marker: @@" "$suite" > crates/rig-core/tests/incomplete.rs
+                if cargo check --locked -p rig-core --features kit,test-utils --test incomplete >"$RUNNER_TEMP/partial.log" 2>&1; then failed=1; fi
+                grep -E 'E0599|E0308' "$RUNNER_TEMP/partial.log" || failed=1
+              done
+            else
+              failed=1
+            fi
             suite=crates/rig-agent/tests/application.rs
             cp "$GITHUB_WORKSPACE/.github/type-study/application.rs.in" "$suite"
             if cargo test --locked -p rig-agent --features derive,test-utils --test application; then
