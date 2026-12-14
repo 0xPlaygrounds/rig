@@ -160,6 +160,16 @@ impl<M> Receipts<M> {
         })
     }
 
+    /// Outstanding commands and their admission metadata, without settling them.
+    pub(crate) fn pending(&self) -> impl Iterator<Item = (CommandId, &M)> {
+        self.0.iter().map(|entry| (entry.command, &entry.meta))
+    }
+
+    /// Update admission metadata without changing command order or deadlines.
+    pub(crate) fn metadata_mut(&mut self) -> impl Iterator<Item = &mut M> {
+        self.0.iter_mut().map(|entry| &mut entry.meta)
+    }
+
     /// Take the first eligible receipt, leaving mismatches in place.
     pub(crate) fn take(
         &mut self,

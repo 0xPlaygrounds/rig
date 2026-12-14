@@ -42,7 +42,7 @@ pub enum Question {
 pub enum Answer {
     Choice {
         choice: String,
-        #[serde(deserialize_with = "rig_core::json_utils::floats")]
+        #[serde(deserialize_with = "weights")]
         probabilities: BTreeMap<String, f64>,
         #[serde(deserialize_with = "rig_core::json_utils::floats")]
         confidence: f64,
@@ -50,8 +50,9 @@ pub enum Answer {
     Score {
         #[serde(deserialize_with = "rig_core::json_utils::floats")]
         score: f64,
-        #[serde(deserialize_with = "rig_core::json_utils::floats")]
+        #[serde(deserialize_with = "weights")]
         probabilities: BTreeMap<String, f64>,
+        #[serde(deserialize_with = "unique_map")]
         legend: BTreeMap<String, Value>,
         #[serde(deserialize_with = "rig_core::json_utils::floats")]
         confidence: f64,
@@ -93,7 +94,7 @@ pub struct Response {
 #[derive(Deserialize)]
 pub(super) struct Reply {
     pub model: String,
-    #[serde(deserialize_with = "unique_answers")]
+    #[serde(deserialize_with = "unique_map")]
     pub answers: BTreeMap<String, Answer>,
     #[serde(default, deserialize_with = "reported_usage")]
     pub usage: Option<Usage>,
@@ -101,26 +102,40 @@ pub(super) struct Reply {
     pub extra: BTreeMap<String, Value>,
 }
 
-fn unique_answers<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Answer>, D::Error> {
-    struct Answers;
-    impl<'de> Visitor<'de> for Answers {
-        type Value = BTreeMap<String, Answer>;
+// Read each buffered float through Value, never the map that still holds repeated labels.
+fn weights<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, f64>, D::Error> {
+    #[derive(Deserialize)]
+    struct Weight(#[serde(deserialize_with = "rig_core::json_utils::floats")] f64);
 
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("an object of named Jev answers")
-        }
+    d.deserialize_map(Unique(|Weight(p)| p))
+}
 
-        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-            let mut answers = BTreeMap::new();
-            while let Some((id, answer)) = map.next_entry::<String, Answer>()? {
-                if id.is_empty() || answers.insert(id, answer).is_some() {
-                    return Err(serde::de::Error::custom("empty or duplicate Jev answer ID"));
-                }
-            }
-            Ok(answers)
-        }
+fn unique_map<'de, D, T>(d: D) -> Result<BTreeMap<String, T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    d.deserialize_map(Unique(std::convert::identity::<T>))
+}
+
+struct Unique<T, U>(fn(T) -> U);
+
+impl<'de, T: Deserialize<'de>, U> Visitor<'de> for Unique<T, U> {
+    type Value = BTreeMap<String, U>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an object with unique Jev keys")
     }
-    d.deserialize_map(Answers)
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut entries = BTreeMap::new();
+        while let Some((key, value)) = map.next_entry::<String, T>()? {
+            if entries.insert(key, (self.0)(value)).is_some() {
+                return Err(serde::de::Error::custom("duplicate Jev key"));
+            }
+        }
+        Ok(entries)
+    }
 }
 
 /// Jev's `usage`: its token counters and, through OpenRouter, a `cost` in

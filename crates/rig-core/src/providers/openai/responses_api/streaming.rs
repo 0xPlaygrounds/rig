@@ -71,7 +71,10 @@ pub(crate) fn is_lifecycle_event(kind: &str) -> bool {
 /// body `stated`: `response.incomplete` and `response.failed` name theirs,
 /// and `response.completed` keeps a terminal `incomplete`, `failed` or
 /// `cancelled` its body states and is otherwise `completed`.
-pub(super) fn terminal_status(kind: &str, stated: Option<&str>) -> Option<&'static str> {
+pub(in crate::providers::openai) fn terminal_status(
+    kind: &str,
+    stated: Option<&str>,
+) -> Option<&'static str> {
     match kind {
         "response.completed" => match stated {
             Some("incomplete") => Some("incomplete"),
@@ -133,10 +136,14 @@ pub(super) fn done_body(body: &Value) -> WireEvent<ResponsesEvent> {
     WireEvent::Known(response_event(body.clone(), || body.to_string()))
 }
 
-fn error_envelope(body: &Value) -> bool {
-    body.get("error").is_some_and(|error| !error.is_null())
-        && body.get("output").is_none()
-        && body.get("status").is_none()
+/// An error event or an untagged error envelope instead of a response.
+pub(in crate::providers::openai) fn is_response_error(body: &Value) -> bool {
+    match body.str("type") {
+        Some(kind) => kind == "error",
+        None => body.get("error").is_some_and(|error| !error.is_null())
+            && body.get("output").is_none()
+            && body.get("status").is_none(),
+    }
 }
 
 /// Classify one payload by its `type`; a payload without one is the unary
@@ -145,6 +152,11 @@ pub fn classify_responses_payload(data: &str) -> WireEvent<ResponsesEvent> {
     if data.trim() == "[DONE]" {
         return WireEvent::Known(ResponsesEvent::Sentinel);
     }
+    classify_response_frame(data).map(|frame| response_event(frame, || data.to_owned()))
+}
+
+/// Classify the JSON frame before projecting errors to their verbatim payload.
+pub(in crate::providers::openai) fn classify_response_frame(data: &str) -> WireEvent<Value> {
     wire::classify_tagged_or_markers_value(
         data,
         "type",
@@ -153,7 +165,6 @@ pub fn classify_responses_payload(data: &str) -> WireEvent<ResponsesEvent> {
         true,
         8,
     )
-    .map(|frame| response_event(frame, || data.to_owned()))
 }
 
 /// Socket frames always carry a tag and also recognize `response.done`.
@@ -170,14 +181,15 @@ pub(super) fn classify_socket_payload(data: &str) -> WireEvent<ResponsesEvent> {
 }
 
 fn response_event(frame: Value, raw: impl FnOnce() -> String) -> ResponsesEvent {
+    if is_response_error(&frame) {
+        return ResponsesEvent::Failure(raw());
+    }
     match frame.str("type") {
-        Some("error") => ResponsesEvent::Failure(raw()),
         Some(kind) => ResponsesEvent::Frame {
             raw: (kind == "response.failed").then(raw),
             kind: kind.to_owned(),
             frame,
         },
-        None if error_envelope(&frame) => ResponsesEvent::Failure(raw()),
         None => ResponsesEvent::Whole(frame),
     }
 }

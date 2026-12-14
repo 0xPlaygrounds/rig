@@ -276,6 +276,17 @@ fn scrubbed(error: ProviderError) -> bool {
     matches!(error, ProviderError::Response(message) if !message.contains("PRIVATE"))
 }
 
+#[test]
+fn raw_answer_keeps_empty_probability_and_legend_keys() -> anyhow::Result<()> {
+    let raw = json!({
+        "type": "score", "score": 0.0, "confidence": 1.0,
+        "probabilities": {"": 0.75}, "legend": {"": "low"}
+    });
+    let answer: types::Answer = serde_json::from_str(&raw.to_string())?;
+    ensure!(serde_json::to_value(answer)? == raw);
+    Ok(())
+}
+
 #[tokio::test]
 async fn raw_answers_preserve_members_that_evaluation_must_reject() -> anyhow::Result<()> {
     let server = httpmock::MockServer::start_async().await;
@@ -311,6 +322,13 @@ async fn raw_answers_preserve_members_that_evaluation_must_reject() -> anyhow::R
 async fn jev_restores_distribution_score_and_mixed_boolean_invariants() -> anyhow::Result<()> {
     let server = httpmock::MockServer::start_async().await;
     let q = Choice::from_values("pick", ["a".to_owned(), "b".to_owned()])?.named("c")?;
+    let repeated = r#"{"c":{"type":"choice","choice":"a","confidence":1,
+        "probabilities":{"a":-1,"\u0061":0.75,"b":0.25}}}"#;
+    ensure!(
+        evaluate_reply(&server, "/repeat_choice", &q, repeated)
+            .await
+            .is_err_and(scrubbed)
+    );
     for (path, a, b, confidence) in [
         ("/unnorm", 0.5, 0.0, 0.5),
         ("/nonmax", 0.3, 0.7, 0.7),
@@ -326,6 +344,20 @@ async fn jev_restores_distribution_score_and_mixed_boolean_invariants() -> anyho
         ensure!(result.is_err_and(scrubbed), "{path}");
     }
     let sq = DynamicScore::new("rate", ["low", "high"])?.named("s")?;
+    for (path, probabilities, legend) in [
+        ("/repeat_score", r#""0":0,"1":2,"1":1"#, r#""0":"low","1":"high""#),
+        ("/repeat_legend", r#""0":0,"1":1"#, r#""0":"low","1":"PRIVATE","\u0031":"high""#),
+    ] {
+        let answers = format!(
+            r#"{{"s":{{"type":"score","score":1,"confidence":1,
+                "probabilities":{{{probabilities}}},"legend":{{{legend}}}}}}}"#
+        );
+        ensure!(
+            evaluate_reply(&server, path, &sq, &answers)
+                .await
+                .is_err_and(scrubbed)
+        );
+    }
     for (path, score, high) in [
         ("/bad_score", 99.0, "high"),
         ("/outside", 1.001, "high"),

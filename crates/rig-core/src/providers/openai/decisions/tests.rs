@@ -5,6 +5,29 @@ fn decode_response(value: Value) -> Result<DecisionResponse, ProviderError> {
 }
 
 #[test]
+fn repeated_answer_fields_cannot_change_the_interpretation() {
+    for fields in [
+        r#""type":"refusal","ty\u0070e":"predicate","probability":1"#,
+        r#""type":"predicate","probability":"PRIVATE","probability":1"#,
+        r#""type":"choice","choice":false,"choice":true"#,
+        r#""type":"score","score":-1,"score":1"#,
+        r#""type":"score","score":1,"confidence":null,"confidence":1"#,
+        r#""type":"score","score":1,"refusal":"PRIVATE","refusal":null"#,
+        r#""type":"refusal","reason":"PRIVATE","reason":"policy""#,
+        r#""refusal":{"message":"PRIVATE","message":"policy"}"#,
+    ] {
+        let raw = format!(r#"{{"answers":[{{{fields}}}]}}"#);
+        assert!(super::decode_response(raw.as_bytes()).is_err_and(|e| {
+            matches!(e, ProviderError::Response(_)) && !format!("{e} {e:?}").contains("PRIVATE")
+        }));
+    }
+    let raw = br#"{"answers":[{"type":"choice","choice":true,"vendor":0,"vendor":1}]}"#;
+    assert!(super::decode_response(raw).is_ok_and(|r| r.answers.first().is_some_and(|answer| {
+        json!(answer.extra()) == json!({"vendor":1})
+    })));
+}
+
+#[test]
 fn score_aliases_share_one_integer_domain() {
     for left in ["level", "score", "value"] {
         for right in ["level", "score", "value"] {

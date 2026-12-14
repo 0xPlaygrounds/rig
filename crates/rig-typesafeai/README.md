@@ -109,8 +109,9 @@ including bounded hundredth-rounding error; it does not silently renormalize the
 
 `types::Response` retains the original `answers` JSON, including repeated keys.
 For `call` and `evaluate`, Jev instead decodes the response object directly.
-It rejects empty and repeated answer IDs, checks distribution totals, winning
-choices and score means, and reads score keys as consecutive zero-based indices.
+It rejects empty answer IDs and repeated IDs, probability labels or legend keys.
+It checks distribution totals, winning choices and score means, and reads
+score keys as consecutive zero-based indices.
 The shared `Decide` fold aligns answers with the request and checks numeric
 bounds, alternatives and legend contents. Unknown top-level fields are returned
 in `DecisionResponse::extra`. Missing or malformed usage counters stay absent.

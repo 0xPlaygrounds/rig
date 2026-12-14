@@ -25,7 +25,7 @@ mod distribution;
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
-use serde::de::{MapAccess, Visitor};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
 use crate::completion::Usage;
@@ -41,7 +41,8 @@ use crate::wire::{
     Body, Decoder, Descriptor, Encoded, Flow, Mode, Out, Wire, WireEvent, WireFrame,
 };
 
-use self::distribution::{Distribution, decode_distribution};
+pub(super) use self::distribution::Members;
+use self::distribution::decode_distribution;
 use super::OpenAIConfig;
 use super::wire::{chat::reported, encoded};
 
@@ -70,9 +71,9 @@ impl Decisions {
 ///
 /// Distribution keys must be unique after conversion to the answer's key type.
 /// Rows prefer `level`, then `score`, then `value` for scores, and `choice`
-/// before `value` otherwise. Repeated distribution members are rejected, but
-/// refusals ignore distribution errors. Weights need not sum to one or favor
-/// the selected alternative.
+/// before `value` otherwise. Recognized answer and distribution members must
+/// be unique. Refusals ignore distribution errors. Weights need not sum to
+/// one or favor the selected alternative.
 ///
 /// Missing or null usage fields stay absent. Selected counts must be unsigned
 /// integers. Only a missing or null nested cache count selects the flat count.
@@ -306,16 +307,17 @@ fn decode_error(position: &str, category: &str) -> ProviderError {
 }
 
 #[derive(Deserialize)]
-struct Reply {
+struct Reply<'a> {
     model: Option<String>,
     usage: Option<Value>,
-    answers: Vec<WireAnswer>,
+    #[serde(borrow)]
+    answers: Vec<Members<&'a RawValue>>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
 
 pub(crate) fn decode_response(payload: &[u8]) -> Result<DecisionResponse, ProviderError> {
-    let reply: Reply = decode_known(payload).map_err(scrubbed_json_error)?;
+    let reply: Reply<'_> = decode_known(payload).map_err(scrubbed_json_error)?;
     Ok(DecisionResponse {
         model: reply.model,
         usage: reply.usage.as_ref().map(decode_usage).transpose()?,
@@ -366,53 +368,6 @@ fn decode_usage(usage: &Value) -> Result<Usage, ProviderError> {
         .cost(cost))
 }
 
-struct WireAnswer {
-    name: Option<String>,
-    distribution: Option<Distribution>,
-    fields: Map<String, Value>,
-}
-
-impl<'de> Deserialize<'de> for WireAnswer {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Collect;
-        impl<'de> Visitor<'de> for Collect {
-            type Value = WireAnswer;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an answer object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<WireAnswer, A::Error> {
-                let mut name: Option<Option<String>> = None;
-                let mut distribution = None;
-                let mut fields = Map::new();
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "name" if name.is_some() => {
-                            return Err(serde::de::Error::duplicate_field("name"));
-                        }
-                        "name" => name = Some(map.next_value()?),
-                        "distribution" if distribution.is_some() => {
-                            map.next_value::<Value>()?;
-                            distribution = Some(Distribution::Duplicate);
-                        }
-                        "distribution" => distribution = Some(map.next_value()?),
-                        _ => {
-                            fields.insert(key, map.next_value()?);
-                        }
-                    }
-                }
-                Ok(WireAnswer {
-                    name: name.flatten(),
-                    distribution,
-                    fields,
-                })
-            }
-        }
-        d.deserialize_map(Collect)
-    }
-}
-
 fn take_refusal_reason(fields: &mut Map<String, Value>) -> Option<String> {
     let reason = remove_preserving_order(fields, "reason");
     let message = remove_preserving_order(fields, "message");
@@ -431,12 +386,48 @@ fn answer_extra(mut fields: Map<String, Value>, known: &[&str]) -> AnswerExtra {
     fields.into()
 }
 
-impl WireAnswer {
+impl Members<&RawValue> {
     fn decode(self, index: usize) -> Result<Answer, ProviderError> {
-        let name = self.name;
-        let mut fields = self.fields;
         let error =
             |field: &str, category| decode_error(&format!("answers[{index}].{field}"), category);
+        let mut fields = Map::new();
+        let mut distribution = None;
+        let mut repeated = false;
+        for (key, raw) in self.0 {
+            // Defer even the shape check until we know this isn't a refusal.
+            if key == "distribution" {
+                repeated |= distribution.replace(raw).is_some();
+                continue;
+            }
+            let known = matches!(
+                key.as_str(),
+                "name" | "type" | "probability" | "choice" | "score" | "confidence"
+                    | "refusal" | "reason" | "message"
+            );
+            if known && fields.contains_key(&key) {
+                return Err(error(&key, "duplicate_key"));
+            }
+            let value = if key == "refusal" && raw.get().starts_with('{') {
+                let Members(entries) = decode_known::<Members>(raw.get().as_bytes())
+                    .map_err(scrubbed_json_error)?;
+                let mut obj = Map::new();
+                for (key, value) in entries {
+                    if matches!(key.as_str(), "reason" | "message") && obj.contains_key(&key) {
+                        return Err(error("refusal", "duplicate_key"));
+                    }
+                    obj.insert(key, value);
+                }
+                Value::Object(obj)
+            } else {
+                decode_known(raw.get().as_bytes()).map_err(scrubbed_json_error)?
+            };
+            fields.insert(key, value);
+        }
+        let name = match remove_preserving_order(&mut fields, "name") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(name)) => Some(name),
+            _ => return Err(error("name", "expected_string")),
+        };
         let refusal = remove_preserving_order(&mut fields, "refusal").filter(|v| !v.is_null());
         if refusal.is_some() || fields.get("type").and_then(Value::as_str) == Some("refusal") {
             let outer = take_refusal_reason(&mut fields);
@@ -458,6 +449,13 @@ impl WireAnswer {
                 extra: answer_extra(fields, &["choice", "score", "probability", "confidence"]),
             });
         }
+        if repeated {
+            return Err(error("distribution", "duplicate_key"));
+        }
+        let distribution = distribution
+            .map(|raw| decode_known(raw.get().as_bytes()))
+            .transpose()
+            .map_err(scrubbed_json_error)?;
         let required = |key: &str| {
             fields
                 .get(key)
@@ -470,7 +468,7 @@ impl WireAnswer {
         };
         let choices = |normalize: fn(ChoiceValue) -> ChoiceValue| {
             decode_distribution(
-                self.distribution.as_ref(),
+                distribution.as_ref(),
                 index,
                 &["choice", "value"],
                 |s| Some(normalize(s.into())),
@@ -503,7 +501,7 @@ impl WireAnswer {
                 score: required("score")?,
                 confidence: confidence()?,
                 distribution: decode_distribution(
-                    self.distribution.as_ref(),
+                    distribution.as_ref(),
                     index,
                     &["level", "score", "value"],
                     |s| s.parse().ok(),

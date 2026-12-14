@@ -17,26 +17,25 @@ pub(super) enum Distribution {
     Rows(Vec<Members>),
     Object(Members),
     Null,
-    // A refusal can follow even a malformed or repeated distribution.
     Invalid(IgnoredAny),
-    #[serde(skip)]
-    Duplicate,
 }
 
 // A JSON map would discard repeated members before the typed key check.
-pub(super) struct Members(Vec<(String, Value)>);
+pub(in crate::providers::openai) struct Members<T = Value>(
+    pub(in crate::providers::openai) Vec<(String, T)>,
+);
 
-impl<'de> Deserialize<'de> for Members {
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Members<T> {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Collect;
-        impl<'de> Visitor<'de> for Collect {
-            type Value = Members;
+        struct Collect<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Collect<T> {
+            type Value = Members<T>;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a distribution object")
+                f.write_str("a JSON object")
             }
 
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Members, A::Error> {
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut entries = Vec::new();
                 while let Some(entry) = map.next_entry()? {
                     entries.push(entry);
@@ -44,7 +43,7 @@ impl<'de> Deserialize<'de> for Members {
                 Ok(Members(entries))
             }
         }
-        d.deserialize_map(Collect)
+        d.deserialize_map(Collect(std::marker::PhantomData))
     }
 }
 
@@ -67,7 +66,6 @@ pub(super) fn decode_distribution<K: Ord>(
     };
     match distribution {
         None | Some(Distribution::Null) => return Ok(None),
-        Some(Distribution::Duplicate) => return Err(error("duplicate_key")),
         Some(Distribution::Object(Members(entries))) => {
             for (key, p) in entries {
                 insert(label(key), p)?;

@@ -98,6 +98,48 @@ fn decision_wins_over_response_and_other_inner_kinds_are_ignored() {
 }
 
 #[test]
+fn duplicate_checks_follow_the_selected_decision_route() {
+    let created = r#"{"event":{"type":"decision.created","answers":[],"answers":[]}}"#;
+    assert!(matches!(
+        decode_decision_frame("decision.event", created),
+        DecodedDecision::Ignore
+    ));
+    let failed = r#"{"delegation_id":"a","error":{"code":"blocked","message":"denied"},
+        "event":{"type":"unknown","type":"decision.completed","answers":[],"answers":[]}}"#;
+    assert!(matches!(decode_decision_frame("decision.failed", failed),
+        DecodedDecision::Failed { id, code: Some(code), message, .. }
+        if id.delegation.as_deref() == Some("a") && code == "blocked" && message == "denied"));
+    let done = r#"{"source":{"type":"input","type":"output"},"answers":[]}"#;
+    assert!(matches!(
+        decode_decision_frame("decision.completed", done),
+        DecodedDecision::Completed { source: None, .. }
+    ));
+}
+
+#[test]
+fn flat_decisions_keep_metadata_but_neither_shadowed_wrapper() {
+    let body = json!({
+        "type":"decision.completed", "decision":null, "response":{"vendor":"PRIVATE"},
+        "answers":[], "vendor":{"trace":42}
+    });
+    for (kind, frame) in [
+        ("decision.completed", body.clone()),
+        ("decision.event", json!({"type":"decision.event", "event":body})),
+    ] {
+        let DecodedDecision::Completed { decision, .. } =
+            decode_decision_frame(kind, &frame.to_string())
+        else {
+            panic!("expected a flat completion");
+        };
+        assert!(!format!("{decision:?}").contains("PRIVATE"));
+        assert_eq!(
+            decision.extra,
+            BTreeMap::from([("vendor".into(), json!({"trace":42}))])
+        );
+    }
+}
+
+#[test]
 fn usage_detail_spellings_and_cached_aliases_keep_their_precedence() {
     let usage = |usage: Value| {
         let raw = serde_json::value::to_raw_value(&usage).ok();

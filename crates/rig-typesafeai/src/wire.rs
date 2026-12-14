@@ -347,6 +347,9 @@ fn scrubbed_jev_json_error(error: serde_json::Error) -> ProviderError {
 }
 
 fn convert_answer((id, answer): (String, types::Answer)) -> Result<Answer, ProviderError> {
+    if id.is_empty() {
+        return Err(ProviderError::Response("empty Jev answer ID".into()));
+    }
     let name = Some(id);
     match answer {
         types::Answer::Noul { noul } => Ok(Answer::Predicate {

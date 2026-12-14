@@ -285,7 +285,7 @@ where
 
 /// Decode a known envelope from its original bytes so typed fields retain
 /// serde's duplicate-key checks. A decoding error is fatal to the reader.
-pub(crate) fn decode_known<T: serde::de::DeserializeOwned>(data: &[u8]) -> serde_json::Result<T> {
+pub(crate) fn decode_known<'de, T: serde::Deserialize<'de>>(data: &'de [u8]) -> serde_json::Result<T> {
     serde_json::from_slice(data)
 }
 
