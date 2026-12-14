@@ -17,11 +17,8 @@ use crate::wire::{Capabilities, Descriptor, Mode, Operation, Wire};
 pub(crate) trait ErasedModel<Op: Operation>: WasmCompatSend + WasmCompatSync {
     fn describe(&self) -> Descriptor<'_>;
 
-    fn open(
-        &self,
-        request: Op::Request,
-        exchange: Exchange,
-    ) -> Result<Streamed<Op>, ProviderError>;
+    fn open(&self, request: Op::Request, exchange: Exchange)
+    -> Result<Streamed<Op>, ProviderError>;
 
     fn dry_run(&self, request: Op::Request) -> Result<(), ProviderError>;
 }

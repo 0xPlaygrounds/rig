@@ -179,7 +179,9 @@ impl Serve for ModelAdapter<Completion> {
                 request,
                 stream: false,
             } => {
-                let result = model.finished(Arc::unwrap_or_clone(request), extensions).await;
+                let result = model
+                    .finished(Arc::unwrap_or_clone(request), extensions)
+                    .await;
                 let result = result.map(Arc::new);
                 Reply::Outcome(result.map(Answered::Completion).map_err(ErrorReport::from))
             }
