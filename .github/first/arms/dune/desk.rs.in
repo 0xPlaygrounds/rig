@@ -1,0 +1,166 @@
+use std::cell::Cell;
+
+use bench_port::{Branch, Day, End, Port, Report};
+use candidate::{Answer, Conversation, Event, Plan, Provider, Stop, Tool};
+use serde_json::json;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Opening,
+    Decision,
+    FollowUp,
+}
+
+struct DeskVendor {
+    port: Port,
+    history: Vec<String>,
+    phase: Phase,
+    command: Cell<bool>,
+    speech: Cell<bool>,
+}
+
+impl DeskVendor {
+    fn new(port: Port, history: Vec<String>) -> Self {
+        Self {
+            port,
+            phase: if history.is_empty() { Phase::Opening } else { Phase::FollowUp },
+            history,
+            command: Cell::new(false),
+            speech: Cell::new(false),
+        }
+    }
+}
+
+impl Provider<String> for DeskVendor {
+    type Payload = (Branch, Day);
+
+    async fn start(&mut self, prompt: &str, results: &[Answer<String>]) -> Result<(), Stop> {
+        let results = match results {
+            [] => json!([]),
+            [answer] if self.phase == Phase::Opening && answer.id == "lookup" => {
+                self.phase = Phase::Decision;
+                json!([{"id": answer.id, "branch": answer.value}])
+            }
+            _ => return Err(Stop::Invalid),
+        };
+        self.command.set(false);
+        self.speech.set(false);
+        let request = json!({"ask": prompt, "results": results, "history": self.history});
+        self.port.open(request.to_string()).await.map_err(|_| Stop::Interrupted)
+    }
+
+    async fn read(&mut self) -> Result<Option<String>, Stop> {
+        let line = self.port.pull().await.map_err(|_| Stop::Interrupted)?;
+        line.map(Some).ok_or(Stop::Interrupted)
+    }
+
+    fn decode(&self, line: &str) -> Result<Event<Self::Payload>, Stop> {
+        if line.len() >= 256 {
+            return Err(Stop::Invalid);
+        }
+        if let Some(text) = line.strip_prefix("say|") {
+            if !text.is_empty() {
+                self.speech.set(true);
+            }
+            return Ok(Event::Text(text.to_owned()));
+        }
+        if line == "done" {
+            let valid = match self.phase {
+                Phase::Opening => self.command.get() || self.speech.get(),
+                Phase::Decision => self.command.get() && self.speech.get(),
+                Phase::FollowUp => self.speech.get(),
+            };
+            return valid.then_some(Event::End).ok_or(Stop::Invalid);
+        }
+        if self.command.replace(true) {
+            return Err(Stop::Invalid);
+        }
+        match self.phase {
+            Phase::Opening => {
+                let title = line.strip_prefix("find|").ok_or(Stop::Invalid)?;
+                Ok(Event::Fragment {
+                    id: "lookup".into(),
+                    name: "lookup".into(),
+                    args: json!(title).to_string(),
+                })
+            }
+            Phase::Decision => {
+                let (branch, day) = line.strip_prefix("pick|")
+                    .and_then(|s| s.split_once('|')).ok_or(Stop::Invalid)?;
+                let branch = match branch {
+                    "East" => Branch::East,
+                    "West" => Branch::West,
+                    _ => return Err(Stop::Invalid),
+                };
+                let day = match day {
+                    "today" => Day::Today,
+                    "tomorrow" => Day::Tomorrow,
+                    _ => return Err(Stop::Invalid),
+                };
+                Ok(Event::Payload((branch, day)))
+            }
+            Phase::FollowUp => Err(Stop::Invalid),
+        }
+    }
+}
+
+fn end(stop: Stop) -> End {
+    match stop {
+        Stop::Interrupted => End::Interrupted,
+        Stop::Invalid => End::Invalid,
+        Stop::Refused(_) => End::Refused,
+        Stop::Limit => End::Limit,
+        Stop::Cancelled => End::Cancelled,
+    }
+}
+
+pub async fn desk(port: Port, question: &str, follow_up: &str) -> Report {
+    let tools = [Tool::<String> {
+        name: "lookup",
+        parse: |args| serde_json::from_str(args).map_err(|_| Stop::Invalid),
+    }];
+    let plan = Plan {
+        tools: &tools,
+        turns: 2,
+        frames_per_turn: 8,
+        frame_bytes: 256,
+    };
+    let mut history = vec![question.to_owned()];
+    let Conversation { log, outcome } = plan.run(
+        DeskVendor::new(port.clone(), Vec::new()),
+        question,
+        |_, title| {
+            let branch = port.find("lookup", &title);
+            history.push(title);
+            history.push(branch.clone());
+            branch
+        },
+        |delta| port.show(delta),
+    ).await;
+    let mut report = Report {
+        text: log.text,
+        pick: None,
+        total: None,
+        end: End::Complete,
+    };
+    match outcome {
+        Err(stop) => report.end = end(stop),
+        Ok(None) => (),
+        Ok(Some(decision)) => {
+            history.push(report.text.clone());
+            let follow = plan.run(
+                DeskVendor::new(port.clone(), history),
+                follow_up,
+                |_, title| port.find("lookup", &title),
+                |delta| port.show(delta),
+            ).await;
+            report.text.push_str(&follow.log.text);
+            match follow.outcome {
+                Ok(None) => report.pick = Some(decision),
+                Ok(Some(_)) => report.end = End::Invalid,
+                Err(stop) => report.end = end(stop),
+            }
+        }
+    }
+    report
+}

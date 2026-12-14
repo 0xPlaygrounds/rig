@@ -44,6 +44,7 @@ fn audit(c:&Case, r:&Report, trace:&[Event])->Vec<&'static str>{
             if i==0||!matches!(trace.get(i-1),Some(Event::Pull))||c.turns.get(opens.saturating_sub(1)).and_then(|t|t.get(frame.saturating_sub(1))).and_then(|v|v.get("say")).and_then(Value::as_str)!=Some(text.as_str()) {bad.push("display");}
             if shown==c.stop && i+1!=trace.len(){bad.push("after_cancel");}
           }
+          Event::Find(..)=>bad.push("unregistered"),
           Event::Add(id,x,y)=>{
             if !terminal||opens!=1 {bad.push("early_effect");}
             effects.push((id.clone(),*x,*y));answers.push(json!({"id":id,"sum":x.saturating_add(*y).saturating_add(7)}));

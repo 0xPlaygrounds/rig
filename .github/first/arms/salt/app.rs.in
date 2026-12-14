@@ -112,6 +112,7 @@ fn pickup(raw: &str) -> Option<(Branch, Day)> {
 }
 
 // Tool registration and pure preparation. The effect uses the service result.
+#[derive(PartialEq, Eq)]
 enum Tool {
     Add,
 }

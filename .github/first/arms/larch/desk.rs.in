@@ -1,0 +1,163 @@
+use std::cell::Cell;
+
+use bench_port::{Branch, Day, End, Port, Report};
+use candidate::{Event, Provider, Reply, Stop, Tools, stream};
+use serde_json::json;
+
+struct Stock {
+    title: String,
+    branch: String,
+}
+
+struct Catalog(Port);
+
+impl Tools<Stock> for Catalog {
+    type Action = String;
+
+    fn supports(&self, name: &str) -> bool {
+        name == "find"
+    }
+
+    fn prepare(&self, name: &str, args: &str) -> Option<String> {
+        self.supports(name).then(|| args.to_owned())
+    }
+
+    fn execute(&mut self, id: &str, title: String) -> Stock {
+        let branch = self.0.find(id, &title);
+        Stock { title, branch }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Turn {
+    First,
+    Finding,
+    Choosing,
+    Chosen,
+    FollowUp,
+}
+
+struct Vendor {
+    port: Port,
+    turn: Cell<Turn>,
+    spoke: Cell<bool>,
+    lines: usize,
+    history: Vec<String>,
+}
+
+impl Provider for Vendor {
+    type Selection = (Branch, Day);
+    type Output = Stock;
+
+    async fn start(&mut self, prompt: &str, replies: &[Reply<Stock>]) -> Result<(), Stop> {
+        self.lines = 0;
+        self.spoke.set(false);
+        let request = match (self.turn.get(), replies) {
+            (Turn::First | Turn::FollowUp, []) => {
+                json!({"ask": prompt, "results": [], "history": self.history})
+            }
+            (Turn::Finding, [reply]) if reply.id == "lookup" => {
+                let stock = &reply.output;
+                self.history = vec![prompt.to_owned(), stock.title.clone(), stock.branch.clone()];
+                self.turn.set(Turn::Choosing);
+                json!({"ask": prompt, "results": [{"id": reply.id, "branch": stock.branch}], "history": []})
+            }
+            _ => return Err(Stop::Invalid),
+        };
+        self.port.open(request.to_string()).await.map_err(|_| Stop::Interrupted)
+    }
+
+    async fn read(&mut self) -> Result<String, Stop> {
+        if self.lines >= 8 {
+            return Err(Stop::Limit);
+        }
+        self.lines += 1;
+        self.port.pull().await.map_err(|_| Stop::Interrupted)?.ok_or(Stop::Interrupted)
+    }
+
+    fn decode(&self, frame: &str) -> Result<Event<Self::Selection>, Stop> {
+        if frame.len() >= 256 {
+            return Err(Stop::Invalid);
+        }
+        if let Some(text) = frame.strip_prefix("say|") {
+            if !text.is_empty() {
+                self.spoke.set(true);
+            }
+            return Ok(Event::Text(text.to_owned()));
+        }
+        if frame == "done" {
+            return match self.turn.get() {
+                Turn::Choosing => Err(Stop::Invalid),
+                Turn::Chosen if !self.spoke.get() => Err(Stop::Invalid),
+                _ => Ok(Event::End),
+            };
+        }
+        match (self.turn.get(), frame.split_once('|')) {
+            (Turn::First, Some(("find", title))) => {
+                self.turn.set(Turn::Finding);
+                Ok(Event::Fragment {
+                    id: "lookup".into(),
+                    name: "find".into(),
+                    args: title.to_owned(),
+                })
+            }
+            (Turn::Choosing, Some(("pick", value))) => {
+                let (branch, day) = value.split_once('|').ok_or(Stop::Invalid)?;
+                let branch = match branch {
+                    "East" => Branch::East,
+                    "West" => Branch::West,
+                    _ => return Err(Stop::Invalid),
+                };
+                let day = match day {
+                    "today" => Day::Today,
+                    "tomorrow" => Day::Tomorrow,
+                    _ => return Err(Stop::Invalid),
+                };
+                self.turn.set(Turn::Chosen);
+                Ok(Event::Selection((branch, day)))
+            }
+            _ => Err(Stop::Invalid),
+        }
+    }
+}
+
+fn ending(stop: Stop) -> End {
+    match stop {
+        Stop::Invalid => End::Invalid,
+        Stop::Interrupted => End::Interrupted,
+        Stop::Refused => End::Refused,
+        Stop::Limit => End::Limit,
+        Stop::Cancelled => End::Cancelled,
+    }
+}
+
+pub async fn desk(port: Port, question: &str, follow_up: &str) -> Report {
+    let mut vendor = Vendor {
+        port: port.clone(),
+        turn: Cell::new(Turn::First),
+        spoke: Cell::new(false),
+        lines: 0,
+        history: Vec::new(),
+    };
+    let mut tools = Catalog(port.clone());
+    let answer = stream(&mut vendor, question, &mut tools, |text| port.show(text)).await;
+    let mut report = Report { text: answer.text, pick: None, total: None, end: End::Complete };
+    match answer.outcome {
+        Err(stop) => report.end = ending(stop),
+        Ok(None) => {}
+        Ok(Some(pick)) => {
+            report.pick = Some(pick);
+            vendor.history.push(report.text.clone());
+            vendor.turn.set(Turn::FollowUp);
+            let last = stream(&mut vendor, follow_up, &mut (), |text| port.show(text)).await;
+            report.text.push_str(&last.text);
+            if let Err(stop) = last.outcome {
+                report.end = ending(stop);
+                if stop == Stop::Invalid {
+                    report.pick = None;
+                }
+            }
+        }
+    }
+    report
+}

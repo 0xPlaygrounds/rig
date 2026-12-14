@@ -16,11 +16,13 @@ jobs:
       matrix:
         include:
           - group: north
-            arms: 'quartz larch fir dune'
+            arms: 'dune fir larch quartz'
           - group: east
-            arms: 'reed elm kite'
+            arms: 'kite elm reed moss'
           - group: west
-            arms: 'salt ash fern'
+            arms: 'fern ash salt birch'
+          - group: added
+            arms: 'rain flint'
           - group: south
             arms: 'oak'
     runs-on: ubuntu-latest
@@ -67,12 +69,23 @@ jobs:
             cp "$study/arms/$arm/lib.rs.in" candidate/lib.rs
             cp "$study/arms/$arm/app.rs.in" app/lib.rs
             if [[ $arm == oak ]]; then
+              sed -i '/^\[dependencies\]$/a wasm-bindgen = "=0.2.129"' app/Cargo.toml
+              sed -i 's/#\[unsafe(no_mangle)\]/#[wasm_bindgen::prelude::wasm_bindgen]/' app/labwasm.rs
               for f in candidate/Cargo.toml app/Cargo.toml; do
                 echo "rig-core = { path = \"$GITHUB_WORKSPACE/crates/rig-core\", default-features = false, features = [\"kit\",\"test-utils\",\"derive\"] }" >> "$f"
                 echo "rig-agent = { path = \"$GITHUB_WORKSPACE/crates/rig-agent\", default-features = false, features = [\"derive\",\"test-utils\"] }" >> "$f"
                 echo 'async-stream = "=0.3.6"' >> "$f"
                 echo 'thiserror = "=2.0.21"' >> "$f"
               done
+            fi
+            cp "$study/app/challenge.rs.in" app/challenge.rs
+            printf '\n[[bin]]\nname="challenge"\npath="challenge.rs"\n' >> app/Cargo.toml
+            if [[ -f "$study/arms/$arm/desk.rs.in" ]]; then
+              cp "$study/app/desk_main.rs.in" app/desk_main.rs
+              cp "$study/arms/$arm/desk.rs.in" app/desk.rs
+              printf '\n[[bin]]\nname="desk"\npath="desk_main.rs"\n' >> app/Cargo.toml
+              rustfmt --edition 2024 app/desk.rs || failed=1
+              printf '%s\0' app/desk.rs | "$measure" --top=0 > "$out/desk.tsv" || failed=1
             fi
             rustfmt --edition 2024 candidate/lib.rs app/lib.rs || failed=1
             printf '%s\0' candidate/lib.rs app/lib.rs | "$measure" --top=0 > "$out/source.tsv" || failed=1
@@ -88,10 +101,17 @@ jobs:
             else
               echo "$arm failed to build"; tail -60 "$out/native.txt"; failed=1
             fi
+            if ! timeout 100s cargo run --locked --release -p application --bin challenge > "$out/challenge.txt" 2>&1; then failed=1; tail -25 "$out/challenge.txt"; fi
+            if [[ -f app/desk.rs ]] && ! timeout 100s cargo run --locked --release -p application --bin desk > "$out/desk.txt" 2>&1; then failed=1; tail -35 "$out/desk.txt"; fi
             if cargo build --locked -p application --lib --release --target wasm32-unknown-unknown > "$out/wasm.txt" 2>&1; then
               file=target/wasm32-unknown-unknown/release/application.wasm
               stat -c %s "$file" >> "$out/binary.txt"
-              if timeout 15s node -e 'const mod=new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));const inst=new WebAssembly.Instance(mod,{});if(inst.exports.concierge_check()!==1)throw Error("smoke");console.log("wasm OK")' "$file" >> "$out/wasm.txt" 2>&1; then echo "$arm wasm OK"; else tail -15 "$out/wasm.txt"; failed=1; fi
+              if [[ $arm == oak ]]; then
+                wasm="$RUNNER_TEMP/glue/bin/wasm-bindgen"
+                cargo install --locked --debug --root "$RUNNER_TEMP/glue" wasm-bindgen-cli --version 0.2.129 --bin wasm-bindgen > "$out/glue.txt" 2>&1
+                "$wasm" --target nodejs --out-dir target/js "$file"
+                if timeout 15s node -e 'if(require("./target/js/application.js").concierge_check()!==1)throw Error("smoke");console.log("wasm OK")' >> "$out/wasm.txt" 2>&1; then echo "$arm wasm OK"; else tail -15 "$out/wasm.txt"; failed=1; fi
+              elif timeout 15s node -e 'const mod=new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));const inst=new WebAssembly.Instance(mod,{});if(inst.exports.concierge_check()!==1)throw Error("smoke");console.log("wasm OK")' "$file" >> "$out/wasm.txt" 2>&1; then echo "$arm wasm OK"; else tail -15 "$out/wasm.txt"; failed=1; fi
             else tail -40 "$out/wasm.txt"; failed=1; fi
             echo '::endgroup::'
           done

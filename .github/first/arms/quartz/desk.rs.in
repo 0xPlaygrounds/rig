@@ -1,0 +1,184 @@
+use bench_port::{Branch, Day, End, Port, Report};
+use candidate::{Limits, Observation, Provider, Receipt, Stop, Tools};
+use serde_json::json;
+use std::cell::{Cell, RefCell};
+
+struct Stock<'a> {
+    port: &'a Port,
+    record: RefCell<Option<(String, String)>>,
+}
+
+impl Tools for Stock<'_> {
+    type Job = String;
+    type Output = String;
+
+    fn supports(&self, name: &str) -> bool {
+        name == "find"
+    }
+
+    fn prepare(&self, name: &str, args: &str) -> Result<String, Stop> {
+        if !self.supports(name) {
+            return Err(Stop::Invalid);
+        }
+        serde_json::from_str(args).map_err(|_| Stop::Invalid)
+    }
+
+    fn execute(&self, id: &str, title: String) -> String {
+        let branch = self.port.find(id, &title);
+        self.record.replace(Some((title, branch.clone())));
+        branch
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Initial,
+    Decision,
+    FollowUp,
+}
+
+struct Wire<'a> {
+    port: &'a Port,
+    history: &'a [String],
+    phase: Cell<Phase>,
+    spoke: Cell<bool>,
+    action: Cell<bool>,
+    lines: Cell<usize>,
+}
+
+impl Provider<String> for Wire<'_> {
+    type Pick = (Branch, Day);
+
+    async fn open(&self, prompt: &str, results: &[Receipt<String>]) -> Result<(), Stop> {
+        let (phase, results) = match results {
+            [] if self.history.is_empty() => (Phase::Initial, json!([])),
+            [] => (Phase::FollowUp, json!([])),
+            [r] if self.history.is_empty() && r.id == "lookup" => (
+                Phase::Decision,
+                json!([{"id": r.id, "branch": r.output}]),
+            ),
+            _ => return Err(Stop::Invalid),
+        };
+        self.phase.set(phase);
+        self.spoke.set(false);
+        self.action.set(false);
+        self.lines.set(0);
+        let request = json!({"ask": prompt, "results": results, "history": self.history});
+        self.port.open(request.to_string()).await.map_err(|_| Stop::Interrupted)
+    }
+
+    async fn next(&self) -> Result<Option<String>, Stop> {
+        if self.lines.get() >= 8 {
+            return Err(Stop::Invalid);
+        }
+        let line = self.port.pull().await.map_err(|_| Stop::Interrupted)?
+            .ok_or(Stop::Interrupted)?;
+        self.lines.set(self.lines.get() + 1);
+        if line.len() >= 256 {
+            return Err(Stop::Invalid);
+        }
+        Ok(Some(line))
+    }
+
+    fn decode(&self, frame: &str) -> Result<Observation<Self::Pick>, Stop> {
+        let phase = self.phase.get();
+        if frame == "done" {
+            let valid = match phase {
+                Phase::Initial => self.action.get() || self.spoke.get(),
+                Phase::Decision => self.action.get() && self.spoke.get(),
+                Phase::FollowUp => self.spoke.get(),
+            };
+            return valid.then_some(Observation::End).ok_or(Stop::Invalid);
+        }
+        if let Some(text) = frame.strip_prefix("say|") {
+            self.spoke.set(true);
+            return Ok(Observation::Text(text.to_owned()));
+        }
+        if self.action.get() {
+            return Err(Stop::Invalid);
+        }
+        let action = match phase {
+            Phase::Initial => {
+                let title = frame.strip_prefix("find|").ok_or(Stop::Invalid)?;
+                Observation::Fragment {
+                    id: "lookup".into(),
+                    name: "find".into(),
+                    args: serde_json::to_string(title).map_err(|_| Stop::Invalid)?,
+                }
+            }
+            Phase::Decision => {
+                let (branch, day) = frame.strip_prefix("pick|")
+                    .and_then(|s| s.split_once('|')).ok_or(Stop::Invalid)?;
+                let branch = match branch {
+                    "East" => Branch::East,
+                    "West" => Branch::West,
+                    _ => return Err(Stop::Invalid),
+                };
+                let day = match day {
+                    "today" => Day::Today,
+                    "tomorrow" => Day::Tomorrow,
+                    _ => return Err(Stop::Invalid),
+                };
+                Observation::Pick((branch, day))
+            }
+            Phase::FollowUp => return Err(Stop::Invalid),
+        };
+        self.action.set(true);
+        Ok(action)
+    }
+}
+
+async fn answer(
+    port: &Port,
+    stock: &Stock<'_>,
+    prompt: &str,
+    history: &[String],
+    text: &mut String,
+) -> Result<Option<(Branch, Day)>, Stop> {
+    let wire = Wire {
+        port,
+        history,
+        phase: Cell::new(Phase::Initial),
+        spoke: Cell::new(false),
+        action: Cell::new(false),
+        lines: Cell::new(0),
+    };
+    let limits = Limits {
+        turns: if history.is_empty() { 2 } else { 1 },
+        frames: 16,
+        bytes_per_frame: 256,
+    };
+    let journal = limits.observe(&wire, prompt, stock, |event| {
+        if let Observation::Text(delta) = event {
+            text.push_str(delta);
+            port.show(delta)
+        } else {
+            true
+        }
+    }).await;
+    journal.status()?;
+    Ok(journal.pick().copied())
+}
+
+pub async fn desk(port: Port, question: &str, follow_up: &str) -> Report {
+    let stock = Stock { port: &port, record: RefCell::new(None) };
+    let mut text = String::new();
+    let result = async {
+        let pick = answer(&port, &stock, question, &[], &mut text).await?;
+        if pick.is_some() {
+            let (title, branch) = stock.record.take().ok_or(Stop::Invalid)?;
+            let history = [question.to_owned(), title, branch, text.clone()];
+            answer(&port, &stock, follow_up, &history, &mut text).await?;
+        }
+        Ok(pick)
+    }.await;
+    let end = match result {
+        Ok(_) => End::Complete,
+        Err(Stop::Interrupted) => End::Interrupted,
+        Err(Stop::Invalid) => End::Invalid,
+        Err(Stop::Refused) => End::Refused,
+        Err(Stop::Cancelled) => End::Cancelled,
+        Err(Stop::Limit) => End::Limit,
+    };
+    Report { text, pick: result.ok().flatten(), total: None, end }
+}

@@ -107,8 +107,6 @@ impl<W: Wire<Op = Completion>, T: Transport<W>, A: Tool> Client<W, T, A> {
     ) -> Result<Option<P>, Failure> {
         let invalid = || Failure::Invalid;
         let definition = Arc::new(tool_definition(&self.tool));
-        let policy = TurnPolicy::new([A::NAME.to_owned()].into(), None, Some(OUTPUT.into()))
-            .map_err(|_| invalid())?;
         let mut run = AgentRun::new(prompt).max_turns(self.max_turns);
         loop {
             match run.next_step().map_err(|_| invalid())? {
@@ -119,13 +117,16 @@ impl<W: Wire<Op = Completion>, T: Transport<W>, A: Tool> Client<W, T, A> {
                     let response = self.read(request, progress, show).await;
                     progress.tokens = prior.zip(progress.tokens).and_then(|(a, b)| a.checked_add(b));
                     let response = response?;
-                    let mut calls = response.tool_calls();
-                    if calls.any(|call| call.function.name.as_str() == OUTPUT)
-                        && response.tool_calls().count() != 1
-                    {
+                    // A configured output tool makes ordinary text subject to JSON
+                    // validation. Only the wire's structured variant opts into it.
+                    let structured = response.tool_calls().any(|call| call.function.name.as_str() == OUTPUT);
+                    if structured && response.tool_calls().count() != 1 {
                         return Err(invalid());
                     }
-                    let outcome = run.model_response(ModelTurn::from_policy(&response, policy.clone()))
+                    let policy = TurnPolicy::new(
+                        [A::NAME.to_owned()].into(), None, structured.then(|| OUTPUT.to_owned()),
+                    ).map_err(|_| invalid())?;
+                    let outcome = run.model_response(ModelTurn::from_policy(&response, policy))
                         .map_err(|_| invalid())?;
                     if !matches!(outcome, ModelTurnOutcome::Continue { .. }) {
                         return Err(invalid());

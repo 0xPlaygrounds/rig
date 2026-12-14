@@ -1,0 +1,164 @@
+use bench_port::{Branch, Day, End, Port, Report};
+use candidate::{Chat, Connection, Event, Invalid, Limits, Model, Receipt, Stop};
+use serde_json::json;
+use std::cell::{Cell, RefCell};
+
+struct Wire(Port);
+
+impl Connection for Wire {
+    type Error = u16;
+
+    async fn start(&mut self, request: String) -> Result<(), u16> {
+        self.0.open(request).await
+    }
+
+    async fn next(&mut self) -> Result<Option<String>, u16> {
+        self.0.pull().await
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Initial,
+    Finding,
+    Choosing,
+    Chosen,
+    FollowUp,
+}
+
+struct Vendor<'a> {
+    history: &'a [&'a str],
+    phase: Cell<Phase>,
+    spoke: Cell<bool>,
+}
+
+impl Model for Vendor<'_> {
+    type Output = (Branch, Day);
+    type Reply = String;
+
+    fn request(&self, prompt: &str, replies: &[Receipt<String>]) -> String {
+        self.spoke.set(false);
+        self.phase.set(if !self.history.is_empty() {
+            Phase::FollowUp
+        } else if replies.is_empty() {
+            Phase::Initial
+        } else {
+            Phase::Choosing
+        });
+        let results: Vec<_> = replies.iter().map(|r| {
+            json!({"id": r.id, "branch": r.value})
+        }).collect();
+        json!({"ask": prompt, "results": results, "history": self.history}).to_string()
+    }
+
+    fn decode(&self, line: &str) -> Result<Event<Self::Output>, Invalid> {
+        let phase = self.phase.get();
+        if line == "done" {
+            return match phase {
+                Phase::Finding => Ok(Event::Done),
+                Phase::Choosing => Err(Invalid),
+                _ if self.spoke.get() => Ok(Event::Done),
+                _ => Err(Invalid),
+            };
+        }
+        let (kind, payload) = line.split_once('|').ok_or(Invalid)?;
+        match kind {
+            "say" => {
+                self.spoke.set(true);
+                Ok(Event::Text(payload.to_owned()))
+            }
+            "find" if phase == Phase::Initial && !payload.is_empty() => {
+                self.phase.set(Phase::Finding);
+                Ok(Event::Call {
+                    id: "lookup".into(),
+                    name: "find".into(),
+                    fragment: json!(payload).to_string(),
+                })
+            }
+            "pick" if phase == Phase::Choosing => {
+                let (branch, day) = payload.split_once('|').ok_or(Invalid)?;
+                let branch = match branch {
+                    "East" => Branch::East,
+                    "West" => Branch::West,
+                    _ => return Err(Invalid),
+                };
+                let day = match day {
+                    "today" => Day::Today,
+                    "tomorrow" => Day::Tomorrow,
+                    _ => return Err(Invalid),
+                };
+                self.phase.set(Phase::Chosen);
+                Ok(Event::Output((branch, day)))
+            }
+            _ => Err(Invalid),
+        }
+    }
+}
+
+fn chat<'a>(port: &Port, history: &'a [&'a str]) -> Chat<'a, Vendor<'a>, Wire> {
+    Chat::new(
+        Vendor {
+            history,
+            phase: Cell::new(Phase::Initial),
+            spoke: Cell::new(false),
+        },
+        Wire(port.clone()),
+        Limits {
+            turns: if history.is_empty() { 2 } else { 1 },
+            lines: 8,
+            bytes_per_line: 255,
+        },
+    )
+}
+
+fn end(reason: Stop<u16>) -> End {
+    match reason {
+        Stop::Transport(_) | Stop::Eof => End::Interrupted,
+        Stop::Invalid => End::Invalid,
+        Stop::Limit => End::Limit,
+        Stop::Cancelled => End::Cancelled,
+        Stop::Refused(_) => End::Refused,
+    }
+}
+
+pub async fn desk(port: Port, question: &str, follow_up: &str) -> Report {
+    let lookup = RefCell::new(None);
+    let first = {
+        let mut session = chat(&port, &[]);
+        session.tool("find", |title: &String| !title.is_empty(), |id, title| {
+            let branch = port.find(id, &title);
+            lookup.replace(Some((title, branch.clone())));
+            branch
+        });
+        session.stream(question, |delta| port.show(delta)).await
+    };
+    let mut report = Report {
+        text: first.text,
+        pick: None,
+        total: None,
+        end: End::Complete,
+    };
+    match first.outcome {
+        Err(reason) => report.end = end(reason),
+        Ok(None) => (),
+        Ok(Some(pick)) => {
+            let Some((title, branch)) = lookup.into_inner() else {
+                report.end = End::Invalid;
+                return report;
+            };
+            let history = [question, title.as_str(), branch.as_str(), report.text.as_str()];
+            let last = chat(&port, &history)
+                .stream(follow_up, |delta| port.show(delta))
+                .await;
+            report.text.push_str(&last.text);
+            report.pick = Some(pick);
+            if let Err(reason) = last.outcome {
+                report.end = end(reason);
+                if report.end == End::Invalid {
+                    report.pick = None;
+                }
+            }
+        }
+    }
+    report
+}

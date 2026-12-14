@@ -1,0 +1,152 @@
+use std::cell::Cell;
+
+use bench_port::{Branch, Day, End, Port, Report};
+use candidate::{Budget, Event, Outcome, Provider, Stop, Tool, converse};
+use serde_json::json;
+
+struct Stock {
+    id: String,
+    branch: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Initial,
+    Lookup,
+    Decision,
+    Selected,
+    FollowUp,
+}
+
+struct Vendor<'a> {
+    port: &'a Port,
+    history: &'a [&'a str],
+    phase: Cell<Phase>,
+    spoke: Cell<bool>,
+}
+
+impl Provider for Vendor<'_> {
+    type Value = (Branch, Day);
+    type Reply = Stock;
+
+    async fn start(&mut self, prompt: &str, replies: &[Stock]) -> Result<(), Stop> {
+        let results = match (self.phase.get(), replies) {
+            (Phase::Initial | Phase::FollowUp, []) => json!([]),
+            (Phase::Lookup, [stock]) => {
+                self.phase.set(Phase::Decision);
+                json!([{"id": stock.id, "branch": stock.branch}])
+            }
+            _ => return Err(Stop::Invalid),
+        };
+        self.spoke.set(false);
+        let request = json!({"ask": prompt, "history": self.history, "results": results});
+        self.port.open(request.to_string()).await.map_err(|_| Stop::Interrupted)
+    }
+
+    async fn read(&mut self) -> Result<String, Stop> {
+        self.port.pull().await.map_err(|_| Stop::Interrupted)?.ok_or(Stop::Interrupted)
+    }
+
+    fn decode(&self, line: &str) -> Result<Event<Self::Value>, Stop> {
+        let phase = self.phase.get();
+        if line == "done" {
+            return match phase {
+                Phase::Lookup => Ok(Event::End),
+                Phase::Decision => Err(Stop::Invalid),
+                _ if self.spoke.get() => Ok(Event::End),
+                _ => Err(Stop::Invalid),
+            };
+        }
+        match line.split_once('|') {
+            Some(("say", text)) => {
+                self.spoke.set(true);
+                Ok(Event::Text(text.to_owned()))
+            }
+            Some(("find", title)) if phase == Phase::Initial => {
+                self.phase.set(Phase::Lookup);
+                Ok(Event::Call {
+                    id: "lookup".into(),
+                    name: "find".into(),
+                    fragment: title.to_owned(),
+                })
+            }
+            Some(("pick", choice)) if phase == Phase::Decision => {
+                let (branch, day) = choice.split_once('|').ok_or(Stop::Invalid)?;
+                let branch = match branch {
+                    "East" => Branch::East,
+                    "West" => Branch::West,
+                    _ => return Err(Stop::Invalid),
+                };
+                let day = match day {
+                    "today" => Day::Today,
+                    "tomorrow" => Day::Tomorrow,
+                    _ => return Err(Stop::Invalid),
+                };
+                self.phase.set(Phase::Selected);
+                Ok(Event::Value((branch, day)))
+            }
+            _ => Err(Stop::Invalid),
+        }
+    }
+}
+
+async fn ask(
+    port: &Port,
+    prompt: &str,
+    history: &[&str],
+    saved: &mut Option<(String, String)>,
+) -> Outcome<(Branch, Day)> {
+    let follow = !history.is_empty();
+    let source = Vendor {
+        port,
+        history,
+        phase: Cell::new(if follow { Phase::FollowUp } else { Phase::Initial }),
+        spoke: Cell::new(false),
+    };
+    let tool = Tool {
+        name: "find",
+        decode: |title: &str| Ok::<_, Stop>(title.to_owned()),
+        execute: |id: &str, title: String| {
+            let branch = port.find(id, &title);
+            *saved = Some((title, branch.clone()));
+            Stock { id: id.to_owned(), branch }
+        },
+    };
+    let budget = Budget {
+        turns: if follow { 1 } else { 2 },
+        records: 8,
+        record_bytes: 255,
+    };
+    converse(source, prompt, budget, tool, |delta| port.show(delta)).await
+}
+
+fn failure(text: String, stop: Stop) -> Report {
+    let end = match stop {
+        Stop::Invalid => End::Invalid,
+        Stop::Interrupted => End::Interrupted,
+        Stop::Refused => End::Refused,
+        Stop::Cancelled => End::Cancelled,
+        Stop::Limit => End::Limit,
+    };
+    Report { text, pick: None, total: None, end }
+}
+
+pub async fn desk(port: Port, question: &str, follow_up: &str) -> Report {
+    let mut saved = None;
+    let Outcome { mut text, result, .. } = ask(&port, question, &[], &mut saved).await;
+    let pick = match (result, saved) {
+        (Err(stop), _) => return failure(text, stop),
+        (Ok(None), None) => None,
+        (Ok(Some(choice)), Some((title, branch))) => {
+            let history = [question, title.as_str(), branch.as_str(), text.as_str()];
+            let last = ask(&port, follow_up, &history, &mut None).await;
+            text.push_str(&last.text);
+            if let Err(stop) = last.result {
+                return failure(text, stop);
+            }
+            Some(choice)
+        }
+        _ => return failure(text, Stop::Invalid),
+    };
+    Report { text, pick, total: None, end: End::Complete }
+}

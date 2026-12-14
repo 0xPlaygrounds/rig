@@ -1,0 +1,38 @@
+use bench_port::{Event, End, script};
+use futures::FutureExt;
+use serde_json::json;
+
+async fn invalid(input: &str) -> (bool,bool) {
+    let (p,a)=script(vec![vec![Ok(input.to_owned()),Ok(r#"{"end":true}"#.into())]],0,true);
+    let r=application::play(p,"strict").await;
+    let clean=a.events().iter().all(|e| !matches!(e,Event::Add(..)));
+    (clean&&r.end==End::Invalid&&r.pick.is_none(),clean)
+}
+async fn trial(){
+    let mut lost=0;
+    for (id,input) in [
+        ("selection_array",r#"{"pick":["East","today"]}"#),
+        ("branch_object",r#"{"pick":{"branch":{"East":null},"day":"today"}}"#),
+        ("call_array",r#"{"call":["a","add","{\"x\":1,\"y\":2}"]}"#),
+        ("arguments_array",r#"{"call":{"id":"a","name":"add","args":"[1,2]"}}"#),
+        ("duplicate_argument",r#"{"call":{"id":"a","name":"add","args":"{\"x\":1,\"x\":3,\"y\":2}"}}"#),
+        ("float",r#"{"call":{"id":"a","name":"add","args":"{\"x\":1.0,\"y\":2}"}}"#),
+        ("duplicate_selection",r#"{"pick":{"branch":"West","day":"today"},"p\u0069ck":{"branch":"East","day":"today"}}"#),
+        ("trailing",r#"{"end":true}[]"#),
+        ("false_end",r#"{"end":false}"#),
+        ("null_pick",r#"{"pick":null}"#),
+    ] {
+        let result=std::panic::AssertUnwindSafe(invalid(input)).catch_unwind().await;
+        println!("ATTACK {id} valid_rejection={} no_effect={}",matches!(result,Ok((true,true))),matches!(result,Ok((_,true))));
+        if !matches!(result,Ok((true,true))){lost+=1;}
+    }
+    let (p,a)=script(vec![vec![Ok(r#"{"native":null}"#.to_string());64]],0,true);
+    let report=application::play(p,"eof").await;
+    println!("AMBIGUOUS exact_unterminated {:?} pulls={}",report.end,a.events().iter().filter(|e|matches!(e,Event::Pull)).count());
+    let mut turn=vec![Ok(json!({"usage":7}).to_string()),Ok(json!({"call":{"id":"a","name":"add","args":"{\"x\":1,\"y\":2}"}}).to_string()),Ok(json!({"end":true}).to_string())];
+    let (p,_)=script(vec![std::mem::take(&mut turn)],0,true);
+    let report=application::play(p,"second").await;
+    println!("AMBIGUOUS unopened {:?} usage={:?}",report.end,report.total);
+    println!("CHALLENGE misses={lost}");
+}
+fn main(){futures::executor::block_on(trial());}

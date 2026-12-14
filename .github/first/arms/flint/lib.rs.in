@@ -1,0 +1,166 @@
+//! Pull-driven operators for record streams and bounded feedback.
+
+use std::ops::{AsyncFnMut, ControlFlow};
+
+use futures::{Stream, StreamExt, stream};
+use serde::de::DeserializeOwned;
+
+// Source: a poll requests at most one record. No lookahead at the bound.
+pub fn lines<E, F, Fut>(
+    read: F,
+    count: usize,
+    bytes: usize,
+    limit: E,
+) -> impl Stream<Item = Result<String, E>>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Option<String>, E>>,
+{
+    stream::try_unfold((read, count, limit), move |(mut read, left, limit)| async move {
+        if left == 0 {
+            return Err(limit);
+        }
+        let Some(line) = read().await? else {
+            return Ok(None);
+        };
+        if line.len() > bytes {
+            return Err(limit);
+        }
+        Ok(Some((line, (read, left - 1, limit))))
+    })
+}
+
+// Sink: the downstream decision precedes any further demand.
+pub async fn until<T, E, B>(
+    source: impl Stream<Item = Result<T, E>>,
+    eof: E,
+    mut sink: impl FnMut(T) -> Result<ControlFlow<B>, E>,
+) -> Result<B, E> {
+    let mut source = std::pin::pin!(source);
+    while let Some(item) = source.next().await {
+        if let ControlFlow::Break(value) = sink(item?)? {
+            return Ok(value);
+        }
+    }
+    Err(eof)
+}
+
+// Feedback: a continuation is data. Only admitted edges can perform effects.
+pub async fn feedback<I, C, B, E>(
+    mut input: I,
+    budget: usize,
+    limit: E,
+    mut node: impl AsyncFnMut(I) -> Result<ControlFlow<B, C>, E>,
+    mut edge: impl FnMut(C) -> Result<I, E>,
+) -> Result<B, E> {
+    for remaining in (0..budget).rev() {
+        match node(input).await? {
+            ControlFlow::Break(output) => return Ok(output),
+            ControlFlow::Continue(_) if remaining == 0 => return Err(limit),
+            ControlFlow::Continue(next) => input = edge(next)?,
+        }
+    }
+    Err(limit)
+}
+
+// Incremental text with an optional observer. A rejected delta is retained.
+#[derive(Default)]
+pub struct Transcript(pub String);
+
+impl Transcript {
+    pub fn append(&mut self, delta: &str, observer: Option<&mut dyn FnMut(&str) -> bool>) -> bool {
+        self.0.push_str(delta);
+        observer.is_none_or(|show| show(delta))
+    }
+}
+
+// Each segment reports its own cumulative counter.
+#[derive(Default)]
+pub struct Usage(Vec<Option<u64>>);
+
+impl Usage {
+    pub fn begin(&mut self) {
+        self.0.push(None);
+    }
+
+    pub fn report(&mut self, value: u64) {
+        if let Some(last) = self.0.last_mut() {
+            *last = Some(value);
+        }
+    }
+
+    pub fn total(&self) -> Option<u64> {
+        self.0.first()?;
+        self.0.iter().try_fold(0_u64, |sum, value| sum.checked_add((*value)?))
+    }
+}
+
+// Tool fragments remain inert until the whole batch has passed validation.
+#[derive(Default)]
+pub struct Calls(Vec<(String, String, String)>);
+
+#[derive(Debug)]
+pub enum CallError {
+    Identity,
+    Arguments,
+}
+
+impl Calls {
+    pub fn push(&mut self, id: String, name: String, args: String) -> Result<(), CallError> {
+        if id.is_empty() || name.is_empty() {
+            return Err(CallError::Identity);
+        }
+        if let Some((_, old, body)) = self.0.iter_mut().find(|(key, _, _)| key == &id) {
+            if old != &name {
+                return Err(CallError::Identity);
+            }
+            body.push_str(&args);
+        } else {
+            self.0.push((id, name, args));
+        }
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn prepare<A: DeserializeOwned, R, F: FnMut(&str, A) -> R>(
+        self,
+        tool: Tool<F>,
+        valid: impl Fn(&A) -> bool,
+    ) -> Result<Prepared<A, F>, CallError> {
+        let mut batch = Vec::new();
+        for (id, name, body) in self.0 {
+            if name != tool.name {
+                return Err(CallError::Identity);
+            }
+            let args = serde_json::from_str(&body).map_err(|_| CallError::Arguments)?;
+            if !valid(&args) {
+                return Err(CallError::Arguments);
+            }
+            batch.push((id, args));
+        }
+        Ok(Prepared(batch, tool.run))
+    }
+}
+
+pub struct Tool<F> {
+    pub name: &'static str,
+    pub run: F,
+}
+
+pub struct Prepared<A, F>(Vec<(String, A)>, F);
+
+impl<A, F> Prepared<A, F> {
+    pub fn execute<R>(self) -> Vec<(String, R)>
+    where
+        F: FnMut(&str, A) -> R,
+    {
+        let Self(batch, mut run) = self;
+        batch.into_iter().map(|(id, args)| {
+            let result = run(&id, args);
+            (id, result)
+        }).collect()
+    }
+}

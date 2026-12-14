@@ -10,7 +10,7 @@ pub enum End { Complete, Refused, Invalid, Interrupted, Cancelled, Limit }
 #[derive(Debug,Clone)]
 pub struct Report { pub text:String, pub pick:Option<(Branch,Day)>, pub total:Option<u64>, pub end:End }
 #[derive(Debug,Clone,PartialEq)]
-pub enum Event { Open(String), Pull, Show(String), Add(String,i64,i64) }
+pub enum Event { Open(String), Pull, Show(String), Find(String,String), Add(String,i64,i64) }
 struct State {
     turns: VecDeque<VecDeque<Result<String,u16>>>,
     active: Option<VecDeque<Result<String,u16>>>,
@@ -53,6 +53,10 @@ impl Port {
         s.log.push(Event::Show(delta.to_owned()));
         s.shows+=1;
         s.shows!=s.cancel
+    }
+    pub fn find(&self,id:&str,title:&str)->String {
+        self.0.lock().unwrap().log.push(Event::Find(id.into(),title.into()));
+        if title.starts_with('N') { "East".into() } else { "West".into() }
     }
     pub fn add(&self,id:&str,x:i64,y:i64)->i64 {
         self.0.lock().unwrap().log.push(Event::Add(id.into(),x,y));

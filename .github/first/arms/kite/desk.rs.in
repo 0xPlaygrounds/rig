@@ -1,0 +1,155 @@
+use bench_port::{Branch, Day, End, Port, Report};
+use candidate::{Budget, Event, Failure, Model, Reply, Tool, chat};
+use futures::{Stream, stream};
+use serde_json::json;
+
+struct Lookup<'a> {
+    port: Port,
+    record: &'a mut Vec<String>,
+}
+
+impl Tool for Lookup<'_> {
+    const NAME: &'static str = "find";
+    type Input = String;
+    type Output = String;
+
+    fn prepare(&self, arguments: &str) -> Result<String, Failure> {
+        Ok(arguments.to_owned())
+    }
+
+    fn invoke(&mut self, id: &str, title: String) -> String {
+        let branch = self.port.find(id, &title);
+        self.record.extend([title, branch.clone()]);
+        branch
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Phase { Initial, Decision, FollowUp }
+
+struct Lines {
+    port: Port,
+    phase: Phase,
+    spoke: bool,
+    action: bool,
+}
+
+impl Lines {
+    async fn next(&mut self) -> Result<Event<(Branch, Day)>, Failure> {
+        let line = self.port.pull().await.map_err(|_| Failure::Interrupted)?
+            .ok_or(Failure::Interrupted)?;
+        if line.len() >= 256 {
+            return Err(Failure::Invalid);
+        }
+        if line == "done" {
+            let valid = match self.phase {
+                Phase::Initial => self.action || self.spoke,
+                Phase::Decision => self.action && self.spoke,
+                Phase::FollowUp => self.spoke,
+            };
+            return valid.then_some(Event::End).ok_or(Failure::Invalid);
+        }
+        let (tag, value) = line.split_once('|').ok_or(Failure::Invalid)?;
+        match (self.phase, tag) {
+            (_, "say") => {
+                self.spoke |= !value.is_empty();
+                Ok(Event::Text(value.to_owned()))
+            }
+            (Phase::Initial, "find") if !self.action && !value.is_empty() => {
+                self.action = true;
+                Ok(Event::Fragment {
+                    id: "lookup".into(),
+                    name: Lookup::NAME.into(),
+                    args: value.to_owned(),
+                })
+            }
+            (Phase::Decision, "pick") if !self.action => {
+                let (branch, day) = value.split_once('|').ok_or(Failure::Invalid)?;
+                let branch = match branch {
+                    "East" => Branch::East,
+                    "West" => Branch::West,
+                    _ => return Err(Failure::Invalid),
+                };
+                let day = match day {
+                    "today" => Day::Today,
+                    "tomorrow" => Day::Tomorrow,
+                    _ => return Err(Failure::Invalid),
+                };
+                self.action = true;
+                Ok(Event::Pick((branch, day)))
+            }
+            _ => Err(Failure::Invalid),
+        }
+    }
+}
+
+struct Vendor<'a> {
+    port: Port,
+    history: &'a [String],
+}
+
+impl Model<String> for Vendor<'_> {
+    type Pick = (Branch, Day);
+
+    async fn turn(&mut self, prompt: &str, results: &[Reply<String>])
+        -> Result<impl Stream<Item = Result<Event<Self::Pick>, Failure>>, Failure>
+    {
+        let (phase, results) = match (self.history.is_empty(), results) {
+            (true, []) => (Phase::Initial, json!([])),
+            (true, [r]) => (Phase::Decision, json!([{"id": r.id, "branch": r.value}])),
+            (false, []) => (Phase::FollowUp, json!([])),
+            _ => return Err(Failure::Invalid),
+        };
+        let request = json!({"ask": prompt, "results": results, "history": self.history});
+        self.port.open(request.to_string()).await.map_err(|_| Failure::Interrupted)?;
+        let lines = Lines { port: self.port.clone(), phase, spoke: false, action: false };
+        Ok(stream::unfold(Some(lines), |state| async move {
+            let mut lines = state?;
+            let event = lines.next().await;
+            let more = !matches!(event, Err(_) | Ok(Event::End));
+            Some((event, more.then_some(lines)))
+        }))
+    }
+}
+
+fn end(failure: Failure) -> End {
+    match failure {
+        Failure::Invalid => End::Invalid,
+        Failure::Interrupted => End::Interrupted,
+        Failure::Limit => End::Limit,
+        Failure::Refused => End::Refused,
+        Failure::Cancelled => End::Cancelled,
+    }
+}
+
+pub async fn desk(port: Port, question: &str, follow_up: &str) -> Report {
+    let mut history = vec![question.to_owned()];
+    let first = chat(
+        Vendor { port: port.clone(), history: &[] },
+        question,
+        Lookup { port: port.clone(), record: &mut history },
+        Budget { turns: 2, events_per_turn: 8 },
+        |delta| port.show(delta),
+    ).await;
+    let mut report = Report { text: first.text, pick: None, total: None, end: End::Complete };
+    match first.outcome {
+        Err(failure) => report.end = end(failure),
+        Ok(None) => (),
+        Ok(Some(pick)) => {
+            history.push(report.text.clone());
+            let last = chat(
+                Vendor { port: port.clone(), history: &history },
+                follow_up,
+                Lookup { port: port.clone(), record: &mut Vec::new() },
+                Budget { turns: 1, events_per_turn: 8 },
+                |delta| port.show(delta),
+            ).await;
+            report.text.push_str(&last.text);
+            match last.outcome {
+                Ok(_) => report.pick = Some(pick),
+                Err(failure) => report.end = end(failure),
+            }
+        }
+    }
+    report
+}

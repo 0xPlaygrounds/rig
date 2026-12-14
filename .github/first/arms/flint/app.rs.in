@@ -1,0 +1,215 @@
+use std::ops::ControlFlow::{Break, Continue};
+
+use bench_port::{Branch, Day, End, Port, Report};
+use candidate::{Calls, Tool, Transcript, Usage, feedback, lines, until};
+use futures::TryStreamExt;
+use serde::{Deserialize, Deserializer};
+use serde_json::value::RawValue;
+
+// Require named fields. Serde also accepts positional arrays for structs.
+fn object<T: serde::de::DeserializeOwned, E: serde::de::Error>(raw: &RawValue) -> Result<T, E> {
+    if !raw.get().starts_with('{') {
+        return Err(E::custom("expected object"));
+    }
+    serde_json::from_str(raw.get()).map_err(E::custom)
+}
+
+// Vendor definition: request rendering, event discrimination and wire vocabulary.
+mod vendor {
+    use super::*;
+    use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
+    use serde_json::json;
+
+    pub fn request(prompt: &str, replies: Vec<(String, i64)>) -> String {
+        let results: Vec<_> = replies.into_iter().map(|(id, sum)| {
+            json!({"id": id, "sum": sum})
+        }).collect();
+        json!({"ask": prompt, "results": results}).to_string()
+    }
+
+    #[derive(Deserialize)]
+    pub struct Call {
+        pub id: String,
+        pub name: String,
+        pub args: String,
+    }
+
+    #[derive(Deserialize)]
+    enum Site { East, West }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum Date { Today, Tomorrow }
+
+    #[derive(Deserialize)]
+    struct Pickup {
+        branch: Site,
+        day: Date,
+    }
+
+    pub enum Frame {
+        Say(String),
+        Call(Call),
+        Pick(Branch, Day),
+        Usage(u64),
+        Native,
+        Refuse,
+        End,
+    }
+
+    struct Envelope;
+
+    impl<'de> Visitor<'de> for Envelope {
+        type Value = Frame;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("one vendor event")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Frame, M::Error> {
+            let mut event = None;
+            while let Some(key) = map.next_key::<String>()? {
+                let frame = match key.as_str() {
+                    "say" => Frame::Say(map.next_value()?),
+                    "call" => Frame::Call(object(map.next_value::<&RawValue>()?)?),
+                    "pick" => {
+                        let p: Pickup = object(map.next_value::<&RawValue>()?)?;
+                        let branch = match p.branch {
+                            Site::East => Branch::East,
+                            Site::West => Branch::West,
+                        };
+                        let day = match p.day {
+                            Date::Today => Day::Today,
+                            Date::Tomorrow => Day::Tomorrow,
+                        };
+                        Frame::Pick(branch, day)
+                    }
+                    "usage" => Frame::Usage(map.next_value()?),
+                    "native" => {
+                        map.next_value::<IgnoredAny>()?;
+                        Frame::Native
+                    }
+                    "refuse" => {
+                        map.next_value::<String>()?;
+                        Frame::Refuse
+                    }
+                    "end" if map.next_value::<bool>()? => Frame::End,
+                    "end" => return Err(M::Error::custom("expected end: true")),
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                        continue;
+                    }
+                };
+                if event.replace(frame).is_some() {
+                    return Err(M::Error::custom("multiple events"));
+                }
+            }
+            event.ok_or_else(|| M::Error::custom("missing event"))
+        }
+    }
+
+    pub fn decode(line: String) -> Result<Frame, End> {
+        let mut parser = serde_json::Deserializer::from_str(&line);
+        let event = parser.deserialize_map(Envelope).map_err(|_| End::Invalid)?;
+        parser.end().map_err(|_| End::Invalid)?;
+        Ok(event)
+    }
+}
+
+// Application's tool schema and policy.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Add {
+    x: i64,
+    y: i64,
+}
+
+struct Arguments(Add);
+
+impl<'de> Deserialize<'de> for Arguments {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(d)?;
+        object(&raw).map(Self)
+    }
+}
+
+fn valid(Arguments(add): &Arguments) -> bool {
+    let range = -1_000_000..=1_000_000;
+    range.contains(&add.x) && range.contains(&add.y)
+}
+
+// Client composition. Both modes collect partial output, even on error.
+pub async fn collect(port: Port, prompt: &str) -> Report {
+    concierge(port, prompt, None).await
+}
+
+pub async fn play(port: Port, prompt: &str) -> Report {
+    let display = port.clone();
+    let mut show = move |s: &str| display.show(s);
+    concierge(port, prompt, Some(&mut show)).await
+}
+
+async fn concierge(
+    port: Port,
+    prompt: &str,
+    mut observer: Option<&mut dyn FnMut(&str) -> bool>,
+) -> Report {
+    use vendor::Frame;
+    let mut text = Transcript::default();
+    let mut usage = Usage::default();
+    let service = port.clone();
+    let add = move |id: &str, Arguments(a): Arguments| service.add(id, a.x, a.y);
+
+    let turn = async |replies: Vec<(String, i64)>| {
+        usage.begin();
+        port.open(vendor::request(prompt, replies)).await.map_err(|_| End::Interrupted)?;
+        let read = || async { port.pull().await.map_err(|_| End::Interrupted) };
+        let frames = lines(read, 64, 4096, End::Limit).and_then(|line| {
+            std::future::ready(vendor::decode(line))
+        });
+        let mut calls = Calls::default();
+        let mut pick = None;
+        let tool = Tool { name: "add", run: add.clone() };
+        until(frames, End::Interrupted, |frame| {
+            match frame {
+                Frame::Say(delta) => {
+                    let display = observer.as_mut().map(|f| &mut **f as &mut dyn FnMut(&str) -> bool);
+                    if !text.append(&delta, display) {
+                        return Err(End::Cancelled);
+                    }
+                }
+                Frame::Call(call) => {
+                    if call.name != tool.name {
+                        return Err(End::Invalid);
+                    }
+                    calls.push(call.id, call.name, call.args).map_err(|_| End::Invalid)?;
+                }
+                Frame::Pick(branch, day) => {
+                    if pick.replace((branch, day)).is_some() {
+                        return Err(End::Invalid);
+                    }
+                }
+                Frame::Usage(value) => usage.report(value),
+                Frame::Native => (),
+                Frame::Refuse => return Err(End::Refused),
+                Frame::End => return Ok(Break(())),
+            }
+            Ok(Continue(()))
+        }).await?;
+
+        if calls.is_empty() {
+            Ok(Break(pick))
+        } else if pick.is_some() {
+            Err(End::Invalid)
+        } else {
+            let ready = calls.prepare(tool, valid).map_err(|_| End::Invalid)?;
+            Ok(Continue(ready))
+        }
+    };
+    let result = feedback(Vec::new(), 2, End::Limit, turn, |batch| Ok(batch.execute())).await;
+    let (pick, end) = match result {
+        Ok(pick) => (pick, End::Complete),
+        Err(reason) => (None, reason),
+    };
+    Report { text: text.0, pick, total: usage.total(), end }
+}
