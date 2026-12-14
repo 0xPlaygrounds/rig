@@ -623,7 +623,11 @@ impl Fallback {
         self
     }
 
-    fn matches(&self, error: &ProviderError) -> bool {
+    /// Whether the error's failure class or HTTP status matches this policy.
+    /// A match alone does not authorize replay. The driver also requires
+    /// uncommitted output and an available model the request can switch to.
+    #[must_use]
+    pub fn matches(&self, error: &ProviderError) -> bool {
         if self.on.contains(&error.failure_class()) {
             return true;
         }
