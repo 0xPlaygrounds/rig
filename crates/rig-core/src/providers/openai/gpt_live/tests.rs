@@ -2081,6 +2081,33 @@ fn a_receipted_standalone_run_cannot_claim_the_sole_pending_delegation() {
 }
 
 #[test]
+fn delegated_responses_accept_duplicates_but_not_new_ids_at_capacity() {
+    let mut bench = holding_backend();
+    bench.read([backend_owner("A", "r0")]);
+    let created = |i: usize| {
+        json!({"type":"response.event","delegation_id":"A","event":{
+            "type":"response.created","response":{"id":format!("r{i}")}
+        }})
+    };
+    for i in (1..MAX_PENDING_DECISIONS).chain([0]) {
+        bench.read([created(i)]);
+        let _ = bench.told();
+    }
+    let pending = &bench.session.machine().pending_backend_delegations;
+    assert_eq!(
+        pending.front().map(|owner| owner.response_ids.len()),
+        Some(MAX_PENDING_DECISIONS)
+    );
+    let overflow = created(MAX_PENDING_DECISIONS);
+    let frame = crate::link::Recv::Frame(LiveLane::Control, overflow.to_string());
+    bench.link.script().inbound.push_back(frame);
+    assert!(matches!(
+        bench.turn(),
+        std::task::Poll::Ready(Err(ProviderError::Response(_)))
+    ));
+}
+
+#[test]
 fn outstanding_standalone_responses_fail_closed_at_capacity() {
     let mut bench = holding_backend();
     let mut owned = backend_call_of("y");
@@ -2116,7 +2143,7 @@ fn outstanding_standalone_responses_fail_closed_at_capacity() {
 
 #[test]
 fn a_receipted_run_resumes_the_sole_delegation_whose_tools_are_answered() {
-    for nested in [true, false] {
+    for (nested, failed) in [(true, false), (false, false), (true, true), (false, true)] {
         let mut bench = holding_backend();
         bench.read([backend_owner("A", "a"), backend_call()]);
         bench.read(stream(1, true));
@@ -2137,12 +2164,29 @@ fn a_receipted_run_resumes_the_sole_delegation_whose_tools_are_answered() {
         assert!(bench.session.machine().standalone_responses.is_empty());
         assert!(bench.session.machine().held_for_backend);
         let _ = bench.told();
-        bench.read([backend_completion("resumed")]);
+        bench.read([backend_failure("unrelated")]);
+        assert!(bench.session.machine().held_for_backend);
+        assert_eq!(bench.session.machine().pending_backend_delegations.len(), 1);
+        bench.read([if failed {
+            backend_failure("resumed")
+        } else {
+            backend_completion("resumed")
+        }]);
         let released = |ev: &LiveEvent<GptLiveEvent>| {
             let why = ReplyEndReason::Backend;
             matches!(ev, LiveEvent::ReplyEnded { reply: 1, why: end, .. } if *end == why)
         };
-        assert!(bench.told().iter().any(released), "nested: {nested}");
+        assert!(
+            bench.told().iter().any(released),
+            "nested: {nested}, failed: {failed}"
+        );
+        assert!(
+            bench
+                .session
+                .machine()
+                .pending_backend_delegations
+                .is_empty()
+        );
         assert!(!bench.session.machine().held_for_backend);
     }
 }
@@ -2659,6 +2703,30 @@ fn a_late_backend_result_cannot_answer_a_new_client_call_after_rollover() {
         panic!("expected one client result")
     };
     assert_eq!(text(frame, "/type"), "session.commentary.append");
+}
+
+#[test]
+fn unreceipted_standalone_completion_blocks_new_calls_but_allows_withdrawal() {
+    let mut bench = holding_backend();
+    bench.read([standalone_call("x", "a")]);
+    assert!(matches!(
+        bench.told().last(),
+        Some(LiveEvent::ToolCall { call, .. }) if call == "x"
+    ));
+    bench.read([backend_completion("a"), standalone_call("y", "a")]);
+    assert!(matches!(
+        bench.told().as_slice(),
+        [
+            LiveEvent::Native(GptLiveEvent::Backend { .. }),
+            LiveEvent::Native(GptLiveEvent::Backend { .. })
+        ]
+    ));
+    bench.read([backend_failure("a")]);
+    let withdrawn = CallEnd::Closed {
+        why: CallClosed::Withdrawn,
+        unsent: false,
+    };
+    assert_eq!(call_ends(&bench.told()), [(1, "x".into(), withdrawn)]);
 }
 
 #[test]

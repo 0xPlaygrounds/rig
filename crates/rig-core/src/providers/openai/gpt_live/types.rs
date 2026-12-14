@@ -439,6 +439,13 @@ pub enum GptLiveControl {
     BackendItem(Value),
     /// Trigger a Responses backend turn (`response.create`) without holding the
     /// voice's speech.
+    ///
+    /// The command does not distinguish an independent turn from a continuation.
+    /// When the `response.created` receipt arrives with a fresh response id and
+    /// no delegation id, the turn continues the sole pending Responses delegation
+    /// if at least one of its tool calls has been answered and none are waiting.
+    /// For an independent turn, wait for that delegation to finish or use a
+    /// different session.
     RunBackend,
 }
 
