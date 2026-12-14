@@ -242,6 +242,88 @@ async fn idle_after_refusal_spends_only_matching_typed_retries() -> Result<()> {
 }
 
 #[tokio::test]
+async fn idle_primary_cannot_consume_the_hedges_refusal() -> Result<()> {
+    use rig_core::driver::Hedge;
+
+    let clock = ManualClock::default();
+    let after = Duration::from_secs(1);
+    let idle = Duration::from_secs(2);
+    // Both attempts have the same status so the result does not depend on error preference.
+    let status = StatusCode::FORBIDDEN;
+    let scripts = vec![
+        SseScript::Refused(status, "0"),
+        SseScript::Refused(status, "0"),
+    ];
+    let http = SseHttp::new(clock.clone(), scripts);
+    let model = OpenAIConfig::new("sk-test")
+        .connect(DynHttpClient::new(http.clone()))
+        .chat("gpt-4o-mini")
+        .with_clock(Arc::new(clock.clone()))
+        .layer(Hedge::after(after))
+        .layer(StallPolicy::new(idle).with_resend_before_output(1));
+    let finish = model.stream(CompletionRequest::new("hello"))?.finish();
+    tokio::pin!(finish);
+    ensure!(futures::poll!(&mut finish).is_pending());
+    clock.advance(after);
+    ensure!(futures::poll!(&mut finish).is_pending());
+    ensure!(http.sent_times() == [Duration::ZERO, after]);
+    clock.advance(idle - after);
+    ensure!(futures::poll!(&mut finish).is_pending());
+    clock.advance(after);
+    let std::task::Poll::Ready(Err(error)) = futures::poll!(&mut finish) else {
+        anyhow::bail!("both attempts refused, no stall resend is eligible");
+    };
+    ensure!(error.provider_response_status() == Some(status));
+    ensure!(http.sent_times() == [Duration::ZERO, after]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_auth_refusal_allows_explicit_replay_only_before_deadline() -> Result<()> {
+    use rig_core::driver::{Deadline, Fallback, RetryPolicy};
+    use rig_core::error::FailureClass;
+
+    let idle = Duration::from_secs(1);
+    for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+        for total in [idle, idle + idle] {
+            let clock = ManualClock::default();
+            let scripts = vec![
+                SseScript::Refused(status, "0"),
+                SseScript::Answer("ok".into()),
+            ];
+            let http = SseHttp::new(clock.clone(), scripts);
+            let model = OpenAIConfig::new("sk-test")
+                .connect(DynHttpClient::new(http.clone()))
+                .chat("gpt-4o-mini")
+                .with_clock(Arc::new(clock.clone()))
+                .layer(StallPolicy::new(idle))
+                .layer(Deadline::total(total));
+            let model = if status == StatusCode::UNAUTHORIZED {
+                model.layer(RetryPolicy::new(1).on([FailureClass::Auth]))
+            } else {
+                model.layer(Fallback::to(["backup"]).on_status([403]))
+            };
+            let finish = model.stream(CompletionRequest::new("hello"))?.finish();
+            tokio::pin!(finish);
+            ensure!(futures::poll!(&mut finish).is_pending());
+            clock.advance(idle);
+            let std::task::Poll::Ready(result) = futures::poll!(&mut finish) else {
+                anyhow::bail!("expected a result at idle for {status} with budget {total:?}");
+            };
+            if total == idle {
+                ensure!(matches!(result, Err(ProviderError::TimedOut(d)) if d == total));
+                ensure!(http.sent_times() == [Duration::ZERO]);
+            } else {
+                let response = result?;
+                ensure!(response.text() == "ok");
+                ensure!(http.sent_times() == [Duration::ZERO, idle]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn stalled_429_retries_at_the_same_date_with_or_without_scrubbing() -> Result<()> {
     use rig_core::decision::{DecisionRequest, Question};
     use rig_core::driver::{Deadline, RetryPolicy};
