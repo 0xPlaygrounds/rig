@@ -87,7 +87,10 @@ enum SseScript {
     Answer(String),
     /// Emits one output token immediately, then stalls silently.
     FirstTokenThenStall(String),
+    Headless,
+    DelayedAnswer(Duration),
     Refused(StatusCode, &'static str),
+    AnonymousRefusal,
 }
 
 #[derive(Clone)]
@@ -156,6 +159,15 @@ impl HttpClientExt for SseHttp {
                 .and_then(|mut q| q.pop_front())
                 .unwrap_or(SseScript::CommentsOnly);
             let stream: BoxedStream = match script {
+                SseScript::Headless => return std::future::pending().await,
+                SseScript::DelayedAnswer(delay) => {
+                    clock.sleep_until(start + delay).await;
+                    Box::pin(futures::stream::iter([Ok(sse_delta("winner", Some("stop")))]))
+                }
+                SseScript::AnonymousRefusal => {
+                    let body: BoxedStream = Box::pin(futures::stream::pending());
+                    return Ok(Response::builder().status(StatusCode::FORBIDDEN).body(body)?);
+                }
                 SseScript::Refused(status, retry_after) => {
                     let prefix = Bytes::from_static(br#"{"error":{"message":"private-prefix"#);
                     let chunks = futures::stream::iter([Ok(prefix)]);
@@ -191,6 +203,7 @@ impl HttpClientExt for SseHttp {
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", "text/event-stream")
+                .header("x-request-id", "stream-id")
                 .body(stream)?)
         }
     }
@@ -275,6 +288,101 @@ async fn idle_primary_cannot_consume_the_hedges_refusal() -> Result<()> {
     };
     ensure!(error.provider_response_status() == Some(status));
     ensure!(http.sent_times() == [Duration::ZERO, after]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn hedged_stall_cannot_bypass_retry_after_or_replay_auth() -> Result<()> {
+    use rig_core::driver::{Hedge, RetryPolicy};
+
+    let second = Duration::from_secs(1);
+    for (refusal_first, same_poll) in [(true, false), (false, false), (true, true), (false, true)] {
+        let steps: &[u32] = if same_poll { &[1, 2] } else { &[1, 1, 1] };
+        for (refusal, sibling, retry, expected_id) in [
+            (
+                SseScript::Refused(StatusCode::TOO_MANY_REQUESTS, "10"),
+                SseScript::Headless,
+                true,
+                None,
+            ),
+            (SseScript::AnonymousRefusal, SseScript::CommentsOnly, false, None),
+            (
+                SseScript::Refused(StatusCode::FORBIDDEN, "0"),
+                SseScript::CommentsOnly,
+                false,
+                Some("private-id"),
+            ),
+        ] {
+            let clock = ManualClock::default();
+            let mut scripts = vec![refusal, sibling];
+            if !refusal_first {
+                scripts.reverse();
+            }
+            scripts.push(SseScript::Answer("retry".into()));
+            let http = SseHttp::new(clock.clone(), scripts);
+            let model = OpenAIConfig::new("sk-test")
+                .connect(DynHttpClient::new(http.clone()))
+                .chat("gpt-4o-mini")
+                .with_clock(Arc::new(clock.clone()))
+                .layer(Hedge::after(second))
+                .layer(StallPolicy::new(second * 2).with_resend_before_output(1))
+                .layer(RetryPolicy::new(1));
+            let finish = model.stream(CompletionRequest::new("hello"))?.finish();
+            tokio::pin!(finish);
+            for &step in steps {
+                ensure!(futures::poll!(&mut finish).is_pending());
+                clock.advance(second * step);
+            }
+            let result = futures::poll!(&mut finish);
+            ensure!(http.sent_times() == [Duration::ZERO, second]);
+            if retry {
+                ensure!(result.is_pending());
+                clock.advance(second * 9);
+                ensure!(futures::poll!(&mut finish).is_pending());
+                ensure!(http.sent_times() == [Duration::ZERO, second]);
+                clock.advance(second);
+                let std::task::Poll::Ready(response) = futures::poll!(&mut finish) else {
+                    anyhow::bail!("missing typed retry ten seconds after the race failed");
+                };
+                ensure!(response?.text() == "retry");
+                ensure!(http.sent_times() == [Duration::ZERO, second, second * 13]);
+            } else {
+                let std::task::Poll::Ready(Err(error)) = result else {
+                    anyhow::bail!("expected the 403 without replay");
+                };
+                ensure!(error.provider_response_status() == Some(StatusCode::FORBIDDEN));
+                ensure!(error.provider_request_id() == expected_id);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn hedge_can_still_win_after_primary_refusal() -> Result<()> {
+    use rig_core::driver::Hedge;
+
+    let clock = ManualClock::default();
+    let tick = Duration::from_millis(500);
+    let scripts = vec![SseScript::AnonymousRefusal, SseScript::DelayedAnswer(tick * 3)];
+    let http = SseHttp::new(clock.clone(), scripts);
+    let model = OpenAIConfig::new("sk-test")
+        .connect(DynHttpClient::new(http.clone()))
+        .chat("gpt-4o-mini")
+        .with_clock(Arc::new(clock.clone()))
+        .layer(Hedge::after(tick * 2))
+        .layer(StallPolicy::new(tick * 4).with_resend_before_output(1));
+    let finish = model.stream(CompletionRequest::new("hello"))?.finish();
+    tokio::pin!(finish);
+    for advance in [tick * 2, tick * 2, tick] {
+        ensure!(futures::poll!(&mut finish).is_pending());
+        clock.advance(advance);
+    }
+    let std::task::Poll::Ready(response) = futures::poll!(&mut finish) else {
+        anyhow::bail!("hedge did not commit");
+    };
+    ensure!(response?.text() == "winner");
+    ensure!(http.sent_times() == [Duration::ZERO, tick * 2]);
     Ok(())
 }
 

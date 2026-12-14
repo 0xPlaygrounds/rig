@@ -487,7 +487,9 @@ impl RetryPolicy {
 /// occurs and a subsequent stall returns [`ProviderError::Stalled`].
 /// A non-success HTTP head rules out stall resend. If its body stalls, the
 /// status and headers alone determine the failure, subject to the wire's
-/// privacy settings. Retry and fallback still apply to that failure.
+/// privacy settings. If a hedged sibling stalls too, the HTTP failure takes
+/// precedence regardless of which attempt finished first. Retry and fallback
+/// still apply to that failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StallPolicy {
     /// Maximum silence between frames before failing as [`ProviderError::Stalled`].
@@ -883,6 +885,9 @@ impl Timer {
     }
 }
 
+// The stream stamps errors with the selected attempt's request ID.
+type Refusal<Op> = Box<(ProviderError, State<Op>)>;
+
 enum Stage<W: Wire> {
     Init,
     WaitingPermit(AcquirePermit),
@@ -890,6 +895,7 @@ enum Stage<W: Wire> {
         primary: Option<ActiveAttempt<W>>,
         hedge: Option<ActiveAttempt<W>>,
         launch: Option<Timer>,
+        refusal: Option<Refusal<W::Op>>,
     },
     Backoff(Timer),
     Committed(ActiveAttempt<W>),
@@ -1138,6 +1144,7 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
             primary: Some(primary),
             hedge: None,
             launch,
+            refusal: None,
         };
         Ok(())
     }
@@ -1149,6 +1156,7 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         cx: &mut Context<'_>,
         slot: &mut Option<ActiveAttempt<W>>,
         sibling: &mut Option<ActiveAttempt<W>>,
+        refusal: &mut Option<Refusal<W::Op>>,
     ) -> Poll<Option<Turn>> {
         let Some(mut attempt) = slot.take() else {
             return Poll::Pending;
@@ -1171,7 +1179,20 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
             Err(error) if !visible => {
                 attempt.finish_err(now, &error);
                 let state = attempt.session.into_machine().state;
-                return self.reject(error, sibling.is_some(), |output| *output = state);
+                if sibling.is_some() {
+                    if error
+                        .provider_response_status()
+                        .is_some_and(|s| !s.is_success())
+                    {
+                        *refusal = Some(Box::new((error, state)));
+                    }
+                    return Poll::Pending;
+                }
+                let (error, state) = match (error, refusal.take()) {
+                    (ProviderError::Stalled(_), Some(saved)) => *saved,
+                    (error, _) => (error, state),
+                };
+                return self.reject(error, |output| *output = state);
             }
             Ok(flow) if self.exchange.mode == Mode::Unary => {
                 let ActiveAttempt { session, mut guard } = attempt;
@@ -1197,7 +1218,8 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
                 );
                 let response = match result {
                     Ok(response) => response,
-                    Err(error) => return self.reject(error, sibling.is_some(), metadata),
+                    Err(_) if sibling.is_some() => return Poll::Pending,
+                    Err(error) => return self.reject(error, metadata),
                 };
                 metadata(&mut self.placeholder_state);
                 self.placeholder_state.response = Some(response);
@@ -1218,12 +1240,8 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
     fn reject(
         &mut self,
         error: ProviderError,
-        sibling_live: bool,
         save: impl FnOnce(&mut State<W::Op>),
     ) -> Poll<Option<Turn>> {
-        if sibling_live {
-            return Poll::Pending;
-        }
         let now = self.model.clock.now();
         let Some(wait) = self.replay_delay(now, &error) else {
             save(&mut self.placeholder_state);
@@ -1349,11 +1367,13 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
                     primary,
                     hedge,
                     launch,
+                    refusal,
                 } => {
                     let mut primary = primary.take();
                     let mut hedge = hedge.take();
                     let mut launch = launch.take();
-                    let mut race = self.poll_racer(cx, &mut primary, &mut hedge);
+                    let mut refusal = refusal.take();
+                    let mut race = self.poll_racer(cx, &mut primary, &mut hedge, &mut refusal);
                     if race.is_pending() {
                         if let Some(timer) = &mut launch
                             && timer.poll(cx, &self.model.clock).is_ready()
@@ -1368,11 +1388,12 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
                                     primary,
                                     hedge,
                                     launch,
+                                    refusal,
                                 };
                                 return self.fail_all(self.model.clock.now(), timeout);
                             }
                         }
-                        race = self.poll_racer(cx, &mut hedge, &mut primary);
+                        race = self.poll_racer(cx, &mut hedge, &mut primary, &mut refusal);
                     }
                     match race {
                         Poll::Pending => {
@@ -1380,6 +1401,7 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
                                 primary,
                                 hedge,
                                 launch,
+                                refusal,
                             };
                             return Poll::Pending;
                         }

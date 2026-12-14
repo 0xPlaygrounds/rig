@@ -89,6 +89,7 @@ struct Echo {
     framing: Framing,
     request_id_header: Option<&'static str>,
     relaxed_content_type: bool,
+    scrub_error_body: bool,
 }
 
 impl Echo {
@@ -97,6 +98,7 @@ impl Echo {
             framing: Framing::Whole,
             request_id_header: Some("request-id"),
             relaxed_content_type: false,
+            scrub_error_body: false,
         }
     }
 
@@ -105,6 +107,7 @@ impl Echo {
             framing: Framing::Sse,
             request_id_header: Some("request-id"),
             relaxed_content_type: false,
+            scrub_error_body: false,
         }
     }
 
@@ -335,8 +338,11 @@ impl Wire for Echo {
         }))?;
         let request =
             http::Request::post("https://echo.invalid/v1/messages").body(Body::Bytes(body))?;
-        let encoded =
+        let mut encoded =
             Encoded::new(request, self.framing).with_request_id_header(self.request_id_header);
+        if self.scrub_error_body {
+            encoded = encoded.with_scrubbed_error_body();
+        }
         Ok(if self.relaxed_content_type {
             encoded.with_relaxed_content_type()
         } else {
@@ -456,23 +462,26 @@ impl crate::http_client::HttpMiddleware for RefuseWithId {
     }
 }
 
+fn quota_chunk_error() -> crate::http_client::Error {
+    let mut headers = http::HeaderMap::new();
+    headers.insert("request-id", http::HeaderValue::from_static("private-id"));
+    crate::http_client::Error::non_success_with_details(
+        http::StatusCode::TOO_MANY_REQUESTS,
+        headers,
+        r#"{"error":{"type":"insufficient_quota","message":"private-detail"}}"#.into(),
+    )
+}
+
 #[tokio::test]
 async fn streamed_chunk_failures_obey_the_same_privacy_policy_after_output() {
     use crate::http_client::Error;
     use crate::test_utils::SequencedStreamingHttpClient;
 
     for scrub in [false, true] {
-        let mut headers = http::HeaderMap::new();
-        headers.insert("request-id", http::HeaderValue::from_static("private-id"));
-        let quota = Error::non_success_with_details(
-            http::StatusCode::TOO_MANY_REQUESTS,
-            headers,
-            r#"{"error":{"type":"insufficient_quota","message":"private-detail"}}"#.into(),
-        );
         for (error, transient) in [
             (Error::transient("private-detail"), true),
             (Error::permanent("private-detail"), false),
-            (quota, false),
+            (quota_chunk_error(), false),
         ] {
             let http = SequencedStreamingHttpClient::new(vec![
                 Ok(Bytes::from_static(b"data: {}\n\n")),
@@ -498,6 +507,66 @@ async fn streamed_chunk_failures_obey_the_same_privacy_policy_after_output() {
                 assert!(error.provider_request_id().is_none());
             }
             assert!(frames.next_frame().await.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_scrubbed_chunk_error_does_not_inherit_the_opening_request_id() {
+    use crate::http_client::{self, BoxedStream, HttpClientExt, RequestBody, Response};
+    use crate::test_utils::SequencedStreamingHttpClient;
+    use crate::wasm_compat::WasmCompatSend;
+
+    #[derive(Clone)]
+    struct WithOpeningId(SequencedStreamingHttpClient);
+
+    impl HttpClientExt for WithOpeningId {
+        fn send(
+            &self,
+            request: http::Request<RequestBody>,
+        ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
+        {
+            let reply = HttpClientExt::send(&self.0, request);
+            async move {
+                let mut response = reply.await?;
+                response.headers_mut().insert(
+                    "request-id",
+                    http::HeaderValue::from_static("private-opening"),
+                );
+                Ok(response)
+            }
+        }
+    }
+
+    for scrub in [false, true] {
+        let http = WithOpeningId(SequencedStreamingHttpClient::new(vec![
+            Ok(Bytes::from_static(
+                b"data: {\"type\":\"delta\",\"text\":\"hi\"}\n\n",
+            )),
+            Err(quota_chunk_error()),
+        ]));
+        let mut wire = Echo::streaming();
+        wire.scrub_error_body = scrub;
+        let mut stream = Model::new(wire, http).stream(prompt()).expect("opens");
+        let items = stream.by_ref().collect::<Vec<_>>().await;
+        let Some(Err(error)) = items.last() else {
+            panic!("expected a terminal chunk error");
+        };
+        let partial = stream.partial();
+        assert_eq!(partial.text(), "hi");
+        assert_eq!(partial.provider_request_id.as_deref(), Some("private-opening"));
+        assert!(!error.is_retryable());
+        let report = error.report();
+        assert_eq!(report.http_status, Some(429));
+        if scrub {
+            assert!(error.provider_response_headers().is_none());
+            assert!(error.provider_request_id().is_none());
+            assert!(report.provider_request_id().is_none());
+            assert!(!format!("{error:?} {error} {report:?}").contains("private-"));
+            assert!(!json!(report).to_string().contains("private-"));
+        } else {
+            assert_eq!(error.provider_request_id(), Some("private-id"));
+            assert_eq!(report.provider_request_id(), Some("private-id"));
         }
     }
 }

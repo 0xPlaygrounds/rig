@@ -95,6 +95,10 @@ impl ProviderResponseError {
         }
     }
 
+    pub(crate) fn is_scrubbed(&self) -> bool {
+        self.scrubbed_class.is_some()
+    }
+
     /// Keep only the status, verdict and typed retry hint. New transport
     /// fields must not pass through scrubbing by default.
     pub(crate) fn scrubbed(self) -> Self {
