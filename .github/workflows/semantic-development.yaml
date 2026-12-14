@@ -21,6 +21,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Run matched offline inference interpretations
         shell: bash
@@ -54,10 +55,10 @@ jobs:
         shell: bash
         run: |
           tree="$RUNNER_TEMP/proof"
-          git worktree add --detach "$tree" HEAD
+          git worktree add --detach "$tree" b214124b64edd7d1f7335023503a27510a3760a9
           trap 'git worktree remove --force "$tree"' EXIT
           cd "$tree"
-          git apply --unidiff-zero --index .github/semantic-probes/proof.patch
+          git apply --unidiff-zero --index "$GITHUB_WORKSPACE/.github/semantic-probes/proof.patch"
           cargo test --locked -p rig-core --lib --test integration -- \
             live_uses_the_http_contract_only_for_the_matching_delegation \
             decisions_http:: --test-threads=1 | tee "$RUNNER_TEMP/proof.log"

@@ -111,11 +111,12 @@ pub(super) fn trial(input: super::Input) -> super::Trial {
     };
     let original = reading.original().cloned();
     let answer = super::repeat(input.queries, || reading.ask::<String>(&input.field).ok());
+    let kept = reading.replay().len();
     super::Trial {
         parses: input.queries * usize::from(original.is_some()),
         original,
         answer,
-        kept: reading.replay().len(),
+        kept,
         complete: reading.source.complete,
         retained: Box::new(reading),
     }

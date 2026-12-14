@@ -220,7 +220,7 @@ index 431fb1bf6..4fd5ae453 100644
 +            matched: true,
 +        })
 diff --git a/crates/rig-core/src/providers/openai/decisions.rs b/crates/rig-core/src/providers/openai/decisions.rs
-index 15fc46bd2..0c0fb55e0 100644
+index 15fc46bd2..a1e7e0f25 100644
 --- a/crates/rig-core/src/providers/openai/decisions.rs
 +++ b/crates/rig-core/src/providers/openai/decisions.rs
 @@ -34 +34 @@ use crate::decision::{
@@ -253,7 +253,7 @@ index 15fc46bd2..0c0fb55e0 100644
 @@ -328 +334 @@ pub(crate) fn decode_response(payload: &[u8]) -> Result<DecisionResponse, Provid
 -            .map(|(index, answer)| answer.decode(index))
 +            .map(|(index, (raw, answer))| answer.decode(index)?.with_original(&payload, raw))
-@@ -329,0 +336 @@ pub(crate) fn decode_response(payload: &[u8]) -> Result<DecisionResponse, Provid
+@@ -330,0 +337 @@ pub(crate) fn decode_response(payload: &[u8]) -> Result<DecisionResponse, Provid
 +        document: Some(payload),
 diff --git a/crates/rig-core/src/providers/openai/decisions/tests.rs b/crates/rig-core/src/providers/openai/decisions/tests.rs
 index 2a0e86f5c..2800fee94 100644
@@ -413,7 +413,7 @@ index 582e1ddc8..79fd372ff 100644
 +    #[serde(borrow, deserialize_with = "unique_map")]
 +    pub answers: BTreeMap<String, &'a serde_json::value::RawValue>,
 diff --git a/crates/rig-typesafeai/src/wire.rs b/crates/rig-typesafeai/src/wire.rs
-index eff843685..038836274 100644
+index eff843685..a41f753cf 100644
 --- a/crates/rig-typesafeai/src/wire.rs
 +++ b/crates/rig-typesafeai/src/wire.rs
 @@ -7 +7 @@ use rig_core::decision::{
@@ -438,5 +438,5 @@ index eff843685..038836274 100644
 @@ -156 +162 @@ impl Decoder<Decide> for JevDecoder {
 -                .map(convert_answer)
 +                .map(|(raw, answer)| convert_answer(answer)?.with_original(&event, raw))
-@@ -157,0 +164 @@ impl Decoder<Decide> for JevDecoder {
+@@ -160,0 +167 @@ impl Decoder<Decide> for JevDecoder {
 +            document: Some(event),
