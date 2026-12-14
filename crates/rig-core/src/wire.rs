@@ -449,23 +449,26 @@ pub(crate) mod reply {
             }
         }
 
-        /// Take the next of `items`: an event is absorbed by the fold before
+        /// Deliver `item`: an event is absorbed by the fold before
         /// it leaves. Only unscrubbed errors inherit the reply's request id.
-        pub(crate) fn take(
+        pub(crate) fn deliver(
             &mut self,
-            items: &mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
+            item: Option<Result<Item<Op::Event>, ProviderError>>,
         ) -> Option<Result<Item<Op::Event>, ProviderError>> {
             self.notes.drain(..).for_each(Note::log);
-            Some(match items.pop_front()? {
+            Some(match item? {
                 Ok(Item::Event(event)) => self.fold.absorb(&event).map(|()| Item::Event(event)),
                 Ok(unknown) => Ok(unknown),
-                // A scrubbed chunk failure deliberately has no id, even
-                // when the successful opening supplied one.
-                Err(error) if error.provider_response().is_some_and(|r| r.is_scrubbed()) => {
-                    Err(error)
-                }
-                Err(error) => Err(error.with_provider_request_id(self.request_id.clone())),
+                Err(error) => Err(self.stamp(error)),
             })
+        }
+
+        pub(crate) fn stamp(&self, error: ProviderError) -> ProviderError {
+            if error.provider_response().is_some_and(|r| r.is_scrubbed()) {
+                error
+            } else {
+                error.with_provider_request_id(self.request_id.clone())
+            }
         }
 
         /// Absorb queued items in order, stopping at the first failure.
@@ -474,7 +477,7 @@ pub(crate) mod reply {
             items: &mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
             mut record: impl FnMut(Item<Op::Event>),
         ) -> Result<(), ProviderError> {
-            while let Some(item) = self.take(items) {
+            while let Some(item) = self.deliver(items.pop_front()) {
                 record(item?);
             }
             Ok(())

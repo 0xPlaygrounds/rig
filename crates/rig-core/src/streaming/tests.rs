@@ -37,12 +37,27 @@ async fn an_error_is_the_last_item_and_finish_returns_it() {
     assert_eq!(partial.text(), "kept", "the text taken so far stays");
     let finished = stream.finish().await.expect_err("the error stands");
     assert_eq!(finished.to_string(), yielded.to_string());
-    // Items behind an error are dropped with it, as when a fold rejects the first of a frame's.
-    let mut stream = stream_of(vec![]);
-    let items = stream.reading.reply().1;
-    items.extend((0..2).map(|_| Err(ProviderError::Truncated)));
+}
+
+#[tokio::test]
+async fn items_behind_an_error_are_dropped_with_it() {
+    use crate::driver::{Opened, Opening, Reply};
+    use crate::providers::anthropic::streaming::MessagesDecoder;
+    use crate::providers::anthropic::wire::Quirks;
+    use crate::wire::document::Unreassembled;
+
+    let decoder = MessagesDecoder::new(Quirks::anthropic());
+    let fold = ReplyFold::relayed("anthropic");
+    let reply = Reply::new(fold, decoder, None::<Unreassembled>);
+    let opening = Opening::ready(Opened::new(futures::stream::pending()));
+    let mut reading = LinkSession::new(reply, opening);
+    reading
+        .tx
+        .events
+        .extend((0..2).map(|_| Err(ProviderError::Truncated)));
+    let mut stream = Streamed::<Completion>::new(Box::new(reading), tracing::Span::none(), "test");
     assert!(stream.next().await.is_some_and(|item| item.is_err()));
-    assert!(stream.reading.reply().1.is_empty());
+    assert!(stream.reading.take(false).is_none());
 }
 
 /// A reply the provider did not end is a failed turn by construction: its

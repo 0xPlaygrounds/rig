@@ -15,7 +15,6 @@
 
 mod event;
 
-use std::collections::VecDeque;
 use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -100,13 +99,18 @@ pub struct Streamed<Op: Operation> {
     reading: Box<dyn Reading<Op>>,
     /// Started at the first poll, when the request is sent; `None` before.
     clock: Option<Instant>,
-    /// Whether the reply's request id was recorded, and whether its last turn ran.
+    /// Whether the reply's request id was recorded.
     opened: bool,
-    ended: bool,
+    end: End,
     span: tracing::Span,
     provider: String,
-    /// The error the stream yielded, which ends it.
-    failed: Option<ProviderError>,
+}
+
+enum End {
+    Running,
+    /// The last turn ran. Its error follows any items that turn queued.
+    Draining(Option<ProviderError>),
+    Failed(ProviderError),
 }
 
 /// The session of one reply's machine, whatever its wire: what a
@@ -118,13 +122,8 @@ pub(crate) trait Reading<Op: Operation>: WasmCompatSend {
         cx: &mut Context<'_>,
         clock: &Instant,
     ) -> Poll<Result<ControlFlow<()>, ProviderError>>;
-    /// The reply's state and the items not taken yet.
-    fn reply(
-        &mut self,
-    ) -> (
-        &mut State<Op>,
-        &mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
-    );
+    /// Take one report or item without advancing the transport.
+    fn take(&mut self, usage: bool) -> Option<Taken<Op::Event>>;
     fn state(&self) -> &State<Op>;
     fn omitted_retry_delay(&self) -> Option<Duration> {
         None
@@ -149,13 +148,10 @@ where
         LinkSession::poll_turn(self, cx, clock)
     }
 
-    fn reply(
-        &mut self,
-    ) -> (
-        &mut State<Op>,
-        &mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
-    ) {
-        (&mut self.machine.state, &mut self.tx.events)
+    fn take(&mut self, usage: bool) -> Option<Taken<Op::Event>> {
+        self.machine
+            .state
+            .take_next(usage, || self.tx.events.pop_front())
     }
 
     fn state(&self) -> &State<Op> {
@@ -175,9 +171,22 @@ where
 
 /// What [`Streamed`] takes next: an item, or the usage the provider
 /// reported since the last one.
-enum Taken<E> {
+pub(crate) enum Taken<E> {
     Item(Result<Item<E>, ProviderError>),
     Usage(crate::completion::Usage),
+}
+
+impl<Op: Operation> State<Op> {
+    pub(crate) fn take_next(
+        &mut self,
+        usage: bool,
+        next: impl FnOnce() -> Option<Result<Item<Op::Event>, ProviderError>>,
+    ) -> Option<Taken<Op::Event>> {
+        if usage && let Some(reported) = self.usage.take() {
+            return Some(Taken::Usage(reported));
+        }
+        self.deliver(next()).map(Taken::Item)
+    }
 }
 
 impl<Op: Operation> Streamed<Op> {
@@ -191,10 +200,9 @@ impl<Op: Operation> Streamed<Op> {
             reading,
             clock: None,
             opened: false,
-            ended: false,
+            end: End::Running,
             span,
             provider: provider.into(),
-            failed: None,
         }
     }
 
@@ -215,43 +223,44 @@ impl<Op: Operation> Streamed<Op> {
     /// since the last look, before the items.
     fn poll_taken(&mut self, cx: &mut Context<'_>, usage: bool) -> Poll<Option<Taken<Op::Event>>> {
         loop {
-            if self.failed.is_some() {
+            if matches!(self.end, End::Failed(_)) {
                 return Poll::Ready(None);
             }
             // The call's span covers the send, every step and what each logs.
             let _entered = self.span.enter();
-            let (state, items) = self.reading.reply();
-            if usage && let Some(reported) = state.usage.take() {
-                return Poll::Ready(Some(Taken::Usage(reported)));
-            }
-            if let Some(item) = state.take(items) {
-                if let Err(error) = &item {
-                    // The error can carry the opening id or a distinct provider id.
-                    let id = error.provider_request_id();
-                    if !self.opened || id != state.request_id.as_deref() {
-                        record_request_id(&self.span, id);
-                    }
-                    self.failed = Some(error.clone());
-                    self.reading.abort();
+            let (error, state) = match (self.reading.take(usage), &mut self.end) {
+                (Some(Taken::Item(Err(error))), _) => (error, self.reading.state()),
+                (Some(taken), _) => return Poll::Ready(Some(taken)),
+                (None, End::Draining(tail)) => {
+                    let Some(error) = tail.take() else {
+                        // The last items left with the link and the decoder alive.
+                        self.reading.abort();
+                        return Poll::Ready(None);
+                    };
+                    let state = self.reading.state();
+                    (state.stamp(error), state)
                 }
-                return Poll::Ready(Some(Taken::Item(item)));
+                (None, End::Failed(_)) => return Poll::Ready(None),
+                (None, End::Running) => {
+                    let clock = self.clock.get_or_insert_with(Instant::now);
+                    let turn = ready!(self.reading.poll_turn(cx, clock));
+                    if !self.opened && let Some(id) = &self.reading.state().request_id {
+                        self.opened = true;
+                        record_request_id(&self.span, Some(id));
+                    }
+                    if !matches!(turn, Ok(ControlFlow::Continue(()))) {
+                        self.end = End::Draining(turn.err());
+                    }
+                    continue;
+                }
+            };
+            let id = error.provider_request_id();
+            if !self.opened || id != state.request_id.as_deref() {
+                record_request_id(&self.span, id);
             }
-            if self.ended {
-                // The last items left with the link and the decoder alive.
-                self.reading.abort();
-                return Poll::Ready(None);
-            }
-            let clock = self.clock.get_or_insert_with(Instant::now);
-            let turn = ready!(self.reading.poll_turn(cx, clock));
-            let (state, items) = self.reading.reply();
-            // A turn before the link opened, a tick say, has no id to record yet.
-            if !self.opened && state.request_id.is_some() {
-                self.opened = true;
-                record_request_id(&self.span, state.request_id.as_deref());
-            }
-            self.ended = !matches!(turn, Ok(ControlFlow::Continue(())));
-            // The error is the reply's last item.
-            items.extend(turn.err().map(Err));
+            self.end = End::Failed(error.clone());
+            self.reading.abort();
+            return Poll::Ready(Some(Taken::Item(Err(error))));
         }
     }
 
@@ -288,9 +297,10 @@ impl<Op: Operation> Streamed<Op> {
     fn finish_drained_routed(self) -> Result<Op::Response, (ProviderError, String)> {
         let mut state = self.reading.into_state();
         let path = std::mem::take(&mut state.route);
-        let ended = self
-            .failed
-            .map_or_else(|| state.conclude(&self.provider), Err);
+        let ended = match self.end {
+            End::Failed(error) => Err(error),
+            End::Running | End::Draining(_) => state.conclude(&self.provider),
+        };
         ended.map_err(|error| (error, path))
     }
 }
@@ -329,7 +339,7 @@ impl Streamed<Completion> {
         let reading = RelayedReading {
             events: Some(events),
             state: State::new(ReplyFold::relayed(&*label)),
-            items: VecDeque::new(),
+            item: None,
         };
         Self::new(Box::new(reading), tracing::Span::none(), label)
     }
@@ -357,7 +367,10 @@ impl Streamed<Completion> {
         shared.fold.partial(
             shared.end.as_ref(),
             &shared.reply(&self.provider),
-            self.failed.as_ref(),
+            match &self.end {
+                End::Failed(error) => Some(error),
+                End::Running | End::Draining(_) => None,
+            },
         )
     }
 }
@@ -367,7 +380,7 @@ impl Streamed<Completion> {
 struct RelayedReading {
     events: Option<WasmBoxedStream<'static, Result<Relayed, ErrorReport>>>,
     state: State<Completion>,
-    items: VecDeque<Result<Item<StreamEvent>, ProviderError>>,
+    item: Option<Item<StreamEvent>>,
 }
 
 impl Reading<Completion> for RelayedReading {
@@ -389,7 +402,7 @@ impl Reading<Completion> for RelayedReading {
                     return Poll::Ready(Ok(ControlFlow::Continue(())));
                 }
                 Some(Ok(Relayed::Item(item))) => {
-                    self.items.push_back(Ok(item));
+                    self.item = Some(item);
                     return Poll::Ready(Ok(ControlFlow::Continue(())));
                 }
                 Some(Ok(Relayed::Done(response))) => {
@@ -409,13 +422,8 @@ impl Reading<Completion> for RelayedReading {
         }
     }
 
-    fn reply(
-        &mut self,
-    ) -> (
-        &mut State<Completion>,
-        &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
-    ) {
-        (&mut self.state, &mut self.items)
+    fn take(&mut self, usage: bool) -> Option<Taken<StreamEvent>> {
+        self.state.take_next(usage, || self.item.take().map(Ok))
     }
 
     fn state(&self) -> &State<Completion> {
@@ -424,7 +432,7 @@ impl Reading<Completion> for RelayedReading {
 
     fn abort(&mut self) {
         self.events = None;
-        self.items.clear();
+        self.item = None;
     }
 
     fn into_state(self: Box<Self>) -> State<Completion> {
