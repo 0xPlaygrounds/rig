@@ -53,7 +53,7 @@ use crate::driver::Transport;
 use crate::error::ProviderError;
 use crate::http_client::{self, HttpClientExt, MultipartForm, NoBody, Request, RequestBody};
 use crate::link::{Close, Lane, Ordered, Protocol};
-use crate::session::{DialOf, LinkSession, Machine, Turn, Tx};
+use crate::session::{LinkSession, Machine, Tx};
 
 /// The lanes of a live session. Frames of one lane keep their order. A
 /// frame of [`Control`](Self::Control) that is ready goes before queued
@@ -954,7 +954,7 @@ impl<M: LiveMachine> LinkSession<M> {
     pub fn open_validated<T: Transport<M::Link>>(
         machine: M,
         edge: &T,
-        dial: DialOf<M>,
+        dial: <M::Link as Protocol>::Dial,
     ) -> Result<Self, SetupError> {
         machine.validate_setup()?;
         Ok(Self::open(machine, edge, dial))
@@ -988,7 +988,7 @@ impl<M: LiveMachine> LinkSession<M> {
     }
 
     /// Step the live machine with high-frequency media input (no [`CommandId`]).
-    pub fn media(&mut self, now: Duration, media: LiveMedia) -> Turn {
+    pub fn media(&mut self, now: Duration, media: LiveMedia) -> Result<ControlFlow<()>, ProviderError> {
         self.command(now, LiveInput::Media(media))
     }
 
@@ -1207,7 +1207,7 @@ pub(crate) fn send_mic_frame<W: LiveWire, E>(
 ///
 /// # Errors
 /// Returns the error of queueing that event.
-pub fn closed<P: Protocol, E>(close: Option<Close>, out: &mut Tx<P, LiveEvent<E>>) -> Turn {
+pub fn closed<P: Protocol, E>(close: Option<Close>, out: &mut Tx<P, LiveEvent<E>>) -> Result<ControlFlow<()>, ProviderError> {
     if let Some(Close { code, reason }) = close.filter(|close| close.code != 1000) {
         out.emit(LiveEvent::Error(LiveError::Closed { code, reason }))?;
     }

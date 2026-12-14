@@ -16,7 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::completion::{Opt, OptionSchema, ProviderExtension, SHARED, Supports};
+use crate::completion::{OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports};
 
 /// The `ollama` provider: its key, which its options and [`reply`] keys
 /// name.
@@ -55,33 +55,42 @@ impl OptionSchema for OllamaChat {
 
 /// `keep_alive`: how long the daemon keeps the model loaded after the
 /// request.
-pub const KEEP_ALIVE: Opt<OllamaShared, KeepAlive> = Opt::new(OllamaShared(()), &["keep_alive"]);
+pub const KEEP_ALIVE: OptionKey<Schema<OllamaShared>, KeepAlive> =
+    OptionKey::new(OllamaShared(()), &["keep_alive"]);
 /// `options.num_ctx`: the context window, in tokens.
-pub const NUM_CTX: Opt<OllamaChat, u32> = Opt::new(OllamaChat(()), &["options", "num_ctx"]);
+pub const NUM_CTX: OptionKey<Schema<OllamaChat>, u32> =
+    OptionKey::new(OllamaChat(()), &["options", "num_ctx"]);
 /// `options.num_keep`: the prompt tokens kept when the context is shifted.
-pub const NUM_KEEP: Opt<OllamaChat, u32> = Opt::new(OllamaChat(()), &["options", "num_keep"]);
+pub const NUM_KEEP: OptionKey<Schema<OllamaChat>, u32> =
+    OptionKey::new(OllamaChat(()), &["options", "num_keep"]);
 /// `options.top_k`: sample from the `top_k` most likely tokens.
-pub const TOP_K: Opt<OllamaChat, u32> = Opt::new(OllamaChat(()), &["options", "top_k"]);
+pub const TOP_K: OptionKey<Schema<OllamaChat>, u32> =
+    OptionKey::new(OllamaChat(()), &["options", "top_k"]);
 /// `options.min_p`: drop tokens below `min_p` times the likeliest token's
 /// probability.
-pub const MIN_P: Opt<OllamaChat, f64> = Opt::new(OllamaChat(()), &["options", "min_p"]);
+pub const MIN_P: OptionKey<Schema<OllamaChat>, f64> =
+    OptionKey::new(OllamaChat(()), &["options", "min_p"]);
 /// `options.repeat_penalty`: penalize repeated tokens.
-pub const REPEAT_PENALTY: Opt<OllamaChat, f64> =
-    Opt::new(OllamaChat(()), &["options", "repeat_penalty"]);
+pub const REPEAT_PENALTY: OptionKey<Schema<OllamaChat>, f64> =
+    OptionKey::new(OllamaChat(()), &["options", "repeat_penalty"]);
 /// `options.repeat_last_n`: how far back the repeat penalty looks, in
 /// tokens; `0` disables it and `-1` is the context window.
-pub const REPEAT_LAST_N: Opt<OllamaChat, i32> =
-    Opt::new(OllamaChat(()), &["options", "repeat_last_n"]);
+pub const REPEAT_LAST_N: OptionKey<Schema<OllamaChat>, i32> =
+    OptionKey::new(OllamaChat(()), &["options", "repeat_last_n"]);
 /// `options.num_gpu`: the model layers offloaded to the GPU.
-pub const NUM_GPU: Opt<OllamaChat, i32> = Opt::new(OllamaChat(()), &["options", "num_gpu"]);
+pub const NUM_GPU: OptionKey<Schema<OllamaChat>, i32> =
+    OptionKey::new(OllamaChat(()), &["options", "num_gpu"]);
 /// `options.num_thread`: the CPU threads generation uses.
-pub const NUM_THREAD: Opt<OllamaChat, u32> = Opt::new(OllamaChat(()), &["options", "num_thread"]);
+pub const NUM_THREAD: OptionKey<Schema<OllamaChat>, u32> =
+    OptionKey::new(OllamaChat(()), &["options", "num_thread"]);
 /// `logprobs`: return each generated token's log probability, read back
 /// as [`reply::LOGPROBS`].
-pub const LOGPROBS: Opt<OllamaChat, bool> = Opt::new(OllamaChat(()), &["logprobs"]);
+pub const LOGPROBS: OptionKey<Schema<OllamaChat>, bool> =
+    OptionKey::new(OllamaChat(()), &["logprobs"]);
 /// `top_logprobs`: the most likely alternatives returned beside each
 /// token.
-pub const TOP_LOGPROBS: Opt<OllamaChat, u32> = Opt::new(OllamaChat(()), &["top_logprobs"]);
+pub const TOP_LOGPROBS: OptionKey<Schema<OllamaChat>, u32> =
+    OptionKey::new(OllamaChat(()), &["top_logprobs"]);
 
 /// How long the daemon keeps a model loaded after a request.
 #[non_exhaustive]
@@ -113,39 +122,41 @@ impl KeepAlive {
 /// [`MODEL`](reply::MODEL), and every other key reads `None` of it.
 pub mod reply {
     use super::{Logprob, OllamaShared};
-    use crate::completion::Extra;
+    use crate::completion::{ExtraKey, Schema};
 
     /// `model`, on both routes.
-    pub const MODEL: Extra<OllamaShared, String> = Extra::new(OllamaShared(()), &["model"]);
+    pub const MODEL: ExtraKey<Schema<OllamaShared>, String> =
+        ExtraKey::new(OllamaShared(()), &["model"]);
     /// `created_at`.
-    pub const CREATED_AT: Extra<OllamaShared, String> =
-        Extra::new(OllamaShared(()), &["created_at"]);
+    pub const CREATED_AT: ExtraKey<Schema<OllamaShared>, String> =
+        ExtraKey::new(OllamaShared(()), &["created_at"]);
     /// `done_reason` as the daemon spells it (`stop`, `length`, ...).
-    pub const DONE_REASON: Extra<OllamaShared, String> =
-        Extra::new(OllamaShared(()), &["done_reason"]);
+    pub const DONE_REASON: ExtraKey<Schema<OllamaShared>, String> =
+        ExtraKey::new(OllamaShared(()), &["done_reason"]);
     /// `total_duration`, in nanoseconds.
-    pub const TOTAL_DURATION: Extra<OllamaShared, u64> =
-        Extra::new(OllamaShared(()), &["total_duration"]);
+    pub const TOTAL_DURATION: ExtraKey<Schema<OllamaShared>, u64> =
+        ExtraKey::new(OllamaShared(()), &["total_duration"]);
     /// `load_duration`, in nanoseconds.
-    pub const LOAD_DURATION: Extra<OllamaShared, u64> =
-        Extra::new(OllamaShared(()), &["load_duration"]);
+    pub const LOAD_DURATION: ExtraKey<Schema<OllamaShared>, u64> =
+        ExtraKey::new(OllamaShared(()), &["load_duration"]);
     /// `prompt_eval_duration`, in nanoseconds.
-    pub const PROMPT_EVAL_DURATION: Extra<OllamaShared, u64> =
-        Extra::new(OllamaShared(()), &["prompt_eval_duration"]);
+    pub const PROMPT_EVAL_DURATION: ExtraKey<Schema<OllamaShared>, u64> =
+        ExtraKey::new(OllamaShared(()), &["prompt_eval_duration"]);
     /// `eval_duration`, in nanoseconds.
-    pub const EVAL_DURATION: Extra<OllamaShared, u64> =
-        Extra::new(OllamaShared(()), &["eval_duration"]);
+    pub const EVAL_DURATION: ExtraKey<Schema<OllamaShared>, u64> =
+        ExtraKey::new(OllamaShared(()), &["eval_duration"]);
     /// `prompt_eval_count`.
-    pub const PROMPT_EVAL_COUNT: Extra<OllamaShared, u64> =
-        Extra::new(OllamaShared(()), &["prompt_eval_count"]);
+    pub const PROMPT_EVAL_COUNT: ExtraKey<Schema<OllamaShared>, u64> =
+        ExtraKey::new(OllamaShared(()), &["prompt_eval_count"]);
     /// `prompt_eval_cached_count`: the prompt tokens read from the cache.
-    pub const PROMPT_EVAL_CACHED_COUNT: Extra<OllamaShared, u64> =
-        Extra::new(OllamaShared(()), &["prompt_eval_cached_count"]);
+    pub const PROMPT_EVAL_CACHED_COUNT: ExtraKey<Schema<OllamaShared>, u64> =
+        ExtraKey::new(OllamaShared(()), &["prompt_eval_cached_count"]);
     /// `eval_count`.
-    pub const EVAL_COUNT: Extra<OllamaShared, u64> = Extra::new(OllamaShared(()), &["eval_count"]);
+    pub const EVAL_COUNT: ExtraKey<Schema<OllamaShared>, u64> =
+        ExtraKey::new(OllamaShared(()), &["eval_count"]);
     /// `logprobs`, when [`LOGPROBS`](super::LOGPROBS) asked for them.
-    pub const LOGPROBS: Extra<OllamaShared, Vec<Logprob>> =
-        Extra::new(OllamaShared(()), &["logprobs"]);
+    pub const LOGPROBS: ExtraKey<Schema<OllamaShared>, Vec<Logprob>> =
+        ExtraKey::new(OllamaShared(()), &["logprobs"]);
 }
 
 /// One generated token's log probability.

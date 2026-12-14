@@ -1089,14 +1089,13 @@ fn what_compactions_replaced_stays_drawn_live_after_a_restart_and_in_a_fork() {
     use rig_ecs::fork::ForkAgent;
     use rig_ecs::spawn::{AgentSpec, Origin, spawn};
 
-    type Sets = Vec<(MessageId, Vec<(Option<MessageId>, Message)>)>;
-    let replaced = |world: &World, agent: Entity| -> Sets {
+    let replaced = |world: &World, agent: Entity| {
         let Some(replaced) = world.get::<rig_tui::Replaced>(agent) else {
             return Vec::new();
         };
         let entry = |entry: &Entry| (entry.id, (*entry.message).clone());
         let sets = replaced.0.iter();
-        sets.map(|(summary, entries)| (*summary, entries.iter().map(entry).collect()))
+        sets.map(|(summary, entries)| (*summary, entries.iter().map(entry).collect::<Vec<_>>()))
             .collect()
     };
     let store = MemoryStore::default();

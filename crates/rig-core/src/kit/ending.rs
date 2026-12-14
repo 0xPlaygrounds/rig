@@ -13,7 +13,7 @@ use std::time::Duration;
 use super::Manual;
 use crate::error::{LinkError, ProviderError};
 use crate::link::{Close, Lane, Protocol};
-use crate::session::{Input, Limits, Machine, Turn, Tx};
+use crate::session::{Input, Limits, Machine, Tx};
 
 /// How far ahead the probe's expirable frames expire: no run gets there.
 const HOUR: Duration = Duration::from_secs(3600);
@@ -182,7 +182,7 @@ pub enum Went {
 
 impl Went {
     /// What a turn or a command returned.
-    pub fn turn(turn: &Turn) -> Self {
+    pub fn turn(turn: &Result<ControlFlow<()>, ProviderError>) -> Self {
         match turn {
             Ok(ControlFlow::Continue(())) => Self::Continue,
             Ok(ControlFlow::Break(())) => Self::Break,
@@ -877,7 +877,7 @@ impl<P: Protocol<Down = Do>> Machine for Probe<P> {
     type Command = Do;
     type Event = Saw;
 
-    fn step(&mut self, now: Duration, input: Input<Do, P>, out: &mut Tx<P, Saw>) -> Turn {
+    fn step(&mut self, now: Duration, input: Input<Do, P>, out: &mut Tx<P, Saw>) -> Result<ControlFlow<()>, ProviderError> {
         let (saw, plan) = match input {
             Input::Opened(_) => (Saw::Opened, self.setup.opened),
             Input::Command(plan) => (Saw::Command, plan),

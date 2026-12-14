@@ -13,7 +13,7 @@
 //! # let _ = request;
 //! ```
 
-use crate::completion::{MapOpt, Opt, OptionSchema, ProviderExtension, Supports};
+use crate::completion::{MapOptionKey, OptionKey, OptionSchema, ProviderExtension, Schema, Supports};
 use crate::providers::openai::extension::{AccessPrograms, OpenAiReply, OpenAiResponsesReply};
 
 /// ChatGPT's provider extension.
@@ -39,14 +39,14 @@ impl OptionSchema for ChatGptResponses {
 
 /// `prompt_cache_key`: the key the backend routes cached prompts by. A
 /// stable one, such as a conversation id, keeps a conversation's cache.
-pub const PROMPT_CACHE_KEY: Opt<ChatGptResponses, String> =
-    Opt::new(ChatGptResponses(()), &["prompt_cache_key"]);
+pub const PROMPT_CACHE_KEY: OptionKey<Schema<ChatGptResponses>, String> =
+    OptionKey::new(ChatGptResponses(()), &["prompt_cache_key"]);
 /// `client_metadata`: string pairs describing the client.
-pub const CLIENT_METADATA: MapOpt<ChatGptResponses, String, String> =
-    MapOpt::new(ChatGptResponses(()), &["client_metadata"]);
+pub const CLIENT_METADATA: MapOptionKey<Schema<ChatGptResponses>, String, String> =
+    MapOptionKey::new(ChatGptResponses(()), &["client_metadata"]);
 /// `access_programs`: the access programs the request runs under.
-pub const ACCESS_PROGRAMS: Opt<ChatGptResponses, AccessPrograms> =
-    Opt::new(ChatGptResponses(()), &["access_programs"]);
+pub const ACCESS_PROGRAMS: OptionKey<Schema<ChatGptResponses>, AccessPrograms> =
+    OptionKey::new(ChatGptResponses(()), &["access_programs"]);
 
 impl Supports<OpenAiReply> for ChatGptExt {
     const SECTION: &'static str = "openai.responses";

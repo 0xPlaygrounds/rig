@@ -15,7 +15,7 @@ mod selection;
 mod tests;
 use crate::support::output;
 use serde_json::Value;
-use std::{path::Path, process::Command};
+use std::{collections::BTreeMap, path::Path, process::Command};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -31,7 +31,6 @@ impl From<String> for Error {
         Self::Invalid(message)
     }
 }
-type Result<T> = std::result::Result<T, Error>;
 fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
 }
@@ -59,7 +58,7 @@ struct Options {
     dry_run: bool,
 }
 impl Options {
-    fn parse(args: Vec<String>) -> Result<Self> {
+    fn parse(args: Vec<String>) -> Result<Self, Error> {
         let mut mode = None;
         let mut base = None;
         let mut full = false;
@@ -128,7 +127,7 @@ impl Options {
     }
 }
 
-pub(crate) fn run(root: &Path, args: Vec<String>) -> Result<()> {
+pub(crate) fn run(root: &Path, args: Vec<String>) -> Result<(), Error> {
     let opts = Options::parse(args)?;
     let all = checks::all();
     let metadata = output(
@@ -181,7 +180,7 @@ pub(crate) fn run(root: &Path, args: Vec<String>) -> Result<()> {
             if !all.iter().any(|c| c.id == *id) {
                 return Err(invalid(format!("missing required check {id}")));
             }
-            let plan = plan::Plan::from([(id.clone(), plan::Scope::Full)]);
+            let plan = BTreeMap::from([(id.clone(), plan::Scope::Full)]);
             (resolve(root, &graph, &all, &plan, |c| c == id)?, false)
         }
     };
@@ -205,8 +204,8 @@ fn metadata_fallback(
     root: &Path,
     opts: &Options,
     all: &[Check],
-    metadata: &std::result::Result<String, String>,
-) -> Result<Option<plan::Plan>> {
+    metadata: &Result<String, String>,
+) -> Result<Option<BTreeMap<String, plan::Scope>>, Error> {
     let Err(error) = metadata else {
         return Ok(None);
     };
@@ -217,7 +216,7 @@ fn metadata_fallback(
     Ok(Some(plan::full(all)))
 }
 
-fn print_plan(plan: &plan::Plan, full: bool) -> Result<()> {
+fn print_plan(plan: &BTreeMap<String, plan::Scope>, full: bool) -> Result<(), Error> {
     let mut jobs: Vec<&str> = plan.keys().map(|id| checks::job(id)).collect();
     if !full {
         jobs.push("release-docs");
@@ -235,7 +234,7 @@ fn diff_plan(
     graph: &graph::Graph,
     all: &[Check],
     opts: &Options,
-) -> Result<(plan::Plan, Vec<String>)> {
+) -> Result<(BTreeMap<String, plan::Scope>, Vec<String>), Error> {
     let (revision, paths) = selection::changes(root, opts)?;
     let files: Vec<String> = execute::tracked_inputs(root)?;
     plan::plan(root, graph, all, &files, &paths, |path| {
@@ -266,9 +265,9 @@ fn resolve(
     root: &Path,
     graph: &graph::Graph,
     all: &[Check],
-    plan: &plan::Plan,
+    plan: &BTreeMap<String, plan::Scope>,
     keep: impl Fn(&str) -> bool,
-) -> Result<Vec<Check>> {
+) -> Result<Vec<Check>, Error> {
     let plugins = root.join("plugins");
     let harness_packages: Vec<_> = checks::HARNESS_PACKAGES
         .iter()

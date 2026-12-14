@@ -16,9 +16,8 @@ use tracing_subscriber::prelude::*;
 
 const MS: fn(u64) -> Duration = Duration::from_millis;
 const TOTAL: Duration = Duration::from_millis(100);
-type EncodeHook = Box<dyn FnOnce() -> Result<(), EncodeError>>;
 thread_local! {
-    pub(super) static ON_ENCODE: Cell<Option<EncodeHook>> = const { Cell::new(None) };
+    pub(super) static ON_ENCODE: Cell<Option<Box<dyn FnOnce() -> Result<(), EncodeError>>>> = const { Cell::new(None) };
 }
 
 #[derive(Default)]

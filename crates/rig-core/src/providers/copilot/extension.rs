@@ -40,15 +40,15 @@ pub mod reply {
     use serde_json::Value;
 
     use super::{CopilotReply, CopilotUsage};
-    use crate::completion::Extra;
+    use crate::completion::{ExtraKey, Schema};
 
     /// `copilot_usage`: what the request was billed. Both routes.
-    pub const COPILOT_USAGE: Extra<CopilotReply, CopilotUsage> =
-        Extra::new(CopilotReply(()), &["copilot_usage"]);
+    pub const COPILOT_USAGE: ExtraKey<Schema<CopilotReply>, CopilotUsage> =
+        ExtraKey::new(CopilotReply(()), &["copilot_usage"]);
     /// `prompt_filter_results`: the content filter's verdicts on the
     /// prompt. Chat only.
-    pub const PROMPT_FILTER_RESULTS: Extra<CopilotReply, Vec<Value>> =
-        Extra::new(CopilotReply(()), &["prompt_filter_results"]);
+    pub const PROMPT_FILTER_RESULTS: ExtraKey<Schema<CopilotReply>, Vec<Value>> =
+        ExtraKey::new(CopilotReply(()), &["prompt_filter_results"]);
 }
 
 /// What a Copilot request was billed.

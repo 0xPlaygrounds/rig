@@ -11,7 +11,7 @@
 //! arbitrary-precision fixture selects its compile guard (and, for its
 //! manifest, the manifest checks).
 use super::{
-    Result,
+    Error,
     checks::Check,
     graph::{Features, Graph},
     invalid,
@@ -32,9 +32,6 @@ pub(crate) enum Scope {
     Full,
     Packages(BTreeMap<String, Features>),
 }
-
-/// The selected checks by id; a check that is absent is skipped.
-pub(crate) type Plan = BTreeMap<String, Scope>;
 
 /// The checks whose commands take a package scope.
 pub(crate) const SCOPED: [&str; 6] = [
@@ -199,7 +196,7 @@ fn always(id: &str) -> bool {
     ["fmt", "source-guards", "tooling", "acceptance", "bank"].contains(&id)
 }
 
-pub(crate) fn full(all: &[Check]) -> Plan {
+pub(crate) fn full(all: &[Check]) -> BTreeMap<String, Scope> {
     all.iter().map(|c| (c.id.clone(), Scope::Full)).collect()
 }
 
@@ -209,8 +206,8 @@ pub(crate) fn plan(
     all: &[Check],
     files: &[String],
     paths: &BTreeSet<String>,
-    read_pair: impl Fn(&str) -> Result<(String, String)>,
-) -> Result<(Plan, Vec<String>)> {
+    read_pair: impl Fn(&str) -> Result<(String, String), Error>,
+) -> Result<(BTreeMap<String, Scope>, Vec<String>), Error> {
     let mut why = Vec::new();
     if let Some(path) = paths.iter().find(|p| shared(p)) {
         why.push(format!("shared input {path}: every check in full"));
@@ -293,7 +290,7 @@ pub(crate) fn plan(
         name(&readers)
     ));
     let touched: BTreeSet<usize> = changed.union(&readers).copied().collect();
-    let mut out = Plan::new();
+    let mut out = BTreeMap::new();
     for check in all {
         let id = check.id.as_str();
         if always(id) {
@@ -427,7 +424,7 @@ fn without_stores(graph: &Graph, p: usize, features: &Features) -> Features {
 pub(crate) fn package_args(
     graph: &Graph,
     packages: &BTreeMap<String, Features>,
-) -> Result<Vec<String>> {
+) -> Result<Vec<String>, Error> {
     let mut args = Vec::new();
     for (name, features) in packages {
         let package = graph
@@ -447,7 +444,7 @@ pub(crate) fn package_args(
 }
 
 /// The plan as the CI plan job's output: `{"check": "full" | "pkg pkg:* pkg:a,b"}`.
-pub(crate) fn encode(plan: &Plan) -> String {
+pub(crate) fn encode(plan: &BTreeMap<String, Scope>) -> String {
     let map: serde_json::Map<String, serde_json::Value> = plan
         .iter()
         .map(|(id, scope)| {
@@ -474,12 +471,12 @@ pub(crate) fn encode(plan: &Plan) -> String {
     serde_json::Value::Object(map).to_string()
 }
 
-pub(crate) fn decode(text: &str) -> Result<Plan> {
+pub(crate) fn decode(text: &str) -> Result<BTreeMap<String, Scope>, Error> {
     let value: serde_json::Value = serde_json::from_str(text)?;
     let map = value
         .as_object()
         .ok_or_else(|| invalid("the plan is not a JSON object"))?;
-    let mut plan = Plan::new();
+    let mut plan = BTreeMap::new();
     for (id, scope) in map {
         let scope = scope
             .as_str()

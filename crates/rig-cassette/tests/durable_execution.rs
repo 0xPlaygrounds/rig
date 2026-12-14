@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 
-use rig_agent::handlers::{Handlers, ModelHandle, ToolHandle};
+use rig_agent::handlers::{Handle, Handlers};
 use rig_agent::{
     AgentBuilder,
     run::{
@@ -29,7 +29,8 @@ use rig_agent::{
 };
 use rig_cassette::effect_log::{EffectLog, EffectLogRecorder, EffectLogReplayer};
 use rig_core::{
-    effect::EffectFamily,
+    completion::CompletionRequest,
+    effect::{EffectFamily, ToolCallRequest},
     test_utils::{MockCompletionModel, MockTurn},
 };
 use serde::Deserialize;
@@ -175,13 +176,13 @@ async fn drive_until_tool(scenario: Scenario, tools_before_stop: usize) -> (Agen
     let agent = scenario.builder().record_to(recorder.clone()).build();
     let model_key = agent.model_key().clone();
     let handlers = agent.handlers().clone();
-    let model: ModelHandle = handlers.bind(&model_key).expect("the model");
+    let model: Handle<CompletionRequest> = handlers.bind(&model_key).expect("the model");
     let tool_key = handlers
         .keys()
         .into_iter()
         .find(|key| key.as_str().contains("/tool:tag#"))
         .expect("the tool is published");
-    let tool: ToolHandle = handlers.handle(&tool_key).expect("the tool");
+    let tool: Handle<ToolCallRequest> = handlers.handle(&tool_key).expect("the tool");
     let catalog = agent.tool_server_handle().snapshot();
 
     let spec = RunSpec {

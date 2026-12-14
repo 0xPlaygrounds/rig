@@ -13,10 +13,12 @@
 //! assert_eq!(frame.as_str(), "response");
 //! ```
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use crate::error::{EncodeError, ProviderError};
 use crate::http_client::MultipartForm;
+use crate::streaming::Item;
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 
 pub use crate::http_client::framing::{Framing, WireFrame};
@@ -242,7 +244,7 @@ pub enum Assembled {}
 pub trait Emit<Op: Operation>: reply::Closing<Op> {}
 
 impl<Op: Operation> reply::Closing<Op> for Free {
-    fn close(_state: &mut State<Op>, _items: &mut reply::Items<Op>) {}
+    fn close(_state: &mut State<Op>, _items: &mut VecDeque<Result<Item<Op::Event>, ProviderError>>) {}
 }
 
 impl<Op: Operation> Emit<Op> for Free {}
@@ -346,10 +348,6 @@ pub(crate) mod reply {
     use super::{Fold, Operation, ProviderError, Reply};
     use crate::streaming::Item;
 
-    /// The items one decode step wrote, in order, an error last: what a
-    /// reply's machine emits.
-    pub type Items<Op> = VecDeque<Result<Item<<Op as Operation>::Event>, ProviderError>>;
-
     /// One reply's fold and end, owned by the machine that reads the reply.
     pub struct State<Op: Operation> {
         pub(crate) fold: Op::Fold,
@@ -451,7 +449,7 @@ pub(crate) mod reply {
         /// it leaves. Only unscrubbed errors inherit the reply's request id.
         pub(crate) fn take(
             &mut self,
-            items: &mut Items<Op>,
+            items: &mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
         ) -> Option<Result<Item<Op::Event>, ProviderError>> {
             self.notes.drain(..).for_each(Note::log);
             Some(match items.pop_front()? {
@@ -469,7 +467,7 @@ pub(crate) mod reply {
         /// Absorb queued items in order, stopping at the first failure.
         pub(crate) fn drain(
             &mut self,
-            items: &mut Items<Op>,
+            items: &mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
             mut record: impl FnMut(Item<Op::Event>),
         ) -> Result<(), ProviderError> {
             while let Some(item) = self.take(items) {
@@ -514,7 +512,7 @@ pub(crate) mod reply {
 
     /// What the reply's end closes, after it is recorded.
     pub trait Closing<Op: Operation> {
-        fn close(state: &mut State<Op>, items: &mut Items<Op>);
+        fn close(state: &mut State<Op>, items: &mut VecDeque<Result<Item<Op::Event>, ProviderError>>);
     }
 }
 
@@ -727,13 +725,13 @@ impl<T> WireEvent<T> {
 /// ```
 pub struct Out<'id, Op: Operation> {
     pub(crate) state: &'id mut State<Op>,
-    pub(crate) items: &'id mut reply::Items<Op>,
+    pub(crate) items: &'id mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
 }
 
 impl<'id, Op: Operation> Out<'id, Op> {
     /// The writer of one decode step: it holds the reply's state and the
     /// step's output exclusively, so nothing else writes either meanwhile.
-    pub(crate) fn new(state: &'id mut State<Op>, items: &'id mut reply::Items<Op>) -> Self {
+    pub(crate) fn new(state: &'id mut State<Op>, items: &'id mut VecDeque<Result<Item<Op::Event>, ProviderError>>) -> Self {
         Self { state, items }
     }
 
@@ -889,7 +887,7 @@ pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
     /// The request to send. Pure: it may read `self`, `request` and `mode`,
     /// and nothing else. A request that cannot be built is an
     /// [`EncodeError`], which always reports as a request failure.
-    fn encode(&self, request: Request<Self>, mode: Mode) -> Result<Self::Payload, EncodeError>;
+    fn encode(&self, request: <Self::Op as Operation>::Request, mode: Mode) -> Result<Self::Payload, EncodeError>;
 
     /// A fresh decoder for one reply.
     fn decoder(&self) -> Self::Decoder;
@@ -940,10 +938,10 @@ pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
 /// frames end before the provider ended the reply.
 pub fn decode_reply<W: Wire>(
     wire: &W,
-    request: &Request<W>,
+    request: &<W::Op as Operation>::Request,
     mode: Mode,
     frames: impl IntoIterator<Item = W::Frame>,
-) -> Result<Response<W>, ProviderError> {
+) -> Result<<W::Op as Operation>::Response, ProviderError> {
     crate::driver::decode_reply(wire, request, mode, frames, serde_json::Value::Null)
 }
 
@@ -1022,11 +1020,6 @@ impl<Op: Operation, Event> Decoder<Op> for DocumentDecoder<Op, Event> {
         Ok(out.end((self.end)(event)?))
     }
 }
-
-/// A wire's request type.
-pub type Request<W> = <<W as Wire>::Op as Operation>::Request;
-/// A wire's response type.
-pub type Response<W> = <<W as Wire>::Op as Operation>::Response;
 
 #[cfg(test)]
 mod tests;

@@ -12,8 +12,8 @@ use rig_tui::ratatui::style::Style;
 use rig_tui::ratatui::text::{Line, Span};
 use rig_tui::ratatui::widgets::{List, ListItem, ListState, StatefulWidget};
 use rig_tui::{
-    AppKeyBindingsExt, InputSystems, KeyBinding, KeyFocus, KeyInput, KeyPress, KeyPressed,
-    MainInput, PanelCanvas, PendingInput, Placement, RequestRedraw, ShowAgent, Theme, TuiPanel,
+    AppKeyBindingsExt, Editor, InputSystems, KeyBinding, KeyFocus, KeyInput, KeyPress, KeyPressed,
+    MainEditor, PanelCanvas, PendingInput, Placement, RequestRedraw, ShowAgent, Theme, TuiPanel,
     TuiPlugin, TuiSystems,
 };
 
@@ -169,7 +169,7 @@ fn activate(
     activated: On<Activate>,
     mut recent: ResMut<RecentPicks>,
     home: Res<RigHome>,
-    mut input: Option<MainInput>,
+    mut input: Option<Single<&mut Editor, With<MainEditor>>>,
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
 ) {

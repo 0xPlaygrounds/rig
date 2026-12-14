@@ -15,6 +15,7 @@
 
 mod event;
 
+use std::collections::VecDeque;
 use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -29,10 +30,9 @@ use crate::driver::{Reply, record_request_id};
 use crate::error::{ErrorReport, ProviderError};
 pub use crate::json_utils::parse_partial_arguments;
 use crate::operation::{Completion, ReplyFold};
-use crate::session::{LinkSession, Turn};
+use crate::session::LinkSession;
 use crate::wasm_compat::{WasmBoxedStream, WasmCompatSend};
 use crate::wire::document::Reassemble;
-use crate::wire::reply::Items;
 use crate::wire::{Decoder, Operation, State};
 pub use event::{Item, Part, PartKind, SequenceError, StreamEvent, StreamRecord};
 use web_time::Instant;
@@ -113,9 +113,9 @@ pub struct Streamed<Op: Operation> {
 /// [`Streamed`] drives and reads.
 pub(crate) trait Reading<Op: Operation>: WasmCompatSend {
     /// [`LinkSession::poll_turn`] on the wall clock.
-    fn poll_turn(&mut self, cx: &mut Context<'_>, clock: &Instant) -> Poll<Turn>;
+    fn poll_turn(&mut self, cx: &mut Context<'_>, clock: &Instant) -> Poll<Result<ControlFlow<()>, ProviderError>>;
     /// The reply's state and the items not taken yet.
-    fn reply(&mut self) -> (&mut State<Op>, &mut Items<Op>);
+    fn reply(&mut self) -> (&mut State<Op>, &mut VecDeque<Result<Item<Op::Event>, ProviderError>>);
     fn state(&self) -> &State<Op>;
     fn omitted_retry_delay(&self) -> Option<Duration> {
         None
@@ -125,19 +125,18 @@ pub(crate) trait Reading<Op: Operation>: WasmCompatSend {
     fn into_state(self: Box<Self>) -> State<Op>;
 }
 
-impl<Op, F, D, R, M> Reading<Op> for LinkSession<Reply<Op, F, D, R, M>>
+impl<Op, F, D, R> Reading<Op> for LinkSession<Reply<Op, F, D, R>>
 where
     Op: Operation,
     F: WasmCompatSend + 'static,
     D: Decoder<Op, F> + WasmCompatSend,
     R: Reassemble<D::Event>,
-    M: FnOnce(bool) -> (Option<R>, Option<D>) + WasmCompatSend,
 {
-    fn poll_turn(&mut self, cx: &mut Context<'_>, clock: &Instant) -> Poll<Turn> {
+    fn poll_turn(&mut self, cx: &mut Context<'_>, clock: &Instant) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         LinkSession::poll_turn(self, cx, clock)
     }
 
-    fn reply(&mut self) -> (&mut State<Op>, &mut Items<Op>) {
+    fn reply(&mut self) -> (&mut State<Op>, &mut VecDeque<Result<Item<Op::Event>, ProviderError>>) {
         (&mut self.machine.state, &mut self.tx.events)
     }
 
@@ -162,9 +161,6 @@ enum Taken<E> {
     Item(Result<Item<E>, ProviderError>),
     Usage(crate::completion::Usage),
 }
-
-/// A streamed completion.
-pub type CompletionStream = Streamed<Completion>;
 
 impl<Op: Operation> Streamed<Op> {
     /// The reply `reading` reads, under `span`.
@@ -315,7 +311,7 @@ impl Streamed<Completion> {
         let reading = RelayedReading {
             events: Some(events),
             state: State::new(ReplyFold::relayed(&*label)),
-            items: Items::<Completion>::default(),
+            items: VecDeque::new(),
         };
         Self::new(Box::new(reading), tracing::Span::none(), label)
     }
@@ -353,11 +349,11 @@ impl Streamed<Completion> {
 struct RelayedReading {
     events: Option<WasmBoxedStream<'static, Result<Relayed, ErrorReport>>>,
     state: State<Completion>,
-    items: Items<Completion>,
+    items: VecDeque<Result<Item<StreamEvent>, ProviderError>>,
 }
 
 impl Reading<Completion> for RelayedReading {
-    fn poll_turn(&mut self, cx: &mut Context<'_>, _clock: &Instant) -> Poll<Turn> {
+    fn poll_turn(&mut self, cx: &mut Context<'_>, _clock: &Instant) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         loop {
             let Some(events) = self.events.as_mut() else {
                 return Poll::Ready(Ok(ControlFlow::Break(())));
@@ -391,7 +387,7 @@ impl Reading<Completion> for RelayedReading {
         }
     }
 
-    fn reply(&mut self) -> (&mut State<Completion>, &mut Items<Completion>) {
+    fn reply(&mut self) -> (&mut State<Completion>, &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>) {
         (&mut self.state, &mut self.items)
     }
 
@@ -413,7 +409,7 @@ impl Reading<Completion> for RelayedReading {
 /// yield-slot overhead on every delta.
 struct RelayStream {
     origin: Option<crate::message::Origin>,
-    stream: Option<CompletionStream>,
+    stream: Option<Streamed<Completion>>,
 }
 
 impl Stream for RelayStream {

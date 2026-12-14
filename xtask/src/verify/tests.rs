@@ -136,7 +136,7 @@ fn full_covers_workspace_and_example_targets() {
         let selected = pairs(&harness.unwrap().args, "-p");
         assert_eq!(selected, expected_harness, "Clippy {flag}");
     }
-    let scoped = plan::Plan::from([("clippy".to_owned(), plan::Scope::Packages(plugins.clone()))]);
+    let scoped = BTreeMap::from([("clippy".to_owned(), plan::Scope::Packages(plugins.clone()))]);
     let scoped = resolve(root, &graph, &all, &scoped, |id| id == "clippy").unwrap();
     let without_defaults = scoped
         .iter()
@@ -562,6 +562,26 @@ fn default_check_builds_the_facade_rig_binary() {
     );
 }
 
+#[test]
+fn standalone_types_include_local_items_but_not_associated_types() {
+    let source = "pub type Public = u8;
+        trait Contract { type Output; }
+        impl Contract for () { type Output = u8; }
+        #[cfg(test)] fn test() { type Local = u16; }";
+    let findings = guards::standalone_types("tests/example.rs", source).unwrap();
+    assert_eq!(findings.len(), 2);
+    assert!(findings.iter().any(|line| line.contains("`Public`")));
+    assert!(findings.iter().any(|line| line.contains("`Local`")));
+}
+
+#[test]
+fn standalone_types_skip_generated_files_but_fail_on_invalid_rust() {
+    let generated = "// @generated\ntype Generated = u8;";
+    let findings = guards::standalone_types("generated.rs", generated).unwrap();
+    assert!(findings.is_empty());
+    assert!(guards::standalone_types("lib.rs", "type Broken = ;").is_err());
+}
+
 /// The findings of the typed-options guards in `source`, as a listed
 /// completion-wire file.
 fn guarded(source: &str) -> Vec<String> {
@@ -903,7 +923,7 @@ fn a_decoder_reads_no_reply_key_through_a_generic_helper() {
         "fn read<T: crate::completion::KeyTarget>() {}",
         "type Bound<P, V> = crate::completion::ExtraKey<crate::completion::On<P>, V>;",
         "macro_rules! key { ($t:ty, $v:ty) => { crate::completion::ExtraKey<$t, $v> } }",
-        "fn read<S, V>(key: crate::completion::Extra<S, V>) {}",
+        "fn read<S, V>(key: crate::completion::ExtraKey<crate::completion::Schema<S>, V>) {}",
         "use crate::completion::*;
          fn read<V>(response: &CompletionResponse, key: ExtraKey<impl KeyTarget, V>) {
              let _ = response.extra(key);
@@ -1026,7 +1046,7 @@ fn an_extension_item_is_re_exported_nowhere() {
     }
     for source in [
         "use rig_core::providers::openrouter::extension::OpenRouterExt;",
-        "pub use rig_core::completion::{Extra, ProviderExtension};",
+        "pub use rig_core::completion::{ExtraKey, ProviderExtension};",
         "pub use rig_core::providers;",
     ] {
         assert!(reexports(source).is_empty(), "{source}");

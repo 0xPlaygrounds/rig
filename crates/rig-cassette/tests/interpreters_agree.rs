@@ -16,7 +16,7 @@ use rig_cassette::agent::AgentReplayExt;
 use std::time::Duration;
 
 use proptest::prelude::*;
-use rig_agent::handlers::{ModelHandle, ToolHandle};
+use rig_agent::handlers::Handle;
 use rig_agent::{
     AgentBuilder,
     run::{
@@ -27,7 +27,8 @@ use rig_agent::{
 };
 use rig_cassette::effect_log::EffectLogRecorder;
 use rig_core::{
-    effect::{EffectKind, EffectRecord},
+    completion::CompletionRequest,
+    effect::{EffectKind, EffectRecord, ToolCallRequest},
     test_utils::{MockCompletionModel, MockTurn},
 };
 use serde::Deserialize;
@@ -183,9 +184,9 @@ async fn hand_interpreter(case: &Case) -> (String, Trace) {
     let handlers = agent.handlers().clone();
     let recorder = EffectLogRecorder::new();
     handlers.record_to(recorder.clone());
-    let model: ModelHandle = handlers.bind(&model_key).expect("the model");
+    let model: Handle<CompletionRequest> = handlers.bind(&model_key).expect("the model");
     let catalog = agent.tool_server_handle().snapshot();
-    let tool_handle = |name: &str| -> ToolHandle {
+    let tool_handle = |name: &str| -> Handle<ToolCallRequest> {
         let key = handlers
             .keys()
             .into_iter()

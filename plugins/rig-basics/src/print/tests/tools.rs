@@ -31,7 +31,7 @@ fn restricted_run(
     model: &MockCompletionModel,
     tools: Option<&str>,
     access: ToolAccess,
-) -> (App, Receiver<()>, Lines, Sender<RequestLine>) {
+) -> (App, Receiver<()>, Lines, Sender<Result<Vec<u8>, TooLarge>>) {
     restricted_run_with(model, tools, access, |_| {})
 }
 
@@ -40,7 +40,7 @@ fn restricted_run_with(
     tools: Option<&str>,
     access: ToolAccess,
     configure: impl FnOnce(&mut App),
-) -> (App, Receiver<()>, Lines, Sender<RequestLine>) {
+) -> (App, Receiver<()>, Lines, Sender<Result<Vec<u8>, TooLarge>>) {
     restricted_on(
         &MemoryStore::default(),
         model,
@@ -58,7 +58,7 @@ fn restricted_on(
     tools: Option<&str>,
     access: Option<ToolAccess>,
     configure: impl FnOnce(&mut App),
-) -> (App, Receiver<()>, Lines, Sender<RequestLine>) {
+) -> (App, Receiver<()>, Lines, Sender<Result<Vec<u8>, TooLarge>>) {
     let lines = Lines::default();
     let (input, requests) = JsonIn::channel();
     let mut flags = vec![(JSON.to_owned(), None)];

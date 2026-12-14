@@ -73,7 +73,7 @@ use crate::live::{
     extra_overrides, merged, parse_object, send, send_mic_frame, text, validate_extra_object,
     validate_named_voice, validate_tool_object_schema,
 };
-use crate::session::{Input, Machine, MainHandoff, Turn, Tx};
+use crate::session::{Input, Machine, MainHandoff, Tx};
 
 /// OpenAI Realtime–specific control commands sent via
 /// [`LinkSession::native`](crate::session::LinkSession::native) or
@@ -929,7 +929,7 @@ impl<W: LiveWire> Machine for Realtime<W> {
         now: Duration,
         input: Input<LiveInput<RealtimeControl>, W>,
         out: &mut Tx<W, LiveEvent>,
-    ) -> Turn {
+    ) -> Result<ControlFlow<()>, ProviderError> {
         let turn = self.advance(now, input, out);
         self.replies.finish_turn(turn, out)
     }
@@ -949,7 +949,7 @@ impl<W: LiveWire> Realtime<W> {
         now: Duration,
         input: Input<LiveInput<RealtimeControl>, W>,
         out: &mut Tx<W, LiveEvent>,
-    ) -> Turn {
+    ) -> Result<ControlFlow<()>, ProviderError> {
         let frame = match input {
             Input::Frame(_, frame) => frame,
             Input::Command(command) => return self.ask(now, command, out),
@@ -1228,7 +1228,7 @@ impl<W: LiveWire> Realtime<W> {
         now: Duration,
         input: LiveInput<RealtimeControl>,
         out: &mut Tx<W, LiveEvent>,
-    ) -> Turn {
+    ) -> Result<ControlFlow<()>, ProviderError> {
         if !admitted(W::AUDIO, self.ready, &input, out)? {
             return Ok(ControlFlow::Continue(()));
         }

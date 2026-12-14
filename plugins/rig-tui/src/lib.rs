@@ -34,7 +34,7 @@
 //! - **Keys:** [`KeyBinding`], [`KeyFocus`] ([`keys`]); [`KeyHint`] over
 //!   the input ([`hints`]); [`PendingInput`] in [`InputSystems::Filter`]
 //!   for keys before any binding, with the [`InputContext`].
-//! - **Input:** [`Editor`], [`MainInput`], [`PromptHistory`],
+//! - **Input:** [`Editor`], [`MainEditor`], [`PromptHistory`],
 //!   [`CompletionSource`].
 //! - **The terminal:** [`RunInTerminal`], [`TerminalWrite`],
 //!   [`CopyToClipboard`], [`TuiFrame`], [`TerminalFocus`]; a test draws to a
@@ -82,7 +82,7 @@ use rig_harness::prelude::{
 
 pub use complete::{Candidate, Completion, CompletionKind, CompletionSource, CompletionTrigger};
 pub use crossterm;
-pub use editor::{Editor, MainEditor, MainInput};
+pub use editor::{Editor, MainEditor};
 pub use hints::{AppKeyHintsExt, HintWhen, KeyHint};
 pub use history::{HistorySystems, PromptHistory, Sent};
 pub use input::{InputContext, InputSystems, KeyInput, PendingInput, TuiKeys};
@@ -90,7 +90,7 @@ pub use keys::{
     AppKeyBindingsExt, InputAction, KeyBinding, KeyFocus, KeyPress, KeyPressed, KeyScope, Keys,
     run_command,
 };
-pub use pane::{MainPane, MainTranscript, PaneKeys, TranscriptPane, TranscriptSource};
+pub use pane::{MainPane, PaneKeys, TranscriptPane, TranscriptSource};
 pub use panel::{
     PanelCanvas, Placement, RedrawArea, RequestRedraw, TerminalSize, TuiPanel, TuiSystems,
 };

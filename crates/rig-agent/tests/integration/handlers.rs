@@ -14,9 +14,10 @@ use rig_agent::{
     agent::{
         AgentHook, CompletionCallEvent, DispatchAction, DispatchEvent, HookAction, HookContext,
         InvalidToolCallAction, InvalidToolCallContext, ModelRef, ModelSelection, ModelTurnFinished,
-        OutcomeAction, OutcomeEvent, ReasoningDelta, RequestPatch, RetryRequest, RunSettled,
-        RunStart, StepEventKind, TextDelta, ToolCallDelta,
+        MultiTurnStreamItem, OutcomeAction, OutcomeEvent, ReasoningDelta, RequestPatch,
+        RetryRequest, RunSettled, RunStart, StepEventKind, TextDelta, ToolCallDelta,
     },
+    completion::PromptError,
     tool::{Tool, ToolContext, ToolExecutionError, ToolSet},
 };
 use rig_core::{
@@ -24,6 +25,7 @@ use rig_core::{
     effect::{EffectFamily, EffectKind, HandlerKey},
     error::ErrorKind,
     test_utils::{MockCompletionModel, MockTurn},
+    wasm_compat::WasmBoxedStream,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -243,7 +245,9 @@ fn streamed_text(text: &str) -> Vec<rig_core::test_utils::MockStreamEvent> {
     ]
 }
 
-async fn drain(stream: &mut rig_agent::agent::StreamingResult) -> Option<String> {
+async fn drain(
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
+) -> Option<String> {
     let mut output = None;
     while let Some(item) = within(stream.next()).await {
         if let rig_agent::agent::MultiTurnStreamItem::FinalResponse(response) = item.expect("item")

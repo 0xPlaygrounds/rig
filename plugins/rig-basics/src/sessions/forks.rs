@@ -106,7 +106,7 @@ struct Browsing {
     tree: Tree,
     active: Entity,
     rows: Vec<Row>,
-    versions: HashMap<Entity, Version>,
+    versions: HashMap<Entity, (Lineage, u64)>,
 }
 
 fn browse(In(args): In<CommandArgs>, mut commands: Commands) {
@@ -233,12 +233,11 @@ fn label(world: &mut World, agent: Entity, tree: &Tree, input: &str) {
     ));
 }
 
-type Version = (Lineage, u64);
 #[derive(Component, Clone)]
 struct Plan {
     old: Entity,
     action: Selection,
-    versions: (Version, Version),
+    versions: ((Lineage, u64), (Lineage, u64)),
     abandoned: Vec<Entry>,
 }
 
@@ -297,7 +296,7 @@ fn rewind_at(world: &mut World, agent: Entity, id: MessageId) {
     }
 }
 
-fn version(world: &World, agent: Entity) -> Option<Version> {
+fn version(world: &World, agent: Entity) -> Option<(Lineage, u64)> {
     let c = world.get::<Conversation>(agent)?;
     Some((c.lineage(), c.revision()))
 }

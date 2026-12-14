@@ -11,6 +11,7 @@ use rig::effect::{EffectFamily, HandlerKey};
 use rig::handlers::Handlers;
 use rig::providers::openai;
 use rig::run::OutputMode;
+use rig::wasm_compat::WasmBoxedStream;
 use rig_cassette::agent::AgentReplayExt;
 
 use super::super::support::{OpenAiCassette, with_openai_cassette};
@@ -38,7 +39,9 @@ fn assert_event(output: &str) {
     );
 }
 
-async fn final_output(stream: &mut rig::agent::StreamingResult) -> Result<String, String> {
+async fn final_output(
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
+) -> Result<String, String> {
     let mut output = None;
     while let Some(item) = stream.next().await {
         match item {

@@ -1,4 +1,5 @@
 use rig::message::AssistantContent;
+use rig::operation::Completion;
 use rig::streaming::Item;
 use rig_test_support::cassette_models::OpenAiModels;
 use std::future::Future;
@@ -121,7 +122,7 @@ impl RawStreamOutcome {
 }
 
 pub(super) async fn collect_raw_stream_outcome(
-    mut stream: rig::streaming::CompletionStream,
+    mut stream: rig::streaming::Streamed<Completion>,
 ) -> RawStreamOutcome {
     use futures::StreamExt as _;
     use rig::streaming::StreamEvent;

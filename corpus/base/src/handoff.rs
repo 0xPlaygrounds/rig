@@ -15,7 +15,7 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::catalog::ModelSpec;
 use rig_harness::rig_core::completion::{CompletionRequest, Message, UnsupportedOption};
 use rig_memory::{fit_to_model, serialize_conversation, summarization_request, summary_text};
-use rig_tui::MainInput;
+use rig_tui::{Editor, MainEditor};
 use serde::Deserialize;
 
 /// The purpose the brief's call is made for, in usage.
@@ -194,7 +194,7 @@ fn take_brief(
     calls: Query<(&CallOf, &ForAgent, &Briefing, &Outcome)>,
     agents: Query<&AgentId>,
     editable: Res<EditableBrief>,
-    input: Option<MainInput>,
+    input: Option<Single<&mut Editor, With<MainEditor>>>,
     mut spawner: Spawner,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,

@@ -1,5 +1,5 @@
 //! Workspace packages affected by changes to Cargo's resolved lock graph.
-use super::{Graph, Result, invalid};
+use super::{Error, Graph, invalid};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -45,7 +45,7 @@ pub(super) fn changes(
     current: &str,
     changed: &mut BTreeSet<usize>,
     why: &mut Vec<String>,
-) -> Result<()> {
+) -> Result<(), Error> {
     let parse = |text, label| {
         toml::from_str::<Lockfile>(text)
             .map_err(|_| invalid(format!("cannot parse {label} lockfile")))

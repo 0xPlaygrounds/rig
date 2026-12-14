@@ -1,7 +1,7 @@
 //! Classify root manifest edits as facade or workspace dependency changes.
 //! Other edits require the full plan.
 
-use super::{Graph, Result, invalid};
+use super::{Error, Graph, invalid};
 use std::{collections::BTreeSet, path::Path};
 use toml::{Table, Value};
 
@@ -16,7 +16,7 @@ fn edits<'a>(base: &'a Table, current: &'a Table) -> impl Iterator<Item = &'a st
 }
 
 /// Return the optional subtable, or an error if the key has another type.
-fn table<'a>(doc: &'a Table, key: &str) -> Result<Option<&'a Table>> {
+fn table<'a>(doc: &'a Table, key: &str) -> Result<Option<&'a Table>, Error> {
     doc.get(key)
         .map(|value| {
             value
@@ -59,7 +59,7 @@ pub(super) fn changes(
     base: &str,
     current: &str,
     changed: &mut BTreeSet<usize>,
-) -> Result<bool> {
+) -> Result<bool, Error> {
     let base = base
         .parse::<Table>()
         .map_err(|error| invalid(format!("cannot parse base manifest: {error}")))?;

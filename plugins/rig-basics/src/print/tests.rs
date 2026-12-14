@@ -744,7 +744,7 @@ fn a_refused_json_run_ends_refused_whatever_its_input() {
 fn json_conversation(
     model: Option<&str>,
     options: Vec<(String, Option<String>)>,
-) -> (App, Lines, Sender<RequestLine>) {
+) -> (App, Lines, Sender<Result<Vec<u8>, TooLarge>>) {
     let invoked = Invocation {
         model: model.map(str::to_owned),
         flags: [vec![(JSON.to_owned(), None)], options].concat(),
@@ -765,7 +765,7 @@ fn json_conversation(
 /// Ends the run's input, and runs frames until the run has started
 /// reading it and seen its end, and one more, in which an exit it asked
 /// for shows.
-fn end_input(app: &mut App, input: Sender<RequestLine>) {
+fn end_input(app: &mut App, input: Sender<Result<Vec<u8>, TooLarge>>) {
     drop(input);
     run_until(app, |world| {
         let mut reading = world.query_filtered::<(), (With<Requests>, With<Running>)>();
@@ -1413,7 +1413,7 @@ struct Waiting;
 fn json_run(
     model: &MockCompletionModel,
     approve: bool,
-) -> (App, Receiver<()>, Lines, Sender<RequestLine>) {
+) -> (App, Receiver<()>, Lines, Sender<Result<Vec<u8>, TooLarge>>) {
     let lines = Lines::default();
     let (input, requests) = JsonIn::channel();
     let invoked = Invocation {
@@ -1451,7 +1451,7 @@ fn json_run(
 }
 
 /// Sends `line` as a request.
-fn send(input: &Sender<RequestLine>, line: Value) {
+fn send(input: &Sender<Result<Vec<u8>, TooLarge>>, line: Value) {
     assert!(
         input.try_send(Ok(line.to_string().into_bytes())).is_ok(),
         "the run reads"

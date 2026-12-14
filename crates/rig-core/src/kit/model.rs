@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use crate::error::{EndedBy, LinkError, ProviderError};
 use crate::link::{Dir, End, Lane, LaneEvent, Protocol};
-use crate::session::{Input, Limits, Machine, Turn, Tx};
+use crate::session::{Input, Limits, Machine, Tx};
 
 /// The code the probe machine resets with.
 pub const RESET: u64 = 7;
@@ -437,7 +437,7 @@ where
         now: Duration,
         input: Input<Op<P::Lane>, P>,
         out: &mut Tx<P, Saw<P::Lane>>,
-    ) -> Turn {
+    ) -> Result<ControlFlow<()>, ProviderError> {
         match input {
             Input::Command(op) => {
                 let went = match op {

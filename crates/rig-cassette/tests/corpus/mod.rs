@@ -19,7 +19,7 @@ use rig_cassette::agent::AgentReplayExt;
 use std::time::Duration;
 
 use futures::StreamExt;
-use rig_agent::handlers::{Handlers, ModelHandle, ToolHandle};
+use rig_agent::handlers::{Handle, Handlers};
 use rig_agent::run::{OutputMode, UnhandledInvalidToolCall};
 use rig_agent::{
     AgentBuilder,
@@ -34,8 +34,8 @@ use rig_agent::{
 };
 use rig_cassette::effect_log::{EffectLog, EffectLogRecorder, EffectLogReplayer, RequestCheck};
 use rig_core::{
-    completion::Document,
-    effect::{EffectFamily, EffectRecord, HandlerKey},
+    completion::{CompletionRequest, Document},
+    effect::{EffectFamily, EffectRecord, HandlerKey, ToolCallRequest},
     error::{ErrorKind, ErrorReport},
     message::{AssistantContent, Message, ToolChoice},
     streaming::{Item, StreamEvent},
@@ -1315,12 +1315,13 @@ pub async fn bus_engine_reproduces(program: &Program) {
 // over the bus handles the engine would use.
 
 /// The tool handles the program advertises, by tool name.
-pub fn tool_handles(replay: &Replay) -> Vec<(String, ToolHandle)> {
+pub fn tool_handles(replay: &Replay) -> Vec<(String, Handle<ToolCallRequest>)> {
     replay
         .tool_keys()
         .into_iter()
         .map(|key| {
-            let handle: ToolHandle = replay.handlers.handle(&key).expect("a tool handle");
+            let handle: Handle<ToolCallRequest> =
+                replay.handlers.handle(&key).expect("a tool handle");
             let rig_core::effect::FamilyDescriptor::Tool { name, .. } = handle.descriptor().family
             else {
                 panic!("`{key}` serves a tool");
@@ -1338,7 +1339,7 @@ pub fn tool_handles(replay: &Replay) -> Vec<(String, ToolHandle)> {
 /// tool's answer.
 pub async fn call_tools(
     calls: Vec<PendingToolCall>,
-    tools: &[(String, ToolHandle)],
+    tools: &[(String, Handle<ToolCallRequest>)],
     concurrency: usize,
     hooks: &[Hook],
     notes: Option<&rig_agent::handlers::Handle<Note>>,
@@ -1745,13 +1746,13 @@ async fn hand_drive(program: &Program, resume: Resume) {
             replay.handlers.handle(&key).expect("the context index")
         });
     let tools = tool_handles(&replay);
-    let model: ModelHandle = replay
+    let model: Handle<CompletionRequest> = replay
         .handlers
         .handle(&replay.model_key)
         .expect("the model");
     // The route, registered by the driver as the agent would register it,
     // selected on every turn after the first when the program's hook does.
-    let route: Option<ModelHandle> = program.route.map(|label| {
+    let route: Option<Handle<CompletionRequest>> = program.route.map(|label| {
         let key = replay.route_key(label);
         let replayer = replay
             .replayer(&replay.log, &key)
@@ -1762,7 +1763,7 @@ async fn hand_drive(program: &Program, resume: Resume) {
             .expect("a fresh key");
         replay.handlers.handle(&key).expect("the route")
     });
-    let late_route: Option<ModelHandle> = program.late_route.map(|label| {
+    let late_route: Option<Handle<CompletionRequest>> = program.late_route.map(|label| {
         replay
             .handlers
             .handle(&replay.route_key(label))

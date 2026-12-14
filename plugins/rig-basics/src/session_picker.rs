@@ -242,7 +242,11 @@ pub struct SessionPicked {
 
 impl SessionFilter {
     /// Whether `session`, shown as `shown`, passes.
-    fn passes(&self, session: &SessionEntry, shown: &Shown) -> bool {
+    fn passes(
+        &self,
+        session: &SessionEntry,
+        shown: &(String, Option<String>, Option<String>),
+    ) -> bool {
         let text = self.text.to_lowercase();
         let holds = |part: &str| part.to_lowercase().contains(&text);
         let (label, detail, more) = shown;
@@ -495,9 +499,6 @@ fn read_done(
     }
 }
 
-/// An item's label, detail and more.
-type Shown = (String, Option<String>, Option<String>);
-
 /// Fills each session picker whose view or filter changed in place with
 /// what its view read that it lists, and keeps in the view what each item
 /// names.
@@ -533,7 +534,7 @@ fn fill_one(
         Some(_) | None => home.session(&session.id),
     };
     let (mut new, mut shown_items) = (Vec::new(), Vec::new());
-    let mut push = |(label, detail, more): Shown, picked: SessionPicked, at: SessionDir| {
+    let mut push = |(label, detail, more), picked: SessionPicked, at: SessionDir| {
         let command = placeholders(&picker.command, &picked, paths);
         new.push(PickItem {
             label,

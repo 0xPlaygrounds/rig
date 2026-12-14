@@ -6,8 +6,6 @@ use rig_agent::agent::{HookAction, MultiTurnStreamItem, RequestPatch, RetryReque
 
 use rig_agent::completion::{Message, PromptError};
 
-use rig_agent::agent::StreamingResult;
-
 use rig_agent::completion::AssistantContent;
 
 use rig_agent::completion::ToolDefinition;
@@ -16,11 +14,11 @@ use rig_core::embeddings::Embedding;
 
 use rig_core::completion::CompletionResponse;
 
-use rig_core::streaming::{Item, StreamEvent};
-
-use rig_core::streaming::CompletionStream;
+use rig_core::operation::Completion;
+use rig_core::streaming::{Item, StreamEvent, Streamed};
 
 use rig_core::tool::Tool;
+use rig_core::wasm_compat::WasmBoxedStream;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -646,7 +644,7 @@ impl rig_agent::agent::AgentHook for EscalateCapOnTruncation {
 
 /// Drain the stream, propagating errors and requiring an agent final response.
 pub async fn collect_stream_final_response(
-    stream: &mut StreamingResult,
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
 ) -> Result<String, PromptError> {
     let mut final_response = None;
 
@@ -662,7 +660,7 @@ pub async fn collect_stream_final_response(
 /// Drain the stream, propagating errors and requiring the agent's final
 /// response and a recorded provider completion call.
 pub async fn collect_stream_final_response_and_provider_final(
-    stream: &mut StreamingResult,
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
 ) -> Result<(String, rig_agent::run::response::CompletionCall), PromptError> {
     let mut final_response = None;
     let mut provider_final = None;
@@ -687,7 +685,7 @@ pub async fn collect_stream_final_response_and_provider_final(
 
 /// Assert a successful raw stream contains the named empty-argument call and, optionally, a final event.
 pub async fn assert_stream_contains_zero_arg_tool_call_named(
-    mut stream: CompletionStream,
+    mut stream: Streamed<Completion>,
     expected_name: &str,
     expect_final_response: bool,
 ) {
@@ -792,7 +790,9 @@ impl RawStreamObservation {
 }
 
 /// Drain an agent stream into text, tool, error, and final-response observations.
-pub async fn collect_stream_observation(stream: &mut StreamingResult) -> StreamObservation {
+pub async fn collect_stream_observation(
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
+) -> StreamObservation {
     let mut observation = StreamObservation::new();
 
     while let Some(item) = stream.next().await {
@@ -859,7 +859,7 @@ pub async fn collect_stream_observation(stream: &mut StreamingResult) -> StreamO
 /// Drive a raw provider stream to exhaustion, keeping both the visible text
 /// and the response it finished with (`None` when it did not finish).
 pub async fn collect_text_and_terminal(
-    mut stream: CompletionStream,
+    mut stream: Streamed<Completion>,
 ) -> (String, Option<CompletionResponse>) {
     let mut text = String::new();
     while let Some(item) = stream.next().await {
@@ -874,7 +874,7 @@ pub async fn collect_text_and_terminal(
 
 /// Drive a raw provider stream to exhaustion and return the response it
 /// must have finished with, discarding the visible text.
-pub async fn collect_required_terminal(stream: CompletionStream) -> CompletionResponse {
+pub async fn collect_required_terminal(stream: Streamed<Completion>) -> CompletionResponse {
     let (_, terminal) = collect_text_and_terminal(stream).await;
     terminal.expect("stream should finish with a response")
 }
@@ -1152,9 +1152,9 @@ pub fn assert_matches_recorded_token(actual: Option<&str>, recorded: Option<&str
 }
 
 /// Drain a raw provider stream into text, tool, error, and final-event observations.
-pub async fn collect_raw_stream_observation(mut stream: CompletionStream) -> RawStreamObservation
-where
-{
+pub async fn collect_raw_stream_observation(
+    mut stream: Streamed<Completion>,
+) -> RawStreamObservation {
     let mut observation = RawStreamObservation::new();
 
     while let Some(item) = stream.next().await {

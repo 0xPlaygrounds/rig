@@ -203,7 +203,9 @@ async fn the_agents_options_reach_the_request_and_a_runs_options_overlay_them() 
 
 /// Test-only providers: `alpha` and `beta`, each with one shared key.
 mod extension {
-    use rig_core::completion::{Opt, OptionSchema, ProviderExtension, SHARED, Supports};
+    use rig_core::completion::{
+        OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports,
+    };
 
     pub(super) struct Alpha;
     #[derive(Clone, Copy)]
@@ -233,9 +235,12 @@ mod extension {
         type Provider = Beta;
     }
 
-    pub(super) const TOP_K: Opt<AlphaKeys, u32> = Opt::new(AlphaKeys(()), &["top_k"]);
-    pub(super) const TAGS: Opt<AlphaKeys, Vec<String>> = Opt::new(AlphaKeys(()), &["tags"]);
-    pub(super) const MIN_P: Opt<BetaKeys, f64> = Opt::new(BetaKeys(()), &["min_p"]);
+    pub(super) const TOP_K: OptionKey<Schema<AlphaKeys>, u32> =
+        OptionKey::new(AlphaKeys(()), &["top_k"]);
+    pub(super) const TAGS: OptionKey<Schema<AlphaKeys>, Vec<String>> =
+        OptionKey::new(AlphaKeys(()), &["tags"]);
+    pub(super) const MIN_P: OptionKey<Schema<BetaKeys>, f64> =
+        OptionKey::new(BetaKeys(()), &["min_p"]);
 }
 
 #[tokio::test]

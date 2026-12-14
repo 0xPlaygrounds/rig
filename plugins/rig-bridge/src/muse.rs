@@ -23,7 +23,7 @@ use crate::harness::{
     clear_nested_tmpdir, env_path, failure, link_auth, note, provider_failure, spawn, spawn_driver,
     sum_io,
 };
-use crate::rpc::{RpcCodec, RpcError, method_not_found};
+use crate::rpc::{RpcCodec, RpcError, Wire, method_not_found};
 
 #[cfg(test)]
 mod tests;
@@ -110,7 +110,7 @@ impl Harness for Muse {
         let (running, ends) = arm(process, pipes.stderr, ToolChannel::mcp(entry, calls, true));
         let events = ends.events.clone();
         spawn_driver("muse", ends.stderr, ends.events, async move {
-            let mut wire = Wire::new(pipes.stdout, pipes.stdin, events);
+            let mut wire = Wire::<_, _, Codec>::new(pipes.stdout, pipes.stdin, events);
             converse(
                 &mut wire,
                 opening,
@@ -154,9 +154,6 @@ pub(crate) fn uuidv7() -> String {
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     uuid::Uuid::from_bytes(bytes).to_string()
 }
-
-/// The client's end of a Muse MSP stdio session.
-pub(crate) type Wire<R, W> = crate::rpc::Wire<R, W, Codec>;
 
 /// What the program said that a turn waits for.
 #[derive(Default)]
@@ -308,7 +305,7 @@ fn input(parts: &[Part]) -> Vec<Value> {
 /// `initialize` through every prompt. A steer goes into the turn being
 /// answered, and a stop interrupts it.
 pub(crate) async fn converse<R, W>(
-    wire: &mut Wire<R, W>,
+    wire: &mut Wire<R, W, Codec>,
     opening: Opening,
     mut prompts: mpsc::UnboundedReceiver<Prompt>,
     mut steers: mpsc::UnboundedReceiver<Steer>,

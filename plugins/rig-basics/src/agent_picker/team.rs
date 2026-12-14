@@ -360,11 +360,9 @@ enum Row {
     Past(Reverse<u64>, Entity, Reverse<u64>),
 }
 
-type Rows = BTreeMap<Row, String>;
-
 impl Sources<'_, '_> {
-    fn rows(&self, page: Page) -> (String, Rows) {
-        let mut rows = Rows::new();
+    fn rows(&self, page: Page) -> (String, BTreeMap<Row, String>) {
+        let mut rows = BTreeMap::new();
         if page != Page::Team {
             rows.insert(Row::Back, "Back".into());
         }

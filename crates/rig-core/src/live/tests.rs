@@ -37,7 +37,7 @@ where
     }
 
     /// One poll of a turn: it never waits.
-    pub(crate) fn turn(&mut self) -> Poll<Turn> {
+    pub(crate) fn turn(&mut self) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         self.session.poll_turn(&mut cx, &self.clock)
     }

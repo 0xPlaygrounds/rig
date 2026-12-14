@@ -25,7 +25,7 @@ use crate::harness::{
     parse_effort, parse_reasoning_levels, parse_usage, provider_failure, signed_out, spawn,
     spawn_driver,
 };
-use crate::rpc::{RpcCodec, RpcError, method_not_found, positive_u32};
+use crate::rpc::{RpcCodec, RpcError, Wire, method_not_found, positive_u32};
 
 #[cfg(test)]
 mod tests;
@@ -339,9 +339,6 @@ pub(crate) struct Opening {
     pub dynamic_tools: Vec<Value>,
 }
 
-/// The client's end of the connection, without `jsonrpc` in its messages.
-pub(crate) type Wire<R, W> = crate::rpc::Wire<R, W, Codec>;
-
 /// Wired dynamic-tool state held together so channels and map always agree.
 struct DynamicTools {
     tools: HashMap<String, String>,
@@ -561,7 +558,7 @@ fn input(prompt: &[Part], dir: &Path, images: &mut usize) -> Result<Vec<Value>, 
 /// until the prompts end. A steer goes into the turn being answered, and a
 /// stop interrupts it.
 pub(crate) async fn converse<R, W>(
-    wire: &mut Wire<R, W>,
+    wire: &mut Wire<R, W, Codec>,
     opening: Opening,
     mut prompts: mpsc::UnboundedReceiver<Prompt>,
     mut steers: mpsc::UnboundedReceiver<Steer>,

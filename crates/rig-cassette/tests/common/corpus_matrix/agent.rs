@@ -11,6 +11,7 @@ use rig_agent::handlers::Handlers;
 use rig_agent::agent::MultiTurnStreamItem;
 
 use rig_agent::completion::PromptError;
+use rig_core::wasm_compat::WasmBoxedStream;
 
 use rig_core::effect::HandlerKey;
 
@@ -66,7 +67,7 @@ fn classify_prompt(error: PromptError) -> RunFailure {
 /// What a streamed run ended in: the final answer, or how it failed (the
 /// first error item; a fault ends the stream).
 async fn final_output(
-    stream: &mut rig_agent::agent::StreamingResult,
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
 ) -> Result<rig_agent::agent::PromptResponse, RunFailure> {
     let mut output = None;
     while let Some(item) = stream.next().await {

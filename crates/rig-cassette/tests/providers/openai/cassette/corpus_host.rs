@@ -6,10 +6,12 @@
 use futures::StreamExt;
 use rig::DynModel;
 use rig::agent::{AgentBuilder, MultiTurnStreamItem};
+use rig::completion::PromptError;
 use rig::effect::{EffectFamily, HandlerKey};
 use rig::handlers::Handlers;
 use rig::operation::Completion;
 use rig::providers::openai;
+use rig::wasm_compat::WasmBoxedStream;
 use rig_cassette::agent::AgentReplayExt;
 
 use super::super::support::{OpenAiCassette, with_openai_cassette};
@@ -18,7 +20,9 @@ use crate::support::BASIC_PREAMBLE;
 
 const PROMPT: &str = "Reply with the single word: ready.";
 
-async fn final_output(stream: &mut rig::agent::StreamingResult) -> String {
+async fn final_output(
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
+) -> String {
     let mut output = None;
     while let Some(item) = stream.next().await {
         if let MultiTurnStreamItem::FinalResponse(response) = item.expect("the stream yields") {

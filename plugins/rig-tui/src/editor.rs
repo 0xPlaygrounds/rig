@@ -11,7 +11,7 @@ use rig_harness::main_agent::ShownAgent;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::hints::{self, HintOrder, Key, KeyHint, KeyHints, fit_keys};
+use super::hints::{self, HintOrder, KeyHint, KeyHints, fit_keys};
 use super::input::InputContext;
 use super::keys::KeyFocus;
 use super::panel::PanelCanvas;
@@ -32,7 +32,7 @@ const MOST_LINES: usize = 10;
 /// panel with the [`KeyFocus`](crate::KeyFocus); Enter sends the main
 /// one's text to the shown agent. A plugin reads and edits a draft as the
 /// keys do (a template, a dictated message, the text an editor wrote), the
-/// main one through [`MainInput`]; `is_changed` on it says the draft was
+/// main one through `Single<&mut Editor, With<MainEditor>>`; `is_changed` on it says the draft was
 /// edited. Up and Down move between lines; Up on the first line goes to
 /// its start, and from there to the [`PromptHistory`](crate::PromptHistory),
 /// keeping the draft, which Down past the newest prompt brings back; Ctrl+P
@@ -48,10 +48,10 @@ const MOST_LINES: usize = 10;
 ///
 /// ```no_run
 /// use rig_harness::prelude::*;
-/// use rig_tui::MainInput;
+/// use rig_tui::{Editor, MainEditor};
 ///
 /// /// Puts a template in the input.
-/// fn template(mut input: MainInput) {
+/// fn template(mut input: Single<&mut Editor, With<MainEditor>>) {
 ///     input.set("Review the diff for:\n- ");
 /// }
 /// ```
@@ -87,10 +87,6 @@ enum Mode {
 /// the default screen's. An app that builds its own screen marks its own.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct MainEditor;
-
-/// The main editor's text, to read or edit. A system with it is skipped
-/// when there is no such editor, as in an app without the default screen.
-pub type MainInput<'w, 's> = Single<'w, 's, &'static mut Editor, With<MainEditor>>;
 
 /// Where an editor drew the cursor of the keys, on screen, while it has
 /// them and no picker does.
@@ -713,7 +709,7 @@ pub(crate) fn draw_editors(
 ) {
     let answering = state.answering().and_then(|ask| choices.shown(ask));
     let busy = shown.0.is_some_and(|agent| active.contains(agent));
-    let mut idle_keys: Option<Vec<Key>> = None;
+    let mut idle_keys: Option<Vec<(&'static str, u8)>> = None;
     for (entity, editor, line, mut canvas, mut caret) in &mut editors {
         let caret = &mut caret.bypass_change_detection().0;
         *caret = None;
@@ -723,7 +719,7 @@ pub(crate) fn draw_editors(
         }
         let layout = editor.layout(area.width - 2);
         let top = (layout.cursor_row + 1).saturating_sub(usize::from(area.height - 2));
-        let (mut title, mut keys): (_, &[Key]) = (Line::default(), &[]);
+        let (mut title, mut keys): (_, &[(&'static str, u8)]) = (Line::default(), &[]);
         if state.editor() == Some(entity) {
             let elsewhere = focus.0.is_some_and(|focused| focused != entity);
             keys = match &answering {

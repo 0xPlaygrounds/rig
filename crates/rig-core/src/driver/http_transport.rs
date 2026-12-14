@@ -5,6 +5,7 @@
 //! successful status and earlier frames.
 
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::task::{Poll, ready};
 
 use futures::StreamExt;
@@ -93,7 +94,7 @@ impl HttpExchange {
         self,
         response: http::Response<http_client::BoxedStream>,
         streamed: Option<Framer>,
-        provisional: Option<super::PendingRefusal>,
+        provisional: Option<Arc<Mutex<Option<Box<ProviderError>>>>>,
     ) -> Opened<WireFrame> {
         let (parts, body) = response.into_parts();
         let status = parts.status;

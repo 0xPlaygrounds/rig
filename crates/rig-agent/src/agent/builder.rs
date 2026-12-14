@@ -41,7 +41,7 @@ use super::{
 };
 
 /// The `dynamic_context` hook: retrieves documents for the prompt through
-/// the agent's handlers (an `IndexHandle` bound to the index registered at
+/// the agent's handlers (a `Handle<RetrieveQuery>` bound to the index registered at
 /// build) and patches them into the request as extra context.
 struct DynamicContext {
     samples: usize,

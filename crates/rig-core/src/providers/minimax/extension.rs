@@ -11,7 +11,7 @@
 //! # let _ = request;
 //! ```
 
-use crate::completion::{Opt, OptionSchema, ProviderExtension, Supports};
+use crate::completion::{OptionKey, OptionSchema, ProviderExtension, Schema, Supports};
 use crate::providers::anthropic::extension::AnthropicReply;
 
 /// MiniMax's extension marker.
@@ -48,10 +48,11 @@ impl OptionSchema for MiniMaxMessages {
 
 /// `reasoning_split`: whether the reasoning comes back in
 /// `reasoning_details` rather than in `<think>` tags in the content.
-pub const REASONING_SPLIT: Opt<MiniMaxChat, bool> = Opt::new(MiniMaxChat(()), &["reasoning_split"]);
+pub const REASONING_SPLIT: OptionKey<Schema<MiniMaxChat>, bool> =
+    OptionKey::new(MiniMaxChat(()), &["reasoning_split"]);
 /// `metadata.user_id`: an opaque id of the end user.
-pub const METADATA_USER_ID: Opt<MiniMaxMessages, String> =
-    Opt::new(MiniMaxMessages(()), &["metadata", "user_id"]);
+pub const METADATA_USER_ID: OptionKey<Schema<MiniMaxMessages>, String> =
+    OptionKey::new(MiniMaxMessages(()), &["metadata", "user_id"]);
 
 impl Supports<AnthropicReply> for MiniMaxExt {
     const SECTION: &'static str = "anthropic.messages";
@@ -63,17 +64,18 @@ pub mod reply {
     use serde_json::Value;
 
     use super::{MiniMaxChat, MiniMaxExt};
-    use crate::completion::{Extra, ExtraKey, On};
+    use crate::completion::{ExtraKey, On, Schema};
     use crate::providers::anthropic::extension::reply as anthropic;
 
     /// The first choice's `message.reasoning_details`: the reasoning, split
     /// from the content.
-    pub const REASONING_DETAILS: Extra<MiniMaxChat, Vec<Value>> = Extra::new(
+    pub const REASONING_DETAILS: ExtraKey<Schema<MiniMaxChat>, Vec<Value>> = ExtraKey::new(
         MiniMaxChat(()),
         &["choices", "0", "message", "reasoning_details"],
     );
     /// `base_resp`: MiniMax's status envelope.
-    pub const BASE_RESP: Extra<MiniMaxChat, Value> = Extra::new(MiniMaxChat(()), &["base_resp"]);
+    pub const BASE_RESP: ExtraKey<Schema<MiniMaxChat>, Value> =
+        ExtraKey::new(MiniMaxChat(()), &["base_resp"]);
     /// Anthropic's [`STOP_REASON`](anthropic::STOP_REASON) on MiniMax.
     pub const STOP_REASON: ExtraKey<On<MiniMaxExt>, String> = anthropic::STOP_REASON.on();
     /// Anthropic's [`STOP_SEQUENCE`](anthropic::STOP_SEQUENCE) on MiniMax.

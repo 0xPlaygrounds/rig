@@ -7,8 +7,10 @@
 
 use futures::StreamExt;
 use rig::agent::MultiTurnStreamItem;
+use rig::completion::PromptError;
 use rig::effect::{Answered, EffectFamily, RetrievedDocuments};
 use rig::providers::openai;
+use rig::wasm_compat::WasmBoxedStream;
 use rig_cassette::agent::AgentReplayExt;
 
 use super::super::support::with_openai_cassette;
@@ -36,7 +38,9 @@ fn first_retrieved_ids(log: &rig::cassette::effect_log::EffectLog) -> Vec<String
         .expect("a retrieval")
 }
 
-async fn final_output(stream: &mut rig::agent::StreamingResult) -> String {
+async fn final_output(
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
+) -> String {
     let mut output = None;
     while let Some(item) = stream.next().await {
         if let MultiTurnStreamItem::FinalResponse(response) = item.expect("the stream yields") {

@@ -24,15 +24,15 @@ use crate::test_utils::{
     RecordingHttpClient, SequencedHttpClient, SilentStreamingClient, TraceCapture,
 };
 use crate::wire::{
-    Body, Decoder, Descriptor, Encoded, Flow, Mode, Out, Wire, WireEvent, WireFrame,
+    Body, Decoder, Descriptor, Encoded, Flow, Mode, Operation, Out, Wire, WireEvent, WireFrame,
 };
 
 /// Fold one reply of `wire` over `http`.
 pub(crate) async fn call<W, H>(
     wire: &W,
     http: &H,
-    request: crate::wire::Request<W>,
-) -> Result<crate::wire::Response<W>, ProviderError>
+    request: <W::Op as Operation>::Request,
+) -> Result<<W::Op as Operation>::Response, ProviderError>
 where
     W: Wire,
     H: Transport<W>,
@@ -44,7 +44,7 @@ where
 pub(crate) fn stream<W, H>(
     wire: &W,
     http: &H,
-    request: crate::wire::Request<W>,
+    request: <W::Op as Operation>::Request,
 ) -> Result<Streamed<W::Op>, ProviderError>
 where
     W: Wire,
@@ -594,11 +594,11 @@ async fn a_middleware_refusal_keeps_its_request_id() {
 fn fed_replies_keep_unknown_items_and_only_the_first_failure() {
     use crate::operation::ReplyFold;
     use crate::streaming::Item;
-    use crate::wire::{State, reply::Items};
+    use crate::wire::State;
 
     for queued in [false, true] {
         let state = State::<Completion>::new(ReplyFold::relayed("echo"));
-        let mut items = Items::<Completion>::new();
+        let mut items = std::collections::VecDeque::new();
         items.push_back(Ok(Item::Unknown(json!("first").into())));
         if queued {
             items.push_back(Err(ProviderError::Provider("first failure".into())));

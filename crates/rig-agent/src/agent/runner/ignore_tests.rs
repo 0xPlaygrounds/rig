@@ -3,14 +3,18 @@
 
 use futures::StreamExt;
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent, MockTurn};
+use rig_core::wasm_compat::WasmBoxedStream;
 use serde_json::json;
 
 use crate::AgentRun;
-use crate::agent::{AgentBuilder, MultiTurnStreamItem, StreamingResult};
+use crate::agent::{AgentBuilder, MultiTurnStreamItem};
+use crate::completion::PromptError;
 use crate::run::UnhandledInvalidToolCall;
 use crate::test_utils::MockAddTool;
 
-async fn collect(mut stream: StreamingResult) -> Result<String, String> {
+async fn collect(
+    mut stream: WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
+) -> Result<String, String> {
     let mut output = None;
     while let Some(item) = stream.next().await {
         match item {

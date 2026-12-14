@@ -2,6 +2,7 @@
 //! driver serves, the replayer answers it back. Also compiled by the minimal
 //! verification runner without the native HTTP engine.
 
+use rig_agent::handlers::Handle;
 use rig_core::serve::Dispatch;
 use std::{
     sync::{
@@ -187,7 +188,7 @@ async fn replayed_model_handle_retains_live_capabilities_and_model_identity() {
     handlers.register("model", Composing).unwrap();
     let recorder = EffectLogRecorder::new();
     handlers.record_to(recorder.clone());
-    let live_model: rig_agent::handlers::ModelHandle =
+    let live_model: Handle<CompletionRequest> =
         handlers.handle(&HandlerKey::from("model")).unwrap();
     within(handlers.dispatch(&HandlerKey::from("model"), completion_kind(false)))
         .await
@@ -196,7 +197,7 @@ async fn replayed_model_handle_retains_live_capabilities_and_model_identity() {
         serde_json::from_str(&serde_json::to_string(&recorder.log()).unwrap()).unwrap();
     let handlers = Handlers::default();
     super::register_all(&log, &handlers).unwrap();
-    let replay_model: rig_agent::handlers::ModelHandle =
+    let replay_model: Handle<CompletionRequest> =
         handlers.handle(&HandlerKey::from("model")).unwrap();
     assert_eq!(replay_model.capabilities(), live_model.capabilities());
     assert_eq!(replay_model.label(), live_model.label());
@@ -255,7 +256,7 @@ async fn raw_tool_dispatch_records_and_replays_published_output() {
     let handlers = Handlers::default();
     handlers.register(key.clone(), Publisher).expect("fresh");
     handlers.record_to(recorder.clone());
-    let tool: rig_agent::handlers::ToolHandle = handlers.handle(&key).expect("a tool");
+    let tool: Handle<rig_core::effect::ToolCallRequest> = handlers.handle(&key).expect("a tool");
     let original = within(tool.call("publish", "{}", ToolContext::new()))
         .await
         .expect("answer");
@@ -267,7 +268,7 @@ async fn raw_tool_dispatch_records_and_replays_published_output() {
     let log = serde_json::from_str(&json).expect("deserializes");
     let handlers = Handlers::default();
     super::register_all(&log, &handlers).expect("replayers");
-    let tool: rig_agent::handlers::ToolHandle = handlers.handle(&key).expect("a tool");
+    let tool: Handle<rig_core::effect::ToolCallRequest> = handlers.handle(&key).expect("a tool");
     let replayed = within(tool.call("publish", "{}", ToolContext::new()))
         .await
         .expect("answer");
@@ -977,7 +978,7 @@ async fn a_tool_call_under_a_different_context_is_the_same_record() {
     other_context
         .insert(Tag("arrived".into()))
         .expect("context value");
-    let tool: rig_agent::handlers::ToolHandle = handlers.handle(&key).expect("a tool");
+    let tool: Handle<rig_core::effect::ToolCallRequest> = handlers.handle(&key).expect("a tool");
     let answer = within(tool.call("echo", "{}", other_context))
         .await
         .expect("the context is not the effect: the record answers");

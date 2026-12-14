@@ -32,7 +32,7 @@ use rig::rig_webrtc::g711::Law;
 use rig::rig_webrtc::{
     Audio, Codec, Heard, Hush, Microphone, Publish, Sent, Speaker, Subscribe, Udp, WebRtc,
 };
-use rig::session::{Input, LinkSession, Machine, Turn, Tx};
+use rig::session::{Input, LinkSession, Machine, Tx};
 use rig::ws_client::{ConnectOptions, Frame, FrameSink, WebSocket, WebSocketClientExt};
 use rig_cassette::http::link::{Kind, Layout, Message};
 use serde_json::{Value, json};
@@ -290,7 +290,7 @@ impl Machine for Pipe {
         _: Duration,
         input: Input<Option<String>, LiveChannel>,
         out: &mut Tx<LiveChannel, String>,
-    ) -> Turn {
+    ) -> std::result::Result<ControlFlow<()>, ProviderError> {
         match input {
             Input::Frame(_, text) => out.emit(text)?,
             Input::Command(Some(text)) => out.send(LiveLane::Control, text)?,

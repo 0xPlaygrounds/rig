@@ -12,7 +12,7 @@
 
 use serde::Serialize;
 
-use crate::completion::{Opt, OptionSchema, ProviderExtension, Supports};
+use crate::completion::{OptionKey, OptionSchema, ProviderExtension, Schema, Supports};
 use crate::providers::anthropic::extension::AnthropicReply;
 
 /// Moonshot's extension marker.
@@ -38,12 +38,12 @@ impl OptionSchema for MoonshotChat {
 
 /// `thinking.keep`: which earlier turns' thinking the model keeps in
 /// context, sent beside the thinking type the generation options map.
-pub const THINKING_KEEP: Opt<MoonshotChat, ThinkingKeep> =
-    Opt::new(MoonshotChat(()), &["thinking", "keep"]);
+pub const THINKING_KEEP: OptionKey<Schema<MoonshotChat>, ThinkingKeep> =
+    OptionKey::new(MoonshotChat(()), &["thinking", "keep"]);
 /// `prompt_cache_key`: routes requests that share a prefix to the same
 /// cache.
-pub const PROMPT_CACHE_KEY: Opt<MoonshotChat, String> =
-    Opt::new(MoonshotChat(()), &["prompt_cache_key"]);
+pub const PROMPT_CACHE_KEY: OptionKey<Schema<MoonshotChat>, String> =
+    OptionKey::new(MoonshotChat(()), &["prompt_cache_key"]);
 
 /// Which earlier turns' thinking the model keeps in context.
 #[non_exhaustive]
@@ -64,15 +64,15 @@ pub mod reply {
     use serde_json::Value;
 
     use super::{MoonshotChat, MoonshotExt};
-    use crate::completion::{Extra, ExtraKey, On};
+    use crate::completion::{ExtraKey, On, Schema};
     use crate::providers::anthropic::extension::reply as anthropic;
 
     /// The first choice's own `usage`.
-    pub const CHOICE_USAGE: Extra<MoonshotChat, Value> =
-        Extra::new(MoonshotChat(()), &["choices", "0", "usage"]);
+    pub const CHOICE_USAGE: ExtraKey<Schema<MoonshotChat>, Value> =
+        ExtraKey::new(MoonshotChat(()), &["choices", "0", "usage"]);
     /// `usage.prompt_tokens_details`.
-    pub const PROMPT_TOKENS_DETAILS: Extra<MoonshotChat, Value> =
-        Extra::new(MoonshotChat(()), &["usage", "prompt_tokens_details"]);
+    pub const PROMPT_TOKENS_DETAILS: ExtraKey<Schema<MoonshotChat>, Value> =
+        ExtraKey::new(MoonshotChat(()), &["usage", "prompt_tokens_details"]);
     /// Anthropic's [`STOP_REASON`](anthropic::STOP_REASON) on Moonshot.
     pub const STOP_REASON: ExtraKey<On<MoonshotExt>, String> = anthropic::STOP_REASON.on();
     /// Anthropic's [`STOP_SEQUENCE`](anthropic::STOP_SEQUENCE) on Moonshot.

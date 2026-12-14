@@ -1032,10 +1032,6 @@ fn streaming_final_only_model() -> MockCompletionModel {
     MockCompletionModel::from_stream_turns([[MockStreamEvent::final_response_with_total_tokens(1)]])
 }
 
-/// A recorded tool-call delta: its part's position, the tool it names, and the fragment.
-type RecordedToolCallDelta = (usize, String, String);
-type RecordedReasoningDelta = (usize, String, String);
-
 #[derive(Clone)]
 struct RepairDefaultApiHook;
 
@@ -1083,13 +1079,14 @@ impl AgentHook for SkipDefaultApiHook {
 
 #[derive(Clone, Default)]
 struct RecordingToolCallDeltaHook {
-    deltas: Arc<Mutex<Vec<RecordedToolCallDelta>>>,
+    /// Each part's position, the tool it names, and the fragment.
+    deltas: Arc<Mutex<Vec<(usize, String, String)>>>,
     /// Stop the run at the first delta instead of continuing.
     stop: bool,
 }
 
 impl RecordingToolCallDeltaHook {
-    fn observed(&self) -> Vec<RecordedToolCallDelta> {
+    fn observed(&self) -> Vec<(usize, String, String)> {
         self.deltas
             .lock()
             .expect("tool call delta hook records mutex was poisoned")
@@ -1144,11 +1141,11 @@ impl AgentHook for RecordingTextDeltaHook {
 
 #[derive(Clone, Default)]
 struct RecordingReasoningDeltaHook {
-    deltas: Arc<Mutex<Vec<RecordedReasoningDelta>>>,
+    deltas: Arc<Mutex<Vec<(usize, String, String)>>>,
 }
 
 impl RecordingReasoningDeltaHook {
-    fn observed(&self) -> Vec<RecordedReasoningDelta> {
+    fn observed(&self) -> Vec<(usize, String, String)> {
         self.deltas
             .lock()
             .expect("reasoning delta hook records mutex was poisoned")
@@ -1181,7 +1178,7 @@ struct TerminatingReasoningDeltaHook {
 }
 
 impl TerminatingReasoningDeltaHook {
-    fn observed(&self) -> Vec<RecordedReasoningDelta> {
+    fn observed(&self) -> Vec<(usize, String, String)> {
         self.recorder.observed()
     }
 }
@@ -3196,7 +3193,9 @@ async fn a_blocking_run_belongs_to_the_span_it_was_started_in() {
 
 /// The argument fragments a streamed run forwarded, and the error that
 /// ended it, if any.
-async fn forwarded_arguments(mut stream: StreamingResult) -> (Vec<String>, Option<PromptError>) {
+async fn forwarded_arguments(
+    mut stream: WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
+) -> (Vec<String>, Option<PromptError>) {
     let mut arguments = Vec::new();
     while let Some(item) = stream.next().await {
         match item {

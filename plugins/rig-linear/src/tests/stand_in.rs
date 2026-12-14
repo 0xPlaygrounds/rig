@@ -46,20 +46,12 @@ impl Request {
     }
 }
 
-/// A status, extra headers and a body.
-pub(crate) type Reply = (u16, Vec<(&'static str, String)>, String);
-
 /// Workflow state and delegate returned by unscripted stand-in queries.
 #[derive(Clone)]
 struct IssueSnapshot {
     state: (String, String, String),
     delegate: Value,
 }
-
-type TrackedIssueState = Arc<Mutex<IssueSnapshot>>;
-
-/// What answers each request: the request and how many came before it.
-type Answer = dyn Fn(&Request, usize) -> Option<Reply> + Send + Sync;
 
 /// The running stand-in.
 pub(crate) struct StandIn {
@@ -77,10 +69,13 @@ impl StandIn {
     /// A stand-in where `script` answers what it wants to, and Linear's
     /// answers the rest.
     pub(crate) fn scripted(
-        script: impl Fn(&Request, usize) -> Option<Reply> + Send + Sync + 'static,
+        script: impl Fn(&Request, usize) -> Option<(u16, Vec<(&'static str, String)>, String)>
+            + Send
+            + Sync
+            + 'static,
     ) -> Self {
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let issue_state: TrackedIssueState = Arc::new(Mutex::new(IssueSnapshot {
+        let issue_state = Arc::new(Mutex::new(IssueSnapshot {
             state: (
                 "state-todo".to_owned(),
                 "Todo".to_owned(),
@@ -95,7 +90,7 @@ impl StandIn {
             };
         };
         let port = listener.local_addr().map(|addr| addr.port()).unwrap_or(9);
-        let answer: Arc<Answer> = Arc::new(script);
+        let answer = Arc::new(script);
         let kept = Arc::clone(&seen);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -130,7 +125,12 @@ impl StandIn {
 }
 
 /// Keeps `issue_state` synchronized with scripted startup snapshots and successful `issueUpdate`s.
-fn sync_tracked_state(request: &Request, status: u16, body: &str, issue_state: &TrackedIssueState) {
+fn sync_tracked_state(
+    request: &Request,
+    status: u16,
+    body: &str,
+    issue_state: &Mutex<IssueSnapshot>,
+) {
     if status != 200 {
         return;
     }
@@ -181,9 +181,9 @@ fn workflow_state(state: &Value) -> Option<(String, String, String)> {
 /// Answers the requests of one connection until it closes.
 fn serve(
     stream: TcpStream,
-    answer: &Answer,
+    answer: &impl Fn(&Request, usize) -> Option<(u16, Vec<(&'static str, String)>, String)>,
     seen: &Mutex<Vec<Request>>,
-    issue_state: &TrackedIssueState,
+    issue_state: &Mutex<IssueSnapshot>,
 ) {
     let Ok(mut writer) = stream.try_clone() else {
         return;
@@ -273,7 +273,10 @@ pub(crate) fn team_states() -> Value {
 }
 
 /// What Linear answers `request` with the tracked workflow state and delegate.
-fn linear_with_state(request: &Request, snapshot: &IssueSnapshot) -> Reply {
+fn linear_with_state(
+    request: &Request,
+    snapshot: &IssueSnapshot,
+) -> (u16, Vec<(&'static str, String)>, String) {
     if request.path == "/oauth/token" {
         let token = json!({ "access_token": "app-token", "token_type": "Bearer" });
         return (200, Vec::new(), token.to_string());
@@ -456,6 +459,6 @@ pub(crate) fn post(addr: &str, event: &Value, secret: Option<&str>) -> Option<u1
 }
 
 /// A whole reply of `data`.
-pub(crate) fn reply(data: Value) -> Reply {
+pub(crate) fn reply(data: Value) -> (u16, Vec<(&'static str, String)>, String) {
     (200, Vec::new(), json!({ "data": data }).to_string())
 }

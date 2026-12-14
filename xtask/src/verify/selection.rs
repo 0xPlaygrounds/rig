@@ -3,7 +3,7 @@
 use super::*;
 use std::collections::BTreeSet;
 
-pub(super) fn changes(root: &Path, opts: &Options) -> Result<(String, BTreeSet<String>)> {
+pub(super) fn changes(root: &Path, opts: &Options) -> Result<(String, BTreeSet<String>), Error> {
     let revision = if let Some(base) = &opts.base {
         let merge = output(root, "git", &["merge-base", base, "HEAD"])?;
         eprintln!("Base: {base}; merge base: {}", merge.trim());

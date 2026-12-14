@@ -360,7 +360,7 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
     use rig_core::driver::{Opened, Opening};
     use rig_core::link::Recv;
     use rig_core::live::{ErrorClass, LiveError, LiveInput, LiveLane, LiveMachine, LiveSocket};
-    use rig_core::session::{Input, Machine, Turn, Tx};
+    use rig_core::session::{Input, Machine, Tx};
     use std::num::NonZeroU64;
 
     // 1. from_opened(...).with_observer(...) dropped before first turn reports
@@ -423,7 +423,7 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
             _now: Duration,
             input: Input<Self::Command, LiveSocket>,
             out: &mut Tx<LiveSocket, Self::Event>,
-        ) -> Turn {
+        ) -> Result<ControlFlow<()>, rig_core::ProviderError> {
             match input {
                 Input::Command(LiveInput::Control(id, LiveControl::Native(value))) => {
                     out.emit(LiveEvent::Native((id, value)))?;
@@ -568,7 +568,7 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
             _now: Duration,
             input: Input<LiveInput, LiveSocket>,
             out: &mut Tx<LiveSocket, LiveEvent>,
-        ) -> Turn {
+        ) -> Result<ControlFlow<()>, rig_core::ProviderError> {
             if matches!(input, Input::Opened(_)) {
                 out.emit(LiveEvent::Refused {
                     command: CommandId::new(NonZeroU64::MIN),

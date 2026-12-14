@@ -21,8 +21,6 @@ use futures::StreamExt;
 
 use rig_agent::agent::MultiTurnStreamItem;
 
-use rig_agent::agent::StreamingResult;
-
 use rig_agent::completion::PromptError;
 
 use rig_core::effect::EffectFamily;
@@ -37,6 +35,7 @@ use rig_core::streaming::{Item, StreamEvent};
 use rig_agent::test_utils::SequencedStreamingHttpClient;
 
 use rig_core::tool::Tool;
+use rig_core::wasm_compat::WasmBoxedStream;
 
 use rig_core::tool::ToolContext;
 
@@ -438,7 +437,9 @@ pub struct Drained {
 }
 
 /// Drain a runner stream to EOF.
-pub async fn drain(stream: &mut StreamingResult) -> Drained {
+pub async fn drain(
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
+) -> Drained {
     let mut drained = Drained::default();
     while let Some(item) = stream.next().await {
         match item {

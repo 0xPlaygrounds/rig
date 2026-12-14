@@ -64,9 +64,6 @@ struct Saved {
     key: String,
 }
 
-/// Why a key could not be saved or removed.
-type StoreError = Box<dyn std::error::Error + Send + Sync>;
-
 impl Keys {
     /// The keys of `home`, in `auth/keys/`.
     pub(crate) fn at(home: &Home) -> Self {
@@ -112,7 +109,11 @@ impl Keys {
 
     /// Saves `key` as `vendor`'s, replacing the file whole. One file holds
     /// one key, so no lock is needed: the last save wins.
-    pub(crate) fn save(&self, vendor: &str, key: &str) -> Result<(), StoreError> {
+    pub(crate) fn save(
+        &self,
+        vendor: &str,
+        key: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let record = serde_json::to_string(&Saved {
             key: key.to_owned(),
         })?;
@@ -120,7 +121,10 @@ impl Keys {
     }
 
     /// Removes `vendor`'s key; whether there was one.
-    pub(crate) fn remove(&self, vendor: &str) -> Result<bool, StoreError> {
+    pub(crate) fn remove(
+        &self,
+        vendor: &str,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let had = self.path(vendor).is_file();
         bevy_tasks::block_on(self.store.delete(vendor))?;
         Ok(had)
@@ -309,7 +313,10 @@ fn save_typed_key(
     entries: Query<&KeyEntry>,
     keys: Res<Keys>,
     mut models: ResMut<Models>,
-    agents: KeyAgents<'_, '_>,
+    agents: Query<
+        (Entity, Option<&Connection>, Option<&ModelChoice>, Has<ActiveTurn>),
+        With<Agent>,
+    >,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -374,7 +381,10 @@ fn remove_key(
     remove: On<RemoveKey>,
     keys: Res<Keys>,
     mut models: ResMut<Models>,
-    agents: KeyAgents<'_, '_>,
+    agents: Query<
+        (Entity, Option<&Connection>, Option<&ModelChoice>, Has<ActiveTurn>),
+        With<Agent>,
+    >,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -402,23 +412,17 @@ fn remove_key(
     });
 }
 
-/// The agents a saved or removed key may reconnect.
-type KeyAgents<'w, 's> = Query<
-    'w,
-    's,
-    (
-        Entity,
-        Option<&'static Connection>,
-        Option<&'static ModelChoice>,
-        Has<ActiveTurn>,
-    ),
-    With<Agent>,
->;
-
 /// Drops the connections of the idle agents on `vendor`'s models, which
 /// the kernel connects again once [`Models`] changed, with the key now
 /// saved or none.
-fn reconnect(vendor: &str, agents: &KeyAgents<'_, '_>, commands: &mut Commands) {
+fn reconnect(
+    vendor: &str,
+    agents: &Query<
+        (Entity, Option<&Connection>, Option<&ModelChoice>, Has<ActiveTurn>),
+        With<Agent>,
+    >,
+    commands: &mut Commands,
+) {
     for (agent, connection, _, busy) in agents {
         if !busy && connection.is_some_and(|connection| connection.spec.provider.vendor() == vendor)
         {

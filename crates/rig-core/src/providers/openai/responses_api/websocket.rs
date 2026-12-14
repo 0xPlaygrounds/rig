@@ -10,11 +10,11 @@
 
 use crate::completion;
 use crate::completion::options::FinalBody;
-use crate::driver::{Emitted, Model, Opened, Opening};
+use crate::driver::{Model, Opened, Opening};
 use crate::error::{EncodeError, ProviderError};
 use crate::http_client::{self, NoBody};
 use crate::json_utils::Lenient;
-use crate::link::{Ordered, Protocol, Sole};
+use crate::link::{Downlink, Ordered, Protocol, Sole};
 use crate::operation::{Completion, ReplyFold};
 use crate::providers::internal::wire::decode_known;
 use crate::providers::openai::responses_api::streaming::{
@@ -22,8 +22,8 @@ use crate::providers::openai::responses_api::streaming::{
     is_lifecycle_event, terminal_status,
 };
 use crate::providers::openai::responses_api::wire::Responses;
-use crate::session::{Clock, Input, LinkSession, Machine, Turn, Tx};
-use crate::streaming::Item;
+use crate::session::{Clock, Input, LinkSession, Machine, Tx};
+use crate::streaming::{Item, StreamEvent};
 use crate::wire::reply::Note;
 use crate::wire::{Call, Decoder, Flow, Mode, Operation, Out, Wire, WireEvent};
 use crate::ws_client::{ConnectOptions, WebSocketClientExt};
@@ -412,7 +412,7 @@ impl Decoder<Completion, Classified> for SocketDecoder {
 /// One turn's reply machine, with what it emitted.
 type Folding = (
     Box<crate::driver::Reply<Completion, Classified, SocketDecoder, document::Response>>,
-    Emitted<Completion, Classified>,
+    Tx<Downlink<Classified>, Result<Item<StreamEvent>, ProviderError>>,
 );
 
 impl ResponsesReply {
@@ -570,7 +570,7 @@ impl ResponsesTurns {
         now: Duration,
         payload: String,
         out: &mut Tx<ResponsesSocket, ResponsesTold>,
-    ) -> Turn {
+    ) -> Result<ControlFlow<()>, ProviderError> {
         let (event, frame) = parse_server_event(&payload)?;
         if let ResponsesWebSocketEvent::Done(done) = &event
             && let Some(pending) = &self.pending_done
@@ -623,7 +623,7 @@ impl Machine for ResponsesTurns {
         now: Duration,
         input: Input<ResponsesAsk, ResponsesSocket>,
         out: &mut Tx<ResponsesSocket, ResponsesTold>,
-    ) -> Turn {
+    ) -> Result<ControlFlow<()>, ProviderError> {
         match input {
             Input::Command(ResponsesAsk::Create(create)) => {
                 // One turn at a time: a second create would interleave two replies.
@@ -747,7 +747,7 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
 
     /// How a turn or a command went. An error dropped the link, so the
     /// session is let go of; one that is over stays for [`Self::close`].
-    fn turned(&mut self, turn: Turn) -> Result<(), ProviderError> {
+    fn turned(&mut self, turn: Result<ControlFlow<()>, ProviderError>) -> Result<(), ProviderError> {
         match turn {
             Ok(ControlFlow::Continue(())) => Ok(()),
             Ok(ControlFlow::Break(())) => Err(closed()),

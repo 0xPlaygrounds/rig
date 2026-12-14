@@ -25,7 +25,7 @@ use super::history::{PromptHistory, Sent};
 use super::keys::{self, Found, InputAction, KeyBinding, KeyFocus, KeyPress, KeyPressed, KeyScope};
 use super::pane::{MainPane, PaneState};
 use super::panel::{TerminalSize, TuiPanel};
-use super::pick::{self, Choices, PickerInput, Showing};
+use super::pick::{self, Choices, PickerInput};
 use super::render::selectable;
 use super::selection::{ClickClock, ClickStreak, Gesture, SelectUnit, Selection};
 use super::status::{AppStatus, Side, StatusItem, Tone};
@@ -437,48 +437,32 @@ pub(crate) struct Target<'a> {
     pane: Option<(Mut<'a, TranscriptView>, Mut<'a, PaneState>)>,
 }
 
-/// The transcript panes, which the keys scroll and select in.
-type Panes<'w, 's> = Query<
-    'w,
-    's,
-    (
-        Entity,
-        &'static mut TranscriptView,
-        &'static mut PaneState,
-        Has<MainPane>,
-    ),
->;
-
-/// The editors, which the keys type into.
-type Editors<'w, 's> = Query<'w, 's, (Entity, &'static mut Editor, Has<MainEditor>)>;
-
-/// Waiting user messages that have not been delivered, decided, or held yet.
-type WaitingMessages<'w, 's> = Query<
-    'w,
-    's,
-    (
-        Entity,
-        &'static Effect,
-        &'static Incoming,
-        &'static ForAgent,
-        &'static Decision,
-    ),
-    (
-        Without<Outcome>,
-        Without<Settled>,
-        Without<SupersededBy>,
-        Without<Holds>,
-    ),
->;
-
 /// Does the [`PendingInput`] left of the key being done, in order.
 pub(crate) fn read_input(
     mut events: ResMut<PendingInput>,
-    (mut view, mut panes, shown): (ResMut<TuiView>, Panes, Res<ShownAgent>),
-    (mut editors, mut showing): (Editors, Showing),
+    (mut view, mut panes, shown): (
+        ResMut<TuiView>,
+        Query<(Entity, &mut TranscriptView, &mut PaneState, Has<MainPane>)>,
+        Res<ShownAgent>,
+    ),
+    (mut editors, mut showing): (
+        Query<(Entity, &mut Editor, Has<MainEditor>)>,
+        Query<(Entity, &mut PickerInput)>,
+    ),
     mut keymap: Keymap,
     choices: Choices,
-    (agents, waiting): (Query<Has<ActiveTurn>>, WaitingMessages),
+    (agents, waiting): (
+        Query<Has<ActiveTurn>>,
+        Query<
+            (Entity, &Effect, &Incoming, &ForAgent, &Decision),
+            (
+                Without<Outcome>,
+                Without<Settled>,
+                Without<SupersededBy>,
+                Without<Holds>,
+            ),
+        >,
+    ),
     (scratch, processes, wake, history): (
         Option<Res<Scratch>>,
         Option<Res<Processes>>,
@@ -692,7 +676,10 @@ pub(crate) fn read_input(
 
 /// Forgets the refused command once the main input no longer holds it
 /// unchanged, so a line cleared and typed again is a command again.
-fn forget_changed_refusal(view: &mut TuiView, editors: &Editors) {
+fn forget_changed_refusal(
+    view: &mut TuiView,
+    editors: &Query<(Entity, &mut Editor, Has<MainEditor>)>,
+) {
     let main = editors
         .iter()
         .find_map(|(_, editor, main)| main.then_some(editor));
@@ -793,7 +780,7 @@ fn pressed(
     (reading, in_panel): (bool, bool),
     target: &mut Target,
     keymap: &mut Keymap,
-    (context, showing): (&Context, &Showing),
+    (context, showing): (&Context, &Query<(Entity, &mut PickerInput)>),
     commands: &mut Commands,
 ) {
     let Target { view, input, .. } = target;
@@ -872,7 +859,7 @@ fn released(
 fn act(
     action: InputAction,
     target: &mut Target,
-    (context, showing): (&Context, &Showing),
+    (context, showing): (&Context, &Query<(Entity, &mut PickerInput)>),
     commands: &mut Commands,
 ) {
     use InputAction as Do;
@@ -1052,7 +1039,7 @@ fn close(
     ask: Entity,
     chosen: Option<Chosen>,
     (view, input, main): (&mut TuiView, &mut Editor, bool),
-    (context, showing): (&Context, &Showing),
+    (context, showing): (&Context, &Query<(Entity, &mut PickerInput)>),
     commands: &mut Commands,
 ) {
     commands.trigger(Pick::person(ask, chosen));
@@ -1100,7 +1087,7 @@ fn select(up: bool, transcript: &mut Mut<TranscriptView>, state: &mut Mut<PaneSt
 fn answer_inline(
     number: usize,
     target: &mut Target,
-    (context, showing): (&Context, &Showing),
+    (context, showing): (&Context, &Query<(Entity, &mut PickerInput)>),
     commands: &mut Commands,
 ) {
     let Some(&ask) = target.view.inline.first() else {

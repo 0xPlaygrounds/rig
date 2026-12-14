@@ -16,7 +16,9 @@
 //! # let _ = request;
 //! ```
 
-use rig_core::completion::{MapOpt, Opt, OptionSchema, ProviderExtension, SHARED, Supports};
+use rig_core::completion::{
+    MapOptionKey, OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports,
+};
 use serde::{Deserialize, Serialize};
 
 /// The `aws_bedrock` provider: its key, which its options and [`reply`]
@@ -41,29 +43,29 @@ impl OptionSchema for BedrockShared {
 }
 
 /// `guardrailConfig`: the guardrail applied to the request.
-pub const GUARDRAIL: Opt<BedrockShared, Guardrail> =
-    Opt::new(BedrockShared(()), &["guardrailConfig"]);
+pub const GUARDRAIL: OptionKey<Schema<BedrockShared>, Guardrail> =
+    OptionKey::new(BedrockShared(()), &["guardrailConfig"]);
 /// `performanceConfig.latency`: the latency profile asked for.
-pub const PERFORMANCE_LATENCY: Opt<BedrockShared, PerformanceLatency> =
-    Opt::new(BedrockShared(()), &["performanceConfig", "latency"]);
+pub const PERFORMANCE_LATENCY: OptionKey<Schema<BedrockShared>, PerformanceLatency> =
+    OptionKey::new(BedrockShared(()), &["performanceConfig", "latency"]);
 /// `requestMetadata`: tags for invocation logs and cost allocation, at
 /// most 16 pairs.
-pub const REQUEST_METADATA: MapOpt<BedrockShared, String, String> =
-    MapOpt::new(BedrockShared(()), &["requestMetadata"]);
+pub const REQUEST_METADATA: MapOptionKey<Schema<BedrockShared>, String, String> =
+    MapOptionKey::new(BedrockShared(()), &["requestMetadata"]);
 /// `additionalModelResponseFieldPaths`: the JSON Pointers of the model's
 /// own reply fields to return, at most 10.
-pub const ADDITIONAL_RESPONSE_FIELD_PATHS: Opt<BedrockShared, Vec<String>> =
-    Opt::new(BedrockShared(()), &["additionalModelResponseFieldPaths"]);
+pub const ADDITIONAL_RESPONSE_FIELD_PATHS: OptionKey<Schema<BedrockShared>, Vec<String>> =
+    OptionKey::new(BedrockShared(()), &["additionalModelResponseFieldPaths"]);
 /// `additionalModelRequestFields.anthropic_beta`: the Anthropic betas
 /// enabled for a Claude model.
-pub const ANTHROPIC_BETA: Opt<BedrockShared, Vec<String>> = Opt::new(
+pub const ANTHROPIC_BETA: OptionKey<Schema<BedrockShared>, Vec<String>> = OptionKey::new(
     BedrockShared(()),
     &["additionalModelRequestFields", "anthropic_beta"],
 );
 /// `additionalModelRequestFields.top_k`: sample from the `top_k` most
 /// likely tokens, the spelling Claude models read. Other model families
 /// reject it.
-pub const TOP_K: Opt<BedrockShared, u32> = Opt::new(
+pub const TOP_K: OptionKey<Schema<BedrockShared>, u32> = OptionKey::new(
     BedrockShared(()),
     &["additionalModelRequestFields", "top_k"],
 );
@@ -132,38 +134,39 @@ pub enum PerformanceLatency {
 
 /// The fields of a Converse reply Rig does not normalize.
 pub mod reply {
-    use rig_core::completion::Extra;
+    use rig_core::completion::{ExtraKey, Schema};
     use serde_json::Value;
 
     use super::{BedrockShared, CacheDetail};
 
     /// `stopReason`, as Bedrock spells it (`guardrail_intervened`, ...).
-    pub const STOP_REASON: Extra<BedrockShared, String> =
-        Extra::new(BedrockShared(()), &["stopReason"]);
+    pub const STOP_REASON: ExtraKey<Schema<BedrockShared>, String> =
+        ExtraKey::new(BedrockShared(()), &["stopReason"]);
     /// `metrics.latencyMs`.
-    pub const LATENCY_MS: Extra<BedrockShared, u64> =
-        Extra::new(BedrockShared(()), &["metrics", "latencyMs"]);
+    pub const LATENCY_MS: ExtraKey<Schema<BedrockShared>, u64> =
+        ExtraKey::new(BedrockShared(()), &["metrics", "latencyMs"]);
     /// `usage.cacheDetails`: the cache writes by TTL.
-    pub const CACHE_DETAILS: Extra<BedrockShared, Vec<CacheDetail>> =
-        Extra::new(BedrockShared(()), &["usage", "cacheDetails"]);
+    pub const CACHE_DETAILS: ExtraKey<Schema<BedrockShared>, Vec<CacheDetail>> =
+        ExtraKey::new(BedrockShared(()), &["usage", "cacheDetails"]);
     /// `serviceTier.type`, the tier that served the request.
-    pub const SERVICE_TIER: Extra<BedrockShared, String> =
-        Extra::new(BedrockShared(()), &["serviceTier", "type"]);
+    pub const SERVICE_TIER: ExtraKey<Schema<BedrockShared>, String> =
+        ExtraKey::new(BedrockShared(()), &["serviceTier", "type"]);
     /// `performanceConfig.latency`, the latency profile that served it.
-    pub const PERFORMANCE_LATENCY: Extra<BedrockShared, String> =
-        Extra::new(BedrockShared(()), &["performanceConfig", "latency"]);
+    pub const PERFORMANCE_LATENCY: ExtraKey<Schema<BedrockShared>, String> =
+        ExtraKey::new(BedrockShared(()), &["performanceConfig", "latency"]);
     /// `trace`: the guardrail and prompt-router traces, as Bedrock sent them.
-    pub const TRACE: Extra<BedrockShared, Value> = Extra::new(BedrockShared(()), &["trace"]);
+    pub const TRACE: ExtraKey<Schema<BedrockShared>, Value> =
+        ExtraKey::new(BedrockShared(()), &["trace"]);
     /// `trace.promptRouter.invokedModelId`: the model a prompt router chose.
-    pub const INVOKED_MODEL_ID: Extra<BedrockShared, String> = Extra::new(
+    pub const INVOKED_MODEL_ID: ExtraKey<Schema<BedrockShared>, String> = ExtraKey::new(
         BedrockShared(()),
         &["trace", "promptRouter", "invokedModelId"],
     );
     /// `additionalModelResponseFields`: the fields
     /// [`ADDITIONAL_RESPONSE_FIELD_PATHS`](super::ADDITIONAL_RESPONSE_FIELD_PATHS)
     /// asked for.
-    pub const ADDITIONAL_MODEL_RESPONSE_FIELDS: Extra<BedrockShared, Value> =
-        Extra::new(BedrockShared(()), &["additionalModelResponseFields"]);
+    pub const ADDITIONAL_MODEL_RESPONSE_FIELDS: ExtraKey<Schema<BedrockShared>, Value> =
+        ExtraKey::new(BedrockShared(()), &["additionalModelResponseFields"]);
 }
 
 /// One cache write of a reply.

@@ -10,11 +10,14 @@
 
 use anyhow::{Result, anyhow};
 use futures::StreamExt;
-use rig::agent::{MultiTurnStreamItem, PromptResponse, StreamingResult};
+use rig::agent::{MultiTurnStreamItem, PromptResponse};
 use rig::prelude::*;
 use rig::providers::openai::{self, OpenAI};
+use rig::wasm_compat::WasmBoxedStream;
 
-async fn collect_final(mut stream: StreamingResult) -> Result<PromptResponse> {
+async fn collect_final(
+    mut stream: WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
+) -> Result<PromptResponse> {
     let mut final_response = None;
     while let Some(item) = stream.next().await {
         if let MultiTurnStreamItem::FinalResponse(response) = item? {

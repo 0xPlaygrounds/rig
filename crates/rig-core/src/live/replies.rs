@@ -2,12 +2,13 @@
 //! and pending tool calls.
 
 use std::collections::VecDeque;
+use std::ops::ControlFlow;
 use std::time::Duration;
 
 use bytes::Bytes;
 
 use super::{AudioChunk, AudioFormat, LiveError, LiveEvent, LiveWire, ReplyStatus, SilenceLevel};
-use crate::session::{Turn, Tx};
+use crate::session::Tx;
 
 /// The one local outcome of an announced tool call.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -663,9 +664,9 @@ impl Replies {
     /// Settle outstanding calls on a failed step before returning its error.
     pub(crate) fn finish_turn<W: LiveWire, E>(
         &mut self,
-        turn: Turn,
+        turn: Result<ControlFlow<()>, ProviderError>,
         out: &mut Tx<W, LiveEvent<E>>,
-    ) -> Turn {
+    ) -> Result<ControlFlow<()>, ProviderError> {
         if turn.is_err() {
             self.close_calls(CallClosed::MachineFailed, out)?;
         }

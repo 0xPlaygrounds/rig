@@ -6,11 +6,14 @@ use anyhow::{Result, anyhow};
 use futures::StreamExt;
 use rig::prelude::*;
 use rig::providers::openai::{self, OpenAI};
+use rig::wasm_compat::WasmBoxedStream;
 
 const PREAMBLE: &str = "You are a comedian here to entertain the user using humour and jokes.";
 const PROMPT: &str = "Entertain me!";
 
-async fn collect_stream_final_response(stream: &mut StreamingResult) -> Result<String> {
+async fn collect_stream_final_response(
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
+) -> Result<String> {
     let mut final_response = None;
 
     while let Some(item) = stream.next().await {

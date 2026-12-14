@@ -11,7 +11,7 @@
 
 use serde::Serialize;
 
-use crate::completion::{Opt, OptionSchema, ProviderExtension, SHARED, Supports};
+use crate::completion::{OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports};
 
 /// Groq's extension marker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -35,19 +35,19 @@ impl OptionSchema for GroqShared {
 
 /// `reasoning_format`: how the reply carries the reasoning. Groq refuses
 /// it beside [`INCLUDE_REASONING`].
-pub const REASONING_FORMAT: Opt<GroqShared, ReasoningFormat> =
-    Opt::new(GroqShared(()), &["reasoning_format"]);
+pub const REASONING_FORMAT: OptionKey<Schema<GroqShared>, ReasoningFormat> =
+    OptionKey::new(GroqShared(()), &["reasoning_format"]);
 /// `include_reasoning`: whether the reply carries the reasoning. Groq
 /// refuses it beside [`REASONING_FORMAT`], so the Chat wire refuses it
 /// there, and under `OnUnsupported::Ignore` sends the format alone.
-pub const INCLUDE_REASONING: Opt<GroqShared, bool> =
-    Opt::new(GroqShared(()), &["include_reasoning"]);
+pub const INCLUDE_REASONING: OptionKey<Schema<GroqShared>, bool> =
+    OptionKey::new(GroqShared(()), &["include_reasoning"]);
 /// `search_settings`: which sites the built-in web search may read.
-pub const SEARCH_SETTINGS: Opt<GroqShared, SearchSettings> =
-    Opt::new(GroqShared(()), &["search_settings"]);
+pub const SEARCH_SETTINGS: OptionKey<Schema<GroqShared>, SearchSettings> =
+    OptionKey::new(GroqShared(()), &["search_settings"]);
 /// `citation_options`: whether the reply cites its documents.
-pub const CITATION_OPTIONS: Opt<GroqShared, CitationOptions> =
-    Opt::new(GroqShared(()), &["citation_options"]);
+pub const CITATION_OPTIONS: OptionKey<Schema<GroqShared>, CitationOptions> =
+    OptionKey::new(GroqShared(()), &["citation_options"]);
 
 /// How a reply carries the reasoning.
 #[non_exhaustive]
@@ -118,37 +118,38 @@ pub mod reply {
     use serde_json::Value;
 
     use super::GroqShared;
-    use crate::completion::Extra;
+    use crate::completion::{ExtraKey, Schema};
 
     /// `x_groq`: Groq's own envelope, such as the request id.
-    pub const X_GROQ: Extra<GroqShared, Value> = Extra::new(GroqShared(()), &["x_groq"]);
+    pub const X_GROQ: ExtraKey<Schema<GroqShared>, Value> =
+        ExtraKey::new(GroqShared(()), &["x_groq"]);
     /// `usage.queue_time`: seconds the request queued.
-    pub const QUEUE_TIME: Extra<GroqShared, f64> =
-        Extra::new(GroqShared(()), &["usage", "queue_time"]);
+    pub const QUEUE_TIME: ExtraKey<Schema<GroqShared>, f64> =
+        ExtraKey::new(GroqShared(()), &["usage", "queue_time"]);
     /// `usage.prompt_time`: seconds spent on the prompt.
-    pub const PROMPT_TIME: Extra<GroqShared, f64> =
-        Extra::new(GroqShared(()), &["usage", "prompt_time"]);
+    pub const PROMPT_TIME: ExtraKey<Schema<GroqShared>, f64> =
+        ExtraKey::new(GroqShared(()), &["usage", "prompt_time"]);
     /// `usage.completion_time`: seconds spent on the completion.
-    pub const COMPLETION_TIME: Extra<GroqShared, f64> =
-        Extra::new(GroqShared(()), &["usage", "completion_time"]);
+    pub const COMPLETION_TIME: ExtraKey<Schema<GroqShared>, f64> =
+        ExtraKey::new(GroqShared(()), &["usage", "completion_time"]);
     /// `usage.total_time`: seconds in all.
-    pub const TOTAL_TIME: Extra<GroqShared, f64> =
-        Extra::new(GroqShared(()), &["usage", "total_time"]);
+    pub const TOTAL_TIME: ExtraKey<Schema<GroqShared>, f64> =
+        ExtraKey::new(GroqShared(()), &["usage", "total_time"]);
     /// `usage_breakdown`: usage per model, for compound systems.
-    pub const USAGE_BREAKDOWN: Extra<GroqShared, Value> =
-        Extra::new(GroqShared(()), &["usage_breakdown"]);
+    pub const USAGE_BREAKDOWN: ExtraKey<Schema<GroqShared>, Value> =
+        ExtraKey::new(GroqShared(()), &["usage_breakdown"]);
     /// `service_tier`: the service tier that served the request.
-    pub const SERVICE_TIER: Extra<GroqShared, String> =
-        Extra::new(GroqShared(()), &["service_tier"]);
+    pub const SERVICE_TIER: ExtraKey<Schema<GroqShared>, String> =
+        ExtraKey::new(GroqShared(()), &["service_tier"]);
     /// The first choice's `message.executed_tools`: the built-in tools the
     /// model ran.
-    pub const EXECUTED_TOOLS: Extra<GroqShared, Vec<Value>> = Extra::new(
+    pub const EXECUTED_TOOLS: ExtraKey<Schema<GroqShared>, Vec<Value>> = ExtraKey::new(
         GroqShared(()),
         &["choices", "0", "message", "executed_tools"],
     );
     /// `system_fingerprint`: the backend configuration's fingerprint.
-    pub const SYSTEM_FINGERPRINT: Extra<GroqShared, String> =
-        Extra::new(GroqShared(()), &["system_fingerprint"]);
+    pub const SYSTEM_FINGERPRINT: ExtraKey<Schema<GroqShared>, String> =
+        ExtraKey::new(GroqShared(()), &["system_fingerprint"]);
 }
 
 #[cfg(test)]

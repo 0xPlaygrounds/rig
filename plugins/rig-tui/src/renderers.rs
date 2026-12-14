@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::time::Duration;
 
 use bevy_app::App;
@@ -593,9 +594,6 @@ impl LookLine {
     }
 }
 
-/// Named line ranges within a rendered item.
-pub(crate) type Decorated = Vec<(String, std::ops::Range<usize>)>;
-
 /// An aside of a conversation, as a render system sees it.
 #[derive(Clone, PartialEq)]
 pub struct AsideRender {
@@ -691,7 +689,7 @@ impl RenderOutput {
         }
     }
 
-    fn drawn(&self) -> (Vec<LookLine>, Decorated) {
+    fn drawn(&self) -> (Vec<LookLine>, Vec<(String, Range<usize>)>) {
         let mut lines = self.lines.clone();
         let mut ranges = Vec::new();
         for (name, more) in &self.decorations {
@@ -963,7 +961,7 @@ impl Renderers {
         &self,
         key: RenderKey,
         input: impl FnOnce() -> RenderInput,
-    ) -> (Vec<LookLine>, Decorated) {
+    ) -> (Vec<LookLine>, Vec<(String, Range<usize>)>) {
         match self.pass {
             Pass::Collect => {
                 let input = input();
@@ -1002,7 +1000,7 @@ impl Renderers {
     pub(crate) fn call_decorated(
         &self,
         call: impl FnOnce() -> ToolRender,
-    ) -> (Vec<LookLine>, Decorated) {
+    ) -> (Vec<LookLine>, Vec<(String, Range<usize>)>) {
         let key = match self.place.get() {
             Place::Message { index, block } => RenderKey::Tool(index, block),
             Place::Outside(at) => RenderKey::Streaming(at),

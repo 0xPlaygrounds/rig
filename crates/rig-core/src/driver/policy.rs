@@ -22,12 +22,11 @@ use super::http_transport::MaxResponseBytes;
 use super::{Exchange, LONGEST_TIMER, Model, Reply, Transport};
 use crate::error::{FailureClass, ProviderError};
 use crate::observer::{AttemptMeta, CallId};
-use crate::session::{Clock as SessionClock, LinkSession, Turn};
-use crate::streaming::{Reading, Streamed};
+use crate::session::{Clock as SessionClock, LinkSession};
+use crate::streaming::{Item, Reading, Streamed};
 use crate::telemetry::{ProviderRequestSpan, RequestTelemetry, ResponseTelemetry};
 use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync};
-use crate::wire::reply::Items;
-use crate::wire::{Call, Mode, Operation, Request, State, Wire};
+use crate::wire::{Call, Mode, Operation, State, Wire};
 
 /// Monotonic time source driving [`Deadline`], [`RetryPolicy`] backoff, [`Hedge`],
 /// and [`StallPolicy`] timers on native and WASM targets.
@@ -718,34 +717,6 @@ impl RequestLayer for Limits {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
-type MakeCodec<W> = Box<
-    dyn FnOnce(
-            bool,
-        ) -> (
-            Option<<W as Wire>::Reassembler>,
-            Option<<W as Wire>::Decoder>,
-        ) + Send,
->;
-
-#[cfg(target_family = "wasm")]
-type MakeCodec<W> = Box<
-    dyn FnOnce(
-        bool,
-    ) -> (
-        Option<<W as Wire>::Reassembler>,
-        Option<<W as Wire>::Decoder>,
-    ),
->;
-
-type WireReply<W> = Reply<
-    <W as Wire>::Op,
-    <W as Wire>::Frame,
-    <W as Wire>::Decoder,
-    <W as Wire>::Reassembler,
-    MakeCodec<W>,
->;
-
 struct AttemptSpanGuard {
     telemetry: ProviderRequestSpan,
     started_at: Duration,
@@ -786,12 +757,12 @@ impl Drop for AttemptSpanGuard {
 }
 
 struct ActiveAttempt<W: Wire> {
-    session: LinkSession<WireReply<W>>,
+    session: LinkSession<Reply<W::Op, W::Frame, W::Decoder, W::Reassembler>>,
     guard: AttemptSpanGuard,
 }
 
 impl<W: Wire> ActiveAttempt<W> {
-    fn poll_turn(&mut self, cx: &mut Context<'_>) -> Poll<Turn> {
+    fn poll_turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         let poll = {
             let _entered = self.guard.telemetry.span().enter();
             self.session.poll_turn(cx, &self.guard.clock)
@@ -806,7 +777,7 @@ impl<W: Wire> ActiveAttempt<W> {
         poll
     }
 
-    fn poll_candidate(&mut self, cx: &mut Context<'_>, mode: Mode) -> Poll<Turn> {
+    fn poll_candidate(&mut self, cx: &mut Context<'_>, mode: Mode) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         // Bound synchronous work so a busy decoder cannot starve its sibling or the deadline.
         for _ in 0..64 {
             let turn = ready!(self.poll_turn(cx));
@@ -837,7 +808,7 @@ impl<W: Wire> ActiveAttempt<W> {
         self.finish(now, Ok(FailureClass::Cancelled.as_str()));
     }
 
-    fn finish_stream_turn(&mut self, now: Duration, turn: &Turn) -> bool {
+    fn finish_stream_turn(&mut self, now: Duration, turn: &Result<ControlFlow<()>, ProviderError>) -> bool {
         let state = &self.session.machine.state;
         let truncated = ProviderError::Truncated;
         let events = &self.session.tx.events;
@@ -897,9 +868,6 @@ impl Timer {
     }
 }
 
-// The stream stamps errors with the selected attempt's request ID.
-type Refusal<Op> = Box<(ProviderError, State<Op>)>;
-
 enum Stage<W: Wire> {
     Init,
     WaitingPermit(AcquirePermit),
@@ -907,7 +875,8 @@ enum Stage<W: Wire> {
         primary: Option<ActiveAttempt<W>>,
         hedge: Option<ActiveAttempt<W>>,
         launch: Option<Timer>,
-        refusal: Option<Refusal<W::Op>>,
+        // The stream stamps errors with the selected attempt's request ID.
+        refusal: Option<Box<(ProviderError, State<W::Op>)>>,
     },
     Backoff(Timer),
     Committed(ActiveAttempt<W>),
@@ -923,8 +892,8 @@ struct PlannedReading<W: Wire, T: Transport<W>> {
     call_id: CallId,
     next_attempt: u32,
     first: Option<(W::Payload, State<W::Op>)>,
-    raw_request: Option<Request<W>>,
-    prepared_request: Option<Request<W>>,
+    raw_request: Option<<W::Op as Operation>::Request>,
+    prepared_request: Option<<W::Op as Operation>::Request>,
     request_telemetry: RequestTelemetry,
     provider: String,
     primary_model: String,
@@ -937,14 +906,14 @@ struct PlannedReading<W: Wire, T: Transport<W>> {
     permit: Option<Permit>,
     stage: Stage<W>,
     placeholder_state: State<W::Op>,
-    placeholder_items: Items<W::Op>,
+    placeholder_items: VecDeque<Result<Item<<W::Op as Operation>::Event>, ProviderError>>,
 }
 
 impl<W: Wire, T: Transport<W>> Model<W, T> {
     /// Prepare and encode the first attempt now. Sending waits for the first poll.
     pub(super) fn open(
         &self,
-        request: Request<W>,
+        request: <W::Op as Operation>::Request,
         exchange: Exchange,
     ) -> Result<Streamed<W::Op>, ProviderError> {
         let mode = exchange.mode;
@@ -994,7 +963,7 @@ impl<W: Wire, T: Transport<W>> Model<W, T> {
             permit: None,
             stage: Stage::Init,
             placeholder_state: State::new(placeholder_fold),
-            placeholder_items: Items::<W::Op>::new(),
+            placeholder_items: VecDeque::new(),
         });
         Ok(Streamed::new(reading, span, provider))
     }
@@ -1112,7 +1081,7 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         let idle = self
             .effective_idle()
             .filter(|_| exchange.mode == Mode::Streaming);
-        let provisional = idle.map(|_| super::PendingRefusal::default());
+        let provisional = idle.map(|_| Arc::default());
         exchange.provisional = provisional.clone();
         let opening = {
             let _entered = telemetry.span().enter();
@@ -1124,10 +1093,12 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         };
         self.next_attempt = attempt_num.saturating_add(1);
         telemetry.span().record("attempt", attempt_num);
-        let make: MakeCodec<W> = Box::new(move |whole: bool| {
+        let mut reply = Reply::<W::Op, W::Frame, W::Decoder, W::Reassembler>::with_state(
+            state, None, None, now,
+        );
+        reply.make = Some(Box::new(move |whole| {
             ((!whole).then(|| wire.reassembler()), Some(wire.decoder()))
-        });
-        let mut reply = Reply::with_state(state, Some(make), None, None, now);
+        }));
         reply.provisional = provisional;
         match self.exchange.mode {
             Mode::Streaming => reply.idle = idle,
@@ -1168,8 +1139,8 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         cx: &mut Context<'_>,
         slot: &mut Option<ActiveAttempt<W>>,
         sibling: &mut Option<ActiveAttempt<W>>,
-        refusal: &mut Option<Refusal<W::Op>>,
-    ) -> Poll<Option<Turn>> {
+        refusal: &mut Option<Box<(ProviderError, State<W::Op>)>>,
+    ) -> Poll<Option<Result<ControlFlow<()>, ProviderError>>> {
         let Some(mut attempt) = slot.take() else {
             return Poll::Pending;
         };
@@ -1250,7 +1221,7 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         &mut self,
         error: ProviderError,
         save: impl FnOnce(&mut State<W::Op>),
-    ) -> Poll<Option<Turn>> {
+    ) -> Poll<Option<Result<ControlFlow<()>, ProviderError>>> {
         let now = self.model.clock.now();
         let Some(wait) = self.replay_delay(now, &error) else {
             save(&mut self.placeholder_state);
@@ -1266,7 +1237,7 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         Poll::Ready(None)
     }
 
-    fn publish(&mut self, turn: Turn) -> Poll<Turn> {
+    fn publish(&mut self, turn: Result<ControlFlow<()>, ProviderError>) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         if let Stage::Committed(attempt) = &mut self.stage
             && !attempt.finish_stream_turn(self.model.clock.now(), &turn)
         {
@@ -1276,7 +1247,7 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         Poll::Ready(turn)
     }
 
-    fn fail_all(&mut self, now: Duration, error: ProviderError) -> Poll<Turn> {
+    fn fail_all(&mut self, now: Duration, error: ProviderError) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         match std::mem::replace(&mut self.stage, Stage::Done) {
             Stage::Racing { primary, hedge, .. } => {
                 for mut attempt in primary.into_iter().chain(hedge) {
@@ -1343,7 +1314,7 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
 }
 
 impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
-    fn poll_turn(&mut self, cx: &mut Context<'_>, _clock: &Instant) -> Poll<Turn> {
+    fn poll_turn(&mut self, cx: &mut Context<'_>, _clock: &Instant) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         if matches!(self.stage, Stage::Init)
             && let Some(total) = self.model.plan.effective_deadline()
         {
@@ -1431,7 +1402,7 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
         }
     }
 
-    fn reply(&mut self) -> (&mut State<W::Op>, &mut Items<W::Op>) {
+    fn reply(&mut self) -> (&mut State<W::Op>, &mut VecDeque<Result<Item<<W::Op as Operation>::Event>, ProviderError>>) {
         match &mut self.stage {
             Stage::Committed(attempt) => (
                 &mut attempt.session.machine.state,

@@ -17,10 +17,12 @@
 //! # }
 //! ```
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -29,14 +31,13 @@ use crate::link::{
     Boxed, DatagramLink, Downlink, Folded, Lane, Link, LinkMode, Ordered, Outgoing, Protocol, Recv,
     Sole,
 };
-use crate::session::{Input, Machine, Turn, Tx};
+use crate::session::{Input, Machine, Tx};
 use crate::streaming::{Item, Streamed};
 use crate::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend, WasmCompatSync};
 use crate::wire::document::Reassemble;
-use crate::wire::reply::{Items, Note};
+use crate::wire::reply::Note;
 use crate::wire::{
-    Call, Capabilities, Decoder, Descriptor, Flow, Mode, Operation, Out, Request, Response, State,
-    Wire, WireEvent,
+    Call, Capabilities, Decoder, Descriptor, Flow, Mode, Operation, Out, State, Wire, WireEvent,
 };
 use std::marker::PhantomData;
 
@@ -320,12 +321,10 @@ pub struct Exchange {
     /// What the HTTP transport puts in the request's extensions, such as
     /// the [`Serving`](crate::serve::Serving) of a dispatched effect.
     pub(crate) extensions: http::Extensions,
-    provisional: Option<PendingRefusal>,
+    // A wrapper may still be opening while it reads the first frame. Each timed
+    // attempt shares its own refusal with the reply, never with a hedge or retry.
+    provisional: Option<Arc<Mutex<Option<Box<ProviderError>>>>>,
 }
-
-// A wrapper may still be opening while it reads the first frame. Each timed
-// attempt shares its own refusal with the reply, never with a hedge or retry.
-type PendingRefusal = std::sync::Arc<std::sync::Mutex<Option<Box<ProviderError>>>>;
 
 impl Exchange {
     /// The exchange of a dial that is not a model call: a socket, a stream
@@ -644,8 +643,8 @@ where
     /// [`CompletionRequest`](crate::completion::CompletionRequest).
     pub fn call(
         &self,
-        request: impl Into<Request<W>>,
-    ) -> impl Future<Output = Result<Response<W>, ProviderError>> + WasmCompatSend + 'static {
+        request: impl Into<<W::Op as Operation>::Request>,
+    ) -> impl Future<Output = Result<<W::Op as Operation>::Response, ProviderError>> + WasmCompatSend + 'static {
         let request = request.into();
         let model = self.clone();
         // Open under the caller's span when the future is first polled.
@@ -656,7 +655,7 @@ where
     /// Open a streamed reply. Encoding errors return here; every later
     /// failure arrives in-band, as the stream's last item. Nothing is sent
     /// until the stream is first polled.
-    pub fn stream(&self, request: impl Into<Request<W>>) -> Result<Streamed<W::Op>, ProviderError> {
+    pub fn stream(&self, request: impl Into<<W::Op as Operation>::Request>) -> Result<Streamed<W::Op>, ProviderError> {
         self.open(request.into(), Exchange::new(Mode::Streaming))
     }
 
@@ -664,8 +663,8 @@ where
     /// reply that failed, for an operation whose errors name their route.
     pub(crate) async fn call_routed(
         &self,
-        request: Request<W>,
-    ) -> Result<Response<W>, (ProviderError, String)> {
+        request: <W::Op as Operation>::Request,
+    ) -> Result<<W::Op as Operation>::Response, (ProviderError, String)> {
         self.open(request, Exchange::new(Mode::Unary))
             .map_err(|error| (error, String::new()))?
             .finish_routed()
@@ -674,7 +673,7 @@ where
 
     /// `request` prepared and encoded as [`Self::call`] would, with nothing
     /// sent.
-    pub(crate) fn dry_run(&self, request: Request<W>) -> Result<(), ProviderError> {
+    pub(crate) fn dry_run(&self, request: <W::Op as Operation>::Request) -> Result<(), ProviderError> {
         let request = <W::Op as Operation>::prepare(request, &self.descriptor(&self.wire))?;
         self.wire.encode(request, Mode::Unary)?;
         Ok(())
@@ -688,19 +687,18 @@ where
     }
 }
 
-/// What a reply's machine emits: its items, in order, an error last.
-pub(crate) type Emitted<Op, F> =
-    Tx<Downlink<F>, Result<Item<<Op as Operation>::Event>, ProviderError>>;
-
 /// One reply's machine: it classifies each frame, decodes it into the
 /// step's writer and ends at the provider's end. When the transport reported
 /// no whole document, the reassembler sees every known event before the
 /// decoder decodes it, and what it rebuilds, unless that is null, is the
 /// reply's `raw` however the reply ends. A call, a relay and frames already in hand all run on it.
-pub(crate) struct Reply<Op: Operation, F, D, R, M = fn(bool) -> (Option<R>, Option<D>)> {
+pub(crate) struct Reply<Op: Operation, F, D, R> {
     pub(crate) state: State<Op>,
     /// Builds them once the link opened, told whether as a whole document: a whole one needs no reassembler.
-    make: Option<M>,
+    #[cfg(not(target_family = "wasm"))]
+    make: Option<Box<dyn FnOnce(bool) -> (Option<R>, Option<D>) + Send + Sync>>,
+    #[cfg(target_family = "wasm")]
+    make: Option<Box<dyn FnOnce(bool) -> (Option<R>, Option<D>)>>,
     pub(crate) decoder: Option<D>,
     pub(crate) reassembler: Option<R>,
     /// What the transport reported, for a unary reply's failure: `None` for a stream.
@@ -708,27 +706,20 @@ pub(crate) struct Reply<Op: Operation, F, D, R, M = fn(bool) -> (Option<R>, Opti
     /// How long the reply may send no frame, and when the last one came.
     pub(crate) idle: Option<Duration>,
     last_frame: Duration,
-    provisional: Option<PendingRefusal>,
+    provisional: Option<Arc<Mutex<Option<Box<ProviderError>>>>>,
     frame: std::marker::PhantomData<fn(F)>,
 }
 
-impl<Op: Operation, F, D, R, M> Reply<Op, F, D, R, M> {
-    /// The machine of a streamed reply that is never timed, folding into `fold`.
-    fn with(fold: Op::Fold, make: Option<M>, decoder: Option<D>, reassembler: Option<R>) -> Self {
-        Self::with_state(State::new(fold), make, decoder, reassembler, Duration::ZERO)
-    }
-
-    /// Build a reply machine from an existing [`State`] and attempt start time.
-    pub(crate) fn with_state(
+impl<Op: Operation, F, D, R> Reply<Op, F, D, R> {
+    fn with_state(
         state: State<Op>,
-        make: Option<M>,
         decoder: Option<D>,
         reassembler: Option<R>,
         started_at: Duration,
     ) -> Self {
         Self {
             state,
-            make,
+            make: None,
             decoder,
             reassembler,
             http: None,
@@ -743,9 +734,9 @@ impl<Op: Operation, F, D, R, M> Reply<Op, F, D, R, M> {
 impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassemble<D::Event>>
     Reply<Op, F, D, R>
 {
-    /// [`Self::with`] a `decoder` and a `reassembler` already built.
+    /// A streamed reply with a decoder and a reassembler already built.
     pub(crate) fn new(fold: Op::Fold, decoder: D, reassembler: Option<R>) -> Self {
-        Self::with(fold, None, Some(decoder), reassembler)
+        Self::with_state(State::new(fold), Some(decoder), reassembler, Duration::ZERO)
     }
 
     /// Step with `frames` already in hand, then with the link's end, up to
@@ -757,7 +748,7 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
         provider: &str,
         raw: serde_json::Value,
     ) -> Decoded<Op> {
-        let mut out = Emitted::<Op, F>::default();
+        let mut out = Tx::default();
         let inputs = frames.into_iter().map(|frame| Input::Frame(Sole, frame));
         let mut inputs = inputs.chain([Input::Closed(None)]);
         let fed = inputs.find_map(|input| match self.step(Duration::ZERO, input, &mut out) {
@@ -768,10 +759,8 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
     }
 }
 
-impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassemble<D::Event>, M>
-    Machine for Reply<Op, F, D, R, M>
-where
-    M: FnOnce(bool) -> (Option<R>, Option<D>),
+impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassemble<D::Event>>
+    Machine for Reply<Op, F, D, R>
 {
     type Link = Downlink<F>;
     type Command = Infallible;
@@ -781,8 +770,8 @@ where
         &mut self,
         now: Duration,
         input: Input<Infallible, Downlink<F>>,
-        out: &mut Emitted<Op, F>,
-    ) -> Turn {
+        out: &mut Tx<Self::Link, Self::Event>,
+    ) -> Result<ControlFlow<()>, ProviderError> {
         let (state, items) = (&mut self.state, &mut out.events);
         // A link sends nothing before it opens, when the decoder is built.
         let decoder = self.decoder.as_mut().ok_or(ProviderError::Truncated);
@@ -896,7 +885,7 @@ pub(crate) fn triage<E, T>(
 /// record does.
 pub(crate) fn settle<Op: Operation>(
     mut state: State<Op>,
-    mut emitted: Items<Op>,
+    mut emitted: VecDeque<Result<Item<Op::Event>, ProviderError>>,
     fed: Result<(), ProviderError>,
     provider: &str,
     raw: serde_json::Value,
@@ -929,11 +918,11 @@ pub(crate) fn settle<Op: Operation>(
 /// reassembler's stands), for tests that state what the transport read.
 pub(crate) fn decode_reply<W: Wire>(
     wire: &W,
-    request: &Request<W>,
+    request: &<W::Op as Operation>::Request,
     mode: Mode,
     frames: impl IntoIterator<Item = W::Frame>,
     raw: serde_json::Value,
-) -> Result<Response<W>, ProviderError> {
+) -> Result<<W::Op as Operation>::Response, ProviderError> {
     let describe = wire.describe();
     let fold = <W::Op as Operation>::fold(request, &mut Call::new(&describe, mode));
     Reply::new(fold, wire.decoder(), Some(wire.reassembler()))
@@ -1068,7 +1057,7 @@ pub(crate) use feed_frames;
 
 /// One reply's writer, for a test that drives a decoder by hand.
 #[cfg(test)]
-pub(crate) struct Replying<'a, Op: Operation>(&'a mut State<Op>, &'a mut Items<Op>);
+pub(crate) struct Replying<'a, Op: Operation>(&'a mut State<Op>, &'a mut VecDeque<Result<Item<Op::Event>, ProviderError>>);
 
 #[cfg(test)]
 impl<Op: Operation> Replying<'_, Op> {
@@ -1087,7 +1076,7 @@ pub(crate) fn decode_with<Op: Operation>(
     provider: &str,
     run: impl FnOnce(Replying<'_, Op>) -> Result<(), ProviderError>,
 ) -> Decoded<Op> {
-    let (mut state, mut items) = (State::new(fold), Items::<Op>::new());
+    let (mut state, mut items) = (State::new(fold), VecDeque::new());
     let fed = run(Replying(&mut state, &mut items));
     settle(state, items, fed, provider, serde_json::Value::Null)
 }

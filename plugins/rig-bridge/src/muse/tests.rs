@@ -3,9 +3,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-use super::{Codec, Opening, Wire, converse, models, token_usage, uuidv7};
+use super::{Codec, Opening, converse, models, token_usage, uuidv7};
 use crate::harness::{Event, Part, Prompt, failure};
-use crate::rpc::RpcCodec;
+use crate::rpc::{RpcCodec, Wire};
 
 #[test]
 fn listed_models_skip_diagnostics_and_deduplicate() {
@@ -224,7 +224,7 @@ async fn a_turn_the_program_refuses_to_start_fails_alone() {
     });
     let (reader, writer) = tokio::io::split(ours);
     let (events, mut reported) = mpsc::unbounded_channel();
-    let mut wire = Wire::new(reader, writer, events);
+    let mut wire = Wire::<_, _, Codec>::new(reader, writer, events);
     let (prompts, prompted) = mpsc::unbounded_channel();
     for text in ["one", "two"] {
         let _ = prompts.send(Prompt {

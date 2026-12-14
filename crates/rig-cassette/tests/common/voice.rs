@@ -646,7 +646,7 @@ pub async fn pin_causes_and_needs<R: Future<Output = (usize, Option<CassetteErro
 
 /// Whether a turn ended its session. A failure names its step only: the
 /// record command keeps this output.
-fn said(turned: rig::session::Turn, step: &str) -> bool {
+fn said(turned: Result<std::ops::ControlFlow<()>, rig::ProviderError>, step: &str) -> bool {
     turned.unwrap_or_else(|_| panic!("{step}")).is_break()
 }
 

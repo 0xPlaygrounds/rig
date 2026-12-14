@@ -10,10 +10,11 @@
 //! own dispatch.
 //!
 //! ```
-//! use rig_agent::handlers::{Handlers, ModelHandle};
+//! use rig_agent::handlers::{Handle, Handlers};
+//! use rig_core::completion::CompletionRequest;
 //! use rig_core::effect::HandlerKey;
 //! let handlers = Handlers::default();
-//! let model: Result<ModelHandle, _> = handlers.handle(&HandlerKey::from("model"));
+//! let model: Result<Handle<CompletionRequest>, _> = handlers.handle(&HandlerKey::from("model"));
 //! assert!(model.is_err());
 //! ```
 
@@ -38,8 +39,9 @@ use rig_core::{
         Key, RetrieveQuery, RetrievedDocuments, ToolCallRequest,
     },
     error::{ErrorKind, ErrorReport},
+    operation::Completion,
     serve::{Dispatch, DispatchContext, ErasedHandler, Recorder, Reply, Serve, catch_panics},
-    streaming::{CompletionStream, Relayed},
+    streaming::{Relayed, Streamed},
     tool::{PublishedContext, ToolContext, ToolResult},
     vector_store::{
         VectorSearchIdResult, VectorSearchResult,
@@ -336,7 +338,13 @@ impl Handlers {
 
     /// The dispatch `id` of `kind`, with the scopes it is served with and,
     /// when the table records, its record begun and the recorder.
-    fn open(&self, id: EffectId, key: &HandlerKey, kind: &EffectKind, beside: Beside) -> Opened {
+    fn open(
+        &self,
+        id: EffectId,
+        key: &HandlerKey,
+        kind: &EffectKind,
+        beside: Beside,
+    ) -> Result<OpenedDispatch, ErrorReport> {
         let (handler, recorder) = match &beside.handler {
             Some(handler) => (handler.clone(), self.read().recorder.clone()),
             None => self.lookup(key, kind)?,
@@ -364,7 +372,11 @@ impl Handlers {
             recorder.begin(id, key.clone(), kind.clone(), origin);
             dispatch = dispatch.recorded_by(Arc::clone(recorder));
         }
-        Ok((handler, dispatch, recorder))
+        Ok(OpenedDispatch {
+            handler,
+            dispatch,
+            recorder,
+        })
     }
 
     /// Dispatch a unary effect to the handler under `key`. A streaming
@@ -402,7 +414,11 @@ impl Handlers {
         let this = self.clone();
         async move {
             yield_once().await;
-            let (handler, dispatch, recorder) = this.open(id, &key, &kind, beside)?;
+            let OpenedDispatch {
+                handler,
+                dispatch,
+                recorder,
+            } = this.open(id, &key, &kind, beside)?;
             let work = async move { handler.handle(kind, dispatch).await.into_outcome().await };
             catch_panics(recorder, id, work).await
         }
@@ -437,7 +453,9 @@ impl Handlers {
                 handler,
                 ..Beside::default()
             };
-            let (handler, dispatch, _) = handlers.open(id, &key, &kind, beside)?;
+            let OpenedDispatch {
+                handler, dispatch, ..
+            } = handlers.open(id, &key, &kind, beside)?;
             drop(handlers);
             drop(key);
             Ok(handler.handle(kind, dispatch).await)
@@ -472,11 +490,12 @@ impl Handlers {
     /// of another family does not bind to this family's handle:
     ///
     /// ```compile_fail,E0308
-    /// use rig_agent::handlers::{Handlers, ModelHandle};
+    /// use rig_agent::handlers::{Handle, Handlers};
+    /// use rig_core::completion::CompletionRequest;
     /// use rig_core::effect::{Key, ToolCallRequest};
     ///
     /// let key = Key::<ToolCallRequest>::new_unchecked("tool:add".into());
-    /// let model: ModelHandle = Handlers::default().bind(&key)?;
+    /// let model: Handle<CompletionRequest> = Handlers::default().bind(&key)?;
     /// # Ok::<(), rig_core::error::ErrorReport>(())
     /// ```
     ///
@@ -504,14 +523,11 @@ impl WeakHandlers {
     }
 }
 
-type Opened = Result<
-    (
-        ErasedHandler,
-        Dispatch,
-        Option<Arc<dyn Recorder + Send + Sync>>,
-    ),
-    ErrorReport,
->;
+struct OpenedDispatch {
+    handler: ErasedHandler,
+    dispatch: Dispatch,
+    recorder: Option<Arc<dyn Recorder + Send + Sync>>,
+}
 
 /// How many items of a streamed reply are read ahead of its consumer.
 const READ_AHEAD: usize = 64;
@@ -679,13 +695,6 @@ const _: () = {
     }
 };
 
-/// A completion model: `call`, `stream`, `capabilities`, `label`.
-pub type ModelHandle = Handle<CompletionRequest>;
-/// A tool: `call`.
-pub type ToolHandle = Handle<ToolCallRequest>;
-/// A vector-store index: `top_n`, `top_n_ids`.
-pub type IndexHandle = Handle<RetrieveQuery>;
-
 impl<F: Family> std::fmt::Debug for Handle<F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Handle")
@@ -734,7 +743,7 @@ impl<F: Family> Handle<F> {
     }
 }
 
-impl ModelHandle {
+impl Handle<CompletionRequest> {
     fn family(&self) -> Option<(ModelRef, ProviderCapabilities)> {
         match self.descriptor().family {
             FamilyDescriptor::Completion {
@@ -768,7 +777,7 @@ impl ModelHandle {
     }
 
     /// A streamed completion, folded by the returned stream.
-    pub fn stream(&self, request: CompletionRequest) -> CompletionStream {
+    pub fn stream(&self, request: CompletionRequest) -> Streamed<Completion> {
         let kind = EffectKind::Completion {
             request: request.into(),
             stream: true,
@@ -779,7 +788,7 @@ impl ModelHandle {
             kind,
             None,
         );
-        CompletionStream::relay(self.label().to_string(), events)
+        Streamed::<Completion>::relay(self.label().to_string(), events)
     }
 }
 
@@ -793,7 +802,7 @@ pub struct ToolAnswer {
     pub context: ToolContext,
 }
 
-impl ToolHandle {
+impl Handle<ToolCallRequest> {
     /// Call the tool with raw JSON `args` under `context`: the context
     /// travels beside the effect to the tool (never on the wire), and the
     /// answer carries what the tool published.
@@ -833,7 +842,7 @@ impl ToolHandle {
     }
 }
 
-impl IndexHandle {
+impl Handle<RetrieveQuery> {
     /// Scored documents, deserialized as `T`.
     pub fn top_n<T: DeserializeOwned + WasmCompatSend + 'static>(
         &self,

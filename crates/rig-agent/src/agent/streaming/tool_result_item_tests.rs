@@ -20,9 +20,9 @@ use crate::test_utils::{
 use crate::tool::{Tool, ToolContext, ToolOutput, ToolResult};
 
 /// One reported item: call id, tool name, its content, index and count.
-type Seen = (String, String, Vec<ToolResultContent>, usize, usize);
-
-fn seen(item: &MultiTurnStreamItem) -> Option<Seen> {
+fn seen(
+    item: &MultiTurnStreamItem,
+) -> Option<(String, String, Vec<ToolResultContent>, usize, usize)> {
     match item {
         MultiTurnStreamItem::ToolResultItem {
             tool_result,
@@ -149,7 +149,7 @@ async fn a_finished_tools_output_reaches_the_consumer_while_its_sibling_still_ru
     );
 
     let (one, two) = (id("call_1"), id("call_2"));
-    let reported: Vec<Seen> = items.iter().filter_map(seen).collect();
+    let reported: Vec<_> = items.iter().filter_map(seen).collect();
     assert_eq!(
         reported,
         [

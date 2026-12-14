@@ -24,12 +24,12 @@ use rig_core::{
     wasm_compat::{WasmCompatSend, WasmCompatSync},
 };
 
-use crate::agent::{Agent, AgentBuilder, AgentHook, OutputMode, TypedRun};
+use crate::agent::{Agent, AgentBuilder, AgentHook, AgentRunner, OutputMode, TypedOutput};
 
 const SUBMIT_TOOL_NAME: &str = "submit";
 
 /// An agent configured for structured extraction: every [`extract`](Self::extract)
-/// is a one-call [`TypedRun`] in output-tool mode with this extractor's retry
+/// is a one-call [`AgentRunner`] in output-tool mode with this extractor's retry
 /// budget.
 pub struct Extractor<T>
 where
@@ -54,13 +54,13 @@ where
     /// Usage accumulates across attempts, including attempts that received a
     /// billed response but failed extraction; attempts whose completion call
     /// itself errored contribute no usage.
-    pub fn extract(&self, text: impl Into<Message>) -> TypedRun<T> {
+    pub fn extract(&self, text: impl Into<Message>) -> AgentRunner<TypedOutput<T>> {
         let runner = self.agent.prompt(text).max_turns(1).output_tool(
             SUBMIT_TOOL_NAME,
             "Submit the structured data you extracted from the provided text.",
             false,
         );
-        TypedRun::output_tool(runner).retries(self.retries)
+        AgentRunner::<TypedOutput<T>>::output_tool(runner).retries(self.retries)
     }
 }
 

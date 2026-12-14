@@ -43,24 +43,10 @@ mod core;
 mod lanes;
 mod units;
 use self::close::{Closing, Settled};
-use self::core::{Act, Core, Dialed, Edge, Open, Phase, Reader, Resume, Stage, Ticks, Timer, Wire};
+use self::core::{Act, Core, Dialed, Edge, Open, Phase, Reader, Resume, Stage, Ticks, Wire};
 use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
 use lanes::Lanes;
 use units::At;
-
-/// How a step or a turn went: `Break` ends the session, as an error does.
-pub type Turn = Result<ControlFlow<()>, ProviderError>;
-
-/// The frame the machine `M` sends.
-pub type UpOf<M> = <<M as Machine>::Link as Protocol>::Up;
-/// The frame it reads.
-pub type DownOf<M> = <<M as Machine>::Link as Protocol>::Down;
-/// The lanes it names.
-pub type LaneOf<M> = <<M as Machine>::Link as Protocol>::Lane;
-/// Its link's mode.
-pub type ModeOf<M> = <<M as Machine>::Link as Protocol>::Mode;
-/// What dials its link.
-pub type DialOf<M> = <<M as Machine>::Link as Protocol>::Dial;
 
 /// What a machine is stepped with. An unhandled input is a compile error.
 pub enum Input<C, P: Protocol> {
@@ -500,7 +486,9 @@ impl<P: Protocol<Mode = Datagrams>, E> Tx<P, E> {
     /// ```
     /// # use std::time::Duration;
     /// # use rig_core::link::{Datagrams, Protocol, Sole};
-    /// # use rig_core::session::{Input, Machine, Turn, Tx};
+    /// # use std::ops::ControlFlow;
+    /// # use rig_core::ProviderError;
+    /// # use rig_core::session::{Input, Machine, Tx};
     /// struct Wire;
     /// impl Protocol for Wire {
     ///     type Dial = ();
@@ -514,9 +502,11 @@ impl<P: Protocol<Mode = Datagrams>, E> Tx<P, E> {
     ///     type Link = Wire;
     ///     type Command = ();
     ///     type Event = ();
-    ///     fn step(&mut self, _now: Duration, _input: Input<(), Wire>, out: &mut Tx<Wire, ()>) -> Turn {
+    ///     fn step(
+    ///         &mut self, _now: Duration, _input: Input<(), Wire>, out: &mut Tx<Wire, ()>,
+    ///     ) -> Result<ControlFlow<()>, ProviderError> {
     ///         out.datagram(());
-    ///         Ok(std::ops::ControlFlow::Continue(()))
+    ///         Ok(ControlFlow::Continue(()))
     ///     }
     /// }
     /// ```
@@ -524,7 +514,9 @@ impl<P: Protocol<Mode = Datagrams>, E> Tx<P, E> {
     /// ```compile_fail,E0599
     /// # use std::time::Duration;
     /// # use rig_core::link::{Ordered, Protocol, Sole};
-    /// # use rig_core::session::{Input, Machine, Turn, Tx};
+    /// # use std::ops::ControlFlow;
+    /// # use rig_core::ProviderError;
+    /// # use rig_core::session::{Input, Machine, Tx};
     /// struct Wire;
     /// impl Protocol for Wire {
     ///     type Dial = ();
@@ -538,9 +530,11 @@ impl<P: Protocol<Mode = Datagrams>, E> Tx<P, E> {
     ///     type Link = Wire;
     ///     type Command = ();
     ///     type Event = ();
-    ///     fn step(&mut self, _now: Duration, _input: Input<(), Wire>, out: &mut Tx<Wire, ()>) -> Turn {
+    ///     fn step(
+    ///         &mut self, _now: Duration, _input: Input<(), Wire>, out: &mut Tx<Wire, ()>,
+    ///     ) -> Result<ControlFlow<()>, ProviderError> {
     ///         out.datagram(());
-    ///         Ok(std::ops::ControlFlow::Continue(()))
+    ///         Ok(ControlFlow::Continue(()))
     ///     }
     /// }
     /// ```
@@ -574,7 +568,7 @@ pub trait Machine {
         now: Duration,
         input: Input<Self::Command, Self::Link>,
         out: &mut Tx<Self::Link, Self::Event>,
-    ) -> Turn;
+    ) -> Result<ControlFlow<()>, ProviderError>;
 
     /// Emit final events when a turn fails during hand-over or heartbeat,
     /// outside [`Self::step`]. The link is gone. Only emit events, never queue
@@ -900,7 +894,7 @@ pub struct LinkSession<M: Machine> {
     phase: Phase<Real<M>>,
     /// Made when the link is pending under a deadline: one that moved later
     /// is waited for on the timer already made, until that one fires.
-    timer: Timer<Real<M>>,
+    timer: Option<(At, WasmBoxedFuture<'static, ()>)>,
     ticks: Ticks,
     tap: Option<Box<TapCell<M::Link, M::Event>>>,
     health: Option<Box<HealthTracker>>,
@@ -909,10 +903,10 @@ pub struct LinkSession<M: Machine> {
 /// The handles of a real session: what a transport opens, and a clock's timer.
 struct Real<M>(PhantomData<fn(M)>);
 
-impl<M: Machine> Edge for Real<M> {
-    type Dial = Opening<DownOf<M>, UpOf<M>, LaneOf<M>, ModeOf<M>>;
-    type Plain = Frames<DownOf<M>, UpOf<M>, LaneOf<M>>;
-    type Full = Boxed<DownOf<M>, UpOf<M>, LaneOf<M>>;
+impl<P: Protocol, M: Machine<Link = P>> Edge for Real<M> {
+    type Dial = Opening<P::Down, P::Up, P::Lane, P::Mode>;
+    type Plain = Frames<P::Down, P::Up, P::Lane>;
+    type Full = Boxed<P::Down, P::Up, P::Lane>;
     type Sleep = WasmBoxedFuture<'static, ()>;
 
     fn accepted(dial: &Self::Dial) -> bool {
@@ -922,15 +916,15 @@ impl<M: Machine> Edge for Real<M> {
 
 /// What a drive of the core came to.
 enum Done {
-    Turn(Poll<Turn>),
+    Turn(Poll<Result<ControlFlow<()>, ProviderError>>),
     Closed(Poll<Result<Settled, ProviderError>>),
 }
 
-impl<M: Machine> LinkSession<M> {
+impl<P: Protocol, M: Machine<Link = P>> LinkSession<M> {
     /// Over the link `opening` opens. Making it sends nothing: the first
     /// turn, or [`Self::close`], drives the link.
     /// The time is the clock's own, and runs while the link is still opening too.
-    pub fn new(machine: M, opening: Opening<DownOf<M>, UpOf<M>, LaneOf<M>, ModeOf<M>>) -> Self {
+    pub fn new(machine: M, opening: Opening<P::Down, P::Up, P::Lane, P::Mode>) -> Self {
         Self {
             machine,
             tx: Tx::default(),
@@ -971,7 +965,7 @@ impl<M: Machine> LinkSession<M> {
 
     /// Install an internal edge observation tap, synchronized with the
     /// session's current link phase.
-    pub(crate) fn with_tap(mut self, mut tap: Box<dyn SessionTap<M::Link, M::Event>>) -> Self {
+    pub(crate) fn with_tap(mut self, mut tap: Box<dyn SessionTap<P, M::Event>>) -> Self {
         match &self.phase {
             Phase::Live(Stage::Running, Wire::Opening(opening)) => {
                 if opening.accepted {
@@ -995,7 +989,9 @@ impl<M: Machine> LinkSession<M> {
     /// # use std::time::Duration;
     /// # use rig_core::driver::Opened;
     /// # use rig_core::link::{Datagrams, Ordered, Protocol, Sole};
-    /// # use rig_core::session::{Input, Machine, LinkSession, Turn, Tx};
+    /// # use std::ops::ControlFlow;
+    /// # use rig_core::ProviderError;
+    /// # use rig_core::session::{Input, Machine, LinkSession, Tx};
     /// # struct Wire;
     /// # impl Protocol for Wire {
     /// #     type Dial = (); type Up = (); type Down = (); type Lane = Sole; type Mode = Ordered;
@@ -1003,8 +999,10 @@ impl<M: Machine> LinkSession<M> {
     /// # struct Talk;
     /// # impl Machine for Talk {
     /// #     type Link = Wire; type Command = (); type Event = ();
-    /// #     fn step(&mut self, _: Duration, _: Input<(), Wire>, _: &mut Tx<Wire, ()>) -> Turn {
-    /// #         Ok(std::ops::ControlFlow::Continue(()))
+    /// #     fn step(
+    /// #         &mut self, _: Duration, _: Input<(), Wire>, _: &mut Tx<Wire, ()>,
+    /// #     ) -> Result<ControlFlow<()>, ProviderError> {
+    /// #         Ok(ControlFlow::Continue(()))
     /// #     }
     /// # }
     /// let ordered: Opened<(), (), Sole> =
@@ -1017,7 +1015,9 @@ impl<M: Machine> LinkSession<M> {
     /// # use std::time::Duration;
     /// # use rig_core::driver::Opened;
     /// # use rig_core::link::{Datagrams, Ordered, Protocol, Sole};
-    /// # use rig_core::session::{Input, Machine, LinkSession, Turn, Tx};
+    /// # use std::ops::ControlFlow;
+    /// # use rig_core::ProviderError;
+    /// # use rig_core::session::{Input, Machine, LinkSession, Tx};
     /// # struct Wire;
     /// # impl Protocol for Wire {
     /// #     type Dial = (); type Up = (); type Down = (); type Lane = Sole; type Mode = Datagrams;
@@ -1025,8 +1025,10 @@ impl<M: Machine> LinkSession<M> {
     /// # struct Talk;
     /// # impl Machine for Talk {
     /// #     type Link = Wire; type Command = (); type Event = ();
-    /// #     fn step(&mut self, _: Duration, _: Input<(), Wire>, _: &mut Tx<Wire, ()>) -> Turn {
-    /// #         Ok(std::ops::ControlFlow::Continue(()))
+    /// #     fn step(
+    /// #         &mut self, _: Duration, _: Input<(), Wire>, _: &mut Tx<Wire, ()>,
+    /// #     ) -> Result<ControlFlow<()>, ProviderError> {
+    /// #         Ok(ControlFlow::Continue(()))
     /// #     }
     /// # }
     /// let ordered: Opened<(), (), Sole> =
@@ -1036,7 +1038,7 @@ impl<M: Machine> LinkSession<M> {
     /// ```
     pub fn from_opened(
         machine: M,
-        opened: Opened<DownOf<M>, UpOf<M>, LaneOf<M>, ModeOf<M>>,
+        opened: Opened<P::Down, P::Up, P::Lane, P::Mode>,
     ) -> Self {
         Self::new(machine, Opening::ready(opened))
     }
@@ -1049,7 +1051,9 @@ impl<M: Machine> LinkSession<M> {
     /// # use futures::SinkExt;
     /// # use rig_core::driver::{Exchange, Opened, Opening, Transport};
     /// # use rig_core::link::{Lane, Ordered, Protocol, Sole};
-    /// # use rig_core::session::{Input, Machine, LinkSession, Turn, Tx};
+    /// # use std::ops::ControlFlow;
+    /// # use rig_core::ProviderError;
+    /// # use rig_core::session::{Input, Machine, LinkSession, Tx};
     /// # use rig_core::wasm_compat::WasmCompatSend;
     /// /// A socket: it serves every protocol that needs no datagrams.
     /// #[derive(Clone)]
@@ -1067,8 +1071,10 @@ impl<M: Machine> LinkSession<M> {
     /// # struct Talk;
     /// # impl Machine for Talk {
     /// #     type Link = Wire; type Command = (); type Event = ();
-    /// #     fn step(&mut self, _: Duration, _: Input<(), Wire>, _: &mut Tx<Wire, ()>) -> Turn {
-    /// #         Ok(std::ops::ControlFlow::Continue(()))
+    /// #     fn step(
+    /// #         &mut self, _: Duration, _: Input<(), Wire>, _: &mut Tx<Wire, ()>,
+    /// #     ) -> Result<ControlFlow<()>, ProviderError> {
+    /// #         Ok(ControlFlow::Continue(()))
     /// #     }
     /// # }
     /// let _ = LinkSession::open(Talk, &Socket, ());
@@ -1079,7 +1085,9 @@ impl<M: Machine> LinkSession<M> {
     /// # use futures::SinkExt;
     /// # use rig_core::driver::{Exchange, Opened, Opening, Transport};
     /// # use rig_core::link::{Datagrams, Lane, Ordered, Protocol, Sole};
-    /// # use rig_core::session::{Input, Machine, LinkSession, Turn, Tx};
+    /// # use std::ops::ControlFlow;
+    /// # use rig_core::ProviderError;
+    /// # use rig_core::session::{Input, Machine, LinkSession, Tx};
     /// #[derive(Clone)]
     /// struct Socket;
     /// impl<P: Protocol<Mode = Ordered>> Transport<P> for Socket {
@@ -1095,13 +1103,15 @@ impl<M: Machine> LinkSession<M> {
     /// # struct Talk;
     /// # impl Machine for Talk {
     /// #     type Link = Wire; type Command = (); type Event = ();
-    /// #     fn step(&mut self, _: Duration, _: Input<(), Wire>, _: &mut Tx<Wire, ()>) -> Turn {
-    /// #         Ok(std::ops::ControlFlow::Continue(()))
+    /// #     fn step(
+    /// #         &mut self, _: Duration, _: Input<(), Wire>, _: &mut Tx<Wire, ()>,
+    /// #     ) -> Result<ControlFlow<()>, ProviderError> {
+    /// #         Ok(ControlFlow::Continue(()))
     /// #     }
     /// # }
     /// let _ = LinkSession::open(Talk, &Socket, ());
     /// ```
-    pub fn open<T: Transport<M::Link>>(machine: M, edge: &T, dial: DialOf<M>) -> Self {
+    pub fn open<T: Transport<P>>(machine: M, edge: &T, dial: P::Dial) -> Self {
         Self::new(machine, edge.send(dial, Exchange::duplex()))
     }
 
@@ -1131,7 +1141,7 @@ impl<M: Machine> LinkSession<M> {
         &mut self,
         cx: &mut Context<'_>,
         clock: &impl Clock,
-        mut resume: Resume<M, Real<M>>,
+        mut resume: Resume<P, Real<M>>,
     ) -> Done {
         let is_turn = matches!(resume, Resume::Turn);
         let Self {
@@ -1329,7 +1339,7 @@ impl<M: Machine> LinkSession<M> {
     /// half that is over) is dropped, and the next input is read in the
     /// same poll, up to [`Limits::budget`] inputs read in one poll: after
     /// that many, all dropped, the turn wakes itself and is pending.
-    pub fn poll_turn(&mut self, cx: &mut Context<'_>, clock: &impl Clock) -> Poll<Turn> {
+    pub fn poll_turn(&mut self, cx: &mut Context<'_>, clock: &impl Clock) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         match self.drive(cx, clock, Resume::Turn) {
             Done::Turn(turn) => turn,
             // The turn in which the link ends is `Break`.
@@ -1338,7 +1348,7 @@ impl<M: Machine> LinkSession<M> {
     }
 
     /// [`Self::poll_turn`] as a future. Dropping it loses nothing.
-    pub fn turn(&mut self, clock: &impl Clock) -> impl Future<Output = Turn> {
+    pub fn turn(&mut self, clock: &impl Clock) -> impl Future<Output = Result<ControlFlow<()>, ProviderError>> {
         std::future::poll_fn(move |cx| self.poll_turn(cx, clock))
     }
 
@@ -1351,7 +1361,7 @@ impl<M: Machine> LinkSession<M> {
     /// no next turn: what that step queued is left to [`Self::close`], or
     /// abandoned with the link. A step that fails drops the link. On a
     /// session that ended the machine is not stepped, and the result is `Break`.
-    pub fn command(&mut self, now: Duration, command: M::Command) -> Turn {
+    pub fn command(&mut self, now: Duration, command: M::Command) -> Result<ControlFlow<()>, ProviderError> {
         let turn = self.core().command(At::of(now), command);
         flush_tap_parts(&mut self.tx, self.tap.as_deref_mut());
         observe_turn(self.tap.as_deref_mut(), &turn);
@@ -1398,7 +1408,7 @@ impl<M: Machine> LinkSession<M> {
     }
 
     /// Frames queued on `lane` that the edge has not taken.
-    pub fn pending(&self, lane: LaneOf<M>) -> usize {
+    pub fn pending(&self, lane: P::Lane) -> usize {
         self.tx.lanes.queued(lane)
     }
 
@@ -1440,7 +1450,9 @@ impl<M: Machine> LinkSession<M> {
     /// # use std::time::Duration;
     /// # use rig_core::driver::Opening;
     /// # use rig_core::link::{Ordered, Protocol, Sole};
-    /// # use rig_core::session::{Input, Machine, LinkSession, Turn, Tx};
+    /// # use std::ops::ControlFlow;
+    /// # use rig_core::ProviderError;
+    /// # use rig_core::session::{Input, Machine, LinkSession, Tx};
     /// struct Wire;
     /// impl Protocol for Wire {
     ///     type Dial = ();
@@ -1454,9 +1466,11 @@ impl<M: Machine> LinkSession<M> {
     ///     type Link = Wire;
     ///     type Command = ();
     ///     type Event = ();
-    ///     fn step(&mut self, _now: Duration, _input: Input<(), Wire>, out: &mut Tx<Wire, ()>) -> Turn {
+    ///     fn step(
+    ///         &mut self, _now: Duration, _input: Input<(), Wire>, out: &mut Tx<Wire, ()>,
+    ///     ) -> Result<ControlFlow<()>, ProviderError> {
     ///         let _ = out;
-    ///         Ok(std::ops::ControlFlow::Continue(()))
+    ///         Ok(ControlFlow::Continue(()))
     ///     }
     /// }
     /// let clock = web_time::Instant::now();
@@ -1500,7 +1514,7 @@ impl<M: Machine> LinkSession<M> {
     }
 }
 
-fn observe_turn<P: Protocol, E>(tap: Option<&mut TapCell<P, E>>, turn: &Turn) {
+fn observe_turn<P: Protocol, E>(tap: Option<&mut TapCell<P, E>>, turn: &Result<ControlFlow<()>, ProviderError>) {
     if !matches!(turn, Ok(ControlFlow::Continue(())))
         && let Some(cell) = tap
     {

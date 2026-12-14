@@ -4,7 +4,8 @@
 use futures::StreamExt;
 use rig_core::completion::Usage;
 use rig_core::message::{AssistantContent, Source, SourceLocation, Text};
-use rig_core::streaming::{CompletionStream, Item, StreamEvent};
+use rig_core::operation::Completion;
+use rig_core::streaming::{Item, StreamEvent, Streamed};
 use serde_json::{Map, Value};
 
 /// What a drained stream delivered.
@@ -19,7 +20,7 @@ pub struct Drained {
 
 /// Drain `stream`, check its event grammar, and keep its text blocks and
 /// unmodeled payload types.
-pub async fn drain(mut stream: CompletionStream) -> Drained {
+pub async fn drain(mut stream: Streamed<Completion>) -> Drained {
     let mut items = Vec::new();
     let mut texts = Vec::new();
     let mut unknown_types = Vec::new();

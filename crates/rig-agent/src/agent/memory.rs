@@ -15,15 +15,9 @@
 //! reads only its own log, so one store can hold many conversations, a log
 //! each.
 
-use std::sync::Arc;
-
 use rig_core::conversation::Conversation;
 use rig_core::wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync};
 use rig_memory::{AsyncStore, SessionError, load_async, save_async};
-
-/// An agent's store, behind the one box per load and save its `dyn`
-/// boundary costs.
-pub(crate) type Memory = Arc<dyn Persist>;
 
 /// [`load_async`] and [`save_async`] of one store type, erased.
 pub(crate) trait Persist: WasmCompatSend + WasmCompatSync {

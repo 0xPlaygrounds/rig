@@ -85,9 +85,6 @@ impl Agent for Plain {
     }
 }
 
-/// What the scripted agent was sent, in order.
-type Received = Arc<Mutex<Vec<Value>>>;
-
 /// Runs `prompts` against a scripted ACP duplex responder, returning `(events, received)`.
 async fn run_acp(
     agent: Arc<dyn Agent>,
@@ -129,7 +126,7 @@ async fn run_acp_on(
     mut responder: impl FnMut(&Value) -> Vec<Value> + Send + 'static,
 ) -> (Vec<Event>, Vec<Value>) {
     let (client, server) = tokio::io::duplex(1 << 16);
-    let received = Received::default();
+    let received = Arc::<Mutex<Vec<Value>>>::default();
     let seen = received.clone();
     let task = tokio::spawn(async move {
         let (reader, mut writer) = tokio::io::split(server);

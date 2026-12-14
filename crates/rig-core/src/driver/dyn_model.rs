@@ -54,7 +54,7 @@ where
 ///
 /// A model used by one consumer is passed as is; a model shared by several
 /// is erased once and the handle is cloned. A model a handler table serves
-/// is a `ModelHandle` in the agent runtime instead: its calls are
+/// is a `Handle<CompletionRequest>` in the agent runtime instead: its calls are
 /// dispatched, recorded and observed there.
 ///
 /// ```no_run

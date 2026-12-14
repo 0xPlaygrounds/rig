@@ -797,11 +797,11 @@ provider docs. Every reply key reads `raw`. Sections are `"*"`
 (`SHARED`) and the route `Api` names.
 
 A provider's request options are typed keys, each a `pub const` in its
-`extension` module. `Opt<S, V>` is the value of type `V` at one body path,
-and `MapOpt<S, K, V>` an object whose entries are set one at a time. `S` is
+`extension` module. `OptionKey<Schema<S>, V>` is the value of type `V` at one body path,
+and `MapOptionKey<Schema<S>, K, V>` an object whose entries are set one at a time. `S` is
 a schema marker, such as `OpenAiChat`: a struct with a private field,
 `pub struct OpenAiChat(());`. A key is declared with a value of its schema,
-`Opt::new(OpenAiChat(()), &["logprobs"])`. The private witness prevents
+`OptionKey::new(OpenAiChat(()), &["logprobs"])`. The private witness prevents
 another crate from declaring keys for the `OpenAiChat` schema. It does not reserve
 the destination: another crate can declare its own schema targeting the
 same provider, section and path. A provider takes a schema's keys by
@@ -866,9 +866,9 @@ A provider's reply fields are reply keys, each a `pub const` in the
 `reply` submodule of its `extension` module, so a reply key may share a
 request key's name: `openrouter::extension::PROVIDER` sets routing
 preferences, and `openrouter::extension::reply::PROVIDER` reads the
-upstream that served the reply. `Extra<S, V>` is the value of type `V` at
+upstream that served the reply. `ExtraKey<Schema<S>, V>` is the value of type `V` at
 one path of a reply's `raw` document, declared like a request key with a
-value of its schema, `Extra::new(OpenAiChat(()), &["system_fingerprint"])`,
+value of its schema, `ExtraKey::new(OpenAiChat(()), &["system_fingerprint"])`,
 so no other crate forges a built-in reply key either. A path segment is an
 object key, or a list index where the value is a list. `.on::<P>()` gives a
 `ExtraKey<On<P>, V>`, and a provider that reads another provider's reply

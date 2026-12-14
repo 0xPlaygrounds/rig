@@ -42,10 +42,6 @@ impl Plugin for KeyHintsPlugin {
 #[derive(Resource, Default)]
 pub(crate) struct KeyHints;
 
-/// A key hint, with how much it matters: a row too narrow for every hint
-/// drops those that matter least first.
-pub(crate) type Key = (&'static str, u8);
-
 /// When a [`KeyHint`] shows over an empty input.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HintWhen {
@@ -138,7 +134,7 @@ pub(crate) fn row<'a>(
     defaults: bool,
     busy: bool,
     added: impl IntoIterator<Item = (Entity, &'a KeyHint, Option<&'a HintOrder>)>,
-) -> Vec<Key> {
+) -> Vec<(&'static str, u8)> {
     let mut added: Vec<(Entity, &KeyHint, Option<u64>)> = added
         .into_iter()
         .filter(|(_, hint, _)| !hint.text.trim().is_empty() && hint.when.shows(busy))
@@ -160,7 +156,7 @@ pub(crate) fn row<'a>(
 
 /// The keys of an empty input that has them, for a message: with Enter
 /// steering and Tab and Esc for the turn while one runs.
-pub(crate) fn keys(turn_running: bool) -> &'static [Key] {
+pub(crate) fn keys(turn_running: bool) -> &'static [(&'static str, u8)] {
     match turn_running {
         true => &[
             ("Enter steers", 9),
@@ -186,7 +182,7 @@ pub(crate) fn keys(turn_running: bool) -> &'static [Key] {
 /// `keys` in `width` columns, joined by ` · `: all of them, or else the
 /// most that fit after dropping the least important, in their order and
 /// ending in `…`.
-pub(crate) fn fit_keys(keys: &[Key], width: usize) -> String {
+pub(crate) fn fit_keys(keys: &[(&'static str, u8)], width: usize) -> String {
     let mut kept = keys.to_vec();
     loop {
         let mut items: Vec<&str> = kept.iter().map(|(item, _)| *item).collect();

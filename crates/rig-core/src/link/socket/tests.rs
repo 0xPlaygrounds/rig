@@ -9,7 +9,7 @@ use super::*;
 use crate::http_client::Error;
 use crate::kit::Manual;
 use crate::link::{Ordered, Protocol, Sole};
-use crate::session::{Input, LinkSession, Machine, Turn, Tx};
+use crate::session::{Input, LinkSession, Machine, Tx};
 
 struct Text;
 
@@ -39,7 +39,7 @@ impl Machine for Relay {
         _now: Duration,
         input: Input<Ask, Text>,
         out: &mut Tx<Text, String>,
-    ) -> Turn {
+    ) -> Result<ControlFlow<()>, ProviderError> {
         match input {
             Input::Command(Ask::Say(text)) => out.send(Sole, text.to_owned())?,
             Input::Command(Ask::Close(status)) => out.close(status),
@@ -103,7 +103,7 @@ fn status(code: u16, reason: &str) -> CloseFrame {
 }
 
 /// The session's events after `turns` turns, and how the last turn went.
-fn turns(session: &mut LinkSession<Relay>, turns: usize) -> (Vec<String>, Turn) {
+fn turns(session: &mut LinkSession<Relay>, turns: usize) -> (Vec<String>, Result<ControlFlow<()>, ProviderError>) {
     let clock = Manual::default();
     let mut last = Ok(ControlFlow::Continue(()));
     for _ in 0..turns {

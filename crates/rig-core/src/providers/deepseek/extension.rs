@@ -36,25 +36,25 @@ impl OptionSchema for DeepSeekReply {
 /// DeepSeek's reply keys.
 pub mod reply {
     use super::DeepSeekReply;
-    use crate::completion::Extra;
+    use crate::completion::{ExtraKey, Schema};
 
     /// `usage.prompt_cache_hit_tokens`: prompt tokens read from the context
     /// cache.
-    pub const PROMPT_CACHE_HIT_TOKENS: Extra<DeepSeekReply, u64> =
-        Extra::new(DeepSeekReply(()), &["usage", "prompt_cache_hit_tokens"]);
+    pub const PROMPT_CACHE_HIT_TOKENS: ExtraKey<Schema<DeepSeekReply>, u64> =
+        ExtraKey::new(DeepSeekReply(()), &["usage", "prompt_cache_hit_tokens"]);
     /// `usage.prompt_cache_miss_tokens`: prompt tokens not in the context
     /// cache.
-    pub const PROMPT_CACHE_MISS_TOKENS: Extra<DeepSeekReply, u64> =
-        Extra::new(DeepSeekReply(()), &["usage", "prompt_cache_miss_tokens"]);
+    pub const PROMPT_CACHE_MISS_TOKENS: ExtraKey<Schema<DeepSeekReply>, u64> =
+        ExtraKey::new(DeepSeekReply(()), &["usage", "prompt_cache_miss_tokens"]);
     /// `usage.completion_tokens_details.reasoning_tokens`: completion
     /// tokens spent reasoning.
-    pub const REASONING_TOKENS: Extra<DeepSeekReply, u64> = Extra::new(
+    pub const REASONING_TOKENS: ExtraKey<Schema<DeepSeekReply>, u64> = ExtraKey::new(
         DeepSeekReply(()),
         &["usage", "completion_tokens_details", "reasoning_tokens"],
     );
     /// `system_fingerprint`: the backend configuration's fingerprint.
-    pub const SYSTEM_FINGERPRINT: Extra<DeepSeekReply, String> =
-        Extra::new(DeepSeekReply(()), &["system_fingerprint"]);
+    pub const SYSTEM_FINGERPRINT: ExtraKey<Schema<DeepSeekReply>, String> =
+        ExtraKey::new(DeepSeekReply(()), &["system_fingerprint"]);
 }
 
 #[cfg(test)]

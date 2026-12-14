@@ -177,9 +177,6 @@ impl Resolved {
     }
 }
 
-/// A position in reading order, by logical line start row and byte offset.
-type Point = (usize, usize);
-
 fn hull<T: Ord>(anchor: Range<T>, head: Range<T>) -> Range<T> {
     anchor.start.min(head.start)..anchor.end.max(head.end)
 }
@@ -423,7 +420,11 @@ impl Transcript<'_> {
         join_rows(rows, source.map(|(row, joint)| (row.to_string(), joint)))
     }
 
-    fn unit(&self, (row, local): (usize, Range<usize>), unit: SelectUnit) -> Option<Range<Point>> {
+    fn unit(
+        &self,
+        (row, local): (usize, Range<usize>),
+        unit: SelectUnit,
+    ) -> Option<Range<(usize, usize)>> {
         let state = self.pane;
         if unit == SelectUnit::Block {
             let block = state.transcript.block_rows(&state.parts, row)?;
@@ -438,7 +439,7 @@ impl Transcript<'_> {
         Some((line.rows.start, bytes.start)..(line.rows.start, bytes.end))
     }
 
-    fn collect(&self, span: Range<Point>, out: &mut Resolved) {
+    fn collect(&self, span: Range<(usize, usize)>, out: &mut Resolved) {
         let state = self.pane;
         let end_row = if span.end.1 == 0 {
             span.end.0

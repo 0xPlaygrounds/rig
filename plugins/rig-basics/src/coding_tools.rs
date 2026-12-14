@@ -243,36 +243,12 @@ fn attach(
     }
 }
 
-/// The holds on messages while their files are read, with what was read.
-type ReadHolds<'w, 's> = Query<
-    'w,
-    's,
-    (
-        Entity,
-        &'static Reading,
-        &'static HoldOf,
-        Option<&'static mut ReadFiles>,
-        Option<&'static Order>,
-    ),
->;
-
-/// The messages held, as [`release`] and [`stop_reading`] edit them.
-type HeldMessages<'w, 's> = Query<
-    'w,
-    's,
-    (
-        &'static Effect,
-        &'static mut Incoming,
-        &'static mut Decision,
-    ),
->;
-
 /// Attaches the files read off the main thread, as [`release`] does, each
 /// time a read ends.
 fn release_read(
     _: On<Insert<ReadFiles>>,
-    mut holds: ReadHolds,
-    mut messages: HeldMessages,
+    mut holds: Query<(Entity, &Reading, &HoldOf, Option<&mut ReadFiles>, Option<&Order>)>,
+    mut messages: Query<(&Effect, &mut Incoming, &mut Decision)>,
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
 ) {
@@ -284,8 +260,8 @@ fn release_read(
 /// releases it, in the order the messages to an agent were sent: one waits
 /// until those before it are read. The holds in `gone` are being removed.
 fn release(
-    holds: &mut ReadHolds,
-    messages: &mut HeldMessages,
+    holds: &mut Query<(Entity, &Reading, &HoldOf, Option<&mut ReadFiles>, Option<&Order>)>,
+    messages: &mut Query<(&Effect, &mut Incoming, &mut Decision)>,
     gone: &[Entity],
     notices: &mut MessageWriter<Notice>,
     commands: &mut Commands,
@@ -333,8 +309,8 @@ fn release(
 /// it, such as a stop or the kernel dropping its message ([`release`]).
 fn release_removed(
     removed: On<Remove<Reading>>,
-    mut holds: ReadHolds,
-    mut messages: HeldMessages,
+    mut holds: Query<(Entity, &Reading, &HoldOf, Option<&mut ReadFiles>, Option<&Order>)>,
+    mut messages: Query<(&Effect, &mut Incoming, &mut Decision)>,
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
 ) {
@@ -355,7 +331,7 @@ fn release_removed(
 fn stop_reading(
     stop: On<StopReached>,
     holds: Query<(Entity, &Reading, &HoldOf)>,
-    mut messages: HeldMessages,
+    mut messages: Query<(&Effect, &mut Incoming, &mut Decision)>,
     mut recalled: MessageWriter<Recalled>,
     mut commands: Commands,
 ) {

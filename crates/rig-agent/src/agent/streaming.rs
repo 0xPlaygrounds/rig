@@ -30,9 +30,6 @@ use tracing_futures::Instrument;
 use crate::completion::PromptError;
 use crate::run::response::{CompletionCall, PromptResponse};
 
-/// The stream a streamed run yields: its items, then its ending.
-pub type StreamingResult = WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>;
-
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "type", rename_all = "camelCase")]
 /// One item of a streamed run: a provider stream event, a committed tool
@@ -222,8 +219,12 @@ impl AgentRunner {
     /// not under whichever span first polls it.
     ///
     /// ```rust,no_run
-    /// # use rig_agent::{Agent, agent::StreamingResult};
-    /// fn start(agent: &Agent, prompt: &str) -> StreamingResult {
+    /// # use rig_agent::{Agent, agent::MultiTurnStreamItem, completion::PromptError};
+    /// # use rig_core::wasm_compat::WasmBoxedStream;
+    /// fn start(
+    ///     agent: &Agent,
+    ///     prompt: &str,
+    /// ) -> WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>> {
     ///     // Nothing runs until whoever holds this polls it.
     ///     agent.prompt(prompt).stream()
     /// }
@@ -234,7 +235,7 @@ impl AgentRunner {
     /// `drive_agent`, so the two behave identically apart from the streamed
     /// delta events.
     #[must_use = "a stream does nothing until polled"]
-    pub fn stream(self) -> StreamingResult {
+    pub fn stream(self) -> WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>> {
         // The span the stream is built under is the one it runs under, not
         // whichever span first polls it: a host may build the stream in a
         // request span and hand it to a task of its own.
@@ -242,7 +243,10 @@ impl AgentRunner {
     }
 
     /// Build a lazy stream under an explicitly captured ambient span.
-    fn stream_under(self, ambient: tracing::Span) -> StreamingResult {
+    fn stream_under(
+        self,
+        ambient: tracing::Span,
+    ) -> WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>> {
         let run_under = ambient.clone();
         let driver = future::lazy(move |_| {
             // Keep the large driver off the lazy adapter's stack.
@@ -413,7 +417,7 @@ pub enum StreamToStdoutError {
 /// stdout write failure, or [`StreamToStdoutError::Incomplete`] when the
 /// stream ends without a final response.
 pub async fn stream_to_stdout(
-    stream: &mut StreamingResult,
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
 ) -> Result<PromptResponse, StreamToStdoutError> {
     stream_to(&mut std::io::stdout(), stream).await
 }
@@ -421,7 +425,7 @@ pub async fn stream_to_stdout(
 /// [`stream_to_stdout`], written to `out` instead of stdout.
 pub(crate) async fn stream_to(
     out: &mut impl Write,
-    stream: &mut StreamingResult,
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
 ) -> Result<PromptResponse, StreamToStdoutError> {
     write!(out, "Response: ")?;
     while let Some(content) = stream.next().await {

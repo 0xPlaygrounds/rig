@@ -263,7 +263,7 @@ fn enter(app: &mut App, text: &str) {
     let text = text.to_owned();
     let sent = app.world_mut().run_system_once(
         move |mut view: ResMut<TuiView>,
-              mut input: crate::MainInput,
+              mut input: Single<&mut crate::Editor, With<crate::MainEditor>>,
               shown: Res<ShownAgent>,
               mut commands: Commands| {
             input.set(text.clone());
@@ -831,7 +831,9 @@ fn a_key_acts_on_the_list_for_what_the_keys_before_it_typed() {
     use crate::{InputContext, InputSystems, PromptHistory, TuiKeys};
 
     let (mut app, _) = view_app();
-    let see = |input: crate::MainInput, state: Res<InputContext>, mut seen: ResMut<SeenLists>| {
+    let see = |input: Single<&mut Editor, With<crate::MainEditor>>,
+               state: Res<InputContext>,
+               mut seen: ResMut<SeenLists>| {
         let query = state.completion().map(|open| open.query.clone());
         seen.0.push((input.text().to_owned(), query));
     };

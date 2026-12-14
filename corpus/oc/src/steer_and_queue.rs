@@ -25,8 +25,8 @@ use rig_tui::ratatui::style::{Modifier, Style, Stylize};
 use rig_tui::ratatui::text::{Line, Span};
 use rig_tui::ratatui::widgets::Paragraph;
 use rig_tui::{
-    InputAction, InputContext, InputSystems, KeyInput, MainInput, PanelCanvas, PendingInput,
-    Placement, RequestRedraw, TuiKeys, TuiPanel, TuiPlugin, TuiSystems,
+    Editor, InputAction, InputContext, InputSystems, KeyInput, MainEditor, PanelCanvas,
+    PendingInput, Placement, RequestRedraw, TuiKeys, TuiPanel, TuiPlugin, TuiSystems,
 };
 
 /// Who decides the messages the plugin takes over.
@@ -401,7 +401,7 @@ fn spawn_strip(mut commands: Commands) {
 /// The strip's keys, Alt+Enter, and editing a message in the input.
 fn strip_keys(
     mut events: ResMut<PendingInput>,
-    mut input: MainInput,
+    mut input: Single<&mut Editor, With<MainEditor>>,
     state: Res<InputContext>,
     mut strip: ResMut<Strip>,
     (shown, turns): (Res<ShownAgent>, Query<Has<ActiveTurn>>),

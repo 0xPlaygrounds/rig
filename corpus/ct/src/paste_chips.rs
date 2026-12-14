@@ -25,7 +25,7 @@ use rig_harness::rig_tools::workspace::Local as LocalWorkspace;
 use rig_tui::crossterm::event::{Event, KeyEventKind};
 use rig_tui::{
     AppKeyBindingsExt, Editor, InputAction, InputContext, InputSystems, KeyBinding, KeyInput,
-    KeyPress, KeyPressed, KeyScope, MainInput, PendingInput, TuiKeys, TuiPlugin,
+    KeyPress, KeyPressed, KeyScope, MainEditor, PendingInput, TuiKeys, TuiPlugin,
 };
 use serde::{Deserialize, Serialize};
 
@@ -399,7 +399,7 @@ struct Chipping<'w, 's> {
 fn chip_keys(
     mut events: ResMut<PendingInput>,
     state: Res<InputContext>,
-    mut input: MainInput,
+    mut input: Single<&mut Editor, With<MainEditor>>,
     bindings: Query<(&KeyBinding, Option<&InputAction>)>,
     mut chipping: Chipping,
     mut warned: Local<Option<String>>,
@@ -549,7 +549,7 @@ fn read_clipboard(chipping: &Chipping) -> bool {
 fn receive_images(
     clipboard: Res<ClipboardImages>,
     mut chips: ResMut<PasteChips>,
-    mut input: MainInput,
+    mut input: Single<&mut Editor, With<MainEditor>>,
     shown: Res<ShownAgent>,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -573,7 +573,11 @@ fn receive_images(
 /// Alt+E: opens the chip at the cursor in place, its contents between a
 /// first and a last line, or closes the opened chip the cursor is in,
 /// keeping its edits.
-fn open_or_close(_: On<KeyPressed>, mut input: MainInput, mut chips: ResMut<PasteChips>) {
+fn open_or_close(
+    _: On<KeyPressed>,
+    mut input: Single<&mut Editor, With<MainEditor>>,
+    mut chips: ResMut<PasteChips>,
+) {
     let (text, at) = (input.text().to_owned(), input.cursor());
     if let Some((range, inside, id)) = chips.opened_around(&text, at) {
         let contents = text.get(inside).unwrap_or_default().to_owned();
@@ -609,7 +613,7 @@ fn open_or_close(_: On<KeyPressed>, mut input: MainInput, mut chips: ResMut<Past
 fn merge_answered(
     asks: Query<(&Outcome, &MergeAsk), Added<Outcome>>,
     mut chips: ResMut<PasteChips>,
-    mut input: MainInput,
+    mut input: Single<&mut Editor, With<MainEditor>>,
 ) {
     for (outcome, merge) in &asks {
         if !Answer::of(outcome).is_some_and(|answer| answer.is("merge")) {

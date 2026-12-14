@@ -9,6 +9,7 @@
 //! all. Goldens are re-recorded by their producer, never edited by hand.
 
 use rig_agent::agent::{HookAction, ModelRef, RequestPatch, RetryRequest};
+use rig_agent::handlers::Handle;
 use rig_core::effect::EffectFamily;
 
 use rig_core::message::Message;
@@ -1509,7 +1510,7 @@ impl Lookup {
     async fn nest(&self, handlers: rig_agent::handlers::Handlers, args: LookupArgs) -> String {
         match self.nesting.child {
             NestedChild::Completion => {
-                let model: rig_agent::handlers::ModelHandle =
+                let model: Handle<rig_core::completion::CompletionRequest> =
                     handlers.handle(&self.model_key).expect("the model");
                 let mut request = rig_core::completion::CompletionRequest::new(args.q.as_str())
                     .preamble(NESTED_PREAMBLE);
@@ -1541,7 +1542,7 @@ impl Lookup {
                 format!("noted:{}", ack.at)
             }
             NestedChild::Same => {
-                let handle: rig_agent::handlers::ToolHandle = handlers
+                let handle: Handle<rig_core::effect::ToolCallRequest> = handlers
                     .handle(&rig_core::effect::HandlerKey::from(NESTING_TOOL_KEY))
                     .expect("the tool's own key");
                 let call = handle.call(

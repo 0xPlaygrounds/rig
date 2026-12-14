@@ -1186,7 +1186,7 @@ fn late_citations_land_on_the_closed_text() {
 
     // The consumer took the block before the provider cited it.
     let mut turn = ReplyFold::relayed("test");
-    let (mut items, mut notes) = (super::Items::new(), Vec::new());
+    let (mut items, mut notes) = (std::collections::VecDeque::new(), Vec::new());
     turn.open_item(&mut items, 0, Block::Text, Value::Null)
         .expect("opens");
     turn.push_item(&mut items, &mut notes, 0, "Dock Seven")

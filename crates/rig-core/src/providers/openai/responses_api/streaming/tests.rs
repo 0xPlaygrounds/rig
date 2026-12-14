@@ -194,7 +194,7 @@ async fn streaming_non_http_transport_error_stays_a_transport_error() {
 
 /// The OpenAI Responses stream one scripted transport yields: the live
 /// loop, over a socket that answers from a script.
-async fn responses_stream<H>(http: H) -> crate::streaming::CompletionStream
+async fn responses_stream<H>(http: H) -> crate::streaming::Streamed<Completion>
 where
     H: crate::driver::Transport<crate::providers::openai::responses_api::wire::Responses>,
 {
@@ -204,7 +204,9 @@ where
 }
 
 /// The same, for a body scripted as JSON events.
-async fn responses_stream_of(events: &[serde_json::Value]) -> crate::streaming::CompletionStream {
+async fn responses_stream_of(
+    events: &[serde_json::Value],
+) -> crate::streaming::Streamed<Completion> {
     responses_stream(MockStreamingClient {
         sse_bytes: sse_bytes_from_json_events(events),
     })
@@ -256,7 +258,7 @@ async fn first_error_from_event(event: serde_json::Value) -> ErrorReport {
 /// terminal error: the call's part comes first, then the error, then
 /// nothing.
 async fn flushed_tool_call_then_error(
-    stream: &mut crate::streaming::CompletionStream,
+    stream: &mut crate::streaming::Streamed<Completion>,
 ) -> (crate::message::ToolCall, ErrorReport) {
     let mut tool_call = None;
     let err = loop {

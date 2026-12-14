@@ -239,11 +239,9 @@ fn canonical_usage() -> Usage {
 /// cassette-tested per provider).
 #[tokio::test]
 async fn completion_response_hook_and_calls_carry_identity_metadata() {
-    type IdentityTriple = (Option<String>, Option<String>);
-
     #[derive(Clone, Default)]
     struct IdentityHook {
-        seen: Arc<Mutex<Vec<IdentityTriple>>>,
+        seen: Arc<Mutex<Vec<(Option<String>, Option<String>)>>>,
     }
 
     impl AgentHook for IdentityHook {
@@ -3270,7 +3268,8 @@ impl AgentHook for CompletionDispatchPatch {
 /// the definitions or rewrites an ordinary tool goes through.
 #[tokio::test]
 async fn a_completion_dispatch_patch_cannot_change_the_tool_policy() {
-    type Patch = fn(&mut rig_core::completion::CompletionRequest);
+    use rig_core::completion::CompletionRequest;
+
     const OUTPUT_TOOL: &str = "final_result";
     let specific = ToolChoice::Specific {
         function_names: [
@@ -3281,7 +3280,7 @@ async fn a_completion_dispatch_patch_cannot_change_the_tool_policy() {
         .map(|name| rig_core::message::ToolName::new(name).expect("tool name"))
         .to_vec(),
     };
-    let cases: [(Option<ToolChoice>, Patch, bool); 9] = [
+    let cases: [(Option<ToolChoice>, fn(&mut CompletionRequest), bool); 9] = [
         (
             None,
             |request| request.tool_choice = Some(ToolChoice::None),

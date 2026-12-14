@@ -8,7 +8,7 @@ use super::*;
 use crate::handlers::Beside;
 use crate::run::response::CompletionCall;
 use crate::tool::ToolContext;
-use rig_core::{completion::CompletionRequest, streaming::CompletionStream};
+use rig_core::{completion::CompletionRequest, operation::Completion, streaming::Streamed};
 use rig_core::{completion::CompletionResponse, effect::EffectId, message::CallId};
 
 /// One dispatched effect: its id and the effect after any hook's patch.
@@ -83,7 +83,7 @@ impl DispatchScope {
 
 pub(super) enum CompletionReply {
     Unary(Result<Answered, ErrorReport>),
-    Streaming(CompletionStream),
+    Streaming(Streamed<Completion>),
 }
 
 /// A sent completion. Settlement takes the dispatch for its outcome hook.
@@ -132,7 +132,7 @@ impl CompletionScope {
         let reply = if streams {
             chat_span.in_scope(|| {
                 let events = handlers.serve_stream(id, key, kind, None);
-                let stream = CompletionStream::relay(model.label().to_string(), events);
+                let stream = Streamed::<Completion>::relay(model.label().to_string(), events);
                 CompletionReply::Streaming(stream)
             })
         } else {
@@ -206,7 +206,7 @@ impl CompletionScope {
     /// the choice hooks see. Move the raw payload if no hook needs it.
     pub(super) async fn finish_stream(
         &mut self,
-        stream: CompletionStream,
+        stream: Streamed<Completion>,
         run: &mut AgentRun,
         span: &tracing::Span,
         observe_outcome: bool,
