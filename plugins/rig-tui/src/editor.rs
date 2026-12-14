@@ -32,8 +32,9 @@ const MOST_LINES: usize = 10;
 /// panel with the [`KeyFocus`](crate::KeyFocus); Enter sends the main
 /// one's text to the shown agent. A plugin reads and edits a draft as the
 /// keys do (a template, a dictated message, the text an editor wrote), the
-/// main one through `Single<&mut Editor, With<MainEditor>>`; `is_changed` on it says the draft was
-/// edited. Up and Down move between lines; Up on the first line goes to
+/// main one through `Single<&mut Editor, With<MainEditor>>`. A system
+/// requiring that editor is skipped when it is absent. `is_changed` says
+/// the draft was edited. Up and Down move between lines; Up on the first line goes to
 /// its start, and from there to the [`PromptHistory`](crate::PromptHistory),
 /// keeping the draft, which Down past the newest prompt brings back; Ctrl+P
 /// goes there from anywhere on the first line. While a prompt of it is

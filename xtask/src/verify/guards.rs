@@ -116,11 +116,18 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
         }
     }
     findings.extend(super::extras::check(root)?);
-    let files = super::execute::git_paths(root, &["ls-files", "-z", "*.rs"])
-        .map_err(|error| error.to_string())?;
+    let files = super::execute::git_paths(
+        root,
+        &["ls-files", "--cached", "--others", "--exclude-standard", "-z", "*.rs"],
+    )
+    .map_err(|error| error.to_string())?;
     for file in files {
         let path = root.join(&file);
-        let source = std::fs::read_to_string(path).map_err(|error| format!("{file}: {error}"))?;
+        let source = match std::fs::read_to_string(path) {
+            Ok(source) => source,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("{file}: {error}")),
+        };
         let aliases = standalone_types(&file, &source)
             .map_err(|error| format!("{file}:{}: {error}", error.span().start().line))?;
         findings.extend(aliases);
