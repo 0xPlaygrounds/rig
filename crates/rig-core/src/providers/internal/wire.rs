@@ -283,6 +283,12 @@ where
     }
 }
 
+/// Decode a known envelope from its original bytes so typed fields retain
+/// serde's duplicate-key checks. A decoding error is fatal to the reader.
+pub(crate) fn decode_known<T: serde::de::DeserializeOwned>(data: &[u8]) -> serde_json::Result<T> {
+    serde_json::from_slice(data)
+}
+
 /// Classify one line of an undiscriminated JSON wire.
 ///
 /// The wire has no discriminator at all: a line either decodes as the
@@ -292,7 +298,7 @@ pub fn classify_untyped_line<T>(line: &[u8]) -> WireEvent<T>
 where
     T: serde::de::DeserializeOwned,
 {
-    match serde_json::from_slice::<T>(line) {
+    match decode_known(line) {
         Ok(event) => WireEvent::Known(event),
         Err(error) => WireEvent::Corrupt(error),
     }

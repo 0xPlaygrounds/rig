@@ -188,7 +188,10 @@ fn dynamic_questions_validate_the_effective_name_and_both_criteria() -> anyhow::
         let question = Question::Predicate {
             name: Some(String::new()),
             instructions: json!("Ready?"),
-            criteria: Some(BTreeMap::from([("true".into(), json!("yes")), (key.into(), no)])),
+            criteria: Some(BTreeMap::from([
+                ("true".into(), json!("yes")),
+                (key.into(), no),
+            ])),
         };
         let query = DynamicQuery::new(BTreeMap::from([(id.into(), question)]));
         ensure!(query.is_ok() == valid);
@@ -260,13 +263,25 @@ fn live_uses_the_http_contract_only_for_the_matching_delegation() -> anyhow::Res
         bench.read([json!({"type":"session.started", "session":{"id":"s", "model":"gpt-live-1"}})]);
         for (i, (answers, valid)) in [
             (json!([flag, predicate(0.0)]), true),
-            (json!([flag, {"name":"p", "refusal":"no", "trace":false}]), true),
+            (
+                json!([flag, {"name":"p", "refusal":"no", "trace":false}]),
+                true,
+            ),
             (json!([flag, predicate(-0.1)]), false),
             (json!([flag, predicate(1.2)]), false),
             (json!([flag]), false),
-            (json!([flag, {"name":"c", "type":"predicate", "probability":0.5}]), false),
-            (json!([flag, {"name":"p", "type":"choice", "choice":true}]), false),
-            (json!([predicate(1.0), {"name":"c", "type":"choice", "choice":"unknown"}]), false),
+            (
+                json!([flag, {"name":"c", "type":"predicate", "probability":0.5}]),
+                false,
+            ),
+            (
+                json!([flag, {"name":"p", "type":"choice", "choice":true}]),
+                false,
+            ),
+            (
+                json!([predicate(1.0), {"name":"c", "type":"choice", "choice":"unknown"}]),
+                false,
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -286,8 +301,11 @@ fn live_uses_the_http_contract_only_for_the_matching_delegation() -> anyhow::Res
                 let events = bench.told();
                 let [
                     Native(Decided { decision, .. }),
-                    Native(DecisionFailed { delegation: None, .. }),
-                ] = events.as_slice() else {
+                    Native(DecisionFailed {
+                        delegation: None, ..
+                    }),
+                ] = events.as_slice()
+                else {
                     anyhow::bail!("triggers must check bounds without applying pending questions");
                 };
                 ensure!(matches!(decision.answers.as_slice(),
@@ -317,7 +335,15 @@ fn live_uses_the_http_contract_only_for_the_matching_delegation() -> anyhow::Res
                         choice, distribution: Some(dist), ..
                     }) if choice == &expected && dist.contains_key(&expected)));
                 }
-                (Err(_), [Native(DecisionFailed { delegation: Some(d), .. })]) if d == &id => {}
+                (
+                    Err(_),
+                    [
+                        Native(DecisionFailed {
+                            delegation: Some(d),
+                            ..
+                        }),
+                    ],
+                ) if d == &id => {}
                 _ => anyhow::bail!("HTTP and Live disagreed on case {i}"),
             }
         }

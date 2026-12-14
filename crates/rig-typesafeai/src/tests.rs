@@ -287,14 +287,22 @@ async fn raw_answers_preserve_members_that_evaluation_must_reject() -> anyhow::R
         let raw: types::Response = serde_json::from_str(&body)?;
         ensure!(raw.answers.get() == answers);
         ensure!(serde_json::to_string(&raw)?.contains(&answers));
-        ensure!(evaluate_reply(&server, path, &query, &answers).await.is_err_and(scrubbed));
+        ensure!(
+            evaluate_reply(&server, path, &query, &answers)
+                .await
+                .is_err_and(scrubbed)
+        );
     }
     for (path, answers) in [
         ("/empty", r#"{"":{"type":"noul","noul":0.5}}"#),
         ("/bounds", r#"{"PRIVATE":{"type":"noul","noul":1.01}}"#),
         ("/unknown", r#"{"PRIVATE":{"type":"PRIVATE"}}"#),
     ] {
-        ensure!(evaluate_reply(&server, path, &query, answers).await.is_err_and(scrubbed));
+        ensure!(
+            evaluate_reply(&server, path, &query, answers)
+                .await
+                .is_err_and(scrubbed)
+        );
     }
     Ok(())
 }
@@ -393,7 +401,9 @@ async fn jev_restores_distribution_score_and_mixed_boolean_invariants() -> anyho
         ))
         .await?;
     mixed.assert_async().await;
-    let usage = mixed_resp.usage.ok_or_else(|| anyhow::anyhow!("missing usage"))?;
+    let usage = mixed_resp
+        .usage
+        .ok_or_else(|| anyhow::anyhow!("missing usage"))?;
     ensure!(usage.input_tokens == Some(7) && usage.output_tokens.is_none());
     ensure!(usage.cost.map(|cost| cost.total) == Some(0.125));
     ensure!(mixed_resp.extra == BTreeMap::from([("metadata".into(), json!({"fraction": 0.125}))]));

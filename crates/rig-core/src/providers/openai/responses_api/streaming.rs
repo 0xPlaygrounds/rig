@@ -156,6 +156,19 @@ pub fn classify_responses_payload(data: &str) -> WireEvent<ResponsesEvent> {
     .map(|frame| response_event(frame, || data.to_owned()))
 }
 
+/// Socket frames always carry a tag and also recognize `response.done`.
+pub(super) fn classify_socket_payload(data: &str) -> WireEvent<ResponsesEvent> {
+    wire::classify_tagged_or_markers_value(
+        data,
+        "type",
+        |kind| kind == "response.done" || is_known_responses_event_type(kind),
+        &[],
+        true,
+        8,
+    )
+    .map(|frame| response_event(frame, || data.to_owned()))
+}
+
 fn response_event(frame: Value, raw: impl FnOnce() -> String) -> ResponsesEvent {
     match frame.str("type") {
         Some("error") => ResponsesEvent::Failure(raw()),
@@ -347,9 +360,9 @@ pub(crate) fn usage_of(usage: &Value) -> Usage {
         cached_input_tokens: count("/input_tokens_details/cached_tokens"),
         cache_creation_input_tokens: count("/input_tokens_details/cache_write_tokens"),
         reasoning_tokens: count("/output_tokens_details/reasoning_tokens"),
+        cost: reported::usage_cost(usage),
         ..Usage::default()
     }
-    .cost(reported::cost(Some(usage), &serde_json::Map::new()))
 }
 
 /// The citations a message item's `output_text` parts state, in part order.

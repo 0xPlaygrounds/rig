@@ -180,6 +180,10 @@ fn only_tagged_objects_are_socket_events_and_typed_fields_must_be_unique() {
         "[]",
         r#"{"id":"not_an_event"}"#,
         r#"{"error":{"message":"missing type"}}"#,
+        r#"{"type":null,"id":"not_an_event"}"#,
+        r#"{"type":42,"response":{}}"#,
+        r#"{"type":"response.done"}"#,
+        r#"{"type":"error","error":{},"error":{}}"#,
         r#"{"type":"response.created","type":"response.completed"}"#,
         r#"{"type":"response.done","response":{},"response":{}}"#,
         r#"{"type":"error","error":{"code":"a","code":"b"}}"#,
@@ -652,7 +656,10 @@ fn incomplete_terminals_preserve_the_public_body_and_record_the_effective_status
         read(&mut session, &link, &Manual::default(), [event.clone()]);
         let told = session.event().expect("public terminal");
         match told.event {
-            ResponsesWebSocketEvent::Response { kind: tag, response } => {
+            ResponsesWebSocketEvent::Response {
+                kind: tag,
+                response,
+            } => {
                 assert_eq!(tag, kind);
                 assert_eq!(response, body);
                 body["beside"] = event["beside"].clone();
@@ -664,7 +671,11 @@ fn incomplete_terminals_preserve_the_public_body_and_record_the_effective_status
             _ => panic!("expected a terminal response"),
         }
         assert_eq!(session.machine().previous_response_id(), Some("resp_123"));
-        let reply = told.reply.expect("reply").response().expect("partial reply");
+        let reply = told
+            .reply
+            .expect("reply")
+            .response()
+            .expect("partial reply");
         body["status"] = json!("incomplete");
         assert_eq!(reply.raw, body);
         let total = body["usage"]["total_tokens"].as_u64();
@@ -721,7 +732,8 @@ fn unknowns_pass_through_and_bodyless_done_fails_only_the_reply() {
         assert!(ask(&mut session, Duration::ZERO, "ping").is_ok());
         let events = [unknown.clone(), done];
         read(&mut session, &link, &Manual::default(), events);
-        let ResponsesWebSocketEvent::Unknown(value) = session.event().expect("unknown").event else {
+        let ResponsesWebSocketEvent::Unknown(value) = session.event().expect("unknown").event
+        else {
             panic!("unmodeled frame")
         };
         assert_eq!(value.value(), &unknown);
@@ -729,7 +741,11 @@ fn unknowns_pass_through_and_bodyless_done_fails_only_the_reply() {
         let told = session.event().expect("terminal");
         assert!(matches!(told.event, ResponsesWebSocketEvent::Done(_)));
         let error = told.reply.expect("reply").response().expect_err("no body");
-        assert!(error.to_string().contains("before a terminal response body"));
+        assert!(
+            error
+                .to_string()
+                .contains("before a terminal response body")
+        );
         assert_eq!(error.provider_response_body(), None);
         assert!(ask(&mut session, Duration::ZERO, "again").is_ok());
     }
@@ -1286,7 +1302,9 @@ fn a_later_provider_error_cannot_replace_the_decoder_failure_or_its_request_id()
     assert!(!reply.feed(Ok(frame)));
     let last = json!({"type": "error", "error": {"code": "last"}});
     let (event, frame) = parse_server_event(&last.to_string()).expect("terminal");
-    let reply = machine.advance(Duration::ZERO, &event, frame).expect("reply");
+    let reply = machine
+        .advance(Duration::ZERO, &event, frame)
+        .expect("reply");
     let error = reply.response().expect_err("decoder failed");
     assert_eq!(error.provider_response_json().expect("JSON"), Some(first));
     assert_eq!(error.provider_request_id(), Some("req_handshake"));

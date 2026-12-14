@@ -588,8 +588,11 @@ impl DecisionResponse {
 impl Answer {
     fn normalize_booleans(&mut self, choices: &[ChoiceOption]) -> Result<(), ProviderError> {
         let Self::Choice {
-            choice, distribution, ..
-        } = self else {
+            choice,
+            distribution,
+            ..
+        } = self
+        else {
             return Ok(());
         };
         // Object keys lose type information. An explicitly declared string always wins.
@@ -622,7 +625,9 @@ impl Answer {
             value: Option<f64>,
             distribution: Option<&BTreeMap<K, f64>>,
         ) -> Result<(), ProviderError> {
-            let mut values = value.iter().chain(distribution.into_iter().flat_map(BTreeMap::values));
+            let mut values = value
+                .iter()
+                .chain(distribution.into_iter().flat_map(BTreeMap::values));
             if !values.all(|p| (0.0..=1.0).contains(p)) {
                 return Err(ProviderError::Response(
                     "probability must be finite and within 0..=1".into(),
@@ -632,16 +637,22 @@ impl Answer {
         }
         match self {
             Self::Predicate {
-                probability, distribution, ..
+                probability,
+                distribution,
+                ..
             } => probabilities(Some(*probability), distribution.as_ref()),
             Self::Choice {
-                confidence, distribution, ..
+                confidence,
+                distribution,
+                ..
             } => probabilities(*confidence, distribution.as_ref()),
             Self::Score { score, .. } if !score.is_finite() => {
                 Err(ProviderError::Response("score must be finite".into()))
             }
             Self::Score {
-                confidence, distribution, ..
+                confidence,
+                distribution,
+                ..
             } => probabilities(*confidence, distribution.as_ref()),
             Self::Refusal { .. } => Ok(()),
         }
@@ -662,7 +673,10 @@ pub(crate) fn validate_questions(
     check: fn(&Question) -> Result<(), ProviderError>,
 ) -> Result<(), (&str, ProviderError)> {
     if questions.is_empty() {
-        return Err(("0", ProviderError::request("at least one question is required")));
+        return Err((
+            "0",
+            ProviderError::request("at least one question is required"),
+        ));
     }
     let mut names = BTreeSet::new();
     for question in questions {
@@ -671,7 +685,10 @@ pub(crate) fn validate_questions(
         if let Some(id) = name
             && !names.insert(id)
         {
-            return Err((id, ProviderError::request("question IDs must be nonempty and unique")));
+            return Err((
+                id,
+                ProviderError::request("question IDs must be nonempty and unique"),
+            ));
         }
     }
     Ok(())
@@ -763,20 +780,38 @@ pub fn validate_answer(question: &Question, answer: &Answer) -> Result<(), Provi
     answer.validate_bounds()?;
     match (question, answer) {
         (_, Answer::Refusal { .. }) | (Question::Predicate { .. }, Answer::Predicate { .. }) => {}
-        (Question::Choice { choices, .. }, Answer::Choice { choice, distribution, .. }) => {
+        (
+            Question::Choice { choices, .. },
+            Answer::Choice {
+                choice,
+                distribution,
+                ..
+            },
+        ) => {
             let known = |key: &ChoiceValue| choices.iter().any(|opt| &opt.value == key);
             if !known(choice) {
                 return Err(ProviderError::Response(
                     "choice answer is not among the requested alternatives".into(),
                 ));
             }
-            if distribution.as_ref().is_some_and(|dist| !dist.keys().all(known)) {
+            if distribution
+                .as_ref()
+                .is_some_and(|dist| !dist.keys().all(known))
+            {
                 return Err(ProviderError::Response(
                     "choice distribution contains an unknown alternative".into(),
                 ));
             }
         }
-        (Question::Score { levels, .. }, Answer::Score { score, distribution, legend, .. }) => {
+        (
+            Question::Score { levels, .. },
+            Answer::Score {
+                score,
+                distribution,
+                legend,
+                ..
+            },
+        ) => {
             let values = levels.iter().map(|level| level.value);
             let min = values.clone().min().unwrap_or(0) as f64;
             let max = values.max().unwrap_or(0) as f64;
@@ -786,7 +821,10 @@ pub fn validate_answer(question: &Question, answer: &Answer) -> Result<(), Provi
                 ));
             }
             if let Some(dist) = distribution {
-                if dist.keys().any(|k| !levels.iter().any(|level| level.value == *k)) {
+                if dist
+                    .keys()
+                    .any(|k| !levels.iter().any(|level| level.value == *k))
+                {
                     return Err(ProviderError::Response(
                         "score distribution contains an unknown level".into(),
                     ));
@@ -798,17 +836,22 @@ pub fn validate_answer(question: &Question, answer: &Answer) -> Result<(), Provi
                 }
             }
             if let Some(legend) = legend
-                && (legend.len() != levels.len() || levels.iter().enumerate().any(|(idx, level)| {
-                    let fallback = Value::from(level.value);
-                    legend.get(&idx) != Some(level.description.as_ref().unwrap_or(&fallback))
-                }))
+                && (legend.len() != levels.len()
+                    || levels.iter().enumerate().any(|(idx, level)| {
+                        let fallback = Value::from(level.value);
+                        legend.get(&idx) != Some(level.description.as_ref().unwrap_or(&fallback))
+                    }))
             {
                 return Err(ProviderError::Response(
                     "score legend differs from the requested rubric".into(),
                 ));
             }
         }
-        _ => return Err(ProviderError::Response("answer kind differs from question kind".into())),
+        _ => {
+            return Err(ProviderError::Response(
+                "answer kind differs from question kind".into(),
+            ));
+        }
     }
     Ok(())
 }

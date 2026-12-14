@@ -51,6 +51,29 @@ fn refusal_wins_without_promoting_answer_fields_to_response_metadata() {
 }
 
 #[test]
+fn refusal_forms_keep_only_extensions_and_prefer_nested_reasons() {
+    for (refusal, expected) in [
+        (Value::Null, Some("outer")),
+        (json!("inner"), Some("inner")),
+        (json!({"message":"inner"}), Some("inner")),
+        (json!({}), None),
+    ] {
+        let result = decode_response(json!({"answers":[{
+            "type":"refusal", "refusal":refusal, "reason":"outer", "message":"ignored",
+            "choice":true, "score":1, "probability":0, "confidence":1, "distribution":false,
+            "vendor":"PRIVATE"
+        }]}));
+        assert!(result.is_ok_and(|r| {
+            r.answers.first().is_some_and(|a| {
+                matches!(a, Answer::Refusal { reason, .. } if reason.as_deref() == expected)
+                    && json!(a.extra()) == json!({"vendor":"PRIVATE"})
+                    && !format!("{a:?}").contains("PRIVATE")
+            })
+        }));
+    }
+}
+
+#[test]
 fn answer_extensions_are_local_and_redacted() {
     for mut answer in [
         json!({"type":"predicate", "probability":0, "refusal":null}),

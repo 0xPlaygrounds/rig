@@ -16,8 +16,9 @@ use crate::http_client::{self, NoBody};
 use crate::json_utils::Lenient;
 use crate::link::{Ordered, Protocol, Sole};
 use crate::operation::{Completion, ReplyFold};
+use crate::providers::internal::wire::decode_known;
 use crate::providers::openai::responses_api::streaming::{
-    ResponsesDecoder, ResponsesEvent, classify_responses_payload, document, done_body,
+    ResponsesDecoder, ResponsesEvent, classify_socket_payload, document, done_body,
     is_lifecycle_event, terminal_status,
 };
 use crate::providers::openai::responses_api::wire::Responses;
@@ -965,24 +966,14 @@ fn parse_server_event(
     use ResponsesWebSocketEvent as Event;
     use serde::de::Error as _;
 
-    let classified = classify_responses_payload(payload);
-    // Decode socket-only envelopes from the original text so duplicate fields fail.
-    match &classified {
-        WireEvent::Known(ResponsesEvent::Failure(_)) => {
-            let error = serde_json::from_str(payload)?;
-            let failure = provider_error_from_event(&error);
-            return Ok((Event::Error(error), Err(failure)));
-        }
-        WireEvent::Unknown { event_type, .. } if event_type == "response.done" => {
-            let done: ResponsesWebSocketDoneEvent = serde_json::from_str(payload)?;
-            let frame = done.frame();
-            return Ok((Event::Done(done), frame));
-        }
-        _ => {}
-    }
+    let classified = classify_socket_payload(payload);
     let (event, frame) = crate::driver::triage(classified, |item| match item {
+        Item::Event(ResponsesEvent::Failure(raw)) => decode_known(raw.as_bytes()).map(Event::Error),
+        Item::Event(ResponsesEvent::Frame { kind, .. }) if kind == "response.done" => {
+            decode_known(payload.as_bytes()).map(Event::Done)
+        }
         Item::Event(ResponsesEvent::Frame { kind, frame, .. }) if is_lifecycle_event(kind) => {
-            Some(Event::Response {
+            Ok(Event::Response {
                 kind: kind.clone(),
                 response: frame
                     .get("response")
@@ -990,12 +981,14 @@ fn parse_server_event(
                     .unwrap_or_else(|| Value::Object(Map::new())),
             })
         }
-        Item::Event(ResponsesEvent::Frame { frame, .. }) => Some(Event::Item(frame.clone())),
-        Item::Unknown(value) if value.value().is_object() => Some(Event::Unknown(value)),
-        _ => None,
+        Item::Event(ResponsesEvent::Frame { frame, .. }) => Ok(Event::Item(frame.clone())),
+        Item::Unknown(value) if value.value().is_object() => Ok(Event::Unknown(value)),
+        _ => Err(serde_json::Error::missing_field("type")),
     })?;
-    let event = event.ok_or_else(|| serde_json::Error::missing_field("type"))?;
+    let event = event?;
     let frame = match &event {
+        Event::Error(error) => Err(provider_error_from_event(error)),
+        Event::Done(done) => done.frame(),
         Event::Response { response, .. } if event.is_terminal() => {
             terminal_response_result(response).map(|()| frame)
         }

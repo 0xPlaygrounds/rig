@@ -147,7 +147,8 @@ impl Decoder<Decide> for JevDecoder {
     }
 
     fn decode(&mut self, event: Self::Event, out: Out<'_, Decide>) -> Result<Flow, ProviderError> {
-        let reply: types::Reply = serde_json::from_slice(&event).map_err(scrubbed_jev_json_error)?;
+        let reply: types::Reply =
+            serde_json::from_slice(&event).map_err(scrubbed_jev_json_error)?;
         Ok(out.end(DecisionResponse {
             answers: reply
                 .answers
@@ -386,9 +387,8 @@ fn convert_answer((id, answer): (String, types::Answer)) -> Result<Answer, Provi
             mut legend,
             confidence,
         } => {
-            let invalid_levels = || {
-                ProviderError::Response("score levels differ from the requested rubric".into())
-            };
+            let invalid_levels =
+                || ProviderError::Response("score levels differ from the requested rubric".into());
             let count = probabilities.len();
             if count < 2 || legend.len() != count {
                 return Err(invalid_levels());

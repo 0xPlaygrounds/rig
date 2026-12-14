@@ -1124,7 +1124,9 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         }
         let telemetry =
             ProviderRequestSpan::open(&self.provider, &model_name, &self.request_telemetry);
-        let idle = self.effective_idle().filter(|_| exchange.mode == Mode::Streaming);
+        let idle = self
+            .effective_idle()
+            .filter(|_| exchange.mode == Mode::Streaming);
         let provisional = idle.map(|_| super::PendingRefusal::default());
         exchange.provisional = provisional.clone();
         let opening = {

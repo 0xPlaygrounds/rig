@@ -209,7 +209,9 @@ async fn idle_after_refusal_spends_only_matching_typed_retries() -> Result<()> {
     ] {
         for resends in [0, 2] {
             let clock = ManualClock::default();
-            let scripts = (0..sends).map(|_| SseScript::Refused(status, "0")).collect();
+            let scripts = (0..sends)
+                .map(|_| SseScript::Refused(status, "0"))
+                .collect();
             let http = SseHttp::new(clock.clone(), scripts);
             let model = OpenAIConfig::new("sk-test")
                 .connect(DynHttpClient::new(http.clone()))

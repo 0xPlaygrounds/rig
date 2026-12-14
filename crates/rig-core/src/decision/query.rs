@@ -225,7 +225,9 @@ impl Question {
         answers: &'a [Answer],
     ) -> Result<(&'a Answer, &'a [Answer]), ProviderError> {
         let (answer, rest) = answers.split_first().ok_or_else(|| {
-            ProviderError::Response("response returned fewer answers than requested questions".into())
+            ProviderError::Response(
+                "response returned fewer answers than requested questions".into(),
+            )
         })?;
         validate_answer(self, answer)?;
         Ok((answer, rest))
@@ -286,7 +288,12 @@ impl Query for Predicate {
         answers: &'a [Answer],
     ) -> Result<(Self::Output, &'a [Answer]), ProviderError> {
         let (answer, rest) = self.0.take_one(answers)?;
-        let Answer::Predicate { probability, distribution, .. } = answer else {
+        let Answer::Predicate {
+            probability,
+            distribution,
+            ..
+        } = answer
+        else {
             return Err(refused_error());
         };
         let output = PredicateAnswer {
@@ -325,7 +332,12 @@ impl<T: Serialize + DeserializeOwned + Ord> Choice<T> {
         instructions: impl Serialize,
         alternatives: [(T, D); N],
     ) -> Result<Self, ProviderError> {
-        const { assert!(N >= 2 && N <= MAX_CHOICES, "choice requires 2 to 255 alternatives") };
+        const {
+            assert!(
+                N >= 2 && N <= MAX_CHOICES,
+                "choice requires 2 to 255 alternatives"
+            )
+        };
         Self::try_from_iter(instructions, alternatives)
     }
 
@@ -334,7 +346,12 @@ impl<T: Serialize + DeserializeOwned + Ord> Choice<T> {
         instructions: impl Serialize,
         alternatives: [T; N],
     ) -> Result<Self, ProviderError> {
-        const { assert!(N >= 2 && N <= MAX_CHOICES, "choice requires 2 to 255 alternatives") };
+        const {
+            assert!(
+                N >= 2 && N <= MAX_CHOICES,
+                "choice requires 2 to 255 alternatives"
+            )
+        };
         Self::try_from_iter(
             instructions,
             alternatives.into_iter().map(|v| (v, Value::Null)),
@@ -352,9 +369,10 @@ impl<T: Serialize + DeserializeOwned + Ord> Choice<T> {
     {
         let mut choices = Vec::new();
         for (value, desc) in alternatives.into_iter().take(MAX_CHOICES + 1) {
-            let choice_value = serde_json::from_value(serde_json::to_value(&value)?).map_err(|_| {
-                ProviderError::request("choice values must serialize to strings or booleans")
-            })?;
+            let choice_value =
+                serde_json::from_value(serde_json::to_value(&value)?).map_err(|_| {
+                    ProviderError::request("choice values must serialize to strings or booleans")
+                })?;
             let decoded: T = decode_choice_value(&choice_value).map_err(|_| {
                 ProviderError::request("choice labels must deserialize to their original values")
             })?;
@@ -394,7 +412,13 @@ impl<T: Serialize + DeserializeOwned + Ord + WasmCompatSend + WasmCompatSync> Qu
         answers: &'a [Answer],
     ) -> Result<(Self::Output, &'a [Answer]), ProviderError> {
         let (answer, rest) = self.question.take_one(answers)?;
-        let Answer::Choice { choice, confidence, distribution, .. } = answer else {
+        let Answer::Choice {
+            choice,
+            confidence,
+            distribution,
+            ..
+        } = answer
+        else {
             return Err(refused_error());
         };
         let mut probabilities = BTreeMap::new();
@@ -465,14 +489,26 @@ impl<L: Ord> Score<L> {
     fn project<'a>(
         &self,
         answers: &'a [Answer],
-    ) -> Result<(ScoreAnswer<L>, Option<&'a BTreeMap<usize, Value>>, &'a [Answer]), ProviderError>
+    ) -> Result<
+        (
+            ScoreAnswer<L>,
+            Option<&'a BTreeMap<usize, Value>>,
+            &'a [Answer],
+        ),
+        ProviderError,
+    >
     where
         L: Clone,
     {
         let (answer, rest) = self.question.take_one(answers)?;
         let Answer::Score {
-            score, confidence, distribution, legend, ..
-        } = answer else {
+            score,
+            confidence,
+            distribution,
+            legend,
+            ..
+        } = answer
+        else {
             return Err(refused_error());
         };
         let mut probabilities = BTreeMap::new();

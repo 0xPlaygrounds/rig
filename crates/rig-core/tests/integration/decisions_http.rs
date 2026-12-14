@@ -330,10 +330,16 @@ async fn distribution_keys_are_unique_before_and_after_conversion() -> Result<()
     let reply = call(score.clone(), selected, "null").await?;
     ensure!(matches!(
         reply.answers.first(),
-        Some(Answer::Score { distribution: None, .. })
+        Some(Answer::Score {
+            distribution: None,
+            ..
+        })
     ));
     let refused = call(score.clone(), r#""refusal":"policy""#, "false").await?;
-    ensure!(matches!(refused.answers.first(), Some(Answer::Refusal { .. })));
+    ensure!(matches!(
+        refused.answers.first(),
+        Some(Answer::Refusal { .. })
+    ));
     for answer in [
         r#""type":"refusal","reason":"policy","distribution":null"#,
         r#""type":"score","distribution":false,"refusal":"policy"#,
