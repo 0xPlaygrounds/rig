@@ -81,6 +81,13 @@ new agent in the same process with its own conversation.
 - A call that names no model or tools gets `[subagents] model` and `tools`
   from `settings.toml` when they are set, else the parent's. `task`'s
   description says which.
+- `task` can give a worker `cwd`, the absolute path of an existing local
+  directory. For parallel edits, create separate Git worktrees first and
+  pass one to each worker. Rig neither creates nor removes them. The file
+  tools stay inside that directory. Shell commands start there but are not
+  sandboxed. Without `cwd` the worker inherits its parent's directory.
+  Once assigned, a directory also applies to nested tasks. They cannot
+  replace it.
 - `task` returns the subagent's id at once.
 - `message` sends one of the model's own subagents a follow-up, which it
   reads with its conversation kept.
@@ -88,21 +95,27 @@ new agent in the same process with its own conversation.
 
 ### Reports
 
-Each `task` or `message` call is a request. Exactly one report for it
-(done, failed or stopped) arrives later as a message to the agent that
-asked.
+A successful `task` opens a request. A `message` to a worker or peer
+normally opens another. A message back to someone you owe a report is
+not a request. It can ask a question without settling the original work.
+A final answer reports on all open requests from each asker in one
+message to that asker.
 
 - The report starts a turn of an idle agent or follows the running one. A
   stopped subagent's report is a note that starts no turn.
-- The reports of one reply's `task` calls reach it together.
+- Workers report independently. More than one report can arrive together.
 - Nothing waits for them, so you can keep talking to the main agent, or
   steer it, meanwhile.
 
-An agent that needs a message before it goes on calls `wait`, which keeps
-its turn open until that agent sends it one.
+`wait` keeps a turn open for a message. An unrelated waiter is released
+when the target ends its turn without a message. An asker still owed a
+report can keep waiting across turns. Rig refuses a wait or request that
+would create a cycle. Use the full ID if a short ID is ambiguous.
 
 A subagent whose turn ends while a request it made is open is waiting, not
-done. It reports the answer it gives once that request is answered.
+done. A stopped worker's note does not wake it. It keeps waiting if other
+workers can still answer. If the last worker stops without waking it, it
+reports the interruption to its own askers.
 
 ### Peers
 
@@ -112,10 +125,10 @@ agents wait on each other is refused.
 
 ### Watching and stopping them
 
-`/agents` lists every agent with its model, state and what it and the
-agents below it spent, and shows the one picked: its transcript, and what
-you type then goes to it. It is the Agent picker in `/plugins`, which
-subagents and forks add.
+`/agents` lists each agent's model, state, assigned directory and what it
+and the agents below it spent. With the Activity plugin it shows open tool
+calls by name. Pick an agent to see its transcript and send it a correction
+or follow-up. Subagents and forks add the Agent picker in `/plugins`.
 
 Esc stops the shown agent's turn and the turns of every subagent below it,
 even when the shown agent is idle. Stopping follows who started whom.

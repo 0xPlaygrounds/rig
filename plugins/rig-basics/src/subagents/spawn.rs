@@ -11,8 +11,8 @@ use serde_json::{Map, Value};
 
 use super::tools::{MESSAGE, WAIT};
 use super::{
-    Awaiting, Environment, Helper, Lifecycle, ORIGIN, Peers, Request, SubagentsPlugin, Subtask,
-    answered, refused,
+    Awaiting, Environment, Helper, Lifecycle, ORIGIN, Peers, SubagentsPlugin, Subtask, answered,
+    refused,
 };
 use rig_ecs::session_log::Never;
 use rig_harness::prelude::*;
@@ -51,6 +51,10 @@ pub struct SpawnSubagent {
     pub effort: Option<String>,
     /// The tools it may use, from its parent's.
     pub tools: Option<Vec<String>>,
+    /// An existing absolute local directory for the new agent's [`WorkDir`].
+    /// A parent with a `WorkDir` may only pass it down by leaving this unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     /// Its own system prompt.
     pub system_prompt: Option<String>,
     /// What it must know of its environment that it cannot see, its
@@ -149,12 +153,11 @@ pub struct SpawnedAgent(pub Entity);
 /// On a [`SpawnSubagent`] a `task` call made: the request it opens, by
 /// its asker and the call's place, which the report names.
 #[derive(Component)]
-pub(super) struct TaskCall(pub(super) RequestId);
-
-/// On a [`SpawnSubagent`] a `task` call made: it has a model or tools of
-/// the [`SubagentDefaults`](super::SubagentDefaults), which a refusal names.
-#[derive(Component)]
-pub(super) struct Defaulted;
+pub(super) struct TaskCall {
+    pub(super) id: RequestId,
+    /// The model or tool defaults to mention on refusal.
+    pub(super) defaulted: bool,
+}
 
 /// On a subagent just spawned: its first message, sent once the other
 /// subagents spawned with it are there too, so that it names its peers.
@@ -199,6 +202,7 @@ fn open_effect(request: &SpawnSubagent) -> EffectRequest {
 struct Parent {
     id: &'static AgentId,
     access: &'static ToolAccess,
+    confined: Has<WorkDir>,
     model: Option<&'static ModelChoice>,
     environment: Option<&'static Environment>,
 }
@@ -215,6 +219,7 @@ fn spawn_requested(
         &mut Decision,
     )>,
     parents: Query<Parent>,
+    workspace: Res<ProjectWorkspace>,
     tools: Query<&ToolDef>,
     wake: Res<Wake>,
     me: Option<Res<PluginEntity<SubagentsPlugin>>>,
@@ -243,20 +248,34 @@ fn spawn_requested(
     if from.model.is_none() && request.model.is_none() {
         return refuse("You have no model to give the subagent; name one in `model`".to_owned());
     }
+    let dir = request.cwd.as_deref().map(std::path::Path::new);
+    if let Some(dir) = dir {
+        if from.confined {
+            return refuse("Omit `cwd` to inherit your assigned working directory".to_owned());
+        }
+        if !dir.is_absolute() || workspace.0.host_for(dir).is_some() {
+            return refuse("`cwd` must be an absolute local path".to_owned());
+        }
+        match workspace.0.stat(dir) {
+            Ok(rig_tools::workspace::Stat::Dir) => {}
+            Ok(_) => return refuse(format!("`cwd` is not a directory: {}", dir.display())),
+            Err(error) => return refuse(format!("Cannot check `cwd` {}: {error}", dir.display())),
+        }
+    }
     // A task's subagent also has `message` and `wait` when its parent keeps them.
-    let registered: Vec<&str> = tools.iter().map(|def| def.0.name.as_str()).collect();
-    let reaching = [MESSAGE, WAIT]
-        .into_iter()
-        .filter(|tool| request.role == Role::Task && from.access.keeps(tool))
-        .filter(|tool| registered.contains(tool));
-    let named = request.tools.clone().map(|mut named| {
-        for tool in reaching {
-            if !named.iter().any(|name| name == tool) {
-                named.push(tool.to_owned());
+    let mut named = request.tools.clone();
+    if request.role == Role::Task
+        && let Some(names) = &mut named
+    {
+        for tool in [MESSAGE, WAIT] {
+            if from.access.keeps(tool)
+                && !names.iter().any(|name| name == tool)
+                && tools.iter().any(|def| def.0.name.as_str() == tool)
+            {
+                names.push(tool.to_owned());
             }
         }
-        named
-    });
+    }
     let id = request.id.clone().unwrap_or_default();
     let spec = AgentSpec {
         name: String::new(),
@@ -271,38 +290,31 @@ fn spawn_requested(
         Ok(child) => child,
         Err(why) => return refuse(why.to_string()),
     };
-    let title = request.title.trim().to_owned();
-    let asked = match task {
-        Some(TaskCall(request)) => request.clone(),
-        None => RequestId(format!("{SUBAGENT}-{}", effect.id())),
-    };
-    let author = match request.role {
-        Role::Task => Author::agent(from.id.clone(), Some(asked.clone())),
-        Role::Helper => Author::agent(from.id.clone(), None),
+    if let Some(dir) = dir {
+        child.insert(WorkDir(dir.to_owned()));
+    }
+    child.insert(AgentTitle(request.title.trim().to_owned()));
+    let asked = match request.role {
+        Role::Task => {
+            child.insert((Subtask, Lifecycle::Working));
+            child.insert_if(Peers, || request.peers);
+            let asked = match task {
+                Some(call) => call.id.clone(),
+                None => RequestId(format!("{SUBAGENT}-{}", effect.id())),
+            };
+            Some(Awaiting::ask(&mut commands, parent, &id, asked))
+        }
+        Role::Helper => {
+            child.insert(Helper);
+            child.insert_if(Once, || request.once);
+            None
+        }
     };
     let brief = request.brief.trim();
     if !brief.is_empty() {
+        let author = Author::agent(from.id.clone(), asked);
         let brief = Deliver::new(child.id(), brief, DeliveryMode::Queue);
         child.insert(Brief(brief.with_author(author)));
-    }
-    match request.role {
-        Role::Task => {
-            child.insert((Subtask, AgentTitle(title), Lifecycle::Working));
-            child.insert_if(Peers, || request.peers);
-            let asked = Request {
-                id: asked,
-                to: id.clone(),
-            };
-            let mut awaiting = commands.entity(parent);
-            let mut awaiting = awaiting.entry::<Awaiting>();
-            awaiting
-                .or_default()
-                .and_modify(|mut awaiting| awaiting.0.push(asked));
-        }
-        Role::Helper => {
-            child.insert((Helper, AgentTitle(title)));
-            child.insert_if(Once, || request.once);
-        }
     }
     let environment = request.environment.as_deref().map(str::trim);
     let environment = environment.or(from.environment.map(|known| known.0.as_str()));
@@ -325,25 +337,21 @@ fn spawn_requested(
 /// started, or with why none did.
 fn answer_task(
     settled: On<Add<Settled>>,
-    requests: Query<
-        (
-            &SpawnSubagent,
-            &Outcome,
-            &ChildOf,
-            &ForAgent,
-            Has<Defaulted>,
-        ),
-        With<TaskCall>,
-    >,
+    requests: Query<(
+        &SpawnSubagent,
+        &Outcome,
+        &ChildOf,
+        &ForAgent,
+        &TaskCall,
+        Option<&SpawnedAgent>,
+    )>,
     agents: Query<(&AgentId, &ReasoningSetting)>,
-    spawned: Query<&SpawnedAgent>,
     mut calls: Query<&mut Decision, ToolCalls>,
 ) {
-    let Ok((request, outcome, of, &ForAgent(parent), defaulted)) = requests.get(settled.entity)
+    let Ok((request, outcome, of, &ForAgent(parent), task, agent)) = requests.get(settled.entity)
     else {
         return;
     };
-    let agent = spawned.get(settled.entity).ok();
     let child = agent.and_then(|agent| agents.get(agent.0).ok());
     // A model of its own and no effort: its model's default, said, as it is
     // not the effort the parent works at.
@@ -366,7 +374,7 @@ fn answer_task(
         (Err(report), _) => refused(format!(
             "{}.{} No subagent was started; fix the call and send it again.",
             report.message.trim_end_matches('.'),
-            match defaulted {
+            match task.defaulted {
                 true =>
                     " It had the default model or tools of [subagents] in settings.toml; \
                          name `model` and `tools` to choose others.",

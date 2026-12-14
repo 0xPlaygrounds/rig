@@ -43,6 +43,40 @@ fn agents_shows_the_columns_other_plugins_add_to_an_agents_line() {
     );
 }
 
+#[test]
+fn open_picker_tracks_a_workers_tools_directory_and_report() {
+    let mut app = App::new();
+    app.add_plugins((AgentPlugin, AgentPickerPlugin));
+    let world = app.world_mut();
+    let agent = spawn_root(world, WorkDir("worker-a".into())).id();
+    let tool = crate::activity::ToolActivity {
+        name: "shell".into(),
+        waiting: false,
+        held_by: Vec::new(),
+        progress: None,
+    };
+    world.entity_mut(agent).insert(Activity {
+        status: ActivityStatus::RunningTools,
+        tools: vec![tool],
+    });
+    world.trigger(RunCommand::new(agent, "agents".to_owned()));
+    world.flush();
+    let mut pickers = world.query::<&Picker>();
+    let mut shows = |app: &App, state: &str| {
+        pickers
+            .iter(app.world())
+            .flat_map(|picker| &picker.items)
+            .any(|item| item.label.contains(state) && item.label.contains("worker-a"))
+    };
+    assert!(shows(&app, "shell"));
+    app.world_mut()
+        .entity_mut(agent)
+        .insert((Activity::default(), Lifecycle::Finished("done".into())));
+    app.update();
+    assert!(shows(&app, "finished"));
+    assert!(!shows(&app, "shell"));
+}
+
 /// The lines of an open `/agents` follow the agents: which is current,
 /// which a fork came from, and whether one works.
 #[test]
@@ -189,4 +223,20 @@ fn on(store: &MemoryStore, model: &MockCompletionModel) -> (App, Receiver<()>) {
         .init_resource::<Ended>()
         .add_observer(log_ended);
     (app, wakes)
+}
+
+#[test]
+fn an_ambiguous_agent_prefix_keeps_focus_but_an_exact_id_wins() {
+    let mut app = App::new();
+    app.add_plugins((AgentPlugin, AgentPickerPlugin));
+    let world = app.world_mut();
+    let root = spawn_root(world, AgentId("root".into())).id();
+    let [_, exact] = ["worker-ab", "worker-a"].map(|id| spawn_root(world, AgentId(id.into())).id());
+    world.insert_resource(ShownAgent(Some(root)));
+    world.trigger(RunCommand::new(root, "agents worker-"));
+    world.flush();
+    assert_eq!(world.resource::<ShownAgent>().0, Some(root));
+    world.trigger(RunCommand::new(root, "agents worker-a"));
+    world.flush();
+    assert_eq!(world.resource::<ShownAgent>().0, Some(exact));
 }

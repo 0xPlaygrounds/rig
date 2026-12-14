@@ -5,13 +5,14 @@
 //! saved components. Leave [`SubagentsPlugin`] out of the app, or replace
 //! it, and there are no subagents.
 //!
-//! - `task` spawns a child with its own model, reasoning setting, tools
-//!   and what it must know of its [`Environment`], and answers with its id;
+//! - `task` spawns a child with its own model, reasoning setting, tools,
+//!   [`WorkDir`] (`cwd`) and [`Environment`], and answers with its id;
 //!   a call that names no model or tools gets the [`SubagentDefaults`] of
 //!   the `[subagents]` settings table, as `task`'s description says;
 //!   `message` sends a child or a peer a request, or any agent it can reach
 //!   a message; `wait` keeps the caller's turn open until an agent messages
-//!   it or ends its turn.
+//!   it or ends its turn without owing it a report. Ambiguous short ids
+//!   are refused.
 //! - Each request stays in the asker's [`Awaiting`] (saved) until the
 //!   report on it arrives: the asked agent's final answer is its report on
 //!   every request it owes, a message marked [`Report`] to each asker.
@@ -126,6 +127,7 @@ impl Plugin for SubagentsPlugin {
         rig_harness::load::<ApprovalPlugin>(app, "rig-basics", "");
         rig_harness::load::<AgentPickerPlugin>(app, "rig-basics", "");
         app.init_resource::<rig_ecs::spawn::Subagents>()
+            .init_resource::<ProjectWorkspace>()
             .add_setting::<SubagentDefaults>("subagents")
             .keeps_saved::<Subtask>()
             .keeps_saved::<Helper>()
@@ -181,7 +183,7 @@ pub struct Peers;
 /// clearing go into the asker's log with one append, so a restore sends
 /// again a report that log lost, and never one it kept. A restore that
 /// finds a report there takes its requests off. Saved; a fork waits for none.
-#[derive(Component, Reflect, Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Component, Reflect, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[reflect(
     opaque,
     Component,
@@ -196,18 +198,32 @@ pub struct Peers;
 pub struct Awaiting(pub Vec<Request>);
 
 impl Awaiting {
+    fn ask(commands: &mut Commands, from: Entity, to: &AgentId, id: RequestId) -> RequestId {
+        let request = Request {
+            id: id.clone(),
+            to: to.clone(),
+        };
+        commands
+            .entity(from)
+            .entry::<Self>()
+            .or_default()
+            .and_modify(|mut open| open.0.push(request));
+        id
+    }
+
     /// Takes off the requests a message by `author` reports on: when it
     /// names one of the requests to its agent, that one and those to the
-    /// same agent before it.
-    pub(super) fn settle(&mut self, author: &Author) {
+    /// same agent before it. Returns whether any request was removed.
+    fn settle(&mut self, author: &Author) -> bool {
         let (Some(from), Some(named)) = (&author.from, &author.request) else {
-            return;
+            return false;
         };
         let to = |request: &Request| request.to.0 == *from;
         let Some(last) = self.0.iter().rposition(|r| to(r) && r.id == *named) else {
-            return;
+            return false;
         };
         self.0.extract_if(..=last, |r| to(r)).for_each(drop);
+        true
     }
 }
 
@@ -238,8 +254,8 @@ pub struct Environment(pub String);
 pub enum Lifecycle {
     /// A turn of it runs, or its task is about to start one.
     Working,
-    /// Its turn ended while this agent owes it a report, which carries it
-    /// on; it reports nothing meanwhile.
+    /// One agent whose report can carry it on. [`Awaiting`] holds the
+    /// full set of outstanding requests. It reports nothing meanwhile.
     WaitingOn(Entity),
     /// Its turn ended with this answer and nothing it asked is open: the
     /// answer is its report on every request it owes. A rewrite of the
