@@ -59,6 +59,7 @@ const STORE: Opt<FakeShared, bool> = Opt::new(FakeShared(()), &["store"]);
 const TAGS: Opt<FakeShared, Vec<String>> = Opt::new(FakeShared(()), &["tags"]);
 const LABELS: MapOpt<FakeShared, String, String> = MapOpt::new(FakeShared(()), &["labels"]);
 const BROKEN: Opt<FakeShared, Broken> = Opt::new(FakeShared(()), &["broken"]);
+const CHAT_STORE: Opt<FakeChat, bool> = Opt::new(FakeChat(()), &["store"]);
 const CHAT_TOP_K: Opt<FakeChat, u32> = Opt::new(FakeChat(()), &["top_k"]);
 const LOGIT_BIAS: MapOpt<FakeChat, u32, i32> = MapOpt::new(FakeChat(()), &["logit_bias"]);
 const TRUNCATION: Opt<FakeResponses, String> = Opt::new(FakeResponses(()), &["truncation"]);
@@ -313,6 +314,16 @@ fn the_layer_sits_between_the_mapped_options_and_additional_params() {
 }
 
 #[test]
+fn a_scalar_provider_field_erases_lower_objects_before_raw_merges() {
+    let mut request = request(ProviderOptions::new().set(SAMPLING, json!(false))).top_p(0.5);
+    request.additional_params = Some(json!({"sampling": {"top_k": 9}}));
+    let expected = json!({"top_k": 9});
+    let sent = body(&RESPONSES, &request, RawAt::Top);
+    assert_eq!(sent.get("sampling"), Some(&expected));
+    assert_eq!(param(&RESPONSES, &request, "sampling"), Some(expected));
+}
+
+#[test]
 fn the_layer_is_top_level_wherever_the_raw_layer_goes() {
     let mut request = request(top_k(4));
     request.additional_params = Some(json!({"top_k": 9}));
@@ -399,20 +410,42 @@ fn a_refused_route_field_names_its_route_section() {
 }
 
 #[test]
-fn under_ignore_a_refused_field_is_warned_once_and_not_sent() {
-    let mut request = request(top_k(4).set(STORE, true)).on_unsupported(OnUnsupported::Ignore);
-    let capture = crate::test_utils::TraceCapture::default();
-    let body = tracing::subscriber::with_default(capture.subscriber(), || {
-        check(&CHAT, &mut request).unwrap_or_else(|error| panic!("{error}"));
-        body(&CHAT, &request, RawAt::Top)
+fn a_dry_run_reports_the_winning_section_only_once() {
+    let mut request = request(top_k(4).set(STORE, true).set(CHAT_STORE, false));
+    let (result, refused) = crate::completion::options::collect_refusals(|| {
+        check(&CHAT, &mut request)?;
+        request_params(&CHAT, &request, base, RawAt::Top, &[])
     });
-    assert_eq!(body.get("store"), None);
-    assert_eq!(body.get("top_k"), Some(&json!(4)));
-    let warnings = capture.warnings();
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(warnings[0].contains("option=fake.*.store"), "{warnings:?}");
-    // `check` took it out of the request, so the encode reports nothing.
+    let sent = result.unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(sent.get("store"), None);
     assert_eq!(request.provider_options, top_k(4));
+    assert_eq!(refused.len(), 1);
+    assert_eq!(
+        refused.first().map(|refusal| refusal.option.as_ref()),
+        Some("fake.fake.chat.store")
+    );
+}
+
+#[test]
+fn under_ignore_a_refused_field_is_warned_once_and_not_sent() {
+    let shared = top_k(4).set(STORE, true);
+    for (options, name) in [
+        (shared.clone(), "option=fake.*.store"),
+        (shared.set(CHAT_STORE, false), "option=fake.fake.chat.store"),
+    ] {
+        let mut request = request(options).on_unsupported(OnUnsupported::Ignore);
+        let capture = crate::test_utils::TraceCapture::default();
+        let sent = tracing::subscriber::with_default(capture.subscriber(), || {
+            check(&CHAT, &mut request).unwrap_or_else(|error| panic!("{error}"));
+            body(&CHAT, &request, RawAt::Top)
+        });
+        assert_eq!(sent.get("store"), None);
+        assert_eq!(sent.get("top_k"), Some(&json!(4)));
+        let warnings = capture.warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains(name)), "{warnings:?}");
+        assert_eq!(request.provider_options, top_k(4));
+    }
 
     // `request_params` alone skips it too.
     let unchecked = self::request(ProviderOptions::new().set(STORE, true))
@@ -978,6 +1011,10 @@ fn escaped_and_empty_names_round_trip() {
     }});
     assert_eq!(serde_json::to_value(&typed).ok(), Some(pointers.clone()));
     assert_eq!(from_json(pointers), Ok(typed.clone()));
+    assert!(typed.has_field("fake", "fake.chat", ""));
+    assert!(typed.has_field("fake", "fake.chat", "a~1b"));
+    assert!(!typed.has_field("fake", "fake.chat", "a/b"));
+    assert!(typed.has_field("fake", SHARED, "a/b"));
     assert_eq!(through_serde(&typed), typed);
     assert_eq!(
         typed.get::<Fake>(),

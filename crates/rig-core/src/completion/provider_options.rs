@@ -615,6 +615,16 @@ impl ProviderOptions {
         })
     }
 
+    /// Whether any pointer in `section` writes under the body key `field`.
+    pub(crate) fn has_field(&self, provider: &str, section: &str, field: &str) -> bool {
+        let Some(Entry::Sections(entry)) = self.0.get(provider) else {
+            return false;
+        };
+        entry
+            .get(section)
+            .is_some_and(|leaves| leaves.keys().any(|at| head(at) == field))
+    }
+
     /// Remove every value under body key `field` from the `sections` of
     /// `provider`'s entry, then each section left empty, then the entry
     /// when no section is left.

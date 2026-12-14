@@ -380,19 +380,14 @@ pub(crate) fn check_body(
     body: FinalBody,
     endpoint: Endpoint,
 ) -> Result<FinalBody, EncodeError> {
-    let refusals = body_refusals(facts, &body, endpoint);
-    crate::completion::options::catalog_refusals(target, request, body, refusals)
-}
-
-/// The parts of `body` the catalog entry of its model refuses on
-/// `endpoint`, as [`check_body`] describes.
-fn body_refusals(facts: &ModelFacts, body: &FinalBody, endpoint: Endpoint) -> Vec<BodyRefusal> {
-    let Some(model) = body.get("model").and_then(serde_json::Value::as_str) else {
-        return Vec::new();
+    let spec = body
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|model| facts.for_model(super::wire::OPENAI.name, model));
+    let Some(spec) = spec else {
+        return Ok(body);
     };
-    let Some(spec) = facts.for_model(super::wire::OPENAI.name, model) else {
-        return Vec::new();
-    };
+    let mut refusals = Vec::new();
     let (effort, effort_field, sampling): (_, _, &[&'static str]) = match endpoint {
         Endpoint::ChatCompletions => (
             body.get("reasoning_effort"),
@@ -408,31 +403,25 @@ fn body_refusals(facts: &ModelFacts, body: &FinalBody, endpoint: Endpoint) -> Ve
     let reasons = effort
         .and_then(serde_json::Value::as_str)
         .map_or_else(|| spec.reasons_by_default(), |effort| effort != "none");
-    let present = |field: &str| body.get(field).is_some_and(|value| !value.is_null());
-    // `Sampling::Never` is the shared rule's alone: it refuses the typed
-    // fields before the wire encodes.
-    let sampling_refusals = (reasons && spec.sampling == Some(Sampling::ReasoningOff))
-        .then(|| {
-            sampling
-                .iter()
-                .copied()
-                .filter(|field| present(field))
-                .map(|field| {
-                    let fix = match spec.reasoning.can_disable() == Some(true) {
-                        true => format!("remove `{field}` or set `{effort_field}` to `none`"),
-                        false => format!("remove `{field}`"),
-                    };
-                    BodyRefusal {
-                        field,
-                        reason: format!(
-                            "the model rejects `{field}` while it reasons, which it does unless \
-                             `{effort_field}` is `none`; {fix}"
-                        ),
-                    }
-                })
-        })
-        .into_iter()
-        .flatten();
+    // `Sampling::Never` refuses typed fields before the wire encodes.
+    if reasons && spec.sampling == Some(Sampling::ReasoningOff) {
+        for &field in sampling {
+            if body.get(field).is_none_or(serde_json::Value::is_null) {
+                continue;
+            }
+            let fix = match spec.reasoning.can_disable() == Some(true) {
+                true => format!("remove `{field}` or set `{effort_field}` to `none`"),
+                false => format!("remove `{field}`"),
+            };
+            refusals.push(BodyRefusal {
+                field,
+                reason: format!(
+                    "the model rejects `{field}` while it reasons, which it does unless \
+                     `{effort_field}` is `none`; {fix}"
+                ),
+            });
+        }
+    }
     let carries_tools = body
         .get("tools")
         .and_then(serde_json::Value::as_array)
@@ -442,13 +431,14 @@ fn body_refusals(facts: &ModelFacts, body: &FinalBody, endpoint: Endpoint) -> Ve
         Some(ChatTools::ReasoningOff) => spec.reasoning.can_disable() == Some(false),
         Some(ChatTools::Any) | None => false,
     };
-    let tool_refusal = (endpoint == Endpoint::ChatCompletions && carries_tools && tools_refused)
-        .then(|| BodyRefusal {
+    if endpoint == Endpoint::ChatCompletions && carries_tools && tools_refused {
+        refusals.push(BodyRefusal {
             field: "tools",
             reason: "the model cannot call tools through Chat Completions; use the Responses API"
                 .to_owned(),
         });
-    sampling_refusals.chain(tool_refusal).collect()
+    }
+    crate::completion::options::catalog_refusals(target, request, body, refusals)
 }
 
 /// Why the model `spec` describes cannot take effort `effort`, from its
