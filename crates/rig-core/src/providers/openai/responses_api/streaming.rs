@@ -139,7 +139,12 @@ fn error_envelope(body: &Value) -> bool {
         && body.get("status").is_none()
 }
 
-pub(super) fn classify_json(data: &str) -> WireEvent<Value> {
+/// Classify one payload by its `type`; a payload without one is the unary
+/// response object or an error envelope.
+pub fn classify_responses_payload(data: &str) -> WireEvent<ResponsesEvent> {
+    if data.trim() == "[DONE]" {
+        return WireEvent::Known(ResponsesEvent::Sentinel);
+    }
     wire::classify_tagged_or_markers_value(
         data,
         "type",
@@ -148,18 +153,10 @@ pub(super) fn classify_json(data: &str) -> WireEvent<Value> {
         true,
         8,
     )
+    .map(|frame| response_event(frame, || data.to_owned()))
 }
 
-/// Classify one payload by its `type`; a payload without one is the unary
-/// response object or an error envelope.
-pub fn classify_responses_payload(data: &str) -> WireEvent<ResponsesEvent> {
-    if data.trim() == "[DONE]" {
-        return WireEvent::Known(ResponsesEvent::Sentinel);
-    }
-    classify_json(data).map(|frame| response_event(frame, || data.to_owned()))
-}
-
-pub(super) fn response_event(frame: Value, raw: impl FnOnce() -> String) -> ResponsesEvent {
+fn response_event(frame: Value, raw: impl FnOnce() -> String) -> ResponsesEvent {
     match frame.str("type") {
         Some("error") => ResponsesEvent::Failure(raw()),
         Some(kind) => ResponsesEvent::Frame {

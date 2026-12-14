@@ -173,6 +173,22 @@ fn server_events_reject_a_wrong_or_missing_type_on_read() {
     assert!(serde_json::from_value::<ResponsesWebSocketErrorEvent>(error).is_err());
 }
 
+#[test]
+fn only_tagged_objects_are_socket_events_and_typed_fields_must_be_unique() {
+    for payload in [
+        "[DONE]",
+        "[]",
+        r#"{"id":"not_an_event"}"#,
+        r#"{"error":{"message":"missing type"}}"#,
+        r#"{"type":"response.created","type":"response.completed"}"#,
+        r#"{"type":"response.done","response":{},"response":{}}"#,
+        r#"{"type":"error","error":{"code":"a","code":"b"}}"#,
+    ] {
+        let parsed = parse_server_event(payload);
+        assert!(matches!(parsed, Err(ProviderError::Json(_))), "{payload}");
+    }
+}
+
 /// A terminal event that states no response object still ends the turn:
 /// nothing in it is needed to build a block.
 #[test]
@@ -647,6 +663,7 @@ fn incomplete_terminals_preserve_the_public_body_and_record_the_effective_status
             }
             _ => panic!("expected a terminal response"),
         }
+        assert_eq!(session.machine().previous_response_id(), Some("resp_123"));
         let reply = told.reply.expect("reply").response().expect("partial reply");
         body["status"] = json!("incomplete");
         assert_eq!(reply.raw, body);
@@ -654,6 +671,45 @@ fn incomplete_terminals_preserve_the_public_body_and_record_the_effective_status
         assert_eq!(reply.usage.total_tokens, total);
         assert_eq!(reply.stop(), crate::message::StopReason::Length);
     }
+}
+
+#[test]
+fn a_rejected_completion_clears_the_chain_but_still_filters_its_trailer() {
+    for status in ["failed", "cancelled"] {
+        let (mut session, link) = turns(None);
+        let clock = Manual::default();
+        for (id, stated) in [("prior", "completed"), ("bad", status)] {
+            assert!(ask(&mut session, Duration::ZERO, id).is_ok());
+            let event = lifecycle("response.completed", id, stated);
+            read(&mut session, &link, &clock, [event]);
+            let told = session.event().expect("terminal");
+            assert_eq!(told.event.response_id(), Some(id));
+            let result = told.reply.expect("reply").response();
+            assert_eq!(result.is_err(), id == "bad");
+        }
+        assert_eq!(session.machine().previous_response_id(), None);
+        assert!(ask(&mut session, Duration::ZERO, "next").is_ok());
+        let trailer = lifecycle("response.done", "bad", status);
+        read(&mut session, &link, &clock, [trailer]);
+        assert!(session.event().is_none());
+        assert!(session.machine().in_flight());
+        let creates = sent(&link);
+        let next = creates.get(2).expect("next create");
+        assert!(next.get("previous_response_id").is_none());
+    }
+}
+
+#[test]
+fn a_done_without_a_decoded_end_is_truncated_and_cannot_chain() {
+    let (mut session, link) = turns(None);
+    let body = json!({"type": "keepalive", "id": "not_a_response"});
+    let done = json!({"type": "response.done", "response": body});
+    assert!(ask(&mut session, Duration::ZERO, "ping").is_ok());
+    read(&mut session, &link, &Manual::default(), [done]);
+    let told = session.event().expect("terminal");
+    let result = told.reply.expect("reply").response();
+    assert!(matches!(result, Err(ProviderError::Truncated)));
+    assert_eq!(session.machine().previous_response_id(), None);
 }
 
 #[test]
@@ -1214,6 +1270,26 @@ fn a_failed_turn_logs_what_its_reply_noted_and_keeps_the_handshakes_request_id()
         assert_eq!(error.report().code.as_deref(), Some("server_error"));
         assert_eq!(error.provider_request_id(), Some("req_handshake"));
     }
+}
+
+#[test]
+fn a_later_provider_error_cannot_replace_the_decoder_failure_or_its_request_id() {
+    let mut machine = ResponsesTurns::new(test_wire("wss://api.openai.com/v1"), None);
+    machine.request_id = Some("req_handshake".to_owned());
+    let create = machine.create(prompt("ping"), Default::default());
+    let command = Input::Command(ResponsesAsk::Create(create.expect("create")));
+    let turn = machine.step(Duration::ZERO, command, &mut Tx::default());
+    assert!(turn.is_ok());
+    let (reply, _) = machine.flight.as_mut().expect("in flight");
+    let first = json!({"error": {"code": "first"}});
+    let frame = WireEvent::Known(ResponsesEvent::Failure(first.to_string()));
+    assert!(!reply.feed(Ok(frame)));
+    let last = json!({"type": "error", "error": {"code": "last"}});
+    let (event, frame) = parse_server_event(&last.to_string()).expect("terminal");
+    let reply = machine.advance(Duration::ZERO, &event, frame).expect("reply");
+    let error = reply.response().expect_err("decoder failed");
+    assert_eq!(error.provider_response_json().expect("JSON"), Some(first));
+    assert_eq!(error.provider_request_id(), Some("req_handshake"));
 }
 
 /// A request id an error states itself is kept over the handshake's, when
