@@ -324,12 +324,15 @@ impl DirectRecorder {
         self.keep_exchange(
             number,
             DirectHttpRequest {
+                method: request.method,
+                uri: request.uri,
                 headers: || borrowed(&sent),
-                ..request
+                body: request.body,
             },
             DirectHttpResponse {
+                status: response.status,
                 headers: || borrowed(&received),
-                ..response
+                body: response.body,
             },
         );
     }
