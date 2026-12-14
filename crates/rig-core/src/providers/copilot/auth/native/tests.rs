@@ -3,7 +3,9 @@ use super::{
     ApiKeyRecord, next_poll_interval_seconds, normalize_poll_interval_seconds, poll_sleep_duration,
     refresh_api_key, should_retry_with_fresh_access_token_status,
 };
-use crate::providers::auth::{AuthError, DeviceCodeHandler, MemoryTokenStore, TokenStore};
+use crate::providers::auth::{
+    AuthError, DeviceCodeHandler, MemoryTokenStore, StoreError, TokenStore,
+};
 use crate::providers::copilot::auth::{AuthSource, Authenticator, STORE_KEY};
 use crate::test_utils::{MockHttpResponse, RecordingHttpClient, SequencedHttpClient};
 use crate::wasm_compat::WasmBoxedFuture;
@@ -135,18 +137,12 @@ fn stored(source: AuthSource, store: &Arc<MemoryTokenStore>) -> Authenticator {
 }
 
 async fn seed(store: &MemoryTokenStore, record: &serde_json::Value) -> anyhow::Result<()> {
-    store
-        .save(STORE_KEY, &record.to_string())
-        .await
-        .map_err(anyhow::Error::from_boxed)
+    store.save(STORE_KEY, &record.to_string()).await?;
+    Ok(())
 }
 
 async fn kept(store: &MemoryTokenStore) -> anyhow::Result<serde_json::Value> {
-    let text = store
-        .load(STORE_KEY)
-        .await
-        .map_err(anyhow::Error::from_boxed)?
-        .unwrap_or_default();
+    let text = store.load(STORE_KEY).await?.unwrap_or_default();
     Ok(serde_json::from_str(&text)?)
 }
 
@@ -351,26 +347,16 @@ async fn an_unrepresentable_device_expiry_is_an_error() {
 struct ReadOnlyVault;
 
 impl TokenStore for ReadOnlyVault {
-    fn load<'a>(
-        &'a self,
-        _: &'a str,
-    ) -> WasmBoxedFuture<'a, Result<Option<String>, Box<dyn std::error::Error + Send + Sync>>> {
+    fn load<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, StoreError>> {
         Box::pin(async { Ok(None) })
     }
 
-    fn save<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a str,
-    ) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
-        Box::pin(async { Err("the vault is read-only".into()) })
+    fn save<'a>(&'a self, _: &'a str, _: &'a str) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
+        Box::pin(async { Err(StoreError::new("the vault is read-only")) })
     }
 
-    fn delete<'a>(
-        &'a self,
-        _: &'a str,
-    ) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
-        Box::pin(async { Err("the vault is read-only".into()) })
+    fn delete<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
+        Box::pin(async { Err(StoreError::new("the vault is read-only")) })
     }
 }
 

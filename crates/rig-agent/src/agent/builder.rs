@@ -70,10 +70,7 @@ impl AgentHook for DynamicContext {
             }
         };
 
-        let request = VectorSearchRequest::builder()
-            .query(query)
-            .samples(self.samples as u64)
-            .build();
+        let request = VectorSearchRequest::new(query, self.samples as u64);
         match index.top_n::<serde_json::Value>(request).await {
             Ok(results) => HookAction::Apply(RequestPatch::new().extra_context(
                 results.into_iter().map(|result| {

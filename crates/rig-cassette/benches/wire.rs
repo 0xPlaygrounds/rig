@@ -833,12 +833,10 @@ fn vector_search(bencher: divan::Bencher, how: &str) {
         FixedEmbedding(Arc::new(vector(7_777))),
     );
     let index = InMemoryVectorStore::from_documents(documents).index(model);
-    let request = VectorSearchRequest::builder()
-        .query("the query")
-        .samples(10);
+    let request = VectorSearchRequest::new("the query", 10);
     let request = match how {
-        "filtered" => request.filter(Filter::eq("kind", json!(1))).build(),
-        _ => request.build(),
+        "filtered" => request.with_filter(Filter::eq("kind", json!(1))),
+        _ => request,
     };
     let search = || futures::executor::block_on(index.top_n_ids(request.clone()));
     let found = or_exit(search(), "the search");

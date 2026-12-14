@@ -81,7 +81,6 @@ impl Wire for Transcriptions {
     type Op = Transcription;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = Value;
     type Decoder = DocumentDecoder<Transcription, Value>;
     type Reassembler = crate::wire::document::Unreassembled;
 

@@ -17,8 +17,7 @@ async fn refreshed_with(reply: MockHttpResponse) -> anyhow::Result<ErrorReport> 
             chatgpt::PROVIDER_NAME,
             r#"{"refresh_token":"synthetic-refresh","expires_at":0}"#,
         )
-        .await
-        .map_err(anyhow::Error::from_boxed)?;
+        .await?;
     let auth = Authenticator::new(
         AuthSource::OAuth,
         store,

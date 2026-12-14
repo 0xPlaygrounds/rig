@@ -345,7 +345,6 @@ impl Wire for Speech {
     type Op = AudioGeneration;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Event = Value;
     type Decoder = DocumentDecoder<AudioGeneration, Value>;
     type Reassembler = crate::wire::document::Unreassembled;
 

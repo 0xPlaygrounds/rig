@@ -197,7 +197,6 @@ impl Wire for OpenAiWire {
     type Op = Completion;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = OpenAiEvent;
     type Decoder = OpenAiDecoder;
     type Reassembler = OpenAiReassembler;
 

@@ -84,11 +84,8 @@ impl VectorStoreIndex for RedisVectorStore {
     //
     // For example, to filter out results with a distance >= 0.2 from our query:
     // ```rust
-    // let req = VectorSearchRequest::builder()
-    //      .query(query)
-    //      .samples(2)
-    //      .filter(Filter::lt("Distance", 0.2))
-    //      .build()?;
+    // let req = VectorSearchRequest::new(query, 2)
+    //      .with_filter(Filter::lt("Distance", 0.2));
     // ```
     type Filter = Filter<serde_json::Value>;
 
@@ -236,10 +233,7 @@ async fn main() -> Result<(), anyhow::Error> {
     println!("\nQuery: '{query}'");
 
     // Create a query
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(2)
-        .build();
+    let req = VectorSearchRequest::new(query, 2);
 
     // Execute the query
     let results = store.top_n::<Document>(req).await?;

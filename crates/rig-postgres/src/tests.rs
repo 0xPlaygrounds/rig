@@ -42,29 +42,22 @@ fn rendered_where(
 }
 
 fn request() -> VectorSearchRequest<PgSearchFilter> {
-    VectorSearchRequest::builder().query("q").samples(5).build()
+    VectorSearchRequest::new("q", 5)
 }
 
 fn thresholded(
     threshold: f64,
     filter: Option<PgSearchFilter>,
 ) -> VectorSearchRequest<PgSearchFilter> {
-    let builder = VectorSearchRequest::builder()
-        .query("q")
-        .samples(5)
-        .threshold(threshold);
+    let request = VectorSearchRequest::new("q", 5).with_threshold(threshold);
     match filter {
-        Some(filter) => builder.filter(filter).build(),
-        None => builder.build(),
+        Some(filter) => request.with_filter(filter),
+        None => request,
     }
 }
 
 fn filtered(filter: PgSearchFilter) -> VectorSearchRequest<PgSearchFilter> {
-    VectorSearchRequest::builder()
-        .query("q")
-        .samples(5)
-        .filter(filter)
-        .build()
+    VectorSearchRequest::new("q", 5).with_filter(filter)
 }
 
 #[test]

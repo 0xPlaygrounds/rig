@@ -759,7 +759,6 @@ impl Wire for Chat {
     type Op = crate::operation::Completion;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = ChatEvent;
     type Decoder = ChatDecoder;
     type Reassembler = document::ChatCompletion;
 

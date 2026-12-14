@@ -449,23 +449,26 @@ pub(crate) mod reply {
             }
         }
 
-        /// Take the next of `items`: an event is absorbed by the fold before
+        /// Deliver `item`: an event is absorbed by the fold before
         /// it leaves. Only unscrubbed errors inherit the reply's request id.
-        pub(crate) fn take(
+        pub(crate) fn deliver(
             &mut self,
-            items: &mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
+            item: Option<Result<Item<Op::Event>, ProviderError>>,
         ) -> Option<Result<Item<Op::Event>, ProviderError>> {
             self.notes.drain(..).for_each(Note::log);
-            Some(match items.pop_front()? {
+            Some(match item? {
                 Ok(Item::Event(event)) => self.fold.absorb(&event).map(|()| Item::Event(event)),
                 Ok(unknown) => Ok(unknown),
-                // A scrubbed chunk failure deliberately has no id, even
-                // when the successful opening supplied one.
-                Err(error) if error.provider_response().is_some_and(|r| r.is_scrubbed()) => {
-                    Err(error)
-                }
-                Err(error) => Err(error.with_provider_request_id(self.request_id.clone())),
+                Err(error) => Err(self.stamp(error)),
             })
+        }
+
+        pub(crate) fn stamp(&self, error: ProviderError) -> ProviderError {
+            if error.provider_response().is_some_and(|r| r.is_scrubbed()) {
+                error
+            } else {
+                error.with_provider_request_id(self.request_id.clone())
+            }
         }
 
         /// Absorb queued items in order, stopping at the first failure.
@@ -474,7 +477,7 @@ pub(crate) mod reply {
             items: &mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
             mut record: impl FnMut(Item<Op::Event>),
         ) -> Result<(), ProviderError> {
-            while let Some(item) = self.take(items) {
+            while let Some(item) = self.deliver(items.pop_front()) {
                 record(item?);
             }
             Ok(())
@@ -877,11 +880,11 @@ pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
     type Payload: WasmCompatSend + 'static;
     /// One unit of a reply, as the transport delivers it.
     type Frame: WasmCompatSend + 'static;
-    /// The decoder's classified event, which the reassembler reads too.
-    type Event: WasmCompatSend + 'static;
-    /// The decoder for one of its replies. Each step lends it a writer
-    /// that lasts that step.
-    type Decoder: Decoder<Self::Op, Self::Frame, Event = Self::Event> + WasmCompatSend + 'static;
+    /// The decoder for one reply. Its [`Decoder::Event`] is the classified
+    /// event the reassembler reads. Each step lends it a writer for that step.
+    type Decoder: Decoder<Self::Op, Self::Frame, Event: WasmCompatSend + 'static>
+        + WasmCompatSend
+        + 'static;
     /// What rebuilds a reply's provider document from its events when the
     /// transport reports no whole document, as for a stream. The driver
     /// hands it every known event before the decoder decodes it, and
@@ -889,7 +892,8 @@ pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
     /// decoders record `raw` themselves names [`document::Unreassembled`];
     /// a completion wire cannot, because it does not
     /// [`Serve`](document::Serves) completions.
-    type Reassembler: document::Reassemble<Self::Event> + document::Serves<Self::Op>;
+    type Reassembler: document::Reassemble<<Self::Decoder as Decoder<Self::Op, Self::Frame>>::Event>
+        + document::Serves<Self::Op>;
 
     /// What the wire says about itself.
     fn describe(&self) -> Descriptor<'_>;

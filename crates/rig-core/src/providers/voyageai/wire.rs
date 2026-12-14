@@ -159,8 +159,7 @@ impl Wire for Embeddings {
     type Op = Embedding;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = VoyageEmbeddingResponse;
-    type Decoder = DocumentDecoder<Embedding, Self::Event>;
+    type Decoder = DocumentDecoder<Embedding, VoyageEmbeddingResponse>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -236,8 +235,7 @@ impl Wire for Rerank {
     type Op = RerankOp;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = Result<RerankApiResponse, String>;
-    type Decoder = DocumentDecoder<RerankOp, Self::Event>;
+    type Decoder = DocumentDecoder<RerankOp, Result<RerankApiResponse, String>>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {

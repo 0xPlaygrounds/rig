@@ -26,14 +26,14 @@ fn insert_documents_query_uses_label_else_default() {
 
 fn request(threshold: Option<f64>, filtered: bool) -> VectorSearchRequest<Neo4jSearchFilter> {
     use rig_core::vector_store::request::SearchFilter;
-    let mut request = VectorSearchRequest::builder().query("q").samples(3);
+    let mut request = VectorSearchRequest::new("q", 3);
     if let Some(threshold) = threshold {
-        request = request.threshold(threshold);
+        request = request.with_threshold(threshold);
     }
     if filtered {
-        request = request.filter(Neo4jSearchFilter::eq("title", "Alien".into()));
+        request = request.with_filter(Neo4jSearchFilter::eq("title", "Alien".into()));
     }
-    request.build()
+    request
 }
 
 fn cypher(threshold: Option<f64>, filtered: bool) -> String {

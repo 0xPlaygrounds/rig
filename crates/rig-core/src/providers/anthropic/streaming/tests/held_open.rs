@@ -1,6 +1,6 @@
 use super::*;
-use crate::http_client::{self, Error, HttpClientExt, RequestBody};
-use crate::wasm_compat::{WasmBoxedStream, WasmCompatSend};
+use crate::http_client::{self, Error, HttpClientExt, RequestBody, ResponseBody};
+use crate::wasm_compat::WasmCompatSend;
 use bytes::Bytes;
 use futures::StreamExt;
 use http::{Request, Response};
@@ -12,12 +12,10 @@ impl HttpClientExt for HeldOpenClient {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl Future<
-        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
-    > + WasmCompatSend
-    + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let stream = futures::stream::iter([Ok(self.0.clone())]).chain(futures::stream::pending());
-        let body: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(stream);
+        let body = ResponseBody::stream(stream);
         std::future::ready(
             Response::builder()
                 .status(http::StatusCode::OK)

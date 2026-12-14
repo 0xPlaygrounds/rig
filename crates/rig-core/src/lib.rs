@@ -64,7 +64,6 @@ pub mod kit;
 pub mod link;
 pub mod live;
 pub mod loaders;
-pub mod markers;
 pub mod model;
 pub use rig_http::observer;
 pub mod operation;

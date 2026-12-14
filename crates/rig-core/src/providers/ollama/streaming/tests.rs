@@ -92,7 +92,7 @@ fn stepped(model: &str, seed: u128, records: &[Value]) -> Vec<Vec<StreamEvent>> 
             &mut out,
         );
         assert!(turn.is_ok(), "the record decodes: {turn:?}");
-        while let Some(item) = reply.state.take(&mut out.events) {
+        while let Some(item) = reply.state.deliver(out.events.pop_front()) {
             if let Ok(Item::Event(event)) = item {
                 taken.push(event);
             }

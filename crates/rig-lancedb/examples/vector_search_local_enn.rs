@@ -50,10 +50,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let vector_store = LanceDbVectorIndex::new(table, model, "id", search_params).await?;
 
     let query = "My boss says I zindle too much, what does that mean?";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query, 1);
 
     // Query the index
     let results = vector_store.top_n_ids(req).await?;

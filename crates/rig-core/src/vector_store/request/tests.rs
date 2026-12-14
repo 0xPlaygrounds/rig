@@ -1,4 +1,4 @@
-use super::{Filter, SearchFilter, SqlCondition};
+use super::{Filter, SearchFilter, SqlCondition, VectorSearchRequest};
 use serde_json::json;
 
 #[test]
@@ -98,4 +98,60 @@ fn sql_condition_keeps_placeholders_through_serde() {
 fn a_search_array_without_its_threshold_is_refused() {
     let read = serde_json::from_str::<super::VectorSearchRequest>(r#"["query", 1]"#);
     assert!(read.is_err(), "{read:?}");
+}
+
+#[test]
+fn a_saved_template_can_be_completed_and_reused() -> anyhow::Result<()> {
+    let template = VectorSearchRequest::template()
+        .with_threshold(0.5)
+        .with_filter(Filter::eq("category", json!("fruit")))
+        .with_samples(8);
+    let saved = serde_json::to_value(&template)?;
+    anyhow::ensure!(
+        saved
+            == json!({
+                "query": null, "samples": 8, "threshold": 0.5,
+                "filter": {"eq": ["category", "fruit"]}
+            }),
+        "unexpected template: {saved}"
+    );
+    anyhow::ensure!(serde_json::from_value::<VectorSearchRequest>(saved.clone()).is_err());
+    let restored: VectorSearchRequest<Filter<serde_json::Value>, ()> =
+        serde_json::from_value(saved)?;
+    let first = restored.clone().with_query("apple");
+    let second = restored.with_query("pear");
+    anyhow::ensure!(first.query() == "apple" && second.query() == "pear");
+    anyhow::ensure!(second.samples() == 8 && second.threshold() == Some(0.5));
+    anyhow::ensure!(
+        second
+            .filter()
+            .is_some_and(|f| f.satisfies(&json!({"category": "fruit"})))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_saved_query_accepts_late_samples_and_replacements() -> anyhow::Result<()> {
+    let saved = json!({"query": "apple", "samples": null});
+    anyhow::ensure!(serde_json::from_value::<VectorSearchRequest>(saved.clone()).is_err());
+    let template: VectorSearchRequest<Filter<serde_json::Value>, String, ()> =
+        serde_json::from_value(saved)?;
+    let request = template.with_samples(3);
+    anyhow::ensure!(request.query() == "apple");
+    let request = request
+        .with_filter(Filter::eq("id", json!(1)))
+        .with_threshold(0.5)
+        .with_query("")
+        .with_samples(0)
+        .with_threshold(-2.0)
+        .with_filter(Filter::eq("id", json!(2)));
+    let restored: VectorSearchRequest = serde_json::from_value(serde_json::to_value(request)?)?;
+    anyhow::ensure!(restored.query().is_empty() && restored.samples() == 0);
+    anyhow::ensure!(restored.threshold() == Some(-2.0));
+    anyhow::ensure!(
+        restored
+            .filter()
+            .is_some_and(|f| f.satisfies(&json!({"id": 2})))
+    );
+    Ok(())
 }

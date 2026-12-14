@@ -33,11 +33,8 @@ async fn id_search_keeps_the_same_candidates_as_document_search() -> anyhow::Res
         HelixDB::with_client(Some(&server.base_url()), None, None, client),
         MockEmbeddings::model(),
     );
-    let req = VectorSearchRequest::<Filter<serde_json::Value>>::builder()
-        .query("document")
-        .samples(3)
-        .filter(Filter::eq("status", json!("active")))
-        .build();
+    let req = VectorSearchRequest::<Filter<serde_json::Value>>::new("document", 3)
+        .with_filter(Filter::eq("status", json!("active")));
 
     let documents = store.top_n::<serde_json::Value>(req.clone()).await?;
     let ids = store.top_n_ids(req).await?;

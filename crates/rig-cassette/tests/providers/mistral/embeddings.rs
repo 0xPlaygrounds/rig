@@ -36,10 +36,7 @@ async fn derive_embeddings_and_vector_search() {
 
     let vector_store = InMemoryVectorStore::from_documents(embeddings);
     let index = vector_store.index(embedding_model);
-    let request = VectorSearchRequest::builder()
-        .query("Hello world")
-        .samples(1)
-        .build();
+    let request = VectorSearchRequest::new("Hello world", 1);
     let results = index
         .top_n::<Greetings>(request)
         .await

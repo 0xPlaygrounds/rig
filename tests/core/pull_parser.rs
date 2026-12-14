@@ -2,7 +2,7 @@
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use rig::completion::CompletionRequest;
-use rig_core::http_client::{Error, Request, RequestBody, Response};
+use rig_core::http_client::{Error, Request, RequestBody, Response, ResponseBody};
 use rig_core::{
     http_client::{self, HttpClientExt},
     providers::{anthropic::wire::AnthropicConfig, openai::OpenAIConfig},
@@ -47,11 +47,9 @@ impl HttpClientExt for Replay {
     fn send(
         &self,
         _: Request<RequestBody>,
-    ) -> impl Future<
-        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
-    > + WasmCompatSend
-    + 'static {
-        let body: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(Chunks {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
+        let body = ResponseBody::stream(Chunks {
             replay: self.clone(),
             offset: 0,
             pending: false,

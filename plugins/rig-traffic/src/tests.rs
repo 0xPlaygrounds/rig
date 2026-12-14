@@ -44,9 +44,7 @@ fn request(app: &mut App) -> bool {
         .body(Bytes::from_static(b"{\"model\":\"m\"}").into())
         .ok()
         .and_then(|request| bevy_tasks::block_on(http.send(request)).ok())
-        .and_then(|response| {
-            bevy_tasks::block_on(rig_core::http_client::read_all(response.into_body())).ok()
-        })
+        .and_then(|response| bevy_tasks::block_on(response.into_body().read_all()).ok())
         .is_some()
 }
 

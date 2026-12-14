@@ -531,9 +531,7 @@ async fn a_success_whose_body_failed_refuses_the_recording_and_an_unread_one_doe
         .await
         .expect("the reply starts");
     assert!(
-        rig_core::http_client::read_all(cut.into_body())
-            .await
-            .is_err(),
+        cut.into_body().read_all().await.is_err(),
         "the body read should fail"
     );
     let unread = http
@@ -824,9 +822,7 @@ async fn a_request_cancelled_before_its_headers_refuses_the_recording() {
     let http = cassette.direct_http();
 
     let done = http.checked(post(&origin, "done")).await.expect("a reply");
-    rig_core::http_client::read_all(done.into_body())
-        .await
-        .expect("a body");
+    done.into_body().read_all().await.expect("a body");
     let cancelled = tokio::time::timeout(
         std::time::Duration::from_millis(200),
         http.checked(post(&origin, "cancelled")),
@@ -1597,9 +1593,7 @@ async fn interactions_are_kept_in_the_order_they_started() {
         read.extend_from_slice(&chunk);
     }
     let next = http.checked(post(&origin, "next")).await.expect("a reply");
-    rig_core::http_client::read_all(next.into_body())
-        .await
-        .expect("the body");
+    next.into_body().read_all().await.expect("the body");
     drop(stream);
 
     cassette

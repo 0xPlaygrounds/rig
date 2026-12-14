@@ -67,10 +67,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let query = "What is a linglingdong?";
     println!("\nSearching for: {query}");
 
-    let request = VectorSearchRequest::builder()
-        .query(query)
-        .samples(3)
-        .build();
+    let request = VectorSearchRequest::new(query, 3);
 
     let results = vector_store.top_n::<Word>(request).await?;
 

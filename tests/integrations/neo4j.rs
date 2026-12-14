@@ -157,10 +157,7 @@ async fn vector_search_test() {
         .expect("");
 
     let query = "What is a glarb?";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query, 1);
 
     // Query the index
     let results = index.top_n::<serde_json::Value>(req).await.expect("");

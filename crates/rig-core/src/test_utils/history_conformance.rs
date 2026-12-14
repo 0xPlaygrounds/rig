@@ -49,7 +49,7 @@ pub fn cut<W: Wire<Op = Completion>>(
     }
     let mut shared = reply.state;
     let mut items = Vec::new();
-    while let Some(item) = shared.take(&mut emitted.events) {
+    while let Some(item) = shared.deliver(emitted.events.pop_front()) {
         match item {
             Ok(item) => items.push(item),
             Err(error) => {

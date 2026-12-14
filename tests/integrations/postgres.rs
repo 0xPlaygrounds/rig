@@ -219,10 +219,7 @@ async fn vector_search_test() {
     assert_eq!(documents_count, 3);
 
     let query = "What does \"glarb-glarb\" mean?";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query, 1);
 
     // search for a document
     let results = vector_store
@@ -274,19 +271,16 @@ async fn vector_search_test() {
     // The best match's cosine similarity is `1 - distance`; a threshold just
     // below it must keep that row, one just above it must drop every row.
     let best_similarity = 1.0 - distance;
-    let filtered = VectorSearchRequest::builder()
-        .query(query)
-        .samples(3)
-        .threshold(best_similarity - 0.05)
-        .filter(
+    let filtered = VectorSearchRequest::new(query, 3)
+        .with_threshold(best_similarity - 0.05)
+        .with_filter(
             PgSearchFilter::eq("document->>'name'", json!("glarb-glarb")).and(
                 PgSearchFilter::member(
                     "document->>'name'",
                     vec![json!("glarb-glarb"), json!("flurbo")],
                 ),
             ),
-        )
-        .build();
+        );
     let results = vector_store
         .top_n::<Word>(filtered)
         .await
@@ -294,22 +288,15 @@ async fn vector_search_test() {
     assert_eq!(results.len(), 1, "only glarb-glarb passes the filter");
     assert_eq!(results[0].document.name, "glarb-glarb");
 
-    let single_condition = VectorSearchRequest::builder()
-        .query(query)
-        .samples(3)
-        .filter(PgSearchFilter::eq("document->>'name'", json!("flurbo")))
-        .build();
+    let single_condition = VectorSearchRequest::new(query, 3)
+        .with_filter(PgSearchFilter::eq("document->>'name'", json!("flurbo")));
     let results = vector_store
         .top_n_ids(single_condition)
         .await
         .expect("a single-condition filter must render `WHERE <cond>`");
     assert_eq!(results.len(), 1);
 
-    let too_similar = VectorSearchRequest::builder()
-        .query(query)
-        .samples(3)
-        .threshold(best_similarity + 0.05)
-        .build();
+    let too_similar = VectorSearchRequest::new(query, 3).with_threshold(best_similarity + 0.05);
     let results = vector_store
         .top_n_ids(too_similar)
         .await
@@ -322,16 +309,13 @@ async fn vector_search_test() {
     // `like`, `similar_to` and `between` bind their patterns and bounds, so a
     // pattern can be built at runtime and a `$` in it is matched literally.
     let prefix = names[1].split('-').next().unwrap_or_default();
-    let bound_patterns = VectorSearchRequest::builder()
-        .query(query)
-        .samples(3)
-        .threshold(best_similarity - 0.05)
-        .filter(
+    let bound_patterns = VectorSearchRequest::new(query, 3)
+        .with_threshold(best_similarity - 0.05)
+        .with_filter(
             PgSearchFilter::like("document->>'name'", format!("{prefix}%"))
                 .and(PgSearchFilter::like("document->>'name'", "%$%").not())
                 .and(PgSearchFilter::between("length(document->>'name')", 5..=11)),
-        )
-        .build();
+        );
     let results = vector_store
         .top_n::<Word>(bound_patterns)
         .await
@@ -343,14 +327,10 @@ async fn vector_search_test() {
     );
     assert_eq!(results[0].document.name, "glarb-glarb");
 
-    let similar = VectorSearchRequest::builder()
-        .query(query)
-        .samples(3)
-        .filter(PgSearchFilter::similar_to(
-            "document->>'name'",
-            "(flurbo|linglingdong)",
-        ))
-        .build();
+    let similar = VectorSearchRequest::new(query, 3).with_filter(PgSearchFilter::similar_to(
+        "document->>'name'",
+        "(flurbo|linglingdong)",
+    ));
     let mut results = vector_store
         .top_n::<Word>(similar)
         .await

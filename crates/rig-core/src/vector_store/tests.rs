@@ -110,10 +110,7 @@ async fn vector_store_index_remains_a_tool() {
     let index = TestIndex {
         queries: queries.clone(),
     };
-    let request = VectorSearchRequest::builder()
-        .query("answer")
-        .samples(1)
-        .build();
+    let request = VectorSearchRequest::new("answer", 1);
     let output = Tool::call(&index, &mut ToolContext::default(), request)
         .await
         .expect("vector tool call should succeed");
@@ -137,11 +134,8 @@ async fn vector_store_index_remains_a_tool() {
 
 #[tokio::test]
 async fn dynamic_native_filter_preserves_backend_documents() {
-    let request = VectorSearchRequest::builder()
-        .query("answer")
-        .samples(1)
-        .filter(Filter::eq("tag", json!("example")))
-        .build();
+    let request =
+        VectorSearchRequest::new("answer", 1).with_filter(Filter::eq("tag", json!("example")));
 
     let outcome = crate::serve::serve_inline(
         &crate::serve::ErasedHandler::new(crate::serve::adapters::RetrieveAdapter::new(

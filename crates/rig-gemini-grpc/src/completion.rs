@@ -67,7 +67,6 @@ impl Wire for GenerateContent {
     /// Each reply's REST chunk, transcoded once by the transport
     /// ([`rest_chunk`]) and read by the Gemini API's decoder.
     type Frame = GenerateContentChunk;
-    type Event = GenerateContentChunk;
     type Decoder = GenerateContentDecoder;
     type Reassembler = Document;
 

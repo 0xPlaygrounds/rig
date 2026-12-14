@@ -23,7 +23,7 @@ use super::{Exchange, LONGEST_TIMER, Model, Reply, Transport};
 use crate::error::{FailureClass, ProviderError};
 use crate::observer::{AttemptMeta, CallId};
 use crate::session::{Clock as SessionClock, LinkSession};
-use crate::streaming::{Item, Reading, Streamed};
+use crate::streaming::{Reading, Streamed, Taken};
 use crate::telemetry::{ProviderRequestSpan, RequestTelemetry, ResponseTelemetry};
 use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync};
 use crate::wire::{Call, Mode, Operation, State, Wire};
@@ -914,7 +914,6 @@ struct PlannedReading<W: Wire, T: Transport<W>> {
     permit: Option<Permit>,
     stage: Stage<W>,
     placeholder_state: State<W::Op>,
-    placeholder_items: VecDeque<Result<Item<<W::Op as Operation>::Event>, ProviderError>>,
 }
 
 impl<W: Wire, T: Transport<W>> Model<W, T> {
@@ -971,7 +970,6 @@ impl<W: Wire, T: Transport<W>> Model<W, T> {
             permit: None,
             stage: Stage::Init,
             placeholder_state: State::new(placeholder_fold),
-            placeholder_items: VecDeque::new(),
         });
         Ok(Streamed::new(reading, span, provider))
     }
@@ -1421,18 +1419,10 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
         }
     }
 
-    fn reply(
-        &mut self,
-    ) -> (
-        &mut State<W::Op>,
-        &mut VecDeque<Result<Item<<W::Op as Operation>::Event>, ProviderError>>,
-    ) {
+    fn take(&mut self, usage: bool) -> Option<Taken<<W::Op as Operation>::Event>> {
         match &mut self.stage {
-            Stage::Committed(attempt) => (
-                &mut attempt.session.machine.state,
-                &mut attempt.session.tx.events,
-            ),
-            _ => (&mut self.placeholder_state, &mut self.placeholder_items),
+            Stage::Committed(attempt) => Reading::take(&mut attempt.session, usage),
+            _ => self.placeholder_state.take_next(usage, || None),
         }
     }
 
@@ -1460,7 +1450,6 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
                         attempt.finish_cancelled(now);
                     }
                 }
-                self.placeholder_items.clear();
                 self.stage = Stage::Done;
             }
         }

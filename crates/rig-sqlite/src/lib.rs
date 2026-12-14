@@ -1663,10 +1663,7 @@ fn sqlite_json_operator_operand_len(operand: &str) -> Option<usize> {
 ///
 /// // Create index and search
 /// let index = vector_store.index(model);
-/// let req = VectorSearchRequest::builder()
-///     .query("Example query")
-///     .samples(2)
-///     .build();
+/// let req = VectorSearchRequest::new("Example query", 2);
 /// let results = index.top_n::<Document>(req).await?;
 /// # let _ = results;
 /// # Ok(())

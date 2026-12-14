@@ -19,7 +19,7 @@ use bytes::Bytes;
 use serde::Deserialize;
 
 use crate::error::ProviderError;
-use crate::http_client::{self, DynHttpClient, HttpClientExt, RequestBody};
+use crate::http_client::{BodyEnd, DynHttpClient, HttpClientExt, RequestBody};
 use crate::providers::auth::AuthContext;
 use crate::providers::chatgpt::signed_in_config;
 
@@ -64,29 +64,22 @@ pub(crate) async fn account_models_with_limits(
             .extensions_mut()
             .insert(crate::wire::Mode::Streaming);
         let response = http.send(request).await?;
-        let (parts, stream) = response.into_parts();
-        let read = http_client::read_bounded(stream, limit).await;
+        let (parts, body) = response.into_parts();
+        let read = body.read_bounded(limit).await;
         let why = format!("ChatGPT model list is larger than the {limit}-byte limit");
         if !parts.status.is_success() {
-            let mut text = match read.failure {
-                Some(error) if read.bytes.is_empty() => {
-                    format!("failed to read error response body: {error}")
-                }
-                _ => String::from_utf8_lossy(&read.bytes).into_owned(),
-            };
-            if read.truncated {
+            let mut text = read.diagnostic();
+            if matches!(read.end, BodyEnd::Truncated) {
                 text = format!("{text}\n{why}");
             }
             return Err(ProviderError::from_http_response(parts.status, text)
                 .with_response_headers(Some(parts.headers)));
         }
-        if read.truncated {
-            return Err(ProviderError::Response(why));
-        }
-        if let Some(error) = read.failure {
-            return Err(error.into());
-        }
-        let body = read.bytes;
+        let body = match read.end {
+            BodyEnd::Complete => read.bytes,
+            BodyEnd::Truncated => return Err(ProviderError::Response(why)),
+            BodyEnd::Failed(error) => return Err(error.into()),
+        };
         let list: ModelList = serde_json::from_slice(&body)?;
         if list.models.len() > 1024 {
             return Err(ProviderError::Response(

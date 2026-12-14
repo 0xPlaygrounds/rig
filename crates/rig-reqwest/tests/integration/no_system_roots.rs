@@ -7,7 +7,7 @@
 #![allow(clippy::expect_used)]
 
 use bytes::Bytes;
-use rig_http::http_client::{HttpClientExt, Request, RequestBody, read_all};
+use rig_http::http_client::{HttpClientExt, Request, RequestBody};
 use rig_reqwest::ReqwestClient;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -54,6 +54,6 @@ async fn plain_http_works_on_a_host_without_ca_certificates() {
         .await
         .expect("a reply in time")
         .expect("a plain-http reply without system roots");
-    let body = read_all(response.into_body()).await.expect("the body");
+    let body = response.into_body().read_all().await.expect("the body");
     assert_eq!(body, Bytes::from_static(b"hello"));
 }

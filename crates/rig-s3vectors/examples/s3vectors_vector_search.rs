@@ -67,10 +67,7 @@ async fn main() -> Result<(), anyhow::Error> {
 
     store.insert_documents(documents).await?;
     let query = "What is a linglingdong?";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(2)
-        .build();
+    let req = VectorSearchRequest::new(query, 2);
 
     let results = store.top_n::<Word>(req).await?;
 

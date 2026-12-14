@@ -64,10 +64,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let query = "Which dish is a Roman pasta recipe made with eggs, pecorino romano, black pepper, and guanciale?";
     println!("Attempting vector search with query: {query}");
 
-    let req = VectorSearchRequest::builder()
-        .query(query.to_string())
-        .samples(3)
-        .build();
+    let req = VectorSearchRequest::new(query.to_string(), 3);
 
     let results = vector_store.top_n::<TopicDefinition>(req).await?;
 
@@ -101,11 +98,7 @@ async fn main() -> Result<(), anyhow::Error> {
     println!(
         "Attempting vector search with cosine similarity threshold of {midpoint} and query: {query}"
     );
-    let req = VectorSearchRequest::builder()
-        .query(query.to_string())
-        .samples(1)
-        .threshold(midpoint)
-        .build();
+    let req = VectorSearchRequest::new(query.to_string(), 1).with_threshold(midpoint);
 
     let results = vector_store.top_n::<TopicDefinition>(req).await?;
 

@@ -3,14 +3,14 @@
 //! `store: false`), recording read, single-attempt no-retry semantics on 500,
 //! and scrubbed error `Display`/`Debug`.
 
-use rig_core::wasm_compat::WasmBoxedStream;
+use rig_core::wasm_compat::WasmCompatSend;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Result, ensure};
-use http::StatusCode;
-use rig_core::http_client::{self, Error, HttpClientExt, Request, RequestBody};
+use http::{Response, StatusCode};
+use rig_core::http_client::{self, Error, HttpClientExt, Request, RequestBody, ResponseBody};
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::live_api::{
     ForkOverrides, LiveApiError, LiveApiErrorClass, MediaSession, MediaTransport, SipCredentials,
@@ -227,13 +227,8 @@ async fn live_http_requests_never_follow_redirects_and_scrub_transport_status_bo
         fn send(
             &self,
             _req: Request<RequestBody>,
-        ) -> impl std::future::Future<
-            Output = Result<
-                http::Response<WasmBoxedStream<'static, Result<http_client::Bytes, Error>>>,
-                Error,
-            >,
-        > + Send
-        + 'static {
+        ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+        {
             std::future::ready(Err(http_client::Error::non_success_with_details(
                 StatusCode::BAD_GATEWAY,
                 http::HeaderMap::new(),

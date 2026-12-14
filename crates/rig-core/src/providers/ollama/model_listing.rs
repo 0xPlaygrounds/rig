@@ -58,8 +58,7 @@ impl Wire for Models {
     type Op = ModelListing;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = ListModelsResponse;
-    type Decoder = DocumentDecoder<ModelListing, Self::Event>;
+    type Decoder = DocumentDecoder<ModelListing, ListModelsResponse>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {

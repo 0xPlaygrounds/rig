@@ -52,7 +52,6 @@ impl Wire for Embeddings {
     type Op = Embedding;
     type Payload = Vec<(String, EmbedContentRequest)>;
     type Frame = (String, proto::EmbedContentResponse);
-    type Event = (String, proto::EmbedContentResponse);
     type Decoder = EmbeddingsDecoder;
     type Reassembler = rig_core::wire::document::Unreassembled;
 

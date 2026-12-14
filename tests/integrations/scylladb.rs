@@ -106,10 +106,7 @@ async fn vector_search_test() {
 
     println!("Documents inserted successfully");
     let query = "What is a glarb?";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query, 1);
 
     // Test vector search
     let results = vector_store
@@ -156,10 +153,7 @@ async fn vector_search_test() {
     assert_eq!(result_id, id);
 
     let query = "What is a linglingdong?";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query, 1);
 
     // Test with different query
     let results2 = vector_store

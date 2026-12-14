@@ -53,10 +53,7 @@ fn embedding_seam_and_vector_search_record_on_the_span() {
                 }],
             )]);
             let index = store.index(model);
-            let request = VectorSearchRequest::builder()
-                .query("hello")
-                .samples(1)
-                .build();
+            let request = VectorSearchRequest::new("hello", 1);
             let hits: Vec<crate::vector_store::VectorSearchResult<String>> =
                 index.top_n(request).await.expect("search succeeds");
             assert_eq!(hits.len(), 1);

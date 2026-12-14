@@ -102,10 +102,7 @@ async fn vector_search_test() {
     let vector_store = QdrantVectorStore::new(client, model, query_params.build());
 
     let query = "What is a linglingdong?";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query, 1);
 
     let results = vector_store.top_n::<serde_json::Value>(req).await.unwrap();
 

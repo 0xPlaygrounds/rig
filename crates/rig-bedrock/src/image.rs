@@ -60,7 +60,6 @@ impl Wire for Images {
     type Op = ImageGeneration;
     type Payload = InvokeModel;
     type Frame = Vec<u8>;
-    type Event = Vec<u8>;
     type Decoder = ImagesDecoder;
     type Reassembler = rig_core::wire::document::Unreassembled;
 

@@ -1,7 +1,7 @@
 use super::*;
 use crate::Model;
 use crate::test_utils::MockStreamEvent;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 
 /// The stream a scripted reply opens.
 fn stream_of(events: Vec<MockStreamEvent>) -> Streamed<Completion> {
@@ -37,12 +37,129 @@ async fn an_error_is_the_last_item_and_finish_returns_it() {
     assert_eq!(partial.text(), "kept", "the text taken so far stays");
     let finished = stream.finish().await.expect_err("the error stands");
     assert_eq!(finished.to_string(), yielded.to_string());
-    // Items behind an error are dropped with it, as when a fold rejects the first of a frame's.
-    let mut stream = stream_of(vec![]);
-    let items = stream.reading.reply().1;
-    items.extend((0..2).map(|_| Err(ProviderError::Truncated)));
-    assert!(stream.next().await.is_some_and(|item| item.is_err()));
-    assert!(stream.reading.reply().1.is_empty());
+}
+
+#[test]
+fn items_behind_an_error_are_dropped_with_it() {
+    use crate::driver::{Opened, Opening, Reply};
+    use crate::providers::anthropic::streaming::MessagesDecoder;
+    use crate::providers::anthropic::wire::Quirks;
+    use crate::wire::document::Unreassembled;
+
+    let decoder = MessagesDecoder::new(Quirks::anthropic());
+    let fold = ReplyFold::relayed("anthropic");
+    let reply = Reply::new(fold, decoder, None::<Unreassembled>);
+    let opening = Opening::ready(Opened::new(futures::stream::pending()));
+    let mut reading = LinkSession::new(reply, opening);
+    reading
+        .tx
+        .events
+        .extend((0..2).map(|_| Err(ProviderError::Truncated)));
+    let mut stream = Streamed::<Completion>::new(Box::new(reading), tracing::Span::none(), "test");
+    assert!(matches!(stream.next().now_or_never(), Some(Some(Err(_)))));
+    assert!(stream.reading.take(false).is_none());
+}
+
+/// A turn can fail after writing both usage and items, including an earlier error.
+struct LastTurn {
+    state: State<Completion>,
+    items: std::collections::VecDeque<Result<Item<StreamEvent>, ProviderError>>,
+    queued: bool,
+    link: Option<Arc<()>>,
+}
+
+impl Reading<Completion> for LastTurn {
+    fn poll_turn(
+        &mut self,
+        _: &mut Context<'_>,
+        _: &Instant,
+    ) -> Poll<Result<ControlFlow<()>, ProviderError>> {
+        assert!(self.state.request_id.is_none(), "polled past the last turn");
+        self.state.request_id = Some("opening".into());
+        self.state.usage = Some(crate::completion::Usage::new().input_tokens(7));
+        let text = crate::message::AssistantContent::text("kept");
+        for event in StreamEvent::whole(Part::new(0), &text) {
+            self.items.push_back(Ok(Item::Event(event)));
+        }
+        if self.queued {
+            let error = ProviderError::from_provider_body("queued")
+                .with_provider_request_id(Some("provider".into()));
+            self.items.push_back(Err(error));
+        }
+        Poll::Ready(Err(ProviderError::from_provider_body("tail")))
+    }
+
+    fn take(&mut self, usage: bool) -> Option<Taken<StreamEvent>> {
+        self.state.take_next(usage, || self.items.pop_front())
+    }
+
+    fn state(&self) -> &State<Completion> {
+        &self.state
+    }
+
+    fn abort(&mut self) {
+        self.link = None;
+        self.items.clear();
+    }
+
+    fn into_state(self: Box<Self>) -> State<Completion> {
+        self.state
+    }
+}
+
+#[test]
+fn a_failed_turn_drains_before_exposing_the_first_error() {
+    for (queued, cancel) in [(false, false), (true, false), (false, true)] {
+        let link = Arc::new(());
+        let reading = LastTurn {
+            state: State::new(ReplyFold::relayed("test")),
+            items: Default::default(),
+            queued,
+            link: Some(link.clone()),
+        };
+        let mut stream = Streamed::new(Box::new(reading), tracing::Span::none(), "test");
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            stream.poll_taken(&mut cx, true),
+            Poll::Ready(Some(Taken::Usage(usage))) if usage.input_tokens == Some(7)
+        ));
+        assert!(stream.partial().choice.is_empty());
+        let text = crate::message::AssistantContent::text("kept");
+        for expected in StreamEvent::whole(Part::new(0), &text) {
+            assert!(matches!(
+                stream.poll_item(&mut cx),
+                Poll::Ready(Some(Ok(Item::Event(event)))) if event == expected
+            ));
+        }
+        let partial = stream.partial();
+        assert_eq!(partial.text(), "kept");
+        assert_eq!(partial.provider_request_id.as_deref(), Some("opening"));
+        assert!(partial.error.is_none());
+        assert_eq!(Arc::strong_count(&link), 2);
+        if cancel {
+            drop(stream);
+            assert_eq!(Arc::strong_count(&link), 1);
+            continue;
+        }
+        let Poll::Ready(Some(Err(error))) = stream.poll_item(&mut cx) else {
+            panic!("expected the first error immediately after the items");
+        };
+        assert_eq!(Arc::strong_count(&link), 1);
+        assert_eq!(stream.partial().error, Some(error.to_string()));
+        assert!(matches!(stream.poll_item(&mut cx), Poll::Ready(None)));
+        let Some(Err(finished)) = stream.finish().now_or_never() else {
+            panic!("finish must keep the failure without polling again");
+        };
+        let (body, id) = if queued {
+            ("queued", "provider")
+        } else {
+            ("tail", "opening")
+        };
+        for failure in [error, finished] {
+            assert_eq!(failure.provider_response_body(), Some(body));
+            assert_eq!(failure.provider_request_id(), Some(id));
+        }
+    }
 }
 
 /// A reply the provider did not end is a failed turn by construction: its
@@ -113,4 +230,58 @@ async fn partial_usage_survives_a_relay_round_trip() {
     let mut relay = Streamed::<Completion>::relay("test", Box::pin(events)).into_relay();
     assert!(matches!(relay.next().await, Some(Ok(Relayed::Origin(_)))));
     assert_eq!(relay.next().await, Some(Ok(Relayed::Usage(usage))));
+}
+
+#[test]
+fn forwarding_waits_for_the_origin_without_reading_past_it() {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let mut relay = Streamed::<Completion>::relay("relay", Box::pin(rx)).into_relay();
+    assert!(relay.next().now_or_never().is_none());
+    let origin = Relayed::Origin(crate::message::Origin::new("api", "source", "model"));
+    tx.unbounded_send(Ok(origin.clone()))
+        .expect("receiver open");
+    assert_eq!(relay.next().now_or_never(), Some(Some(Ok(origin))));
+    drop(relay);
+    assert!(tx.is_closed());
+}
+
+#[test]
+fn cumulative_usage_survives_partial_reads_and_interruption() {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let mut stream = Streamed::<Completion>::relay("relay", Box::pin(rx));
+    for count in [0, 2, 5] {
+        let usage = crate::completion::Usage::new().output_tokens(count);
+        tx.unbounded_send(Ok(Relayed::Usage(usage)))
+            .expect("receiver open");
+        assert!(stream.next().now_or_never().is_none());
+        assert_eq!(stream.partial().usage, usage);
+    }
+    drop(tx);
+    assert!(matches!(stream.next().now_or_never(), Some(None)));
+    assert_eq!(stream.partial().usage.output_tokens, Some(5));
+    assert!(matches!(
+        stream.finish().now_or_never(),
+        Some(Err(ProviderError::Truncated))
+    ));
+}
+
+#[test]
+fn a_headerless_first_report_survives_forwarding_once() {
+    let usage = crate::completion::Usage::new().input_tokens(9);
+    let events = futures::stream::iter([
+        Ok(Relayed::Usage(usage)),
+        Ok(Relayed::Origin(crate::message::Origin::new(
+            "api", "late", "model",
+        ))),
+    ]);
+    let mut relay = Streamed::<Completion>::relay("fallback", Box::pin(events)).into_relay();
+    assert!(matches!(
+        relay.next().now_or_never(),
+        Some(Some(Ok(Relayed::Origin(origin)))) if origin.provider == "fallback"
+    ));
+    assert_eq!(
+        relay.next().now_or_never(),
+        Some(Some(Ok(Relayed::Usage(usage))))
+    );
+    assert_eq!(relay.next().now_or_never(), Some(None));
 }

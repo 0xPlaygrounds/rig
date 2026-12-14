@@ -30,7 +30,7 @@ use std::task::{Context, Poll, ready};
 use futures::{Sink, Stream};
 use http::{Request, Response};
 
-use crate::http_client::{Error, HttpClientExt, NoBody, RequestBody};
+use crate::http_client::{Error, HttpClientExt, NoBody, RequestBody, ResponseBody};
 use crate::wasm_compat::{WasmBoxedStream, WasmCompatSend, WasmCompatSync};
 use crate::ws_client::{ConnectOptions, Frame, WebSocket, WebSocketClientExt};
 
@@ -299,7 +299,7 @@ impl Drop for ObservationGuard {
 }
 
 struct ObservedStream {
-    inner: WasmBoxedStream<'static, Result<bytes::Bytes, Error>>,
+    inner: ResponseBody,
     guard: ObservationGuard,
 }
 
@@ -308,7 +308,7 @@ impl Stream for ObservedStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        match ready!(this.inner.as_mut().poll_next(cx)) {
+        match ready!(Pin::new(&mut this.inner).poll_next(cx)) {
             Some(Ok(chunk)) => {
                 this.guard.observer.observe(Observation::Chunk {
                     call: this.guard.call,
@@ -343,10 +343,8 @@ where
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<
-        Output = Result<Response<WasmBoxedStream<'static, Result<bytes::Bytes, Error>>>, Error>,
-    > + WasmCompatSend
-    + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let inner = self.inner.clone();
         async move {
             let Some(observer) = current_observer() else {
@@ -365,15 +363,12 @@ where
             let guard = ObservationGuard::new(Arc::clone(&observer), call, attempt);
             match inner.send(req).await {
                 Ok(response) => {
-                    let (parts, body) = response.into_parts();
                     observer.observe(Observation::Status {
                         call,
                         attempt,
-                        status: parts.status.as_u16(),
+                        status: response.status().as_u16(),
                     });
-                    let observed_body: WasmBoxedStream<'static, Result<bytes::Bytes, Error>> =
-                        Box::pin(ObservedStream { inner: body, guard });
-                    Ok(Response::from_parts(parts, observed_body))
+                    Ok(response.map(|inner| ResponseBody::stream(ObservedStream { inner, guard })))
                 }
                 Err(err) => {
                     guard.interrupt();

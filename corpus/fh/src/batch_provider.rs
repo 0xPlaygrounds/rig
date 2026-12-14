@@ -453,17 +453,12 @@ async fn send(
         .map_err(|error| error.to_string())?;
     let (reply, body) = response.into_parts();
     if reply.status.is_success() {
-        return http_client::read_all(body)
-            .await
-            .map_err(|error| error.to_string());
+        return body.read_all().await.map_err(|error| error.to_string());
     }
-    let read = http_client::read_bounded(body, http_client::DEFAULT_ERROR_BODY_LIMIT).await;
-    let text = match read.failure {
-        Some(error) if read.bytes.is_empty() => {
-            format!("failed to read error response body: {error}")
-        }
-        _ => String::from_utf8_lossy(&read.bytes).into_owned(),
-    };
+    let read = body
+        .read_bounded(http_client::DEFAULT_ERROR_BODY_LIMIT)
+        .await;
+    let text = read.diagnostic();
     Err(format!("{}: {text}", reply.status))
 }
 

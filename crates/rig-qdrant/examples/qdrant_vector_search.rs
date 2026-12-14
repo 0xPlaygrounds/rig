@@ -78,23 +78,17 @@ async fn main() -> Result<(), anyhow::Error> {
         .map_err(|err| anyhow!("Couldn't insert documents: {err}"))?;
 
     let query = "What is a linglingdong?";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query, 1);
 
     let results = vector_store.top_n::<Word>(req).await?;
 
     println!("Results: {results:?}");
 
-    let filtered_req = VectorSearchRequest::<QdrantFilter>::builder()
-        .query(query)
-        .samples(1)
-        .filter(QdrantFilter::eq(
+    let filtered_req =
+        VectorSearchRequest::<QdrantFilter>::new(query, 1).with_filter(QdrantFilter::eq(
             "id",
             serde_json::json!("f9e17d59-32e5-440c-be02-b2759a654824"),
-        ))
-        .build();
+        ));
 
     let filtered_results = vector_store.top_n::<Word>(filtered_req).await?;
 

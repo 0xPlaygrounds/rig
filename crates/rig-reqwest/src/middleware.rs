@@ -1,12 +1,10 @@
 //! The middleware client: a `reqwest_middleware` client the transport sends
 //! through.
 
-use rig_http::http_client::{Bytes, HttpClientExt, Request, RequestBody, Response};
-use rig_http::wasm_compat::{WasmBoxedStream, WasmCompatSend};
+use rig_http::http_client::{HttpClientExt, Request, RequestBody, Response, ResponseBody};
+use rig_http::wasm_compat::WasmCompatSend;
 
-use super::{
-    Error, Execute, Payload, from_reqwest, into_response, is_transient, multipart_form, send_with,
-};
+use super::{Error, Execute, Payload, from_reqwest, is_transient, send_with};
 
 /// A configured middleware client implementing [`HttpClientExt`].
 ///
@@ -117,4 +115,12 @@ fn wrapped_transient(error: &(dyn std::error::Error + 'static)) -> bool {
     true
 }
 
-http_client_ext!(ReqwestMiddlewareClient);
+impl HttpClientExt for ReqwestMiddlewareClient {
+    fn send(
+        &self,
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
+        send_with(self, req)
+    }
+}

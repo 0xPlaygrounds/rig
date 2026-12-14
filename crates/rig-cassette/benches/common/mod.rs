@@ -15,7 +15,9 @@ use rig_core::completion::{
     ToolDefinition,
 };
 use rig_core::error::ProviderError;
-use rig_core::http_client::{self, Bytes, Error, HttpClientExt, Request, RequestBody, Response};
+use rig_core::http_client::{
+    self, Bytes, Error, HttpClientExt, Request, RequestBody, Response, ResponseBody,
+};
 use rig_core::message::{DocumentSourceKind, Image, ImageMediaType, Origin, StopReason};
 use rig_core::operation::Completion;
 use rig_core::providers::anthropic::AnthropicConfig;
@@ -23,7 +25,7 @@ use rig_core::providers::cohere::CohereConfig;
 use rig_core::providers::gemini::GeminiConfig;
 use rig_core::providers::ollama::OllamaConfig;
 use rig_core::providers::openai::OpenAIConfig;
-use rig_core::wasm_compat::{WasmBoxedStream, WasmCompatSend};
+use rig_core::wasm_compat::WasmCompatSend;
 use serde_json::json;
 
 /// `result`'s value, or the process ends saying what failed: a bench whose
@@ -62,23 +64,26 @@ impl HttpClientExt for Replay {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<
-        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
-    > + WasmCompatSend
-    + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         if let (RequestBody::Bytes(body), Ok(mut sent)) = (req.into_body(), self.sent.lock()) {
             *sent = body;
         }
         let reply = self.reply.clone();
         async move {
             let reply = reply.ok_or_else(refused)?;
-            let chunks: Vec<Result<Bytes, Error>> = reply.iter().cloned().map(Ok).collect();
-            let stream: WasmBoxedStream<'static, Result<Bytes, Error>> =
-                Box::pin(futures::stream::iter(chunks));
+            let body = match reply.as_slice() {
+                [] => ResponseBody::Empty,
+                [chunk] => ResponseBody::Complete(chunk.clone()),
+                _ => {
+                    let chunks = reply.as_ref().clone().into_iter().map(Ok);
+                    ResponseBody::stream(futures::stream::iter(chunks))
+                }
+            };
             Response::builder()
                 .status(http_client::StatusCode::OK)
                 .header("content-type", "text/event-stream")
-                .body(stream)
+                .body(body)
                 .map_err(http_client::Error::Protocol)
         }
     }

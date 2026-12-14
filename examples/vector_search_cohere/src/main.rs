@@ -80,10 +80,7 @@ async fn main() -> Result<(), anyhow::Error> {
         InMemoryVectorStore::from_documents_with_id_f(embeddings, |doc| doc.id.clone());
 
     let query = "Which instrument is found in the Nebulon Mountain Ranges?";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query, 1);
 
     let index = vector_store.index(search_model);
     let results = index.top_n::<WordDefinition>(req).await?;
