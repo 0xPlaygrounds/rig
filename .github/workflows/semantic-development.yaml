@@ -86,6 +86,9 @@ jobs:
             append distribution "$core/tests/integration/decisions_http.rs"
             append refusal "$core/tests/integration/stall_resend.rs"
             append clock "$core/tests/integration/layers.rs"
+            if [[ '${{ github.event.pull_request.draft }}' == true ]]; then
+              append pairing "$core/src/conversation/pairing/tests.rs"
+            fi
           done
           rustup show active-toolchain
 
@@ -98,6 +101,20 @@ jobs:
             printf '\n#[test]\n'
             sed -n '/^fn distinct_choice_labels_must_remain_distinct_probability_keys(/,/^}/ { /extra: Default::default(),/d; p; }' "$file"
           } >> "$RUNNER_TEMP/baseline/$file"
+
+      - name: Generate shared short transcripts
+        if: github.event.pull_request.draft
+        shell: bash
+        run: |
+          python3 - <<'PY' > "$RUNNER_TEMP/pairing.inputs"
+          from itertools import product
+          for length in range(4):
+              for case in product('USAEZCDabM-', repeat=length):
+                  print(''.join(case))
+          # Hold repeated calls open over three more steps.
+          for suffix in product('USabM-', repeat=3):
+              print('D' + ''.join(suffix))
+          PY
 
       - name: Compare pinned main and PR head
         shell: bash
@@ -137,6 +154,40 @@ jobs:
             echo '::endgroup::'
           done
           exit "$failed"
+
+      - name: Compare pairing outcomes by input
+        if: success() && github.event.pull_request.draft
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          temp = Path(os.environ['RUNNER_TEMP'])
+          cases = (temp / 'pairing.inputs').read_text().splitlines()
+          if len(cases) != 1464 + 216 or len(set(cases)) != len(cases):
+              raise SystemExit('Incomplete pairing corpus')
+          def outcomes(revision):
+              path = temp / f'target-{revision}' / 'pairing.jsonl'
+              with path.open() as rows:
+                  for case, line in zip(cases, rows, strict=True):
+                      row = json.loads(line)
+                      expected = {f'pair:{s}:{a}' for s in ('true', 'false') for a in ('true', 'false')}
+                      if '-' not in case:
+                          expected.update(('repair', 'normalize'))
+                      if row.pop('case', None) != case or set(row) != expected:
+                          raise SystemExit(f'{revision}: missing or unexpected pairing data for {case!r}')
+                      yield row
+          differences = 0
+          for case, before, after in zip(cases, outcomes('baseline'), outcomes('head'), strict=True):
+              if before != after:
+                  differences += 1
+                  if differences <= 5:
+                      changed = [key for key in before if before[key] != after[key]]
+                      print(f'::error::pairing input {case!r} differs: {changed}')
+          print(f'SEMANTIC pairing: {differences} differing inputs of {len(cases)}')
+          if differences:
+              raise SystemExit(1)
+          PY
 
       - name: Verify the choice key collision fails only on pinned main
         if: success() && github.event.pull_request.draft
