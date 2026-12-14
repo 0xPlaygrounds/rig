@@ -125,7 +125,8 @@ impl HttpClientExt for TelemetryHttp {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let replies = Arc::clone(&self.replies);
         async move {
             let (status, body) = replies

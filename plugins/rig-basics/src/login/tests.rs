@@ -54,7 +54,8 @@ impl HttpClientExt for Backend {
     fn send(
         &self,
         request: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         // A credential refresh.
         let refresh = request.uri().host() == Some("auth.openai.com");
         let stalls = self.stalls;

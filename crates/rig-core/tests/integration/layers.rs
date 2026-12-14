@@ -123,7 +123,8 @@ impl HttpClientExt for ClockedHttp {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let clock = self.clock.clone();
         let steps = Arc::clone(&self.steps);
         let seen = Arc::clone(&self.seen);
@@ -143,12 +144,10 @@ impl HttpClientExt for ClockedHttp {
                 .and_then(|mut q| q.pop_front())
                 .unwrap_or(ScriptStep::Hang);
             match step {
-                ScriptStep::Immediate(status, body) => {
-                    Ok(Response::builder()
-                        .status(status)
-                        .header("content-type", "application/json")
-                        .body(ResponseBody::Complete(body))?)
-                }
+                ScriptStep::Immediate(status, body) => Ok(Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(ResponseBody::Complete(body))?),
                 ScriptStep::RateLimited { delay, retry_after } => {
                     clock.sleep_until(sent_at.saturating_add(delay)).await;
                     let body = Bytes::from_static(b"private: try again in 9s");
@@ -769,9 +768,8 @@ async fn unary_fold_failure_lets_hedge_win_and_retry_after_survives_scrubbing() 
         fn send(
             &self,
             _req: Request<RequestBody>,
-        ) -> impl Future<Output = Result<Response<ResponseBody>, Error>>
-        + WasmCompatSend
-        + 'static {
+        ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+        {
             let retry_after = self.retry_after;
             let seen_at = Arc::clone(&self.seen_at);
             let clock = self.clock.clone();
@@ -872,9 +870,8 @@ async fn post_commit_deadline_preserves_delivered_partial_state() -> Result<()> 
         fn send(
             &self,
             _req: Request<RequestBody>,
-        ) -> impl Future<Output = Result<Response<ResponseBody>, Error>>
-        + WasmCompatSend
-        + 'static {
+        ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+        {
             async move {
                 let first = Bytes::from(format!(
                     "data: {}\n\n",

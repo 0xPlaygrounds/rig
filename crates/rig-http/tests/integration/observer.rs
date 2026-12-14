@@ -99,7 +99,8 @@ impl HttpClientExt for StubHttp {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let status = self.status;
         let chunks = self.chunks.clone();
         async move {

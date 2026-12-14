@@ -283,9 +283,8 @@ impl HttpClientExt for Raw {
     fn send(
         &self,
         req: http_client::Request<RequestBody>,
-    ) -> impl Future<
-        Output = Result<http_client::Response<ResponseBody>, Error>,
-    > + WasmCompatSend
+    ) -> impl Future<Output = Result<http_client::Response<ResponseBody>, Error>>
+    + WasmCompatSend
     + 'static {
         let (parts, body) = req.into_parts();
         let request = self.request(parts);
@@ -321,9 +320,8 @@ impl HttpClientExt for ReadWhole {
     fn send(
         &self,
         req: http_client::Request<RequestBody>,
-    ) -> impl Future<
-        Output = Result<http_client::Response<ResponseBody>, Error>,
-    > + WasmCompatSend
+    ) -> impl Future<Output = Result<http_client::Response<ResponseBody>, Error>>
+    + WasmCompatSend
     + 'static {
         let streamed = traffic::streamed(&req);
         let sent = self.0.send(req);

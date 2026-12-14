@@ -268,7 +268,8 @@ fn into_response(mut response: reqwest::Response) -> Result<Response<ResponseBod
         .map(|chunk| chunk.map_err(from_reqwest));
     #[cfg(not(target_family = "wasm"))]
     let stream = rig_http::runtime::bind_stream(stream)?;
-    res.body(ResponseBody::stream(stream)).map_err(Error::Protocol)
+    res.body(ResponseBody::stream(stream))
+        .map_err(Error::Protocol)
 }
 
 /// A part's content type was not a MIME type reqwest would accept.
@@ -490,7 +491,8 @@ impl HttpClientExt for ReqwestClient {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         send_with(self, req)
     }
 }

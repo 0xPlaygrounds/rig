@@ -143,7 +143,8 @@ impl HttpClientExt for SseHttp {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let clock = self.clock.clone();
         let scripts = Arc::clone(&self.scripts);
         let sent_times = Arc::clone(&self.sent_times);
@@ -196,9 +197,7 @@ impl HttpClientExt for SseHttp {
                         std::future::pending::<()>().await;
                     })
                 }
-                SseScript::Answer(text) => {
-                    ResponseBody::Complete(sse_delta(&text, Some("stop")))
-                }
+                SseScript::Answer(text) => ResponseBody::Complete(sse_delta(&text, Some("stop"))),
                 SseScript::FirstTokenThenStall(text) => {
                     let first = sse_delta(&text, None);
                     ResponseBody::stream(async_stream::stream! {

@@ -1,6 +1,7 @@
 use futures::{Stream, StreamExt, executor::block_on, stream};
 use rig_http::http_client::{
-    BodyEnd, Bytes, DynHttpClient, Error, HttpClientExt, Request, RequestBody, Response, ResponseBody,
+    BodyEnd, Bytes, DynHttpClient, Error, HttpClientExt, Request, RequestBody, Response,
+    ResponseBody,
 };
 use rig_http::wasm_compat::WasmCompatSend;
 
@@ -13,7 +14,8 @@ impl HttpClientExt for Script {
     fn send(
         &self,
         _: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let body = match self {
             Self::Whole(bytes) => ResponseBody::Complete(bytes.clone()),
             Self::Interrupted => ResponseBody::stream(stream::iter([
@@ -49,7 +51,8 @@ fn a_full_prefix_does_not_decide_why_the_read_ended() {
     for limit in 0..=4 {
         let bytes = Bytes::from_static(b"body");
         let single = ResponseBody::Complete(bytes.clone());
-        let split = ResponseBody::stream(stream::iter([Ok(bytes.slice(..2)), Ok(bytes.slice(2..))]));
+        let split =
+            ResponseBody::stream(stream::iter([Ok(bytes.slice(..2)), Ok(bytes.slice(2..))]));
         for body in [single, split] {
             let read = block_on(body.read_bounded(limit));
             assert_eq!(read.bytes, bytes.slice(..limit));

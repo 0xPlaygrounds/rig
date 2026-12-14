@@ -180,9 +180,8 @@ impl crate::http_client::HttpClientExt for Replying {
     fn send(
         &self,
         sent: Request<crate::http_client::RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, HttpError>>
-    + WasmCompatSend
-    + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, HttpError>> + WasmCompatSend + 'static
+    {
         let text = |part: &crate::http_client::multipart::Part| match part.content() {
             crate::http_client::multipart::PartContent::Text(text) => text.clone().into(),
             crate::http_client::multipart::PartContent::Binary(_) => Value::Null,

@@ -40,9 +40,8 @@ impl HttpClientExt for Scripted {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl Future<
-        Output = Result<Response<ResponseBody>, http_client::Error>,
-    > + WasmCompatSend
+    ) -> impl Future<Output = Result<Response<ResponseBody>, http_client::Error>>
+    + WasmCompatSend
     + 'static {
         let body = match self.chunks.as_slice() {
             [] => ResponseBody::Empty,

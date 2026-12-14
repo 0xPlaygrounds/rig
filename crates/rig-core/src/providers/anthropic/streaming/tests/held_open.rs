@@ -12,7 +12,8 @@ impl HttpClientExt for HeldOpenClient {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let stream = futures::stream::iter([Ok(self.0.clone())]).chain(futures::stream::pending());
         let body = ResponseBody::stream(stream);
         std::future::ready(

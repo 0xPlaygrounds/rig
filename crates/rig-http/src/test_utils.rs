@@ -205,7 +205,8 @@ impl HttpClientExt for RecordingHttpClient {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let response = lock(&self.response).clone();
         let (parts, body) = req.into_parts();
         self.record_request(parts.uri.to_string(), parts.headers, body_bytes(body));
@@ -248,7 +249,8 @@ impl HttpClientExt for SequencedHttpClient {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let (parts, body) = req.into_parts();
         let body = match body {
             RequestBody::Bytes(bytes) => bytes,
@@ -275,7 +277,8 @@ impl HttpClientExt for MockStreamingClient {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         future::ready(event_stream(ResponseBody::Complete(self.sse_bytes.clone())))
     }
 }
@@ -289,7 +292,8 @@ impl HttpClientExt for SilentStreamingClient {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         future::pending()
     }
 }
@@ -308,7 +312,8 @@ impl HttpClientExt for PacedStreamingClient {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let (chunks, gap) = (self.chunks.clone(), self.gap);
         let byte_stream =
             futures::StreamExt::then(futures::stream::iter(chunks), move |chunk| async move {
@@ -350,7 +355,8 @@ impl HttpClientExt for HttpErrorStreamingClient {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let body = ResponseBody::Complete(self.body.clone().into());
         future::ready(reply(self.status, http::HeaderMap::new(), body))
     }
@@ -369,7 +375,8 @@ impl HttpClientExt for NonSuccessStreamingClient {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let body = ResponseBody::Complete(self.body.clone());
         future::ready(reply(self.status, self.headers.clone(), body))
     }
@@ -395,7 +402,8 @@ impl HttpClientExt for SequencedStreamingHttpClient {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         future::ready(match lock(&self.chunks).take() {
             Some(chunks) => event_stream(ResponseBody::stream(futures::stream::iter(chunks))),
             None => reply(

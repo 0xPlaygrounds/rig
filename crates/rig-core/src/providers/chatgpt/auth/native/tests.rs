@@ -4,7 +4,9 @@ use super::{
     should_reauthenticate_after_refresh,
 };
 use crate::http_client::{Error, ResponseBody};
-use crate::providers::auth::{AuthError, DeviceCodeHandler, MemoryTokenStore, StoreError, TokenStore};
+use crate::providers::auth::{
+    AuthError, DeviceCodeHandler, MemoryTokenStore, StoreError, TokenStore,
+};
 use crate::providers::chatgpt::auth::{AuthSource, Authenticator, STORE_KEY};
 use crate::test_utils::{MockHttpResponse, RecordingHttpClient, SequencedHttpClient};
 use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
@@ -432,7 +434,9 @@ async fn a_refused_revocation_still_deletes_the_record() -> anyhow::Result<()> {
     use crate::providers::chatgpt::auth::SignedOut;
 
     let store = Arc::new(MemoryTokenStore::default());
-    store.save(STORE_KEY, r#"{"refresh_token":"synthetic-refresh"}"#).await?;
+    store
+        .save(STORE_KEY, r#"{"refresh_token":"synthetic-refresh"}"#)
+        .await?;
     let http = SequencedHttpClient::new([MockHttpResponse::error(
         StatusCode::SERVICE_UNAVAILABLE,
         "down",
@@ -612,7 +616,8 @@ impl crate::http_client::HttpClientExt for OkWithStatus {
     fn send(
         &self,
         _req: http::Request<crate::http_client::RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let body = bytes::Bytes::from_static(self.1.as_bytes());
         std::future::ready(
             Response::builder()

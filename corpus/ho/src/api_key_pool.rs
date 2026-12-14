@@ -30,8 +30,8 @@ use rig_harness::rig_core::catalog::Connector;
 use rig_harness::rig_core::effect::EffectId;
 use rig_harness::rig_core::error::ErrorReport;
 use rig_harness::rig_core::http_client::{
-    self, BodyEnd, DynHttpClient, Error, HeaderValue, HttpClientExt, Request, RequestBody, Response,
-    ResponseBody,
+    self, BodyEnd, DynHttpClient, Error, HeaderValue, HttpClientExt, Request, RequestBody,
+    Response, ResponseBody,
 };
 use rig_harness::rig_core::providers::registry::{ConnectOptions, Format};
 use rig_harness::rig_core::serve::Serving;
@@ -468,7 +468,9 @@ impl Rotating {
             // its body is the reply.
             let (reply, body) = response.into_parts();
             let reply = Response::from_parts(reply, ());
-            let read = body.read_bounded(http_client::DEFAULT_ERROR_BODY_LIMIT).await;
+            let read = body
+                .read_bounded(http_client::DEFAULT_ERROR_BODY_LIMIT)
+                .await;
             let failed = {
                 let mut shared = self.pools.lock();
                 let Shared { pools, calls } = &mut *shared;
@@ -527,7 +529,8 @@ impl HttpClientExt for Rotating {
     fn send(
         &self,
         request: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         self.clone().send_keyed(request)
     }
 }

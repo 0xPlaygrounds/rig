@@ -331,7 +331,9 @@ impl ResponseBody {
             if chunk.is_empty() {
                 empty += 1;
                 if empty > MAX_EMPTY_CHUNKS {
-                    break BodyEnd::Failed(Error::transient("response body sent too many empty chunks"));
+                    break BodyEnd::Failed(Error::transient(
+                        "response body sent too many empty chunks",
+                    ));
                 }
             }
             let room = keep.saturating_sub(bytes.len());

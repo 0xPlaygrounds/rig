@@ -231,10 +231,7 @@ struct Observing {
 impl Observing {
     /// Sends `request` and reads the reply's headers, a non-success one's
     /// included, when the request serves a model call.
-    async fn observe(
-        self,
-        request: Request<RequestBody>,
-    ) -> Result<Response<ResponseBody>, Error> {
+    async fn observe(self, request: Request<RequestBody>) -> Result<Response<ResponseBody>, Error> {
         let effect = request.extensions().get::<Serving>().map(|s| s.effect);
         let key = key_of(request.headers());
         let reply = self.inner.send(request).await;
@@ -251,7 +248,8 @@ impl HttpClientExt for Observing {
     fn send(
         &self,
         request: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         self.clone().observe(request)
     }
 }

@@ -38,7 +38,8 @@ impl HttpClientExt for PendingHttp {
     fn send(
         &self,
         _request: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         self.hang()
     }
 }

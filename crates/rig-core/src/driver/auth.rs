@@ -136,7 +136,8 @@ where
     fn send(
         &self,
         mut req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let inner = self.inner.clone();
         let credentials = Arc::clone(&self.credentials);
         let extra = self.extra_headers.clone();

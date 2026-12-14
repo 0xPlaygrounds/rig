@@ -1121,7 +1121,12 @@ async fn raw_multipart_capture_keeps_only_metadata_and_omits_request_bytes() {
             .await
             .expect("reply");
         assert_eq!(
-            response.into_body().read_all().await.expect("body").as_ref(),
+            response
+                .into_body()
+                .read_all()
+                .await
+                .expect("body")
+                .as_ref(),
             raw.as_slice()
         );
         log.flush();

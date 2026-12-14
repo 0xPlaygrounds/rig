@@ -244,7 +244,9 @@ impl<Op: Operation> Streamed<Op> {
                 (None, End::Running) => {
                     let clock = self.clock.get_or_insert_with(Instant::now);
                     let turn = ready!(self.reading.poll_turn(cx, clock));
-                    if !self.opened && let Some(id) = &self.reading.state().request_id {
+                    if !self.opened
+                        && let Some(id) = &self.reading.state().request_id
+                    {
                         self.opened = true;
                         record_request_id(&self.span, Some(id));
                     }

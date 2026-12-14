@@ -332,7 +332,8 @@ mod middleware {
         fn send(
             &self,
             _req: Request<RequestBody>,
-        ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+        ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+        {
             std::future::ready(Err(crate::http_client::Error::transient(
                 std::io::Error::other("connection reset"),
             )))

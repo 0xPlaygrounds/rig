@@ -227,9 +227,8 @@ async fn live_http_requests_never_follow_redirects_and_scrub_transport_status_bo
         fn send(
             &self,
             _req: Request<RequestBody>,
-        ) -> impl Future<Output = Result<Response<ResponseBody>, Error>>
-        + WasmCompatSend
-        + 'static {
+        ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+        {
             std::future::ready(Err(http_client::Error::non_success_with_details(
                 StatusCode::BAD_GATEWAY,
                 http::HeaderMap::new(),

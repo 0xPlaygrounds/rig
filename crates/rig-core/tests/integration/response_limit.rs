@@ -91,7 +91,8 @@ impl HttpClientExt for CountingLargeHttp {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let chunks = self.chunks.clone();
         let content_type = self.content_type;
         let counter = Arc::clone(&self.bytes_yielded);
@@ -250,9 +251,8 @@ async fn unary_and_streamed_replies_enforce_max_response_bytes_incrementally() -
         fn send(
             &self,
             _req: Request<RequestBody>,
-        ) -> impl Future<Output = Result<Response<ResponseBody>, Error>>
-        + WasmCompatSend
-        + 'static {
+        ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+        {
             async move {
                 let payload = Bytes::from(vec![b'e'; 4096]);
                 Ok(Response::builder()

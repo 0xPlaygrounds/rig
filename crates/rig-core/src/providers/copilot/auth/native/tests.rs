@@ -3,7 +3,9 @@ use super::{
     ApiKeyRecord, next_poll_interval_seconds, normalize_poll_interval_seconds, poll_sleep_duration,
     refresh_api_key, should_retry_with_fresh_access_token_status,
 };
-use crate::providers::auth::{AuthError, DeviceCodeHandler, MemoryTokenStore, StoreError, TokenStore};
+use crate::providers::auth::{
+    AuthError, DeviceCodeHandler, MemoryTokenStore, StoreError, TokenStore,
+};
 use crate::providers::copilot::auth::{AuthSource, Authenticator, STORE_KEY};
 use crate::test_utils::{MockHttpResponse, RecordingHttpClient, SequencedHttpClient};
 use crate::wasm_compat::WasmBoxedFuture;

@@ -119,7 +119,8 @@ impl HttpClientExt for Fake {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let (parts, body) = req.into_parts();
         let body = match body {
             RequestBody::Bytes(body) => body,

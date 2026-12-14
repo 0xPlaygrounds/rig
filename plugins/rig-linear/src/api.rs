@@ -5,8 +5,7 @@
 use std::time::Duration;
 
 use rig_core::http_client::{
-    Bytes, DEFAULT_ERROR_BODY_LIMIT, DynHttpClient, HttpClientExt, Request, RequestBody,
-    StatusCode,
+    Bytes, DEFAULT_ERROR_BODY_LIMIT, DynHttpClient, HttpClientExt, Request, RequestBody, StatusCode,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};

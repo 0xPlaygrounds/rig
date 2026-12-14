@@ -119,7 +119,8 @@ impl HttpClientExt for ReqwestMiddlewareClient {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         send_with(self, req)
     }
 }

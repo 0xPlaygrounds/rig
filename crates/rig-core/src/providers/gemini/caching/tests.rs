@@ -491,7 +491,8 @@ impl http_client::HttpClientExt for ReadRefusal {
     fn send(
         &self,
         _: http::Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         use bytes::Bytes;
         use futures::{StreamExt, stream};
 

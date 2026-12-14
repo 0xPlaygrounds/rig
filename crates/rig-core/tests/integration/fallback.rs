@@ -45,7 +45,8 @@ impl HttpClientExt for FallbackHttp {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let actions = Arc::clone(&self.actions);
         let bodies = Arc::clone(&self.bodies);
         async move {
@@ -61,12 +62,10 @@ impl HttpClientExt for FallbackHttp {
                 .and_then(|mut q| q.pop_front())
                 .unwrap_or(ReplyAction::TransportDrop);
             match action {
-                ReplyAction::Response(status, body) => {
-                    Ok(Response::builder()
-                        .status(status)
-                        .header("content-type", "application/json")
-                        .body(ResponseBody::Complete(body))?)
-                }
+                ReplyAction::Response(status, body) => Ok(Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(ResponseBody::Complete(body))?),
                 ReplyAction::TransportDrop => {
                     Err(http_client::Error::transient("connection reset"))
                 }

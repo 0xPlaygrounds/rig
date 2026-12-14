@@ -52,9 +52,8 @@ impl HttpClientExt for RecordingHttp {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl std::future::Future<
-        Output = Result<Response<ResponseBody>, http_client::Error>,
-    > + Send
+    ) -> impl std::future::Future<Output = Result<Response<ResponseBody>, http_client::Error>>
+    + Send
     + 'static {
         let replies = Arc::clone(&self.replies);
         let raw_requests = Arc::clone(&self.raw_requests);

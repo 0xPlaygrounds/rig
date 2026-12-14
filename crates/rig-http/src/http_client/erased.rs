@@ -140,7 +140,8 @@ impl HttpClientExt for DynHttpClient {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         if self.middleware.is_empty() {
             return futures::future::Either::Left(self.inner.send_boxed(req));
         }

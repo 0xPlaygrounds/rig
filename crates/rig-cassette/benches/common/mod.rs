@@ -64,7 +64,8 @@ impl HttpClientExt for Replay {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         if let (RequestBody::Bytes(body), Ok(mut sent)) = (req.into_body(), self.sent.lock()) {
             *sent = body;
         }

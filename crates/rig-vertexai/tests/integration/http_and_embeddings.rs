@@ -42,9 +42,7 @@ struct MockVertexHttp {
     calls: Arc<Mutex<Vec<CapturedCall>>>,
     count: Arc<AtomicUsize>,
     handler: Arc<
-        dyn Fn(usize, Request<RequestBody>) -> Result<Response<ResponseBody>, Error>
-            + Send
-            + Sync,
+        dyn Fn(usize, Request<RequestBody>) -> Result<Response<ResponseBody>, Error> + Send + Sync,
     >,
 }
 
@@ -71,7 +69,8 @@ impl HttpClientExt for MockVertexHttp {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl std::future::Future<Output = Result<Response<ResponseBody>, Error>> + Send + 'static {
+    ) -> impl std::future::Future<Output = Result<Response<ResponseBody>, Error>> + Send + 'static
+    {
         let calls = Arc::clone(&self.calls);
         let idx = self.count.fetch_add(1, Ordering::SeqCst);
         let handler = Arc::clone(&self.handler);

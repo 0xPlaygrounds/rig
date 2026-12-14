@@ -414,7 +414,8 @@ impl HttpClientExt for Tee {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let tap = match req.body() {
             RequestBody::Bytes(body) => Tap::begin(&self.recorded, &req, body),
             RequestBody::Multipart(_) => Tap(None),
@@ -424,9 +425,8 @@ impl HttpClientExt for Tee {
             let sent = sent.await;
             tap.sent(&sent);
             sent.map(|response| {
-                response.map(|body| {
-                    ResponseBody::stream(body.inspect(move |chunk| tap.chunk(chunk)))
-                })
+                response
+                    .map(|body| ResponseBody::stream(body.inspect(move |chunk| tap.chunk(chunk))))
             })
         }
     }

@@ -40,7 +40,8 @@ impl HttpClientExt for Scripted {
     fn send(
         &self,
         request: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let mut chunks = self.chunks.clone().into_iter();
         let polls = self.polls.clone();
         let stall = self.stall;
@@ -344,7 +345,8 @@ impl HttpClientExt for CutShort {
     fn send(
         &self,
         _request: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let partial = (!self.0.is_empty()).then_some(Ok(Bytes::from_static(self.0)));
         let reset = http_client::Error::transient(std::io::Error::other("connection reset"));
         let body = ResponseBody::stream(futures::stream::iter(

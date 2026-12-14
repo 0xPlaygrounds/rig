@@ -40,17 +40,16 @@ struct CapturedRequest {
 #[derive(Clone)]
 struct ScriptedHttp {
     captured: Arc<Mutex<Vec<CapturedRequest>>>,
-    responder: Arc<
-        dyn Fn(Request<RequestBody>) -> Result<Response<ResponseBody>, Error> + Send + Sync,
-    >,
+    responder:
+        Arc<dyn Fn(Request<RequestBody>) -> Result<Response<ResponseBody>, Error> + Send + Sync>,
 }
 
 impl ScriptedHttp {
     fn new(
         responder: impl Fn(Request<RequestBody>) -> Result<Response<ResponseBody>, Error>
-            + Send
-            + Sync
-            + 'static,
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         Self {
             captured: Arc::new(Mutex::new(Vec::new())),
@@ -70,7 +69,8 @@ impl HttpClientExt for ScriptedHttp {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
         let captured = Arc::clone(&self.captured);
         let responder = Arc::clone(&self.responder);
         async move {

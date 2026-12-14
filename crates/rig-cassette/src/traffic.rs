@@ -476,9 +476,8 @@ impl HttpClientExt for Recorded {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<
-        Output = Result<Response<ResponseBody>, http_client::Error>,
-    > + WasmCompatSend
+    ) -> impl Future<Output = Result<Response<ResponseBody>, http_client::Error>>
+    + WasmCompatSend
     + 'static {
         let req = uncompressed(req);
         let opening = Opening::of(&self.sink, &req);

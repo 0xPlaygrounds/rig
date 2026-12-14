@@ -455,7 +455,9 @@ async fn send(
     if reply.status.is_success() {
         return body.read_all().await.map_err(|error| error.to_string());
     }
-    let read = body.read_bounded(http_client::DEFAULT_ERROR_BODY_LIMIT).await;
+    let read = body
+        .read_bounded(http_client::DEFAULT_ERROR_BODY_LIMIT)
+        .await;
     let text = read.diagnostic();
     Err(format!("{}: {text}", reply.status))
 }

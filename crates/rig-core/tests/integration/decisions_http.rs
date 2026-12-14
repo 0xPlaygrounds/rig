@@ -29,9 +29,8 @@ impl HttpClientExt for FixedReplyHttp {
     fn send(
         &self,
         req: http::Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, HttpError>>
-    + WasmCompatSend
-    + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, HttpError>> + WasmCompatSend + 'static
+    {
         let status = self.status;
         let body = self.body.clone();
         let location = self.location;
@@ -384,9 +383,8 @@ impl HttpClientExt for ErrorHttp {
     fn send(
         &self,
         _req: http::Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, HttpError>>
-    + WasmCompatSend
-    + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, HttpError>> + WasmCompatSend + 'static
+    {
         let err = (self.0)();
         async move { Err(err) }
     }
