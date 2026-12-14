@@ -145,6 +145,12 @@ The built-in `rig_core::vector_store::in_memory_store::InMemoryVectorStore`
 stores serializable documents without requiring `Eq` or `Default`. Its custom
 ID callbacks accept closures that capture and mutate application state.
 
+Pass `VectorSearchRequest::new("guide", 5)` to `top_n` or `top_n_ids`.
+For several queries with the same filter, keep a
+`VectorSearchRequest::template().with_samples(5).with_filter(filter)` and
+call `template.clone().with_query(text)`. The index accepts only requests
+with both the query and sample count supplied.
+
 Vector stores are available as separate companion-crates and as feature-gated modules on the root `rig` facade:
 
 ```toml
@@ -200,6 +206,10 @@ Chat-compatible dialects use the shared `Chat` wire and decoder with
 This keeps normalization, retry classification, and telemetry consistent.
 `Streamed::finish_with_omitted_retry_delay` pairs the original error with the
 retry delay when waiting would reach or exceed the total deadline.
+`Streamed::partial()` exposes the latest cumulative usage report while a
+completion is pending or interrupted. The terminal response takes precedence.
+A relay should send `Relayed::Origin` before usage or content. Forwarding a
+fresh relay waits for that first frame rather than guessing its source.
 
 An operation (`wire::Operation`) names its request, event and response types,
 which event ends a reply, and the fold one reply's events pass through; it is
@@ -209,12 +219,21 @@ decoder over HTTP, or with `driver::Local` and a transport of its own for an
 in-process runtime.
 
 Each wire encodes requests without transport access and creates a fresh decoder
-for each reply. Buffered and streaming replies use the same classifier and event
-mapping. A buffered response with a distinct shape is another classified event,
+for each reply. The decoder names its classified event type, and the wire's
+reassembler consumes that same type. Buffered and streaming replies use the
+same classifier and event mapping. A buffered response with a distinct shape is another classified event,
 not a separate normalization path. The driver owns framing and asynchronous I/O;
 decoders can be exercised directly with frames without opening a connection.
+An HTTP transport returns a `Response<ResponseBody>` for every HTTP status.
+Use `ResponseBody::Complete(bytes)` for a single chunk and
+`ResponseBody::stream(source)` for a lazy source. A bounded read returns its
+prefix with a `BodyEnd` that distinguishes completion, truncation and failure.
+
 Credentials stored in configuration use `Secret`, whose serialized redaction
 must be replaced with a credential when the host reloads the configuration.
+A custom `TokenStore` uses `providers::auth::StoreError` on native and WASM.
+Wrap backend errors with `StoreError::new`. Keep secrets out of their messages:
+`Debug` omits the source but `Display` includes the backend message.
 
 Construct normalized completion responses through their builders so finish
 reasons reconcile with tool output. Preserve unknown terminal reasons in `Other`,
