@@ -686,10 +686,16 @@ impl HealthTracker {
         }
     }
 
-    fn on_write_begin(&mut self, now: Duration) {
-        self.last_now = now;
-        if self.write_started.is_none() {
-            self.write_started = Some(now);
+    // Waiting for readiness and handing over a frame start the same wait for flush.
+    fn on_write(tracker: &mut Option<Box<Self>>, now: Duration, failed: bool) {
+        if failed {
+            if let Some(h) = tracker.as_deref_mut() {
+                h.write_started = None;
+            }
+        } else {
+            let h = tracker.get_or_insert_with(Box::default);
+            h.last_now = now;
+            h.write_started.get_or_insert(now);
         }
     }
 
@@ -747,28 +753,17 @@ impl HealthTracker {
     ) -> Result<(), ProviderError> {
         if let Some(seq) = hb.pending_ping {
             let payload = bytes::Bytes::copy_from_slice(&seq.to_be_bytes());
-            match link.link().poll_ping(cx, payload) {
-                Poll::Ready(Ok(true)) => {
+            if let Poll::Ready(sent) = link.link().poll_ping(cx, payload)? {
+                hb.pending_ping = None;
+                if sent {
                     hb.ping_in_flight = Some((seq, now));
-                    hb.pending_ping = None;
                     hb.ping_unflushed = true;
                 }
-                Poll::Ready(Ok(false)) => {
-                    hb.pending_ping = None;
-                }
-                Poll::Ready(Err(err)) => return Err(err),
-                Poll::Pending => {}
             }
         }
-        if hb.ping_unflushed {
-            match link.link().poll_flush(cx) {
-                Poll::Ready(Ok(())) => hb.ping_unflushed = false,
-                Poll::Ready(Err(err)) => {
-                    hb.ping_unflushed = false;
-                    return Err(err);
-                }
-                Poll::Pending => {}
-            }
+        if hb.ping_unflushed && let Poll::Ready(flushed) = link.link().poll_flush(cx) {
+            hb.ping_unflushed = false;
+            flushed?;
         }
         Ok(())
     }
@@ -797,12 +792,7 @@ impl HealthTracker {
         };
         if now >= due {
             let live_gap = self.last_recv.map(|prev| now.saturating_sub(prev));
-            let output_gap = match (hb.window_output_gap.take(), live_gap) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
+            let output_gap = hb.window_output_gap.take().max(live_gap);
             if let Some(gap) = output_gap {
                 Self::bump_max(&mut self.max_output_gap, gap);
             }
@@ -1151,7 +1141,7 @@ impl<M: Machine> LinkSession<M> {
             tap,
             health,
         } = self;
-        loop {
+        let closed = loop {
             let now = At::of(clock.now());
             if let Some(h) = health.as_deref_mut() {
                 h.last_now = now.get();
@@ -1174,7 +1164,7 @@ impl<M: Machine> LinkSession<M> {
                         && let Some(h) = health.as_deref_mut()
                     {
                         match h.poll_heartbeat(link, cx, clock, tx, tap.as_deref_mut()) {
-                            Ok(true) if matches!(turn, Poll::Pending) => {
+                            Ok(true) if turn.is_pending() => {
                                 return Done::Turn(Poll::Ready(Ok(ControlFlow::Continue(()))));
                             }
                             Ok(_) => {}
@@ -1183,40 +1173,16 @@ impl<M: Machine> LinkSession<M> {
                                 // ping/flush failure never leaves a broken link running.
                                 *phase = Phase::Gone(close::Gone::Dropped);
                                 *timer = None;
-                                machine.transport_failed(tx);
-                                flush_tap_parts(tx, tap.as_deref_mut());
-                                if let Some(cell) = tap.as_deref_mut() {
-                                    cell.0.on_session_ended(Some(&err));
-                                }
-                                return Done::Turn(Poll::Ready(Err(err)));
+                                break Poll::Ready(Err(err));
                             }
                         }
                     }
-                    if let Some(cell) = tap.as_deref_mut() {
-                        match &turn {
-                            Poll::Ready(Ok(ControlFlow::Break(()))) => {
-                                cell.0.on_session_ended(None)
-                            }
-                            Poll::Ready(Err(err)) => cell.0.on_session_ended(Some(err)),
-                            Poll::Pending | Poll::Ready(Ok(ControlFlow::Continue(()))) => {}
-                        }
+                    if let Poll::Ready(result) = &turn {
+                        observe_turn(tap.as_deref_mut(), result);
                     }
                     return Done::Turn(turn);
                 }
-                Act::Closed(closed) => {
-                    if is_turn && matches!(closed, Poll::Ready(Err(_))) {
-                        machine.transport_failed(tx);
-                    }
-                    flush_tap_parts(tx, tap.as_deref_mut());
-                    if let Some(cell) = tap.as_deref_mut() {
-                        match &closed {
-                            Poll::Ready(Ok(_)) => cell.0.on_session_ended(None),
-                            Poll::Ready(Err(err)) => cell.0.on_session_ended(Some(err)),
-                            Poll::Pending => {}
-                        }
-                    }
-                    return Done::Closed(closed);
-                }
+                Act::Closed(closed) => break closed,
                 Act::Dial(mut dial, then) => {
                     let dialed = match Pin::new(&mut dial).poll(cx) {
                         Poll::Pending => Dialed::Pending(dial),
@@ -1240,51 +1206,27 @@ impl<M: Machine> LinkSession<M> {
                     };
                     Resume::Dialed(then, dialed)
                 }
-                Act::Read(Reader::Plain(frames), then) => {
-                    let read = frames.poll_recv(cx);
-                    match &read {
-                        Poll::Ready(Ok(Recv::Frame(lane, frame))) if tx.lanes.hears(*lane) => {
-                            health
-                                .get_or_insert_with(Box::default)
-                                .on_frame_received(now.get());
-                            if let Some(cell) = tap.as_deref_mut() {
-                                cell.0.on_received(frame);
-                            }
-                        }
-                        Poll::Ready(Ok(Recv::Pong(payload))) => {
-                            if let Some(h) = health.as_deref_mut() {
-                                h.on_pong(now.get(), payload);
-                            }
-                        }
-                        Poll::Pending
-                        | Poll::Ready(
-                            Ok(
-                                Recv::Frame(..)
-                                | Recv::Datagram(_)
-                                | Recv::Lane(..)
-                                | Recv::Closed(_),
-                            )
-                            | Err(_),
-                        ) => {}
-                    }
-                    Resume::Read(then, read)
-                }
-                Act::Read(Reader::Full(link), then) => {
+                Act::Read(mut reader, then) => {
                     let mut pongs = 0usize;
                     let read = loop {
-                        let poll = link.link().poll_recv(cx);
-                        if let Poll::Ready(Ok(Recv::Pong(payload))) = &poll {
-                            if let Some(h) = health.as_deref_mut() {
-                                h.on_pong(now.get(), payload);
-                            }
-                            pongs = pongs.saturating_add(1);
-                            if pongs >= MAX_PONGS_PER_POLL {
-                                cx.waker().wake_by_ref();
-                                break Poll::Pending;
-                            }
-                            continue;
+                        let poll = match &mut reader {
+                            Reader::Plain(frames) => frames.poll_recv(cx),
+                            Reader::Full(link) => link.link().poll_recv(cx),
+                        };
+                        let Poll::Ready(Ok(Recv::Pong(payload))) = &poll else {
+                            break poll;
+                        };
+                        if let Some(h) = health.as_deref_mut() {
+                            h.on_pong(now.get(), payload);
                         }
-                        break poll;
+                        if matches!(reader, Reader::Plain(_)) {
+                            break poll;
+                        }
+                        pongs = pongs.saturating_add(1);
+                        if pongs >= MAX_PONGS_PER_POLL {
+                            cx.waker().wake_by_ref();
+                            break Poll::Pending;
+                        }
                     };
                     if let Poll::Ready(Ok(Recv::Frame(lane, frame))) = &read
                         && tx.lanes.hears(*lane)
@@ -1300,20 +1242,11 @@ impl<M: Machine> LinkSession<M> {
                 }
                 Act::Ready(link, lane, then) => {
                     let ready = link.link().poll_ready(cx, lane);
-                    match &ready {
-                        Poll::Pending => {
-                            health
-                                .get_or_insert_with(Box::default)
-                                .on_write_begin(now.get());
-                        }
-                        Poll::Ready(Err(_)) => {
-                            if let Some(h) = health.as_deref_mut() {
-                                h.write_started = None;
-                            }
-                        }
-                        Poll::Ready(Ok(())) => {}
+                    let failed = matches!(ready, Poll::Ready(Err(_)));
+                    if ready.is_pending() || failed {
+                        HealthTracker::on_write(health, now.get(), failed);
                     }
-                    let held = matches!(ready, Poll::Ready(Err(_))) && link.link().holds();
+                    let held = failed && link.link().holds();
                     Resume::Ready(then, ready, held)
                 }
                 Act::Send(link, lane, frame, then) => {
@@ -1322,13 +1255,7 @@ impl<M: Machine> LinkSession<M> {
                         cell.0.prepare_send(lane, &frame);
                     }
                     let sent = link.link().start_send(lane, frame);
-                    if sent.is_ok() {
-                        health
-                            .get_or_insert_with(Box::default)
-                            .on_write_begin(now.get());
-                    } else if let Some(h) = health.as_deref_mut() {
-                        h.write_started = None;
-                    }
+                    HealthTracker::on_write(health, now.get(), sent.is_err());
                     if let Some(cell) = tap.as_deref_mut() {
                         cell.0.commit_send(sent.is_ok());
                     }
@@ -1360,7 +1287,18 @@ impl<M: Machine> LinkSession<M> {
                 }
             };
             flush_tap_parts(tx, tap.as_deref_mut());
+        };
+        // Only failures outside a step need the machine's final events.
+        if is_turn && matches!(closed, Poll::Ready(Err(_))) {
+            machine.transport_failed(tx);
         }
+        flush_tap_parts(tx, tap.as_deref_mut());
+        if let Poll::Ready(result) = &closed
+            && let Some(cell) = tap.as_deref_mut()
+        {
+            cell.0.on_session_ended(result.as_ref().err());
+        }
+        Done::Closed(closed)
     }
 
     /// Run one turn: drop what expired, hand the edge the frames it can
@@ -1414,13 +1352,7 @@ impl<M: Machine> LinkSession<M> {
     pub fn command(&mut self, now: Duration, command: M::Command) -> Turn {
         let turn = self.core().command(At::of(now), command);
         flush_tap_parts(&mut self.tx, self.tap.as_deref_mut());
-        if let Some(cell) = self.tap.as_deref_mut() {
-            match &turn {
-                Ok(ControlFlow::Break(())) => cell.0.on_session_ended(None),
-                Err(err) => cell.0.on_session_ended(Some(err)),
-                Ok(ControlFlow::Continue(())) => {}
-            }
-        }
+        observe_turn(self.tap.as_deref_mut(), &turn);
         turn
     }
 
@@ -1555,6 +1487,12 @@ impl<M: Machine> LinkSession<M> {
     /// Abort and give the machine back.
     pub fn into_machine(self) -> M {
         self.machine
+    }
+}
+
+fn observe_turn<P: Protocol, E>(tap: Option<&mut TapCell<P, E>>, turn: &Turn) {
+    if !matches!(turn, Ok(ControlFlow::Continue(()))) && let Some(cell) = tap {
+        cell.0.on_session_ended(turn.as_ref().err());
     }
 }
 

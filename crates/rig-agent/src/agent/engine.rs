@@ -1135,16 +1135,17 @@ fn finish_streaming(
     choice: Vec<AssistantContent>,
     response_id: Option<String>,
 ) -> DriveItem {
-    response.content = finalize_output_tool_choice(&choice, &response.output()).unwrap_or_else(|| {
-        if choice.iter().all(AssistantContent::is_blank) {
-            tracing::warn!(
-                agent_name = runner.agent_name_or_default(),
-                ?response_id,
-                "Streaming turn completed without assistant text; final response will be empty"
-            );
-        }
-        choice
-    });
+    response.content =
+        finalize_output_tool_choice(&choice, &response.output()).unwrap_or_else(|| {
+            if choice.iter().all(AssistantContent::is_blank) {
+                tracing::warn!(
+                    agent_name = runner.agent_name_or_default(),
+                    ?response_id,
+                    "Streaming turn completed without assistant text; final response will be empty"
+                );
+            }
+            choice
+        });
     DriveItem::Surfaced(Surfaced::Final(response.with_output_tool_calls(0)))
 }
 

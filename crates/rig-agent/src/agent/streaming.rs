@@ -17,7 +17,9 @@ use crate::{
     streaming::{Item, StreamEvent},
 };
 use futures::{
-    FutureExt, SinkExt, Stream, StreamExt, channel::mpsc, future,
+    FutureExt, SinkExt, Stream, StreamExt,
+    channel::mpsc,
+    future,
     stream::{self, FusedStream},
 };
 use serde::{Deserialize, Serialize};
@@ -250,7 +252,9 @@ impl AgentRunner {
             let single = match item {
                 Ok(DriveItem::Surfaced(item)) => Some(Ok(item.into())),
                 Ok(DriveItem::Live(live)) => Some(Ok(live.into())),
-                Ok(DriveItem::Projected(items)) => return stream::iter(items).map(Ok).left_stream(),
+                Ok(DriveItem::Projected(items)) => {
+                    return stream::iter(items).map(Ok).left_stream();
+                }
                 Ok(DriveItem::Done(_)) => None,
                 Err((err, _)) => Some(Err(err)),
             };
