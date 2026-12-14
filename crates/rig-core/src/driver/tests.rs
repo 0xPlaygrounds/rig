@@ -456,6 +456,52 @@ impl crate::http_client::HttpMiddleware for RefuseWithId {
     }
 }
 
+#[tokio::test]
+async fn streamed_chunk_failures_obey_the_same_privacy_policy_after_output() {
+    use crate::http_client::Error;
+    use crate::test_utils::SequencedStreamingHttpClient;
+
+    for scrub in [false, true] {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("request-id", http::HeaderValue::from_static("private-id"));
+        let quota = Error::non_success_with_details(
+            http::StatusCode::TOO_MANY_REQUESTS,
+            headers,
+            r#"{"error":{"type":"insufficient_quota","message":"private-detail"}}"#.into(),
+        );
+        for (error, transient) in [
+            (Error::transient("private-detail"), true),
+            (Error::permanent("private-detail"), false),
+            (quota, false),
+        ] {
+            let http = SequencedStreamingHttpClient::new(vec![
+                Ok(Bytes::from_static(b"data: {}\n\n")),
+                Err(error),
+            ]);
+            let mut payload = Echo::streaming()
+                .encode(prompt(), Mode::Streaming)
+                .expect("encodes");
+            payload.scrub_error_body = scrub;
+            let exchange = super::Exchange::new(Mode::Streaming);
+            let mut frames = Transport::<Echo>::send(&http, payload, exchange)
+                .await
+                .expect("opens")
+                .frames;
+            assert!(matches!(frames.next_frame().await, Some(Ok(_))));
+            let Some(Err(error)) = frames.next_frame().await else {
+                panic!("expected a terminal chunk error");
+            };
+            assert_eq!(error.is_retryable(), transient);
+            assert_eq!(format!("{error:?} {error}").contains("private-"), !scrub);
+            if scrub {
+                assert!(error.provider_response_headers().is_none());
+                assert!(error.provider_request_id().is_none());
+            }
+            assert!(frames.next_frame().await.is_none());
+        }
+    }
+}
+
 /// A middleware's refusal carries the provider's request id from the
 /// headers it reports, as a reply's own rejection does.
 #[tokio::test]

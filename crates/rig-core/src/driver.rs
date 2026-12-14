@@ -105,6 +105,18 @@ impl<W, T> Model<W, T> {
         }
     }
 
+    /// Wrap only the transport, preserving preparation and execution policy.
+    pub(crate) fn map_transport<U>(self, wrap: impl FnOnce(&W, T) -> U) -> Model<W, U> {
+        Model {
+            transport: wrap(&self.wire, self.transport),
+            wire: self.wire,
+            prepared: self.prepared,
+            idle_timeout: self.idle_timeout,
+            plan: self.plan,
+            clock: self.clock,
+        }
+    }
+
     /// This model with a streamed reply failing as
     /// [`ProviderError::Stalled`] once it sends no frame for `timeout`, from
     /// when it was sent to its first frame or between two, whatever other
@@ -308,9 +320,12 @@ pub struct Exchange {
     /// What the HTTP transport puts in the request's extensions, such as
     /// the [`Serving`](crate::serve::Serving) of a dispatched effect.
     pub(crate) extensions: http::Extensions,
-    // A WASM policy clock need not be Send + Sync as HTTP extensions require.
-    clock: Option<policy::SharedClock>,
+    provisional: Option<PendingRefusal>,
 }
+
+// A wrapper may still be opening while it reads the first frame. Each timed
+// attempt shares its own refusal with the reply, never with a hedge or retry.
+type PendingRefusal = std::sync::Arc<std::sync::Mutex<Option<Box<ProviderError>>>>;
 
 impl Exchange {
     /// The exchange of a dial that is not a model call: a socket, a stream
@@ -323,7 +338,7 @@ impl Exchange {
         Self {
             mode,
             extensions: http::Extensions::new(),
-            clock: None,
+            provisional: None,
         }
     }
 }
@@ -396,8 +411,6 @@ pub struct LinkMeta {
     pub route: Option<String>,
     /// The whole reply as one document, when the transport read one.
     pub document: Option<serde_json::Value>,
-    /// Already classified and scrubbed by the transport, pending body detail.
-    pub(crate) provisional: Option<Box<ProviderError>>,
 }
 
 /// A link: one frame already in hand, held inline, a stream of them, or the
@@ -695,7 +708,7 @@ pub(crate) struct Reply<Op: Operation, F, D, R, M = fn(bool) -> (Option<R>, Opti
     /// How long the reply may send no frame, and when the last one came.
     pub(crate) idle: Option<Duration>,
     last_frame: Duration,
-    provisional: Option<Box<ProviderError>>,
+    provisional: Option<PendingRefusal>,
     frame: std::marker::PhantomData<fn(F)>,
 }
 
@@ -779,7 +792,6 @@ where
                 state.status = meta.status.map(|status| status.as_u16());
                 state.route = meta.route.unwrap_or_default();
                 state.document = meta.document;
-                self.provisional = meta.provisional;
                 self.http = self.http.take().map(|_| (meta.status, meta.headers));
                 if let Some(make) = self.make.take() {
                     (self.reassembler, self.decoder) = make(state.document.is_some());
@@ -816,10 +828,11 @@ where
             },
             Input::Tick => match self.idle {
                 Some(idle) if now >= self.last_frame.saturating_add(idle) => {
-                    Err(match self.provisional.take() {
-                        Some(error) => *error,
-                        None => ProviderError::Stalled(idle),
-                    })
+                    let refusal = self
+                        .provisional
+                        .take()
+                        .and_then(|slot| crate::lock(&slot).take());
+                    Err(refusal.map_or(ProviderError::Stalled(idle), |error| *error))
                 }
                 _ => return Ok(ControlFlow::Continue(())),
             },

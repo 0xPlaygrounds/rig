@@ -14,7 +14,8 @@ use crate::error::FailureClass;
 
 /// A raw provider error body with captured transport metadata.
 /// Callers must supply the provider's actual payload, not a generated diagnostic.
-/// Serialization omits headers and route; deserialization restores them as `None`.
+/// Serialization omits headers, route and scrubbed retry hints. Deserialization
+/// restores them as `None`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields, rename = "ProviderResponseErrorWire")]
 pub struct ProviderResponseError {
@@ -50,45 +51,21 @@ pub struct ProviderResponseError {
     /// records them for diagnostics (model listing does). Omitted during
     /// serialization.
     #[serde(skip)]
-    pub route: Option<String>,
+    pub route: Option<Box<str>>,
     /// Pre-classified failure class preserved when `body` was scrubbed so
     /// status-only re-classification cannot promote a final 429 to retryable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scrubbed_class: Option<FailureClass>,
-    /// Scrubbed server wait, rounded up to milliseconds so a fractional
-    /// wait equal to the remaining budget cannot admit an early retry.
+    /// Only scrubbed replies need separate storage for a parsed hint.
     #[serde(skip)]
-    pub(crate) retry_after_hint: CompactRetryAfter,
+    pub(crate) retry_after_hint: Option<Box<RetryAfter>>,
 }
 
-/// 3-byte compact representation of `Option<Duration>` that fits inside
-/// `ProviderResponseError`'s existing alignment padding.
-///
-/// - `0` => `None`
-/// - `1..=0xFF_FF_FE` => `Some(Duration::from_millis(raw - 1))` (exact ms up to ~4.66 h)
-/// - `0xFF_FF_FF` => `Some(LONGEST_TIMER)` (capped sentinel for waits > ~4.66 h)
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct CompactRetryAfter([u8; 3]);
-
-impl CompactRetryAfter {
-    const SENTINEL: u32 = 0x00FF_FFFF;
-
-    fn from_duration(duration: Option<Duration>) -> Self {
-        let encoded = duration.map_or(0, |wait| {
-            let millis = wait.as_nanos().div_ceil(1_000_000);
-            millis.saturating_add(1).min(Self::SENTINEL.into())
-        });
-        let [b0, b1, b2, ..] = encoded.to_le_bytes();
-        Self([b0, b1, b2])
-    }
-
-    pub(crate) fn to_duration(self) -> Option<Duration> {
-        let [a, b, c] = self.0;
-        match u32::from_le_bytes([a, b, c, 0]) {
-            Self::SENTINEL => Some(crate::driver::LONGEST_TIMER),
-            raw => Some(Duration::from_millis(raw.checked_sub(1)?.into())),
-        }
-    }
+/// An HTTP date keeps aging while the response body is pending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetryAfter {
+    Delay(Duration),
+    At(SystemTime),
 }
 
 impl ProviderResponseError {
@@ -114,13 +91,13 @@ impl ProviderResponseError {
             refusal: false,
             route: None,
             scrubbed_class: None,
-            retry_after_hint: CompactRetryAfter::default(),
+            retry_after_hint: None,
         }
     }
 
-    /// Keep only the status, verdict and bounded wait. New transport fields
-    /// must not pass through scrubbing by default.
-    pub(crate) fn scrubbed(self, now: impl FnOnce() -> SystemTime) -> Self {
+    /// Keep only the status, verdict and typed retry hint. New transport
+    /// fields must not pass through scrubbing by default.
+    pub(crate) fn scrubbed(self) -> Self {
         let class = self.failure_class();
         let body = match self.status {
             Some(code) => format!("HTTP {} ({class})", code.as_u16()),
@@ -131,7 +108,7 @@ impl ProviderResponseError {
             scrubbed_class: Some(class),
             transient: Some(class.is_transient()),
             refusal: class == FailureClass::Refusal,
-            retry_after_hint: CompactRetryAfter::from_duration(self.retry_after(now)),
+            retry_after_hint: self.retry_hint().map(Box::new),
             ..Self::without_status(body)
         }
     }

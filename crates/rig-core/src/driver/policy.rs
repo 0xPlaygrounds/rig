@@ -38,8 +38,7 @@ pub trait PolicyClock: WasmCompatSend + WasmCompatSync + 'static {
     /// Future completing once [`Self::now`] reaches `at`.
     fn sleep_until(&self, at: Duration) -> WasmBoxedFuture<'static, ()>;
 
-    /// Wall time for HTTP-date `Retry-After` headers, including those read
-    /// when the HTTP transport scrubs a failure before returning it.
+    /// Wall time at the retry decision, including for scrubbed HTTP dates.
     fn system_time(&self) -> std::time::SystemTime {
         RetryPolicy::wall_system_time()
     }
@@ -1112,7 +1111,6 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
 
         let attempt_num = self.next_attempt;
         let mut exchange = self.exchange.clone();
-        exchange.clock = Some(self.model.clock.clone());
         exchange.extensions.insert(AttemptMeta {
             call: self.call_id,
             attempt: attempt_num,
@@ -1126,6 +1124,9 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         }
         let telemetry =
             ProviderRequestSpan::open(&self.provider, &model_name, &self.request_telemetry);
+        let idle = self.effective_idle().filter(|_| exchange.mode == Mode::Streaming);
+        let provisional = idle.map(|_| super::PendingRefusal::default());
+        exchange.provisional = provisional.clone();
         let opening = {
             let _entered = telemetry.span().enter();
             // Even entering the span can run synchronous subscriber code.
@@ -1140,8 +1141,9 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
             ((!whole).then(|| wire.reassembler()), Some(wire.decoder()))
         });
         let mut reply = Reply::with_state(state, Some(make), None, None, now);
+        reply.provisional = provisional;
         match self.exchange.mode {
-            Mode::Streaming => reply.idle = self.effective_idle(),
+            Mode::Streaming => reply.idle = idle,
             Mode::Unary => reply.http = Some(Default::default()),
         }
         let session = LinkSession::new(reply, opening);

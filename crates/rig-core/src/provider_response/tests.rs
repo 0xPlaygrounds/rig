@@ -4,23 +4,26 @@ use http::StatusCode;
 
 #[test]
 fn scrubbed_wait_fits_the_reply_and_cannot_wrap() {
-    use std::time::Duration;
+    use std::time::{Duration, UNIX_EPOCH};
 
-    use super::CompactRetryAfter;
+    use super::RetryAfter;
+    use crate::driver::{LONGEST_TIMER, RetryPolicy};
 
     let fields = size_of::<Option<http::HeaderMap>>() + 4 * size_of::<String>();
     assert!(size_of::<ProviderResponseError>() <= fields + 8);
+    let policy = RetryPolicy::new(1);
     for millis in [0, 1, 255, 256, 0xff_ff_fd, 0xff_ff_fe, u64::MAX] {
-        let wait = Duration::from_millis(millis);
-        let hint = CompactRetryAfter::from_duration(Some(wait));
-        let expected = if millis <= 0xff_ff_fd {
-            wait
-        } else {
-            crate::driver::LONGEST_TIMER
-        };
-        assert_eq!(hint.to_duration(), Some(expected));
-        let fractional = wait.saturating_sub(Duration::from_nanos(1));
-        assert_eq!(CompactRetryAfter::from_duration(Some(fractional)), hint);
+        let whole = Duration::from_millis(millis);
+        for wait in [whole, whole.saturating_sub(Duration::from_nanos(1))] {
+            let mut reply = ProviderResponseError::new(StatusCode::TOO_MANY_REQUESTS, "busy");
+            reply.retry_after_hint = Some(Box::new(RetryAfter::Delay(wait)));
+            let report = crate::ProviderError::ProviderResponse(reply.scrubbed()).report();
+            assert_eq!(report.retry_after(UNIX_EPOCH), Some(wait));
+            assert_eq!(
+                policy.delay_for_report(&report, 0, UNIX_EPOCH),
+                wait.min(LONGEST_TIMER)
+            );
+        }
     }
 }
 

@@ -120,11 +120,13 @@ fn scrubbing_keeps_hint_precedence_and_only_persists_the_verdict() -> anyhow::Re
     let now = UNIX_EPOCH + Duration::from_secs(784_111_772);
     let date = "Sun, 06 Nov 1994 08:49:37 GMT";
     for (millis, after, expected) in [
-        (Some("250"), Some(date), Some(250)),
-        (Some("bad"), Some(date), Some(5000)),
-        (None, Some("0"), Some(0)),
+        (Some("250"), Some(date), Some(Duration::from_millis(250))),
+        (Some("0.000001"), None, Some(Duration::from_nanos(1))),
+        (Some("bad"), Some(date), Some(Duration::from_secs(5))),
+        (None, Some("0"), Some(Duration::ZERO)),
+        (None, Some("21600"), Some(Duration::from_secs(21_600))),
         (None, Some("bad"), None),
-        (None, None, Some(7000)),
+        (None, None, Some(Duration::from_secs(7))),
     ] {
         let mut headers = http::HeaderMap::new();
         if let Some(value) = millis {
@@ -138,13 +140,17 @@ fn scrubbing_keeps_hint_precedence_and_only_persists_the_verdict() -> anyhow::Re
             r#"{"error":{"code":"quota_exceeded","retryDelay":"7s","message":"try again in 8s"}}"#,
         )
         .with_headers(Some(headers));
-        let wait = expected.map(Duration::from_millis);
-        anyhow::ensure!(response.retry_after(|| now) == wait);
-        let scrubbed = response.scrubbed(|| now);
-        anyhow::ensure!(scrubbed.retry_after(|| now) == wait);
+        let raw = crate::ProviderError::ProviderResponse(response.clone()).report();
+        let scrubbed = response.scrubbed();
+        let clean = crate::ProviderError::ProviderResponse(scrubbed.clone()).report();
+        anyhow::ensure!(raw.retry_after(now) == expected);
+        for elapsed in [0, 3, 5, 6] {
+            let at = now + Duration::from_secs(elapsed);
+            anyhow::ensure!(clean.retry_after(at) == raw.retry_after(at));
+        }
         let wire = serde_json::to_string(&scrubbed)?;
         let stored: ProviderResponseError = serde_json::from_str(&wire)?;
-        anyhow::ensure!(!stored.is_retryable() && stored.retry_after(|| now).is_none());
+        anyhow::ensure!(!stored.is_retryable() && stored.retry_hint().is_none());
     }
     Ok(())
 }

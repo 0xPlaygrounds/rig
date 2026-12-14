@@ -5,28 +5,28 @@
 use std::time::{Duration, SystemTime};
 
 use super::{ErrorReport, ProviderResponseError};
+use crate::provider_response::RetryAfter;
 
 /// The code of a report that the request outgrew the context window.
 pub(crate) const CONTEXT_OVERFLOW: &str = "context_length_exceeded";
 
 impl ProviderResponseError {
-    pub(crate) fn retry_after(&self, now: impl FnOnce() -> SystemTime) -> Option<Duration> {
+    pub(crate) fn retry_hint(&self) -> Option<RetryAfter> {
         let headers = self.headers.as_ref();
         let header = |name: &str| headers?.get(name)?.to_str().ok().map(str::trim);
         if let Some(millis) = header("retry-after-ms").and_then(|value| value.parse::<f64>().ok()) {
-            return seconds(millis / 1000.0);
+            return seconds(millis / 1000.0).map(RetryAfter::Delay);
         }
         if let Some(value) = header("retry-after") {
             return match value.parse::<f64>() {
-                Ok(secs) => seconds(secs),
-                Err(_) => httpdate::parse_http_date(value)
-                    .ok()
-                    .map(|at| at.duration_since(now()).unwrap_or_default()),
+                Ok(secs) => seconds(secs).map(RetryAfter::Delay),
+                Err(_) => httpdate::parse_http_date(value).ok().map(RetryAfter::At),
             };
         }
         self.retry_after_hint
-            .to_duration()
-            .or_else(|| body_wait(&self.body))
+            .as_deref()
+            .copied()
+            .or_else(|| body_wait(&self.body).map(RetryAfter::Delay))
     }
 }
 
@@ -43,15 +43,17 @@ impl ErrorReport {
     /// The wait the provider asked for: `retry-after-ms`, else `retry-after`
     /// in seconds or as an HTTP date, else a body hint such as Gemini's
     /// `"retryDelay": "2s"` or OpenAI's "try again in 6m0s".
-    /// Dates are relative to `now` unless the transport scrubbed the reply.
-    /// Scrubbing resolves dates against the model clock at classification
-    /// and rounds the wait up to milliseconds. Waits over 16,777,213 ms
-    /// become the maximum driver timer. Serialization omits the wait.
+    /// Dates resolve against `now`, with zero wait after expiry. Scrubbing
+    /// preserves dates and relative delays without rounding. Serialization
+    /// omits headers and scrubbed hints. The retry policy caps the timer.
     pub fn retry_after(&self, now: SystemTime) -> Option<Duration> {
-        match &self.provider_response {
-            Some(response) => response.retry_after(|| now),
-            None => body_wait(&self.message),
-        }
+        let Some(response) = &self.provider_response else {
+            return body_wait(&self.message);
+        };
+        Some(match response.retry_hint()? {
+            RetryAfter::Delay(wait) => wait,
+            RetryAfter::At(at) => at.duration_since(now).unwrap_or_default(),
+        })
     }
 
     /// Whether this report says the request does not fit the model's

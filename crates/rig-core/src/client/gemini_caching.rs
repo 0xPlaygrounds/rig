@@ -3,7 +3,7 @@
 //! decided by [`CacheBook`] in [`crate::providers::gemini::caching`], from
 //! bytes alone.
 
-use futures::{FutureExt, StreamExt};
+use futures::StreamExt;
 use serde::Deserialize;
 
 use crate::driver::{Exchange, Model, Opening, Transport};
@@ -93,15 +93,16 @@ impl<T> std::fmt::Debug for Caching<T> {
 
 impl<T> Model<GenerateContent, T> {
     /// This model, reading and creating explicit caches as `book` decides.
+    /// The model keeps its request plan. A cached read retries inline once
+    /// on a reported 403, never on a pending body or a response limit error.
     /// See [`crate::providers::gemini::caching`].
     pub fn caching(self, book: &CacheBook) -> Model<GenerateContent, Caching<T>> {
-        let caching = Caching {
-            inner: self.transport,
-            config: self.wire.provider.clone(),
+        self.map_transport(|wire, inner| Caching {
+            inner,
+            config: wire.provider.clone(),
             book: book.clone(),
-            thought_replay: self.wire.thought_replay,
-        };
-        Model::new(self.wire, caching)
+            thought_replay: wire.thought_replay,
+        })
     }
 }
 
@@ -359,53 +360,42 @@ where
 
             // A request that reads a cache keeps the encoded one to resend
             // inline; any other goes out as encoded.
-            let cached = read.and_then(|lease| Some((stripped(&parsed, &lease)?, lease)));
-            let (opened, read_name) = match cached {
-                None => (this.inner.send(payload, exchange).await?, None),
-                Some((body, lease)) => {
-                    let (parts, original) = payload.request.into_parts();
-                    let request = http::Request::from_parts(parts.clone(), Body::Bytes(body));
-                    let sent = Encoded { request, ..payload };
-                    let forbidden = |error: &ProviderError| {
-                        error.provider_response_status() == Some(http::StatusCode::FORBIDDEN)
-                    };
-                    let start = async {
-                        let mut opened = this.inner.send(sent, exchange.clone()).await?;
-                        // Don't hide an HTTP refusal behind a pending first frame.
-                        // A ready size error still takes precedence over cache recovery.
-                        let first = if exchange.mode == Mode::Streaming
-                            && let Some(head) = opened.meta.provisional.as_deref()
-                        {
-                            if !forbidden(head) {
-                                return Ok((None, opened));
-                            }
-                            opened.frames.next_frame().now_or_never().ok_or_else(|| head.clone())?
-                        } else {
-                            opened.frames.next_frame().await
-                        };
-                        Ok::<_, ProviderError>((first, opened))
-                    };
-                    match start.await {
-                        Err(error) | Ok((Some(Err(error)), _)) if forbidden(&error) => {
-                            // Deleted elsewhere or expired early: forget it and send inline, once.
-                            this.book.lost(&lease);
-                            let request = http::Request::from_parts(parts, original);
-                            let inline = Encoded { request, ..payload };
-                            (this.inner.send(inline, exchange).await?, None)
-                        }
-                        Err(error) => return Err(error),
-                        Ok((first, opened)) => {
-                            this.book.touched(&lease);
-                            let frames = |rest| futures::stream::iter(first).chain(rest);
-                            (opened.map_frames(frames), Some(lease.name))
-                        }
+            let mut first = None;
+            let (opened, read_name) = if let Some(lease) = read
+                && let Some(body) = stripped(&parsed, &lease)
+            {
+                let (parts, original) = payload.request.into_parts();
+                let request = http::Request::from_parts(parts.clone(), Body::Bytes(body));
+                let sent = Encoded { request, ..payload };
+                let start = async {
+                    let mut opened = this.inner.send(sent, exchange.clone()).await?;
+                    let frame = opened.frames.next_frame().await;
+                    Ok::<_, ProviderError>((frame, opened))
+                };
+                match start.await {
+                    Err(error) | Ok((Some(Err(error)), _))
+                        if error.provider_response_status() == Some(http::StatusCode::FORBIDDEN) =>
+                    {
+                        this.book.lost(&lease);
+                        let request = http::Request::from_parts(parts, original);
+                        let inline = Encoded { request, ..payload };
+                        (this.inner.send(inline, exchange).await?, None)
+                    }
+                    Err(error) => return Err(error),
+                    Ok((frame, opened)) => {
+                        this.book.touched(&lease);
+                        first = frame;
+                        (opened, Some(lease.name))
                     }
                 }
+            } else {
+                (this.inner.send(payload, exchange).await?, None)
             };
 
             let book = this.book.clone();
             let coverable = plan.coverable;
             Ok(opened.map_frames(move |frames| {
+                let frames = futures::stream::iter(first).chain(frames);
                 frames.inspect(move |frame| {
                     if let Ok(frame) = frame
                         && let Some(cached) = final_cached(frame)
