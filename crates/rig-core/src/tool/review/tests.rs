@@ -44,11 +44,36 @@ fn cancellation_wakes_and_beats_unobserved_expiry() {
 
 #[test]
 fn timer_alone_settles_a_pending_review() {
-    let clock = Manual::default();
-    let (review, wait) = Review::open(clock.clone(), AT, CancelScope::new().token());
+    #[derive(Clone, Default)]
+    struct Alarm {
+        clock: Manual,
+        waker: Arc<AtomicWaker>,
+    }
+
+    impl Clock for Alarm {
+        fn now(&self) -> Duration {
+            self.clock.now()
+        }
+
+        fn wait_until(&self, at: Duration) -> impl Future<Output = ()> + WasmCompatSend + 'static {
+            let mut timer = Box::pin(self.clock.wait_until(at));
+            let waker = self.waker.clone();
+            std::future::poll_fn(move |cx| {
+                waker.register(cx.waker());
+                timer.as_mut().poll(cx)
+            })
+        }
+    }
+
+    let alarm = Alarm::default();
+    let (review, wait) = Review::open(alarm.clone(), AT, CancelScope::new().token());
     let mut task = tokio_test::task::spawn(wait);
     assert!(task.poll().is_pending());
-    clock.set(AT);
+    assert_eq!(alarm.clock.timers(), [AT]);
+    assert!(!task.is_woken());
+    alarm.clock.set(AT);
+    alarm.waker.wake();
+    assert!(task.is_woken());
     assert_eq!(task.poll(), Poll::Ready(Arc::new(ReviewEnd::Expired)));
     assert_eq!(review.decide(()), Err(Arc::new(ReviewEnd::Expired)));
 }
