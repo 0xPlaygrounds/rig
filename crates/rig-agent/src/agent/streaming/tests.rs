@@ -3117,6 +3117,43 @@ async fn run_channel_reports_stream_errors_on_the_future() {
     );
 }
 
+#[tokio::test]
+async fn a_stream_starts_on_first_poll_under_its_construction_span() {
+    let _isolation = crate::test_utils::scoped_tracing_subscriber_guard().await;
+    let spans = TraceCapture::default();
+    let _default = tracing::subscriber::set_default(spans.subscriber());
+    let agent = || {
+        AgentBuilder::new(MockCompletionModel::from_stream_turns([[
+            MockStreamEvent::text("done"),
+            MockStreamEvent::final_response(Usage::default()),
+        ]]))
+        .build()
+    };
+    drive_to_final_response(agent().prompt("warmup").stream()).await;
+    tracing::callsite::rebuild_interest_cache();
+    spans.clear();
+
+    drop(agent().prompt("never polled").stream());
+    let outer = tracing::info_span!("outer");
+    let stream = outer.in_scope(|| agent().prompt("go").stream());
+    let response = drive_to_final_response(stream).await;
+    assert_eq!(response.output(), "done");
+
+    let snapshot = spans.spans();
+    let outer_id = snapshot
+        .iter()
+        .find(|span| span.name == "outer")
+        .map(|span| span.id);
+    assert!(outer_id.is_some());
+    assert!(snapshot.iter().all(|span| span.name != "invoke_agent"));
+    let parents = snapshot
+        .iter()
+        .filter(|span| span.target == "rig::agent_chat")
+        .map(|span| span.parent)
+        .collect::<Vec<_>>();
+    assert_eq!(parents, [outer_id]);
+}
+
 /// The blocking terminal follows the same rule: `run()` called inside
 /// `outer` and awaited from a spawned task adopts `outer` — no
 /// `invoke_agent`, the chat span is `outer`'s child. (These tests rely on

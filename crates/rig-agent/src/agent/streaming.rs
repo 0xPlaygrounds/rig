@@ -12,17 +12,20 @@ use rig_core::{
 };
 
 use crate::{
-    agent::engine::{DriveItem, LiveTool, StreamingTurnSource, Surfaced, TurnSource, drive_agent},
+    agent::engine::{DriveItem, LiveTool, Medium, Surfaced, drive_agent},
     agent::runner::AgentRunner,
     streaming::{Item, StreamEvent},
 };
-use futures::{SinkExt, Stream, StreamExt, channel::mpsc, stream::FusedStream};
+use futures::{
+    FutureExt, SinkExt, Stream, StreamExt, channel::mpsc, future,
+    stream::{self, FusedStream},
+};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::pin::Pin;
 use tracing_futures::Instrument;
 
-use crate::completion::{PromptError, Usage};
+use crate::completion::PromptError;
 use crate::run::response::{CompletionCall, PromptResponse};
 
 /// The stream a streamed run yields: its items, then its ending.
@@ -239,78 +242,21 @@ impl AgentRunner {
     /// Build a lazy stream under an explicitly captured ambient span.
     fn stream_under(self, ambient: tracing::Span) -> StreamingResult {
         let run_under = ambient.clone();
-        Box::pin(
-            AgentStream {
-                state: AgentStreamState::Pending(Some((self, run_under))),
-            }
-            .instrument(ambient),
-        )
-    }
-}
-
-enum AgentStreamState {
-    Pending(Option<(AgentRunner, tracing::Span)>),
-    Active {
-        driver: WasmBoxedStream<'static, Result<DriveItem, (PromptError, Usage)>>,
-        projected: std::vec::IntoIter<MultiTurnStreamItem>,
-    },
-}
-
-/// Concrete lazy stream replacing `stream_under`'s `async_stream` and
-/// `start_stream`'s `flat_map(futures::stream::iter(...))`.
-struct AgentStream {
-    state: AgentStreamState,
-}
-
-impl Stream for AgentStream {
-    type Item = Result<MultiTurnStreamItem, PromptError>;
-
-    fn poll_next(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        loop {
-            match &mut this.state {
-                AgentStreamState::Pending(pending) => {
-                    let Some((runner, ambient)) = pending.take() else {
-                        return std::task::Poll::Ready(None);
-                    };
-                    let source = StreamingTurnSource::new(
-                        &runner.config.hooks,
-                        runner.agent_name_or_default().to_string(),
-                        runner.config.record_telemetry_content,
-                    );
-                    let driver = drive_agent(runner, TurnSource::Streaming(source), ambient);
-                    this.state = AgentStreamState::Active {
-                        driver: Box::pin(driver),
-                        projected: Vec::new().into_iter(),
-                    };
-                }
-                AgentStreamState::Active { driver, projected } => {
-                    if let Some(item) = projected.next() {
-                        return std::task::Poll::Ready(Some(Ok(item)));
-                    }
-                    match driver.as_mut().poll_next(cx) {
-                        std::task::Poll::Pending => return std::task::Poll::Pending,
-                        std::task::Poll::Ready(None) => return std::task::Poll::Ready(None),
-                        std::task::Poll::Ready(Some(Err((err, _)))) => {
-                            return std::task::Poll::Ready(Some(Err(err)));
-                        }
-                        std::task::Poll::Ready(Some(Ok(DriveItem::Surfaced(item)))) => {
-                            return std::task::Poll::Ready(Some(Ok(item.into())));
-                        }
-                        std::task::Poll::Ready(Some(Ok(DriveItem::Live(live)))) => {
-                            return std::task::Poll::Ready(Some(Ok(live.into())));
-                        }
-                        std::task::Poll::Ready(Some(Ok(DriveItem::Projected(items)))) => {
-                            *projected = items.into_iter().collect::<Vec<_>>().into_iter();
-                        }
-                        std::task::Poll::Ready(Some(Ok(DriveItem::Done(_)))) => {}
-                    }
-                }
-            }
-        }
+        let driver = future::lazy(move |_| {
+            // Keep the large driver off the lazy adapter's stack.
+            Box::pin(drive_agent(self, Medium::Streaming, run_under))
+        });
+        let items = driver.flatten_stream().flat_map(|item| {
+            let single = match item {
+                Ok(DriveItem::Surfaced(item)) => Some(Ok(item.into())),
+                Ok(DriveItem::Live(live)) => Some(Ok(live.into())),
+                Ok(DriveItem::Projected(items)) => return stream::iter(items).map(Ok).left_stream(),
+                Ok(DriveItem::Done(_)) => None,
+                Err((err, _)) => Some(Err(err)),
+            };
+            stream::iter(single).right_stream()
+        });
+        Box::pin(items.instrument(ambient))
     }
 }
 

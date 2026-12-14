@@ -497,6 +497,28 @@ fn salvaged_args(context: &HookContext, id: EffectId) -> Option<Value> {
     })
 }
 
+#[tokio::test]
+async fn delegated_stack_skip_preserves_inner_rewrite() {
+    struct Delegate(HookStack);
+    impl AgentHook for Delegate {
+        async fn on_dispatch(&self, ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
+            self.0.on_dispatch(ctx, event).await
+        }
+    }
+
+    let mut inner = HookStack::new();
+    inner.push(RewriteHook(json!({"x": 2})));
+    inner.push(SkipHook);
+    let mut outer = HookStack::new();
+    outer.push(RewriteHook(json!({"x": 1})));
+    outer.push(Delegate(inner));
+    let context = ctx();
+    let kind = tool_call_kind();
+    let event = dispatch_event(&kind);
+    assert_skipped(&outer.on_dispatch(&context, event).await, "denied");
+    assert_eq!(salvaged_args(&context, event.id), Some(json!({"x": 2})));
+}
+
 struct ChangeToolFamilyHook;
 impl AgentHook for ChangeToolFamilyHook {
     async fn on_dispatch(&self, _: &HookContext, _: DispatchEvent<'_>) -> DispatchAction {

@@ -1,6 +1,5 @@
-//! Shared agent drive loop, tool dispatch, and turn settlement. Unary and
-//! streaming [`TurnSource`] implementations supply model responses; the engine
-//! applies lifecycle policy and advances the sans-I/O [`AgentRun`].
+//! Shared agent drive loop, tool dispatch, and turn settlement. The engine
+//! advances the sans-I/O [`AgentRun`] with unary or streamed model replies.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{
@@ -84,48 +83,51 @@ pub(crate) enum DriveItem {
     Done(PromptResponse),
 }
 
-/// Medium-specific model turns, span chaining, and final-item
-/// construction. Driving both mediums through one enum lets [`drive_agent`]
-/// yield streamed deltas directly without a nested `async_stream` generator.
-pub(crate) enum TurnSource {
-    Unary(UnaryTurnSource),
-    Streaming(StreamingTurnSource),
+pub(crate) enum Medium {
+    Unary,
+    Streaming,
 }
 
-impl TurnSource {
-    fn streams(&self) -> bool {
-        matches!(self, Self::Streaming(_))
-    }
-
-    fn chain_span(&self, span: tracing::Span) -> tracing::Span {
-        match self {
-            Self::Unary(source) => source.chain_span(span),
-            Self::Streaming(_) => span,
-        }
-    }
-
-    fn finish(&mut self, response: PromptResponse) -> DriveItem {
-        match self {
-            Self::Unary(_) => DriveItem::Done(response),
-            Self::Streaming(source) => source.finish(response),
-        }
-    }
-}
-
-/// Drive `runner`'s run with `source` under an agent span opened now in
+/// Drive `runner` under an agent span opened now in
 /// `ambient`. Yields stream items and a terminal response, or settles and
 /// yields an error with the usage consumed before failure. Only an agent span
 /// the run created receives run-level telemetry.
 pub(crate) fn drive_agent(
     runner: AgentRunner,
-    mut source: TurnSource,
+    medium: Medium,
     ambient: tracing::Span,
 ) -> impl Stream<Item = Result<DriveItem, (PromptError, Usage)>> {
+    let streams = matches!(medium, Medium::Streaming);
+    let hooks = &runner.config.hooks;
+    let has_hooks = !hooks.is_empty();
+    let interest = DeltaInterest {
+        text: streams && hooks.observes(StepEventKind::TextDelta),
+        reasoning: streams && hooks.observes(StepEventKind::ReasoningDelta),
+        tool_call: streams && hooks.observes(StepEventKind::ToolCallDelta),
+    };
     let (agent_span, created_agent_span) = runner.open_agent_span(ambient);
-    let hook_ctx = runner.hook_context(source.streams());
+    let hook_ctx = runner.hook_context(streams);
     let mut run = runner.build_run();
     let driver_span = agent_span.clone();
     let driver = async_stream::stream! {
+        // Unary chat and tool spans form a linear follows_from chain. The
+        // tool future borrows the head across awaits, so it must be Sync.
+        let head = AtomicU64::new(0);
+        let chain_span = |span: tracing::Span| {
+            if !streams {
+                let previous = head.load(Ordering::Relaxed);
+                if previous != 0 {
+                    span.follows_from(Id::from_u64(previous));
+                }
+                if let Some(id) = span.id() {
+                    head.store(id.into_u64(), Ordering::Relaxed);
+                }
+            }
+            span
+        };
+        // Keep the provider order for the stream even if history reorders it.
+        let mut last_final_choice = Vec::new();
+        let mut last_response_id = None;
         // Hooks must see resumed entries from their first invocation.
         hook_ctx.seed_entries(run.entries());
         // Step-boundary flushing includes hook state in serialization; settlement
@@ -288,7 +290,7 @@ pub(crate) fn drive_agent(
                         .or(runner.config.spec.preamble.as_deref());
 
                     let chat_span =
-                        source.chain_span(build_chat_span!(runner, effective_preamble));
+                        chain_span(build_chat_span!(runner, effective_preamble));
 
                     // Pin output mode across registry changes between turns.
                     let committed_output_tool = run.output_tool_name().map(str::to_owned);
@@ -332,7 +334,6 @@ pub(crate) fn drive_agent(
                         request,
                         &prepared,
                         &chat_span,
-                        &mut source,
                     )
                     .await
                     {
@@ -340,7 +341,7 @@ pub(crate) fn drive_agent(
                         Err(err) => fail!(err, break 'outer),
                     };
                     let turn_error = match reply {
-                        CompletionReply::Unary(answer) => UnaryTurnSource::run_model_turn(
+                        CompletionReply::Unary(answer) => accept_unary_reply(
                             &runner,
                             &hook_ctx,
                             &mut run,
@@ -351,7 +352,7 @@ pub(crate) fn drive_agent(
                         )
                         .await
                         .err(),
-                        CompletionReply::Streaming(streaming, mut stream) => {
+                        CompletionReply::Streaming(mut stream) => {
                             let attempt_max_tokens = prepared.max_tokens;
                             let mut turn_err: Option<PromptError> = None;
                             'stream_turn: {
@@ -359,9 +360,7 @@ pub(crate) fn drive_agent(
                                 let mut deltas = DeltaObserver {
                                     hooks: &runner.config.hooks,
                                     ctx: &hook_ctx,
-                                    observes_text: streaming.observes_text_delta,
-                                    observes_reasoning: streaming.observes_reasoning_delta,
-                                    observes_tool_call: streaming.observes_tool_call_delta,
+                                    interest: &interest,
                                     text: String::new(),
                                     reasoning: BTreeMap::new(),
                                     arguments: BTreeMap::new(),
@@ -501,7 +500,7 @@ pub(crate) fn drive_agent(
                                                 };
                                                 let partial =
                                                     assembler.partial_turn(&stream.partial());
-                                                let hook_action = if streaming.has_hooks {
+                                                let hook_action = if has_hooks {
                                                     let context = run
                                                         .streamed_invalid_tool_call_context(
                                                             &partial, &invalid,
@@ -568,8 +567,7 @@ pub(crate) fn drive_agent(
                                     break 'stream_turn;
                                 };
                                 let streamed_turn = assembler.finish(response);
-                                streaming.last_response_id =
-                                    response.response_id().map(str::to_owned);
+                                last_response_id = response.response_id().map(str::to_owned);
                                 let final_turn_content = std::mem::replace(
                                     &mut response.choice,
                                     streamed_turn.choice.clone(),
@@ -588,7 +586,7 @@ pub(crate) fn drive_agent(
                                     |_, scope| rig_core::telemetry::record_model_output(
                                         &chat_span,
                                         scope.choice(),
-                                        streaming.record_telemetry_content,
+                                        runner.config.record_telemetry_content,
                                     ),
                                 )
                                 .await
@@ -601,8 +599,7 @@ pub(crate) fn drive_agent(
                                 };
                                 match settlement {
                                     ModelTurnDecision::Advance { replaced } => {
-                                        streaming.last_final_choice =
-                                            replaced.unwrap_or(final_turn_content);
+                                        last_final_choice = replaced.unwrap_or(final_turn_content);
                                     }
                                     ModelTurnDecision::Retried => {
                                         yield Ok(DriveItem::Surfaced(
@@ -666,8 +663,8 @@ pub(crate) fn drive_agent(
                             &mut run,
                             calls,
                             tool_snapshot,
-                            |span| source.chain_span(span),
-                            source.streams().then_some(report),
+                            chain_span,
+                            streams.then_some(report),
                         );
                         loop {
                             match future::select(&mut settle, reports.next()).await {
@@ -708,7 +705,15 @@ pub(crate) fn drive_agent(
                         agent_span.record_token_usage(&response.usage);
                     }
                     settle_run(&runner, &hook_ctx, &run, SettledOutcome::Response(&response)).await;
-                    yield Ok(source.finish(response));
+                    yield Ok(match medium {
+                        Medium::Unary => DriveItem::Done(response),
+                        Medium::Streaming => finish_streaming(
+                            &runner,
+                            response,
+                            last_final_choice,
+                            last_response_id,
+                        ),
+                    });
                     break 'outer;
                 }
             }
@@ -1052,34 +1057,18 @@ fn footprint(catalog: &ToolCatalog, call: &ToolCall) -> Touches {
         .normalized()
 }
 
-/// [`TurnSource`] for the streaming surface: each turn opens a provider stream,
-/// drives a [`StreamedTurnAssembler`], and yields assistant/tool deltas.
-pub(crate) struct StreamingTurnSource {
-    /// The raw provider choice of the most recent turn; the final response
-    /// surfaces it as-is, even when canonical reordering was recorded in history.
-    last_final_choice: Vec<AssistantContent>,
-    last_response_id: Option<String>,
-    /// Resolved agent name, kept only for the empty-turn diagnostic warning.
-    agent_name: String,
-    /// Whether sensitive prompt and completion content may be recorded.
-    record_telemetry_content: bool,
-    /// Hot-path interest gates, computed once: skip building/dispatching the
-    /// high-frequency delta events when no hook observes them.
-    observes_text_delta: bool,
-    observes_reasoning_delta: bool,
-    observes_tool_call_delta: bool,
-    /// Whether any hook is present. Gates building the history-cloning
-    /// invalid-tool diagnostic context.
-    has_hooks: bool,
+/// Hook interest is fixed for the run, but aggregation starts over each turn.
+struct DeltaInterest {
+    text: bool,
+    reasoning: bool,
+    tool_call: bool,
 }
 
 /// Aggregated delta buffers and hook dispatch for one streamed model turn.
 struct DeltaObserver<'a> {
     hooks: &'a HookStack,
     ctx: &'a HookContext,
-    observes_text: bool,
-    observes_reasoning: bool,
-    observes_tool_call: bool,
+    interest: &'a DeltaInterest,
     text: String,
     reasoning: BTreeMap<usize, String>,
     arguments: BTreeMap<usize, String>,
@@ -1087,7 +1076,7 @@ struct DeltaObserver<'a> {
 
 impl DeltaObserver<'_> {
     fn any_observed(&self) -> bool {
-        self.observes_text || self.observes_reasoning || self.observes_tool_call
+        self.interest.text || self.interest.reasoning || self.interest.tool_call
     }
 
     /// Observe one streamed delta through its matching hook, appending to its
@@ -1098,7 +1087,7 @@ impl DeltaObserver<'_> {
         tool_name: impl FnOnce(usize) -> Option<&'b ToolName>,
     ) -> Option<String> {
         let action = match event {
-            StreamEvent::Text { text: delta, .. } if self.observes_text => {
+            StreamEvent::Text { text: delta, .. } if self.interest.text => {
                 self.text.push_str(delta);
                 let event = TextDelta {
                     delta,
@@ -1106,7 +1095,7 @@ impl DeltaObserver<'_> {
                 };
                 self.hooks.on_text_delta(self.ctx, event).await
             }
-            StreamEvent::Reasoning { part, text: delta } if self.observes_reasoning => {
+            StreamEvent::Reasoning { part, text: delta } if self.interest.reasoning => {
                 let aggregated = self.reasoning.entry(part.index()).or_default();
                 aggregated.push_str(delta);
                 let event = ReasoningDelta {
@@ -1116,7 +1105,7 @@ impl DeltaObserver<'_> {
                 };
                 self.hooks.on_reasoning_delta(self.ctx, event).await
             }
-            StreamEvent::Arguments { part, json } if self.observes_tool_call => {
+            StreamEvent::Arguments { part, json } if self.interest.tool_call => {
                 let aggregated = self.arguments.entry(part.index()).or_default();
                 aggregated.push_str(json);
                 let tool_name = tool_name(part.index())
@@ -1140,44 +1129,23 @@ impl DeltaObserver<'_> {
     }
 }
 
-impl StreamingTurnSource {
-    pub(crate) fn new(
-        hooks: &HookStack,
-        agent_name: String,
-        record_telemetry_content: bool,
-    ) -> Self {
-        Self {
-            // Nothing has streamed yet, so the last final choice is nothing.
-            last_final_choice: Vec::new(),
-            last_response_id: None,
-            agent_name,
-            record_telemetry_content,
-            observes_text_delta: hooks.observes(StepEventKind::TextDelta),
-            observes_reasoning_delta: hooks.observes(StepEventKind::ReasoningDelta),
-            observes_tool_call_delta: hooks.observes(StepEventKind::ToolCallDelta),
-            has_hooks: !hooks.is_empty(),
+fn finish_streaming(
+    runner: &AgentRunner,
+    mut response: PromptResponse,
+    choice: Vec<AssistantContent>,
+    response_id: Option<String>,
+) -> DriveItem {
+    response.content = finalize_output_tool_choice(&choice, &response.output()).unwrap_or_else(|| {
+        if choice.iter().all(AssistantContent::is_blank) {
+            tracing::warn!(
+                agent_name = runner.agent_name_or_default(),
+                ?response_id,
+                "Streaming turn completed without assistant text; final response will be empty"
+            );
         }
-    }
-}
-
-impl StreamingTurnSource {
-    fn finish(&mut self, mut response: PromptResponse) -> DriveItem {
-        // In tool output mode, when the finishing turn made the output-tool call,
-        // surface the run's structured output as the final content.
-        let final_choice = finalize_output_tool_choice(&self.last_final_choice, &response.output())
-            .unwrap_or_else(|| {
-                if self.last_final_choice.iter().all(AssistantContent::is_blank) {
-                    tracing::warn!(
-                        agent_name = self.agent_name.as_str(),
-                        response_id = ?self.last_response_id,
-                        "Streaming turn completed without assistant text; final response will be empty"
-                    );
-                }
-                std::mem::take(&mut self.last_final_choice)
-            });
-        response.content = final_choice;
-        DriveItem::Surfaced(Surfaced::Final(response.with_output_tool_calls(0)))
-    }
+        choice
+    });
+    DriveItem::Surfaced(Surfaced::Final(response.with_output_tool_calls(0)))
 }
 
 /// Resolved outcome of the shared, medium-neutral model-turn hook.
@@ -1305,88 +1273,52 @@ fn record_tool_result(span: &tracing::Span, result: &ToolResult) {
     }
 }
 
-/// [`TurnSource`] for the blocking surface: each turn issues a unary
-/// `model.completion()` request and feeds the whole response into the machine.
-/// Emits no intermediate items (the blocking surface folds the engine to its
-/// final response), but keeps the blocking driver's linear `follows_from` span
-/// chain across chat and tool spans.
-#[derive(Default)]
-pub(crate) struct UnaryTurnSource {
-    /// Sequences chat and tool spans into a linear `follows_from` chain (the
-    /// streaming surface parents the same tree but does not chain).
-    ///
-    /// Atomic rather than `Cell` despite being driven by a single sequential
-    /// task: the engine passes `chain_span` as a closure into
-    /// `drive_tool_calls`, whose returned `DriveStream` is `Send`. That closure
-    /// borrows the source, so every `TurnSource` must be `Sync`, which
-    /// `AtomicU64` provides and `Cell` does not.
-    current_span_id: AtomicU64,
-}
+async fn accept_unary_reply(
+    runner: &AgentRunner,
+    hook_ctx: &HookContext,
+    run: &mut AgentRun,
+    prepared: PreparedCompletionRequest,
+    chat_span: tracing::Span,
+    scope: &mut CompletionScope,
+    answer: Result<Answered, ErrorReport>,
+) -> Result<(), PromptError> {
+    let response = scope.record_unary(answer)?;
+    let mut outcome = run.model_response(ModelTurn::from_policy(response, prepared.policy))?;
 
-impl UnaryTurnSource {
-    /// Chain `span` onto the previous step's span and record it as the new chain
-    /// head, preserving the blocking driver's linear causal trace.
-    fn chain_span(&self, span: tracing::Span) -> tracing::Span {
-        let span = match self.current_span_id.load(Ordering::Relaxed) {
-            0 => span,
-            id => {
-                span.follows_from(Id::from_u64(id));
-                span
+    loop {
+        match outcome {
+            ModelTurnOutcome::NeedsResolution(context) => {
+                let action = runner
+                    .config
+                    .hooks
+                    .on_invalid_tool_call(hook_ctx, &context)
+                    .await;
+                outcome = match action {
+                    Some(action) => run.resolve_invalid_tool_call(action),
+                    None => run.resolve_unhandled_invalid_tool_call(),
+                }?;
             }
-        };
-        if let Some(id) = span.id() {
-            self.current_span_id.store(id.into_u64(), Ordering::Relaxed);
-        }
-        span
-    }
-
-    async fn run_model_turn(
-        runner: &AgentRunner,
-        hook_ctx: &HookContext,
-        run: &mut AgentRun,
-        prepared: PreparedCompletionRequest,
-        chat_span: tracing::Span,
-        scope: &mut CompletionScope,
-        answer: Result<Answered, ErrorReport>,
-    ) -> Result<(), PromptError> {
-        let response = scope.record_unary(answer)?;
-        let mut outcome = run.model_response(ModelTurn::from_policy(response, prepared.policy))?;
-
-        loop {
-            match outcome {
-                ModelTurnOutcome::NeedsResolution(context) => {
-                    let action = runner
-                        .config
-                        .hooks
-                        .on_invalid_tool_call(hook_ctx, &context)
-                        .await;
-                    outcome = match action {
-                        Some(action) => run.resolve_invalid_tool_call(action),
-                        None => run.resolve_unhandled_invalid_tool_call(),
-                    }?;
-                }
-                ModelTurnOutcome::TurnRetried => return Ok(()),
-                ModelTurnOutcome::Continue {
+            ModelTurnOutcome::TurnRetried => return Ok(()),
+            ModelTurnOutcome::Continue {
+                response_hook_suppressed,
+            } => {
+                settle_model_turn(
+                    runner,
+                    hook_ctx,
+                    run,
+                    scope,
+                    prepared.max_tokens,
                     response_hook_suppressed,
-                } => {
-                    settle_model_turn(
-                        runner,
-                        hook_ctx,
-                        run,
-                        scope,
-                        prepared.max_tokens,
-                        response_hook_suppressed,
-                        |run, _| {
-                            if runner.config.record_telemetry_content
-                                && let Some(choice) = run.accepted_turn_choice()
-                            {
-                                rig_core::telemetry::record_model_output(&chat_span, &choice, true);
-                            }
-                        },
-                    )
-                    .await?;
-                    return Ok(());
-                }
+                    |run, _| {
+                        if runner.config.record_telemetry_content
+                            && let Some(choice) = run.accepted_turn_choice()
+                        {
+                            rig_core::telemetry::record_model_output(&chat_span, &choice, true);
+                        }
+                    },
+                )
+                .await?;
+                return Ok(());
             }
         }
     }

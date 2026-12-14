@@ -81,10 +81,9 @@ impl DispatchScope {
     }
 }
 
-/// One handler reply. Only a live stream borrows the source that tracks its deltas.
-pub(super) enum CompletionReply<'a> {
+pub(super) enum CompletionReply {
     Unary(Result<Answered, ErrorReport>),
-    Streaming(&'a mut StreamingTurnSource, CompletionStream),
+    Streaming(CompletionStream),
 }
 
 /// A sent completion. Settlement takes the dispatch for its outcome hook.
@@ -97,17 +96,16 @@ pub(super) struct CompletionScope {
 impl CompletionScope {
     /// A denial fails or cancels the run without an outcome. Once sent, even
     /// a provider error belongs to the reply and must close this dispatch.
-    pub(super) async fn open<'a>(
+    pub(super) async fn open(
         runner: &AgentRunner,
         hook_ctx: &HookContext,
         run: &AgentRun,
         request: CompletionRequest,
         prepared: &PreparedCompletionRequest,
         chat_span: &tracing::Span,
-        source: &'a mut TurnSource,
-    ) -> Result<(Self, CompletionReply<'a>), PromptError> {
+    ) -> Result<(Self, CompletionReply), PromptError> {
         hook_ctx.set_output_tool(prepared.policy.output_tool());
-        let streams = source.streams();
+        let streams = hook_ctx.is_streaming();
         let kind = EffectKind::Completion {
             request: request.into(),
             stream: streams,
@@ -131,16 +129,15 @@ impl CompletionScope {
         let handlers = &runner.config.handlers;
         let model = &prepared.model;
         let (id, key, kind) = (scope.id, model.key().clone(), scope.kind.clone());
-        let reply = match source {
-            TurnSource::Unary(_) => {
-                let call = chat_span.in_scope(|| handlers.serve(id, key, kind, Beside::default()));
-                CompletionReply::Unary(call.await)
-            }
-            TurnSource::Streaming(streaming) => chat_span.in_scope(|| {
+        let reply = if streams {
+            chat_span.in_scope(|| {
                 let events = handlers.serve_stream(id, key, kind, None);
                 let stream = CompletionStream::relay(model.label().to_string(), events);
-                CompletionReply::Streaming(streaming, stream)
-            }),
+                CompletionReply::Streaming(stream)
+            })
+        } else {
+            let call = chat_span.in_scope(|| handlers.serve(id, key, kind, Beside::default()));
+            CompletionReply::Unary(call.await)
         };
         let attempt = Self {
             pending: Some(scope),

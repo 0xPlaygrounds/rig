@@ -21,7 +21,7 @@ use tracing_futures::Instrument;
 
 use super::{
     completion::{Agent, AgentConfig},
-    engine::{DriveItem, TurnSource, UnaryTurnSource, drive_agent},
+    engine::{DriveItem, Medium, drive_agent},
     hook::{AgentHook, HookContext},
     telemetry::acquire_agent_span,
 };
@@ -549,11 +549,7 @@ impl AgentRunner {
         ambient: tracing::Span,
     ) -> Result<PromptResponse, (PromptError, Usage)> {
         // Boxed, so the futures awaiting the run stay small.
-        let mut driver = Box::pin(drive_agent(
-            self,
-            TurnSource::Unary(UnaryTurnSource::default()),
-            ambient,
-        ));
+        let mut driver = Box::pin(drive_agent(self, Medium::Unary, ambient));
         let mut response = None;
         while let Some(item) = driver.next().await {
             match item {
