@@ -88,7 +88,7 @@ fn check_pair(request: &CompletionRequest) {
                         assert_eq!(result.name, "add");
                         assert_eq!(result.content.len(), 1);
                         assert!(result.content.iter().any(|part| matches!(part,
-                            ToolResultContent::Text(text) if text.text == "42"
+                            ToolResultContent::Json { value } if value.as_i64() == Some(42)
                         )));
                         results += 1;
                     }
