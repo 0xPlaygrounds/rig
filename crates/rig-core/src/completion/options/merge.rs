@@ -59,16 +59,9 @@ impl FinalBody {
 
     /// The value at the JSON pointer `pointer`.
     pub fn pointer(&self, pointer: &str) -> Option<&Value> {
-        let path = pointer.strip_prefix('/')?;
-        let (head, rest) = path.split_once('/').unwrap_or((path, ""));
-        let value = self
-            .fields
-            .get(&head.replace("~1", "/").replace("~0", "~"))?;
-        if rest.is_empty() {
-            Some(value)
-        } else {
-            value.pointer(&format!("/{rest}"))
-        }
+        let mut keys = crate::json_utils::pointer_tokens(pointer)?;
+        let first = self.get(&keys.next()?)?;
+        keys.try_fold(first, |value, key| crate::json_utils::member(value, &key))
     }
 
     /// The request bytes of an HTTP completion wire: the body as compact

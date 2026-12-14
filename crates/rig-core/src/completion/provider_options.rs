@@ -353,28 +353,11 @@ pub(crate) fn read_extra<V>(
     let found = slot
         .path
         .iter()
-        .try_fold(raw, |value, segment| match value {
-            Value::Object(map) => map.get(*segment),
-            Value::Array(items) => array_index(segment).and_then(|at| items.get(at)),
-            _ => None,
-        });
+        .try_fold(raw, |value, key| crate::json_utils::member(value, key));
     match found {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Array(items)) if items.is_empty() => Ok(None),
         Some(found) => (key.codec)(found),
-    }
-}
-
-/// `segment` as an RFC 6901 array index: `0`, or ASCII digits starting
-/// with `1` to `9`.
-fn array_index(segment: &str) -> Option<usize> {
-    let canonical = segment == "0"
-        || (segment.starts_with(|c: char| matches!(c, '1'..='9'))
-            && segment.bytes().all(|b| b.is_ascii_digit()));
-    if canonical {
-        segment.parse().ok()
-    } else {
-        None
     }
 }
 
@@ -763,10 +746,10 @@ fn pointer(path: &[&str], last: Option<&str>) -> String {
 
 /// The unescaped segments of `pointer`.
 fn segments(pointer: &str) -> impl Iterator<Item = String> + '_ {
-    pointer
-        .split('/')
-        .skip(1)
-        .map(|segment| segment.replace("~1", "/").replace("~0", "~"))
+    crate::json_utils::pointer_tokens(pointer)
+        .into_iter()
+        .flatten()
+        .map(std::borrow::Cow::into_owned)
 }
 
 /// The body key `pointer` writes under.

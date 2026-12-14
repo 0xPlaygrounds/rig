@@ -222,6 +222,14 @@ fn bounds_and_const_compare_large_integers_exactly() {
 }
 
 #[test]
+fn local_references_keep_their_index_and_escape_rules() {
+    for index in ["0", "+0", "00"] {
+        let schema = json!({"$ref": format!("#/a~1b/~01/{index}"), "a/b": {"~1": [false]}});
+        assert_eq!(validate(&schema, &Value::Null).is_err(), index != "00");
+    }
+}
+
+#[test]
 fn combinators_and_local_refs_are_checked_and_a_remote_ref_accepts() {
     let either = json!({"anyOf": [{"type": "string"}, {"type": "integer"}]});
     assert_eq!(validate(&either, &json!(3)), Ok(()));

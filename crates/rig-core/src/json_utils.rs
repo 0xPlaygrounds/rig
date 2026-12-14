@@ -821,7 +821,9 @@ impl Lenient for serde_json::Value {
     }
 
     fn at(&self, pointer: &str) -> Option<&serde_json::Value> {
-        resolve_pointer(self, pointer).filter(|value| !value.is_null())
+        pointer_tokens(pointer)?
+            .try_fold(self, |value, key| member(value, &key))
+            .filter(|value| !value.is_null())
     }
 
     fn as_u64_lenient(&self) -> Option<u64> {
@@ -836,62 +838,29 @@ impl Lenient for serde_json::Value {
     }
 }
 
-/// Resolves an RFC 6901 JSON Pointer without per-segment `String` allocations
-/// in the common unescaped case.
-fn resolve_pointer<'a>(
-    mut target: &'a serde_json::Value,
-    pointer: &str,
-) -> Option<&'a serde_json::Value> {
-    if pointer.is_empty() {
-        return Some(target);
-    }
-    let rest = pointer.strip_prefix('/')?;
-    for token in rest.split('/') {
-        target = match target {
-            serde_json::Value::Object(map) => {
-                if token.contains('~') {
-                    let unescaped = unescape_pointer_token(token);
-                    map.get(unescaped.as_str())?
-                } else {
-                    map.get(token)?
-                }
-            }
-            serde_json::Value::Array(list) => {
-                let index = parse_pointer_index(token)?;
-                list.get(index)?
-            }
-            _ => return None,
-        };
-    }
-    Some(target)
-}
-
-fn parse_pointer_index(token: &str) -> Option<usize> {
-    if token.starts_with('+') || (token.len() > 1 && token.starts_with('0')) {
+/// Decode an RFC 6901 path once, borrowing unescaped keys. Empty keys are
+/// significant, including a trailing one. Option writers validate escapes first.
+pub(crate) fn pointer_tokens(pointer: &str) -> Option<impl Iterator<Item = Cow<'_, str>>> {
+    if !pointer.is_empty() && !pointer.starts_with('/') {
         return None;
     }
-    token.parse::<usize>().ok()
+    Some(pointer.split('/').skip(1).map(|key| {
+        if key.contains('~') {
+            Cow::Owned(key.replace("~1", "/").replace("~0", "~"))
+        } else {
+            Cow::Borrowed(key)
+        }
+    }))
 }
 
-fn unescape_pointer_token(token: &str) -> String {
-    let mut out = String::with_capacity(token.len());
-    let mut rest = token;
-    while let Some(tilde) = rest.find('~') {
-        if let Some(before) = rest.get(..tilde) {
-            out.push_str(before);
+/// Read a decoded key. Only arrays require a canonical unsigned index.
+pub(crate) fn member<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if value.is_array() {
+        if key.starts_with('+') || (key.len() > 1 && key.starts_with('0')) {
+            return None;
         }
-        let after = rest.get(tilde + 1..).unwrap_or_default();
-        if let Some(tail) = after.strip_prefix('1') {
-            out.push('/');
-            rest = tail;
-        } else if let Some(tail) = after.strip_prefix('0') {
-            out.push('~');
-            rest = tail;
-        } else {
-            out.push('~');
-            rest = after;
-        }
+        value.get(key.parse::<usize>().ok()?)
+    } else {
+        value.get(key)
     }
-    out.push_str(rest);
-    out
 }

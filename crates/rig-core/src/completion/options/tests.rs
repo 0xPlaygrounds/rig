@@ -208,6 +208,19 @@ fn the_merge_ranks_base_then_options_then_additional_params() {
 }
 
 #[test]
+fn merged_body_pointers_preserve_empty_keys() -> anyhow::Result<()> {
+    let mut input = request(GenerationOptions::default());
+    input.additional_params = Some(json!({"a/b": {"": [null, {"~": 42}]}}));
+    let body = request_params(&Fake(answers), &input, base, RawAt::Top, &[])
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let document = serde_json::to_value(&body)?;
+    for path in ["/a~1b/", "/a~1b//0", "/a~1b//1/~0", "/a~1b//+1", "/tools/"] {
+        anyhow::ensure!(body.pointer(path) == document.pointer(path), "mismatch at {path}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_refused_option_is_an_error_or_a_warning_and_cleared() {
     let target = Fake(answers);
     let error = request_params(
