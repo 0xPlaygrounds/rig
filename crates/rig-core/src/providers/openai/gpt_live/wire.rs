@@ -1309,7 +1309,7 @@ pub(super) fn decode_decision_frame(kind: &str, frame: &str) -> DecodedDecision 
         "response"
     };
     if repeated(body, &[wrapper]) {
-        return invalid();
+        return DecodedDecision::decode_error(id, "ambiguous decision payload");
     }
     let payload = field(body, wrapper)
         .map(RawValue::get)

@@ -26,6 +26,11 @@ pub struct CommandId(NonZeroU64);
 
 impl CommandId {
     /// Wrap a non-zero command sequence number.
+    ///
+    /// Built-in machines refuse receipted controls unless their ids strictly
+    /// increase in send-queue order, even after receipt settlement or eviction.
+    /// Queuing a raw id advances automatic allocation past it. Queuing the
+    /// maximum id exhausts the session's receipted commands.
     #[must_use]
     pub const fn new(raw: NonZeroU64) -> Self {
         Self(raw)
@@ -50,6 +55,7 @@ impl fmt::Display for CommandId {
 pub(crate) struct CommandIds {
     prefix: &'static str,
     next: AtomicU64,
+    last_receipted: Option<CommandId>,
 }
 
 impl CommandIds {
@@ -57,6 +63,7 @@ impl CommandIds {
         Self {
             prefix,
             next: AtomicU64::new(1),
+            last_receipted: None,
         }
     }
 
@@ -73,10 +80,6 @@ impl CommandIds {
             .unwrap_or(u64::MAX);
         let non_zero = NonZeroU64::new(raw).unwrap_or(NonZeroU64::MAX);
         CommandId::new(non_zero)
-    }
-
-    pub(crate) fn wire_id(&self, id: CommandId) -> String {
-        format!("{}-{}", self.prefix, id.get())
     }
 
     pub(crate) fn parse_wire_id(&self, wire: &str) -> Option<CommandId> {
@@ -128,17 +131,25 @@ impl<M> Default for Receipts<M> {
 impl<M> Receipts<M> {
     /// Reserve admission without evicting anything until the caller commits.
     /// Dropping the reservation leaves every pending receipt intact.
-    pub(crate) fn prepare(
-        &mut self,
+    pub(crate) fn prepare<'a>(
+        &'a mut self,
+        ids: &'a mut CommandIds,
         command: CommandId,
         now: Duration,
         deadline: Option<Duration>,
-    ) -> Result<impl FnOnce(M) + '_, LiveError> {
+    ) -> Result<(String, impl FnOnce(M) + 'a), LiveError> {
         if self.0.iter().any(|entry| entry.command == command) {
             return Err(LiveError::Invalid(SetupError::new(
                 "client_event_id",
                 command.to_string(),
                 "duplicate pending command id",
+            )));
+        }
+        if Some(command) <= ids.last_receipted {
+            return Err(LiveError::Invalid(SetupError::new(
+                "client_event_id",
+                command.to_string(),
+                "receipted command ids must increase",
             )));
         }
         let evict = if self.0.len() == MAX_PENDING_RECEIPTS {
@@ -152,12 +163,17 @@ impl<M> Receipts<M> {
             None
         };
         let due = deadline.map(|timeout| now.saturating_add(timeout));
-        Ok(move |meta| {
+        let wire = format!("{}-{command}", ids.prefix);
+        let register = move |meta| {
+            ids.last_receipted = Some(command);
+            let next = ids.next.get_mut();
+            *next = (*next).max(command.get().saturating_add(1));
             if let Some(pos) = evict {
                 self.0.remove(pos);
             }
             self.0.push(PendingReceipt { command, due, meta });
-        })
+        };
+        Ok((wire, register))
     }
 
     /// Outstanding commands and their admission metadata, without settling them.

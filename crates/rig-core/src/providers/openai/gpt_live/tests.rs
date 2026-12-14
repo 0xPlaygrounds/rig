@@ -2041,6 +2041,25 @@ fn duplicate_decision_routes_cannot_settle_or_suppress_pending_work() {
 }
 
 #[test]
+fn duplicate_payloads_fail_only_the_identified_delegation() {
+    for body in [
+        r#""decision":{"answers":[]},"decision":{"answers":[]}"#,
+        r#""event":{"type":"decision.completed","response":{},"response":{"answers":[]}}"#,
+    ] {
+        let mut bench = ready();
+        bench.read([decision_owner("a"), decision_owner("b")]);
+        let _ = bench.told();
+        let raw = format!(r#"{{"type":"decision.completed","delegation_id":"a",{body}}}"#);
+        raw_frame(&mut bench, raw);
+        bench.read([decision_done("a"), decision_done("b")]);
+        assert!(matches!(bench.told().as_slice(), [
+            LiveEvent::Native(GptLiveEvent::DecisionFailed { delegation: Some(a), .. }),
+            LiveEvent::Native(GptLiveEvent::Decided { delegation: Some(b), .. }),
+        ] if a == "a" && b == "b"));
+    }
+}
+
+#[test]
 fn repeated_distribution_members_fail_once_without_ending_the_session() {
     let answers = r#""answers":[{"type":"choice","choice":"PRIVATE","distribution":{"PRIVATE":0.3,"PRIVATE":0.7}}]"#;
     for body in [
@@ -2354,6 +2373,44 @@ fn strict_provider_failures_drain_once_but_local_decode_errors_stay_local() {
             LiveEvent::Error(LiveError::Provider { class: ErrorClass::EndsSession, .. }),
         ] if id == "answers" && *refused == command));
     }
+}
+
+#[test]
+fn a_delayed_ack_cannot_settle_a_reused_command_id() {
+    let mut bench = ready();
+    let raw = |bench: &mut Bench<GptLive>, id| {
+        let input = LiveInput::Control(id, LiveControl::Native(GptLiveControl::Describe));
+        let turn = bench.session.command(Duration::ZERO, input);
+        assert!(matches!(turn, Ok(ControlFlow::Continue(()))), "{turn:?}");
+    };
+    let old = CommandId::new(std::num::NonZeroU64::MIN.saturating_add(6));
+    let ack = |id: CommandId| json!({"type":"session.updated","client_event_id":format!("c-{id}")});
+    raw(&mut bench, old);
+    bench.read([ack(old)]);
+    assert!(matches!(bench.told().first(), Some(LiveEvent::Accepted { .. })));
+    let sent = bench.sent().len();
+    for id in [old, CommandId::new(std::num::NonZeroU64::MIN)] {
+        raw(&mut bench, id);
+        bench.read([ack(old)]);
+        assert!(matches!(bench.told().as_slice(), [
+            LiveEvent::Refused { command, error: LiveError::Invalid(_) }
+        ] if *command == id));
+    }
+    assert_eq!(bench.sent().len(), sent);
+    let fresh = bench.native(GptLiveControl::Describe);
+    assert!(fresh > old);
+    bench.read([ack(old), ack(fresh)]);
+    assert!(matches!(bench.told().as_slice(), [
+        LiveEvent::Accepted { command, .. }, LiveEvent::Native(_)
+    ] if *command == fresh));
+
+    let last = CommandId::new(std::num::NonZeroU64::MAX);
+    raw(&mut bench, last);
+    bench.read([ack(last)]);
+    assert!(matches!(bench.told().first(), Some(LiveEvent::Accepted { command, .. }) if *command == last));
+    assert_eq!(bench.native(GptLiveControl::Describe), last);
+    bench.read([ack(last)]);
+    assert!(matches!(bench.told().as_slice(), [LiveEvent::Refused { command, .. }] if *command == last));
 }
 
 #[test]

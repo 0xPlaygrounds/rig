@@ -81,9 +81,11 @@ use crate::session::{Input, Machine, MainHandoff, Turn, Tx};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RealtimeControl {
     /// Update the input audio transcription language in place via
-    /// `session.update`. A matching language echo can acknowledge the
-    /// command only after the link takes its frame. Stepping with a bare
-    /// [`Tx`] queues frames but does not hand them to a link.
+    /// `session.update`. A language echo acknowledges the oldest matching
+    /// pending command whose frame the link has taken. The echo confirms
+    /// the observed language, not which command set it. A late echo after
+    /// timeout can match a newer request for the same language. Stepping
+    /// with a bare [`Tx`] queues frames without handing them to a link.
     SetLanguage(LanguageTag),
 }
 
@@ -1350,14 +1352,13 @@ impl<W: LiveWire> Realtime<W> {
                 };
                 let pending = &mut self.pending_language_updates;
                 let deadline = self.options.receipt_deadline;
-                let register = match pending.prepare(command, now, deadline) {
+                let (wire_id, register) = match pending.prepare(&mut self.ids, command, now, deadline) {
                     Ok(register) => register,
                     Err(error) => {
                         out.emit(LiveEvent::Refused { command, error })?;
                         return Ok(ControlFlow::Continue(()));
                     }
                 };
-                let wire_id = self.ids.wire_id(command);
                 let transcription = transcription_json(self.dialect, model, &tag);
                 let audio = json!({"audio": {"input": {"transcription": transcription}}});
                 let session = match self.dialect {

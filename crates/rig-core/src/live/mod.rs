@@ -897,7 +897,8 @@ pub trait LiveMachine:
     /// Provider-specific events carried by [`LiveEvent::Native`].
     type NativeEvent;
 
-    /// Allocate the next monotonic [`CommandId`] for a control command.
+    /// Allocate the next [`CommandId`] for a control command. Built-in
+    /// allocators increase monotonically and saturate at `u64::MAX`.
     fn next_command_id(&self) -> CommandId;
 
     /// Wire `client_event_id` prefix used by this machine to prevent collisions
@@ -959,8 +960,9 @@ impl<M: LiveMachine> LinkSession<M> {
         Ok(Self::open(machine, edge, dial))
     }
 
-    /// Step the live machine with a control command, assigning a fresh
-    /// [`CommandId`] and returning it when the session remains open.
+    /// Step the live machine with a control command and return its [`CommandId`]
+    /// if the session remains open. Built-in machines refuse further receipted
+    /// commands once a receipted command with id `u64::MAX` has been queued.
     /// The ID correlates events, not acceptance: even a local refusal can
     /// return `Continue(id)` with a queued [`LiveEvent::Refused`].
     pub fn control(
@@ -975,9 +977,8 @@ impl<M: LiveMachine> LinkSession<M> {
         }
     }
 
-    /// Step the live machine with a provider-specific native control command,
-    /// assigning a fresh [`CommandId`] and returning it when the session
-    /// remains open.
+    /// Send a provider-specific command with the same id allocation and
+    /// refusal semantics as [`Self::control`].
     pub fn native(
         &mut self,
         now: Duration,
