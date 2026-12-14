@@ -52,12 +52,10 @@ futures = { workspace = true }
 # which one a client uses. There is deliberately no `compile_error!` for the
 # pair: `--all-features` enables it, and that is the lane CI's clippy, test and
 # doc jobs run in, so the guard would break the build it is meant to protect.
-# The websocket axis in `rig-tungstenite` is documented the same way, for the
-# related reason that additive features cannot express "replace stack A with B".
 #
-# Unlike that axis, a single-stack build here is reachable for every selector:
+# For a single-stack build, both
 # `--no-default-features --features native-tls` and
-# `--no-default-features --features reqwest-middleware-native-tls` both resolve
+# `--no-default-features --features reqwest-middleware-native-tls` resolve
 # to native-tls with no rustls in the tree.
 #
 # `reqwest-middleware` shares its name with the optional dependency it enables

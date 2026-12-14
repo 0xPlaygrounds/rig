@@ -645,10 +645,10 @@ fn declared_capabilities_match_live_machines() {
         AudioFormat::PCM_8K,
     )
     .unwrap_or_else(|e| panic!("valid call setup: {e}"));
-    assert_eq!(
-        gpt_call.capabilities().output_formats,
-        vec![AudioFormat::PCM_8K]
-    );
+    let gpt_track = gpt_call.capabilities();
+    assert_eq!(gpt_track.input_formats, [AudioFormat::PCM_8K]);
+    assert_eq!(gpt_track.output_formats, [AudioFormat::PCM_8K]);
+    assert_eq!(gpt_track.cut, gpt_caps.cut);
 
     // 2. OpenAI Realtime (socket, WebRTC call, and sideband)
     let rt = Realtime::new(base_setup("gpt-realtime-mini"));
@@ -660,15 +660,19 @@ fn declared_capabilities_match_live_machines() {
 
     let (rt_call, _) = Realtime::for_call(base_setup("gpt-realtime-mini"), AudioFormat::PCM_8K)
         .unwrap_or_else(|e| panic!("valid rt call: {e}"));
-    assert_eq!(
-        rt_call.capabilities().output_formats,
-        vec![AudioFormat::PCM_8K]
-    );
+    let rt_track = rt_call.capabilities();
+    assert_eq!(rt_track.input_formats, [AudioFormat::PCM_8K]);
+    assert_eq!(rt_track.output_formats, [AudioFormat::PCM_8K]);
+    assert_eq!(rt_track.cut, rt_caps.cut);
 
-    let rt_sb = Realtime::sideband(base_setup("gpt-realtime-mini"));
-    assert_eq!(rt_sb.capabilities().cut, CutSupport::None);
-    assert!(rt_sb.capabilities().input_formats.is_empty());
-    assert!(rt_sb.capabilities().output_formats.is_empty());
+    for sideband in [
+        Realtime::sideband(base_setup("gpt-realtime-mini")).capabilities(),
+        GptLive::sideband(GptLive::default_options()).capabilities(),
+    ] {
+        assert_eq!(sideband.cut, CutSupport::None);
+        assert!(sideband.input_formats.is_empty());
+        assert!(sideband.output_formats.is_empty());
+    }
 
     // Cross-check: Realtime refuses startup history at validate.
     let mut rt_bad_history = base_setup("gpt-realtime-mini");

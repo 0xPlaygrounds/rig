@@ -879,26 +879,20 @@ impl LiveError {
     }
 }
 
-/// Provider-specific control and event extension types for a [`LiveMachine`].
-///
-/// Providers without native controls or native events use [`Infallible`].
-pub trait LiveExtension {
-    /// Provider-specific control commands carried inside [`LiveControl::Native`].
-    type NativeControl;
-    /// Provider-specific events carried inside [`LiveEvent::Native`].
-    type NativeEvent;
-}
-
-/// Common contract of every live voice machine across all wire topologies
-/// ([`LiveSocket`], [`LiveChannel`], [`LiveSideband`]).
+/// A live voice machine on a [`LiveSocket`], [`LiveChannel`] or [`LiveSideband`].
+/// Use [`Infallible`] for either native payload the provider does not support.
 pub trait LiveMachine:
-    LiveExtension
-    + Machine<
-        Command = LiveInput<<Self as LiveExtension>::NativeControl>,
-        Event = LiveEvent<<Self as LiveExtension>::NativeEvent>,
+    Machine<
+        Command = LiveInput<<Self as LiveMachine>::NativeControl>,
+        Event = LiveEvent<<Self as LiveMachine>::NativeEvent>,
         Link: LiveWire,
     >
 {
+    /// Provider-specific commands carried by [`LiveControl::Native`].
+    type NativeControl;
+    /// Provider-specific events carried by [`LiveEvent::Native`].
+    type NativeEvent;
+
     /// Allocate the next monotonic [`CommandId`] for a control command.
     fn next_command_id(&self) -> CommandId;
 

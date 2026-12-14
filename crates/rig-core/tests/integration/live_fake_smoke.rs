@@ -1,5 +1,5 @@
 //! Smoke proof for `rig-live-fakes` wired as a native dev-dependency of `rig-core`:
-//! drives a real `GptLive` session over `rig-tungstenite` against `Protocol::GptLive`
+//! drives a real `GptLive` session over `rig_http::tungstenite` against `Protocol::GptLive`
 //! on one shared virtual clock and checks that credentials never appear in events.
 
 use std::ops::ControlFlow;
@@ -11,8 +11,8 @@ use rig_core::live::{LiveControl, LiveEvent, LiveSetup};
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::gpt_live::GptLive;
 use rig_core::session::{Clock as SessionClock, LinkSession};
+use rig_http::tungstenite::TungsteniteClient;
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
-use rig_tungstenite::TungsteniteClient;
 use serde_json::json;
 
 /// Adapts `rig_live_fakes::Clock` to `rig_core::session::Clock` so the fake

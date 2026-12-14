@@ -38,8 +38,8 @@ use rig::providers::openai::gpt_live::{
 };
 use rig::providers::openai::{GPT_LIVE_1_1, OpenAIConfig};
 use rig::rig_reqwest::ReqwestClient;
-use rig::rig_tungstenite::TungsteniteClient;
 use rig::session::{Clock, LinkSession};
+use rig::tungstenite::TungsteniteClient;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 

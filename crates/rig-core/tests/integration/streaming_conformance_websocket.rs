@@ -26,8 +26,8 @@ use rig_core::test_utils::streaming_conformance::{
 };
 use rig_core::test_utils::{RecordingHttpClient, SequencedStreamingHttpClient};
 
-use rig_tungstenite::tokio_tungstenite::{accept_async, tungstenite::Message};
 use tokio::net::TcpListener;
+use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 /// Lower the fixture's byte frames onto ws text messages (one per `data:`
 /// line); an `Err` chunk truncates the script and marks an abrupt abort.

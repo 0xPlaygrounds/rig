@@ -61,12 +61,12 @@ use crate::live::encode;
 use crate::live::{
     Answer, AudioFormat, AudioRoute, CallClosed, CommandId, CommandIds, CutSupport,
     DEFAULT_CLOSE_WAIT, ErrorClass, ErrorMatch, ErrorPolicy, InputTrack, InputTrackState,
-    LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveExtension, LiveInput,
-    LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket,
-    LiveWire, Offer, RawFrame, Receipt, Receipts, Replies, ReplyBoundary, ReplyEndReason,
-    ReplyStatus, SetupError, SilenceLevel, TrackAt, TranscriptFilter, UtteranceTracker, Utterances,
-    Voice, admitted, closed, contains_token, decode, encode_audio_frame, filter_fragment,
-    parse_object, send, send_mic_frame_until, send_typed, text,
+    LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveInput, LiveLane,
+    LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket, LiveWire,
+    Offer, RawFrame, Receipt, Receipts, Replies, ReplyBoundary, ReplyEndReason, ReplyStatus,
+    SetupError, SilenceLevel, TrackAt, TranscriptFilter, UtteranceTracker, Utterances, Voice,
+    admitted, closed, contains_token, decode, encode_audio_frame, filter_fragment, parse_object,
+    send, send_mic_frame_until, send_typed, text,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -630,12 +630,10 @@ use wire::{
     validate_setup, validate_setup_for_wire,
 };
 
-impl<W: LiveWire> LiveExtension for GptLive<W> {
+impl<W: LiveWire> LiveMachine for GptLive<W> {
     type NativeControl = GptLiveControl;
     type NativeEvent = GptLiveEvent;
-}
 
-impl<W: LiveWire> LiveMachine for GptLive<W> {
     fn next_command_id(&self) -> CommandId {
         self.ids.next()
     }
@@ -645,33 +643,21 @@ impl<W: LiveWire> LiveMachine for GptLive<W> {
     }
 
     fn capabilities(&self) -> LiveCapabilities {
-        let (cut, input_formats, output_formats) = match W::AUDIO {
-            // The socket names one format for both directions.
-            AudioRoute::Events => (
-                CutSupport::LocalOnly,
-                GptLive::SUPPORTED_INPUT_FORMATS.to_vec(),
-                GptLive::SUPPORTED_INPUT_FORMATS.to_vec(),
-            ),
-            AudioRoute::Track => (
-                CutSupport::LocalOnly,
-                vec![self.replies.format],
-                vec![self.replies.format],
-            ),
-            AudioRoute::Elsewhere => (CutSupport::None, Vec::new(), Vec::new()),
-        };
         LiveCapabilities {
             history_at_start: true,
             text_input: true,
-            cut,
-            language_in_place: false,
-            input_formats,
-            output_formats,
             limits: LiveLimits {
                 max_instruction_tokens: Some(MAX_INSTRUCTION_TOKENS),
                 max_append_tokens: Some(MAX_APPEND_TOKENS),
                 max_history_items: Some(MAX_HISTORY_ITEMS),
                 min_output_tokens: Some(OutputTokens::MIN),
             },
+            ..LiveCapabilities::for_wire::<W>(
+                CutSupport::LocalOnly,
+                GptLive::SUPPORTED_INPUT_FORMATS,
+                self.replies.format,
+                self.replies.format,
+            )
         }
     }
 
@@ -738,10 +724,7 @@ impl<W: LiveWire> Machine for GptLive<W> {
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Turn {
         let turn = self.advance(now, input, out);
-        if turn.is_err() {
-            self.replies.close_calls(CallClosed::MachineFailed, out)?;
-        }
-        turn
+        self.replies.finish_turn(turn, out)
     }
 
     fn transport_failed(&mut self, out: &mut Tx<W, LiveEvent<GptLiveEvent>>) {

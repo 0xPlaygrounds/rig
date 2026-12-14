@@ -1,5 +1,5 @@
 use super::*;
-use rig_http::http_client::StatusCode;
+use crate::http_client::StatusCode;
 
 /// The live shape of a rejected upgrade, recorded against the real
 /// endpoint: status, request id, and the provider's error envelope.
@@ -236,7 +236,7 @@ where
     (url, tokio::spawn(accepted))
 }
 
-async fn connect(url: &str) -> rig_http::ws_client::WebSocket {
+async fn connect(url: &str) -> crate::ws_client::WebSocket {
     let request = Request::builder().uri(url).body(NoBody).expect("request");
     TungsteniteClient::new()
         .connect(request, ConnectOptions::new())
@@ -263,8 +263,8 @@ async fn an_opened_socket_has_the_settings_of_a_folded_link() {
 
 #[tokio::test]
 async fn the_reply_to_a_peers_close_has_left_when_the_stream_yields_that_close() {
+    use crate::ws_client::Frame;
     use futures::{SinkExt as _, StreamExt as _};
-    use rig_http::ws_client::Frame;
     use tungstenite::Message;
 
     let (replied_tx, replied) = tokio::sync::oneshot::channel();
@@ -311,8 +311,8 @@ async fn the_reply_to_a_peers_close_has_left_when_the_stream_yields_that_close()
 
 #[tokio::test]
 async fn a_close_is_a_frame_this_side_sends_and_the_sinks_close_sends_none() {
+    use crate::ws_client::{CloseFrame, Frame};
     use futures::{SinkExt as _, StreamExt as _};
-    use rig_http::ws_client::{CloseFrame, Frame};
     use tungstenite::Message;
 
     let (url, served) = serve(|mut socket| async move {
@@ -361,8 +361,8 @@ async fn a_close_is_a_frame_this_side_sends_and_the_sinks_close_sends_none() {
 
 #[tokio::test]
 async fn closing_the_sink_flushes_what_was_sent_and_starts_no_close() {
+    use crate::ws_client::Frame;
     use futures::{SinkExt as _, StreamExt as _};
-    use rig_http::ws_client::Frame;
 
     let (url, served) = serve(|mut socket| async move {
         let mut read = Vec::new();
@@ -396,8 +396,8 @@ async fn a_peer_that_drops_the_transport_ends_the_stream_with_no_close_frame() {
 /// from another task: room to write wakes both.
 #[tokio::test]
 async fn a_reader_flushing_its_reply_keeps_the_senders_wake() {
+    use crate::ws_client::Frame;
     use futures::{SinkExt as _, StreamExt as _};
-    use rig_http::ws_client::Frame;
     use std::task::{Context, Wake, Waker};
 
     struct Woken(tokio::sync::Notify);

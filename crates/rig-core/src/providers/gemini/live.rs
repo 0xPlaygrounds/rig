@@ -37,12 +37,11 @@ use crate::http_client::{NoBody, Request};
 use crate::live::encode;
 use crate::live::{
     AudioFormat, AudioRoute, CallClosed, CommandId, CommandIds, CutSupport, ErrorClass,
-    HistoryItem, InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveExtension,
-    LiveInput, LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket,
-    OptBool, OptObj, OptStr, RawFrame, Replies, ReplyEndReason, ReplyStatus, SetupError, Voice,
-    VoiceId, admitted, closed, decode, encode_audio_frame, merged, parse_object, send,
-    send_mic_frame, send_typed, text, validate_extra_object, validate_named_voice,
-    validate_tool_object_schema,
+    HistoryItem, InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveInput,
+    LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool,
+    OptObj, OptStr, RawFrame, Replies, ReplyEndReason, ReplyStatus, SetupError, Voice, VoiceId,
+    admitted, closed, decode, encode_audio_frame, merged, parse_object, send, send_mic_frame,
+    send_typed, text, validate_extra_object, validate_named_voice, validate_tool_object_schema,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -846,12 +845,10 @@ struct OutputObject<'a> {
     output: &'a str,
 }
 
-impl LiveExtension for GeminiLive {
+impl LiveMachine for GeminiLive {
     type NativeControl = Infallible;
     type NativeEvent = GeminiLiveEvent;
-}
 
-impl LiveMachine for GeminiLive {
     fn next_command_id(&self) -> CommandId {
         self.ids.next()
     }
@@ -1040,10 +1037,7 @@ impl Machine for GeminiLive {
         out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
     ) -> Turn {
         let turn = self.advance(now, input, out);
-        if turn.is_err() {
-            self.replies.close_calls(CallClosed::MachineFailed, out)?;
-        }
-        turn
+        self.replies.finish_turn(turn, out)
     }
 
     fn transport_failed(&mut self, out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>) {

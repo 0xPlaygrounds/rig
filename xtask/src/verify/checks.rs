@@ -399,8 +399,6 @@ pub(super) fn all() -> Vec<Check> {
                 "-p",
                 "rig-reqwest",
                 "-p",
-                "rig-tungstenite",
-                "-p",
                 "rig-agent",
                 "-p",
                 "rig-rmcp",
@@ -792,10 +790,6 @@ pub(super) fn all() -> Vec<Check> {
     ));
     for (package, message) in [
         ("rig-rmcp", "the `rmcp` feature is native-only"),
-        (
-            "rig-tungstenite",
-            "rig-tungstenite is a native websocket backend",
-        ),
         ("rig-webrtc", "rig-webrtc is a native WebRTC edge"),
         ("rig-vad", "rig-vad uses the native ONNX runtime"),
         (

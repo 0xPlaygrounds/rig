@@ -66,12 +66,12 @@ use crate::http_client::{MultipartForm, NoBody, Request};
 use crate::live::encode;
 use crate::live::{
     Answer, AudioFormat, AudioRoute, CallClosed, CommandId, CommandIds, CutSupport, ErrorClass,
-    LanguageTag, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveExtension,
-    LiveInput, LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband,
-    LiveSocket, LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies,
-    ReplyEndReason, ReplyStatus, SetupError, Voice, VoiceId, admitted, closed, decode,
-    encode_audio_frame, extra_overrides, merged, parse_object, send, send_mic_frame, text,
-    validate_extra_object, validate_named_voice, validate_tool_object_schema,
+    LanguageTag, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveInput,
+    LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket, LiveWire,
+    Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies, ReplyEndReason,
+    ReplyStatus, SetupError, Voice, VoiceId, admitted, closed, decode, encode_audio_frame,
+    extra_overrides, merged, parse_object, send, send_mic_frame, text, validate_extra_object,
+    validate_named_voice, validate_tool_object_schema,
 };
 use crate::session::{Input, Machine, MainHandoff, Turn, Tx};
 
@@ -750,12 +750,10 @@ struct RealtimeItem<'a> {
     call_id: OptStr<'a>,
 }
 
-impl<W: LiveWire> LiveExtension for Realtime<W> {
+impl<W: LiveWire> LiveMachine for Realtime<W> {
     type NativeControl = RealtimeControl;
     type NativeEvent = Infallible;
-}
 
-impl<W: LiveWire> LiveMachine for Realtime<W> {
     fn next_command_id(&self) -> CommandId {
         self.ids.next()
     }
@@ -765,27 +763,15 @@ impl<W: LiveWire> LiveMachine for Realtime<W> {
     }
 
     fn capabilities(&self) -> LiveCapabilities {
-        let (cut, input_formats, output_formats) = match W::AUDIO {
-            AudioRoute::Elsewhere => (CutSupport::None, Vec::new(), Vec::new()),
-            AudioRoute::Events => {
-                let formats = self.dialect.formats().to_vec();
-                (CutSupport::Provider, formats.clone(), formats)
-            }
-            // A track's audio is decoded to the format the app chose.
-            AudioRoute::Track => (
-                CutSupport::Provider,
-                vec![self.input_format],
-                vec![self.replies.format],
-            ),
-        };
         LiveCapabilities {
-            history_at_start: false,
             text_input: true,
-            cut,
             language_in_place: self.transcription_model.is_some(),
-            input_formats,
-            output_formats,
-            limits: LiveLimits::default(),
+            ..LiveCapabilities::for_wire::<W>(
+                CutSupport::Provider,
+                self.dialect.formats(),
+                self.input_format,
+                self.replies.format,
+            )
         }
     }
 
@@ -942,10 +928,7 @@ impl<W: LiveWire> Machine for Realtime<W> {
         out: &mut Tx<W, LiveEvent>,
     ) -> Turn {
         let turn = self.advance(now, input, out);
-        if turn.is_err() {
-            self.replies.close_calls(CallClosed::MachineFailed, out)?;
-        }
-        turn
+        self.replies.finish_turn(turn, out)
     }
 
     fn transport_failed(&mut self, out: &mut Tx<W, LiveEvent>) {

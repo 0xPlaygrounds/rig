@@ -17,8 +17,8 @@ use rig::link::socket::Sockets;
 use rig::live::LiveEvent;
 use rig::providers::openai::OpenAIConfig;
 use rig::providers::openai::gpt_live::{ContextChannel, GptLive, GptLiveControl, GptLiveEvent};
-use rig::rig_tungstenite::TungsteniteClient;
 use rig::session::{Clock, LinkSession};
+use rig::tungstenite::TungsteniteClient;
 
 #[tokio::main]
 async fn main() -> Result<()> {

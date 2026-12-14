@@ -40,6 +40,12 @@ The `reqwest` feature gives provider clients a default HTTP transport, so
 `OpenAI::from_env()` needs no client of yours. Without it, pass a transport
 with `OpenAIConfig::from_env()?.connect(http)`.
 
+On native targets `tungstenite` enables `responses_websocket().connect()`
+without requiring reqwest. It uses rustls by default. For native TLS alone,
+disable defaults and enable `tungstenite,native-tls`. To supply your own
+backend, use `connect_with` and a `rig_core::ws_client::WebSocketClientExt`
+implementation, such as `rig_http::tungstenite::TungsteniteClient`.
+
 `rig-core` no longer forces serde_json's `preserve_order` or
 `float_roundtrip` features. Without them, JSON object keys sort by name,
 including schema properties and JSON text embedded in prompts, embeddings

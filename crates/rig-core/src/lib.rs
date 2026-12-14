@@ -132,6 +132,13 @@ pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, 
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+// Core forwards TLS to its direct dependency. It must be the same crate
+// instance that rig-http uses to open sockets, even after publication.
+#[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
+const _: fn(
+    tokio_tungstenite::WebSocketStream<()>,
+) -> rig_http::tungstenite::tokio_tungstenite::WebSocketStream<()> = std::convert::identity;
+
 // Native runtime values must retain their thread-safety bounds.
 #[cfg(not(target_family = "wasm"))]
 const _: fn() = || {

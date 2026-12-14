@@ -22,8 +22,8 @@ use rig_core::providers::openai::gpt_live::{
     GptLiveEvent, ResponsesBackend,
 };
 use rig_core::session::{Clock as SessionClock, LinkSession};
+use rig_http::tungstenite::TungsteniteClient;
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
-use rig_tungstenite::TungsteniteClient;
 use serde_json::{Value, json};
 
 #[derive(Clone)]

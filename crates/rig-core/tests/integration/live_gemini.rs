@@ -22,8 +22,8 @@ use rig_core::live::{
 use rig_core::providers::gemini::GeminiConfig;
 use rig_core::providers::gemini::live::{ContextWindowCompression, GeminiLive, GeminiLiveEvent};
 use rig_core::session::{Clock as SessionClock, LinkSession};
+use rig_http::tungstenite::TungsteniteClient;
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
-use rig_tungstenite::TungsteniteClient;
 use serde_json::{Value, json};
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context as LayerContext, SubscriberExt};

@@ -7,7 +7,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use super::{AudioChunk, AudioFormat, LiveError, LiveEvent, LiveWire, ReplyStatus, SilenceLevel};
-use crate::session::Tx;
+use crate::session::{Turn, Tx};
 
 /// The one local outcome of an announced tool call.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -660,6 +660,18 @@ impl Replies {
             self.retire(reply, CallClosed::Cut, out)?;
         }
         Ok(())
+    }
+
+    /// Settle outstanding calls on a failed step before returning its error.
+    pub(crate) fn finish_turn<W: LiveWire, E>(
+        &mut self,
+        turn: Turn,
+        out: &mut Tx<W, LiveEvent<E>>,
+    ) -> Turn {
+        if turn.is_err() {
+            self.close_calls(CallClosed::MachineFailed, out)?;
+        }
+        turn
     }
 
     pub(crate) fn close_calls<W: LiveWire, E>(

@@ -124,6 +124,11 @@ Cargo features, for example `cargo add rig --features memory,fastembed`.
 For scoped SQLite or PostgreSQL sessions, see [rig-memory](crates/rig-memory)
 and the [rig-ecs persistence guide](crates/rig-ecs#rig-ecs).
 
+On native targets, `websocket` exposes `rig::tungstenite::TungsteniteClient`
+with rustls. `websocket-native-tls` adds native TLS alongside rustls. For
+websockets without reqwest or with native TLS alone, use
+[rig-http](crates/rig-http#native-websockets) directly.
+
 ## Community
 
 Ask questions on [Discord](https://discord.gg/playgrounds).

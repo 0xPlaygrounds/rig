@@ -498,7 +498,7 @@ pub(super) async fn gemini_voice(
     let cassette = ProviderCassette::start_at(via, "gemini", spec, origin, mode, path).await;
     let config =
         GeminiConfig::new(cassette.api_key("GEMINI_API_KEY")).with_base_url(cassette.base_url());
-    let live = rig::rig_tungstenite::TungsteniteClient::new();
+    let live = rig::tungstenite::TungsteniteClient::new();
     let links = cassette.links(GEMINI_LIVE_SOCKET_RULES, live);
     (cassette, config, links)
 }

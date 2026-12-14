@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use rig::ProviderError;
 use rig::live::{
-    Answer, CommandId, LiveChannel, LiveControl, LiveEvent, LiveExtension, LiveInput, LiveLane,
-    LiveMachine, LiveMedia, ReplyStatus,
+    Answer, CommandId, LiveChannel, LiveControl, LiveEvent, LiveInput, LiveLane, LiveMachine,
+    LiveMedia, ReplyStatus,
 };
 use rig::rig_webrtc::g711::Law;
 use rig::rig_webrtc::{Audio, Hush, Microphone, Speaker, Udp, WebRtc};
@@ -39,18 +39,13 @@ enum Woke {
     Mic,
 }
 
-/// A machine that speaks the live vocabulary on some wire.
-pub trait Live: LiveMachine {}
-
-impl<M: LiveMachine> Live for M {}
-
 /// What a session told and its owner has not taken.
 fn told<M: Machine>(session: &mut LinkSession<M>) -> Vec<M::Event> {
     std::iter::from_fn(|| session.event()).collect()
 }
 
 /// Send a control command to a session that goes on.
-fn control<M: Live>(
+fn control<M: LiveMachine>(
     session: &mut LinkSession<M>,
     now: Duration,
     cmd: LiveControl<M::NativeControl>,
@@ -62,7 +57,11 @@ fn control<M: Live>(
 }
 
 /// Send media input to a session that goes on.
-fn media<M: Live>(session: &mut LinkSession<M>, now: Duration, input: LiveMedia) -> Result<()> {
+fn media<M: LiveMachine>(
+    session: &mut LinkSession<M>,
+    now: Duration,
+    input: LiveMedia,
+) -> Result<()> {
     match session.media(now, input)? {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(()) => bail!("the session is over"),
@@ -85,8 +84,8 @@ pub async fn call<M, S>(
     (clip, out): (&Path, &Path),
 ) -> Result<M>
 where
-    M: Live<Link = LiveChannel>,
-    S: Live,
+    M: LiveMachine<Link = LiveChannel>,
+    S: LiveMachine,
 {
     let clock = Instant::now();
     let edge = WebRtc::new(Udp::bind()?, clock).label(label);
@@ -310,12 +309,10 @@ pub fn alone(_: Option<&str>) -> Result<Option<LinkSession<Unattached>>> {
 /// The machine of a socket that is never opened.
 pub enum Unattached {}
 
-impl LiveExtension for Unattached {
+impl LiveMachine for Unattached {
     type NativeControl = Infallible;
     type NativeEvent = Infallible;
-}
 
-impl LiveMachine for Unattached {
     fn next_command_id(&self) -> CommandId {
         match *self {}
     }
