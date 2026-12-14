@@ -5,7 +5,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use super::{Model, Sending, Transport};
+use super::{Exchange, Model, Transport};
 use crate::error::ProviderError;
 use crate::streaming::Streamed;
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
@@ -20,8 +20,7 @@ pub(crate) trait ErasedModel<Op: Operation>: WasmCompatSend + WasmCompatSync {
     fn open(
         &self,
         request: Op::Request,
-        mode: Mode,
-        sending: Sending,
+        exchange: Exchange,
     ) -> Result<Streamed<Op>, ProviderError>;
 
     fn dry_run(&self, request: Op::Request) -> Result<(), ProviderError>;
@@ -39,10 +38,9 @@ where
     fn open(
         &self,
         request: <W::Op as Operation>::Request,
-        mode: Mode,
-        sending: Sending,
+        exchange: Exchange,
     ) -> Result<Streamed<W::Op>, ProviderError> {
-        Model::open(self, request, mode, sending)
+        Model::open(self, request, exchange)
     }
 
     fn dry_run(&self, request: <W::Op as Operation>::Request) -> Result<(), ProviderError> {
@@ -153,31 +151,39 @@ impl<Op: Operation> DynModel<Op> {
         &self,
         request: impl Into<Op::Request>,
     ) -> impl Future<Output = Result<Op::Response, ProviderError>> + WasmCompatSend + 'static {
-        self.finished(request.into(), Sending::default())
+        self.finished(request.into(), http::Extensions::new())
     }
 
     /// The call opens when first polled, as [`Model::call`] does.
     pub(crate) fn finished(
         &self,
         request: Op::Request,
-        sending: Sending,
+        extensions: http::Extensions,
     ) -> impl Future<Output = Result<Op::Response, ProviderError>> + WasmCompatSend + 'static {
         let inner = self.inner.clone();
-        async move { inner.open(request, Mode::Unary, sending)?.finish().await }
+        let exchange = Exchange {
+            mode: Mode::Unary,
+            extensions,
+        };
+        async move { inner.open(request, exchange)?.finish().await }
     }
 
     /// Open a streamed reply; [`Model::stream`] with the model erased.
     pub fn stream(&self, request: impl Into<Op::Request>) -> Result<Streamed<Op>, ProviderError> {
-        self.opened(request.into(), Sending::default())
+        self.opened(request.into(), http::Extensions::new())
     }
 
-    /// Open a streamed reply, sent as `sending` says.
+    /// Open a streamed reply, with the given HTTP extensions.
     pub(crate) fn opened(
         &self,
         request: Op::Request,
-        sending: Sending,
+        extensions: http::Extensions,
     ) -> Result<Streamed<Op>, ProviderError> {
-        self.inner.open(request, Mode::Streaming, sending)
+        let exchange = Exchange {
+            mode: Mode::Streaming,
+            extensions,
+        };
+        self.inner.open(request, exchange)
     }
 }
 

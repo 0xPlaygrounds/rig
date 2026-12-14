@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::{
     completion::{CompletionRequest, ModelRef, UnsupportedOption},
-    driver::{DynModel, Sending, without_messages},
+    driver::{DynModel, without_messages},
     effect::{
         Answered, EffectFamily, EffectId, EffectKind, EmbedInputs, EmbedModality, EmbedOutputs,
         FamilyDescriptor, HandlerDescriptor, HandlerKey, RetrieveQuery, RetrievedDocuments,
@@ -75,14 +75,14 @@ impl<Op: Operation> ModelAdapter<Op> {
 
     /// How the model sends for `dispatch` under `handler`: its HTTP request
     /// carries the [`Serving`].
-    fn sending(&self, handler: HandlerKey, dispatch: &Dispatch) -> Sending {
+    fn extensions(&self, handler: HandlerKey, dispatch: &Dispatch) -> http::Extensions {
         let mut extensions = http::Extensions::new();
         extensions.insert(Serving {
             effect: dispatch.id(),
             handler,
             provider: self.model.spec().map(|spec| spec.provider),
         });
-        Sending { extensions }
+        extensions
     }
 }
 
@@ -173,20 +173,20 @@ impl Serve for ModelAdapter<Completion> {
 
     async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
         let model = &self.model;
-        let sending = self.sending(crate::effect::model_key(self.label.as_str()), &dispatch);
+        let extensions = self.extensions(crate::effect::model_key(self.label.as_str()), &dispatch);
         match kind {
             EffectKind::Completion {
                 request,
                 stream: false,
             } => {
-                let result = model.finished(Arc::unwrap_or_clone(request), sending).await;
+                let result = model.finished(Arc::unwrap_or_clone(request), extensions).await;
                 let result = result.map(Arc::new);
                 Reply::Outcome(result.map(Answered::Completion).map_err(ErrorReport::from))
             }
             EffectKind::Completion {
                 request,
                 stream: true,
-            } => match model.opened(Arc::unwrap_or_clone(request), sending) {
+            } => match model.opened(Arc::unwrap_or_clone(request), extensions) {
                 Ok(stream) => Reply::Stream(stream.into_relay()),
                 Err(error) => Reply::Outcome(Err(ErrorReport::from(error))),
             },
@@ -219,13 +219,13 @@ impl Serve for ModelAdapter<Embedding> {
 
     async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
         let model = &self.model;
-        let sending = self.sending(crate::effect::embed_key(self.label.as_str()), &dispatch);
+        let extensions = self.extensions(crate::effect::embed_key(self.label.as_str()), &dispatch);
         match kind {
             EffectKind::Embed {
                 inputs: EmbedInputs::Texts(texts),
             } => Reply::Outcome(
                 model
-                    .finished(texts, sending)
+                    .finished(texts, extensions)
                     .await
                     .map(|response| Answered::Embeddings(EmbedOutputs::Texts(response)))
                     .map_err(ErrorReport::from),
@@ -262,11 +262,11 @@ impl Serve for ModelAdapter<Rerank> {
 
     async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
         let model = &self.model;
-        let sending = self.sending(crate::effect::rerank_key(self.label.as_str()), &dispatch);
+        let extensions = self.extensions(crate::effect::rerank_key(self.label.as_str()), &dispatch);
         match kind {
             EffectKind::Rerank { request } => Reply::Outcome(
                 model
-                    .finished(request, sending)
+                    .finished(request, extensions)
                     .await
                     .map(Answered::Reranked)
                     .map_err(ErrorReport::from),

@@ -313,16 +313,15 @@ impl Exchange {
     /// The exchange of a dial that is not a model call: a socket, a stream
     /// session. What [`crate::session::LinkSession::open`] hands an edge.
     pub fn duplex() -> Self {
-        let (mode, extensions) = (Mode::Streaming, http::Extensions::new());
-        Self { mode, extensions }
+        Self::new(Mode::Streaming)
     }
-}
 
-/// What a caller adds to one send besides the request: the HTTP request's
-/// extensions.
-#[derive(Default)]
-pub(crate) struct Sending {
-    pub(crate) extensions: http::Extensions,
+    fn new(mode: Mode) -> Self {
+        Self {
+            mode,
+            extensions: http::Extensions::new(),
+        }
+    }
 }
 
 /// One link that is opening, or was given open. `F` is the frame it delivers, `U`
@@ -628,25 +627,18 @@ where
         &self,
         request: impl Into<Request<W>>,
     ) -> impl Future<Output = Result<Response<W>, ProviderError>> + WasmCompatSend + 'static {
-        self.finished(request.into(), Sending::default())
-    }
-
-    /// The call opens when first polled, so its span is created under the
-    /// caller's instrumented context.
-    fn finished(
-        &self,
-        request: Request<W>,
-        sending: Sending,
-    ) -> impl Future<Output = Result<Response<W>, ProviderError>> + WasmCompatSend + 'static {
+        let request = request.into();
         let model = self.clone();
-        async move { model.open(request, Mode::Unary, sending)?.finish().await }
+        // Open under the caller's span when the future is first polled.
+        let exchange = Exchange::new(Mode::Unary);
+        async move { model.open(request, exchange)?.finish().await }
     }
 
     /// Open a streamed reply. Encoding errors return here; every later
     /// failure arrives in-band, as the stream's last item. Nothing is sent
     /// until the stream is first polled.
     pub fn stream(&self, request: impl Into<Request<W>>) -> Result<Streamed<W::Op>, ProviderError> {
-        self.open(request.into(), Mode::Streaming, Sending::default())
+        self.open(request.into(), Exchange::new(Mode::Streaming))
     }
 
     /// [`Self::call`], with a failure paired with the request path of the
@@ -655,7 +647,7 @@ where
         &self,
         request: Request<W>,
     ) -> Result<Response<W>, (ProviderError, String)> {
-        self.open(request, Mode::Unary, Sending::default())
+        self.open(request, Exchange::new(Mode::Unary))
             .map_err(|error| (error, String::new()))?
             .finish_routed()
             .await
@@ -664,71 +656,16 @@ where
     /// `request` prepared and encoded as [`Self::call`] would, with nothing
     /// sent.
     pub(crate) fn dry_run(&self, request: Request<W>) -> Result<(), ProviderError> {
-        let describe = Descriptor {
-            prepared: Some(&self.prepared),
-            ..self.wire.describe()
-        };
-        let request = <W::Op as Operation>::prepare(request, &describe)?;
+        let request = <W::Op as Operation>::prepare(request, &self.descriptor(&self.wire))?;
         self.wire.encode(request, Mode::Unary)?;
         Ok(())
     }
 
-    /// The one entry to the driver: the operation's fold for the reply,
-    /// the encoded payload, and the transport's reply, in `mode`. A request
-    /// the operation rejects fails here, before it is encoded.
-    pub(crate) fn open(
-        &self,
-        request: Request<W>,
-        mode: Mode,
-        sending: Sending,
-    ) -> Result<Streamed<W::Op>, ProviderError> {
-        let describe = Descriptor {
+    fn descriptor<'a>(&'a self, wire: &'a W) -> Descriptor<'a> {
+        Descriptor {
             prepared: Some(&self.prepared),
-            ..self.wire.describe()
-        };
-        let raw_request = if self.plan.fallback.is_some() {
-            <W::Op as Operation>::clone_request(&request)
-        } else {
-            None
-        };
-        let request = <W::Op as Operation>::prepare(request, &describe)?;
-        let provider = describe.name.to_owned();
-        let primary_model = <W::Op as Operation>::request_model(&request)
-            .or(describe.model)
-            .unwrap_or_default()
-            .to_owned();
-        let request_telemetry = <W::Op as Operation>::request_telemetry(&request);
-        let prepared_request = if self.plan.needs_request_clone() {
-            <W::Op as Operation>::clone_request(&request)
-        } else {
-            None
-        };
-        let mut call = Call::new(&describe, mode);
-        let fold = <W::Op as Operation>::fold(&request, &mut call);
-        let span = call.span;
-        let mut placeholder_call = Call::with_span(&describe, mode, span.clone());
-        let placeholder_fold = <W::Op as Operation>::fold(&request, &mut placeholder_call);
-        let payload = self.wire.encode(request, mode)?;
-        let reading = Box::new(policy::PlannedReading::new(policy::PlanLaunch {
-            wire: self.wire.clone(),
-            transport: self.transport.clone(),
-            mode,
-            base_extensions: sending.extensions,
-            plan: self.plan.clone(),
-            idle_timeout: self.idle_timeout,
-            clock: self.clock.clone(),
-            prepared: self.prepared.clone(),
-            call_span: span.clone(),
-            first_payload: Some(payload),
-            first_state: Some(State::new(fold)),
-            placeholder_state: State::new(placeholder_fold),
-            raw_request,
-            prepared_request,
-            request_telemetry,
-            provider: provider.clone(),
-            primary_model,
-        }));
-        Ok(Streamed::new(reading, span, provider))
+            ..wire.describe()
+        }
     }
 }
 
