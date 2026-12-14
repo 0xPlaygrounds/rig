@@ -210,6 +210,7 @@ fn a_cut_holds_back_the_rest_of_the_reply_and_sends_the_provider_nothing() {
 fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio() {
     let mut bench = ready();
     let result = |call: &str, output: &str| LiveControl::ToolResult {
+        reply: 1,
         call: call.into(),
         output: output.into(),
     };
@@ -329,7 +330,8 @@ fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio()
 #[test]
 fn a_call_takes_no_result_once_its_turn_was_interrupted_or_complete() {
     let calls = |id: &str| json!({"toolCall": {"functionCalls": [{"id": id, "name": "get_weather", "args": {}}]}});
-    let result = |call: &str| LiveControl::ToolResult {
+    let result = |reply, call: &str| LiveControl::ToolResult {
+        reply,
         call: call.into(),
         output: "{}".into(),
     };
@@ -341,15 +343,15 @@ fn a_call_takes_no_result_once_its_turn_was_interrupted_or_complete() {
         calls("c1"),
         content(json!({"interrupted": true})),
     ]);
-    bench.control(result("c1"));
+    bench.control(result(1, "c1"));
     // The next turn's call is answered once, though the provider names it again after.
     bench.read([calls("c2")]);
-    bench.control(result("c2"));
+    bench.control(result(2, "c2"));
     bench.read([calls("c2")]);
-    bench.control(result("c2"));
+    bench.control(result(2, "c2"));
     // A turn that completed with its call unanswered takes no result either.
     bench.read([calls("c3"), content(json!({"turnComplete": true}))]);
-    bench.control(result("c3"));
+    bench.control(result(2, "c3"));
     // A call named again after its turn begins no reply.
     bench.read([calls("c3")]);
     let told = bench.told();

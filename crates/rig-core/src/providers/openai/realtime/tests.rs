@@ -250,6 +250,7 @@ fn a_reply_the_provider_is_cancelling_takes_no_cancel_and_one_with_no_audio_no_t
 fn a_tool_result_is_sent_only_after_the_reply_that_made_the_call_ended() {
     let call = |id: &str| json!({"type": "response.function_call_arguments.done", "response_id": "a", "call_id": id, "name": "get_weather", "arguments": "{}"});
     let result = |id: &str| LiveControl::ToolResult {
+        reply: 1,
         call: id.into(),
         output: "sunny".into(),
     };
@@ -347,6 +348,7 @@ fn what_comes_for_a_reply_that_was_cut_or_ended_is_not_a_new_replys() {
     );
     // The cut reply's call takes no result, and a cut names a reply that is kept.
     let c1 = bench.control(LiveControl::ToolResult {
+        reply: 1,
         call: "c1".into(),
         output: "sunny".into(),
     });
@@ -929,6 +931,7 @@ fn a_transport_failure_ends_a_call_with_a_held_result_once() {
         bench.read([created("a"), weather_call()]);
         let _ = bench.told();
         bench.control(LiveControl::ToolResult {
+            reply: 1,
             call: "c".into(),
             output: "sunny".into(),
         });
@@ -1023,7 +1026,10 @@ fn a_full_queue_distinguishes_the_result_from_the_follow_up_request() {
             .call(reply, ("c", "lookup"), "{}".into())
             .expect("room");
         out.emit(call.expect("announcement")).expect("emit");
-        machine.replies.answer("c", "ok".into()).expect("pending");
+        machine
+            .replies
+            .answer(reply, "c", "ok".into())
+            .expect("pending");
         for _ in room..crate::session::Limits::default().reliable_frames {
             out.send(LiveLane::Control, String::new()).expect("space");
         }
@@ -1055,6 +1061,7 @@ fn a_full_queue_distinguishes_the_result_from_the_follow_up_request() {
 fn every_order_of_a_calls_events_ends_the_reply_at_one_step_and_a_cut_one_takes_no_result() {
     let called = json!({"type": "response.function_call_arguments.done", "response_id": "a", "call_id": "c1", "name": "get_weather", "arguments": "{}"});
     let result = || LiveControl::ToolResult {
+        reply: 1,
         call: "c1".into(),
         output: "sunny".into(),
     };
@@ -1229,6 +1236,7 @@ fn a_late_start_that_names_no_reply_in_progress_leaves_the_one_playing() {
 fn on_a_call_a_reply_ends_when_the_provider_stopped_playing_it_and_its_tool_result_goes_then() {
     let called = json!({"type": "response.function_call_arguments.done", "response_id": "a", "call_id": "c1", "name": "get_weather", "arguments": "{}"});
     let result = || LiveControl::ToolResult {
+        reply: 1,
         call: "c1".into(),
         output: "sunny".into(),
     };
@@ -1395,7 +1403,12 @@ fn a_sideband_sets_what_its_setup_holds_steers_the_call_and_refuses_what_is_the_
     // It sees the call's tool call and answers it, and it says what the model is to do.
     let called = json!({"type": "response.function_call_arguments.done", "response_id": "a", "call_id": "c1", "name": "get_weather", "arguments": "{}"});
     bench.read([called, done("a", "completed")]);
+    let reply = bench.told().into_iter().find_map(|event| match event {
+        LiveEvent::ToolCall { reply, call, .. } if call == "c1" => Some(reply),
+        _ => None,
+    });
     bench.control(LiveControl::ToolResult {
+        reply: reply.expect("sideband tool call"),
         call: "c1".into(),
         output: "sunny".into(),
     });

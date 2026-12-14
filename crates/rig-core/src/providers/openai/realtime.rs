@@ -1366,15 +1366,17 @@ impl<W: LiveWire> Realtime<W> {
                     )?;
                 }
             }
-            LiveInput::Control(command, LiveControl::ToolResult { call, output }) => {
-                if let Err(unknown) = self.replies.answer(&call, output) {
-                    out.emit(LiveEvent::Refused {
-                        command,
-                        error: unknown,
-                    })?;
-                }
-                self.answer(out)?;
-            }
+            LiveInput::Control(
+                command,
+                LiveControl::ToolResult {
+                    reply,
+                    call,
+                    output,
+                },
+            ) => match self.replies.answer(reply, &call, output) {
+                Ok(()) => self.answer(out)?,
+                Err(error) => out.emit(LiveEvent::Refused { command, error })?,
+            },
             LiveInput::Control(command, LiveControl::Native(RealtimeControl::SetLanguage(tag))) => {
                 let Some(model) = self.transcription_model.as_deref() else {
                     out.emit(LiveEvent::Refused {

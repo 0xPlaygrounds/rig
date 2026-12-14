@@ -306,7 +306,11 @@ where
                     told.answered_calls.push((reply, call.clone()));
                     told.tool_calls.push((name, arguments));
                     let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                    ask(LiveControl::ToolResult { call, output });
+                    ask(LiveControl::ToolResult {
+                        reply,
+                        call,
+                        output,
+                    });
                     answered = true;
                 }
                 LiveEvent::ReplyEnded { reply, status, .. } => {
@@ -813,10 +817,19 @@ where
                     // One owner answers: the attached session when there is one.
                     match (&mut side, attached) {
                         (Some(side), true) => {
-                            let asked = side.control(now, LiveControl::ToolResult { call, output });
+                            let result = LiveControl::ToolResult {
+                                reply,
+                                call,
+                                output,
+                            };
+                            let asked = side.control(now, result);
                             assert!(asked.is_ok(), "the attached session refused the result");
                         }
-                        (None, false) => ask(LiveControl::ToolResult { call, output }),
+                        (None, false) => ask(LiveControl::ToolResult {
+                            reply,
+                            call,
+                            output,
+                        }),
                         _ => continue,
                     }
                     told.answered_calls.push(key);

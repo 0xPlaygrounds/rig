@@ -222,6 +222,8 @@ pub struct GptLive<W = LiveSocket> {
     pending_decisions: VecDeque<String>,
     pending_backend_delegations: VecDeque<BackendDelegation>,
     retired_responses: VecDeque<String>,
+    /// Responses a receipted `RunBackend` began outside every delegation.
+    standalone_responses: VecDeque<String>,
     standalone_backend_calls: VecDeque<BackendCall>,
     settled_backend_calls: VecDeque<BackendCall>,
     ready: bool,
@@ -455,6 +457,7 @@ impl<W: LiveWire> GptLive<W> {
             receipts: Receipts::default(),
             pending_decisions: VecDeque::new(),
             pending_backend_delegations: VecDeque::new(),
+            standalone_responses: VecDeque::new(),
             retired_responses: VecDeque::new(),
             standalone_backend_calls: VecDeque::new(),
             settled_backend_calls: VecDeque::new(),
@@ -1083,8 +1086,13 @@ impl<W: LiveWire> GptLive<W> {
                     };
                     if let BackendEvent::Lifecycle { kind, .. } = &decoded.event
                         && kind == "response.created"
+                        && self
+                            .accept(&event, out, |k| matches!(k, PendingKind::RunBackend))?
+                            .is_some()
+                        && decoded.delegation.is_none()
+                        && let Some(id) = &decoded.response
                     {
-                        self.accept(&event, out, |k| matches!(k, PendingKind::RunBackend))?;
+                        self.own_standalone_response(id);
                     }
                     let response_id = decoded.response.clone();
                     let terminal = decoded.terminal;
@@ -1149,19 +1157,28 @@ impl<W: LiveWire> GptLive<W> {
                     };
                     if let Some(idx) = finished {
                         self.retire_backend(idx, CallClosed::Withdrawn, out)?;
-                    } else if terminal == BackendTerminal::Failed
+                    } else if terminal != BackendTerminal::None
                         && let Some(id) = response_id
                     {
-                        while let Some(pos) = self
-                            .standalone_backend_calls
-                            .iter()
-                            .position(|c| c.response.as_ref() == Some(&id))
+                        let owned = self.standalone_responses.iter().position(|r| *r == id);
+                        if let Some(pos) = owned {
+                            self.standalone_responses.remove(pos);
+                        }
+                        while terminal == BackendTerminal::Failed
+                            && let Some(pos) = self
+                                .standalone_backend_calls
+                                .iter()
+                                .position(|c| c.response.as_ref() == Some(&id))
                             && let Some(call) = self.standalone_backend_calls.remove(pos)
                         {
                             self.replies.cancel(&call.id, CallClosed::Withdrawn, out)?;
                             self.remember_backend_call(call);
                         }
-                        self.retire_response(id);
+                        // A finished standalone response is retired, so its replay
+                        // cannot fall back to the sole pending delegation.
+                        if terminal == BackendTerminal::Failed || owned.is_some() {
+                            self.retire_response(id);
+                        }
                     }
                     if terminal != BackendTerminal::None {
                         self.maybe_release_held_reply(out)?;
@@ -1169,7 +1186,18 @@ impl<W: LiveWire> GptLive<W> {
                 }
             }
             "response.created" => {
-                self.accept(&event, out, |k| matches!(k, PendingKind::RunBackend))?;
+                let accepted =
+                    self.accept(&event, out, |k| matches!(k, PendingKind::RunBackend))?;
+                if accepted.is_some() && event.delegation_id.as_option().is_none_or(str::is_empty) {
+                    let nested = event.response.0.as_ref();
+                    if let Some(id) = (event.response_id.as_option())
+                        .filter(|id| !id.is_empty())
+                        .or_else(|| nested.and_then(|response| response.id.as_option()))
+                        .filter(|id| !id.is_empty())
+                    {
+                        self.own_standalone_response(id);
+                    }
+                }
             }
             "transport.ringing"
             | "transport.answered"
@@ -1442,6 +1470,8 @@ impl<W: LiveWire> GptLive<W> {
         };
         if let Some(idx) = owner {
             BackendTarget::Delegation(idx)
+        } else if response.is_some_and(|id| self.standalone_responses.iter().any(|r| r == id)) {
+            BackendTarget::Standalone
         } else if delegation.is_none() && pending.len() == 1 && terminal != BackendTerminal::Failed
         {
             // A resumed turn can complete under a fresh id. Never infer a withdrawal.
@@ -1449,6 +1479,30 @@ impl<W: LiveWire> GptLive<W> {
         } else {
             BackendTarget::Standalone
         }
+    }
+
+    /// Own the response of a receipted `RunBackend` that names no delegation, so
+    /// sole-owner inference cannot bind it. The receipt cannot tell a standalone
+    /// run from the resumed turn of a delegation, so a sole delegation whose
+    /// answered tool round has no call waiting keeps the run as its continuation.
+    fn own_standalone_response(&mut self, id: &str) {
+        let pending = &self.pending_backend_delegations;
+        let resuming = pending.len() == 1
+            && pending
+                .front()
+                .is_some_and(|d| d.waiting_calls.is_empty() && !d.settled_calls.is_empty());
+        let mut known = pending.iter().flat_map(|d| &d.response_ids);
+        let mut seen = self
+            .retired_responses
+            .iter()
+            .chain(&self.standalone_responses);
+        if resuming || known.any(|r| r == id) || seen.any(|r| r == id) {
+            return;
+        }
+        if self.standalone_responses.len() == MAX_PENDING_DECISIONS {
+            self.standalone_responses.pop_front();
+        }
+        self.standalone_responses.push_back(id.to_owned());
     }
 
     /// Remember retired ids so a replay cannot claim another delegation or start a call.
@@ -1576,6 +1630,7 @@ impl<W: LiveWire> GptLive<W> {
             fail(entry.id)?;
         }
         self.retired_responses.clear();
+        self.standalone_responses.clear();
         self.settled_backend_calls.clear();
         self.standalone_backend_calls.clear();
         self.replies
@@ -1955,10 +2010,14 @@ impl<W: LiveWire> GptLive<W> {
                     out.emit(LiveEvent::NotTruncated { reply })?;
                 }
             }
-            LiveControl::ToolResult { call, output } => {
+            LiveControl::ToolResult {
+                reply,
+                call,
+                output,
+            } => {
                 self.receipts
                     .check_register(command, self.options.receipt_deadline)?;
-                self.replies.name(&call)?;
+                self.replies.name(reply, &call)?;
                 if self.take_pending_backend_call(&call) {
                     self.receipt(command, now, PendingKind::BackendItem)?;
                     // Responses delegation requires `response.item.create` WITHOUT

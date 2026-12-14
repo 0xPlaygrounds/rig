@@ -240,23 +240,35 @@ where
                     }
                 }
                 LiveEvent::ToolCall {
+                    reply,
                     call,
                     name,
                     arguments,
-                    ..
                 } => {
                     println!("{who}tool call {call}: {name} {arguments}");
                     let output = json!({"celsius": 18, "sky": "clear"}).to_string();
                     // One owner answers: the attached socket when there is one.
                     match (&mut sideband, attached) {
                         (Some(side), true) => {
-                            control(side, now, LiveControl::ToolResult { call, output })?;
+                            control(
+                                side,
+                                now,
+                                LiveControl::ToolResult {
+                                    reply,
+                                    call,
+                                    output,
+                                },
+                            )?;
                         }
                         (None, false) => {
                             control(
                                 &mut control_session,
                                 now,
-                                LiveControl::ToolResult { call, output },
+                                LiveControl::ToolResult {
+                                    reply,
+                                    call,
+                                    output,
+                                },
                             )?;
                         }
                         _ => {}

@@ -188,14 +188,19 @@ where
                     speaker.play(&chunk.data)?;
                 }
                 LiveEvent::ToolCall {
+                    reply,
                     call,
                     name,
                     arguments,
-                    ..
                 } => {
                     println!("tool call {call}: {name} {arguments}");
                     let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                    control(&mut session, now, LiveControl::ToolResult { call, output })?;
+                    let result = LiveControl::ToolResult {
+                        reply,
+                        call,
+                        output,
+                    };
+                    control(&mut session, now, result)?;
                     quiet_since = None;
                 }
                 LiveEvent::ReplyEnded { reply, status, .. } => {

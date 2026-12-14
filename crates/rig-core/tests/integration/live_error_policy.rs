@@ -469,6 +469,7 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
         Input::Command(LiveInput::Control(
             cid,
             LiveControl::ToolResult {
+                reply: 1,
                 call: "dlg_1".into(),
                 output: "ok".into(),
             },
@@ -535,6 +536,7 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
         Input::Command(LiveInput::Control(
             rc,
             LiveControl::ToolResult {
+                reply: 1,
                 call: "c_given".into(),
                 output: "ans".into(),
             },
@@ -593,6 +595,7 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
         Input::Command(LiveInput::Control(
             done_cmd,
             LiveControl::ToolResult {
+                reply: 1,
                 call: "c_done".into(),
                 output: "ok".into(),
             },

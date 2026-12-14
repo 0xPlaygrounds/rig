@@ -800,6 +800,7 @@ fn gemini_batch_rejects_malformed_preflights_overflow_and_drains_unsettled_on_tr
         Input::Command(LiveInput::Control(
             cmd,
             LiveControl::ToolResult {
+                reply: 1,
                 call: "c_answer".into(),
                 output: "{}".into(),
             },

@@ -309,7 +309,10 @@ and `providers::gemini::live::GeminiLive`. A `LinkSession` runs a machine on a
 link; `link::socket::Sockets` opens one over a WebSocket backend, and the
 provider's configuration builds the handshake request.
 
-Track a tool call by `(reply, call)` until `LiveEvent::ToolCallEnded`, not
+Answer `LiveEvent::ToolCall { reply, call, .. }` with
+`LiveControl::ToolResult { reply, call, output }` using both original ids.
+A mismatched pair is refused with `LiveError::UnknownCall`.
+Track the pair until `LiveEvent::ToolCallEnded`, not
 `ReplyEnded`. `CallEnd::Queued` means the outgoing queue took the result,
 not that the provider accepted it. `CallEnd::Closed { why, unsent }` means
 the machine stopped waiting without queueing it. `unsent` identifies a

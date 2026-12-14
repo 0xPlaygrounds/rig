@@ -105,6 +105,7 @@ where
         });
         let (sent, call) = (self.sent().len(), call.to_owned());
         let id = self.control(LiveControl::ToolResult {
+            reply: 1,
             call: call.clone(),
             output,
         });
@@ -313,17 +314,27 @@ fn audio_is_placed_in_its_own_reply_and_a_cut_reply_is_held_back() {
 fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     let mut out = Tx::<LiveSocket, LiveEvent>::default();
     let mut replies = Replies::new(AudioFormat::PCM_24K);
-    let answer = |replies: &mut Replies, id: &str| replies.answer(id, "sunny".into());
+    let answer = |replies: &mut Replies, reply, id: &str| replies.answer(reply, id, "sunny".into());
     let unknown = |id: &str| Err(LiveError::UnknownCall(id.to_owned()));
     let first = replies.start().expect("room");
-    assert_eq!(answer(&mut replies, "x"), unknown("x"), "nobody made it");
+    assert_eq!(
+        answer(&mut replies, first, "x"),
+        unknown("x"),
+        "nobody made it"
+    );
     assert_eq!(call(&mut replies, first, "x", "weather"), Some(true));
     // A call is announced once, whichever reply names it again.
     let second = replies.start().expect("room");
     assert_eq!(call(&mut replies, first, "x", "weather"), Some(false));
     assert_eq!(call(&mut replies, second, "x", "weather"), Some(false));
-    assert_eq!(answer(&mut replies, "x"), Ok(()));
-    assert_eq!(answer(&mut replies, "x"), unknown("x"), "answered once");
+    assert_eq!(answer(&mut replies, second, "x"), unknown("x"));
+    assert_eq!(answer(&mut replies, first, "y"), unknown("y"));
+    assert_eq!(answer(&mut replies, first, "x"), Ok(()));
+    assert_eq!(
+        answer(&mut replies, first, "x"),
+        unknown("x"),
+        "answered once"
+    );
     // Its result waits for its own reply's end, not another's.
     assert_eq!(end(&mut replies, second), Some(ReplyStatus::Completed));
     assert!(replies.due().is_none());
@@ -347,7 +358,7 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     replies
         .cancel("c3", CallClosed::Withdrawn, &mut out)
         .expect("withdraw");
-    assert_eq!(answer(&mut replies, "c1"), Ok(()));
+    assert_eq!(answer(&mut replies, third, "c1"), Ok(()));
     assert_eq!(replies.cut(third, Duration::ZERO), Ok(Some(Vec::new())));
     replies.cut_calls(third, &mut out).expect("cut");
     replies.cut_calls(third, &mut out).expect("duplicate cut");
@@ -358,8 +369,8 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
         LiveEvent::ToolCallEnded { reply: 3, call: c, end: CallEnd::Closed { why: CallClosed::Cut, unsent: true } },
         LiveEvent::ToolCallEnded { reply: 3, call: d, end: CallEnd::Closed { why: CallClosed::Cut, unsent: false } },
     ] if a == "x" && b == "c3" && c == "c1" && d == "c2"));
-    assert_eq!(answer(&mut replies, "c2"), unknown("c2"));
-    assert_eq!(answer(&mut replies, "c3"), unknown("c3"));
+    assert_eq!(answer(&mut replies, third, "c2"), unknown("c2"));
+    assert_eq!(answer(&mut replies, third, "c3"), unknown("c3"));
     assert_eq!(
         call(&mut replies, third, "c4", ""),
         Some(false),
@@ -379,9 +390,17 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     assert!(replies.due().is_none(), "a cut reply's result is not sent");
     assert_eq!(replies.start().ok(), Some(11), "the third did");
     assert!(replies.start().is_err(), "the rest are open or wait");
-    assert_eq!(replies.name("w"), Ok(""), "a waiting call was kept");
+    assert_eq!(
+        replies.name(waiting, "w"),
+        Ok(""),
+        "a waiting call was kept"
+    );
     replies.queued("w", &mut out).expect("queue");
-    assert_eq!(replies.name("w"), unknown("w").map(|()| ""), "taken once");
+    assert_eq!(
+        replies.name(waiting, "w"),
+        unknown("w").map(|()| ""),
+        "taken once"
+    );
     // One reply makes at most 32 calls.
     let made = (0..=CALLS).map(|made| call(&mut replies, 11, &format!("n{made}"), ""));
     let made: Vec<_> = made.collect();

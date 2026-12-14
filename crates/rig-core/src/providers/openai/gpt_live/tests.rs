@@ -265,7 +265,8 @@ fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
         name: String::new(),
         arguments: String::new(),
     };
-    let result = |call: &str| LiveControl::ToolResult {
+    let result = |reply, call: &str| LiveControl::ToolResult {
+        reply,
         call: call.into(),
         output: "18 degrees".into(),
     };
@@ -339,8 +340,8 @@ fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
     );
     let before = bench.sent().len();
     let mut d2_cmd = None;
-    for id in ["d1", "d2", "d3"] {
-        let cmd = bench.control(result(id));
+    for (reply, id) in [(1, "d1"), (2, "d2"), (3, "d3")] {
+        let cmd = bench.control(result(reply, id));
         if id == "d2" {
             d2_cmd = Some(cmd);
         }
@@ -382,6 +383,7 @@ fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
 fn a_delegation_is_a_tool_call_answered_once_as_commentary() {
     let mut bench = ready();
     let result = |call: &str| LiveControl::ToolResult {
+        reply: 1,
         call: call.into(),
         output: "18 degrees".into(),
     };
@@ -1748,6 +1750,7 @@ fn refusals_preserve_pending_receipts_and_answerable_calls() {
     use LiveControl::Native;
 
     let result = |id: &str| LiveControl::ToolResult {
+        reply: 1,
         call: id.into(),
         output: "ok".into(),
     };
@@ -2017,6 +2020,87 @@ fn backend_completion(response: &str) -> Value {
 }
 
 #[test]
+fn a_receipted_standalone_run_cannot_claim_the_sole_pending_delegation() {
+    let withdrawn = |id: &str| {
+        let why = CallClosed::Withdrawn;
+        (1, id.to_owned(), CallEnd::Closed { why, unsent: false })
+    };
+    for nested in [true, false] {
+        let mut bench = holding_backend();
+        let pending =
+            |bench: &Bench<GptLive>| bench.session.machine().pending_backend_delegations.len();
+        let mut owned = backend_call_of("y");
+        if let Some(slot) = owned.pointer_mut("/event/response_id") {
+            *slot = json!("b");
+        }
+        bench.read([backend_owner("A", "b"), owned]);
+        let _ = bench.told();
+        let run = bench.native(GptLiveControl::RunBackend);
+        let created = json!({"type":"response.created","response":{"id":"a"}});
+        let created = if nested {
+            json!({"type":"response.event","client_event_id":format!("c-{run}"),"event":created})
+        } else {
+            json!({"type":"response.created","client_event_id":format!("c-{run}"),
+                "response":{"id":"a"}})
+        };
+        bench.read([created.clone()]);
+        let accepted = |ev: &LiveEvent<_>| matches!(ev, LiveEvent::Accepted { command, .. } if *command == run);
+        assert!(bench.told().iter().any(accepted));
+        bench.read([standalone_call("x", "a"), backend_failure("a")]);
+        assert_eq!(
+            call_ends(&bench.told()),
+            [withdrawn("x")],
+            "the standalone failure withdrew A's call (nested: {nested})"
+        );
+        assert_eq!(pending(&bench), 1);
+        // A replay has no receipt left, and its response is retired.
+        bench.read([
+            created,
+            standalone_call("late", "a"),
+            backend_completion("a"),
+        ]);
+        assert!(call_ends(&bench.told()).is_empty());
+        assert_eq!(pending(&bench), 1);
+        bench.read([backend_failure("b")]);
+        assert_eq!(call_ends(&bench.told()), [withdrawn("y")]);
+        assert_eq!(pending(&bench), 0);
+    }
+}
+
+#[test]
+fn a_receipted_run_resumes_the_sole_delegation_whose_tools_are_answered() {
+    for nested in [true, false] {
+        let mut bench = holding_backend();
+        bench.read([backend_owner("A", "a"), backend_call()]);
+        bench.read(stream(1, true));
+        bench.read(stream(10, false));
+        bench.control(LiveControl::ToolResult {
+            reply: 1,
+            call: "x".into(),
+            output: "ok".into(),
+        });
+        let run = bench.native(GptLiveControl::RunBackend);
+        let created = json!({"type":"response.created","response":{"id":"resumed"}});
+        bench.read([if nested {
+            json!({"type":"response.event","client_event_id":format!("c-{run}"),"event":created})
+        } else {
+            json!({"type":"response.created","client_event_id":format!("c-{run}"),
+                "response":{"id":"resumed"}})
+        }]);
+        assert!(bench.session.machine().standalone_responses.is_empty());
+        assert!(bench.session.machine().held_for_backend);
+        let _ = bench.told();
+        bench.read([backend_completion("resumed")]);
+        let released = |ev: &LiveEvent<GptLiveEvent>| {
+            let why = ReplyEndReason::Backend;
+            matches!(ev, LiveEvent::ReplyEnded { reply: 1, why: end, .. } if *end == why)
+        };
+        assert!(bench.told().iter().any(released), "nested: {nested}");
+        assert!(!bench.session.machine().held_for_backend);
+    }
+}
+
+#[test]
 fn a_replayed_completion_cannot_release_another_delegations_reply() {
     for waiting in [false, true] {
         let mut bench = holding_backend();
@@ -2052,6 +2136,7 @@ fn a_replayed_completion_cannot_release_another_delegations_reply() {
         held(&mut bench);
         if waiting {
             bench.control(LiveControl::ToolResult {
+                reply: 1,
                 call: "x".into(),
                 output: "ok".into(),
             });
@@ -2136,6 +2221,7 @@ fn cut_call(bench: &mut Bench<GptLive>, backend: bool) {
 fn refused_result(bench: &mut Bench<GptLive>) {
     let before = bench.sent().len();
     let command = bench.control(LiveControl::ToolResult {
+        reply: 1,
         call: "x".into(),
         output: "ok".into(),
     });
@@ -2172,6 +2258,7 @@ fn a_backend_call_outlives_a_cut_and_takes_one_result() {
     assert!(bench.session.machine().held_for_backend);
     let before = bench.sent().len();
     let command = bench.control(LiveControl::ToolResult {
+        reply: 1,
         call: "x".into(),
         output: "ok".into(),
     });
@@ -2230,6 +2317,7 @@ fn commentary_and_native_failure_do_not_settle_a_backend_tool_with_the_same_id()
         [LiveEvent::Native(GptLiveEvent::DecisionFailed { .. })]
     ));
     bench.control(LiveControl::ToolResult {
+        reply: 1,
         call: "x".into(),
         output: "ok".into(),
     });
@@ -2346,7 +2434,21 @@ fn backend_calls_that_outlive_their_cuts_do_not_pin_the_kept_replies() {
         if !withdrawn {
             // The oldest reply is no longer kept: its call still takes one result.
             let before = bench.sent().len();
+            let command = bench.control(LiveControl::ToolResult {
+                reply: REPLIES,
+                call: "c1".into(),
+                output: "wrong reply".into(),
+            });
+            assert_eq!(
+                bench.told(),
+                [LiveEvent::Refused {
+                    command,
+                    error: LiveError::UnknownCall("c1".into()),
+                }]
+            );
+            assert_eq!(bench.sent().len(), before);
             bench.control(LiveControl::ToolResult {
+                reply: 1,
                 call: "c1".into(),
                 output: "ok".into(),
             });
@@ -2356,6 +2458,7 @@ fn backend_calls_that_outlive_their_cuts_do_not_pin_the_kept_replies() {
             );
             assert_eq!(bench.sent().len(), before + 1);
             let again = bench.control(LiveControl::ToolResult {
+                reply: 1,
                 call: "c1".into(),
                 output: "ok".into(),
             });
@@ -2433,6 +2536,7 @@ fn a_detached_backend_id_cannot_be_reused_by_a_client_after_settlement() {
             match &why {
                 None => {
                     bench.control(LiveControl::ToolResult {
+                        reply: 1,
                         call: "x".into(),
                         output: "ok".into(),
                     });
@@ -2458,6 +2562,56 @@ fn a_detached_backend_id_cannot_be_reused_by_a_client_after_settlement() {
             refused_result(&mut bench);
         }
     }
+}
+
+#[test]
+fn a_late_backend_result_cannot_answer_a_new_client_call_after_rollover() {
+    let mut bench = holding_backend();
+    bench.read([backend_owner("A", "a"), backend_call()]);
+    cut_call(&mut bench, true);
+    bench.control(LiveControl::ToolResult {
+        reply: 1,
+        call: "x".into(),
+        output: "ok".into(),
+    });
+    assert_eq!(call_ends(&bench.told()), [(1, "x".into(), CallEnd::Queued)]);
+
+    // Retiring A remembers x first, then enough withdrawn calls to displace it.
+    for i in 0..MAX_PENDING_DECISIONS {
+        bench.read([backend_call_of(&format!("c{i}"))]);
+        bench.control(LiveControl::Cut {
+            reply: i as u64 + 2,
+            played: Duration::ZERO,
+        });
+        let _ = bench.told();
+    }
+    bench.read([backend_failure("a")]);
+    assert_eq!(call_ends(&bench.told()).len(), MAX_PENDING_DECISIONS);
+    bench.read([json!({"type":"session.delegation.created","delegation":{
+        "id":"x","target":"client"
+    }})]);
+    let reply = bench.told().into_iter().find_map(|event| match event {
+        LiveEvent::ToolCall { reply, call, .. } if call == "x" => Some(reply),
+        _ => None,
+    });
+    let reply = reply.expect("new client call");
+    assert_ne!(reply, 1);
+    refused_result(&mut bench);
+    let before = bench.sent().len();
+    bench.control(LiveControl::ToolResult {
+        reply,
+        call: "x".into(),
+        output: "new".into(),
+    });
+    assert_eq!(
+        call_ends(&bench.told()),
+        [(reply, "x".into(), CallEnd::Queued)]
+    );
+    let frames = bench.sent();
+    let Some([frame]) = frames.get(before..) else {
+        panic!("expected one client result")
+    };
+    assert_eq!(text(frame, "/type"), "session.commentary.append");
 }
 
 #[test]
@@ -2491,6 +2645,7 @@ fn standalone_failure_withdraws_only_its_calls_and_cannot_replay() {
         assert_eq!(call_ends(&events), expected);
         refused_result(&mut bench);
         bench.control(LiveControl::ToolResult {
+            reply: 1,
             call: "z".into(),
             output: "ok".into(),
         });

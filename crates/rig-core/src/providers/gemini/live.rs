@@ -1440,8 +1440,15 @@ impl GeminiLive {
                     })?,
                 }
             }
-            LiveInput::Control(command, LiveControl::ToolResult { call, output }) => {
-                match self.replies.name(&call) {
+            LiveInput::Control(
+                command,
+                LiveControl::ToolResult {
+                    reply,
+                    call,
+                    output,
+                },
+            ) => {
+                match self.replies.name(reply, &call) {
                     Ok(name) => {
                         // The provider takes an object: pass valid JSON objects through
                         // directly as raw JSON without DOM parsing; wrap anything else.

@@ -212,13 +212,14 @@ async fn grok_voice_round_trips_audio_tool_call_language_hint_and_scrubs_observe
                         LiveMedia::Audio(Bytes::from(vec![0x10_u8; 640])),
                     )?;
                 }
-                LiveEvent::ToolCall { call, name, .. }
-                    if call == "call_weather_1" && name == "get_weather" && !answered_tool =>
-                {
+                LiveEvent::ToolCall {
+                    reply, call, name, ..
+                } if call == "call_weather_1" && name == "get_weather" && !answered_tool => {
                     answered_tool = true;
                     let _ = session.control(
                         clock.now(),
                         LiveControl::ToolResult {
+                            reply: *reply,
                             call: call.clone(),
                             output: "{\"temp_f\":76}".into(),
                         },

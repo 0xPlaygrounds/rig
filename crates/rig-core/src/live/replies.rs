@@ -539,21 +539,33 @@ impl Replies {
         self.calls().any(backend)
     }
 
-    fn waiting(&mut self, id: &str) -> Result<&mut Call, LiveError> {
-        let detached = self.detached.iter_mut().map(|(_, call)| call);
-        detached
-            .chain(self.kept.iter_mut().flat_map(|reply| &mut reply.calls))
-            .find(|call| call.id == id && matches!(call.answer, Owed::Waiting | Owed::Backend))
+    fn calls_mut(&mut self) -> impl Iterator<Item = (u64, &mut Call)> {
+        let detached = self.detached.iter_mut().map(|(reply, call)| (*reply, call));
+        let kept = self.kept.iter_mut().flat_map(|reply| {
+            let number = reply.number;
+            reply.calls.iter_mut().map(move |call| (number, call))
+        });
+        detached.chain(kept)
+    }
+
+    fn waiting(&mut self, reply: u64, id: &str) -> Result<&mut Call, LiveError> {
+        self.calls_mut()
+            .find(|(owner, call)| {
+                *owner == reply
+                    && call.id == id
+                    && matches!(call.answer, Owed::Waiting | Owed::Backend)
+            })
+            .map(|(_, call)| call)
             .ok_or_else(|| LiveError::UnknownCall(id.to_owned()))
     }
 
-    pub(crate) fn name(&mut self, id: &str) -> Result<&str, LiveError> {
-        self.waiting(id).map(|call| call.name.as_str())
+    pub(crate) fn name(&mut self, reply: u64, id: &str) -> Result<&str, LiveError> {
+        self.waiting(reply, id).map(|call| call.name.as_str())
     }
 
     /// Hold the result until the reply ends.
-    pub(crate) fn answer(&mut self, id: &str, output: String) -> Result<(), LiveError> {
-        self.waiting(id)?.answer = Owed::Given(output);
+    pub(crate) fn answer(&mut self, reply: u64, id: &str, output: String) -> Result<(), LiveError> {
+        self.waiting(reply, id)?.answer = Owed::Given(output);
         Ok(())
     }
 
@@ -587,12 +599,7 @@ impl Replies {
         why: Option<&CallClosed>,
         out: &mut Tx<W, LiveEvent<E>>,
     ) -> Result<(), ProviderError> {
-        let detached = self.detached.iter_mut().map(|(reply, call)| (*reply, call));
-        let kept = self.kept.iter_mut().flat_map(|reply| {
-            let number = reply.number;
-            reply.calls.iter_mut().map(move |call| (number, call))
-        });
-        for (reply, call) in detached.chain(kept) {
+        for (reply, call) in self.calls_mut() {
             if matches!(call.answer, Owed::Done) || !select(reply, call) {
                 continue;
             }

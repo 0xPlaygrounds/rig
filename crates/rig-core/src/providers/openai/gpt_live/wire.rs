@@ -592,7 +592,9 @@ pub(super) struct GptLiveFrame<'a> {
     #[serde(default, borrow)]
     pub(super) delegation: OptObj<GptLiveDelegation<'a>>,
     #[serde(default, borrow)]
-    pub(super) item: OptObj<GptLiveItem<'a>>,
+    pub(super) item: OptObj<GptLiveId<'a>>,
+    #[serde(default, borrow)]
+    pub(super) response: OptObj<GptLiveId<'a>>,
     #[serde(default, borrow)]
     pub(super) event: Option<&'a RawValue>,
     #[serde(default, borrow)]
@@ -622,7 +624,7 @@ pub(super) struct GptLiveDelegation<'a> {
 }
 
 #[derive(Deserialize)]
-pub(super) struct GptLiveItem<'a> {
+pub(super) struct GptLiveId<'a> {
     #[serde(default, borrow)]
     pub(super) id: OptStr<'a>,
 }

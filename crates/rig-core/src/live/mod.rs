@@ -520,7 +520,9 @@ pub enum LiveControl<C = Infallible> {
     /// when the provider can take it: at once, or once the reply that made
     /// the call has ended.
     ToolResult {
-        /// The call, as [`LiveEvent::ToolCall`] named it.
+        /// The reply from the original [`LiveEvent::ToolCall`], even after it ends.
+        reply: u64,
+        /// The call id from that same event.
         call: String,
         /// The result.
         output: String,
@@ -825,9 +827,7 @@ pub enum LiveError {
         /// The close reason.
         reason: String,
     },
-    /// A tool result for a call that is not waiting for one: it was never
-    /// announced, was answered or taken back, or the machine retired it
-    /// when its reply was cut or ended.
+    /// No call with this id is waiting for a result on the specified reply.
     #[error("no tool call `{0}` is waiting for a result")]
     UnknownCall(String),
     /// A cut of a reply that never began or is no longer kept.
