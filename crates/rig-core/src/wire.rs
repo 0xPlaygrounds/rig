@@ -448,7 +448,7 @@ pub(crate) mod reply {
         }
 
         /// Take the next of `items`: an event is absorbed by the fold before
-        /// it leaves, and an error with no request id gets the reply's.
+        /// it leaves. Only unscrubbed errors inherit the reply's request id.
         pub(crate) fn take(
             &mut self,
             items: &mut Items<Op>,
@@ -457,10 +457,25 @@ pub(crate) mod reply {
             Some(match items.pop_front()? {
                 Ok(Item::Event(event)) => self.fold.absorb(&event).map(|()| Item::Event(event)),
                 Ok(unknown) => Ok(unknown),
-                // An id an upstream constructor already attached wins: it
-                // saw the reply.
+                // A scrubbed chunk failure deliberately has no id, even
+                // when the successful opening supplied one.
+                Err(error) if error.provider_response().is_some_and(|r| r.is_scrubbed()) => {
+                    Err(error)
+                }
                 Err(error) => Err(error.with_provider_request_id(self.request_id.clone())),
             })
+        }
+
+        /// Absorb queued items in order, stopping at the first failure.
+        pub(crate) fn drain(
+            &mut self,
+            items: &mut Items<Op>,
+            mut record: impl FnMut(Item<Op::Event>),
+        ) -> Result<(), ProviderError> {
+            while let Some(item) = self.take(items) {
+                record(item?);
+            }
+            Ok(())
         }
 
         /// What the driver learned about the reply so far, from `provider`.

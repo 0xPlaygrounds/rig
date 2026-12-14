@@ -178,13 +178,8 @@ impl RegisteredTool {
         &self.handler
     }
 
-    /// The definition advertised to the model.
-    pub(crate) fn definition(&self) -> Arc<ToolDefinition> {
-        Arc::clone(&self.definition)
-    }
-
-    /// Borrow the advertised definition without cloning the `Arc`.
-    pub(crate) fn definition_ref(&self) -> &ToolDefinition {
+    /// Borrow the shared definition advertised to the model.
+    pub fn definition(&self) -> &Arc<ToolDefinition> {
         &self.definition
     }
 
@@ -373,20 +368,43 @@ impl ToolSet {
 
     /// The always-exposed registrations as a catalog.
     pub fn catalog(&self) -> ToolCatalog {
-        ToolCatalog::from_registered(
-            self.tools
-                .iter()
-                .filter(|(_, registration)| registration.always_exposed)
-                .map(|(name, registration)| (name.clone(), registration.tool.clone()))
-                .collect(),
-        )
+        self.catalog_with_dynamic(&[])
+    }
+
+    /// Pin retrieved names first, then always-exposed registrations in insertion order.
+    pub(crate) fn catalog_with_dynamic(&self, dynamic_tool_ids: &[String]) -> ToolCatalog {
+        let mut tools = IndexMap::new();
+        let mut pin = |name: &str, registered: Option<&RegisteredTool>| {
+            if tools.contains_key(name) {
+                tracing::debug!(
+                    tool_name = %name,
+                    "dropping duplicate tool definition from the request"
+                );
+                return;
+            }
+            if let Some(tool) = registered.or_else(|| self.get(name)) {
+                tools.insert(name.to_owned(), tool.clone());
+            } else {
+                tracing::warn!("Tool implementation not found in toolset: {name}");
+            }
+        };
+
+        for name in dynamic_tool_ids {
+            pin(name, None);
+        }
+        for (name, registration) in &self.tools {
+            if registration.always_exposed {
+                pin(name, Some(&registration.tool));
+            }
+        }
+        ToolCatalog::from_registered(tools)
     }
 
     /// Every definition, in insertion order.
     pub fn tool_definitions(&self) -> Vec<Arc<ToolDefinition>> {
         self.tools
             .values()
-            .map(|registration| registration.tool.definition())
+            .map(|registration| Arc::clone(registration.tool.definition()))
             .collect()
     }
 

@@ -57,6 +57,10 @@ impl ManualClock {
 }
 
 impl PolicyClock for ManualClock {
+    fn system_time(&self) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + self.now()
+    }
+
     fn now(&self) -> Duration {
         self.inner.lock().map(|st| st.now).unwrap_or_default()
     }
@@ -83,6 +87,11 @@ enum SseScript {
     Answer(String),
     /// Emits one output token immediately, then stalls silently.
     FirstTokenThenStall(String),
+    Headless,
+    DelayedAnswer(Duration),
+    Refused(StatusCode, &'static str),
+    AnonymousRefusal,
+    Complete429(&'static str),
 }
 
 #[derive(Clone)]
@@ -151,6 +160,37 @@ impl HttpClientExt for SseHttp {
                 .and_then(|mut q| q.pop_front())
                 .unwrap_or(SseScript::CommentsOnly);
             let stream: BoxedStream = match script {
+                SseScript::Headless => return std::future::pending().await,
+                SseScript::DelayedAnswer(delay) => {
+                    clock.sleep_until(start + delay).await;
+                    Box::pin(futures::stream::iter([Ok(sse_delta(
+                        "winner",
+                        Some("stop"),
+                    ))]))
+                }
+                SseScript::Complete429(text) => {
+                    let chunks = futures::stream::iter([Ok(Bytes::from_static(text.as_bytes()))]);
+                    let body: BoxedStream = Box::pin(chunks);
+                    return Ok(Response::builder()
+                        .status(StatusCode::TOO_MANY_REQUESTS)
+                        .body(body)?);
+                }
+                SseScript::AnonymousRefusal => {
+                    let body: BoxedStream = Box::pin(futures::stream::pending());
+                    return Ok(Response::builder()
+                        .status(StatusCode::FORBIDDEN)
+                        .body(body)?);
+                }
+                SseScript::Refused(status, retry_after) => {
+                    let prefix = Bytes::from_static(br#"{"error":{"message":"private-prefix"#);
+                    let chunks = futures::stream::iter([Ok(prefix)]);
+                    let body: BoxedStream = Box::pin(chunks.chain(futures::stream::pending()));
+                    return Ok(Response::builder()
+                        .status(status)
+                        .header("x-request-id", "private-id")
+                        .header("retry-after", retry_after)
+                        .body(body)?);
+                }
                 SseScript::CommentsOnly => {
                     let clk = clock.clone();
                     Box::pin(async_stream::stream! {
@@ -176,9 +216,362 @@ impl HttpClientExt for SseHttp {
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", "text/event-stream")
+                .header("x-request-id", "stream-id")
                 .body(stream)?)
         }
     }
+}
+
+#[tokio::test]
+async fn idle_after_refusal_spends_only_matching_typed_retries() -> Result<()> {
+    use rig_core::driver::{Backoff, RetryPolicy};
+    use rig_core::error::FailureClass;
+
+    let idle = Duration::from_secs(1);
+    for (status, class, sends) in [
+        (StatusCode::UNAUTHORIZED, FailureClass::Auth, 1),
+        (StatusCode::FORBIDDEN, FailureClass::Auth, 1),
+        (StatusCode::TOO_MANY_REQUESTS, FailureClass::RateLimited, 2),
+    ] {
+        for resends in [0, 2] {
+            let clock = ManualClock::default();
+            let scripts = (0..sends)
+                .map(|_| SseScript::Refused(status, "0"))
+                .collect();
+            let http = SseHttp::new(clock.clone(), scripts);
+            let model = OpenAIConfig::new("sk-test")
+                .connect(DynHttpClient::new(http.clone()))
+                .chat("gpt-4o-mini")
+                .with_clock(Arc::new(clock.clone()))
+                .layer(StallPolicy::new(idle).with_resend_before_output(resends))
+                .layer(RetryPolicy::new(1).with_backoff(Backoff::fixed(Duration::ZERO)));
+            let finish = model.stream(CompletionRequest::new("hello"))?.finish();
+            tokio::pin!(finish);
+            for attempt in 1..=sends {
+                ensure!(futures::poll!(&mut finish).is_pending());
+                ensure!(http.sent_times().len() == attempt);
+                clock.advance(idle);
+            }
+            let std::task::Poll::Ready(Err(error)) = futures::poll!(&mut finish) else {
+                anyhow::bail!("expected {status} after {sends} sends");
+            };
+            ensure!(error.provider_response_status() == Some(status));
+            ensure!(error.failure_class() == class);
+            ensure!(error.provider_request_id() == Some("private-id"));
+            ensure!(error.provider_response_body() == Some(""));
+            ensure!(error.provider_response().is_some_and(|r| r.body_stalled));
+            let headers = error.provider_response_headers();
+            ensure!(headers.is_some_and(|h| h.contains_key("retry-after")));
+            ensure!(http.sent_times().len() == sends);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_primary_cannot_consume_the_hedges_refusal() -> Result<()> {
+    use rig_core::driver::Hedge;
+
+    let clock = ManualClock::default();
+    let after = Duration::from_secs(1);
+    let idle = Duration::from_secs(2);
+    // Both attempts have the same status so the result does not depend on error preference.
+    let status = StatusCode::FORBIDDEN;
+    let scripts = vec![
+        SseScript::Refused(status, "0"),
+        SseScript::Refused(status, "0"),
+    ];
+    let http = SseHttp::new(clock.clone(), scripts);
+    let model = OpenAIConfig::new("sk-test")
+        .connect(DynHttpClient::new(http.clone()))
+        .chat("gpt-4o-mini")
+        .with_clock(Arc::new(clock.clone()))
+        .layer(Hedge::after(after))
+        .layer(StallPolicy::new(idle).with_resend_before_output(1));
+    let finish = model.stream(CompletionRequest::new("hello"))?.finish();
+    tokio::pin!(finish);
+    ensure!(futures::poll!(&mut finish).is_pending());
+    clock.advance(after);
+    ensure!(futures::poll!(&mut finish).is_pending());
+    ensure!(http.sent_times() == [Duration::ZERO, after]);
+    clock.advance(idle - after);
+    ensure!(futures::poll!(&mut finish).is_pending());
+    clock.advance(after);
+    let std::task::Poll::Ready(Err(error)) = futures::poll!(&mut finish) else {
+        anyhow::bail!("both attempts refused, no stall resend is eligible");
+    };
+    ensure!(error.provider_response_status() == Some(status));
+    ensure!(http.sent_times() == [Duration::ZERO, after]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn hedged_stall_cannot_bypass_retry_after_or_replay_auth() -> Result<()> {
+    use rig_core::driver::{Hedge, RetryPolicy};
+
+    let second = Duration::from_secs(1);
+    for (refusal_first, same_poll) in [(true, false), (false, false), (true, true), (false, true)] {
+        let steps: &[u32] = if same_poll { &[1, 2] } else { &[1, 1, 1] };
+        for (refusal, sibling, retry, expected_id) in [
+            (
+                SseScript::Refused(StatusCode::TOO_MANY_REQUESTS, "10"),
+                SseScript::Headless,
+                true,
+                None,
+            ),
+            (
+                SseScript::AnonymousRefusal,
+                SseScript::CommentsOnly,
+                false,
+                None,
+            ),
+            (
+                SseScript::Refused(StatusCode::FORBIDDEN, "0"),
+                SseScript::CommentsOnly,
+                false,
+                Some("private-id"),
+            ),
+        ] {
+            let clock = ManualClock::default();
+            let mut scripts = vec![refusal, sibling];
+            if !refusal_first {
+                scripts.reverse();
+            }
+            scripts.push(SseScript::Answer("retry".into()));
+            let http = SseHttp::new(clock.clone(), scripts);
+            let model = OpenAIConfig::new("sk-test")
+                .connect(DynHttpClient::new(http.clone()))
+                .chat("gpt-4o-mini")
+                .with_clock(Arc::new(clock.clone()))
+                .layer(Hedge::after(second))
+                .layer(StallPolicy::new(second * 2).with_resend_before_output(1))
+                .layer(RetryPolicy::new(1));
+            let finish = model.stream(CompletionRequest::new("hello"))?.finish();
+            tokio::pin!(finish);
+            for &step in steps {
+                ensure!(futures::poll!(&mut finish).is_pending());
+                clock.advance(second * step);
+            }
+            let result = futures::poll!(&mut finish);
+            ensure!(http.sent_times() == [Duration::ZERO, second]);
+            if retry {
+                ensure!(result.is_pending());
+                clock.advance(second * 9);
+                ensure!(futures::poll!(&mut finish).is_pending());
+                ensure!(http.sent_times() == [Duration::ZERO, second]);
+                clock.advance(second);
+                let std::task::Poll::Ready(response) = futures::poll!(&mut finish) else {
+                    anyhow::bail!("missing typed retry ten seconds after the race failed");
+                };
+                ensure!(response?.text() == "retry");
+                ensure!(http.sent_times() == [Duration::ZERO, second, second * 13]);
+            } else {
+                let std::task::Poll::Ready(Err(error)) = result else {
+                    anyhow::bail!("expected the 403 without replay");
+                };
+                ensure!(error.provider_response_status() == Some(StatusCode::FORBIDDEN));
+                ensure!(error.provider_request_id() == expected_id);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn hedge_can_still_win_after_primary_refusal() -> Result<()> {
+    use rig_core::driver::Hedge;
+
+    let clock = ManualClock::default();
+    let tick = Duration::from_millis(500);
+    let scripts = vec![
+        SseScript::AnonymousRefusal,
+        SseScript::DelayedAnswer(tick * 3),
+    ];
+    let http = SseHttp::new(clock.clone(), scripts);
+    let model = OpenAIConfig::new("sk-test")
+        .connect(DynHttpClient::new(http.clone()))
+        .chat("gpt-4o-mini")
+        .with_clock(Arc::new(clock.clone()))
+        .layer(Hedge::after(tick * 2))
+        .layer(StallPolicy::new(tick * 4).with_resend_before_output(1));
+    let finish = model.stream(CompletionRequest::new("hello"))?.finish();
+    tokio::pin!(finish);
+    for advance in [tick * 2, tick * 2, tick] {
+        ensure!(futures::poll!(&mut finish).is_pending());
+        clock.advance(advance);
+    }
+    let std::task::Poll::Ready(response) = futures::poll!(&mut finish) else {
+        anyhow::bail!("hedge did not commit");
+    };
+    ensure!(response?.text() == "winner");
+    ensure!(http.sent_times() == [Duration::ZERO, tick * 2]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_auth_refusal_allows_explicit_replay_only_before_deadline() -> Result<()> {
+    use rig_core::driver::{Deadline, Fallback, RetryPolicy};
+    use rig_core::error::FailureClass;
+
+    let idle = Duration::from_secs(1);
+    for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+        for total in [idle, idle + idle] {
+            let clock = ManualClock::default();
+            let scripts = vec![
+                SseScript::Refused(status, "0"),
+                SseScript::Answer("ok".into()),
+            ];
+            let http = SseHttp::new(clock.clone(), scripts);
+            let model = OpenAIConfig::new("sk-test")
+                .connect(DynHttpClient::new(http.clone()))
+                .chat("gpt-4o-mini")
+                .with_clock(Arc::new(clock.clone()))
+                .layer(StallPolicy::new(idle))
+                .layer(Deadline::total(total));
+            let model = if status == StatusCode::UNAUTHORIZED {
+                model.layer(RetryPolicy::new(1).on([FailureClass::Auth]))
+            } else {
+                model.layer(Fallback::to(["backup"]).on_status([403]))
+            };
+            let finish = model.stream(CompletionRequest::new("hello"))?.finish();
+            tokio::pin!(finish);
+            ensure!(futures::poll!(&mut finish).is_pending());
+            clock.advance(idle);
+            let std::task::Poll::Ready(result) = futures::poll!(&mut finish) else {
+                anyhow::bail!("expected a result at idle for {status} with budget {total:?}");
+            };
+            if total == idle {
+                ensure!(matches!(result, Err(ProviderError::TimedOut(d)) if d == total));
+                ensure!(http.sent_times() == [Duration::ZERO]);
+            } else {
+                let response = result?;
+                ensure!(response.text() == "ok");
+                ensure!(http.sent_times() == [Duration::ZERO, idle]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_429_retries_at_the_same_date_with_or_without_scrubbing() -> Result<()> {
+    use rig_core::decision::{DecisionRequest, Question};
+    use rig_core::driver::{Deadline, RetryPolicy};
+
+    for scrubbed in [false, true] {
+        let clock = ManualClock::default();
+        let date = "Thu, 01 Jan 1970 00:00:05 GMT";
+        let refused = SseScript::Refused(StatusCode::TOO_MANY_REQUESTS, date);
+        let http = SseHttp::new(clock.clone(), vec![refused, SseScript::CommentsOnly]);
+        let client = OpenAIConfig::new("sk-test").connect(DynHttpClient::new(http.clone()));
+        let idle = StallPolicy::new(Duration::from_secs(3));
+        let deadline = Deadline::total(Duration::from_secs(6));
+        let retry = RetryPolicy::new(1);
+        let finish = async {
+            if scrubbed {
+                let model = client
+                    .decisions("gpt-6-luna")
+                    .with_clock(Arc::new(clock.clone()))
+                    .layer(idle)
+                    .layer(deadline)
+                    .layer(retry);
+                let questions = vec![Question::predicate(Some("p".into()), "ok?")];
+                let request = DecisionRequest::new("hi", questions);
+                model.stream(request)?.finish().await.map(|_| ())
+            } else {
+                let model = client
+                    .chat("gpt-4o-mini")
+                    .with_clock(Arc::new(clock.clone()))
+                    .layer(idle)
+                    .layer(deadline)
+                    .layer(retry);
+                let request = CompletionRequest::new("hi");
+                model.stream(request)?.finish().await.map(|_| ())
+            }
+        };
+        tokio::pin!(finish);
+        for seconds in [0, 3, 1] {
+            clock.advance(Duration::from_secs(seconds));
+            ensure!(futures::poll!(&mut finish).is_pending());
+            ensure!(http.sent_times() == [Duration::ZERO]);
+        }
+        clock.advance(Duration::from_secs(1));
+        ensure!(futures::poll!(&mut finish).is_pending());
+        ensure!(http.sent_times() == [Duration::ZERO, Duration::from_secs(5)]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stalled_error_body_cannot_bypass_wire_privacy() -> Result<()> {
+    use rig_core::decision::{DecisionRequest, Question};
+
+    let clock = ManualClock::default();
+    let idle = Duration::from_secs(1);
+    let status = StatusCode::FORBIDDEN;
+    let http = SseHttp::new(clock.clone(), vec![SseScript::Refused(status, "0")]);
+    let model = OpenAIConfig::new("sk-test")
+        .connect(DynHttpClient::new(http))
+        .decisions("gpt-6-luna")
+        .with_clock(Arc::new(clock.clone()))
+        .layer(StallPolicy::new(idle).with_resend_before_output(1));
+    let request = DecisionRequest::new("hi", vec![Question::predicate(Some("p".into()), "ok?")]);
+    let finish = model.stream(request)?.finish();
+    tokio::pin!(finish);
+    ensure!(futures::poll!(&mut finish).is_pending());
+    clock.advance(idle);
+    let std::task::Poll::Ready(Err(error)) = futures::poll!(&mut finish) else {
+        anyhow::bail!("expected a scrubbed refusal");
+    };
+    ensure!(error.provider_response_status() == Some(status));
+    ensure!(error.provider_request_id().is_none());
+    ensure!(error.provider_response_headers().is_none());
+    ensure!(error.provider_response().is_some_and(|r| r.body_stalled));
+    let report = error.report();
+    ensure!(
+        report
+            .provider_response
+            .as_ref()
+            .is_some_and(|r| r.body_stalled)
+    );
+    ensure!(!serde_json::to_string(&report)?.contains("body_stalled"));
+    ensure!(!format!("{error:?} {error}").contains("private-"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn completed_429_bodies_are_not_stalls_even_when_empty_or_scrubbed() -> Result<()> {
+    use rig_core::decision::{DecisionRequest, Question};
+    use rig_core::error::FailureClass;
+
+    let quota = r#"{"error":{"type":"insufficient_quota"}}"#;
+    for (body, class) in [
+        ("", FailureClass::RateLimited),
+        (quota, FailureClass::Final),
+    ] {
+        for scrubbed in [false, true] {
+            let http = SseHttp::new(ManualClock::default(), vec![SseScript::Complete429(body)]);
+            let client = OpenAIConfig::new("sk-test").connect(DynHttpClient::new(http));
+            let idle = StallPolicy::new(Duration::from_secs(1));
+            let result = if scrubbed {
+                let model = client.decisions("gpt-6-luna").layer(idle);
+                let questions = vec![Question::predicate(Some("p".into()), "ok?")];
+                let request = DecisionRequest::new("hi", questions);
+                model.stream(request)?.finish().await.map(|_| ())
+            } else {
+                let model = client.chat("gpt-4o-mini").layer(idle);
+                let request = CompletionRequest::new("hi");
+                model.stream(request)?.finish().await.map(|_| ())
+            };
+            let Err(error) = result else {
+                anyhow::bail!("expected a completed refusal");
+            };
+            ensure!(error.provider_response_status() == Some(StatusCode::TOO_MANY_REQUESTS));
+            ensure!(error.provider_response().is_some_and(|r| !r.body_stalled));
+            ensure!(error.failure_class() == class);
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]

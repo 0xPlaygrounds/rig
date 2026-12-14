@@ -8,11 +8,10 @@
 //! same bodies against recorded provider traffic.
 
 use super::*;
-use crate::agent::{
-    AgentBuilder, AgentHook, CompletionCallAction, CompletionCallEvent, HookContext,
-};
+use crate::agent::{AgentBuilder, AgentHook, CompletionCallEvent, HookAction, HookContext};
 use crate::test_utils::{MockAddTool, MockCompletionModel, MockSubtractTool, MockTurn};
 use rig_core::completion::Document;
+use rig_core::message::ToolChoice;
 use serde_json::json;
 
 struct GoldenPatchHook;
@@ -22,8 +21,8 @@ impl AgentHook for GoldenPatchHook {
         &self,
         _ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
-        CompletionCallAction::patch(
+    ) -> HookAction<RequestPatch> {
+        HookAction::Apply(
             RequestPatch::new()
                 .preamble("patched preamble")
                 .temperature(0.25)

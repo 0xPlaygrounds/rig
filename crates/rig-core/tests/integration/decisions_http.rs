@@ -152,7 +152,7 @@ async fn openai_decisions_batch_handles_booleans_refusals_images_and_extra_field
     ));
     ensure!(matches!(
         response.answers.get(3),
-        Some(Answer::Refusal { name: Some(n), reason: Some(r) })
+        Some(Answer::Refusal { name: Some(n), reason: Some(r), .. })
             if n == "blocked" && r == "policy"
     ));
     ensure!(
@@ -279,6 +279,99 @@ async fn openai_decisions_scrubs_http_prose_decode_values_and_rejects_redirects(
     let eval = typed_model.evaluate(&"Name saved.", query).await?;
     ensure!(eval.answers.choice == "ADDRESS");
     ensure!(eval.answers.probabilities.get("ADDRESS") == Some(&0.9));
+    Ok(())
+}
+
+#[tokio::test]
+async fn distribution_keys_are_unique_before_and_after_conversion() -> Result<()> {
+    let call = |question: Question, answer: &str, distribution: &str| {
+        let body = format!(r#"{{"answers":[{{{answer},"distribution":{distribution}}}]}}"#);
+        async move {
+            OpenAIConfig::new("offline")
+                .connect(DynHttpClient::new(FixedReplyHttp {
+                    status: StatusCode::OK,
+                    body: Bytes::from(body),
+                    location: None,
+                }))
+                .decisions("gpt-6-luna")
+                .call(DecisionRequest::new("hi", vec![question]))
+                .await
+        }
+    };
+    let score = Question::score(None, "rate", vec![ScoreLevel::new(0), ScoreLevel::new(1)]);
+    let selected = r#""type":"score","score":0.5"#;
+    for distribution in [
+        r#"{"0":0.25,"1":0,"1":0.75}"#,
+        r#"{"0":0.25,"01":0,"1":0.75}"#,
+        r#"{"-0":0.25,"0":0,"1":0.75}"#,
+        r#"[{"level":0,"level":1,"probability":1}]"#,
+        r#"[{"level":0,"value":1,"value":0,"probability":1}]"#,
+        r#"[{"level":0,"probability":0,"probability":1}]"#,
+        r#"[{"level":0,"value":1,"probability":1},{"score":0,"probability":0}]"#,
+        r#"null,"distribution":{"0":1}"#,
+    ] {
+        let result = call(score.clone(), selected, distribution).await;
+        ensure!(result.is_err_and(|e| e.to_string().contains("duplicate")));
+    }
+    for distribution in [
+        r#"[{"level":0,"vendor":1,"vendor":2,"probability":1}]"#,
+        r#"[{"level":0,"value":1,"probability":1}]"#,
+        r#"[{"value":1,"score":0,"probability":1}]"#,
+        r#"[{"score":1,"level":0,"probability":1}]"#,
+    ] {
+        let reply = call(score.clone(), selected, distribution).await?;
+        ensure!(matches!(
+            reply.answers.first(),
+            Some(Answer::Score { distribution: Some(d), .. }) if d.get(&0) == Some(&1.0)
+        ));
+    }
+    let missing = call(score.clone(), selected, r#"[{"probability":1}]"#).await;
+    ensure!(missing.is_err_and(|e| e.to_string().contains("missing_field")));
+    let reply = call(score.clone(), selected, "null").await?;
+    ensure!(matches!(
+        reply.answers.first(),
+        Some(Answer::Score {
+            distribution: None,
+            ..
+        })
+    ));
+    let refused = call(score.clone(), r#""refusal":"policy""#, "false").await?;
+    ensure!(matches!(
+        refused.answers.first(),
+        Some(Answer::Refusal { .. })
+    ));
+    for answer in [
+        r#""type":"refusal","reason":"policy","distribution":null"#,
+        r#""type":"score","distribution":false,"refusal":"policy""#,
+        r#""type":"score","distribution":{},"distribution":[],"refusal":"policy""#,
+    ] {
+        let reply = call(score.clone(), answer, r#"{"0":0,"0":1}"#).await?;
+        ensure!(matches!(
+            reply.answers.first(),
+            Some(Answer::Refusal { reason: Some(reason), .. }) if reason == "policy"
+        ));
+    }
+    let choice = Question::choice(
+        None,
+        "pick",
+        vec![ChoiceOption::new(true), ChoiceOption::new("true")],
+    );
+    let selected = r#""type":"choice","choice":true"#;
+    let repeated = r#"{"true":0.5,"\u0074rue":0.5}"#;
+    let result = call(choice.clone(), selected, repeated).await;
+    ensure!(result.is_err_and(|e| e.to_string().contains("duplicate")));
+    for distinct in [
+        r#"[{"choice":true,"probability":0.1},{"value":"true","probability":0.7}]"#,
+        r#"[{"value":"true","choice":true,"probability":0.1},{"value":"true","probability":0.7}]"#,
+    ] {
+        let reply = call(choice.clone(), selected, distinct).await?;
+        ensure!(matches!(
+            reply.answers.first(),
+            Some(Answer::Choice { distribution: Some(d), .. })
+                if d.get(&ChoiceValue::from(true)) == Some(&0.1)
+                    && d.get(&ChoiceValue::from("true")) == Some(&0.7)
+        ));
+    }
     Ok(())
 }
 
@@ -583,5 +676,117 @@ async fn decisions_monster_barring_regressions() -> anyhow::Result<()> {
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn source_capture_preserves_labels_without_changing_the_wire_dialect() -> Result<()> {
+    use rig_core::wire::{Mode, WireFrame, decode_reply};
+
+    let wire = OpenAIConfig::new("offline").decisions("gpt-6-luna");
+    let score = Question::score(None, "rate", vec![ScoreLevel::new(1), ScoreLevel::new(2)]);
+    for field in ["distribution", "probabilities"] {
+        let row = json!({"type":"score", "score":1, (field):[
+            {"level":1, "label":"low", "probability":0.9},
+            {"level":2, "label":"high", "probability":0.1}
+        ]});
+        let body = json!({"answers":[row], "usage":{"future_counter":42}});
+        let mut request = DecisionRequest::new("state", vec![score.clone()]);
+        let frame = WireFrame::Bytes(serde_json::to_vec(&body)?);
+        let decode = |r: &DecisionRequest| {
+            decode_reply(&wire, r, Mode::Unary, [frame.clone()]).map_err(|e| anyhow::anyhow!("{e}"))
+        };
+        let ordinary = decode(&request)?;
+        request.source_limit = frame.as_bytes().len();
+        let captured = decode(&request)?;
+        ensure!(ordinary == captured);
+        let sources = captured
+            .answers
+            .sources()
+            .ok_or_else(|| anyhow::anyhow!("missing source"))?;
+        ensure!(
+            sources
+                .read::<serde_json::Value>(0)
+                .is_ok_and(|raw| raw == row)
+        );
+        ensure!(sources.document() == Some(frame.as_bytes()));
+        ensure!(
+            matches!(captured.answers.first(), Some(Answer::Score { distribution, .. })
+            if distribution.is_some() == (field == "distribution"))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sources_follow_questions_not_lossy_projection_outputs() -> Result<()> {
+    use rig_core::decision::Predicate;
+    use rig_core::wire::{Mode, WireFrame, decode_reply};
+
+    #[derive(serde::Deserialize)]
+    struct Extension<'a> {
+        tag: &'a str,
+        choice: &'a str,
+    }
+    let row = r#"{"name":"b", "type":"choice","choice":"true","tag":"PRIVATE"}"#;
+    let body =
+        format!(r#" {{"answers":[{row},{{"name":"a","type":"predicate","probability":5e-1}}]}} "#);
+    let config = OpenAIConfig::new("test");
+    let wire = config.decisions("gpt-6-luna");
+    let model = config
+        .connect(DynHttpClient::new(FixedReplyHttp {
+            status: StatusCode::OK,
+            body: Bytes::from(body.clone()),
+            location: None,
+        }))
+        .decisions("gpt-6-luna");
+    let query = Predicate::new("A?")?
+        .named("a")?
+        .join(Choice::from_values("B?", [true, false])?.named("b")?)
+        .map(|(a, b)| a.probability > 0.0 && b.choice);
+    let mut questions = Vec::new();
+    query.collect(None, &mut questions)?;
+    let result = model
+        .evaluate_with_sources(&"state", query, body.len())
+        .await?;
+    ensure!(result.answers && !format!("{result:?}").contains("PRIVATE"));
+    let source = result
+        .sources()
+        .ok_or_else(|| anyhow::anyhow!("missing sources"))?;
+    ensure!(source.document() == Some(body.as_bytes()));
+    ensure!(source.answer(1) == Some(row.as_bytes()));
+    let extension: Extension<'_> = source.read(1)?;
+    ensure!(extension.tag == "PRIVATE" && extension.choice == "true");
+    ensure!(
+        source
+            .read::<bool>(1)
+            .is_err_and(|e| !format!("{e:?}").contains("PRIVATE"))
+    );
+    ensure!(source.read::<bool>(2).is_err());
+    let id = result.provider_request_id;
+    ensure!(id.as_deref() == Some("req_dec_1"));
+
+    let mut request = DecisionRequest::new("state", questions);
+    let replay = |request: &DecisionRequest| {
+        decode_reply(
+            &wire,
+            request,
+            Mode::Unary,
+            [WireFrame::Bytes(body.as_bytes().to_vec())],
+        )
+    };
+    request.source_limit = body.len() - 1;
+    let short = replay(&request)?;
+    ensure!(short.answers.sources().is_none());
+    request.source_limit = body.len();
+    let exact = replay(&request)?;
+    ensure!(exact == short);
+    ensure!(exact.answers.sources().and_then(|s| s.answer(1)) == Some(row.as_bytes()));
+    let other = Choice::from_values("Other?", [String::from("x"), String::from("y")])?;
+    ensure!(
+        other
+            .decode(exact.answers.get(1..).unwrap_or_default())
+            .is_err()
+    );
     Ok(())
 }

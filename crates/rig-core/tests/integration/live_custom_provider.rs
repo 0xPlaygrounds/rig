@@ -9,8 +9,8 @@ use std::time::Duration;
 use rig_core::kit::{Manual, Memory};
 use rig_core::link::{Close, Recv};
 use rig_core::live::{
-    AudioRoute, CommandId, LiveControl, LiveError, LiveEvent, LiveInput, LiveLane, LiveMedia,
-    LiveSocket, admitted, closed,
+    AudioRoute, CallClosed, CallEnd, CommandId, LiveControl, LiveError, LiveEvent, LiveInput,
+    LiveLane, LiveMedia, LiveSocket, admitted, closed,
 };
 use rig_core::session::{Clock, Input, LinkSession, Machine, Turn, Tx};
 
@@ -33,7 +33,7 @@ impl Machine for Custom {
     ) -> Turn {
         match input {
             Input::Opened(_) => out.send(LiveLane::Control, "start".to_owned())?,
-            Input::Frame(_, frame) if frame == "ready" => {
+            Input::Frame(_, frame) if frame == "ready" && !self.ready => {
                 self.ready = true;
                 let (session, model) = (None, "custom".to_owned());
                 let (input, output) = (None, None);
@@ -42,6 +42,13 @@ impl Machine for Custom {
                     model,
                     input,
                     output,
+                })?;
+                out.emit(LiveEvent::ReplyStarted { reply: 1 })?;
+                out.emit(LiveEvent::ToolCall {
+                    reply: 1,
+                    call: "owed".into(),
+                    name: "lookup".into(),
+                    arguments: "{}".into(),
                 })?;
             }
             Input::Command(command) => {
@@ -56,14 +63,19 @@ impl Machine for Custom {
                     _ => {}
                 }
             }
-            Input::Closed(close) => {
+            Input::Closed(close) if self.ready => {
                 let error = LiveError::from_close(close.as_ref());
-                out.emit(LiveEvent::ToolCallFailed {
+                out.emit(LiveEvent::ToolCallEnded {
+                    reply: 1,
                     call: "owed".to_owned(),
-                    error,
+                    end: CallEnd::Closed {
+                        why: CallClosed::Session(error),
+                        unsent: false,
+                    },
                 })?;
                 return closed(close, out);
             }
+            Input::Closed(close) => return closed(close, out),
             Input::Failed(error) => return Err(error),
             _ => {}
         }
@@ -88,6 +100,13 @@ impl Bench {
         };
         let _opened = bench.turn();
         bench
+    }
+
+    fn ready(&mut self) {
+        let events = self.read(Recv::Frame(LiveLane::Control, "ready".into())).1;
+        assert!(
+            matches!(events.as_slice(), [LiveEvent::Ready {..}, LiveEvent::ReplyStarted {reply: 1}, LiveEvent::ToolCall {reply: 1, call, ..}] if call == "owed")
+        );
     }
 
     fn turn(&mut self) -> Poll<Turn> {
@@ -132,8 +151,7 @@ fn live_custom_provider_shares_admission_and_close_rules() {
     assert_eq!(bench.ask(audio()), [LiveEvent::Error(LiveError::NotReady)]);
     let activity = LiveInput::Media(LiveMedia::Activity(rig_core::live::Activity::Started));
     assert_eq!(bench.ask(activity), []);
-    let ready = bench.read(Recv::Frame(LiveLane::Control, "ready".into())).1;
-    assert!(matches!(ready.as_slice(), [LiveEvent::Ready { .. }]));
+    bench.ready();
     assert_eq!(bench.ask(audio()), []);
     let track = LiveInput::Media(LiveMedia::Track(vec![0; 4].into()));
     let told = bench.ask(track);
@@ -144,11 +162,15 @@ fn live_custom_provider_shares_admission_and_close_rules() {
     assert_eq!(bench.sent(), ["start", "audio"]);
 
     // A normal close and one with no frame end with no error; another status is told first.
-    let failed = |code: u64, reason: &str| LiveEvent::ToolCallFailed {
+    let failed = |code: u64, reason: &str| LiveEvent::ToolCallEnded {
+        reply: 1,
         call: "owed".to_owned(),
-        error: LiveError::Closed {
-            code,
-            reason: reason.to_owned(),
+        end: CallEnd::Closed {
+            why: CallClosed::Session(LiveError::Closed {
+                code,
+                reason: reason.to_owned(),
+            }),
+            unsent: false,
         },
     };
     let abnormal = Close::new(1011, "overloaded");
@@ -168,6 +190,7 @@ fn live_custom_provider_shares_admission_and_close_rules() {
     ];
     for (close, expected) in cases {
         let mut bench = Bench::open();
+        bench.ready();
         let (turned, told) = bench.read(Recv::Closed(close));
         assert!(
             matches!(turned, Poll::Ready(Ok(ControlFlow::Break(())))),

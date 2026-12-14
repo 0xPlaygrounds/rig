@@ -16,7 +16,7 @@ use super::options::{
     CacheMode, CacheRetention, GenerationOptions, OnUnsupported, Reasoning, ServiceTier, Verbosity,
 };
 use super::provider_options::{
-    ExtraKey, IntoOpt, MapOptionKey, OptionKey, ProviderOptions, read_extra,
+    ExtraKey, IntoOpt, KeyTarget, MapOptionKey, OptionKey, ProviderOptions, read_extra,
 };
 use crate::error::ProviderError;
 use crate::json_utils::remove_preserving_order;
@@ -438,7 +438,10 @@ impl CompletionResponse {
     /// # Errors
     ///
     /// When the value is present but is not the key's type.
-    pub fn extra<K: ExtraKey>(&self, key: K) -> Result<Option<K::Value>, serde_json::Error> {
+    pub fn extra<V>(
+        &self,
+        key: ExtraKey<impl KeyTarget, V>,
+    ) -> Result<Option<V>, serde_json::Error> {
         read_extra(key, &self.origin.provider, &self.origin.api, &self.raw)
     }
 
@@ -2032,28 +2035,29 @@ impl CompletionRequest {
     ///     .opt(openai::LOGPROBS.on::<AzureExt>(), true);
     /// assert!(request.provider_options.contains::<AzureExt>());
     /// ```
-    pub fn opt<K: OptionKey>(mut self, key: K, value: impl IntoOpt<K::Value>) -> Self {
+    pub fn opt<V>(mut self, key: OptionKey<impl KeyTarget, V>, value: impl IntoOpt<V>) -> Self {
         self.provider_options = std::mem::take(&mut self.provider_options).set(key, value);
         self
     }
 
     /// Append `item` to the typed list option `key`
     /// ([`ProviderOptions::push`]).
-    pub fn push_opt<K, T>(mut self, key: K, item: impl IntoOpt<T>) -> Self
-    where
-        K: OptionKey<Value = Vec<T>>,
-    {
+    pub fn push_opt<T>(
+        mut self,
+        key: OptionKey<impl KeyTarget, Vec<T>>,
+        item: impl IntoOpt<T>,
+    ) -> Self {
         self.provider_options = std::mem::take(&mut self.provider_options).push(key, item);
         self
     }
 
     /// Set entry `name` of the typed map option `key` to `value`
     /// ([`ProviderOptions::insert`]).
-    pub fn insert_opt<M: MapOptionKey>(
+    pub fn insert_opt<K: ToString, V: Serialize>(
         mut self,
-        key: M,
-        name: impl IntoOpt<M::Key>,
-        value: impl IntoOpt<M::Value>,
+        key: MapOptionKey<impl KeyTarget, K, V>,
+        name: impl IntoOpt<K>,
+        value: impl IntoOpt<V>,
     ) -> Self {
         self.provider_options = std::mem::take(&mut self.provider_options).insert(key, name, value);
         self

@@ -194,6 +194,36 @@ fn serde_default_non_option_field_stays_non_nullable_under_nullable_required() {
 }
 
 #[test]
+fn only_string_entries_select_required_properties() {
+    let mut schema = json!({
+        "properties": {
+            "a": {"type": ["string", "null"]},
+            "1": {"type": ["integer", "null"]}
+        },
+        "required": ["missing", 1, "a", "a"]
+    });
+    apply_optional_arguments(&mut schema, OptionalArguments::Omittable);
+    assert_eq!(
+        schema.get("required"),
+        Some(&json!(["missing", 1, "a", "a"]))
+    );
+    assert_eq!(
+        schema.pointer("/properties/1/type"),
+        Some(&json!("integer"))
+    );
+    assert_eq!(
+        schema.pointer("/properties/a/type"),
+        Some(&json!(["string", "null"]))
+    );
+
+    apply_optional_arguments(&mut schema, OptionalArguments::NullableRequired);
+    assert_eq!(
+        schema.get("required"),
+        Some(&json!(["missing", "a", "a", "1"]))
+    );
+}
+
+#[test]
 fn add_null_handles_const_and_boolean_false_soundly() {
     let mut schema = json!({
         "type": "object",

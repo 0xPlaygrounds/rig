@@ -1,7 +1,8 @@
 //! Wire payload builders, pre-connect validation, and borrowed frame types for
 //! OpenAI GPT Live.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json, value::RawValue};
@@ -11,16 +12,18 @@ use super::types::{
     DecisionSource, Delegation, Patch, Permissions, ResponsesBackend, SessionPatch,
     SessionSnapshot, TransportEvent,
 };
-use crate::completion::Reasoning;
-use crate::decision::{DecisionResponse, validate_question};
+use crate::completion::{Reasoning, ToolDefinition};
+use crate::decision::{DecisionResponse, DecisionSources, Question};
 use crate::json_utils::remove_preserving_order;
 use crate::live::{
     AudioFormat, AudioRoute, ContextFill, HistoryItem, LiveError, LiveSetup, LiveUsage, LiveWire,
     OptObj, OptStr, OptU64, SetupError, VoiceId, contains_token, extra_overrides, merged,
     validate_extra_object, validate_named_voice, validate_tool_object_schema,
 };
-use crate::message::ToolChoice;
-use crate::providers::openai::decisions::{decode_response, encode_question};
+use crate::message::{ToolChoice, ToolName};
+use crate::providers::openai::decisions::{
+    Members, decode_response, encode_question, validate_questions,
+};
 use crate::providers::openai::encode_audio_format;
 use crate::providers::openai::realtime::parse_provider_error;
 use crate::providers::openai::responses_api::{ResponsesToolDefinition, tool_choice};
@@ -28,7 +31,8 @@ use crate::providers::openai::responses_api::{ResponsesToolDefinition, tool_choi
 /// Internal GPT Live–specific session configuration attached to [`super::GptLive`].
 #[derive(Clone, Debug, Default)]
 pub(super) struct GptConfig {
-    pub(super) delegation: Delegation,
+    pub(super) delegation: Arc<Delegation>,
+    pub(super) decision_source_limit: usize,
     pub(super) client: Option<ClientPermissions>,
     pub(super) store: Option<bool>,
 }
@@ -49,11 +53,19 @@ fn validate_voice(voice: &VoiceId) -> Result<(), SetupError> {
     }
 }
 
-fn voice_json(voice: &VoiceId) -> Value {
-    match voice {
-        VoiceId::Named(name) => Value::String(name.clone()),
-        VoiceId::Custom { id } => json!({"id": id}),
+fn session_audio(voice: Option<&VoiceId>, format: Option<AudioFormat>) -> Option<Value> {
+    let mut audio = Map::new();
+    if let Some(format) = format {
+        audio.insert("format".to_owned(), encode_audio_format(format));
     }
+    if let Some(voice) = voice {
+        let voice = match voice {
+            VoiceId::Named(name) => Value::String(name.clone()),
+            VoiceId::Custom { id } => json!({"id": id}),
+        };
+        audio.insert("output".to_owned(), json!({"voice": voice}));
+    }
+    (!audio.is_empty()).then_some(Value::Object(audio))
 }
 
 fn permissions_json(permissions: &Permissions) -> Value {
@@ -115,7 +127,10 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
         ));
     }
     if !setup.tools.is_empty()
-        && !matches!(config.delegation, Delegation::Auto | Delegation::Client)
+        && !matches!(
+            config.delegation.as_ref(),
+            Delegation::Auto | Delegation::Client
+        )
     {
         return Err(SetupError::new(
             "tools",
@@ -134,51 +149,36 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
             format!("at most {MAX_HISTORY_ITEMS} startup history items are supported"),
         ));
     }
+    let responses = matches!(config.delegation.as_ref(), Delegation::Responses(_));
     for item in &setup.history {
         match item {
             HistoryItem::Person(_) | HistoryItem::Assistant(_) => {}
             HistoryItem::ToolCall { id, name, .. } | HistoryItem::ToolResult { id, name, .. } => {
-                if !matches!(config.delegation, Delegation::Responses(_)) {
-                    return Err(SetupError::new(
-                        "history",
-                        "tool_history",
+                let invalid = |why| SetupError::new("history", "tool_history", why);
+                if !responses {
+                    return Err(invalid(
                         "tool call/result history items on GPT Live require Delegation::Responses",
                     ));
                 }
                 if id.trim().is_empty() || name.trim().is_empty() {
-                    return Err(SetupError::new(
-                        "history",
-                        "tool_history",
-                        "tool history items require non-empty id and name",
-                    ));
+                    return Err(invalid("tool history items require non-empty id and name"));
                 }
                 if let HistoryItem::ToolCall { arguments, .. } = item
                     && !arguments.is_object()
                 {
-                    return Err(SetupError::new(
-                        "history",
-                        "tool_history",
-                        "tool call history arguments must be a JSON object",
-                    ));
+                    return Err(invalid("tool call history arguments must be a JSON object"));
                 }
             }
             HistoryItem::Backend(value) => {
-                if !matches!(config.delegation, Delegation::Responses(_)) {
-                    return Err(SetupError::new(
-                        "history",
-                        "backend",
+                let invalid = |why| SetupError::new("history", "backend", why);
+                if !responses {
+                    return Err(invalid(
                         "backend history items require Delegation::Responses",
                     ));
                 }
-                let valid_item = value
-                    .as_object()
-                    .and_then(|obj| obj.get("type"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|kind| !kind.trim().is_empty());
-                if !valid_item {
-                    return Err(SetupError::new(
-                        "history",
-                        "backend",
+                let kind = value.get("type").and_then(Value::as_str);
+                if kind.is_none_or(|kind| kind.trim().is_empty()) {
+                    return Err(invalid(
                         "backend history item must be a JSON object with a non-empty string `type`",
                     ));
                 }
@@ -186,7 +186,7 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
         }
     }
 
-    match &config.delegation {
+    match config.delegation.as_ref() {
         Delegation::Auto | Delegation::None | Delegation::Client => {}
         Delegation::Decisions { model, questions } => {
             if model.trim().is_empty() {
@@ -196,32 +196,9 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
                     "Decisions delegation model must not be empty",
                 ));
             }
-            if questions.is_empty() {
-                return Err(SetupError::new(
-                    "delegation.questions",
-                    "0",
-                    "Decisions delegation requires at least one question",
-                ));
-            }
-            let mut seen_ids = HashSet::with_capacity(questions.len());
-            for question in questions {
-                if let Some(name) = question.name()
-                    && !seen_ids.insert(name)
-                {
-                    return Err(SetupError::new(
-                        "delegation.questions",
-                        name,
-                        "duplicate Decisions question id",
-                    ));
-                }
-                let q_label = question.name().unwrap_or("unnamed");
-                validate_question(question).map_err(|err| {
-                    SetupError::new("delegation.questions", q_label, err.to_string())
-                })?;
-                encode_question(question.clone()).map_err(|err| {
-                    SetupError::new("delegation.questions", q_label, err.to_string())
-                })?;
-            }
+            validate_questions(questions).map_err(|(label, err)| {
+                SetupError::new("delegation.questions", label, err.to_string())
+            })?;
         }
         Delegation::Responses(backend) => validate_responses_backend(backend)?,
     }
@@ -234,7 +211,7 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
         return Ok(());
     };
     let why = "must be set through the typed GptLive / LiveSetup field, not `extra`";
-    let explicit = config.delegation != Delegation::Auto;
+    let explicit = !matches!(config.delegation.as_ref(), Delegation::Auto);
     let rules: &[(&[&str], bool)] = &[
         (&["store"], true),
         (&["input"], true),
@@ -243,13 +220,16 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
         (&["delegation"], explicit),
         (&["audio", "output", "voice"], setup.voice.is_some()),
     ];
-    for &(path, protected) in rules {
-        if protected && extra_overrides(extra, path) {
-            let field = path.join(".");
-            return Err(SetupError::new("extra", &field, format!("`{field}` {why}")));
-        }
+    if let Some(field) = overridden_field(extra, rules) {
+        return Err(SetupError::new("extra", &field, format!("`{field}` {why}")));
     }
     Ok(())
+}
+
+fn overridden_field(extra: &Map<String, Value>, rules: &[(&[&str], bool)]) -> Option<String> {
+    rules.iter().find_map(|&(path, protected)| {
+        (protected && extra_overrides(extra, path)).then(|| path.join("."))
+    })
 }
 
 /// Validate `setup` together with wire-specific transport constraints (`W` and
@@ -300,36 +280,24 @@ fn validate_responses_backend(backend: &ResponsesBackend) -> Result<(), SetupErr
     for tool in &backend.tools {
         validate_tool_object_schema(tool, "delegation.tools", false)?;
     }
-    if let Some(choice) = &backend.tool_choice {
-        if let ToolChoice::Specific { function_names } = choice {
-            for name in function_names {
-                if !backend.tools.iter().any(|t| t.name == *name) {
-                    return Err(SetupError::new(
-                        "delegation.tool_choice",
-                        name.as_str(),
-                        "specific tool_choice names a tool not present in delegation.tools",
-                    ));
-                }
-            }
+    if let Some(choice @ ToolChoice::Specific { function_names }) = &backend.tool_choice {
+        // Only the empty list can fail encoding. Don't build valid choices during preflight.
+        if function_names.is_empty() {
+            encode_backend_choice(choice)?;
         }
-        tool_choice(choice.clone())
-            .map_err(|err| SetupError::new("delegation.tool_choice", "invalid", err.to_string()))?;
+        if let Some(name) = missing_tool(function_names, &backend.tools) {
+            return Err(SetupError::new(
+                "delegation.tool_choice",
+                name,
+                "specific tool_choice names a tool not present in delegation.tools",
+            ));
+        }
     }
-    if matches!(backend.reasoning, Some(Reasoning::Budget { .. })) {
-        return Err(SetupError::new(
-            "delegation.reasoning",
-            "budget",
-            "Responses backend takes a reasoning effort level, not a token budget",
-        ));
+    if let Some(reasoning) = &backend.reasoning {
+        backend_effort(reasoning)?;
     }
-    if let Some(summary) = &backend.reasoning_summary
-        && !matches!(summary.as_str(), "auto" | "concise" | "detailed")
-    {
-        return Err(SetupError::new(
-            "delegation.reasoning_summary",
-            summary,
-            "reasoning summary must be `auto`, `concise`, or `detailed`",
-        ));
+    if let Some(summary) = &backend.reasoning_summary {
+        validate_summary(summary, "delegation.reasoning_summary")?;
     }
     if let Some(extra) = validate_extra_object(&backend.extra, "delegation.extra")? {
         for protected in [
@@ -354,6 +322,34 @@ fn validate_responses_backend(backend: &ResponsesBackend) -> Result<(), SetupErr
     Ok(())
 }
 
+fn missing_tool<'a>(names: &'a [ToolName], tools: &[ToolDefinition]) -> Option<&'a str> {
+    names
+        .iter()
+        .find(|name| !tools.iter().any(|tool| tool.name == **name))
+        .map(ToolName::as_str)
+}
+
+fn encode_backend_choice(choice: &ToolChoice) -> Result<Value, SetupError> {
+    tool_choice(choice.clone())
+        .map_err(|err| SetupError::new("delegation.tool_choice", "invalid", err.to_string()))
+}
+
+fn validate_summary(summary: &str, field: &'static str) -> Result<(), SetupError> {
+    match summary {
+        "auto" | "concise" | "detailed" => Ok(()),
+        _ => Err(SetupError::new(
+            field,
+            summary,
+            "reasoning summary must be `auto`, `concise`, or `detailed`",
+        )),
+    }
+}
+
+fn backend_effort(reasoning: &Reasoning) -> Result<&'static str, SetupError> {
+    encode_reasoning_effort(reasoning)
+        .map_err(|msg| SetupError::new("delegation.reasoning", "budget", msg))
+}
+
 fn encode_reasoning_effort(reasoning: &Reasoning) -> Result<&'static str, &'static str> {
     match reasoning {
         Reasoning::Off => Ok("none"),
@@ -365,7 +361,7 @@ fn encode_reasoning_effort(reasoning: &Reasoning) -> Result<&'static str, &'stat
 }
 
 fn encode_backend_tools(
-    tools: &[crate::completion::ToolDefinition],
+    tools: &[ToolDefinition],
     field: &'static str,
 ) -> Result<Vec<Value>, SetupError> {
     tools
@@ -384,7 +380,7 @@ fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupEr
     if let Some(instructions) = &backend.instructions {
         obj.insert(
             "instructions".to_owned(),
-            Value::String(instructions.clone()),
+            Value::from(instructions.as_str()),
         );
     }
     if !backend.tools.is_empty() {
@@ -394,9 +390,7 @@ fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupEr
         );
     }
     if let Some(choice) = &backend.tool_choice {
-        let encoded = tool_choice(choice.clone())
-            .map_err(|err| SetupError::new("delegation.tool_choice", "invalid", err.to_string()))?;
-        obj.insert("tool_choice".to_owned(), encoded);
+        obj.insert("tool_choice".to_owned(), encode_backend_choice(choice)?);
     }
     if let Some(parallel) = backend.parallel_tool_calls {
         obj.insert("parallel_tool_calls".to_owned(), Value::Bool(parallel));
@@ -405,17 +399,12 @@ fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupEr
         obj.insert("max_output_tokens".to_owned(), json!(max_tokens.get()));
     }
     if let Some(tier) = backend.service_tier {
-        obj.insert(
-            "service_tier".to_owned(),
-            Value::String(tier.as_str().to_owned()),
-        );
+        obj.insert("service_tier".to_owned(), Value::from(tier.as_str()));
     }
     if backend.reasoning.is_some() || backend.reasoning_summary.is_some() {
         let mut reasoning = Map::new();
         if let Some(r) = &backend.reasoning {
-            let effort = encode_reasoning_effort(r)
-                .map_err(|msg| SetupError::new("delegation.reasoning", "budget", msg))?;
-            reasoning.insert("effort".to_owned(), Value::String(effort.to_owned()));
+            reasoning.insert("effort".to_owned(), Value::from(backend_effort(r)?));
         }
         if let Some(summary) = &backend.reasoning_summary {
             reasoning.insert("summary".to_owned(), Value::String(summary.clone()));
@@ -429,7 +418,7 @@ fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupEr
 }
 
 fn encode_delegation(setup: &LiveSetup, config: &GptConfig) -> Result<Option<Value>, SetupError> {
-    match &config.delegation {
+    match config.delegation.as_ref() {
         Delegation::Auto => Ok((!setup.tools.is_empty()).then(|| json!({"type": "client"}))),
         Delegation::None => Ok(None),
         Delegation::Client => Ok(Some(json!({"type": "client"}))),
@@ -461,38 +450,34 @@ pub(super) fn startup_session<W: LiveWire>(
     config: &GptConfig,
     input_format: AudioFormat,
 ) -> Result<Value, SetupError> {
-    // A track's codec is its offer's: the format is named only where audio is in the events.
-    let format = json!({"format": encode_audio_format(input_format)});
-    let audio = (W::AUDIO == AudioRoute::Events).then_some(format);
-    let voice = setup
-        .voice
-        .as_ref()
-        .map(|voice| json!({"output": {"voice": voice_json(voice)}}));
-    let audio = merged(merged(json!({}), audio), voice);
-    let audio = Some(json!({"audio": audio})).filter(|audio| audio != &json!({"audio": {}}));
-
-    let session = json!({
-        "model": setup.model,
-        "instructions": setup.instructions,
-        "store": config.store.unwrap_or(false),
-    });
-    let delegation =
-        encode_delegation(setup, config)?.map(|delegation| json!({"delegation": delegation}));
-    let client = config.client.as_ref().map(|perms| {
-        json!({
-            "client": {
-                "data_channel": {
-                    "allowed_client_events": permissions_json(&perms.send),
-                    "allowed_server_events": permissions_json(&perms.receive),
-                }
-            }
-        })
-    });
-    let built = merged(
-        merged(merged(merged(session, audio), delegation), client),
-        setup.extra.clone(),
+    let mut session = Map::new();
+    session.insert("model".to_owned(), Value::String(setup.model.clone()));
+    session.insert(
+        "instructions".to_owned(),
+        Value::String(setup.instructions.clone()),
     );
-    Ok(built)
+    session.insert(
+        "store".to_owned(),
+        Value::Bool(config.store.unwrap_or(false)),
+    );
+    // A track's codec is its offer's: the format is named only where audio is in the events.
+    let format = (W::AUDIO == AudioRoute::Events).then_some(input_format);
+    if let Some(audio) = session_audio(setup.voice.as_ref(), format) {
+        session.insert("audio".to_owned(), audio);
+    }
+    if let Some(delegation) = encode_delegation(setup, config)? {
+        session.insert("delegation".to_owned(), delegation);
+    }
+    if let Some(perms) = &config.client {
+        let client = json!({
+            "data_channel": {
+                "allowed_client_events": permissions_json(&perms.send),
+                "allowed_server_events": permissions_json(&perms.receive),
+            }
+        });
+        session.insert("client".to_owned(), client);
+    }
+    Ok(merged(Value::Object(session), setup.extra.clone()))
 }
 
 /// Build the startup `session` payload with frontend `history` placed in
@@ -553,7 +538,7 @@ pub(super) fn start_with_history<W: LiveWire>(
     Ok((session, backend))
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub(super) struct GptLiveFrame<'a> {
     #[serde(rename = "type", default, borrow)]
     pub(super) kind: OptStr<'a>,
@@ -592,7 +577,9 @@ pub(super) struct GptLiveFrame<'a> {
     #[serde(default, borrow)]
     pub(super) delegation: OptObj<GptLiveDelegation<'a>>,
     #[serde(default, borrow)]
-    pub(super) item: OptObj<GptLiveItem<'a>>,
+    pub(super) item: OptObj<GptLiveId<'a>>,
+    #[serde(default, borrow)]
+    pub(super) response: OptObj<GptLiveId<'a>>,
     #[serde(default, borrow)]
     pub(super) event: Option<&'a RawValue>,
     #[serde(default, borrow)]
@@ -603,7 +590,7 @@ pub(super) struct GptLiveFrame<'a> {
     pub(super) error: Option<&'a RawValue>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub(super) struct GptLiveSession<'a> {
     #[serde(default, borrow)]
     pub(super) id: OptStr<'a>,
@@ -622,41 +609,37 @@ pub(super) struct GptLiveDelegation<'a> {
 }
 
 #[derive(Deserialize)]
-pub(super) struct GptLiveItem<'a> {
+pub(super) struct GptLiveId<'a> {
     #[serde(default, borrow)]
     pub(super) id: OptStr<'a>,
 }
 
 #[derive(Serialize)]
-pub(super) struct TextItemCreate<'a> {
-    #[serde(rename = "type")]
-    pub(super) kind: &'static str,
+#[serde(tag = "type", rename = "response.item.create")]
+pub(super) struct ItemCreate<'a> {
     pub(super) client_event_id: &'a str,
-    pub(super) item: TextItem<'a>,
+    pub(super) item: ResponseItem<'a>,
 }
 
 #[derive(Serialize)]
-pub(super) struct TextItem<'a> {
-    #[serde(rename = "type")]
-    pub(super) kind: &'static str,
-    pub(super) role: &'static str,
-    pub(super) content: [TextPart<'a>; 1],
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum ResponseItem<'a> {
+    Message {
+        role: &'static str,
+        content: [TextPart<'a>; 1],
+    },
+    FunctionCallOutput {
+        call_id: &'a str,
+        output: &'a str,
+    },
+    #[serde(untagged)]
+    Backend(&'a Value),
 }
 
 #[derive(Serialize)]
+#[serde(tag = "type", rename = "input_text")]
 pub(super) struct TextPart<'a> {
-    #[serde(rename = "type")]
-    pub(super) kind: &'static str,
     pub(super) text: &'a str,
-}
-
-#[derive(Serialize)]
-pub(super) struct CommentaryAppend<'a> {
-    #[serde(rename = "type")]
-    pub(super) kind: &'static str,
-    pub(super) client_event_id: &'a str,
-    pub(super) delegation_id: Option<&'a str>,
-    pub(super) content: &'a str,
 }
 
 #[derive(Serialize)]
@@ -665,7 +648,8 @@ pub(super) struct ContextAppend<'a> {
     pub(super) kind: &'static str,
     pub(super) client_event_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) delegation_id: Option<&'a str>,
+    // An unaddressed commentary sends null. Other channels omit the field.
+    pub(super) delegation_id: Option<Option<&'a str>>,
     pub(super) content: &'a str,
 }
 
@@ -677,60 +661,33 @@ pub(super) struct DecisionItemDelete<'a> {
     pub(super) item_id: &'a str,
 }
 
-#[derive(Serialize)]
-pub(super) struct FunctionCallOutputCreate<'a> {
-    #[serde(rename = "type")]
-    pub(super) kind: &'static str,
-    pub(super) client_event_id: &'a str,
-    pub(super) item: FunctionCallOutputItem<'a>,
-}
-
-#[derive(Serialize)]
-pub(super) struct FunctionCallOutputItem<'a> {
-    #[serde(rename = "type")]
-    pub(super) kind: &'static str,
-    pub(super) call_id: &'a str,
-    pub(super) output: &'a str,
-}
-
-#[derive(Serialize)]
-pub(super) struct RawItemCreate<'a> {
-    #[serde(rename = "type")]
-    pub(super) kind: &'static str,
-    pub(super) client_event_id: &'a str,
-    pub(super) item: &'a Value,
-}
-
 /// Decode a `transport.*` event from a [`GptLiveFrame`].
 pub(super) fn decode_transport_event(event: &GptLiveFrame<'_>) -> Option<TransportEvent> {
-    let call_id = event
-        .call_id
-        .as_option()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let digit = event
-        .digit
-        .as_option()
-        .or_else(|| event.digits.as_option())
-        .unwrap_or_default()
-        .to_owned();
+    let call_id = || super::nonempty(event.call_id.as_option());
+    let digit = || {
+        event
+            .digit
+            .as_option()
+            .unwrap_or(event.digits.as_str())
+            .to_owned()
+    };
+    let duration_ms = event.duration_ms.0;
     match event.kind.as_str() {
-        "transport.ringing" => Some(TransportEvent::Ringing { call_id }),
-        "transport.answered" => Some(TransportEvent::Answered { call_id }),
+        "transport.ringing" => Some(TransportEvent::Ringing { call_id: call_id() }),
+        "transport.answered" => Some(TransportEvent::Answered { call_id: call_id() }),
         "transport.dtmf.received" => Some(TransportEvent::DtmfReceived {
-            digit,
-            duration_ms: event.duration_ms.0,
+            digit: digit(),
+            duration_ms,
         }),
         "transport.dtmf.send" => Some(TransportEvent::DtmfSend {
-            digit,
-            duration_ms: event.duration_ms.0,
+            digit: digit(),
+            duration_ms,
         }),
         "transport.failed" => {
             let nested = parse_provider_error(event.error);
-            let code = nested.code.or_else(|| {
-                let outer = event.code.as_option().filter(|s| !s.is_empty());
-                outer.map(str::to_owned)
-            });
+            let code = nested
+                .code
+                .or_else(|| super::nonempty(event.code.as_option()));
             let message = if nested.message.is_empty() {
                 event.message.as_str().to_owned()
             } else {
@@ -827,7 +784,7 @@ const TYPED_PATCH_DELEGATION_KEYS: &[&str] = &[
     "text",
 ];
 
-fn json_value_kind(value: &Value) -> &'static str {
+pub(super) fn json_value_kind(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
         Value::Bool(_) => "bool",
@@ -838,21 +795,28 @@ fn json_value_kind(value: &Value) -> &'static str {
     }
 }
 
+fn patch_object<'a>(
+    value: &'a Value,
+    field: &'static str,
+    why: &str,
+) -> Result<&'a Map<String, Value>, SetupError> {
+    value
+        .as_object()
+        .ok_or_else(|| SetupError::new(field, json_value_kind(value), why))
+}
+
 fn apply_patch<T>(
     obj: &mut Map<String, Value>,
     key: &str,
     patch: &Patch<T>,
     encode: impl FnOnce(&T) -> Result<Value, LiveError>,
 ) -> Result<(), LiveError> {
-    match patch {
-        Patch::Keep => {}
-        Patch::Clear => {
-            obj.insert(key.to_owned(), Value::Null);
-        }
-        Patch::Set(value) => {
-            obj.insert(key.to_owned(), encode(value)?);
-        }
-    }
+    let encoded = match patch {
+        Patch::Keep => return Ok(()),
+        Patch::Clear => Value::Null,
+        Patch::Set(value) => encode(value)?,
+    };
+    obj.insert(key.to_owned(), encoded);
     Ok(())
 }
 
@@ -864,174 +828,132 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
         validate_voice(voice)?;
     }
     if let Some(extra) = &patch.extra {
-        let Some(extra_obj) = extra.as_object() else {
-            return Err(LiveError::Invalid(SetupError::new(
-                "session_update.extra",
-                json_value_kind(extra),
-                "session update extra must be a JSON object",
-            )));
-        };
-        let typed = [
-            (patch.session_instructions.is_some(), &["instructions"][..]),
-            (patch.voice.is_some(), &["audio", "output", "voice"][..]),
+        let field = "session_update.extra";
+        let extra = patch_object(extra, field, "session update extra must be a JSON object")?;
+        let rules: &[(&[&str], bool)] = &[
+            (&["instructions"], patch.session_instructions.is_some()),
+            (&["audio", "output", "voice"], patch.voice.is_some()),
         ];
-        for (_, path) in typed.iter().filter(|(set, _)| *set) {
-            if extra_overrides(extra_obj, path) {
-                return Err(LiveError::Invalid(SetupError::new(
-                    "session_update.extra",
-                    path.join("."),
-                    "session update extra cannot set or replace a typed session patch field",
-                )));
-            }
+        if let Some(path) = overridden_field(extra, rules) {
+            let why = "session update extra cannot set or replace a typed session patch field";
+            return Err(SetupError::new(field, path, why).into());
         }
-        if let Some(extra_delegation) = extra_obj.get("delegation") {
-            let Some(del_obj) = extra_delegation.as_object() else {
-                return Err(LiveError::Invalid(SetupError::new(
-                    "session_update.extra.delegation",
-                    json_value_kind(extra_delegation),
-                    "session update extra.delegation must be a JSON object",
-                )));
-            };
-            for protected in TYPED_PATCH_DELEGATION_KEYS {
-                if del_obj.contains_key(*protected) {
-                    return Err(LiveError::Invalid(SetupError::new(
-                        "session_update.extra.delegation",
-                        *protected,
-                        "session update extra cannot override typed delegation patch fields",
-                    )));
+        if let Some(delegation) = extra.get("delegation") {
+            let field = "session_update.extra.delegation";
+            let why = "session update extra.delegation must be a JSON object";
+            let obj = patch_object(delegation, field, why)?;
+            for &key in TYPED_PATCH_DELEGATION_KEYS {
+                if obj.contains_key(key) {
+                    let why = "session update extra cannot override typed delegation patch fields";
+                    return Err(SetupError::new(field, key, why).into());
                 }
             }
         }
     }
 
-    let mut delegation = Map::new();
-    apply_patch(&mut delegation, "instructions", &patch.instructions, |s| {
+    let mut obj = Map::new();
+    apply_patch(&mut obj, "instructions", &patch.instructions, |s| {
         Ok(Value::String(s.clone()))
     })?;
-    apply_patch(&mut delegation, "tools", &patch.tools, |tools| {
+    apply_patch(&mut obj, "tools", &patch.tools, |tools| {
         for tool in tools {
             validate_tool_object_schema(tool, "tools", false)?;
         }
-        Ok(Value::Array(encode_backend_tools(
-            tools,
-            "session_update.tools",
-        )?))
+        let tools = encode_backend_tools(tools, "session_update.tools")?;
+        Ok(Value::Array(tools))
     })?;
-    apply_patch(
-        &mut delegation,
-        "tool_choice",
-        &patch.tool_choice,
-        |choice| {
-            if let ToolChoice::Specific { function_names } = choice {
-                match &patch.tools {
-                    Patch::Clear => {
-                        return Err(LiveError::Invalid(SetupError::new(
-                            "session_update.tool_choice",
-                            "specific",
-                            "specific tool_choice cannot be set when tools are cleared",
-                        )));
+    apply_patch(&mut obj, "tool_choice", &patch.tool_choice, |choice| {
+        let field = "session_update.tool_choice";
+        if let ToolChoice::Specific { function_names } = choice {
+            match &patch.tools {
+                Patch::Keep => {}
+                Patch::Clear => {
+                    let why = "specific tool_choice cannot be set when tools are cleared";
+                    return Err(SetupError::new(field, "specific", why).into());
+                }
+                Patch::Set(tools) => {
+                    if let Some(name) = missing_tool(function_names, tools) {
+                        let why =
+                            "specific tool_choice names a tool absent from session update tools";
+                        return Err(SetupError::new(field, name, why).into());
                     }
-                    Patch::Set(tools) => {
-                        for name in function_names {
-                            if !tools.iter().any(|t| t.name == *name) {
-                                return Err(LiveError::Invalid(SetupError::new(
-                                    "session_update.tool_choice",
-                                    name.as_str(),
-                                    "specific tool_choice names a tool absent from session update tools",
-                                )));
-                            }
-                        }
-                    }
-                    Patch::Keep => {}
                 }
             }
-            tool_choice(choice.clone()).map_err(|err| {
-                LiveError::Invalid(SetupError::new(
-                    "session_update.tool_choice",
-                    format!("{choice:?}"),
-                    err.to_string(),
-                ))
-            })
-        },
-    )?;
+        }
+        tool_choice(choice.clone())
+            .map_err(|err| SetupError::new(field, format!("{choice:?}"), err.to_string()).into())
+    })?;
     apply_patch(
-        &mut delegation,
+        &mut obj,
         "parallel_tool_calls",
         &patch.parallel_tool_calls,
         |&parallel| Ok(Value::Bool(parallel)),
     )?;
     apply_patch(
-        &mut delegation,
+        &mut obj,
         "max_output_tokens",
         &patch.max_output_tokens,
-        |tokens| Ok(json!(tokens.get())),
+        |n| Ok(json!(n.get())),
     )?;
-    apply_patch(
-        &mut delegation,
-        "service_tier",
-        &patch.service_tier,
-        |&tier| Ok(Value::String(tier.as_str().to_owned())),
-    )?;
+    apply_patch(&mut obj, "service_tier", &patch.service_tier, |tier| {
+        Ok(Value::from(tier.as_str()))
+    })?;
     match (&patch.reasoning, &patch.reasoning_summary) {
         (Patch::Keep, Patch::Keep) => {}
         (Patch::Clear, Patch::Clear) => {
-            delegation.insert("reasoning".to_owned(), Value::Null);
+            obj.insert("reasoning".to_owned(), Value::Null);
         }
         (reasoning_patch, summary_patch) => {
-            let mut obj = Map::new();
-            apply_patch(&mut obj, "effort", reasoning_patch, |r| {
+            let mut reasoning = Map::new();
+            apply_patch(&mut reasoning, "effort", reasoning_patch, |r| {
                 encode_reasoning_effort(r)
-                    .map(|effort| Value::String(effort.to_owned()))
+                    .map(Value::from)
                     .map_err(LiveError::Unsupported)
             })?;
-            apply_patch(&mut obj, "summary", summary_patch, |summary| {
-                if !matches!(summary.as_str(), "auto" | "concise" | "detailed") {
-                    return Err(LiveError::Invalid(SetupError::new(
-                        "session_update.reasoning_summary",
-                        summary,
-                        "reasoning summary must be `auto`, `concise`, or `detailed`",
-                    )));
-                }
+            apply_patch(&mut reasoning, "summary", summary_patch, |summary| {
+                validate_summary(summary, "session_update.reasoning_summary")?;
                 Ok(Value::String(summary.clone()))
             })?;
-            delegation.insert("reasoning".to_owned(), Value::Object(obj));
+            obj.insert("reasoning".to_owned(), Value::Object(reasoning));
         }
     }
     match patch.verbosity {
         Patch::Keep => {}
         Patch::Clear => {
-            delegation.insert("text".to_owned(), json!({"verbosity": null}));
+            obj.insert("text".to_owned(), json!({"verbosity": null}));
         }
         Patch::Set(verbosity) => {
-            delegation.insert("text".to_owned(), json!({"verbosity": verbosity.as_str()}));
+            obj.insert("text".to_owned(), json!({"verbosity": verbosity.as_str()}));
         }
     }
 
     let mut session = Map::new();
-    if !delegation.is_empty() {
-        session.insert("delegation".to_owned(), Value::Object(delegation));
+    if !obj.is_empty() {
+        session.insert("delegation".to_owned(), Value::Object(obj));
     }
     if let Some(instructions) = &patch.session_instructions {
         session.insert(
             "instructions".to_owned(),
-            Value::String(instructions.clone()),
+            Value::from(instructions.as_str()),
         );
     }
-    if let Some(voice) = &patch.voice {
-        session.insert(
-            "audio".to_owned(),
-            json!({"output": {"voice": voice_json(voice)}}),
-        );
+    if let Some(audio) = session_audio(patch.voice.as_ref(), None) {
+        session.insert("audio".to_owned(), audio);
     }
     Ok(merged(Value::Object(session), patch.extra.clone()))
+}
+
+fn raw_object(raw: &RawValue) -> Option<Map<String, Value>> {
+    match serde_json::from_str(raw.get()).ok()? {
+        Value::Object(obj) => Some(obj),
+        _ => None,
+    }
 }
 
 /// Decode a `session` raw JSON object into a [`SessionSnapshot`], preserving
 /// any unmapped fields in `extra`.
 pub(super) fn decode_session_snapshot(raw: &RawValue) -> Option<SessionSnapshot> {
-    let Value::Object(mut obj) = serde_json::from_str::<Value>(raw.get()).ok()? else {
-        return None;
-    };
+    let mut obj = raw_object(raw)?;
     let take_str = |map: &mut Map<String, Value>, key: &str| match map.get(key) {
         Some(Value::String(_)) => remove_preserving_order(map, key).and_then(|v| match v {
             Value::String(s) => Some(s),
@@ -1082,9 +1004,7 @@ pub(super) fn decode_usage_event(
     raw_context: Option<&RawValue>,
 ) -> Option<(LiveUsage, Option<ContextFill>)> {
     let usage = raw_usage.and_then(|raw| {
-        let Value::Object(obj) = serde_json::from_str::<Value>(raw.get()).ok()? else {
-            return None;
-        };
+        let obj = raw_object(raw)?;
         let flat = |key: &str| obj.get(key).and_then(Value::as_u64);
         let count = |details: Option<&Map<String, Value>>, key: &str, fallback: &str| {
             let detail = details.and_then(|d| d.get(key)).and_then(Value::as_u64);
@@ -1111,9 +1031,7 @@ pub(super) fn decode_usage_event(
     });
 
     let context = raw_context.and_then(|raw| {
-        let Value::Object(obj) = serde_json::from_str::<Value>(raw.get()).ok()? else {
-            return None;
-        };
+        let obj = raw_object(raw)?;
         let ratio = obj
             .get("usage_ratio")
             .or_else(|| obj.get("ratio"))
@@ -1128,16 +1046,24 @@ pub(super) fn decode_usage_event(
     Some((usage.unwrap_or_default(), context))
 }
 
+/// A trigger describes why a decision ran, not which evaluation finished.
+#[derive(Default)]
+pub(super) struct DecisionId {
+    pub(super) delegation: Option<String>,
+    pub(super) event: Option<String>,
+}
+
 /// Decoded outcome of a `decision.event` or `decision.completed` frame.
 pub(super) enum DecodedDecision {
     Completed {
-        delegation: Option<String>,
+        id: DecisionId,
         trigger: Option<String>,
         source: Option<DecisionSource>,
         decision: DecisionResponse,
     },
     Failed {
-        delegation: Option<String>,
+        id: DecisionId,
+        // Only local decode failures lack a provider code.
         code: Option<String>,
         message: String,
         param: Option<String>,
@@ -1145,37 +1071,88 @@ pub(super) enum DecodedDecision {
     Ignore,
 }
 
-fn non_empty_str(obj: &Map<String, Value>, key: &str) -> Option<String> {
-    obj.get(key)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+// A generic frame can reject an unused backend field such as a shadowed
+// `response`. Only a unique decision tag may defer to the decision decoder.
+pub(super) fn decision_route(frame: &str) -> Option<GptLiveFrame<'_>> {
+    #[derive(Deserialize)]
+    struct Tag<'a> {
+        #[serde(rename = "type", borrow)]
+        kind: OptStr<'a>,
+    }
+    let Tag { kind } = serde_json::from_str(frame).ok()?;
+    match kind.as_str() {
+        "decision.event" | "decision.completed" | "decision.failed" => Some(GptLiveFrame {
+            kind,
+            ..Default::default()
+        }),
+        _ => None,
+    }
 }
 
+// Keep all members until the event kind determines which keys matter. Raw
+// payloads preserve repeated distribution members for the Decisions decoder.
+type Envelope<'a> = Members<&'a RawValue>;
+
+fn repeated(obj: &Envelope<'_>, keys: &[&str]) -> bool {
+    keys.iter().any(|&key| {
+        let mut matches = obj.0.iter().filter(|(name, _)| name == key);
+        matches.nth(1).is_some()
+    })
+}
+
+fn field<'a>(obj: &Envelope<'a>, key: &str) -> Option<&'a RawValue> {
+    obj.0
+        .iter()
+        .rev()
+        .find_map(|(k, v)| (k == key).then_some(*v))
+}
+
+fn raw_string(value: &RawValue) -> Option<String> {
+    serde_json::from_str(value.get()).ok()
+}
+
+fn non_empty_str(obj: &Envelope<'_>, key: &str) -> Option<String> {
+    raw_string(field(obj, key)?).filter(|s| !s.is_empty())
+}
+
+const SOURCE_FIELDS: &[&str] = &[
+    "source",
+    "source_type",
+    "source_event",
+    "source_event_type",
+    "source_event_id",
+];
+
 fn decode_decision_source(
-    outer: &Map<String, Value>,
-    inner: Option<&Map<String, Value>>,
+    outer: &Envelope<'_>,
+    inner: Option<&Envelope<'_>>,
 ) -> Option<DecisionSource> {
-    let lookup = |key: &str| outer.get(key).or_else(|| inner.and_then(|m| m.get(key)));
-    if let Some(Value::Object(src)) = lookup("source") {
-        let kind = src.get("type").and_then(Value::as_str).unwrap_or_default();
-        let event = non_empty_str(src, "event")
-            .or_else(|| non_empty_str(src, "event_id"))
-            .unwrap_or_else(|| kind.to_owned());
-        return classify_decision_source(kind, event);
+    if repeated(outer, SOURCE_FIELDS) || inner.is_some_and(|obj| repeated(obj, SOURCE_FIELDS)) {
+        return None;
+    }
+    let lookup = |key: &str| field(outer, key).or_else(|| field(inner?, key));
+    if let Some(src) = lookup("source").and_then(|s| serde_json::from_str::<Envelope>(s.get()).ok())
+    {
+        if repeated(&src, &["type", "event", "event_id"]) {
+            return None;
+        }
+        let kind = non_empty_str(&src, "type")?;
+        let event = non_empty_str(&src, "event")
+            .or_else(|| non_empty_str(&src, "event_id"))
+            .unwrap_or_else(|| kind.clone());
+        return classify_decision_source(&kind, event);
     }
     let kind = lookup("source_event_type")
         .or_else(|| lookup("source_type"))
         .or_else(|| lookup("source"))
-        .and_then(Value::as_str)?;
+        .and_then(raw_string)?;
     let event = lookup("source_event_id")
         .or_else(|| lookup("source_event"))
         .or_else(|| lookup("event_id"))
-        .and_then(Value::as_str)
+        .and_then(raw_string)
         .filter(|s| !s.is_empty())
-        .unwrap_or(kind)
-        .to_owned();
-    classify_decision_source(kind, event)
+        .unwrap_or_else(|| kind.clone());
+    classify_decision_source(&kind, event)
 }
 
 fn classify_decision_source(kind: &str, event: String) -> Option<DecisionSource> {
@@ -1192,49 +1169,42 @@ fn classify_decision_source(kind: &str, event: String) -> Option<DecisionSource>
     }
 }
 
-fn decode_decision_failure(
-    delegation: Option<String>,
-    obj: &Map<String, Value>,
-) -> DecodedDecision {
-    let err_obj = obj.get("error").and_then(Value::as_object);
-    let code = err_obj
-        .and_then(|e| non_empty_str(e, "code"))
-        .or_else(|| non_empty_str(obj, "code"))
-        .or_else(|| Some("decision_failed".to_owned()));
-    let message = err_obj
-        .and_then(|e| non_empty_str(e, "message"))
-        .or_else(|| non_empty_str(obj, "message"))
-        .unwrap_or_else(|| "decision failed".to_owned());
-    let param = err_obj
-        .and_then(|e| non_empty_str(e, "param"))
-        .or_else(|| non_empty_str(obj, "param"));
+fn decode_decision_failure(id: DecisionId, obj: &Envelope<'_>) -> DecodedDecision {
+    let invalid = |id| DecodedDecision::decode_error(id, "ambiguous decision failure");
+    if repeated(obj, &["error"]) {
+        return invalid(id);
+    }
+    let error = field(obj, "error").and_then(|e| serde_json::from_str::<Envelope>(e.get()).ok());
+    let diagnostic = |key| {
+        for level in error.iter().chain(std::iter::once(obj)) {
+            if repeated(level, &[key]) {
+                return Err(());
+            }
+            if let Some(value) = non_empty_str(level, key) {
+                return Ok(Some(value));
+            }
+        }
+        Ok(None)
+    };
+    let [Ok(code), Ok(message), Ok(param)] = ["code", "message", "param"].map(diagnostic) else {
+        return invalid(id);
+    };
     DecodedDecision::Failed {
-        delegation,
-        code,
-        message,
+        id,
+        code: code.or_else(|| Some("decision_failed".to_owned())),
+        message: message.unwrap_or_else(|| "decision failed".to_owned()),
         param,
     }
 }
 
-fn decode_terminal_decision(
-    delegation: Option<String>,
-    trigger: Option<String>,
-    source: Option<DecisionSource>,
-    value: Value,
-) -> DecodedDecision {
-    match decode_response(value) {
-        Ok(decision) => DecodedDecision::Completed {
-            delegation,
-            trigger,
-            source,
-            decision,
-        },
-        Err(err) => DecodedDecision::Failed {
-            delegation,
-            code: Some("decode_error".to_owned()),
-            message: err.to_string(),
+impl DecodedDecision {
+    fn decode_error(id: DecisionId, error: impl ToString) -> Self {
+        Self::Failed {
+            id,
+            code: None,
+            message: error.to_string(),
             param: None,
-        },
+        }
     }
 }
 
@@ -1244,76 +1214,120 @@ fn decode_terminal_decision(
 /// Total: a malformed terminal decision payload yields [`DecodedDecision::Failed`]
 /// instead of returning an error that would terminate the live session, and
 /// explicit non-terminal sub-events (such as `decision.created`) are ignored.
-pub(super) fn decode_decision_frame(kind: &str, frame: &str) -> DecodedDecision {
-    let Ok(Value::Object(mut outer)) = serde_json::from_str::<Value>(frame) else {
-        return DecodedDecision::Failed {
-            delegation: None,
-            code: Some("decode_error".to_owned()),
-            message: "invalid decision frame JSON".to_owned(),
-            param: None,
-        };
+pub(super) fn decode_decision_frame<'a>(
+    kind: &str,
+    frame: &str,
+    limit: usize,
+    questions: impl FnOnce(&str) -> Option<&'a [Question]>,
+) -> DecodedDecision {
+    let invalid = || DecodedDecision::decode_error(DecisionId::default(), "invalid decision event");
+    let Ok(outer) = serde_json::from_str::<Envelope>(frame) else {
+        return invalid();
     };
-
-    let inner_ref = outer.get("event").and_then(Value::as_object);
-
-    let delegation = non_empty_str(&outer, "delegation_id")
-        .or_else(|| inner_ref.and_then(|m| non_empty_str(m, "delegation_id")));
-    let trigger = non_empty_str(&outer, "trigger_id")
-        .or_else(|| non_empty_str(&outer, "trigger"))
-        .or_else(|| inner_ref.and_then(|m| non_empty_str(m, "trigger_id")))
-        .or_else(|| inner_ref.and_then(|m| non_empty_str(m, "trigger")));
-    let source = decode_decision_source(&outer, inner_ref);
-
-    if kind == "decision.failed" {
-        return decode_decision_failure(delegation, &outer);
+    if repeated(&outer, &["event", "type", "delegation_id", "event_id"]) {
+        return invalid();
     }
-
-    let (mut body, completed) = if inner_ref.is_some()
-        && let Some(Value::Object(inner)) = remove_preserving_order(&mut outer, "event")
+    let event = field(&outer, "event")
+        .map(RawValue::get)
+        .filter(|s| s.starts_with('{'));
+    let Ok(inner) = event.map(serde_json::from_str::<Envelope>).transpose() else {
+        return invalid();
+    };
+    let inner = inner.as_ref();
+    let delegation = non_empty_str(&outer, "delegation_id");
+    // An explicit outer refusal can stand alone without an inner replay key.
+    let ambiguous_event = inner.is_some_and(|obj| repeated(obj, &["event_id"]));
+    if inner.is_some_and(|obj| repeated(obj, &["delegation_id"]))
+        || (ambiguous_event && (kind != "decision.failed" || delegation.is_none()))
     {
-        let Some(kind) = inner.get("type").map_or(Some(""), Value::as_str) else {
-            return DecodedDecision::Ignore;
-        };
-        match kind {
-            "decision.failed" | "error" => return decode_decision_failure(delegation, &inner),
-            "decision.completed" => (inner, true),
-            "" => (inner, false),
-            // Explicitly typed non-terminal sub-events (e.g. `decision.created`,
-            // `decision.in_progress`) are ignored even if they carry placeholder fields.
+        return invalid();
+    }
+    let nested = |key| non_empty_str(inner?, key);
+    let name = nested("delegation_id");
+    if delegation.is_some() && name.is_some() && delegation != name {
+        return DecodedDecision::Ignore;
+    }
+    let id = DecisionId {
+        delegation: delegation.or(name),
+        event: if ambiguous_event {
+            non_empty_str(&outer, "event_id")
+        } else {
+            nested("event_id").or_else(|| non_empty_str(&outer, "event_id"))
+        },
+    };
+    if kind == "decision.failed" {
+        return decode_decision_failure(id, &outer);
+    }
+    let (body, raw, completed) = if let Some((event, inner)) = event.zip(inner) {
+        if repeated(inner, &["type"]) {
+            return invalid();
+        }
+        let kind = field(inner, "type").map_or(Some(String::new()), raw_string);
+        match kind.as_deref() {
+            Some("decision.failed" | "error") => return decode_decision_failure(id, inner),
+            Some("decision.completed") => (inner, event, true),
+            Some("") => (inner, event, false),
+            // Explicitly typed non-terminal sub-events are ignored even with placeholder fields.
             _ => return DecodedDecision::Ignore,
         }
     } else {
-        (outer, kind == "decision.completed")
+        (&outer, frame, kind == "decision.completed")
     };
-    let value = match remove_preserving_order(&mut body, "decision")
-        .or_else(|| remove_preserving_order(&mut body, "response"))
-        .filter(Value::is_object)
-    {
-        Some(nested) => nested,
-        None if body.contains_key("answers") || completed => {
-            strip_decision_envelope(&mut body);
-            Value::Object(body)
+    let wrapper = if field(body, "decision").is_some() {
+        "decision"
+    } else {
+        "response"
+    };
+    if repeated(body, &[wrapper]) {
+        return DecodedDecision::decode_error(id, "ambiguous decision payload");
+    }
+    let payload = field(body, wrapper)
+        .map(RawValue::get)
+        .filter(|s| s.starts_with('{'));
+    if payload.is_none() && field(body, "answers").is_none() && !completed {
+        return DecodedDecision::Ignore;
+    }
+    let selected = payload.unwrap_or(raw).as_bytes();
+    match decode_response(selected).and_then(|reply| {
+        reply.checked(
+            id.delegation.as_deref().and_then(questions),
+            DecisionSources::live(selected, limit),
+        )
+    }) {
+        Ok(mut decision) => {
+            if payload.is_none() {
+                strip_decision_envelope(&mut decision.extra);
+            }
+            DecodedDecision::Completed {
+                id,
+                trigger: non_empty_str(&outer, "trigger_id")
+                    .or_else(|| non_empty_str(&outer, "trigger"))
+                    .or_else(|| nested("trigger_id"))
+                    .or_else(|| nested("trigger")),
+                source: decode_decision_source(&outer, inner),
+                decision,
+            }
         }
-        None => return DecodedDecision::Ignore,
-    };
-    decode_terminal_decision(delegation, trigger, source, value)
+        Err(err) => DecodedDecision::decode_error(id, err),
+    }
 }
 
-fn strip_decision_envelope(obj: &mut Map<String, Value>) {
+fn strip_decision_envelope(obj: &mut BTreeMap<String, Value>) {
     for key in [
+        "decision",
+        "response",
         "type",
+        "event",
         "event_id",
         "client_event_id",
         "delegation_id",
         "trigger_id",
         "trigger",
-        "source",
-        "source_type",
-        "source_event",
-        "source_event_type",
-        "source_event_id",
-    ] {
-        remove_preserving_order(obj, key);
+    ]
+    .into_iter()
+    .chain(SOURCE_FIELDS.iter().copied())
+    {
+        obj.remove(key);
     }
 }
 

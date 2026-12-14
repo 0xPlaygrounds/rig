@@ -520,7 +520,9 @@ pub enum LiveControl<C = Infallible> {
     /// when the provider can take it: at once, or once the reply that made
     /// the call has ended.
     ToolResult {
-        /// The call, as [`LiveEvent::ToolCall`] named it.
+        /// The reply from the original [`LiveEvent::ToolCall`], even after it ends.
+        reply: u64,
+        /// The call id from that same event.
         call: String,
         /// The result.
         output: String,
@@ -638,13 +640,17 @@ pub enum LiveEvent<E = Infallible> {
         /// Its arguments as JSON text, empty where the provider gives none.
         arguments: String,
     },
-    /// A pending tool call failed because the session ended in error before
-    /// the call settled.
-    ToolCallFailed {
-        /// The unsettled tool call id.
+    /// The machine finished tracking an announced call. Match both ids to
+    /// [`Self::ToolCall`]. A reply can end before its calls do. Built-in
+    /// machines emit this once per call on settlement or shutdown. Drain events
+    /// on the final turn, including on error. Dropping a session emits nothing.
+    ToolCallEnded {
+        /// The reply that announced the call.
+        reply: u64,
+        /// The provider's call id.
         call: String,
-        /// Why it failed.
-        error: LiveError,
+        /// Whether the result entered the local send queue or the call closed.
+        end: CallEnd,
     },
     /// A reply ended.
     ReplyEnded {
@@ -772,7 +778,9 @@ impl<E> LiveEvent<E> {
                 name,
                 arguments,
             },
-            Self::ToolCallFailed { call, error } => LiveEvent::ToolCallFailed { call, error },
+            Self::ToolCallEnded { reply, call, end } => {
+                LiveEvent::ToolCallEnded { reply, call, end }
+            }
             Self::ReplyEnded { reply, status, why } => LiveEvent::ReplyEnded { reply, status, why },
             Self::InputBacklog { queued } => LiveEvent::InputBacklog { queued },
             Self::PersonSaid { text, why } => LiveEvent::PersonSaid { text, why },
@@ -819,9 +827,7 @@ pub enum LiveError {
         /// The close reason.
         reason: String,
     },
-    /// A tool result for a call that is not waiting for one: it was never
-    /// announced, was answered or taken back, its reply was cut before it
-    /// ended, or its reply ended in a way that retires its calls on that machine.
+    /// No call with this id is waiting for a result on the specified reply.
     #[error("no tool call `{0}` is waiting for a result")]
     UnknownCall(String),
     /// A cut of a reply that never began or is no longer kept.
@@ -855,6 +861,13 @@ pub enum LiveError {
 }
 
 impl LiveError {
+    pub(crate) fn abnormal(reason: &str) -> Self {
+        Self::Closed {
+            code: 1006,
+            reason: reason.to_owned(),
+        }
+    }
+
     /// The error a link's close is to work it leaves unsettled: the close's
     /// code and reason, or `1006` and `"connection closed"` where the link
     /// ended with no close frame.
@@ -865,35 +878,27 @@ impl LiveError {
                 code: *code,
                 reason: reason.clone(),
             },
-            None => Self::Closed {
-                code: 1006,
-                reason: "connection closed".to_owned(),
-            },
+            None => Self::abnormal("connection closed"),
         }
     }
 }
 
-/// Provider-specific control and event extension types for a [`LiveMachine`].
-///
-/// Providers without native controls or native events use [`Infallible`].
-pub trait LiveExtension {
-    /// Provider-specific control commands carried inside [`LiveControl::Native`].
-    type NativeControl;
-    /// Provider-specific events carried inside [`LiveEvent::Native`].
-    type NativeEvent;
-}
-
-/// Common contract of every live voice machine across all wire topologies
-/// ([`LiveSocket`], [`LiveChannel`], [`LiveSideband`]).
+/// A live voice machine on a [`LiveSocket`], [`LiveChannel`] or [`LiveSideband`].
+/// Use [`Infallible`] for either native payload the provider does not support.
 pub trait LiveMachine:
-    LiveExtension
-    + Machine<
-        Command = LiveInput<<Self as LiveExtension>::NativeControl>,
-        Event = LiveEvent<<Self as LiveExtension>::NativeEvent>,
+    Machine<
+        Command = LiveInput<<Self as LiveMachine>::NativeControl>,
+        Event = LiveEvent<<Self as LiveMachine>::NativeEvent>,
         Link: LiveWire,
     >
 {
-    /// Allocate the next monotonic [`CommandId`] for a control command.
+    /// Provider-specific commands carried by [`LiveControl::Native`].
+    type NativeControl;
+    /// Provider-specific events carried by [`LiveEvent::Native`].
+    type NativeEvent;
+
+    /// Allocate the next [`CommandId`] for a control command. Built-in
+    /// allocators increase monotonically and saturate at `u64::MAX`.
     fn next_command_id(&self) -> CommandId;
 
     /// Wire `client_event_id` prefix used by this machine to prevent collisions
@@ -955,8 +960,11 @@ impl<M: LiveMachine> LinkSession<M> {
         Ok(Self::open(machine, edge, dial))
     }
 
-    /// Step the live machine with a control command, assigning a fresh
-    /// [`CommandId`] and returning it when the session remains open.
+    /// Step the live machine with a control command and return its [`CommandId`]
+    /// if the session remains open. Built-in machines refuse further receipted
+    /// commands once a receipted command with id `u64::MAX` has been queued.
+    /// The ID correlates events, not acceptance: even a local refusal can
+    /// return `Continue(id)` with a queued [`LiveEvent::Refused`].
     pub fn control(
         &mut self,
         now: Duration,
@@ -969,9 +977,8 @@ impl<M: LiveMachine> LinkSession<M> {
         }
     }
 
-    /// Step the live machine with a provider-specific native control command,
-    /// assigning a fresh [`CommandId`] and returning it when the session
-    /// remains open.
+    /// Send a provider-specific command with the same id allocation and
+    /// refusal semantics as [`Self::control`].
     pub fn native(
         &mut self,
         now: Duration,
@@ -1027,7 +1034,7 @@ pub use control::{
     LiveOptions, LiveUsage, MAX_PENDING_RECEIPTS, RawFrame, Receipt, split_at_lines,
 };
 pub use observer::{LinkObservation, LinkObserver, ObserverOptions, StartupOutcome, StartupPhase};
-pub use replies::{ReplyBoundary, ReplyEndReason};
+pub use replies::{CallClosed, CallEnd, ReplyBoundary, ReplyEndReason};
 pub use setup::{CutSupport, HistoryItem, LiveCapabilities, LiveLimits, SetupError, VoiceId};
 pub use track::{DEFAULT_INPUT_TRACK_CAPACITY_BYTES, InputTrack, MIC_STALE, Pacing, TrackAt};
 pub use transcript::TranscriptFilter;

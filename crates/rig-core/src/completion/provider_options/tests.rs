@@ -40,6 +40,9 @@ impl Supports<FakeResponses> for Fake {
 impl Supports<FakeShared> for Other {
     const SECTION: &'static str = SHARED;
 }
+impl Supports<FakeChat> for Other {
+    const SECTION: &'static str = "other.chat";
+}
 impl OptionSchema for FakeShared {
     type Provider = Fake;
 }
@@ -56,6 +59,7 @@ const STORE: Opt<FakeShared, bool> = Opt::new(FakeShared(()), &["store"]);
 const TAGS: Opt<FakeShared, Vec<String>> = Opt::new(FakeShared(()), &["tags"]);
 const LABELS: MapOpt<FakeShared, String, String> = MapOpt::new(FakeShared(()), &["labels"]);
 const BROKEN: Opt<FakeShared, Broken> = Opt::new(FakeShared(()), &["broken"]);
+const CHAT_STORE: Opt<FakeChat, bool> = Opt::new(FakeChat(()), &["store"]);
 const CHAT_TOP_K: Opt<FakeChat, u32> = Opt::new(FakeChat(()), &["top_k"]);
 const LOGIT_BIAS: MapOpt<FakeChat, u32, i32> = MapOpt::new(FakeChat(()), &["logit_bias"]);
 const TRUNCATION: Opt<FakeResponses, String> = Opt::new(FakeResponses(()), &["truncation"]);
@@ -204,6 +208,40 @@ fn an_entry_is_keyed_by_the_provider_and_holds_its_sections() {
 }
 
 #[test]
+fn keys_need_no_copy_or_debug_bounds_on_their_parameters() {
+    struct Marker;
+    fn key<T: Copy + fmt::Debug>() {}
+
+    key::<Opt<Marker, Marker>>();
+    key::<MapOpt<Marker, Marker, Marker>>();
+    key::<Extra<Marker, Marker>>();
+    key::<OptionKey<On<Marker>, Marker>>();
+    key::<MapOptionKey<On<Marker>, Marker, Marker>>();
+    key::<ExtraKey<On<Marker>, Marker>>();
+}
+
+#[test]
+fn binding_preserves_the_codec_and_selects_the_providers_section() {
+    #[derive(Clone, Copy)]
+    struct Explicit(());
+    impl Supports<Explicit> for Other {
+        const SECTION: &'static str = "other.chat";
+    }
+    const DOUBLE: Opt<Explicit, u32> =
+        Opt::with_codec(Explicit(()), &["count"], |value| Ok(json!(value * 2)));
+    let keys = [TOP_K.on::<Other>(), DOUBLE.on()];
+    let set = keys
+        .into_iter()
+        .fold(ProviderOptions::new(), |set, key| set.set(key, 3));
+    assert_eq!(
+        set.get::<Other>(),
+        Some(sections(
+            json!({"*": {"top_k": 3}, "other.chat": {"count": 6}})
+        ))
+    );
+}
+
+#[test]
 fn a_bound_key_writes_the_other_providers_entry() {
     let set = ProviderOptions::new().set(TOP_K.on::<Other>(), 5);
     assert!(!set.contains::<Fake>());
@@ -213,6 +251,22 @@ fn a_bound_key_writes_the_other_providers_entry() {
     );
     // Bound to its own provider, a key writes what the unbound key writes.
     assert_eq!(ProviderOptions::new().set(TOP_K.on::<Fake>(), 5), top_k(5));
+}
+
+#[test]
+fn bound_map_and_list_keys_write_the_other_providers_sections() {
+    let set = ProviderOptions::new()
+        .insert(LOGIT_BIAS.on::<Other>(), 42, -1)
+        .push(TAGS.on::<Other>(), "a")
+        .push(TAGS.on::<Other>(), "b");
+    assert!(!set.contains::<Fake>());
+    assert_eq!(
+        set.get::<Other>(),
+        Some(sections(json!({
+            "other.chat": {"logit_bias": {"42": -1}},
+            "*": {"tags": ["a", "b"]}
+        })))
+    );
 }
 
 #[test]
@@ -257,6 +311,16 @@ fn the_layer_sits_between_the_mapped_options_and_additional_params() {
         body.get("sampling"),
         Some(&json!({"temperature": 0.5, "top_p": 0.7, "top_k": 9, "min_p": 0.1}))
     );
+}
+
+#[test]
+fn a_scalar_provider_field_erases_lower_objects_before_raw_merges() {
+    let mut request = request(ProviderOptions::new().set(SAMPLING, json!(false))).top_p(0.5);
+    request.additional_params = Some(json!({"sampling": {"top_k": 9}}));
+    let expected = json!({"top_k": 9});
+    let sent = body(&RESPONSES, &request, RawAt::Top);
+    assert_eq!(sent.get("sampling"), Some(&expected));
+    assert_eq!(param(&RESPONSES, &request, "sampling"), Some(expected));
 }
 
 #[test]
@@ -346,20 +410,42 @@ fn a_refused_route_field_names_its_route_section() {
 }
 
 #[test]
-fn under_ignore_a_refused_field_is_warned_once_and_not_sent() {
-    let mut request = request(top_k(4).set(STORE, true)).on_unsupported(OnUnsupported::Ignore);
-    let capture = crate::test_utils::TraceCapture::default();
-    let body = tracing::subscriber::with_default(capture.subscriber(), || {
-        check(&CHAT, &mut request).unwrap_or_else(|error| panic!("{error}"));
-        body(&CHAT, &request, RawAt::Top)
+fn a_dry_run_reports_the_winning_section_only_once() {
+    let mut request = request(top_k(4).set(STORE, true).set(CHAT_STORE, false));
+    let (result, refused) = crate::completion::options::collect_refusals(|| {
+        check(&CHAT, &mut request)?;
+        request_params(&CHAT, &request, base, RawAt::Top, &[])
     });
-    assert_eq!(body.get("store"), None);
-    assert_eq!(body.get("top_k"), Some(&json!(4)));
-    let warnings = capture.warnings();
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(warnings[0].contains("option=fake.*.store"), "{warnings:?}");
-    // `check` took it out of the request, so the encode reports nothing.
+    let sent = result.unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(sent.get("store"), None);
     assert_eq!(request.provider_options, top_k(4));
+    assert_eq!(refused.len(), 1);
+    assert_eq!(
+        refused.first().map(|refusal| refusal.option.as_ref()),
+        Some("fake.fake.chat.store")
+    );
+}
+
+#[test]
+fn under_ignore_a_refused_field_is_warned_once_and_not_sent() {
+    let shared = top_k(4).set(STORE, true);
+    for (options, name) in [
+        (shared.clone(), "option=fake.*.store"),
+        (shared.set(CHAT_STORE, false), "option=fake.fake.chat.store"),
+    ] {
+        let mut request = request(options).on_unsupported(OnUnsupported::Ignore);
+        let capture = crate::test_utils::TraceCapture::default();
+        let sent = tracing::subscriber::with_default(capture.subscriber(), || {
+            check(&CHAT, &mut request).unwrap_or_else(|error| panic!("{error}"));
+            body(&CHAT, &request, RawAt::Top)
+        });
+        assert_eq!(sent.get("store"), None);
+        assert_eq!(sent.get("top_k"), Some(&json!(4)));
+        let warnings = capture.warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains(name)), "{warnings:?}");
+        assert_eq!(request.provider_options, top_k(4));
+    }
 
     // `request_params` alone skips it too.
     let unchecked = self::request(ProviderOptions::new().set(STORE, true))
@@ -640,10 +726,9 @@ const COST: Extra<FakeShared, f64> = Extra::new(FakeShared(()), &["usage", "cost
 const FIRST_TAG: Extra<FakeShared, String> = Extra::new(FakeShared(()), &["tags", "0"]);
 const ALL_TAGS: Extra<FakeShared, Vec<String>> = Extra::new(FakeShared(()), &["tags"]);
 const CHAT_ONLY: Extra<FakeChat, String> = Extra::new(FakeChat(()), &["other"]);
-const TAG_COUNT: Extra<FakeShared, usize> =
-    Extra::with_decoder(FakeShared(()), &["tags"], |tags| {
-        Ok(tags.as_array().map(Vec::len))
-    });
+const TAG_COUNT: Extra<FakeShared, usize> = Extra::with_codec(FakeShared(()), &["tags"], |tags| {
+    Ok(tags.as_array().map(Vec::len))
+});
 
 /// A reply key reads its one field of its own provider's reply on its own
 /// routes: `None` for another provider, another route, or an absent,
@@ -688,6 +773,20 @@ fn a_reply_key_reads_its_field_of_its_providers_reply_on_its_routes() {
             .extra(COST)
             .is_err()
     );
+}
+
+#[test]
+fn a_bound_reply_key_uses_the_other_providers_route() {
+    let key = CHAT_ONLY.on::<Other>();
+    let raw = json!({"other": "value"});
+    let chat = CompletionResponse::new(
+        Vec::new(),
+        Usage::new(),
+        Origin::new("other.chat", "other", "fake-1"),
+        raw.clone(),
+    );
+    assert_eq!(chat.extra(key).ok().flatten().as_deref(), Some("value"));
+    assert!(matches!(reply("other", raw).extra(key), Ok(None)));
 }
 
 const ODD_KEY: Extra<FakeShared, String> = Extra::new(FakeShared(()), &["a~b", "c/d"]);
@@ -912,6 +1011,10 @@ fn escaped_and_empty_names_round_trip() {
     }});
     assert_eq!(serde_json::to_value(&typed).ok(), Some(pointers.clone()));
     assert_eq!(from_json(pointers), Ok(typed.clone()));
+    assert!(typed.has_field("fake", "fake.chat", ""));
+    assert!(typed.has_field("fake", "fake.chat", "a~1b"));
+    assert!(!typed.has_field("fake", "fake.chat", "a/b"));
+    assert!(typed.has_field("fake", SHARED, "a/b"));
     assert_eq!(through_serde(&typed), typed);
     assert_eq!(
         typed.get::<Fake>(),
@@ -964,7 +1067,7 @@ fn expanded_depth_is_bounded_on_write_and_read() {
 #[test]
 fn a_list_encoder_that_writes_no_list_fails_push() {
     const NOT_A_LIST: Opt<FakeShared, Vec<u32>> =
-        Opt::with_encoder(FakeShared(()), &["not_a_list"], not_a_list::<Vec<u32>>);
+        Opt::with_codec(FakeShared(()), &["not_a_list"], not_a_list::<Vec<u32>>);
     let options = ProviderOptions::new().push(TAGS, "a").push(NOT_A_LIST, 1);
     assert_eq!(options.get::<Fake>(), None);
     assert_eq!(

@@ -16,12 +16,14 @@ use rig_core::driver::{HttpCredentialSource, Signed};
 use rig_core::error::ProviderError;
 use rig_core::http_client::HeaderMap;
 use rig_core::link::socket::Sockets;
-use rig_core::live::{AudioFormat, HistoryItem, LiveControl, LiveEvent, LiveMedia, LiveSetup};
+use rig_core::live::{
+    AudioFormat, CallClosed, CallEnd, HistoryItem, LiveControl, LiveEvent, LiveMedia, LiveSetup,
+};
 use rig_core::providers::gemini::GeminiConfig;
 use rig_core::providers::gemini::live::{ContextWindowCompression, GeminiLive, GeminiLiveEvent};
 use rig_core::session::{Clock as SessionClock, LinkSession};
+use rig_http::tungstenite::TungsteniteClient;
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
-use rig_tungstenite::TungsteniteClient;
 use serde_json::{Value, json};
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context as LayerContext, SubscriberExt};
@@ -798,6 +800,7 @@ fn gemini_batch_rejects_malformed_preflights_overflow_and_drains_unsettled_on_tr
         Input::Command(LiveInput::Control(
             cmd,
             LiveControl::ToolResult {
+                reply: 1,
                 call: "c_answer".into(),
                 output: "{}".into(),
             },
@@ -812,11 +815,29 @@ fn gemini_batch_rejects_malformed_preflights_overflow_and_drains_unsettled_on_tr
         ),
         &mut tx,
     )?;
-    while tx.take().is_some() {}
+    let settled: Vec<_> = std::iter::from_fn(|| tx.take())
+        .filter_map(|ev| match ev {
+            LiveEvent::ToolCallEnded { reply, call, end } => Some((reply, call, end)),
+            _ => None,
+        })
+        .collect();
+    ensure!(
+        matches!(settled.as_slice(), [(1, a, CallEnd::Queued), (1, b, CallEnd::Closed { why: CallClosed::Withdrawn, unsent: false })] if a == "c_answer" && b == "c_cancel"),
+        "{settled:?}"
+    );
     let _ = m.step(Duration::ZERO, Input::Closed(None), &mut tx)?;
     let mut failed = Vec::new();
     while let Some(ev) = tx.take() {
-        if let LiveEvent::ToolCallFailed { call, .. } = ev {
+        if let LiveEvent::ToolCallEnded {
+            call,
+            end:
+                CallEnd::Closed {
+                    why: CallClosed::Session(_),
+                    ..
+                },
+            ..
+        } = ev
+        {
             failed.push(call);
         }
     }

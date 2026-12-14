@@ -9,13 +9,14 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use rig_core::link::socket::Sockets;
 use rig_core::live::{
-    ErrorClass, ErrorMatch, ErrorPolicy, LiveControl, LiveError, LiveEvent, LiveSetup,
+    CallClosed, CallEnd, ErrorClass, ErrorMatch, ErrorPolicy, LiveControl, LiveError, LiveEvent,
+    LiveSetup,
 };
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::gpt_live::{GptLive, GptLiveEvent};
 use rig_core::session::{Clock as SessionClock, LinkSession};
+use rig_http::tungstenite::TungsteniteClient;
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
-use rig_tungstenite::TungsteniteClient;
 use serde_json::json;
 
 #[derive(Clone)]
@@ -227,26 +228,26 @@ async fn default_gpt_live_policy_survives_four_classes_and_ends_on_unknown() -> 
     let failed_pos_1 = fatal_events.iter().position(|ev| {
         matches!(
             ev,
-            LiveEvent::ToolCallFailed {
+            LiveEvent::ToolCallEnded {
                 call,
-                error: LiveError::Provider {
+                end: CallEnd::Closed {why: CallClosed::Session(LiveError::Provider {
                     code: Some(c),
                     class: ErrorClass::EndsSession,
                     ..
-                },
+                }),unsent:false}, ..
             } if call == "dlg_open_1" && c == "something_new"
         )
     });
     let failed_pos_2 = fatal_events.iter().position(|ev| {
         matches!(
             ev,
-            LiveEvent::ToolCallFailed {
+            LiveEvent::ToolCallEnded {
                 call,
-                error: LiveError::Provider {
+                end: CallEnd::Closed {why: CallClosed::Session(LiveError::Provider {
                     code: Some(c),
                     class: ErrorClass::EndsSession,
                     ..
-                },
+                }),unsent:false}, ..
             } if call == "dlg_open_2" && c == "something_new"
         )
     });
@@ -431,7 +432,24 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
         &mut tx,
     )?;
     let mut failed_ids = Vec::new();
+    let mut withdrawn = Vec::new();
     while let Some(ev) = tx.take() {
+        if let LiveEvent::ToolCallEnded {
+            reply: 1,
+            call,
+            end:
+                CallEnd::Closed {
+                    why: CallClosed::Withdrawn,
+                    unsent: false,
+                },
+        } = &ev
+        {
+            ensure!(
+                failed_ids == ["dlg_10"],
+                "native failure must precede terminal"
+            );
+            withdrawn.push(call.clone());
+        }
         if let LiveEvent::Native(GptLiveEvent::DecisionFailed {
             delegation: Some(id),
             ..
@@ -441,7 +459,7 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
         }
     }
     ensure!(
-        failed_ids == vec!["dlg_10"],
+        failed_ids == ["dlg_10"] && withdrawn == ["dlg_10"],
         "expected only dlg_10 to fail, got {failed_ids:?}"
     );
     // dlg_1 must still accept its ToolResult without UnknownCall refusal.
@@ -451,6 +469,7 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
         Input::Command(LiveInput::Control(
             cid,
             LiveControl::ToolResult {
+                reply: 1,
                 call: "dlg_1".into(),
                 output: "ok".into(),
             },
@@ -458,12 +477,13 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
         &mut tx,
     )?;
     ensure!(
-        tx.take().is_none(),
+        matches!(tx.take(), Some(LiveEvent::ToolCallEnded {reply:1,call,end:CallEnd::Queued}) if call == "dlg_1")
+            && tx.take().is_none(),
         "dlg_1 must remain answerable after dlg_10 failed"
     );
 
     // 2. Realtime with strict policy and two unsettled calls (one Waiting, one
-    // Given awaiting reply end) emits DecisionFailed for BOTH before Error.
+    // Given awaiting reply end) emits ToolCallEnded for BOTH before Error.
     let mut rt = Realtime::<LiveSocket>::new(setup()).with_options(LiveOptions {
         error_policy: ErrorPolicy::strict(),
         ..LiveOptions::default()
@@ -516,6 +536,7 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
         Input::Command(LiveInput::Control(
             rc,
             LiveControl::ToolResult {
+                reply: 1,
                 call: "c_given".into(),
                 output: "ans".into(),
             },
@@ -537,10 +558,10 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
     }
     let pos_given = rt_events
         .iter()
-        .position(|ev| matches!(ev, LiveEvent::ToolCallFailed { call, .. } if call == "c_given"));
+        .position(|ev| matches!(ev, LiveEvent::ToolCallEnded {call, end: CallEnd::Closed {why: CallClosed::Session(_), unsent: true}, ..} if call == "c_given"));
     let pos_wait = rt_events
         .iter()
-        .position(|ev| matches!(ev, LiveEvent::ToolCallFailed { call, .. } if call == "c_wait"));
+        .position(|ev| matches!(ev, LiveEvent::ToolCallEnded {call, end: CallEnd::Closed {why: CallClosed::Session(_), unsent: false}, ..} if call == "c_wait"));
     let pos_err = rt_events
         .iter()
         .position(|ev| matches!(ev, LiveEvent::Error(LiveError::Provider { .. })));
@@ -574,6 +595,7 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
         Input::Command(LiveInput::Control(
             done_cmd,
             LiveControl::ToolResult {
+                reply: 1,
                 call: "c_done".into(),
                 output: "ok".into(),
             },
@@ -584,7 +606,16 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
     let _ = rt_close.step(Duration::ZERO, Input::Closed(None), &mut c_tx)?;
     let mut close_failed = Vec::new();
     while let Some(ev) = c_tx.take() {
-        if let LiveEvent::ToolCallFailed { call, .. } = ev {
+        if let LiveEvent::ToolCallEnded {
+            call,
+            end:
+                CallEnd::Closed {
+                    why: CallClosed::Session(_),
+                    ..
+                },
+            ..
+        } = ev
+        {
             close_failed.push(call);
         }
     }

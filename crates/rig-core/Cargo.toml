@@ -64,10 +64,11 @@ rig-http = { path = "../rig-http", version = "0.48.0-rc.2" }
 # or `native-tls` below.
 rig-reqwest = { path = "../rig-reqwest", version = "0.48.0-rc.2", optional = true, default-features = false }
 
-# The bundled websocket backend is native-only: on wasm the `tungstenite`
-# feature adds nothing.
+# Forward TLS only when core selects the backend. Forwarding through the
+# unconditional rig-http dependency would add core's default rustls to a
+# downstream native-tls-only socket even when core uses no sockets.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-rig-tungstenite = { path = "../rig-tungstenite", version = "0.48.0-rc.2", optional = true, default-features = false }
+tokio-tungstenite = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 # `lopdf` pulls `getrandom` through its PDF encryption support. Browser WASM
@@ -120,10 +121,10 @@ epub = ["dep:epub", "dep:quick-xml"]
 reqwest = ["dep:rig-reqwest"]
 # The bundled tungstenite websocket backend: a Responses WebSocket session
 # opened with `connect()` and no backend. Native-only.
-tungstenite = ["dep:rig-tungstenite"]
+tungstenite = ["rig-http/tungstenite", "dep:tokio-tungstenite"]
 # TLS for the bundled transports. Enable exactly one; `rustls` is the default.
-rustls = ["rig-reqwest?/rustls", "rig-tungstenite?/rustls"]
-native-tls = ["rig-reqwest?/native-tls", "rig-tungstenite?/native-tls"]
+rustls = ["rig-reqwest?/rustls", "tokio-tungstenite?/rustls-tls-webpki-roots"]
+native-tls = ["rig-reqwest?/native-tls", "tokio-tungstenite?/native-tls"]
 
 # The in-memory vector store's exact and approximate search and the vector
 # distances (`cargo bench -p rig-core --bench vector_search`). CI only

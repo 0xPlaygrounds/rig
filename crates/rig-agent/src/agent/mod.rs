@@ -75,10 +75,9 @@ pub use builder::AgentBuilder;
 pub use completion::Agent;
 pub(crate) use completion::register_generated;
 pub use hook::{
-    AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, HookStack,
-    InvalidToolCallAction, InvalidToolCallContext, InvalidToolCallReason, ModelSelection,
-    ModelSelectionAction, ModelTurnAction, ModelTurnFinished, ObservationAction, ReasoningDelta,
-    RequestPatch, RetryRequest, RunId, RunSettled, RunStart, RunStartAction, Scratchpad,
+    AgentHook, CompletionCallEvent, HookAction, HookContext, HookStack, InvalidToolCallAction,
+    InvalidToolCallContext, InvalidToolCallReason, ModelSelection, ModelTurnFinished,
+    ReasoningDelta, RequestPatch, RetryRequest, RunId, RunSettled, RunStart, Scratchpad,
     SettledOutcome, StepEventKind, TextDelta, ToolCallDelta,
 };
 pub use hook::{DispatchAction, DispatchEvent, OutcomeAction, OutcomeEvent};

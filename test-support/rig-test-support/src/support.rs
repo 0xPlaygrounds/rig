@@ -2,9 +2,9 @@
 
 use futures::StreamExt;
 
-use rig_agent::agent::MultiTurnStreamItem;
+use rig_agent::agent::{HookAction, MultiTurnStreamItem, RequestPatch, RetryRequest};
 
-use rig_agent::completion::PromptError;
+use rig_agent::completion::{Message, PromptError};
 
 use rig_agent::agent::StreamingResult;
 
@@ -549,12 +549,12 @@ impl rig_agent::agent::AgentHook for TurnTerminationProbe {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         event: rig_agent::agent::ModelTurnFinished<'_>,
-    ) -> rig_agent::agent::ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         self.observations
             .lock()
             .expect("observations")
             .push((event.finish_reason.cloned(), event.max_tokens));
-        rig_agent::agent::ModelTurnAction::continue_run()
+        HookAction::Continue
     }
 }
 
@@ -605,10 +605,9 @@ impl rig_agent::agent::AgentHook for EscalateCapOnTruncation {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::CompletionCallEvent<'_>,
-    ) -> rig_agent::agent::CompletionCallAction {
-        rig_agent::agent::CompletionCallAction::patch(
-            rig_agent::agent::RequestPatch::new()
-                .max_tokens(self.cap.load(std::sync::atomic::Ordering::SeqCst)),
+    ) -> HookAction<RequestPatch> {
+        HookAction::Apply(
+            RequestPatch::new().max_tokens(self.cap.load(std::sync::atomic::Ordering::SeqCst)),
         )
     }
 
@@ -616,7 +615,7 @@ impl rig_agent::agent::AgentHook for EscalateCapOnTruncation {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         event: rig_agent::agent::ModelTurnFinished<'_>,
-    ) -> rig_agent::agent::ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         let truncated = event
             .finish_reason
             .is_some_and(rig_agent::completion::FinishReason::truncated_output);
@@ -639,9 +638,9 @@ impl rig_agent::agent::AgentHook for EscalateCapOnTruncation {
                 .lock()
                 .expect("escalated_to")
                 .push(self.grown_cap);
-            return rig_agent::agent::ModelTurnAction::repeat();
+            return HookAction::repeat();
         }
-        rig_agent::agent::ModelTurnAction::continue_run()
+        HookAction::Continue
     }
 }
 
@@ -1603,12 +1602,12 @@ impl rig_agent::agent::AgentHook for IdentityProbe {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         event: rig_agent::agent::ModelTurnFinished<'_>,
-    ) -> rig_agent::agent::ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         self.turns
             .lock()
             .expect("turn identities")
             .push(event.identity.clone());
-        rig_agent::agent::ModelTurnAction::continue_run()
+        HookAction::Continue
     }
 }
 
@@ -1830,20 +1829,20 @@ impl rig_agent::agent::AgentHook for EntryLogProbe {
         &self,
         ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::RunStart<'_>,
-    ) -> rig_agent::agent::RunStartAction {
+    ) -> HookAction<Message> {
         ctx.append_entry("phase", &(ctx.turn(), "run_start"))
             .expect("a str serializes");
-        rig_agent::agent::RunStartAction::Continue
+        HookAction::Continue
     }
 
     async fn on_completion_call(
         &self,
         ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::CompletionCallEvent<'_>,
-    ) -> rig_agent::agent::CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         ctx.append_entry("phase", &(ctx.turn(), "completion_call"))
             .expect("a str serializes");
-        rig_agent::agent::CompletionCallAction::Continue
+        HookAction::Continue
     }
 
     async fn on_run_settled(
@@ -1905,14 +1904,12 @@ impl rig_agent::agent::AgentHook for LifecycleHookProbe {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::RunStart<'_>,
-    ) -> rig_agent::agent::RunStartAction {
+    ) -> HookAction<Message> {
         self.starts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         match &self.rewrite_to {
-            Some(prompt) => rig_agent::agent::RunStartAction::rewrite(
-                rig_agent::completion::Message::user(prompt),
-            ),
-            None => rig_agent::agent::RunStartAction::Continue,
+            Some(prompt) => HookAction::rewrite(Message::user(prompt)),
+            None => HookAction::Continue,
         }
     }
 
@@ -1920,7 +1917,7 @@ impl rig_agent::agent::AgentHook for LifecycleHookProbe {
         &self,
         ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::CompletionCallEvent<'_>,
-    ) -> rig_agent::agent::CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         // Snapshot + last-wins: append the running count per model call; the
         // settle-time read takes the most recent snapshot. Entries land in
         // the run's serializable record — and never on the wire, which the
@@ -1933,7 +1930,7 @@ impl rig_agent::agent::AgentHook for LifecycleHookProbe {
             + 1;
         ctx.append_entry("completion_calls", &calls)
             .expect("a u64 serializes");
-        rig_agent::agent::CompletionCallAction::Continue
+        HookAction::Continue
     }
 
     async fn on_run_settled(

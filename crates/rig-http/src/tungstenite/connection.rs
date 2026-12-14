@@ -1,9 +1,9 @@
 //! The two halves of an accepted socket. The caller polls both itself, each
-//! poll in the runtime context of [`rig_http::runtime`].
+//! poll in the runtime context of [`crate::runtime`].
 
+use crate::http_client::{Error, Result};
+use crate::ws_client::{CloseFrame, Frame};
 use futures::{Sink, Stream};
-use rig_http::http_client::{Error, Result};
-use rig_http::ws_client::{CloseFrame, Frame};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Wake, Waker, ready};

@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use rig_core::completion::{BoundOpt, MapOpt, Opt, OptionSchema, ProviderExtension, Supports};
+use rig_core::completion::{MapOpt, On, Opt, OptionKey, OptionSchema, ProviderExtension, Supports};
 use rig_core::providers::gemini::extension::{
     self as gemini, CandidateCount, GenerateContentReply, GenerationConfig, HarmBlockThreshold,
     HarmCategory, ImageConfig, MediaResolution, ResponseModality, SpeechConfig,
@@ -39,30 +39,31 @@ impl Supports<GenerationConfig> for VertexExt {
 }
 
 /// Gemini's [`INCLUDE_THOUGHTS`](gemini::INCLUDE_THOUGHTS) on Vertex AI.
-pub const INCLUDE_THOUGHTS: BoundOpt<VertexExt, bool> = gemini::INCLUDE_THOUGHTS.on();
+pub const INCLUDE_THOUGHTS: OptionKey<On<VertexExt>, bool> = gemini::INCLUDE_THOUGHTS.on();
 /// Gemini's [`TOP_K`](gemini::TOP_K) on Vertex AI.
-pub const TOP_K: BoundOpt<VertexExt, u32> = gemini::TOP_K.on();
+pub const TOP_K: OptionKey<On<VertexExt>, u32> = gemini::TOP_K.on();
 /// Gemini's [`PRESENCE_PENALTY`](gemini::PRESENCE_PENALTY) on Vertex AI.
-pub const PRESENCE_PENALTY: BoundOpt<VertexExt, f64> = gemini::PRESENCE_PENALTY.on();
+pub const PRESENCE_PENALTY: OptionKey<On<VertexExt>, f64> = gemini::PRESENCE_PENALTY.on();
 /// Gemini's [`FREQUENCY_PENALTY`](gemini::FREQUENCY_PENALTY) on Vertex AI.
-pub const FREQUENCY_PENALTY: BoundOpt<VertexExt, f64> = gemini::FREQUENCY_PENALTY.on();
+pub const FREQUENCY_PENALTY: OptionKey<On<VertexExt>, f64> = gemini::FREQUENCY_PENALTY.on();
 /// Gemini's [`RESPONSE_LOGPROBS`](gemini::RESPONSE_LOGPROBS) on Vertex AI.
-pub const RESPONSE_LOGPROBS: BoundOpt<VertexExt, bool> = gemini::RESPONSE_LOGPROBS.on();
+pub const RESPONSE_LOGPROBS: OptionKey<On<VertexExt>, bool> = gemini::RESPONSE_LOGPROBS.on();
 /// Gemini's [`LOGPROBS`](gemini::LOGPROBS) on Vertex AI.
-pub const LOGPROBS: BoundOpt<VertexExt, u32> = gemini::LOGPROBS.on();
+pub const LOGPROBS: OptionKey<On<VertexExt>, u32> = gemini::LOGPROBS.on();
 /// Gemini's [`CANDIDATE_COUNT`](gemini::CANDIDATE_COUNT) on Vertex AI.
-pub const CANDIDATE_COUNT: BoundOpt<VertexExt, CandidateCount> = gemini::CANDIDATE_COUNT.on();
+pub const CANDIDATE_COUNT: OptionKey<On<VertexExt>, CandidateCount> = gemini::CANDIDATE_COUNT.on();
 /// Gemini's [`RESPONSE_MODALITIES`](gemini::RESPONSE_MODALITIES) on Vertex AI.
-pub const RESPONSE_MODALITIES: BoundOpt<VertexExt, Vec<ResponseModality>> =
+pub const RESPONSE_MODALITIES: OptionKey<On<VertexExt>, Vec<ResponseModality>> =
     gemini::RESPONSE_MODALITIES.on();
 /// Gemini's [`IMAGE_CONFIG`](gemini::IMAGE_CONFIG) on Vertex AI.
-pub const IMAGE_CONFIG: BoundOpt<VertexExt, ImageConfig> = gemini::IMAGE_CONFIG.on();
+pub const IMAGE_CONFIG: OptionKey<On<VertexExt>, ImageConfig> = gemini::IMAGE_CONFIG.on();
 /// Gemini's [`generate_content::SPEECH_CONFIG`](gemini::generate_content::SPEECH_CONFIG)
 /// on Vertex AI.
-pub const SPEECH_CONFIG: BoundOpt<VertexExt, SpeechConfig> =
+pub const SPEECH_CONFIG: OptionKey<On<VertexExt>, SpeechConfig> =
     gemini::generate_content::SPEECH_CONFIG.on();
 /// Gemini's [`MEDIA_RESOLUTION`](gemini::MEDIA_RESOLUTION) on Vertex AI.
-pub const MEDIA_RESOLUTION: BoundOpt<VertexExt, MediaResolution> = gemini::MEDIA_RESOLUTION.on();
+pub const MEDIA_RESOLUTION: OptionKey<On<VertexExt>, MediaResolution> =
+    gemini::MEDIA_RESOLUTION.on();
 
 /// The fields of Vertex AI's `GenerateContentRequest` rig does not set and
 /// the Gemini API does not share.
@@ -213,7 +214,7 @@ impl Supports<GenerateContentReply> for VertexExt {
 /// [`VertexExt`], and Vertex AI's own. A candidate key reads the first
 /// candidate, the one rig reads.
 pub mod reply {
-    use rig_core::completion::{BoundExtra, Extra};
+    use rig_core::completion::{Extra, ExtraKey, On};
     use rig_core::providers::gemini::extension::reply as gemini;
     use rig_core::providers::gemini::extension::{
         GroundingMetadata, LogprobsResult, ModalityTokenCount, PromptFeedback, SafetyRating,
@@ -223,9 +224,9 @@ pub mod reply {
     use super::{Vertex, VertexCitation, VertexExt};
 
     /// Gemini's [`MODEL_VERSION`](gemini::MODEL_VERSION) on Vertex AI.
-    pub const MODEL_VERSION: BoundExtra<VertexExt, String> = gemini::MODEL_VERSION.on();
+    pub const MODEL_VERSION: ExtraKey<On<VertexExt>, String> = gemini::MODEL_VERSION.on();
     /// Gemini's [`RESPONSE_ID`](gemini::RESPONSE_ID) on Vertex AI.
-    pub const RESPONSE_ID: BoundExtra<VertexExt, String> = gemini::RESPONSE_ID.on();
+    pub const RESPONSE_ID: ExtraKey<On<VertexExt>, String> = gemini::RESPONSE_ID.on();
     /// `createTime`, an RFC 3339 timestamp.
     pub const CREATE_TIME: Extra<Vertex, String> = Extra::new(Vertex(()), &["createTime"]);
     /// `usageMetadata.trafficType`, such as `ON_DEMAND`.
@@ -233,27 +234,28 @@ pub mod reply {
         Extra::new(Vertex(()), &["usageMetadata", "trafficType"]);
     /// Gemini's [`PROMPT_TOKENS_DETAILS`](gemini::PROMPT_TOKENS_DETAILS) on
     /// Vertex AI.
-    pub const PROMPT_TOKENS_DETAILS: BoundExtra<VertexExt, Vec<ModalityTokenCount>> =
+    pub const PROMPT_TOKENS_DETAILS: ExtraKey<On<VertexExt>, Vec<ModalityTokenCount>> =
         gemini::PROMPT_TOKENS_DETAILS.on();
     /// Gemini's [`CACHE_TOKENS_DETAILS`](gemini::CACHE_TOKENS_DETAILS) on
     /// Vertex AI.
-    pub const CACHE_TOKENS_DETAILS: BoundExtra<VertexExt, Vec<ModalityTokenCount>> =
+    pub const CACHE_TOKENS_DETAILS: ExtraKey<On<VertexExt>, Vec<ModalityTokenCount>> =
         gemini::CACHE_TOKENS_DETAILS.on();
     /// Gemini's [`CANDIDATES_TOKENS_DETAILS`](gemini::CANDIDATES_TOKENS_DETAILS)
     /// on Vertex AI.
-    pub const CANDIDATES_TOKENS_DETAILS: BoundExtra<VertexExt, Vec<ModalityTokenCount>> =
+    pub const CANDIDATES_TOKENS_DETAILS: ExtraKey<On<VertexExt>, Vec<ModalityTokenCount>> =
         gemini::CANDIDATES_TOKENS_DETAILS.on();
     /// Gemini's [`TOOL_USE_PROMPT_TOKENS_DETAILS`](gemini::TOOL_USE_PROMPT_TOKENS_DETAILS)
     /// on Vertex AI.
-    pub const TOOL_USE_PROMPT_TOKENS_DETAILS: BoundExtra<VertexExt, Vec<ModalityTokenCount>> =
+    pub const TOOL_USE_PROMPT_TOKENS_DETAILS: ExtraKey<On<VertexExt>, Vec<ModalityTokenCount>> =
         gemini::TOOL_USE_PROMPT_TOKENS_DETAILS.on();
     /// Gemini's [`PROMPT_FEEDBACK`](gemini::PROMPT_FEEDBACK) on Vertex AI.
-    pub const PROMPT_FEEDBACK: BoundExtra<VertexExt, PromptFeedback> = gemini::PROMPT_FEEDBACK.on();
+    pub const PROMPT_FEEDBACK: ExtraKey<On<VertexExt>, PromptFeedback> =
+        gemini::PROMPT_FEEDBACK.on();
     /// Gemini's [`SAFETY_RATINGS`](gemini::SAFETY_RATINGS) on Vertex AI.
-    pub const SAFETY_RATINGS: BoundExtra<VertexExt, Vec<SafetyRating>> =
+    pub const SAFETY_RATINGS: ExtraKey<On<VertexExt>, Vec<SafetyRating>> =
         gemini::SAFETY_RATINGS.on();
     /// Gemini's [`FINISH_MESSAGE`](gemini::FINISH_MESSAGE) on Vertex AI.
-    pub const FINISH_MESSAGE: BoundExtra<VertexExt, String> = gemini::FINISH_MESSAGE.on();
+    pub const FINISH_MESSAGE: ExtraKey<On<VertexExt>, String> = gemini::FINISH_MESSAGE.on();
     /// `citationMetadata.citations` of the candidate.
     pub const CITATIONS: Extra<Vertex, Vec<VertexCitation>> = Extra::new(
         Vertex(()),
@@ -261,16 +263,17 @@ pub mod reply {
     );
     /// Gemini's [`GROUNDING_METADATA`](gemini::GROUNDING_METADATA) on Vertex
     /// AI.
-    pub const GROUNDING_METADATA: BoundExtra<VertexExt, GroundingMetadata> =
+    pub const GROUNDING_METADATA: ExtraKey<On<VertexExt>, GroundingMetadata> =
         gemini::GROUNDING_METADATA.on();
     /// Gemini's [`URL_CONTEXT_METADATA`](gemini::URL_CONTEXT_METADATA) on
     /// Vertex AI.
-    pub const URL_CONTEXT_METADATA: BoundExtra<VertexExt, UrlContextMetadata> =
+    pub const URL_CONTEXT_METADATA: ExtraKey<On<VertexExt>, UrlContextMetadata> =
         gemini::URL_CONTEXT_METADATA.on();
     /// Gemini's [`AVG_LOGPROBS`](gemini::AVG_LOGPROBS) on Vertex AI.
-    pub const AVG_LOGPROBS: BoundExtra<VertexExt, f64> = gemini::AVG_LOGPROBS.on();
+    pub const AVG_LOGPROBS: ExtraKey<On<VertexExt>, f64> = gemini::AVG_LOGPROBS.on();
     /// Gemini's [`LOGPROBS_RESULT`](gemini::LOGPROBS_RESULT) on Vertex AI.
-    pub const LOGPROBS_RESULT: BoundExtra<VertexExt, LogprobsResult> = gemini::LOGPROBS_RESULT.on();
+    pub const LOGPROBS_RESULT: ExtraKey<On<VertexExt>, LogprobsResult> =
+        gemini::LOGPROBS_RESULT.on();
 }
 
 /// A source a Vertex AI candidate recites.

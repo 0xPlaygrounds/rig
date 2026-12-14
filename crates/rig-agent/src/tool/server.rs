@@ -19,7 +19,6 @@ use std::sync::{
 };
 
 use crate::handlers::{Handlers, WeakHandlers};
-use indexmap::IndexMap;
 use rig_core::error::ProviderError;
 use rig_core::serve::adapters::RetrieveAdapter;
 use rig_core::{
@@ -452,9 +451,7 @@ impl ToolServerHandle {
 
     /// The always-exposed registrations, pinned.
     pub fn snapshot(&self) -> ToolCatalog {
-        ToolCatalog::from_registered(
-            self.with_registry(|state| snapshot_registered_tools(state, &[])),
-        )
+        self.snapshot_with_dynamic(&[])
     }
 
     /// A fork of the registry's tool set.
@@ -485,9 +482,7 @@ impl ToolServerHandle {
             .await
             .map_err(ProviderError::request)?
             .concat();
-        Ok(self
-            .snapshot_with_dynamic(&dynamic_tool_ids)
-            .take_definitions())
+        Ok(self.snapshot_with_dynamic(&dynamic_tool_ids).definitions())
     }
 
     /// Return registered retrieval index keys in registration order.
@@ -541,9 +536,7 @@ impl ToolServerHandle {
     /// Pin retrieved tools in ID order, then always-exposed tools in registration
     /// order. Deduplicates names and skips missing registrations.
     pub fn snapshot_with_dynamic(&self, dynamic_tool_ids: &[String]) -> ToolCatalog {
-        ToolCatalog::from_registered(
-            self.with_registry(|state| snapshot_registered_tools(state, dynamic_tool_ids)),
-        )
+        self.with_registry(|state| state.toolset.catalog_with_dynamic(dynamic_tool_ids))
     }
 }
 
@@ -561,39 +554,6 @@ pub(crate) fn retrieved_ids(
             "expected retrieved ids, the handler answered scored documents",
         )),
     }
-}
-
-fn snapshot_registered_tools(
-    state: &ToolServerState,
-    dynamic_tool_ids: &[String],
-) -> IndexMap<String, RegisteredTool> {
-    let mut tools = IndexMap::new();
-    let insert = |tools: &mut IndexMap<String, RegisteredTool>, name: &str, warn_missing| {
-        if tools.contains_key(name) {
-            tracing::debug!(
-                tool_name = %name,
-                "dropping duplicate tool definition from the request"
-            );
-            return;
-        }
-        match state.toolset.get(name).cloned() {
-            Some(tool) => {
-                tools.insert(name.to_string(), tool);
-            }
-            None if warn_missing => {
-                tracing::warn!("Tool implementation not found in toolset: {name}");
-            }
-            None => {}
-        }
-    };
-
-    for name in dynamic_tool_ids {
-        insert(&mut tools, name, true);
-    }
-    for name in state.toolset.always_exposed_names() {
-        insert(&mut tools, name, false);
-    }
-    tools
 }
 
 #[cfg(not(target_family = "wasm"))]

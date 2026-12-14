@@ -107,6 +107,13 @@ pub enum Delegation {
 }
 
 impl Delegation {
+    pub(super) fn questions(&self) -> Option<&[Question]> {
+        match self {
+            Self::Decisions { questions, .. } => Some(questions),
+            _ => None,
+        }
+    }
+
     /// Delegate to a backend Responses model.
     #[must_use]
     pub fn responses(backend: ResponsesBackend) -> Self {
@@ -308,7 +315,10 @@ pub struct SessionPatch {
     /// unchanged. A custom id must start with `voice_`.
     pub voice: Option<VoiceId>,
     /// Additional JSON object merged into the `session` update payload. It
-    /// may not set or replace a field the typed fields above set.
+    /// may not set or replace a field the typed fields above set. With
+    /// [`Delegation::Decisions`], `delegation.questions` is also reserved:
+    /// replies matched to tracked delegations are checked against the
+    /// questions configured when each delegation started.
     pub extra: Option<Value>,
 }
 
@@ -439,6 +449,13 @@ pub enum GptLiveControl {
     BackendItem(Value),
     /// Trigger a Responses backend turn (`response.create`) without holding the
     /// voice's speech.
+    ///
+    /// The command does not distinguish an independent turn from a continuation.
+    /// When the `response.created` receipt arrives with a fresh response id and
+    /// no delegation id, the turn continues the sole pending Responses delegation
+    /// if at least one of its tool calls has been answered and none are waiting.
+    /// For an independent turn, wait for that delegation to finish or use a
+    /// different session.
     RunBackend,
 }
 

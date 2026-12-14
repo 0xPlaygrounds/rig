@@ -12,8 +12,8 @@
 use bytes::Bytes;
 use futures::SinkExt as _;
 use rig_http::http_client::{NoBody, Request};
+use rig_http::tungstenite::TungsteniteClient;
 use rig_http::ws_client::{ConnectOptions, Frame, WebSocketClientExt as _};
-use rig_tungstenite::TungsteniteClient;
 use std::sync::mpsc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt as _;

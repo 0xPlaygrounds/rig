@@ -105,12 +105,25 @@ impl<W, T> Model<W, T> {
         }
     }
 
+    /// Wrap only the transport, preserving preparation and execution policy.
+    pub(crate) fn map_transport<U>(self, wrap: impl FnOnce(&W, T) -> U) -> Model<W, U> {
+        Model {
+            transport: wrap(&self.wire, self.transport),
+            wire: self.wire,
+            prepared: self.prepared,
+            idle_timeout: self.idle_timeout,
+            plan: self.plan,
+            clock: self.clock,
+        }
+    }
+
     /// This model with a streamed reply failing as
     /// [`ProviderError::Stalled`] once it sends no frame for `timeout`, from
     /// when it was sent to its first frame or between two, whatever other
     /// bytes arrive; `None`, or a timeout longer than a browser's timer
-    /// takes (about 24.8 days), waits indefinitely. A unary reply is never
-    /// timed: it sends nothing until it is whole.
+    /// takes (about 24.8 days), waits indefinitely. If HTTP already reported
+    /// a non-success status, idle returns that failure without the unfinished
+    /// body. Unary replies have no idle timer.
     pub fn with_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.idle_timeout = timeout;
         self
@@ -307,22 +320,27 @@ pub struct Exchange {
     /// What the HTTP transport puts in the request's extensions, such as
     /// the [`Serving`](crate::serve::Serving) of a dispatched effect.
     pub(crate) extensions: http::Extensions,
+    provisional: Option<PendingRefusal>,
 }
+
+// A wrapper may still be opening while it reads the first frame. Each timed
+// attempt shares its own refusal with the reply, never with a hedge or retry.
+type PendingRefusal = std::sync::Arc<std::sync::Mutex<Option<Box<ProviderError>>>>;
 
 impl Exchange {
     /// The exchange of a dial that is not a model call: a socket, a stream
     /// session. What [`crate::session::LinkSession::open`] hands an edge.
     pub fn duplex() -> Self {
-        let (mode, extensions) = (Mode::Streaming, http::Extensions::new());
-        Self { mode, extensions }
+        Self::new(Mode::Streaming)
     }
-}
 
-/// What a caller adds to one send besides the request: the HTTP request's
-/// extensions.
-#[derive(Default)]
-pub(crate) struct Sending {
-    pub(crate) extensions: http::Extensions,
+    pub(crate) fn new(mode: Mode) -> Self {
+        Self {
+            mode,
+            extensions: http::Extensions::new(),
+            provisional: None,
+        }
+    }
 }
 
 /// One link that is opening, or was given open. `F` is the frame it delivers, `U`
@@ -628,25 +646,18 @@ where
         &self,
         request: impl Into<Request<W>>,
     ) -> impl Future<Output = Result<Response<W>, ProviderError>> + WasmCompatSend + 'static {
-        self.finished(request.into(), Sending::default())
-    }
-
-    /// The call opens when first polled, so its span is created under the
-    /// caller's instrumented context.
-    fn finished(
-        &self,
-        request: Request<W>,
-        sending: Sending,
-    ) -> impl Future<Output = Result<Response<W>, ProviderError>> + WasmCompatSend + 'static {
+        let request = request.into();
         let model = self.clone();
-        async move { model.open(request, Mode::Unary, sending)?.finish().await }
+        // Open under the caller's span when the future is first polled.
+        let exchange = Exchange::new(Mode::Unary);
+        async move { model.open(request, exchange)?.finish().await }
     }
 
     /// Open a streamed reply. Encoding errors return here; every later
     /// failure arrives in-band, as the stream's last item. Nothing is sent
     /// until the stream is first polled.
     pub fn stream(&self, request: impl Into<Request<W>>) -> Result<Streamed<W::Op>, ProviderError> {
-        self.open(request.into(), Mode::Streaming, Sending::default())
+        self.open(request.into(), Exchange::new(Mode::Streaming))
     }
 
     /// [`Self::call`], with a failure paired with the request path of the
@@ -655,7 +666,7 @@ where
         &self,
         request: Request<W>,
     ) -> Result<Response<W>, (ProviderError, String)> {
-        self.open(request, Mode::Unary, Sending::default())
+        self.open(request, Exchange::new(Mode::Unary))
             .map_err(|error| (error, String::new()))?
             .finish_routed()
             .await
@@ -664,71 +675,16 @@ where
     /// `request` prepared and encoded as [`Self::call`] would, with nothing
     /// sent.
     pub(crate) fn dry_run(&self, request: Request<W>) -> Result<(), ProviderError> {
-        let describe = Descriptor {
-            prepared: Some(&self.prepared),
-            ..self.wire.describe()
-        };
-        let request = <W::Op as Operation>::prepare(request, &describe)?;
+        let request = <W::Op as Operation>::prepare(request, &self.descriptor(&self.wire))?;
         self.wire.encode(request, Mode::Unary)?;
         Ok(())
     }
 
-    /// The one entry to the driver: the operation's fold for the reply,
-    /// the encoded payload, and the transport's reply, in `mode`. A request
-    /// the operation rejects fails here, before it is encoded.
-    pub(crate) fn open(
-        &self,
-        request: Request<W>,
-        mode: Mode,
-        sending: Sending,
-    ) -> Result<Streamed<W::Op>, ProviderError> {
-        let describe = Descriptor {
+    fn descriptor<'a>(&'a self, wire: &'a W) -> Descriptor<'a> {
+        Descriptor {
             prepared: Some(&self.prepared),
-            ..self.wire.describe()
-        };
-        let raw_request = if self.plan.fallback.is_some() {
-            <W::Op as Operation>::clone_request(&request)
-        } else {
-            None
-        };
-        let request = <W::Op as Operation>::prepare(request, &describe)?;
-        let provider = describe.name.to_owned();
-        let primary_model = <W::Op as Operation>::request_model(&request)
-            .or(describe.model)
-            .unwrap_or_default()
-            .to_owned();
-        let request_telemetry = <W::Op as Operation>::request_telemetry(&request);
-        let prepared_request = if self.plan.needs_request_clone() {
-            <W::Op as Operation>::clone_request(&request)
-        } else {
-            None
-        };
-        let mut call = Call::new(&describe, mode);
-        let fold = <W::Op as Operation>::fold(&request, &mut call);
-        let span = call.span;
-        let mut placeholder_call = Call::with_span(&describe, mode, span.clone());
-        let placeholder_fold = <W::Op as Operation>::fold(&request, &mut placeholder_call);
-        let payload = self.wire.encode(request, mode)?;
-        let reading = Box::new(policy::PlannedReading::new(policy::PlanLaunch {
-            wire: self.wire.clone(),
-            transport: self.transport.clone(),
-            mode,
-            base_extensions: sending.extensions,
-            plan: self.plan.clone(),
-            idle_timeout: self.idle_timeout,
-            clock: self.clock.clone(),
-            prepared: self.prepared.clone(),
-            call_span: span.clone(),
-            first_payload: Some(payload),
-            first_state: Some(State::new(fold)),
-            placeholder_state: State::new(placeholder_fold),
-            raw_request,
-            prepared_request,
-            request_telemetry,
-            provider: provider.clone(),
-            primary_model,
-        }));
-        Ok(Streamed::new(reading, span, provider))
+            ..wire.describe()
+        }
     }
 }
 
@@ -752,6 +708,7 @@ pub(crate) struct Reply<Op: Operation, F, D, R, M = fn(bool) -> (Option<R>, Opti
     /// How long the reply may send no frame, and when the last one came.
     pub(crate) idle: Option<Duration>,
     last_frame: Duration,
+    provisional: Option<PendingRefusal>,
     frame: std::marker::PhantomData<fn(F)>,
 }
 
@@ -777,6 +734,7 @@ impl<Op: Operation, F, D, R, M> Reply<Op, F, D, R, M> {
             http: None,
             idle: None,
             last_frame: started_at,
+            provisional: None,
             frame: std::marker::PhantomData,
         }
     }
@@ -845,6 +803,7 @@ where
             Input::Frame(Sole, frame) => {
                 // Only a frame restarts the wait: opening the reply and its first frame share one.
                 self.last_frame = now;
+                self.provisional = None;
                 let decoder = decoder?;
                 match decoder.classify(frame) {
                     WireEvent::Known(event) => {
@@ -869,7 +828,11 @@ where
             },
             Input::Tick => match self.idle {
                 Some(idle) if now >= self.last_frame.saturating_add(idle) => {
-                    Err(ProviderError::Stalled(idle))
+                    let refusal = self
+                        .provisional
+                        .take()
+                        .and_then(|slot| crate::lock(&slot).take());
+                    Err(refusal.map_or(ProviderError::Stalled(idle), |error| *error))
                 }
                 _ => return Ok(ControlFlow::Continue(())),
             },
@@ -914,14 +877,18 @@ pub(crate) struct Decoded<Op: Operation> {
     pub(crate) outcome: Result<Op::Response, ProviderError>,
 }
 
-/// A classified frame for a reader beside the reply: an event, an unmodeled
-/// payload, which the reply it is fed to notes, or a corrupt frame's error.
-pub(crate) fn triage<E>(event: WireEvent<E>) -> Result<Item<E>, ProviderError> {
-    match event {
-        WireEvent::Known(event) => Ok(Item::Event(event)),
-        WireEvent::Unknown { value, .. } => Ok(Item::Unknown(value)),
-        WireEvent::Corrupt(error) => Err(error.into()),
-    }
+/// Give a second reader a view of the event, retaining the classification
+/// and unmodeled discriminator for the reply. Corruption fails both readers.
+pub(crate) fn triage<E, T>(
+    frame: WireEvent<E>,
+    view: impl FnOnce(Item<&E>) -> T,
+) -> Result<(T, WireEvent<E>), ProviderError> {
+    let item = match frame {
+        WireEvent::Known(ref event) => Item::Event(event),
+        WireEvent::Unknown { ref value, .. } => Item::Unknown(value.clone()),
+        WireEvent::Corrupt(error) => return Err(error.into()),
+    };
+    Ok((view(item), frame))
 }
 
 /// Fold a fed reply as a stream does: its items, then its response, or the
@@ -936,20 +903,18 @@ pub(crate) fn settle<Op: Operation>(
 ) -> Decoded<Op> {
     emitted.extend(fed.err().map(Err));
     state.document = Some(raw).filter(|raw| !raw.is_null());
-    let mut items = Vec::new();
-    while !matches!(items.last(), Some(Err(_)))
-        && let Some(item) = state.take(&mut emitted)
-    {
-        items.push(item);
-    }
-    let outcome = match items.last() {
-        Some(Err(error)) => Err(error.clone()),
-        _ => state.conclude(provider),
-    };
     #[cfg(any(test, feature = "test-utils"))]
-    if let Err(error) = &outcome
-        && !matches!(items.last(), Some(Err(_)))
-    {
+    let mut items = Vec::new();
+    let outcome = state
+        .drain(&mut emitted, |item| {
+            #[cfg(any(test, feature = "test-utils"))]
+            items.push(Ok(item));
+            #[cfg(not(any(test, feature = "test-utils")))]
+            drop(item);
+        })
+        .and_then(|()| state.conclude(provider));
+    #[cfg(any(test, feature = "test-utils"))]
+    if let Err(error) = &outcome {
         items.push(Err(error.clone()));
     }
     Decoded {

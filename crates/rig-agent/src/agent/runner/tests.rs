@@ -4,7 +4,10 @@ use futures::StreamExt;
 use serde_json::json;
 
 use crate::{
-    agent::{AgentBuilder, AgentHook, HookContext, OutcomeAction, OutcomeEvent},
+    agent::{
+        AgentBuilder, AgentHook, HookAction, HookContext, ModelRef, ModelSelection, OutcomeAction,
+        OutcomeEvent,
+    },
     completion::Document,
     test_utils::{MockCompletionModel, MockStreamEvent, MockTurn},
     tool::{Tool, ToolContext, ToolErrorKind, ToolExecutionError},
@@ -874,9 +877,9 @@ impl AgentHook for SelectOpus {
     fn on_model_select(
         &self,
         _ctx: &HookContext,
-        _event: crate::agent::ModelSelection<'_>,
-    ) -> crate::agent::ModelSelectionAction {
-        crate::agent::ModelSelectionAction::select("opus")
+        _event: ModelSelection<'_>,
+    ) -> HookAction<ModelRef> {
+        HookAction::select("opus")
     }
 }
 

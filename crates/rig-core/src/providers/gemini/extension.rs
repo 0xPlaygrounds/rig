@@ -201,7 +201,7 @@ pub mod interactions {
     pub const PREVIOUS_INTERACTION_ID: Opt<GeminiInteractions, String> =
         Opt::new(GeminiInteractions(()), &["previous_interaction_id"]);
     /// `safety_settings`, in the Interactions spelling.
-    pub const SAFETY_SETTINGS: Opt<GeminiInteractions, Vec<SafetySetting>> = Opt::with_encoder(
+    pub const SAFETY_SETTINGS: Opt<GeminiInteractions, Vec<SafetySetting>> = Opt::with_codec(
         GeminiInteractions(()),
         &["safety_settings"],
         super::interactions_safety,

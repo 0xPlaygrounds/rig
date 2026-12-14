@@ -46,8 +46,8 @@ pub mod tool;
 
 pub use agent::TypedPromptResponse;
 pub use agent::{
-    Agent, AgentBuilder, AgentHook, AgentRun, AgentRunner, HookContext, ModelHandle, ModelRef,
-    ModelSelection, ModelSelectionAction,
+    Agent, AgentBuilder, AgentHook, AgentRun, AgentRunner, HookAction, HookContext, ModelHandle,
+    ModelRef, ModelSelection,
 };
 
 #[cfg(feature = "derive")]

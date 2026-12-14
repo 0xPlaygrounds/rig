@@ -19,8 +19,8 @@ use rig::http_client::{NoBody, Request};
 use rig::link::socket::Sockets;
 use rig::link::{Ordered, Protocol};
 use rig::live::{
-    LiveControl, LiveEvent, LiveLane, LiveMachine, LiveMedia, LiveSetup, LiveWire, ReplyStatus,
-    Voice,
+    CallClosed, CallEnd, LiveControl, LiveEvent, LiveLane, LiveMachine, LiveMedia, LiveSetup,
+    LiveWire, ReplyStatus, Voice,
 };
 use rig::session::{Clock, LinkSession};
 use rig::ws_client::{ConnectOptions, Frame, WebSocket, WebSocketClientExt};
@@ -105,6 +105,8 @@ pub struct Told {
     /// for it, and what it said.
     pub replies: Vec<(u64, Option<ReplyStatus>, usize, String)>,
     pub tool_calls: Vec<(String, String)>,
+    answered_calls: Vec<(u64, String)>,
+    queued_calls: Vec<(u64, String)>,
     /// The provider reported the person speaking.
     pub person_started: usize,
     pub truncated: Option<Duration>,
@@ -296,14 +298,19 @@ where
                     }
                 }
                 LiveEvent::ToolCall {
+                    reply,
                     call,
                     name,
                     arguments,
-                    ..
                 } => {
+                    told.answered_calls.push((reply, call.clone()));
                     told.tool_calls.push((name, arguments));
                     let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                    ask(LiveControl::ToolResult { call, output });
+                    ask(LiveControl::ToolResult {
+                        reply,
+                        call,
+                        output,
+                    });
                     answered = true;
                 }
                 LiveEvent::ReplyEnded { reply, status, .. } => {
@@ -333,7 +340,20 @@ where
                 }
                 LiveEvent::Error(error)
                 | LiveEvent::Refused { error, .. }
-                | LiveEvent::ToolCallFailed { error, .. } => told.errors.push(error.to_string()),
+                | LiveEvent::ToolCallEnded {
+                    end:
+                        CallEnd::Closed {
+                            why: CallClosed::Session(error),
+                            ..
+                        },
+                    ..
+                } => told.errors.push(error.to_string()),
+                LiveEvent::ToolCallEnded {
+                    reply,
+                    call,
+                    end: CallEnd::Queued,
+                } => told.queued_calls.push((reply, call)),
+                LiveEvent::ToolCallEnded { .. } => {}
                 LiveEvent::ReplyStarted { reply } => told.began(reply),
                 LiveEvent::Ended(reason) => told.ended = Some(reason),
                 LiveEvent::PersonStopped
@@ -371,6 +391,11 @@ pub fn assert_two_turns_a_cut_and_a_tool(told: &Told) {
         "audio only of a reply that began and has not ended"
     );
     assert_eq!(told.tool_calls.len(), 1, "one tool call");
+    assert_eq!(told.answered_calls.len(), 1);
+    assert_eq!(
+        told.queued_calls, told.answered_calls,
+        "one queued result for the answered call"
+    );
     let answer = told.answer().expect("a reply said to its end");
     assert!(answer.0 > 1 && answer.2 > 0, "a later reply has audio");
     let said = answer.3.to_lowercase();
@@ -782,27 +807,51 @@ where
                     side = attach.take().and_then(|attach| attach(id.as_deref()));
                 }
                 LiveEvent::ToolCall {
+                    reply,
                     call,
                     name,
                     arguments,
-                    ..
                 } => {
                     let output = json!({"celsius": 18, "sky": "clear"}).to_string();
+                    let key = (reply, call.clone());
                     // One owner answers: the attached session when there is one.
                     match (&mut side, attached) {
                         (Some(side), true) => {
-                            let asked = side.control(now, LiveControl::ToolResult { call, output });
+                            let result = LiveControl::ToolResult {
+                                reply,
+                                call,
+                                output,
+                            };
+                            let asked = side.control(now, result);
                             assert!(asked.is_ok(), "the attached session refused the result");
                         }
-                        (None, false) => ask(LiveControl::ToolResult { call, output }),
+                        (None, false) => ask(LiveControl::ToolResult {
+                            reply,
+                            call,
+                            output,
+                        }),
                         _ => continue,
                     }
+                    told.answered_calls.push(key);
                     told.tool_calls.push((name, arguments));
                     answered = true;
                 }
                 LiveEvent::Error(error)
                 | LiveEvent::Refused { error, .. }
-                | LiveEvent::ToolCallFailed { error, .. } => told.errors.push(error.to_string()),
+                | LiveEvent::ToolCallEnded {
+                    end:
+                        CallEnd::Closed {
+                            why: CallClosed::Session(error),
+                            ..
+                        },
+                    ..
+                } => told.errors.push(error.to_string()),
+                LiveEvent::ToolCallEnded {
+                    reply,
+                    call,
+                    end: CallEnd::Queued,
+                } => told.queued_calls.push((reply, call)),
+                LiveEvent::ToolCallEnded { .. } => {}
                 // The attached session is told what the call's is: it is counted once.
                 _ if attached => {}
                 LiveEvent::Audio(chunk) => {

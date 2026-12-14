@@ -501,33 +501,14 @@ impl<'s> Validator<'s> {
     /// The subschema a local `$ref` (`#` or `#/a/b`) points to.
     fn resolve(&self, reference: &str) -> Option<&'s Value> {
         let pointer = reference.strip_prefix('#')?;
-        if pointer.is_empty() {
-            return Some(self.root);
-        }
-        let rest = pointer.strip_prefix('/')?;
-        let mut cur = self.root;
-        for token in rest.split('/') {
-            match cur {
-                Value::Object(map) => {
-                    cur = if token.bytes().any(|b| b == b'~') {
-                        let unescaped = token.replace("~1", "/").replace("~0", "~");
-                        map.get(&unescaped)?
-                    } else {
-                        map.get(token)?
-                    };
-                }
-                Value::Array(list) => {
-                    // RFC 6901 rejects leading zeroes on multi-digit array indices.
-                    if token.len() > 1 && token.starts_with('0') {
-                        return None;
-                    }
-                    let idx = token.parse::<usize>().ok()?;
-                    cur = list.get(idx)?;
-                }
-                _ => return None,
+        crate::json_utils::pointer_tokens(pointer)?.try_fold(self.root, |value, key| {
+            // Schema references historically also resolve signed positive indices.
+            if value.is_array() && key.starts_with('+') {
+                value.get(key.parse::<usize>().ok()?)
+            } else {
+                crate::json_utils::member(value, &key)
             }
-        }
-        Some(cur)
+        })
     }
 }
 

@@ -1,8 +1,8 @@
 use super::*;
 use crate::completion::ToolDefinition;
 use crate::kit::{interleave, permute};
-use crate::live::LiveError;
 use crate::live::tests::{Bench, audio};
+use crate::live::{CallEnd, LiveError};
 use std::task::Poll;
 
 fn setup() -> LiveSetup {
@@ -250,6 +250,7 @@ fn a_reply_the_provider_is_cancelling_takes_no_cancel_and_one_with_no_audio_no_t
 fn a_tool_result_is_sent_only_after_the_reply_that_made_the_call_ended() {
     let call = |id: &str| json!({"type": "response.function_call_arguments.done", "response_id": "a", "call_id": id, "name": "get_weather", "arguments": "{}"});
     let result = |id: &str| LiveControl::ToolResult {
+        reply: 1,
         call: id.into(),
         output: "sunny".into(),
     };
@@ -347,6 +348,7 @@ fn what_comes_for_a_reply_that_was_cut_or_ended_is_not_a_new_replys() {
     );
     // The cut reply's call takes no result, and a cut names a reply that is kept.
     let c1 = bench.control(LiveControl::ToolResult {
+        reply: 1,
         call: "c1".into(),
         output: "sunny".into(),
     });
@@ -899,10 +901,167 @@ const ORDERS: &[(&str, usize, bool)] = &[
 /// The provider's word for each of the letters `DKFIU`.
 const STATUSES: [&str; 5] = ["completed", "cancelled", "failed", "incomplete", "odd"];
 
+fn weather_call() -> Value {
+    json!({"type": "response.function_call_arguments.done", "response_id": "a", "call_id": "c", "name": "get_weather", "arguments": "{}"})
+}
+
+fn ended_call(why: CallClosed, unsent: bool) -> LiveEvent {
+    LiveEvent::ToolCallEnded {
+        reply: 1,
+        call: "c".into(),
+        end: CallEnd::Closed { why, unsent },
+    }
+}
+
+#[test]
+fn a_transport_failure_ends_a_call_with_a_held_result_once() {
+    use crate::error::LinkError;
+    use crate::session::Limits;
+
+    enum Failure {
+        Send,
+        Flush,
+        Stuck,
+        Read,
+    }
+    use Failure::*;
+    let bound = Limits::default().stuck.expect("stuck bound");
+    for failure in [Send, Flush, Stuck, Read] {
+        let mut bench = ready(false);
+        bench.read([created("a"), weather_call()]);
+        let _ = bench.told();
+        bench.control(LiveControl::ToolResult {
+            reply: 1,
+            call: "c".into(),
+            output: "sunny".into(),
+        });
+        if matches!(failure, Send | Stuck) {
+            bench.link.script().blocked.push(LiveLane::Control);
+            bench.control(LiveControl::Text("next".into()));
+            assert!(bench.session.pending(LiveLane::Control) > 0);
+        }
+        assert!(bench.told().is_empty());
+        match failure {
+            Send | Flush => bench.link.script().broken = true,
+            Stuck => bench.clock.advance(bound),
+            Read => bench.link.script().cut = true,
+        }
+        let turn = bench.turn();
+        if matches!(failure, Stuck) {
+            assert!(matches!(
+                turn,
+                Poll::Ready(Err(ProviderError::Link(LinkError::Stuck { .. })))
+            ));
+        } else {
+            assert!(matches!(turn, Poll::Ready(Err(ProviderError::Truncated))));
+        }
+        let why = match failure {
+            Read => CallClosed::Session(LiveError::Closed {
+                code: 1006,
+                reason: "link failed".into(),
+            }),
+            _ => CallClosed::MachineFailed,
+        };
+        assert_eq!(bench.told(), [ended_call(why, true)]);
+        assert!(matches!(
+            bench.turn(),
+            Poll::Ready(Ok(ControlFlow::Break(())))
+        ));
+        assert!(bench.told().is_empty());
+    }
+}
+
+#[test]
+fn a_failed_heartbeat_ends_the_call_announced_in_the_same_turn() {
+    use crate::driver::Opened;
+    use crate::link::{Outgoing, Recv};
+    use crate::session::LinkSession;
+
+    let up = futures::sink::unfold((), |(), item| async move {
+        match item {
+            Outgoing::Ping(_) => Err(ProviderError::Truncated),
+            _ => Ok(()),
+        }
+    });
+    let frames = [
+        json!({"type": "session.created"}),
+        json!({"type": "session.updated"}),
+        created("a"),
+        weather_call(),
+    ];
+    let down = frames.map(|v| Ok(Recv::Frame(LiveLane::Control, v.to_string())));
+    let opened = Opened::duplex(up, futures::stream::iter(down));
+    let mut session = LinkSession::from_opened(Realtime::new(setup()), opened);
+    let clock = crate::kit::Manual::default();
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    for _ in 0..4 {
+        assert!(matches!(
+            session.poll_turn(&mut cx, &clock),
+            Poll::Ready(Ok(ControlFlow::Continue(())))
+        ));
+    }
+    session = session.with_heartbeat(Some(Duration::from_secs(1)));
+    assert!(matches!(
+        session.poll_turn(&mut cx, &clock),
+        Poll::Ready(Err(ProviderError::Truncated))
+    ));
+    let mut events = std::iter::from_fn(|| session.event());
+    assert!(events.any(|e| matches!(e, LiveEvent::ToolCall { call, .. } if call == "c")));
+    let end = ended_call(CallClosed::MachineFailed, false);
+    assert_eq!(events.collect::<Vec<_>>(), [end]);
+}
+
+#[test]
+fn a_full_queue_distinguishes_the_result_from_the_follow_up_request() {
+    for room in [0, 1] {
+        let mut machine = Realtime::new(setup());
+        let mut out = Tx::<LiveSocket, LiveEvent>::default();
+        let reply = machine
+            .replies
+            .named("a")
+            .expect("room")
+            .expect("new reply");
+        let call = machine
+            .replies
+            .call(reply, ("c", "lookup"), "{}".into())
+            .expect("room");
+        out.emit(call.expect("announcement")).expect("emit");
+        machine
+            .replies
+            .answer(reply, "c", "ok".into())
+            .expect("pending");
+        for _ in room..crate::session::Limits::default().reliable_frames {
+            out.send(LiveLane::Control, String::new()).expect("space");
+        }
+        let frame = Input::Frame(LiveLane::Control, done("a", "completed").to_string());
+        assert!(matches!(
+            machine.step(Duration::ZERO, frame, &mut out),
+            Err(ProviderError::Link(crate::error::LinkError::Full { .. }))
+        ));
+        let _ = machine.step(Duration::ZERO, Input::Closed(None), &mut out);
+        let ends: Vec<_> = std::iter::from_fn(|| out.take())
+            .filter_map(|event| match event {
+                LiveEvent::ToolCallEnded { reply, call, end } => Some((reply, call, end)),
+                _ => None,
+            })
+            .collect();
+        let expected = if room == 0 {
+            CallEnd::Closed {
+                why: CallClosed::MachineFailed,
+                unsent: true,
+            }
+        } else {
+            CallEnd::Queued
+        };
+        assert_eq!(ends, [(reply, "c".to_owned(), expected)]);
+    }
+}
+
 #[test]
 fn every_order_of_a_calls_events_ends_the_reply_at_one_step_and_a_cut_one_takes_no_result() {
     let called = json!({"type": "response.function_call_arguments.done", "response_id": "a", "call_id": "c1", "name": "get_weather", "arguments": "{}"});
     let result = || LiveControl::ToolResult {
+        reply: 1,
         call: "c1".into(),
         output: "sunny".into(),
     };
@@ -1077,6 +1236,7 @@ fn a_late_start_that_names_no_reply_in_progress_leaves_the_one_playing() {
 fn on_a_call_a_reply_ends_when_the_provider_stopped_playing_it_and_its_tool_result_goes_then() {
     let called = json!({"type": "response.function_call_arguments.done", "response_id": "a", "call_id": "c1", "name": "get_weather", "arguments": "{}"});
     let result = || LiveControl::ToolResult {
+        reply: 1,
         call: "c1".into(),
         output: "sunny".into(),
     };
@@ -1111,7 +1271,16 @@ fn on_a_call_a_reply_ends_when_the_provider_stopped_playing_it_and_its_tool_resu
     };
     assert_eq!(
         bench.told(),
-        [ended(1), LiveEvent::ReplyStarted { reply: 2 }, ended(2)]
+        [
+            ended(1),
+            LiveEvent::ToolCallEnded {
+                reply: 1,
+                call: "c1".into(),
+                end: CallEnd::Queued
+            },
+            LiveEvent::ReplyStarted { reply: 2 },
+            ended(2)
+        ]
     );
 
     // A result another connection gave settles the call here.
@@ -1119,7 +1288,16 @@ fn on_a_call_a_reply_ends_when_the_provider_stopped_playing_it_and_its_tool_resu
     let mut bench = call();
     bench.read([created("a"), called, done("a", "completed"), given]);
     let res_cmd = bench.control(result());
-    assert!(bench.told().contains(&LiveEvent::Refused {
+    let events = bench.told();
+    assert!(events.contains(&LiveEvent::ToolCallEnded {
+        reply: 1,
+        call: "c1".into(),
+        end: CallEnd::Closed {
+            why: CallClosed::Withdrawn,
+            unsent: false
+        }
+    }));
+    assert!(events.contains(&LiveEvent::Refused {
         command: res_cmd,
         error: LiveError::UnknownCall("c1".into()),
     }));
@@ -1225,7 +1403,12 @@ fn a_sideband_sets_what_its_setup_holds_steers_the_call_and_refuses_what_is_the_
     // It sees the call's tool call and answers it, and it says what the model is to do.
     let called = json!({"type": "response.function_call_arguments.done", "response_id": "a", "call_id": "c1", "name": "get_weather", "arguments": "{}"});
     bench.read([called, done("a", "completed")]);
+    let reply = bench.told().into_iter().find_map(|event| match event {
+        LiveEvent::ToolCall { reply, call, .. } if call == "c1" => Some(reply),
+        _ => None,
+    });
     bench.control(LiveControl::ToolResult {
+        reply: reply.expect("sideband tool call"),
         call: "c1".into(),
         output: "sunny".into(),
     });

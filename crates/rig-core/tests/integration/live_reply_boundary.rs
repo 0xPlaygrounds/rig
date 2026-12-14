@@ -16,8 +16,8 @@ use rig_core::live::{
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::gpt_live::GptLive;
 use rig_core::session::{Clock as SessionClock, LinkSession};
+use rig_http::tungstenite::TungsteniteClient;
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
-use rig_tungstenite::TungsteniteClient;
 use serde_json::{Value, json};
 
 #[derive(Clone)]
@@ -105,8 +105,11 @@ async fn run_boundary_script(
     while !saw_marker {
         let _ = tokio::time::timeout(Duration::from_secs(5), session.turn(&sclock)).await??;
         while let Some(ev) = session.event() {
-            if let LiveEvent::ToolCall { ref call, .. } = ev {
-                pending_calls.push(call.clone());
+            if let LiveEvent::ToolCall {
+                reply, ref call, ..
+            } = ev
+            {
+                pending_calls.push((reply, call.clone()));
             }
             if matches!(ev, LiveEvent::Raw(ref raw) if raw.kind == "test.boundary_done") {
                 saw_marker = true;
@@ -117,10 +120,11 @@ async fn run_boundary_script(
     }
 
     if answer_delegation {
-        for call in pending_calls {
+        for (reply, call) in pending_calls {
             let _ = session.control(
                 sclock.now(),
                 LiveControl::ToolResult {
+                    reply,
                     call,
                     output: "done".into(),
                 },

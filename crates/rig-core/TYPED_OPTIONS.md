@@ -801,16 +801,19 @@ A provider's request options are typed keys, each a `pub const` in its
 and `MapOpt<S, K, V>` an object whose entries are set one at a time. `S` is
 a schema marker, such as `OpenAiChat`: a struct with a private field,
 `pub struct OpenAiChat(());`. A key is declared with a value of its schema,
-`Opt::new(OpenAiChat(()), &["logprobs"])`, so only the schema's own crate
-declares keys of it and no other crate can forge a built-in key; a
-companion crate declares its own schema the same way. A provider takes a
-schema's keys by implementing `Supports<S>`, whose `SECTION` (no default)
+`Opt::new(OpenAiChat(()), &["logprobs"])`. The private witness prevents
+another crate from declaring keys for the `OpenAiChat` schema. It does not reserve
+the destination: another crate can declare its own schema targeting the
+same provider, section and path. A provider takes a schema's keys by
+implementing `Supports<S>`, whose `SECTION` (no default)
 names the one route that sends them, or `SHARED` for every route.
 `OptionSchema::Provider` is the provider an unbound key sets, and
 `key.on::<P>()` binds it to any other `P: Supports<S>`, so a gateway or a
 companion crate reuses another provider's keys without copying them.
-`OptionKey` and `MapOptionKey` are sealed: only `Opt`, `MapOpt` and their
-bound forms implement them.
+Generic helpers take `OptionKey<impl KeyTarget, V>` or
+`MapOptionKey<impl KeyTarget, K, V>` for either form. A bound key has
+target `On<P>`. The key keeps the section chosen by `P` for the original
+schema.
 
 ```rust
 use rig_core::completion::CompletionRequest;
@@ -868,7 +871,7 @@ one path of a reply's `raw` document, declared like a request key with a
 value of its schema, `Extra::new(OpenAiChat(()), &["system_fingerprint"])`,
 so no other crate forges a built-in reply key either. A path segment is an
 object key, or a list index where the value is a list. `.on::<P>()` gives a
-`BoundExtra<P, V>`, and a provider that reads another provider's reply
+`ExtraKey<On<P>, V>`, and a provider that reads another provider's reply
 schema re-exports its keys bound to its own marker: Azure's OpenAI keys, the
 Messages dialects' `STOP_REASON` and `STOP_SEQUENCE`, ChatGPT's Responses
 keys, and the gRPC and Vertex GenerateContent keys. Where a provider reads
@@ -879,7 +882,8 @@ reply-only schema: `OpenAiReply` (both OpenAI routes, both Azure routes, ChatGPT
 `GenerateContentReply` (Gemini, gRPC, Vertex). DeepSeek, Copilot,
 Perplexity and Xiaomi MiMo, which take no request key, declare a reply
 schema of their own, and OpenRouter splits its reply keys into a shared,
-a Chat and a Responses schema. `ExtraKey` is sealed like `OptionKey`.
+a Chat and a Responses schema. A helper taking `ExtraKey<impl KeyTarget, V>`
+can read both bound and unbound keys.
 
 `CompletionResponse::extra(key)` returns `Result<Option<V>,
 serde_json::Error>` and decodes only the key's own field. It is `Ok(None)`

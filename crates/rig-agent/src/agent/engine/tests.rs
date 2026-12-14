@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
 use crate::agent::{
-    CompletionCallAction, CompletionCallEvent, DispatchAction, DispatchEvent, HookStack,
-    InvalidToolCallAction, InvalidToolCallContext, ModelTurnAction, ModelTurnFinished,
-    ObservationAction, OutcomeAction, OutcomeEvent, ReasoningDelta, TextDelta, ToolCallDelta,
+    CompletionCallEvent, DispatchAction, DispatchEvent, HookAction, HookStack,
+    InvalidToolCallAction, InvalidToolCallContext, ModelTurnFinished, OutcomeAction, OutcomeEvent,
+    ReasoningDelta, RetryRequest, TextDelta, ToolCallDelta,
 };
 
 use std::sync::{
@@ -109,17 +109,17 @@ impl AgentHook for RecordingHook {
         &self,
         _: &HookContext,
         _: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         self.record(Event::CompletionCall);
-        CompletionCallAction::continue_run()
+        HookAction::Continue
     }
     async fn on_model_turn_finished(
         &self,
         _: &HookContext,
         _: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         self.record(Event::ModelTurnFinished);
-        ModelTurnAction::continue_run()
+        HookAction::Continue
     }
     async fn on_invalid_tool_call(
         &self,
@@ -151,21 +151,17 @@ impl AgentHook for RecordingHook {
         }
         OutcomeAction::proceed()
     }
-    async fn on_text_delta(&self, _: &HookContext, _: TextDelta<'_>) -> ObservationAction {
+    async fn on_text_delta(&self, _: &HookContext, _: TextDelta<'_>) -> HookAction {
         self.record(Event::TextDelta);
-        ObservationAction::continue_run()
+        HookAction::Continue
     }
-    async fn on_reasoning_delta(
-        &self,
-        _: &HookContext,
-        _: ReasoningDelta<'_>,
-    ) -> ObservationAction {
+    async fn on_reasoning_delta(&self, _: &HookContext, _: ReasoningDelta<'_>) -> HookAction {
         self.record(Event::ReasoningDelta);
-        ObservationAction::continue_run()
+        HookAction::Continue
     }
-    async fn on_tool_call_delta(&self, _: &HookContext, _: ToolCallDelta<'_>) -> ObservationAction {
+    async fn on_tool_call_delta(&self, _: &HookContext, _: ToolCallDelta<'_>) -> HookAction {
         self.record(Event::ToolCallDelta);
-        ObservationAction::continue_run()
+        HookAction::Continue
     }
 }
 
@@ -190,9 +186,9 @@ impl AgentHook for FinishLifecycleHook {
         &self,
         _ctx: &HookContext,
         event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         *self.pending_prompt.lock().expect("pending prompt") = Some(event.prompt.clone());
-        CompletionCallAction::continue_run()
+        HookAction::Continue
     }
 
     async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
@@ -224,9 +220,9 @@ impl AgentHook for FinishLifecycleHook {
         &self,
         _ctx: &HookContext,
         _event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         self.model_turns.fetch_add(1, SeqCst);
-        ModelTurnAction::continue_run()
+        HookAction::Continue
     }
 }
 
@@ -350,12 +346,12 @@ impl AgentHook for TurnIdentityHook {
         &self,
         _ctx: &HookContext,
         event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         self.turns
             .lock()
             .expect("turn identities")
             .push(event.identity.clone());
-        ModelTurnAction::continue_run()
+        HookAction::Continue
     }
 
     async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
@@ -489,13 +485,13 @@ async fn retried_turn_reports_the_retried_attempts_own_identity() {
             &self,
             _ctx: &HookContext,
             event: ModelTurnFinished<'_>,
-        ) -> ModelTurnAction {
+        ) -> HookAction<RetryRequest> {
             let mut seen = self.seen.lock().expect("retry identities");
             seen.push(event.identity.provider_request_id.clone());
             if seen.len() == 1 {
-                ModelTurnAction::repeat()
+                HookAction::repeat()
             } else {
-                ModelTurnAction::continue_run()
+                HookAction::Continue
             }
         }
     }
@@ -2656,8 +2652,8 @@ async fn required_with_empty_active_tools_errors_locally_without_provider_call()
             &self,
             _ctx: &HookContext,
             _event: CompletionCallEvent<'_>,
-        ) -> CompletionCallAction {
-            CompletionCallAction::patch(RequestPatch::new().active_tools(Vec::<String>::new()))
+        ) -> HookAction<RequestPatch> {
+            HookAction::Apply(RequestPatch::new().active_tools(Vec::<String>::new()))
         }
     }
 
@@ -2698,8 +2694,8 @@ async fn specific_naming_filtered_out_tool_errors_locally_without_provider_call(
             &self,
             _ctx: &HookContext,
             _event: CompletionCallEvent<'_>,
-        ) -> CompletionCallAction {
-            CompletionCallAction::patch(RequestPatch::new().active_tools(["add"]))
+        ) -> HookAction<RequestPatch> {
+            HookAction::Apply(RequestPatch::new().active_tools(["add"]))
         }
     }
 
@@ -2750,11 +2746,11 @@ impl AgentHook for TerminateOn {
         &self,
         _: &HookContext,
         _: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         if self.0 == TerminatePoint::CompletionCall {
-            CompletionCallAction::stop("stop here")
+            HookAction::stop("stop here")
         } else {
-            CompletionCallAction::continue_run()
+            HookAction::Continue
         }
     }
     async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
@@ -3578,8 +3574,8 @@ impl AgentHook for ExtraContextHook {
         &self,
         _ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
-        CompletionCallAction::patch(RequestPatch::new().context(hook_doc(self.id, self.text)))
+    ) -> HookAction<RequestPatch> {
+        HookAction::Apply(RequestPatch::new().context(hook_doc(self.id, self.text)))
     }
 }
 
@@ -3914,8 +3910,8 @@ async fn history_patch_changes_sent_messages_not_transcript_on_both_surfaces() {
             &self,
             _ctx: &HookContext,
             _event: CompletionCallEvent<'_>,
-        ) -> CompletionCallAction {
-            CompletionCallAction::patch(RequestPatch::new().history([Message::user(SENTINEL)]))
+        ) -> HookAction<RequestPatch> {
+            HookAction::Apply(RequestPatch::new().history([Message::user(SENTINEL)]))
         }
     }
 
@@ -4122,26 +4118,26 @@ impl AgentHook for RegisterLateFinalResultTool {
         &self,
         ctx: &HookContext,
         _event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         if ctx.turn() == 1 {
             self.handle.add_tool(FinalResultTool);
         }
 
-        ModelTurnAction::continue_run()
+        HookAction::Continue
     }
 
     async fn on_completion_call(
         &self,
         ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         if ctx.turn() == 2
             && let Some(patch) = &self.second_turn_patch
         {
-            return CompletionCallAction::patch(patch.clone());
+            return HookAction::Apply(patch.clone());
         }
 
-        CompletionCallAction::continue_run()
+        HookAction::Continue
     }
 }
 
@@ -4226,8 +4222,8 @@ impl AgentHook for ActiveToolsAddOnly {
         &self,
         _ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
-        CompletionCallAction::patch(RequestPatch::new().active_tools(["add"]))
+    ) -> HookAction<RequestPatch> {
+        HookAction::Apply(RequestPatch::new().active_tools(["add"]))
     }
 }
 
@@ -4563,7 +4559,7 @@ impl AgentHook for BoundedResponseRetry {
         &self,
         ctx: &HookContext,
         event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         let has_rejected_text = event.content.iter().any(
             |content| matches!(content, AssistantContent::Text(text) if text.text == self.rejected_text),
         );
@@ -4572,7 +4568,7 @@ impl AgentHook for BoundedResponseRetry {
         let rejected =
             has_rejected_text || (self.rejected_text.is_empty() && event.content.is_empty());
         if !rejected {
-            return ModelTurnAction::continue_run();
+            return HookAction::Continue;
         }
 
         let attempt = ctx
@@ -4583,15 +4579,15 @@ impl AgentHook for BoundedResponseRetry {
                 *attempt
             });
         if attempt > self.max_retries {
-            return ModelTurnAction::stop(format!(
+            return HookAction::stop(format!(
                 "response retry limit ({}) exceeded",
                 self.max_retries
             ));
         }
 
         match self.mode {
-            TestRetryMode::Repeat => ModelTurnAction::repeat(),
-            TestRetryMode::Feedback(feedback) => ModelTurnAction::retry_with_feedback(feedback),
+            TestRetryMode::Repeat => HookAction::repeat(),
+            TestRetryMode::Feedback(feedback) => HookAction::retry_with_feedback(feedback),
         }
     }
 }
@@ -4658,8 +4654,8 @@ impl AgentHook for AlwaysRepeatModelTurn {
         &self,
         _ctx: &HookContext,
         _event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
-        ModelTurnAction::repeat()
+    ) -> HookAction<RetryRequest> {
+        HookAction::repeat()
     }
 }
 
@@ -4767,7 +4763,7 @@ impl AgentHook for BarrierResponseRetry {
         &self,
         ctx: &HookContext,
         event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         let rejected = event.content.iter().any(
             |content| matches!(content, AssistantContent::Text(text) if text.text == "rejected"),
         );
@@ -4810,7 +4806,7 @@ async fn concurrent_runs_of_same_agent_have_independent_retry_budgets() {
 
 mod run_lifecycle {
     use super::*;
-    use crate::agent::hook::{RunSettled, RunStart, RunStartAction, SettledOutcome};
+    use crate::agent::hook::{RunSettled, RunStart, SettledOutcome};
 
     /// Records run-start firings, the prompt each completion call carried,
     /// and every settle outcome — enough to pin the whole run lifecycle.
@@ -4824,28 +4820,32 @@ mod run_lifecycle {
     }
 
     impl AgentHook for LifecycleProbe {
-        async fn on_run_start(&self, _ctx: &HookContext, event: RunStart<'_>) -> RunStartAction {
+        async fn on_run_start(
+            &self,
+            _ctx: &HookContext,
+            event: RunStart<'_>,
+        ) -> HookAction<Message> {
             self.starts.fetch_add(1, SeqCst);
             if self.stop_on_start {
-                return RunStartAction::stop("vetoed at start");
+                return HookAction::stop("vetoed at start");
             }
             if self.rewrite_on_start {
                 let current = event.prompt.rag_text().unwrap_or_default();
-                return RunStartAction::rewrite(Message::user(format!("{current} (rewritten)")));
+                return HookAction::rewrite(Message::user(format!("{current} (rewritten)")));
             }
-            RunStartAction::Continue
+            HookAction::Continue
         }
 
         async fn on_completion_call(
             &self,
             _ctx: &HookContext,
             event: CompletionCallEvent<'_>,
-        ) -> CompletionCallAction {
+        ) -> HookAction<RequestPatch> {
             self.seen_prompts
                 .lock()
                 .expect("prompts")
                 .push(event.prompt.rag_text().unwrap_or_default());
-            CompletionCallAction::Continue
+            HookAction::Continue
         }
 
         async fn on_run_settled(&self, _ctx: &HookContext, event: RunSettled<'_>) {
@@ -5214,11 +5214,11 @@ impl AgentHook for CompletionPairingHook {
         OutcomeAction::proceed()
     }
 
-    async fn on_text_delta(&self, _: &HookContext, _: TextDelta<'_>) -> ObservationAction {
+    async fn on_text_delta(&self, _: &HookContext, _: TextDelta<'_>) -> HookAction {
         if self.stop_on_text_delta {
-            ObservationAction::stop("stop mid-stream")
+            HookAction::stop("stop mid-stream")
         } else {
-            ObservationAction::continue_run()
+            HookAction::Continue
         }
     }
 }
@@ -5605,8 +5605,8 @@ async fn model_turn_stop_closes_its_completion_dispatch_once() -> anyhow::Result
             &self,
             _: &HookContext,
             _: ModelTurnFinished<'_>,
-        ) -> ModelTurnAction {
-            ModelTurnAction::stop("enough")
+        ) -> HookAction<RetryRequest> {
+            HookAction::stop("enough")
         }
     }
 
@@ -5890,7 +5890,7 @@ impl AgentHook for RetryFirstOutputToolHook {
         &self,
         ctx: &HookContext,
         event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         let has_output_tool = event.content.iter().any(|part| {
             matches!(
                 part,
@@ -5898,12 +5898,12 @@ impl AgentHook for RetryFirstOutputToolHook {
             )
         });
         if !has_output_tool || ctx.scratchpad().get::<OutputToolRetryFired>().is_some() {
-            return ModelTurnAction::continue_run();
+            return HookAction::Continue;
         }
         ctx.scratchpad().insert(OutputToolRetryFired);
         match self.mode {
-            TestRetryMode::Repeat => ModelTurnAction::repeat(),
-            TestRetryMode::Feedback(feedback) => ModelTurnAction::retry_with_feedback(feedback),
+            TestRetryMode::Repeat => HookAction::repeat(),
+            TestRetryMode::Feedback(feedback) => HookAction::retry_with_feedback(feedback),
         }
     }
 }

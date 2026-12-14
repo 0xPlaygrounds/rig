@@ -1,10 +1,11 @@
 //! The HTTP transport: any [`HttpClientExt`] sends [`Encoded`] requests and
 //! delivers their replies as [`WireFrame`]s. It owns every HTTP concern:
 //! headers, framing, status and content-type checks, and request ids.
+//! The wire's error scrubbing applies to failed chunks even after a
+//! successful status and earlier frames.
 
 use std::collections::VecDeque;
-use std::pin::Pin;
-use std::task::{Context, Poll, ready};
+use std::task::{Poll, ready};
 
 use futures::StreamExt;
 
@@ -33,8 +34,8 @@ where
             relaxed_content_type,
             scrub_error_body,
         } = payload;
-        let Exchange { mode, extensions } = exchange;
-        request.extensions_mut().extend(extensions);
+        let mode = exchange.mode;
+        request.extensions_mut().extend(exchange.extensions);
         // A whole reply has nothing to stream: it is read as a unary one is,
         // so its document is a fact of the reply in both modes.
         let streamed = framing.framer().filter(|_| mode == Mode::Streaming);
@@ -55,204 +56,114 @@ where
             .get::<MaxResponseBytes>()
             .map(|limit| limit.0);
         accept_header(&mut request, framing);
+        let path = request.uri().path().to_owned();
+        let request = request.map(|body| match body {
+            Body::Bytes(bytes) => RequestBody::Bytes(bytes.into()),
+            Body::Multipart(form) => RequestBody::Multipart(form),
+        });
+        let provisional = exchange.provisional;
         let exchange = HttpExchange {
             framing,
             request_id_header,
             relaxed_content_type,
             scrub_error_body,
-            path: request.uri().path().to_owned(),
             max_response_bytes,
         };
         let http = self.clone();
-        Opening::new(async move { Ok(exchange.exchange(&http, request, streamed).await) })
+        Opening::new(async move {
+            let opened = match HttpClientExt::send(&http, request).await {
+                Ok(response) => exchange.reply(response, streamed, provisional).await,
+                Err(error) => Opened::failed(exchange.rejection(error)),
+            };
+            Ok(opened.with_route(path))
+        })
     }
 }
 
-/// What one request's exchange needs besides the client.
 struct HttpExchange {
     framing: Framing,
     request_id_header: Option<&'static str>,
     relaxed_content_type: bool,
     scrub_error_body: bool,
-    path: String,
     max_response_bytes: Option<usize>,
 }
 
 impl HttpExchange {
-    /// Send `request` and frame its reply: as it arrives through `streamed`,
-    /// or read whole. A non-success reply and one that is not the event
-    /// stream an SSE wire asked for fail it, the same way in both modes.
-    async fn exchange<H: HttpClientExt>(
+    async fn reply(
         self,
-        http: &H,
-        request: http::Request<Body>,
+        response: http::Response<http_client::BoxedStream>,
         streamed: Option<Framer>,
+        provisional: Option<super::PendingRefusal>,
     ) -> Opened<WireFrame> {
-        let (parts, body) = request.into_parts();
-        let body = match body {
-            Body::Bytes(bytes) => RequestBody::Bytes(bytes.into()),
-            Body::Multipart(form) => RequestBody::Multipart(form),
-        };
-        let response = match http.send(http::Request::from_parts(parts, body)).await {
-            Ok(response) => response,
-            // A middleware hook may refuse a reply with its status and headers.
-            Err(error) => {
-                let request_id = error
-                    .non_success_headers()
-                    .and_then(|headers| request_id_from(headers, self.request_id_header));
-                let error = self.classify_http_error(error, request_id);
-                return self.failed(error, None);
-            }
-        };
-        let request_id = request_id_from(response.headers(), self.request_id_header);
-        let response = if !response.status().is_success()
-            && let Some(limit) = self.max_response_bytes
-        {
-            let (parts, body) = response.into_parts();
-            let read = http_client::read_bounded(body, limit).await;
-            if read.truncated {
-                let failed = self.failed(
-                    ProviderError::TooLarge { limit },
-                    (!self.scrub_error_body).then_some(request_id).flatten(),
-                );
-                return if self.scrub_error_body {
-                    failed
-                } else {
-                    failed.with_http(parts.status, parts.headers)
-                };
-            }
-            let text = match read.failure {
-                Some(_) if read.bytes.is_empty() => String::new(),
-                _ => {
-                    const MAX_ERROR_BODY: usize = 64 * 1024;
-                    let bytes = read
-                        .bytes
-                        .strip_prefix(b"\xef\xbb\xbf")
-                        .unwrap_or(&read.bytes);
-                    let capped = bytes.get(..MAX_ERROR_BODY).unwrap_or(bytes);
-                    let mut out = String::from_utf8_lossy(capped).into_owned();
-                    if bytes.len() > MAX_ERROR_BODY {
-                        out.push_str("\n[Response body truncated after 64 KiB]");
-                    }
-                    out
-                }
-            };
-            let error =
-                http_client::Error::non_success_with_details(parts.status, parts.headers, text);
-            let error = self.classify_http_error(error, request_id);
-            return self.failed(error, None);
-        } else {
-            match http_client::reject_non_success(response).await {
-                Ok(response) => response,
-                // The error carries the id, so the reply does not report it twice.
-                Err(error) => {
-                    let error = self.classify_http_error(error, request_id);
-                    return self.failed(error, None);
-                }
-            }
-        };
         let (parts, body) = response.into_parts();
-        // The status said success, but an SSE framer over a body that is not
-        // an event stream yields no frames at all, which would fold to a
-        // contentless success. The reply the provider actually sent is the
-        // error.
-        if let Some(rejected) =
-            wrong_content_type(&parts.headers, self.framing, self.relaxed_content_type)
-        {
-            let error = self.classify_http_error(rejected, None);
-            let failed = self.failed(
-                error,
-                (!self.scrub_error_body).then_some(request_id).flatten(),
-            );
-            return if self.scrub_error_body {
-                failed
-            } else {
-                failed.with_http(parts.status, parts.headers)
-            };
-        }
-        let opened = match streamed {
-            Some(framer) => Opened::new(Framed {
-                body: Some(body),
-                framer,
-                ready: VecDeque::new(),
-                max_bytes: self.max_response_bytes,
-                bytes_read: 0,
-            }),
-            None => match self.max_response_bytes {
-                Some(limit) => {
-                    let read = http_client::read_bounded(body, limit).await;
-                    if read.truncated {
-                        let failed = self.failed(
-                            ProviderError::TooLarge { limit },
-                            (!self.scrub_error_body).then_some(request_id).flatten(),
-                        );
-                        return if self.scrub_error_body {
-                            failed
-                        } else {
-                            failed.with_http(parts.status, parts.headers)
-                        };
-                    }
-                    if let Some(error) = read.failure {
-                        let error = self.classify_http_error(error, None);
-                        return self.failed(
-                            error,
-                            (!self.scrub_error_body).then_some(request_id).flatten(),
-                        );
-                    }
-                    self.whole(&read.bytes)
+        let status = parts.status;
+        let mut headers = parts.headers;
+        let scrub = self.scrub_error_body;
+        let id_header = self.request_id_header;
+        let result = if !status.is_success() {
+            // Only a pending read needs a witness. Retire it before a wrapper
+            // can recover and open another request on this attempt.
+            let details = http_client::Error::non_success_with_details;
+            if let Some(slot) = &provisional {
+                let mut head = self.rejection(details(status, headers.clone(), String::new()));
+                if let ProviderError::ProviderResponse(response) = &mut head {
+                    response.body_stalled = true;
                 }
-                None => match http_client::read_all(body).await {
-                    Ok(body) => self.whole(&body),
-                    Err(error) => {
-                        let error = self.classify_http_error(error, None);
-                        return self.failed(
-                            error,
-                            (!self.scrub_error_body).then_some(request_id).flatten(),
-                        );
-                    }
-                },
-            },
+                *crate::lock(slot) = Some(Box::new(head));
+            }
+            let read_headers = if scrub {
+                std::mem::take(&mut headers)
+            } else {
+                headers.clone()
+            };
+            Ok(Opened::new(futures::stream::once(async move {
+                let error = match self.max_response_bytes {
+                    Some(limit) => http_client::read_limited_error_body(body, limit)
+                        .await
+                        .map(|text| details(status, read_headers, text))
+                        .ok_or(ProviderError::TooLarge { limit }),
+                    None => Ok(http_client::into_status_error(status, read_headers, body).await),
+                };
+                if let Some(slot) = provisional {
+                    *crate::lock(&slot) = None;
+                }
+                Err(self.rejection(error?))
+            })))
+        } else if let Some(error) =
+            wrong_content_type(&headers, self.framing, self.relaxed_content_type)
+        {
+            Err(self.rejection(error))
+        } else if let Some(framer) = streamed {
+            Ok(framed(body, framer, self))
+        } else {
+            self.whole(body).await
         };
+        let failed = !status.is_success() || result.is_err();
+        let opened = result.unwrap_or_else(Opened::failed);
+        if scrub && failed {
+            return opened;
+        }
         opened
-            .with_request_id(request_id)
-            .with_http(parts.status, parts.headers)
-            .with_route(self.path)
+            .with_request_id(request_id_from(&headers, id_header))
+            .with_http(status, headers)
     }
 
-    fn classify_http_error(
-        &self,
-        error: http_client::Error,
-        request_id: Option<String>,
-    ) -> ProviderError {
-        let mut classified = ProviderError::from_transport_error(error);
+    fn rejection(&self, error: http_client::Error) -> ProviderError {
+        let classified = ProviderError::from_transport_error(error);
         if !self.scrub_error_body {
-            return classified.with_provider_request_id(request_id);
+            let id = classified
+                .provider_response_headers()
+                .and_then(|headers| request_id_from(headers, self.request_id_header));
+            return classified.with_provider_request_id(id);
         }
-        let class = classified.failure_class();
-        let now = std::time::UNIX_EPOCH
-            + web_time::SystemTime::now()
-                .duration_since(web_time::UNIX_EPOCH)
-                .unwrap_or_default();
-        let retry_after_hint = classified.report().retry_after(now);
         match classified {
-            ProviderError::ProviderResponse(ref mut response) => {
-                response.scrubbed_class = Some(class);
-                response.retry_after_hint =
-                    crate::provider_response::CompactRetryAfter::from_duration(retry_after_hint);
-                response.transient = Some(class.is_transient());
-                response.refusal = matches!(class, crate::error::FailureClass::Refusal);
-                response.headers = None;
-                response.provider_request_id = None;
-                response.code = None;
-                response.body = match response.status {
-                    Some(code) => format!("HTTP {} ({class})", code.as_u16()),
-                    None => format!("provider error ({class})"),
-                };
-                classified
+            ProviderError::ProviderResponse(response) => {
+                ProviderError::ProviderResponse(response.scrubbed())
             }
             other => {
-                let detail = format!("HTTP transport error ({})", other.failure_class());
-                let scrubbed = if other.failure_class().is_transient() {
+                let class = other.failure_class();
+                let detail = format!("HTTP transport error ({class})");
+                let scrubbed = if class.is_transient() {
                     http_client::Error::transient(detail)
                 } else {
                     http_client::Error::permanent(detail)
@@ -262,16 +173,22 @@ impl HttpExchange {
         }
     }
 
-    fn failed(&self, error: ProviderError, request_id: Option<String>) -> Opened<WireFrame> {
-        Opened::failed(error)
-            .with_request_id(request_id)
-            .with_route(self.path.clone())
-    }
-
-    /// A whole reply, framed the way a stream is framed: a wire whose unary
-    /// reply is an event stream would otherwise hand its decoder a document
-    /// it cannot parse.
-    fn whole(&self, body: &[u8]) -> Opened<WireFrame> {
+    async fn whole(
+        &self,
+        body: http_client::BoxedStream,
+    ) -> Result<Opened<WireFrame>, ProviderError> {
+        let bytes = match self.max_response_bytes {
+            Some(limit) => {
+                let read = http_client::read_bounded(body, limit).await;
+                if read.truncated {
+                    return Err(ProviderError::TooLarge { limit });
+                }
+                read.failure.map_or(Ok(read.bytes), Err)
+            }
+            None => http_client::read_all(body).await,
+        }
+        .map_err(|error| self.rejection(error))?;
+        let body = bytes.as_ref();
         let document = serde_json::from_slice(body).ok();
         let mut frames = self.framing.split(body);
         let mut opened = match frames.pop() {
@@ -282,78 +199,65 @@ impl HttpExchange {
             )),
         };
         opened.meta.document = document;
-        opened
+        Ok(opened)
     }
 }
 
-/// A streamed reply's frames, split from its body as it arrives. A chunk is
-/// read only once the frames of the one before were taken.
-struct Framed {
-    /// `None` once the body ended or a frame failed.
-    body: Option<http_client::BoxedStream>,
-    framer: Framer,
-    ready: VecDeque<Result<WireFrame, ProviderError>>,
-    max_bytes: Option<usize>,
-    bytes_read: usize,
-}
-
-impl futures::Stream for Framed {
-    type Item = Result<WireFrame, ProviderError>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        /// Maximum consecutive chunks that produce zero wire frames (for
-        /// example SSE comment-only keepalives) before yielding back to the
-        /// executor so deadlines and sibling tasks stay responsive.
-        const MAX_EMPTY_CHUNKS: usize = 64;
-
-        let this = self.get_mut();
-        let mut empty_chunks = 0usize;
-        loop {
-            if let Some(frame) = this.ready.pop_front() {
-                // A failure is the last frame.
-                if frame.is_err() {
-                    (this.body, this.ready) = Default::default();
-                }
-                return Poll::Ready(Some(frame));
+/// Drain each chunk before reading another. A failure is the last frame.
+fn framed(
+    body: http_client::BoxedStream,
+    mut framer: Framer,
+    exchange: HttpExchange,
+) -> Opened<WireFrame> {
+    let limit = exchange.max_response_bytes;
+    let mut body = Some(body);
+    let mut remaining = limit.unwrap_or_default();
+    let mut frames = VecDeque::new();
+    Opened::new(futures::stream::poll_fn(move |cx| {
+        // Yield even on an endless run of ready SSE keepalives.
+        for _ in 0..64 {
+            if !frames.is_empty() {
+                break;
             }
-            let Some(body) = &mut this.body else {
+            let Some(stream) = &mut body else {
                 return Poll::Ready(None);
             };
-            match ready!(body.poll_next_unpin(cx)) {
-                Some(Ok(chunk)) => {
-                    let next_bytes = this.bytes_read.checked_add(chunk.len());
-                    if let Some(limit) = this.max_bytes
-                        && next_bytes.is_none_or(|total| total > limit)
-                    {
-                        this.body = None;
-                        this.ready.clear();
-                        return Poll::Ready(Some(Err(ProviderError::TooLarge { limit })));
-                    }
-                    this.bytes_read = next_bytes.unwrap_or(usize::MAX);
-                    this.ready.extend(this.framer.push(&chunk).map(|frame| {
-                        frame.map_err(|size| {
-                            ProviderError::Response(format!("the reply sent a frame of {size}"))
-                        })
-                    }));
-                    if this.ready.is_empty() {
-                        empty_chunks = empty_chunks.saturating_add(1);
-                        if empty_chunks >= MAX_EMPTY_CHUNKS {
-                            cx.waker().wake_by_ref();
-                            return Poll::Pending;
-                        }
-                    }
-                }
+            let chunk = match ready!(stream.poll_next_unpin(cx)) {
+                Some(Ok(chunk)) => chunk,
                 Some(Err(error)) => {
-                    this.ready
-                        .push_back(Err(ProviderError::from_transport_error(error)));
+                    body = None;
+                    return Poll::Ready(Some(Err(exchange.rejection(error))));
                 }
                 None => {
-                    this.body = None;
-                    this.ready.extend(this.framer.finish().map(Ok));
+                    body = None;
+                    return Poll::Ready(framer.finish().map(Ok));
+                }
+            };
+            if let Some(limit) = limit {
+                let Some(left) = remaining.checked_sub(chunk.len()) else {
+                    body = None;
+                    return Poll::Ready(Some(Err(ProviderError::TooLarge { limit })));
+                };
+                remaining = left;
+            }
+            for frame in framer.push(&chunk) {
+                match frame {
+                    Ok(frame) => frames.push_back(Ok(frame)),
+                    Err(size) => {
+                        body = None;
+                        let detail = format!("the reply sent a frame of {size}");
+                        frames.push_back(Err(ProviderError::Response(detail)));
+                        break;
+                    }
                 }
             }
         }
-    }
+        if let Some(frame) = frames.pop_front() {
+            return Poll::Ready(Some(frame));
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }))
 }
 
 /// The provider's transport request id, when it names such a header and the

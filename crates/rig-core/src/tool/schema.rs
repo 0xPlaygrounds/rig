@@ -106,10 +106,11 @@ pub fn apply_optional_arguments(schema: &mut Value, optional: OptionalArguments)
     if let Some(additional) = object.get_mut("additionalProperties") {
         apply_optional_arguments(additional, optional);
     }
-    match optional {
-        OptionalArguments::Omittable => strip_optional_nulls(object),
-        OptionalArguments::NullableRequired => make_optional_nullable_required(object),
-    }
+    let policy = match optional {
+        OptionalArguments::Omittable => OptionalProperty::OmitNull,
+        OptionalArguments::NullableRequired => OptionalProperty::RequireNullable,
+    };
+    transform_optional_properties(object, policy);
 }
 
 /// Normalize one subschema and strip `null` from non-required properties.
@@ -118,7 +119,7 @@ fn plain_omittable(schema: &mut Schema) {
         return;
     };
     normalize_object(schema);
-    strip_optional_nulls(schema);
+    transform_optional_properties(schema, OptionalProperty::OmitNull);
 }
 
 /// Normalize one subschema and turn every non-required property into a
@@ -130,35 +131,7 @@ fn plain_nullable_required(schema: &mut Schema) {
         return;
     };
     normalize_object(schema);
-    require_all_properties(schema);
-}
-
-fn require_all_properties(schema: &mut serde_json::Map<String, Value>) {
-    let existing: Vec<String> = schema
-        .get("required")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    let Some(Value::Object(properties)) = schema.get("properties") else {
-        return;
-    };
-    let mut required = existing;
-    for name in properties.keys() {
-        if !required.iter().any(|entry| entry == name) {
-            required.push(name.clone());
-        }
-    }
-    if !required.is_empty() {
-        schema.insert(
-            "required".to_owned(),
-            Value::Array(required.into_iter().map(Value::String).collect()),
-        );
-    }
+    transform_optional_properties(schema, OptionalProperty::RequireUnchanged);
 }
 
 fn normalize_object(schema: &mut serde_json::Map<String, Value>) {
@@ -174,43 +147,43 @@ fn normalize_object(schema: &mut serde_json::Map<String, Value>) {
     }
 }
 
-fn strip_optional_nulls(schema: &mut serde_json::Map<String, Value>) {
-    let required = schema.get("required").cloned().unwrap_or_default();
-    if let Some(Value::Object(properties)) = schema.get_mut("properties") {
-        let required = required.as_array().map(Vec::as_slice).unwrap_or_default();
-        properties
-            .iter_mut()
-            .filter(|(name, _)| !required.iter().any(|r| r.as_str() == Some(name.as_str())))
-            .for_each(|(_, property)| omit_null(property));
-    }
+enum OptionalProperty {
+    OmitNull,
+    RequireUnchanged,
+    RequireNullable,
 }
 
-fn make_optional_nullable_required(schema: &mut serde_json::Map<String, Value>) {
-    let existing: Vec<String> = schema
+fn transform_optional_properties(
+    schema: &mut serde_json::Map<String, Value>,
+    policy: OptionalProperty,
+) {
+    let mut required: Vec<Value> = schema
         .get("required")
         .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry.is_string())
+        .cloned()
+        .collect();
     let Some(Value::Object(properties)) = schema.get_mut("properties") else {
         return;
     };
-    let mut required = existing;
     for (name, property) in properties.iter_mut() {
-        if !required.iter().any(|entry| entry == name) {
-            add_null(property);
-            required.push(name.clone());
+        if required.iter().any(|entry| entry == name.as_str()) {
+            continue;
         }
+        match policy {
+            OptionalProperty::OmitNull => {
+                omit_null(property);
+                continue;
+            }
+            OptionalProperty::RequireUnchanged => {}
+            OptionalProperty::RequireNullable => add_null(property),
+        }
+        required.push(Value::String(name.clone()));
     }
-    if !required.is_empty() {
-        schema.insert(
-            "required".to_owned(),
-            Value::Array(required.into_iter().map(Value::String).collect()),
-        );
+    if !matches!(policy, OptionalProperty::OmitNull) && !required.is_empty() {
+        schema.insert("required".to_owned(), Value::Array(required));
     }
 }
 

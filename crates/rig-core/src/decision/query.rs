@@ -18,13 +18,15 @@ use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use crate::wire::Wire;
 
 use super::types::{
-    Answer, ChoiceOption, ChoiceValue, Decide, DecisionInput, DecisionRequest, Question,
-    ScoreLevel, validate_answer, validate_question,
+    Answer, ChoiceOption, ChoiceValue, Decide, DecisionInput, DecisionRequest, DecisionSources,
+    MAX_CHOICES, MAX_LEVELS, Question, ScoreLevel, valid_content, validate_answer,
+    validate_level_count, validate_question, validate_questions,
 };
 
 /// Typed answers together with provider metadata.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EvaluationResult<A> {
+    sources: Option<DecisionSources>,
     /// Answers with the structure determined by the query.
     pub answers: A,
     /// Model identifier returned by the provider, when reported.
@@ -35,9 +37,24 @@ pub struct EvaluationResult<A> {
     pub provider_request_id: Option<String>,
 }
 
+impl<A> std::fmt::Debug for EvaluationResult<A> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EvaluationResult").finish_non_exhaustive()
+    }
+}
+
+impl<A> EvaluationResult<A> {
+    /// Original tokens indexed by collected question, never by projected output.
+    pub fn sources(&self) -> Option<&DecisionSources> {
+        self.sources.as_ref()
+    }
+}
+
 /// Typed evaluation of a [`Query`] over any [`Model`] whose wire serves [`Decide`].
 pub trait Evaluate {
     /// Evaluate `state` against `questions` in one call and validate the typed answers.
+    /// Reject empty batches, invalid questions and repeated names before serializing
+    /// `state`, including for custom queries and wires.
     ///
     /// ```compile_fail
     /// use rig_core::decision::{DynamicScoreAnswer, Evaluate, EvaluationResult, Predicate, Query};
@@ -72,22 +89,30 @@ where
         S: Serialize + WasmCompatSync,
         Q: Query,
     {
+        self.evaluate_with_sources(state, questions, 0).await
+    }
+}
+
+impl<W, T> Model<W, T>
+where
+    W: Wire<Op = Decide> + WasmCompatSend + WasmCompatSync,
+    T: Transport<W>,
+{
+    /// Evaluate and retain original JSON for supported wires when the reply fits
+    /// `limit` bytes. See [`DecisionRequest::source_limit`].
+    pub async fn evaluate_with_sources<S, Q>(
+        &self,
+        state: &S,
+        questions: Q,
+        limit: usize,
+    ) -> Result<EvaluationResult<Q::Output>, ProviderError>
+    where
+        S: Serialize + WasmCompatSync,
+        Q: Query,
+    {
         let mut definitions = Vec::new();
         questions.collect(None, &mut definitions)?;
-        if definitions.is_empty() {
-            return Err(ProviderError::request("at least one question is required"));
-        }
-        let mut names = BTreeSet::new();
-        for question in &definitions {
-            validate_question(question)?;
-            if let Some(name) = question.name()
-                && !names.insert(name.to_owned())
-            {
-                return Err(ProviderError::request(
-                    "question IDs must be nonempty and unique",
-                ));
-            }
-        }
+        validate_questions(&definitions, validate_question).map_err(|(_, err)| err)?;
         let state_value = serde_json::to_value(state)
             .map_err(|_| ProviderError::request("failed to serialize decision input"))?;
         let input = match state_value {
@@ -97,7 +122,9 @@ where
             Value::String(text) => DecisionInput::Text(text),
             other => DecisionInput::Value(other),
         };
-        let response = self.call(DecisionRequest::new(input, definitions)).await?;
+        let mut request = DecisionRequest::new(input, definitions);
+        request.source_limit = limit;
+        let response = self.call(request).await?;
         let (answers, rest) = questions.decode(&response.answers)?;
         if !rest.is_empty() {
             return Err(ProviderError::Response(
@@ -105,6 +132,7 @@ where
             ));
         }
         Ok(EvaluationResult {
+            sources: response.answers.sources,
             answers,
             model: response.model,
             usage: response.usage,
@@ -121,7 +149,8 @@ pub trait Query: WasmCompatSend + WasmCompatSync {
     /// Append this query's questions into `out`, applying `name` to a single leaf question.
     fn collect(&self, name: Option<&str>, out: &mut Vec<Question>) -> Result<(), ProviderError>;
 
-    /// Validate and consume this query's answers from the front of `answers`.
+    /// Validate and consume the prefix for this query. Pass answers in question order
+    /// with wire labels already normalized. Typed leaves reject refusals.
     fn decode<'a>(
         &self,
         answers: &'a [Answer],
@@ -209,10 +238,7 @@ pub struct PredicateAnswer {
 
 fn content(value: impl Serialize) -> Result<Value, ProviderError> {
     let value = serde_json::to_value(value)?;
-    if !matches!(
-        value,
-        Value::String(_) | Value::Object(_) | Value::Array(_) | Value::Null
-    ) {
+    if !valid_content(&value) {
         return Err(ProviderError::request(
             "question content must be a string, object, array, or null",
         ));
@@ -220,12 +246,34 @@ fn content(value: impl Serialize) -> Result<Value, ProviderError> {
     Ok(value)
 }
 
-fn take_one(answers: &[Answer]) -> Result<(&Answer, &[Answer]), ProviderError> {
-    answers.split_first().ok_or_else(|| {
-        ProviderError::Response("response returned fewer answers than requested questions".into())
-    })
+fn description(value: Value) -> Option<Value> {
+    (!value.is_null()).then_some(value)
 }
 
+impl Question {
+    fn named_copy(&self, name: Option<&str>) -> Self {
+        match name {
+            Some(id) => self.clone().with_name(id),
+            None => self.clone(),
+        }
+    }
+
+    fn take_one<'a>(
+        &self,
+        answers: &'a [Answer],
+    ) -> Result<(&'a Answer, &'a [Answer]), ProviderError> {
+        let (answer, rest) = answers.split_first().ok_or_else(|| {
+            ProviderError::Response(
+                "response returned fewer answers than requested questions".into(),
+            )
+        })?;
+        // Direct callers and custom queries can supply a different slice.
+        validate_answer(self, answer)?;
+        Ok((answer, rest))
+    }
+}
+
+// After take_one validates the kind, only a refusal can lack the typed payload.
 fn refused_error() -> ProviderError {
     ProviderError::Response("question refused".into())
 }
@@ -238,18 +286,16 @@ fn decode_choice_value<T: DeserializeOwned>(value: &ChoiceValue) -> Result<T, Pr
 
 /// A yes/no question whose successful answer is [`PredicateAnswer`].
 #[derive(Debug, Clone)]
-pub struct Predicate {
-    instructions: Value,
-    criteria: Option<BTreeMap<String, Value>>,
-}
+pub struct Predicate(Question);
 
 impl Predicate {
     /// Define a statement or question for which a high probability means yes.
     pub fn new(instructions: impl Serialize) -> Result<Self, ProviderError> {
-        Ok(Self {
+        Ok(Self(Question::Predicate {
+            name: None,
             instructions: content(instructions)?,
             criteria: None,
-        })
+        }))
     }
 
     /// Clarify yes/no outcomes using strings, objects, arrays, or null descriptions.
@@ -258,19 +304,13 @@ impl Predicate {
         yes: impl Serialize,
         no: impl Serialize,
     ) -> Result<Self, ProviderError> {
-        self.criteria = Some(BTreeMap::from([
-            ("true".into(), content(yes)?),
-            ("false".into(), content(no)?),
-        ]));
-        Ok(self)
-    }
-
-    fn definition(&self, name: Option<&str>) -> Question {
-        Question::Predicate {
-            name: name.map(str::to_owned),
-            instructions: self.instructions.clone(),
-            criteria: self.criteria.clone(),
+        if let Question::Predicate { criteria, .. } = &mut self.0 {
+            *criteria = Some(BTreeMap::from([
+                ("true".into(), content(yes)?),
+                ("false".into(), content(no)?),
+            ]));
         }
+        Ok(self)
     }
 }
 
@@ -278,7 +318,7 @@ impl Query for Predicate {
     type Output = PredicateAnswer;
 
     fn collect(&self, name: Option<&str>, out: &mut Vec<Question>) -> Result<(), ProviderError> {
-        out.push(self.definition(name));
+        out.push(self.0.named_copy(name));
         Ok(())
     }
 
@@ -286,42 +326,36 @@ impl Query for Predicate {
         &self,
         answers: &'a [Answer],
     ) -> Result<(Self::Output, &'a [Answer]), ProviderError> {
-        let (answer, rest) = take_one(answers)?;
-        validate_answer(&self.definition(None), answer)?;
-        match answer {
-            Answer::Predicate {
-                probability,
-                distribution,
-                ..
-            } => Ok((
-                PredicateAnswer {
-                    probability: *probability,
-                    distribution: distribution.clone(),
-                },
-                rest,
-            )),
-            Answer::Refusal { .. } => Err(refused_error()),
-            _ => Err(ProviderError::Response(
-                "answer kind differs from question kind".into(),
-            )),
-        }
+        let (answer, rest) = self.0.take_one(answers)?;
+        let Answer::Predicate {
+            probability,
+            distribution,
+            ..
+        } = answer
+        else {
+            return Err(refused_error());
+        };
+        let output = PredicateAnswer {
+            probability: *probability,
+            distribution: distribution.clone(),
+        };
+        Ok((output, rest))
     }
 }
 
 /// A choice question whose successful answer contains `T`.
 /// Values serialize to strings or booleans, keeping `true` distinct from `"true"`.
+/// Alternatives must be unique both as serialized labels and as keys in the probability map.
 #[derive(Debug)]
 pub struct Choice<T> {
-    instructions: Value,
-    choices: Vec<ChoiceOption>,
+    question: Question,
     marker: PhantomData<fn() -> T>,
 }
 
 impl<T> Clone for Choice<T> {
     fn clone(&self) -> Self {
         Self {
-            instructions: self.instructions.clone(),
-            choices: self.choices.clone(),
+            question: self.question.clone(),
             marker: PhantomData,
         }
     }
@@ -338,7 +372,12 @@ impl<T: Serialize + DeserializeOwned + Ord> Choice<T> {
         instructions: impl Serialize,
         alternatives: [(T, D); N],
     ) -> Result<Self, ProviderError> {
-        const { assert!(N >= 2 && N <= 255, "choice requires 2 to 255 alternatives") };
+        const {
+            assert!(
+                N >= 2 && N <= MAX_CHOICES,
+                "choice requires 2 to 255 alternatives"
+            )
+        };
         Self::try_from_iter(instructions, alternatives)
     }
 
@@ -347,7 +386,12 @@ impl<T: Serialize + DeserializeOwned + Ord> Choice<T> {
         instructions: impl Serialize,
         alternatives: [T; N],
     ) -> Result<Self, ProviderError> {
-        const { assert!(N >= 2 && N <= 255, "choice requires 2 to 255 alternatives") };
+        const {
+            assert!(
+                N >= 2 && N <= MAX_CHOICES,
+                "choice requires 2 to 255 alternatives"
+            )
+        };
         Self::try_from_iter(
             instructions,
             alternatives.into_iter().map(|v| (v, Value::Null)),
@@ -364,24 +408,12 @@ impl<T: Serialize + DeserializeOwned + Ord> Choice<T> {
         D: Serialize,
     {
         let mut choices = Vec::new();
-        let mut seen = Vec::new();
-        for (value, description) in alternatives {
-            let choice_value = match serde_json::to_value(&value)? {
-                Value::String(label) => {
-                    if label.is_empty() {
-                        return Err(ProviderError::request(
-                            "choice labels must be nonempty and unique",
-                        ));
-                    }
-                    ChoiceValue::String(label)
-                }
-                Value::Bool(flag) => ChoiceValue::Boolean(flag),
-                _ => {
-                    return Err(ProviderError::request(
-                        "choice values must serialize to strings or booleans",
-                    ));
-                }
-            };
+        let mut keys = BTreeSet::new();
+        for (value, desc) in alternatives.into_iter().take(MAX_CHOICES + 1) {
+            let choice_value =
+                serde_json::from_value(serde_json::to_value(&value)?).map_err(|_| {
+                    ProviderError::request("choice values must serialize to strings or booleans")
+                })?;
             let decoded: T = decode_choice_value(&choice_value).map_err(|_| {
                 ProviderError::request("choice labels must deserialize to their original values")
             })?;
@@ -390,39 +422,24 @@ impl<T: Serialize + DeserializeOwned + Ord> Choice<T> {
                     "choice labels must round-trip without changing values",
                 ));
             }
-            if seen.contains(&choice_value) {
-                return Err(ProviderError::request(
-                    "choice labels must be nonempty and unique",
-                ));
+            if !keys.insert(decoded) {
+                return Err(ProviderError::request("choice alternatives must be unique"));
             }
-            seen.push(choice_value.clone());
-            let description = match serde_json::to_value(description)? {
-                Value::Null => None,
-                other => Some(content(other)?),
-            };
             choices.push(ChoiceOption {
                 value: choice_value,
-                description,
+                description: description(serde_json::to_value(desc)?),
             });
         }
-        if !(2..=255).contains(&choices.len()) {
-            return Err(ProviderError::request(
-                "choice requires 2 to 255 alternatives",
-            ));
-        }
-        Ok(Self {
-            instructions: content(instructions)?,
+        let question = Question::Choice {
+            name: None,
+            instructions: serde_json::to_value(instructions)?,
             choices,
+        };
+        validate_question(&question)?;
+        Ok(Self {
+            question,
             marker: PhantomData,
         })
-    }
-
-    fn definition(&self, name: Option<&str>) -> Question {
-        Question::Choice {
-            name: name.map(str::to_owned),
-            instructions: self.instructions.clone(),
-            choices: self.choices.clone(),
-        }
     }
 }
 
@@ -430,7 +447,7 @@ impl<T: Serialize + DeserializeOwned + Ord + WasmCompatSend + WasmCompatSync> Qu
     type Output = ChoiceAnswer<T>;
 
     fn collect(&self, name: Option<&str>, out: &mut Vec<Question>) -> Result<(), ProviderError> {
-        out.push(self.definition(name));
+        out.push(self.question.named_copy(name));
         Ok(())
     }
 
@@ -438,54 +455,39 @@ impl<T: Serialize + DeserializeOwned + Ord + WasmCompatSend + WasmCompatSync> Qu
         &self,
         answers: &'a [Answer],
     ) -> Result<(Self::Output, &'a [Answer]), ProviderError> {
-        let (answer, rest) = take_one(answers)?;
-        validate_answer(&self.definition(None), answer)?;
-        match answer {
-            Answer::Choice {
-                choice,
-                confidence,
-                distribution,
-                ..
-            } => {
-                let decoded: T = decode_choice_value(choice)?;
-                let mut probabilities = BTreeMap::new();
-                if let Some(distribution) = distribution {
-                    for (label, &probability) in distribution {
-                        let key: T = decode_choice_value(label)?;
-                        probabilities.insert(key, probability);
-                    }
-                }
-                Ok((
-                    ChoiceAnswer {
-                        choice: decoded,
-                        probabilities,
-                        confidence: *confidence,
-                    },
-                    rest,
-                ))
+        let (answer, rest) = self.question.take_one(answers)?;
+        let Answer::Choice {
+            choice,
+            confidence,
+            distribution,
+            ..
+        } = answer
+        else {
+            return Err(refused_error());
+        };
+        let mut probabilities = BTreeMap::new();
+        for (label, &p) in distribution.iter().flatten() {
+            let key = decode_choice_value(label)?;
+            if probabilities.insert(key, p).is_some() {
+                return Err(ProviderError::Response(
+                    "choice distribution contains duplicate alternatives".into(),
+                ));
             }
-            Answer::Refusal { .. } => Err(refused_error()),
-            _ => Err(ProviderError::Response(
-                "answer kind differs from question kind".into(),
-            )),
         }
+        let output = ChoiceAnswer {
+            choice: decode_choice_value(choice)?,
+            probabilities,
+            confidence: *confidence,
+        };
+        Ok((output, rest))
     }
 }
 
 /// A score question with a statically known ordered rubric.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Score<L> {
-    instructions: Value,
-    levels: Vec<(L, ScoreLevel)>,
-}
-
-impl<L: Clone> Clone for Score<L> {
-    fn clone(&self) -> Self {
-        Self {
-            instructions: self.instructions.clone(),
-            levels: self.levels.clone(),
-        }
-    }
+    question: Question,
+    labels: Vec<L>,
 }
 
 impl<L: Ord> Score<L> {
@@ -499,7 +501,7 @@ impl<L: Ord> Score<L> {
         instructions: impl Serialize,
         levels: [(L, D); N],
     ) -> Result<Self, ProviderError> {
-        const { assert!(N >= 2 && N <= 10, "score requires 2 to 10 levels") };
+        const { assert!(N >= 2 && N <= MAX_LEVELS, "score requires 2 to 10 levels") };
         Self::try_from_iter(instructions, levels)
     }
 
@@ -512,38 +514,66 @@ impl<L: Ord> Score<L> {
         I: IntoIterator<Item = (L, D)>,
         D: Serialize,
     {
-        let mut parsed = Vec::new();
-        for (idx, (level, description)) in levels.into_iter().enumerate() {
-            if parsed.iter().any(|(existing, _)| existing == &level) {
+        let mut labels = Vec::new();
+        let mut rubric = Vec::new();
+        for (value, (label, desc)) in (0_i64..).zip(levels).take(MAX_LEVELS + 1) {
+            if labels.contains(&label) {
                 return Err(ProviderError::request("score levels must be unique"));
             }
-            let value = i64::try_from(idx)
-                .map_err(|_| ProviderError::request("score level index out of range"))?;
-            let description = match serde_json::to_value(description)? {
-                Value::Null => None,
-                other => Some(content(other)?),
-            };
-            let score_level = match description {
-                Some(desc) => ScoreLevel::with_description(value, desc),
-                None => ScoreLevel::new(value),
-            };
-            parsed.push((level, score_level));
+            labels.push(label);
+            rubric.push(ScoreLevel {
+                value,
+                description: description(content(desc)?),
+            });
         }
-        if !(2..=10).contains(&parsed.len()) {
-            return Err(ProviderError::request("score requires 2 to 10 levels"));
-        }
-        Ok(Self {
+        validate_level_count(rubric.len())?;
+        let question = Question::Score {
+            name: None,
             instructions: content(instructions)?,
-            levels: parsed,
-        })
+            levels: rubric,
+        };
+        Ok(Self { question, labels })
     }
 
-    fn definition(&self, name: Option<&str>) -> Question {
-        Question::Score {
-            name: name.map(str::to_owned),
-            instructions: self.instructions.clone(),
-            levels: self.levels.iter().map(|(_, level)| level.clone()).collect(),
+    fn project<'a>(
+        &self,
+        answers: &'a [Answer],
+    ) -> Result<
+        (
+            ScoreAnswer<L>,
+            Option<&'a BTreeMap<usize, Value>>,
+            &'a [Answer],
+        ),
+        ProviderError,
+    >
+    where
+        L: Clone,
+    {
+        let (answer, rest) = self.question.take_one(answers)?;
+        let Answer::Score {
+            score,
+            confidence,
+            distribution,
+            legend,
+            ..
+        } = answer
+        else {
+            return Err(refused_error());
+        };
+        let mut probabilities = BTreeMap::new();
+        for (&index, &p) in distribution.iter().flatten() {
+            let label = usize::try_from(index)
+                .ok()
+                .and_then(|i| self.labels.get(i))
+                .ok_or_else(|| ProviderError::Response("unknown score level".into()))?;
+            probabilities.insert(label.clone(), p);
         }
+        let output = ScoreAnswer {
+            score: *score,
+            probabilities,
+            confidence: *confidence,
+        };
+        Ok((output, legend.as_ref(), rest))
     }
 }
 
@@ -551,7 +581,7 @@ impl<L: Ord + Clone + WasmCompatSend + WasmCompatSync> Query for Score<L> {
     type Output = ScoreAnswer<L>;
 
     fn collect(&self, name: Option<&str>, out: &mut Vec<Question>) -> Result<(), ProviderError> {
-        out.push(self.definition(name));
+        out.push(self.question.named_copy(name));
         Ok(())
     }
 
@@ -559,53 +589,14 @@ impl<L: Ord + Clone + WasmCompatSend + WasmCompatSync> Query for Score<L> {
         &self,
         answers: &'a [Answer],
     ) -> Result<(Self::Output, &'a [Answer]), ProviderError> {
-        let (answer, rest) = take_one(answers)?;
-        validate_answer(&self.definition(None), answer)?;
-        match answer {
-            Answer::Score {
-                score,
-                confidence,
-                distribution,
-                ..
-            } => {
-                let mut probabilities = BTreeMap::new();
-                if let Some(distribution) = distribution {
-                    for (&level_value, &probability) in distribution {
-                        let (variant, _) = self
-                            .levels
-                            .iter()
-                            .find(|(_, level)| level.value == level_value)
-                            .ok_or_else(|| {
-                                ProviderError::Response(format!(
-                                    "unknown score level: {level_value}"
-                                ))
-                            })?;
-                        probabilities.insert(variant.clone(), probability);
-                    }
-                }
-                Ok((
-                    ScoreAnswer {
-                        score: *score,
-                        probabilities,
-                        confidence: *confidence,
-                    },
-                    rest,
-                ))
-            }
-            Answer::Refusal { .. } => Err(refused_error()),
-            _ => Err(ProviderError::Response(
-                "answer kind differs from question kind".into(),
-            )),
-        }
+        let (score, _, rest) = self.project(answers)?;
+        Ok((score, rest))
     }
 }
 
 /// A score question whose rubric is supplied at runtime.
 #[derive(Debug, Clone)]
-pub struct DynamicScore {
-    instructions: Value,
-    levels: Vec<ScoreLevel>,
-}
+pub struct DynamicScore(Score<usize>);
 
 impl DynamicScore {
     /// Define a fixed rubric with two to ten levels, checked at compile time.
@@ -618,7 +609,7 @@ impl DynamicScore {
         instructions: impl Serialize,
         levels: [D; N],
     ) -> Result<Self, ProviderError> {
-        const { assert!(N >= 2 && N <= 10, "score requires 2 to 10 levels") };
+        const { assert!(N >= 2 && N <= MAX_LEVELS, "score requires 2 to 10 levels") };
         Self::try_from_iter(instructions, levels)
     }
 
@@ -631,37 +622,7 @@ impl DynamicScore {
         I: IntoIterator<Item = D>,
         D: Serialize,
     {
-        let levels = levels
-            .into_iter()
-            .enumerate()
-            .map(|(idx, desc)| {
-                let value = i64::try_from(idx)
-                    .map_err(|_| ProviderError::request("score level index out of range"))?;
-                let description = match serde_json::to_value(desc)? {
-                    Value::Null => None,
-                    other => Some(content(other)?),
-                };
-                Ok(match description {
-                    Some(desc) => ScoreLevel::with_description(value, desc),
-                    None => ScoreLevel::new(value),
-                })
-            })
-            .collect::<Result<Vec<_>, ProviderError>>()?;
-        if !(2..=10).contains(&levels.len()) {
-            return Err(ProviderError::request("score requires 2 to 10 levels"));
-        }
-        Ok(Self {
-            instructions: content(instructions)?,
-            levels,
-        })
-    }
-
-    fn definition(&self, name: Option<&str>) -> Question {
-        Question::Score {
-            name: name.map(str::to_owned),
-            instructions: self.instructions.clone(),
-            levels: self.levels.clone(),
-        }
+        Score::try_from_iter(instructions, levels.into_iter().enumerate()).map(Self)
     }
 }
 
@@ -669,48 +630,21 @@ impl Query for DynamicScore {
     type Output = DynamicScoreAnswer;
 
     fn collect(&self, name: Option<&str>, out: &mut Vec<Question>) -> Result<(), ProviderError> {
-        out.push(self.definition(name));
-        Ok(())
+        self.0.collect(name, out)
     }
 
     fn decode<'a>(
         &self,
         answers: &'a [Answer],
     ) -> Result<(Self::Output, &'a [Answer]), ProviderError> {
-        let (answer, rest) = take_one(answers)?;
-        validate_answer(&self.definition(None), answer)?;
-        match answer {
-            Answer::Score {
-                score,
-                confidence,
-                distribution,
-                legend,
-                ..
-            } => {
-                let mut probabilities = BTreeMap::new();
-                if let Some(distribution) = distribution {
-                    for (&level_value, &probability) in distribution {
-                        let idx = usize::try_from(level_value).map_err(|_| {
-                            ProviderError::Response(format!("negative score index: {level_value}"))
-                        })?;
-                        probabilities.insert(idx, probability);
-                    }
-                }
-                Ok((
-                    DynamicScoreAnswer {
-                        score: *score,
-                        probabilities,
-                        legend: legend.clone().unwrap_or_default(),
-                        confidence: *confidence,
-                    },
-                    rest,
-                ))
-            }
-            Answer::Refusal { .. } => Err(refused_error()),
-            _ => Err(ProviderError::Response(
-                "answer kind differs from question kind".into(),
-            )),
-        }
+        let (score, legend, rest) = self.0.project(answers)?;
+        let output = DynamicScoreAnswer {
+            score: score.score,
+            probabilities: score.probabilities,
+            legend: legend.cloned().unwrap_or_default(),
+            confidence: score.confidence,
+        };
+        Ok((output, rest))
     }
 }
 
@@ -722,22 +656,15 @@ pub struct DynamicQuery {
 
 impl DynamicQuery {
     /// Validate runtime question definitions before accepting them.
-    pub fn new(definitions: BTreeMap<String, Question>) -> Result<Self, ProviderError> {
+    pub fn new(mut definitions: BTreeMap<String, Question>) -> Result<Self, ProviderError> {
         if definitions.is_empty() {
             return Err(ProviderError::request("at least one question is required"));
         }
-        let mut normalized = BTreeMap::new();
-        for (id, question) in definitions {
-            if id.is_empty() {
-                return Err(ProviderError::request("question ID cannot be empty"));
-            }
-            let named = question.with_name(id.clone());
-            validate_question(&named)?;
-            normalized.insert(id, named);
+        for (id, question) in &mut definitions {
+            question.set_name(id.clone());
+            validate_question(question)?;
         }
-        Ok(Self {
-            definitions: normalized,
-        })
+        Ok(Self { definitions })
     }
 }
 
@@ -755,8 +682,7 @@ impl Query for DynamicQuery {
     ) -> Result<(Self::Output, &'a [Answer]), ProviderError> {
         let mut out = BTreeMap::new();
         for (id, question) in &self.definitions {
-            let (answer, rest) = take_one(answers)?;
-            validate_answer(question, answer)?;
+            let (answer, rest) = question.take_one(answers)?;
             out.insert(id.clone(), answer.clone());
             answers = rest;
         }

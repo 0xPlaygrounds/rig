@@ -22,8 +22,8 @@ use rig_core::providers::openai::gpt_live::{
     GptLiveEvent, ResponsesBackend,
 };
 use rig_core::session::{Clock as SessionClock, LinkSession};
+use rig_http::tungstenite::TungsteniteClient;
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
-use rig_tungstenite::TungsteniteClient;
 use serde_json::{Value, json};
 
 #[derive(Clone)]
@@ -40,6 +40,16 @@ impl SessionClock for FakeClock {
             clock.reach(at).await;
         }
     }
+}
+
+fn call_reply(events: &[LiveEvent<GptLiveEvent>], id: &str) -> Result<u64> {
+    events
+        .iter()
+        .find_map(|event| match event {
+            LiveEvent::ToolCall { reply, call, .. } if call == id => Some(*reply),
+            _ => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("missing tool call {id}"))
 }
 
 #[tokio::test]
@@ -231,6 +241,7 @@ async fn responses_backend_tool_round_routes_via_response_item_create_without_de
     let ControlFlow::Continue(tool_cmd) = session.control(
         clock.now(),
         LiveControl::ToolResult {
+            reply: call_reply(&events, "fc_save_1")?,
             call: "fc_save_1".into(),
             output: "{\"saved\":true}".into(),
         },
@@ -657,6 +668,7 @@ async fn responses_backend_handles_failure_missing_delegation_id_concurrency_ded
     let _ = session.control(
         clock.now(),
         LiveControl::ToolResult {
+            reply: call_reply(&events, "fc_a")?,
             call: "fc_a".into(),
             output: "ok".into(),
         },
@@ -716,6 +728,7 @@ async fn responses_backend_handles_failure_missing_delegation_id_concurrency_ded
     let ControlFlow::Continue(late_cmd) = session.control(
         clock.now(),
         LiveControl::ToolResult {
+            reply: call_reply(&events, "fc_c")?,
             call: "fc_c".into(),
             output: "too late".into(),
         },

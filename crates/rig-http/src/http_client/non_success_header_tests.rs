@@ -60,6 +60,25 @@ fn exact_limit_is_not_truncated_but_one_more_byte_is() {
 }
 
 #[test]
+fn diagnostic_truncation_does_not_hide_a_later_limit_violation() {
+    let prefix = Bytes::from(vec![b'x'; DEFAULT_ERROR_BODY_LIMIT]);
+    for tail in [0, 1, 8] {
+        let chunks = || {
+            body(vec![
+                Ok(Bytes::from_static(b"\xef\xbb\xbf")),
+                Ok(prefix.clone()),
+                Ok(vec![b'y'; tail].into()),
+            ])
+        };
+        let limit = DEFAULT_ERROR_BODY_LIMIT + 3 + tail;
+        let read = |max| futures::executor::block_on(read_limited_error_body(chunks(), max));
+        assert!(read(limit - 1).is_none());
+        let expected = error_of(vec![Ok(prefix.clone()), Ok(vec![b'y'; tail].into())]);
+        assert_eq!(read(limit).as_deref(), expected.non_success_body());
+    }
+}
+
+#[test]
 fn reads_past_the_limit_only_until_excess_is_observed() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let reads = std::sync::Arc::new(AtomicUsize::new(0));

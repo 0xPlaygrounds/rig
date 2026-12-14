@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
-use rig::agent::{AgentHook, HookContext, ModelTurnAction, ModelTurnFinished};
+use rig::agent::{AgentHook, HookAction, HookContext, ModelTurnFinished, RetryRequest};
 use rig::message::AssistantContent;
 use rig::prelude::*;
 use rig::providers::openai::{self, OpenAI};
@@ -61,12 +61,12 @@ impl AgentHook for RetryOnMarker {
         &self,
         ctx: &HookContext,
         event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         let should_retry = event.content.iter().any(|content| {
             matches!(content, AssistantContent::Text(text) if text.text.contains(self.marker))
         });
         if !should_retry {
-            return ModelTurnAction::continue_run();
+            return HookAction::Continue;
         }
 
         let attempt = ctx.scratchpad().update(|attempts: &mut RetryAttempts| {
@@ -75,7 +75,7 @@ impl AgentHook for RetryOnMarker {
             *attempt
         });
         if attempt > self.max_retries {
-            return ModelTurnAction::stop(format!(
+            return HookAction::stop(format!(
                 "response retry limit ({}) exceeded",
                 self.max_retries
             ));
@@ -86,8 +86,8 @@ impl AgentHook for RetryOnMarker {
             event.turn, self.max_retries
         );
         match self.mode {
-            RetryMode::Repeat => ModelTurnAction::repeat(),
-            RetryMode::Feedback(feedback) => ModelTurnAction::retry_with_feedback(feedback),
+            RetryMode::Repeat => HookAction::repeat(),
+            RetryMode::Feedback(feedback) => HookAction::retry_with_feedback(feedback),
         }
     }
 }

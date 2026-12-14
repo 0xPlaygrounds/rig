@@ -105,11 +105,24 @@ where
         });
         let (sent, call) = (self.sent().len(), call.to_owned());
         let id = self.control(LiveControl::ToolResult {
+            reply: 1,
             call: call.clone(),
             output,
         });
+        let told = self.told();
+        let mut ends = told.iter().filter_map(|ev| match ev {
+            LiveEvent::ToolCallEnded {
+                reply: 1,
+                call: ended,
+                end,
+            } if ended == &call => Some(end),
+            _ => None,
+        });
+        let end = ends.next().expect("each announced call ends");
+        assert!(ends.next().is_none(), "no duplicate terminal");
+        assert_eq!(end == &CallEnd::Queued, self.sent().len() > sent);
         let expected_err = LiveError::UnknownCall(call);
-        let saw_unknown = self.told().into_iter().any(|ev| {
+        let saw_unknown = told.into_iter().any(|ev| {
             matches!(ev, LiveEvent::Refused { command, error } if command == id && error == expected_err)
         });
         assert_eq!(saw_unknown, self.sent().len() == sent);
@@ -201,12 +214,7 @@ pub(crate) fn audio<E>(events: &[LiveEvent<E>]) -> Vec<(u64, u128, usize)> {
 
 /// How `reply` ended as it is ended now with no status of its own, if this ended it.
 fn end(replies: &mut Replies, reply: u64) -> Option<ReplyStatus> {
-    let event: LiveEvent = replies.end(
-        reply,
-        ReplyStatus::Completed,
-        ReplyEndReason::Provider,
-        false,
-    )?;
+    let event: LiveEvent = replies.end(reply, ReplyStatus::Completed, ReplyEndReason::Provider)?;
     match event {
         LiveEvent::ReplyEnded { status, .. } => Some(status),
         other => panic!("{other:?}"),
@@ -304,24 +312,37 @@ fn audio_is_placed_in_its_own_reply_and_a_cut_reply_is_held_back() {
 
 #[test]
 fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
+    let mut out = Tx::<LiveSocket, LiveEvent>::default();
     let mut replies = Replies::new(AudioFormat::PCM_24K);
-    let answer = |replies: &mut Replies, id: &str| replies.answer(id, "sunny".into());
+    let answer = |replies: &mut Replies, reply, id: &str| replies.answer(reply, id, "sunny".into());
     let unknown = |id: &str| Err(LiveError::UnknownCall(id.to_owned()));
     let first = replies.start().expect("room");
-    assert_eq!(answer(&mut replies, "x"), unknown("x"), "nobody made it");
+    assert_eq!(
+        answer(&mut replies, first, "x"),
+        unknown("x"),
+        "nobody made it"
+    );
     assert_eq!(call(&mut replies, first, "x", "weather"), Some(true));
     // A call is announced once, whichever reply names it again.
     let second = replies.start().expect("room");
     assert_eq!(call(&mut replies, first, "x", "weather"), Some(false));
     assert_eq!(call(&mut replies, second, "x", "weather"), Some(false));
-    assert_eq!(answer(&mut replies, "x"), Ok(()));
-    assert_eq!(answer(&mut replies, "x"), unknown("x"), "answered once");
+    assert_eq!(answer(&mut replies, second, "x"), unknown("x"));
+    assert_eq!(answer(&mut replies, first, "y"), unknown("y"));
+    assert_eq!(answer(&mut replies, first, "x"), Ok(()));
+    assert_eq!(
+        answer(&mut replies, first, "x"),
+        unknown("x"),
+        "answered once"
+    );
     // Its result waits for its own reply's end, not another's.
     assert_eq!(end(&mut replies, second), Some(ReplyStatus::Completed));
     assert!(replies.due().is_none());
     assert_eq!(end(&mut replies, first), Some(ReplyStatus::Completed));
     let due = replies.due().expect("the result");
     assert_eq!((due.call.as_str(), due.last), ("x", true));
+    assert!(replies.due().is_some(), "not queued yet");
+    replies.queued("x", &mut out).expect("queue");
     assert!(replies.due().is_none(), "sent once");
     assert_eq!(
         call(&mut replies, first, "late", ""),
@@ -334,11 +355,22 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     for id in ["c1", "c2", "c3"] {
         assert_eq!(call(&mut replies, third, id, ""), Some(true));
     }
-    replies.cancel("c3");
-    assert_eq!(answer(&mut replies, "c1"), Ok(()));
+    replies
+        .cancel("c3", CallClosed::Withdrawn, &mut out)
+        .expect("withdraw");
+    assert_eq!(answer(&mut replies, third, "c1"), Ok(()));
     assert_eq!(replies.cut(third, Duration::ZERO), Ok(Some(Vec::new())));
-    assert_eq!(answer(&mut replies, "c2"), unknown("c2"));
-    assert_eq!(answer(&mut replies, "c3"), unknown("c3"));
+    replies.cut_calls(third, &mut out).expect("cut");
+    replies.cut_calls(third, &mut out).expect("duplicate cut");
+    let events: Vec<_> = std::iter::from_fn(|| out.take()).collect();
+    assert!(matches!(events.as_slice(), [
+        LiveEvent::ToolCallEnded { reply: 1, call: a, end: CallEnd::Queued },
+        LiveEvent::ToolCallEnded { reply: 3, call: b, end: CallEnd::Closed { why: CallClosed::Withdrawn, unsent: false } },
+        LiveEvent::ToolCallEnded { reply: 3, call: c, end: CallEnd::Closed { why: CallClosed::Cut, unsent: true } },
+        LiveEvent::ToolCallEnded { reply: 3, call: d, end: CallEnd::Closed { why: CallClosed::Cut, unsent: false } },
+    ] if a == "x" && b == "c3" && c == "c1" && d == "c2"));
+    assert_eq!(answer(&mut replies, third, "c2"), unknown("c2"));
+    assert_eq!(answer(&mut replies, third, "c3"), unknown("c3"));
     assert_eq!(
         call(&mut replies, third, "c4", ""),
         Some(false),
@@ -358,8 +390,17 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     assert!(replies.due().is_none(), "a cut reply's result is not sent");
     assert_eq!(replies.start().ok(), Some(11), "the third did");
     assert!(replies.start().is_err(), "the rest are open or wait");
-    assert_eq!(replies.take("w"), Ok(""), "a waiting call was kept");
-    assert_eq!(replies.take("w"), unknown("w").map(|()| ""), "taken once");
+    assert_eq!(
+        replies.name(waiting, "w"),
+        Ok(""),
+        "a waiting call was kept"
+    );
+    replies.queued("w", &mut out).expect("queue");
+    assert_eq!(
+        replies.name(waiting, "w"),
+        unknown("w").map(|()| ""),
+        "taken once"
+    );
     // One reply makes at most 32 calls.
     let made = (0..=CALLS).map(|made| call(&mut replies, 11, &format!("n{made}"), ""));
     let made: Vec<_> = made.collect();
@@ -513,6 +554,21 @@ fn alaw_event_silence_floor_and_pcm16_track_alignment_invariants() {
 }
 
 #[test]
+fn lenient_fields_skip_wrong_shapes_but_reject_invalid_contents() {
+    type Object = OptObj<std::collections::BTreeMap<String, u64>>;
+    assert!(matches!(
+        serde_json::from_str::<Object>(r#"[{"n":false}]"#),
+        Ok(OptObj(None))
+    ));
+    assert!(serde_json::from_str::<Object>(r#"{"n":false}"#).is_err());
+    assert!(serde_json::from_str::<InlineList<u64>>("[1,2,false]").is_err());
+    assert!(matches!(
+        serde_json::from_str::<InlineList<OptU64>>("[-1,2.0,3]"),
+        Ok(items) if matches!(items.as_slice(), [OptU64(None), OptU64(None), OptU64(Some(3))])
+    ));
+}
+
+#[test]
 fn parse_object_and_encode_audio_frame_handle_edge_cases() {
     #[derive(serde::Deserialize)]
     struct Sample<'a> {
@@ -604,10 +660,10 @@ fn declared_capabilities_match_live_machines() {
         AudioFormat::PCM_8K,
     )
     .unwrap_or_else(|e| panic!("valid call setup: {e}"));
-    assert_eq!(
-        gpt_call.capabilities().output_formats,
-        vec![AudioFormat::PCM_8K]
-    );
+    let gpt_track = gpt_call.capabilities();
+    assert_eq!(gpt_track.input_formats, [AudioFormat::PCM_8K]);
+    assert_eq!(gpt_track.output_formats, [AudioFormat::PCM_8K]);
+    assert_eq!(gpt_track.cut, gpt_caps.cut);
 
     // 2. OpenAI Realtime (socket, WebRTC call, and sideband)
     let rt = Realtime::new(base_setup("gpt-realtime-mini"));
@@ -619,15 +675,19 @@ fn declared_capabilities_match_live_machines() {
 
     let (rt_call, _) = Realtime::for_call(base_setup("gpt-realtime-mini"), AudioFormat::PCM_8K)
         .unwrap_or_else(|e| panic!("valid rt call: {e}"));
-    assert_eq!(
-        rt_call.capabilities().output_formats,
-        vec![AudioFormat::PCM_8K]
-    );
+    let rt_track = rt_call.capabilities();
+    assert_eq!(rt_track.input_formats, [AudioFormat::PCM_8K]);
+    assert_eq!(rt_track.output_formats, [AudioFormat::PCM_8K]);
+    assert_eq!(rt_track.cut, rt_caps.cut);
 
-    let rt_sb = Realtime::sideband(base_setup("gpt-realtime-mini"));
-    assert_eq!(rt_sb.capabilities().cut, CutSupport::None);
-    assert!(rt_sb.capabilities().input_formats.is_empty());
-    assert!(rt_sb.capabilities().output_formats.is_empty());
+    for sideband in [
+        Realtime::sideband(base_setup("gpt-realtime-mini")).capabilities(),
+        GptLive::sideband(GptLive::default_options()).capabilities(),
+    ] {
+        assert_eq!(sideband.cut, CutSupport::None);
+        assert!(sideband.input_formats.is_empty());
+        assert!(sideband.output_formats.is_empty());
+    }
 
     // Cross-check: Realtime refuses startup history at validate.
     let mut rt_bad_history = base_setup("gpt-realtime-mini");

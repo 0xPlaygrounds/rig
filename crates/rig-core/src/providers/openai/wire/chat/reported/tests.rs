@@ -343,20 +343,27 @@ async fn a_gateways_cost_chunk_is_the_turns_cost() {
 /// a reply without one reports none.
 #[test]
 fn a_top_level_cost_reads_as_a_string_or_a_number() {
-    let fields = |reply: Value| reply.as_object().cloned().unwrap_or_default();
     assert_eq!(
-        super::cost(None, &fields(json!({"cost": "0.00006972"}))),
+        super::reply_cost(&json!({"cost": "0.00006972"})),
         Some(Cost::from_total(0.00006972))
     );
     assert_eq!(
-        super::cost(None, &fields(json!({"cost": 0.001}))),
+        super::reply_cost(&json!({"cost": 0.001})),
         Some(Cost::from_total(0.001))
     );
-    assert_eq!(super::cost(None, &fields(json!({"usage": null}))), None);
-    assert_eq!(
-        super::cost(None, &fields(json!({"cost": "not a number"}))),
-        None
-    );
+    assert_eq!(super::reply_cost(&json!({"usage": null})), None);
+    assert_eq!(super::reply_cost(&json!({"cost": "not a number"})), None);
+}
+
+#[tokio::test]
+async fn a_reported_zero_cost_beats_ticks_and_a_later_gateway_cost() {
+    let stream = chat_stream(&[
+        json!({"choices": [{"delta": {"content": "Hello"}, "finish_reason": "stop"}],
+            "usage": {"cost": 0, "cost_in_usd_ticks": 100}}),
+        json!({"choices": [], "cost": 1}),
+    ]);
+    let response = streamed_reply_of(wire(&OPENAI, "gpt-4.1-nano"), stream).await;
+    assert_eq!(response.usage.cost, Some(Cost::from_total(0.0)));
 }
 
 /// A cited turn replays as it did before citations: the encoder never reads

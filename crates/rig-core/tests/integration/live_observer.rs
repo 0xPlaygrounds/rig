@@ -19,8 +19,8 @@ use rig_core::live::{
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::gpt_live::GptLive;
 use rig_core::session::{Clock as SessionClock, LinkSession};
+use rig_http::tungstenite::TungsteniteClient;
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
-use rig_tungstenite::TungsteniteClient;
 use serde_json::json;
 
 #[derive(Clone)]
@@ -413,22 +413,21 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
     // 3. Structural audio filtering + custom machine take()/emit(Ready) + note() +
     // scrubbed fatal provider code on both Error and Refused paths.
     struct CustomMachine;
-    impl rig_core::live::LiveExtension for CustomMachine {
-        type NativeControl = std::convert::Infallible;
-        type NativeEvent = std::convert::Infallible;
-    }
     impl Machine for CustomMachine {
         type Link = LiveSocket;
-        type Command = LiveInput;
-        type Event = LiveEvent;
+        type Command = LiveInput<u32>;
+        type Event = LiveEvent<(CommandId, u32)>;
 
         fn step(
             &mut self,
             _now: Duration,
-            input: Input<LiveInput, LiveSocket>,
-            out: &mut Tx<LiveSocket, LiveEvent>,
+            input: Input<Self::Command, LiveSocket>,
+            out: &mut Tx<LiveSocket, Self::Event>,
         ) -> Turn {
             match input {
+                Input::Command(LiveInput::Control(id, LiveControl::Native(value))) => {
+                    out.emit(LiveEvent::Native((id, value)))?;
+                }
                 Input::Opened(_) => {
                     // Emit an older event, send spaced Gemini startup, then on first frame
                     // pop the old event AND emit Ready (leaving queue len unchanged!) + Decision note.
@@ -451,6 +450,9 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
         }
     }
     impl LiveMachine for CustomMachine {
+        type NativeControl = u32;
+        type NativeEvent = (CommandId, u32);
+
         fn next_command_id(&self) -> CommandId {
             CommandId::new(NonZeroU64::MIN)
         }
@@ -493,10 +495,23 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
     let mut custom_session = LinkSession::from_opened(CustomMachine, opened)
         .with_observer(Arc::clone(&custom_obs) as Arc<dyn LinkObserver>);
     for _ in 0..8 {
-        if matches!(custom_session.turn(&clock).await?, ControlFlow::Break(())) {
+        if custom_session.turn(&clock).await?.is_break()
+            || custom_obs
+                .snapshot()
+                .iter()
+                .any(|r| matches!(r, Recorded::Outcome(StartupOutcome::Ready)))
+        {
             break;
         }
     }
+    ensure!(matches!(
+        custom_session.event(),
+        Some(LiveEvent::Ready { .. })
+    ));
+    let ControlFlow::Continue(id) = custom_session.native(clock.now(), 42)? else {
+        anyhow::bail!("session ended on native control");
+    };
+    ensure!(custom_session.event() == Some(LiveEvent::Native((id, 42))));
     drop(custom_session);
 
     let custom_recs = custom_obs.snapshot();
@@ -543,10 +558,6 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
 
     // 4. Fatal startup error via Refused with canary in code/message emits scrubbed Failed.
     struct FatalRefusedMachine;
-    impl rig_core::live::LiveExtension for FatalRefusedMachine {
-        type NativeControl = std::convert::Infallible;
-        type NativeEvent = std::convert::Infallible;
-    }
     impl Machine for FatalRefusedMachine {
         type Link = LiveSocket;
         type Command = LiveInput;
@@ -574,6 +585,9 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
         }
     }
     impl LiveMachine for FatalRefusedMachine {
+        type NativeControl = std::convert::Infallible;
+        type NativeEvent = std::convert::Infallible;
+
         fn next_command_id(&self) -> CommandId {
             CommandId::new(NonZeroU64::MIN)
         }

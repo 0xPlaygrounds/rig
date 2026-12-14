@@ -345,6 +345,30 @@ async fn observed_http_tracks_lifecycle_isolation_interruption_and_hides_headers
 }
 
 #[tokio::test]
+async fn observed_websocket_interrupts_only_when_the_last_half_is_dropped() {
+    let obs = Arc::new(MemoryObserver::default());
+    let client = Observed::new(StubWs {
+        close_code: Some(1000),
+    });
+    let connection = observing(
+        Arc::clone(&obs) as Arc<dyn Observer>,
+        client.connect(Request::new(NoBody), ConnectOptions::new()),
+    )
+    .await;
+    if let Ok(mut ws) = connection {
+        // Local close is not a received Close. The stream is still live.
+        assert!(ws.sink.close().await.is_ok());
+        drop(ws.sink);
+        assert!(matches!(ws.stream.next().await, Some(Ok(Frame::Text(_)))));
+        assert_eq!(obs.snapshot().len(), 3);
+        drop(ws.stream);
+    }
+    let events = obs.snapshot();
+    assert_eq!(events.len(), 4);
+    assert!(matches!(events.last(), Some(Event::Interrupted { .. })));
+}
+
+#[tokio::test]
 async fn observed_websocket_tracks_frames_clean_close_and_unexpected_eof() {
     let obs_clean = Arc::new(MemoryObserver::default());
     let ws_clean = Observed::new(StubWs {

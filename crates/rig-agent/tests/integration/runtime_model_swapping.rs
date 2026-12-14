@@ -13,9 +13,8 @@ use futures::{StreamExt, stream};
 use rig_agent::{
     Agent, AgentBuilder, ModelRef,
     agent::{
-        AgentHook, AgentRunner, CompletionCallAction, HookContext, InvalidToolCallAction,
-        ModelSelection, ModelSelectionAction, ModelTurnAction, ModelTurnFinished, RequestPatch,
-        StreamingResult,
+        AgentHook, AgentRunner, HookAction, HookContext, InvalidToolCallAction, ModelSelection,
+        ModelTurnFinished, RequestPatch, RetryRequest, StreamingResult,
     },
     completion::{
         CompletionRequest, CompletionResponse, Message, PromptError, ProviderCapabilities, Usage,
@@ -39,13 +38,13 @@ struct SelectWith<F>(F);
 
 impl<F> AgentHook for SelectWith<F>
 where
-    F: for<'a> Fn(&HookContext, ModelSelection<'a>) -> ModelSelectionAction + Send + Sync,
+    F: for<'a> Fn(&HookContext, ModelSelection<'a>) -> HookAction<ModelRef> + Send + Sync,
 {
     fn on_model_select(
         &self,
         context: &HookContext,
         event: ModelSelection<'_>,
-    ) -> ModelSelectionAction {
+    ) -> HookAction<ModelRef> {
         (self.0)(context, event)
     }
 }
@@ -508,7 +507,7 @@ async fn replacement_and_override_scopes_have_value_semantics() {
                             Some(event.default_model.to_string()),
                             Some(event.selected_model.to_string()),
                         ));
-                    ModelSelectionAction::select("beta")
+                    HookAction::select("beta")
                 }
             ))
             .await
@@ -562,11 +561,11 @@ impl AgentHook for RetryFirst {
         &self,
         _context: &HookContext,
         _event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-            ModelTurnAction::repeat()
+            HookAction::repeat()
         } else {
-            ModelTurnAction::continue_run()
+            HookAction::Continue
         }
     }
 }
@@ -594,7 +593,7 @@ async fn retries_reenter_selection_without_leaking_rejected_turn_state() {
                         .map(ModelRef::as_str)
                         .map(str::to_owned),
                 ));
-                ModelSelectionAction::select(if context.turn() == 1 { "alpha" } else { "beta" })
+                HookAction::select(if context.turn() == 1 { "alpha" } else { "beta" })
             },
         ))
         .await
@@ -649,7 +648,7 @@ type SelectionObservations = Arc<Mutex<Vec<(usize, Option<String>, Option<f64>, 
 
 fn observing_selector(
     observations: SelectionObservations,
-) -> SelectWith<impl for<'a> Fn(&HookContext, ModelSelection<'a>) -> ModelSelectionAction> {
+) -> SelectWith<impl for<'a> Fn(&HookContext, ModelSelection<'a>) -> HookAction<ModelRef>> {
     SelectWith(move |context: &HookContext, event: ModelSelection<'_>| {
         observations.lock().expect("observation lock").push((
             context.turn(),
@@ -660,7 +659,7 @@ fn observing_selector(
             event.request_patch.and_then(|patch| patch.temperature),
             event.request_patch.and_then(|patch| patch.preamble.clone()),
         ));
-        ModelSelectionAction::continue_run()
+        HookAction::Continue
     })
 }
 
@@ -728,13 +727,11 @@ impl AgentHook for BadSecondTurnPatch {
         &self,
         context: &HookContext,
         _event: rig_agent::agent::CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         if context.turn() == 2 {
-            CompletionCallAction::patch(
-                RequestPatch::new().active_tools(["no_such_tool".to_owned()]),
-            )
+            HookAction::Apply(RequestPatch::new().active_tools(["no_such_tool".to_owned()]))
         } else {
-            CompletionCallAction::continue_run()
+            HookAction::Continue
         }
     }
 }
@@ -820,7 +817,7 @@ async fn an_errored_provider_attempt_still_counts_as_the_previous_model() {
                         None,
                         None,
                     ));
-                ModelSelectionAction::select(if context.turn() == 1 { "alpha" } else { "beta" })
+                HookAction::select(if context.turn() == 1 { "alpha" } else { "beta" })
             },
         ))
         .await

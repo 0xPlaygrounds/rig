@@ -139,7 +139,7 @@ where
         ambient: tracing::Span,
     ) -> Result<TypedPromptResponse<T>, StructuredOutputError> {
         let (
-            runner,
+            mut runner,
             TypedOutput {
                 source, retries, ..
             },
@@ -154,8 +154,12 @@ where
                     retries - attempt
                 );
             }
-            let (result, attempt_usage) =
-                runner.clone().run_with_error_usage(ambient.clone()).await;
+            let next = (attempt < retries).then(|| runner.clone());
+            let result = runner.run_under(ambient.clone()).await;
+            let attempt_usage = match &result {
+                Ok(response) => response.usage,
+                Err((_, usage)) => *usage,
+            };
             // An attempt that finished no call is not a call that reported nothing.
             if attempt_usage != Usage::default() {
                 usage += attempt_usage;
@@ -169,15 +173,18 @@ where
                         messages: response.messages,
                     })
                 }
-                Err(err) => Err(StructuredOutputError::Prompt(err)),
+                Err((err, _)) => Err(StructuredOutputError::Prompt(err)),
             };
-            match outcome {
-                Err(err) if attempt < retries => tracing::warn!(
-                    "Attempt {attempt} to extract structured output failed: {err:?}. Retrying..."
-                ),
-                outcome => return outcome,
+            match (outcome, next) {
+                (Err(err), Some(next)) => {
+                    tracing::warn!(
+                        "Attempt {attempt} to extract structured output failed: {err:?}. Retrying..."
+                    );
+                    runner = next;
+                    attempt += 1;
+                }
+                (outcome, _) => return outcome,
             }
-            attempt += 1;
         }
     }
 }

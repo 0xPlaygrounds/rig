@@ -124,50 +124,30 @@ trait Handler: WasmCompatSend + WasmCompatSync {
     fn serves_custom(&self, kind: &str) -> bool;
 }
 
-fn handle_serve<T: Serve>(
-    handler: &T,
-    kind: EffectKind,
-    dispatch: Dispatch,
-) -> WasmBoxedFuture<'_, Reply> {
-    let streaming = dispatch.is_stream();
-    let Some(observer) = dispatch.observer.clone() else {
-        return Box::pin(async move {
-            let reply = handler.serve(kind, dispatch).await;
-            if streaming {
-                Reply::Stream(reply.into_stream())
-            } else {
-                reply
-            }
-        });
-    };
-    let level = Level::enter(observer);
-    Box::pin(async move {
-        let reply = handler.serve(kind, dispatch).await;
-        // A handler that serves the dispatch inside another one, such
-        // as a wrapper's inner handler, leaves the observer to the
-        // outermost: what the wrapper publishes once its inner handler
-        // answered is part of the record.
-        if !level.outermost() {
-            return reply.observed(streaming, None);
-        }
-        let seen = lock(&level.0.observed).take();
-        reply.observed(streaming, seen)
-    })
-}
-
-/// A leaf [`Serve`] handler paired with its lazy custom-kind cache in one allocation.
-struct LeafHandler<T> {
+/// A handler and its custom-kind lookup share one allocation.
+struct Registered<T> {
     handler: T,
-    custom: OnceLock<Option<Arc<str>>>,
+    custom: CustomKind,
 }
 
-impl<T: Serve> Handler for LeafHandler<T> {
+enum CustomKind {
+    Leaf(OnceLock<Option<Arc<str>>>),
+    Wrapped(ErasedInner),
+}
+
+impl<T: Serve> Handler for Registered<T> {
     fn descriptor(&self) -> HandlerDescriptor {
         self.handler.descriptor()
     }
 
     fn handle(&self, kind: EffectKind, dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply> {
-        handle_serve(&self.handler, kind, dispatch)
+        let streaming = dispatch.is_stream();
+        let level = dispatch.observer.clone().map(Level::enter);
+        Box::pin(async move {
+            let reply = self.handler.serve(kind, dispatch).await;
+            let seen = level.as_ref().and_then(Level::take_observer);
+            reply.observed(streaming, seen)
+        })
     }
 
     fn footprint(&self, kind: &EffectKind) -> Option<Touches> {
@@ -179,42 +159,15 @@ impl<T: Serve> Handler for LeafHandler<T> {
     }
 
     fn serves_custom(&self, kind: &str) -> bool {
-        let served = self
-            .custom
-            .get_or_init(|| match self.handler.descriptor().family {
-                FamilyDescriptor::Custom { kind } => Some(kind.into()),
-                _ => None,
-            });
+        let cache = match &self.custom {
+            CustomKind::Leaf(cache) => cache,
+            CustomKind::Wrapped(base) => return base.serves_custom(kind),
+        };
+        let served = cache.get_or_init(|| match self.handler.descriptor().family {
+            FamilyDescriptor::Custom { kind } => Some(kind.into()),
+            _ => None,
+        });
         served.as_deref() == Some(kind)
-    }
-}
-
-/// A wrapper handler delegating custom-kind lookup to its underlying handler
-/// without re-reading the wrapper's descriptor.
-struct WrappedHandler<T> {
-    wrapper: T,
-    base: ErasedInner,
-}
-
-impl<T: Serve> Handler for WrappedHandler<T> {
-    fn descriptor(&self) -> HandlerDescriptor {
-        self.wrapper.descriptor()
-    }
-
-    fn handle(&self, kind: EffectKind, dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply> {
-        handle_serve(&self.wrapper, kind, dispatch)
-    }
-
-    fn footprint(&self, kind: &EffectKind) -> Option<Touches> {
-        self.wrapper.footprint(kind)
-    }
-
-    fn check(&self, kind: &EffectKind) -> Vec<UnsupportedOption> {
-        self.wrapper.check(kind)
-    }
-
-    fn serves_custom(&self, kind: &str) -> bool {
-        self.base.serves_custom(kind)
     }
 }
 
@@ -256,10 +209,13 @@ impl Level {
         Self(slot)
     }
 
-    /// Whether no handler serves the dispatch around this one: the inner
-    /// ones answered or were dropped by now.
-    fn outermost(&self) -> bool {
-        self.0.serving.load(Ordering::Acquire) == 1
+    /// Only the outermost handler records, including what it publishes
+    /// after its inner handler answers.
+    fn take_observer(&self) -> Option<Observed> {
+        if self.0.serving.load(Ordering::Acquire) != 1 {
+            return None;
+        }
+        lock(&self.0.observed).take()
     }
 }
 
@@ -299,9 +255,9 @@ impl ErasedHandler {
         Self {
             key: handler.key(),
             checks_requests: handler.checks_requests(),
-            inner: Arc::new(LeafHandler {
+            inner: Arc::new(Registered {
                 handler,
-                custom: OnceLock::new(),
+                custom: CustomKind::Leaf(OnceLock::new()),
             }),
         }
     }
@@ -310,9 +266,9 @@ impl ErasedHandler {
     /// handler's, so its descriptor is not read again.
     fn wrapped(&self, wrapper: impl Serve + 'static) -> Self {
         Self {
-            inner: Arc::new(WrappedHandler {
-                wrapper,
-                base: Arc::clone(&self.inner),
+            inner: Arc::new(Registered {
+                handler: wrapper,
+                custom: CustomKind::Wrapped(Arc::clone(&self.inner)),
             }),
             key: self.key.clone(),
             checks_requests: self.checks_requests,
@@ -545,14 +501,10 @@ impl Reply {
             }
             return Self::Outcome(outcome);
         }
-        let Some(mut seen) = seen else {
-            return if streaming {
-                Self::Stream(self.into_stream())
-            } else {
-                self
-            };
-        };
         let mut stream = self.into_stream();
+        let Some(mut seen) = seen else {
+            return Self::Stream(stream);
+        };
         let mut finished = false;
         Self::Stream(Box::pin(futures::stream::poll_fn(move |cx| {
             let item = match stream.as_mut().poll_next(cx) {

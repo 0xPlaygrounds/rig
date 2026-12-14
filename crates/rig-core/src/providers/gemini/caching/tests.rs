@@ -1,4 +1,5 @@
 use super::*;
+use crate::http_client::{self, BoxedStream, RequestBody};
 
 /// A spec's cached-read ratio comes from its pricing; a spec with no price
 /// keeps the default, as does every other parameter.
@@ -476,6 +477,100 @@ async fn a_read_refused_while_opening_is_resent_inline() {
     }
 }
 
+#[derive(Clone)]
+struct ReadRefusal {
+    status: http::StatusCode,
+    delayed: bool,
+    tail: Option<&'static [u8]>,
+    sends: Arc<Mutex<usize>>,
+}
+
+impl http_client::HttpClientExt for ReadRefusal {
+    fn send(
+        &self,
+        _: http::Request<RequestBody>,
+    ) -> impl Future<Output = http_client::Result<http::Response<BoxedStream>>>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
+        use bytes::Bytes;
+        use futures::{StreamExt, stream};
+
+        *crate::lock(&self.sends) += 1;
+        let (status, delayed, tail) = (self.status, self.delayed, self.tail);
+        let prefix = stream::iter([Ok(Bytes::from_static(b"abc"))]);
+        let rest = stream::once(async move {
+            if delayed {
+                tokio::task::yield_now().await;
+            }
+            match tail {
+                Some(bytes) => Ok(Bytes::from_static(bytes)),
+                None => std::future::pending().await,
+            }
+        });
+        let body: BoxedStream = Box::pin(prefix.chain(rest));
+        async move { Ok(http::Response::builder().status(status).body(body)?) }
+    }
+}
+
+#[tokio::test]
+async fn cached_refusals_respect_the_limit_before_inline_recovery() {
+    use crate::driver::{Limits, Model, StallPolicy};
+    use crate::error::ProviderError;
+    use crate::wire::Mode;
+    use http::StatusCode;
+
+    for mode in [Mode::Unary, Mode::Streaming] {
+        for delayed in [false, true] {
+            for (status, tail) in [
+                (StatusCode::FORBIDDEN, Some(b"de".as_slice())),
+                (StatusCode::FORBIDDEN, Some(b"d".as_slice())),
+                (StatusCode::UNAUTHORIZED, Some(b"de".as_slice())),
+                (StatusCode::UNAUTHORIZED, Some(b"d".as_slice())),
+                (StatusCode::UNAUTHORIZED, None),
+                (StatusCode::FORBIDDEN, None),
+            ] {
+                if tail.is_none() && mode == Mode::Unary {
+                    continue;
+                }
+                let book = CacheBook::new(AutoCache::default()).with_clock(|| 1000);
+                let wire = Phased::default().warmed(&book).await.wire;
+                let sends = Arc::new(Mutex::new(0));
+                let http = ReadRefusal {
+                    status,
+                    delayed,
+                    tail,
+                    sends: sends.clone(),
+                };
+                let mut model = Model::new(wire, http)
+                    .with_limits(Limits::max_response_bytes(4))
+                    .caching(&book);
+                if tail.is_none() {
+                    let stall = StallPolicy::new(Duration::from_millis(10));
+                    model = model.layer(stall.with_resend_before_output(1));
+                }
+                let reply = match mode {
+                    Mode::Unary => model.call_routed(ask(1)).await,
+                    Mode::Streaming => model.stream(ask(1)).expect("encodes").finish_routed().await,
+                };
+                let (error, route) = reply.expect_err("all sends are refused");
+                if status == StatusCode::UNAUTHORIZED {
+                    assert!(!route.is_empty(), "lost the refused request's route");
+                }
+                let recovered = status == StatusCode::FORBIDDEN && tail == Some(b"d".as_slice());
+                assert_eq!(*crate::lock(&sends), 1 + usize::from(recovered));
+                assert_eq!(book.leases().is_empty(), recovered);
+                if tail.is_some_and(|bytes| bytes.len() > 1) {
+                    assert!(matches!(error, ProviderError::TooLarge { limit: 4 }));
+                } else {
+                    assert_eq!(error.provider_response_status(), Some(status));
+                    let body = if tail.is_some() { "abcd" } else { "" };
+                    assert_eq!(error.provider_response_body(), Some(body));
+                }
+            }
+        }
+    }
+}
+
 /// A refused create records the provider's own message, also when the
 /// transport reports the refusal while opening.
 #[tokio::test]
@@ -514,10 +609,7 @@ async fn a_cached_send_keeps_its_http_version_and_extensions() {
     let mut payload = model.wire.encode(ask(1), Mode::Unary).expect("encodes");
     *payload.request.version_mut() = http::Version::HTTP_2;
     payload.request.extensions_mut().insert(Marker);
-    let exchange = Exchange {
-        mode: Mode::Unary,
-        extensions: http::Extensions::new(),
-    };
+    let exchange = Exchange::new(Mode::Unary);
     let sent = model.transport.send(payload, exchange).await;
 
     assert!(sent.is_ok());

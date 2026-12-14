@@ -899,13 +899,15 @@ fn a_decoder_names_no_extension_trait_in_any_import_form() {
 #[test]
 fn a_decoder_reads_no_reply_key_through_a_generic_helper() {
     for source in [
-        "use crate::completion::ExtraKey;
-         fn read(response: &CompletionResponse, key: impl ExtraKey) { let _ = response.extra(key); }",
-        "fn read<K: crate::completion::ExtraKey>(response: &CompletionResponse, key: K) {
+        "use crate::completion::ExtraKey as Key;",
+        "fn read<T: crate::completion::KeyTarget>() {}",
+        "type Bound<P, V> = crate::completion::ExtraKey<crate::completion::On<P>, V>;",
+        "macro_rules! key { ($t:ty, $v:ty) => { crate::completion::ExtraKey<$t, $v> } }",
+        "fn read<S, V>(key: crate::completion::Extra<S, V>) {}",
+        "use crate::completion::*;
+         fn read<V>(response: &CompletionResponse, key: ExtraKey<impl KeyTarget, V>) {
              let _ = response.extra(key);
          }",
-        "use crate::completion::{BoundExtra, Extra};
-         fn read<S, V>(key: Extra<S, V>, bound: BoundExtra<S, V>) {}",
     ] {
         assert!(!decoding(CHAT, source).is_empty(), "{source}");
     }
@@ -915,8 +917,8 @@ fn a_decoder_reads_no_reply_key_through_a_generic_helper() {
             CHAT,
             "#[cfg(test)]
              mod tests {
-                 use crate::completion::ExtraKey;
-                 fn read(response: &CompletionResponse, key: impl ExtraKey) {
+                 use crate::completion::{ExtraKey, KeyTarget};
+                 fn read<V>(response: &CompletionResponse, key: ExtraKey<impl KeyTarget, V>) {
                      let _ = response.extra(key);
                  }
              }",

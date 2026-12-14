@@ -2536,6 +2536,63 @@ fn last_result_texts(history: &[Message]) -> Vec<String> {
         .unwrap_or_default()
 }
 
+#[test]
+fn recording_before_or_after_stream_rollback_matches_a_buffered_retry() {
+    let mut pending = AgentRun::new("go")
+        .max_turns(2)
+        .max_invalid_tool_call_retries(1);
+    expect_call_model(&mut pending);
+    let mut turn = tool_call_turn("c1", "ghost");
+    let billed = usage(5, 3);
+    turn.usage = billed;
+    let Some(AssistantContent::ToolCall(call)) = turn.choice.first() else {
+        panic!("expected a tool call");
+    };
+    let invalid = StreamedInvalidToolCall {
+        tool_call: call.clone(),
+        args: None,
+        policy: turn.policy.clone(),
+    };
+    let partial = PartialStreamedTurn {
+        head: turn.head.clone(),
+        content: turn.choice.clone(),
+        pending_tool_calls: Vec::new(),
+    };
+    let record = |run: &mut AgentRun| {
+        run.record_streamed_completion_call(billed, Default::default(), None, hand_raw())
+    };
+    let retry = || InvalidToolCallAction::retry("fix");
+    let mut buffered = pending.clone();
+    assert!(matches!(
+        buffered.model_response(turn),
+        Ok(ModelTurnOutcome::NeedsResolution(_))
+    ));
+    assert!(matches!(
+        buffered.resolve_invalid_tool_call(retry()),
+        Ok(ModelTurnOutcome::TurnRetried)
+    ));
+    let next = expect_call_model(&mut buffered);
+
+    for recorded in [false, true] {
+        let mut run = pending.clone();
+        if recorded {
+            assert!(record(&mut run).is_ok());
+        }
+        assert!(matches!(
+            run.resolve_streamed_invalid_tool_call(&partial, &invalid, retry()),
+            Ok(StreamedResolution::TurnAbandoned)
+        ));
+        let mut run = persist_and_resume(run);
+        if !recorded {
+            assert!(record(&mut run).is_ok());
+        }
+        assert!(record(&mut run).is_err());
+        assert_eq!(run.usage(), buffered.usage());
+        assert_eq!(run.completion_calls(), buffered.completion_calls());
+        assert_eq!(expect_call_model(&mut run), next);
+    }
+}
+
 /// A retry's feedback answers the invalid call by position, so a valid peer
 /// that shares its id is told it did not run, and an ignored call before it
 /// does not shift the position.

@@ -861,6 +861,16 @@ fn a_provider_error_and_its_report_agree_on_the_class() {
     }
 }
 
+#[test]
+fn auth_stamp_distinguishes_a_matching_reply_code_from_an_override() {
+    let reply = ProviderResponseError::new(StatusCode::TOO_MANY_REQUESTS, "prompt too long")
+        .with_code(Some("authentication_error".to_owned()));
+    let report = ProviderError::InvalidAuthentication(reply.clone()).report();
+    assert_eq!(report.code.as_deref(), Some("invalid_api_key"));
+    assert_eq!(report.failure_class(), FailureClass::Auth);
+    assert_eq!(report.provider_response.as_ref(), Some(&reply));
+}
+
 /// A refused 413 is a refusal, not an overflow to compact, and the
 /// overflow code is read in any case.
 #[test]

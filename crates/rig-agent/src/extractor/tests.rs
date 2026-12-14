@@ -6,7 +6,7 @@ use std::sync::{
 use serde_json::json;
 
 use super::*;
-use crate::agent::{HookContext, ModelTurnAction, OutcomeAction, OutcomeEvent};
+use crate::agent::{HookAction, HookContext, OutcomeAction, OutcomeEvent, RetryRequest};
 use crate::completion::{PromptError, StructuredOutputError, Usage};
 use crate::test_utils::{MockCompletionModel, MockTurn};
 use rig_core::message::{AssistantContent, ToolCall, ToolFunction};
@@ -106,13 +106,13 @@ impl AgentHook for StopFirstBilledResponse {
         &self,
         _ctx: &HookContext,
         _event: crate::agent::ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         if matches!(self.phase, StopFirstBilledResponseAt::ModelTurnFinished)
             && self.calls.fetch_add(1, Ordering::SeqCst) == 0
         {
-            ModelTurnAction::stop("stop first billed model turn")
+            HookAction::stop("stop first billed model turn")
         } else {
-            ModelTurnAction::continue_run()
+            HookAction::Continue
         }
     }
 }
@@ -202,6 +202,12 @@ async fn assert_billed_hook_termination_usage(case: &str, phase: StopFirstBilled
 
     assert_eq!(response.output.name, "John", "{case}");
     assert_eq!(response.usage.total_tokens, Some(15), "{case}");
+    assert_eq!(response.requests(), 1, "{case}");
+    assert_eq!(
+        response.completion_calls().last().map(|call| call.usage),
+        Some(usage(5)),
+        "{case}"
+    );
 }
 
 #[tokio::test]

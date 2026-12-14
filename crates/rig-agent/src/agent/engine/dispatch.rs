@@ -1,6 +1,6 @@
 //! The one owner of a dispatch id. A [`DispatchScope`] mints the id, fires
 //! `on_dispatch`, and closes the id with `on_outcome`; nothing else in the
-//! engine mints an id or builds either event. [`model_step`] holds a
+//! engine mints an id or builds either event. [`drive_agent`] holds a
 //! completion's [`CompletionScope`] across its model turn and closes it once.
 
 use super::super::hook::{DispatchAction, DispatchEvent, OutcomeEvent};
@@ -10,7 +10,6 @@ use crate::run::response::CompletionCall;
 use crate::tool::ToolContext;
 use rig_core::{completion::CompletionRequest, streaming::CompletionStream};
 use rig_core::{completion::CompletionResponse, effect::EffectId, message::CallId};
-use std::marker::PhantomData;
 
 /// One dispatched effect: its id and the effect after any hook's patch.
 pub(crate) struct DispatchScope {
@@ -82,40 +81,31 @@ impl DispatchScope {
     }
 }
 
-/// A completion between its dispatch and its outcome, for the turn source
-/// `S`: only `S`'s medium has a dispatch method, and the effect's `stream`
-/// flag is [`TurnSource::STREAMS`]. Only [`model_step`] opens one, and it
-/// closes it once the model turn ends by any exit: from [`Self::close`] for
-/// a settled turn, or observe-only otherwise. The turn dispatches once and
-/// records the handler's answer here.
-pub(crate) struct CompletionScope<S> {
-    scope: DispatchScope,
-    answer: Option<Result<CompletionResponse, ErrorReport>>,
-    state: State,
-    source: PhantomData<fn() -> S>,
+pub(super) enum CompletionReply {
+    Unary(Result<Answered, ErrorReport>),
+    Streaming(CompletionStream),
 }
 
-/// Opened, then sent once (a second send is refused), then closed.
-enum State {
-    Open,
-    Dispatched,
-    Settled,
+/// A sent completion. Settlement takes the dispatch for its outcome hook.
+/// On any other exit the driver takes it for observation only.
+pub(super) struct CompletionScope {
+    pending: Option<DispatchScope>,
+    response: Option<CompletionResponse>,
 }
 
-impl<S> CompletionScope<S> {
-    /// Open one completion dispatch (its effect, patched or not, keeps the
-    /// medium's `stream` flag) and record tool definitions on `chat_span`.
-    /// A `Cancelled` denial cancels the run and any other denial fails it.
-    pub(crate) async fn open(
+impl CompletionScope {
+    /// A denial fails or cancels the run without an outcome. Once sent, even
+    /// a provider error belongs to the reply and must close this dispatch.
+    pub(super) async fn open(
         runner: &AgentRunner,
         hook_ctx: &HookContext,
         run: &AgentRun,
         request: CompletionRequest,
-        output_tool: Option<&str>,
+        prepared: &PreparedCompletionRequest,
         chat_span: &tracing::Span,
-        streams: bool,
-    ) -> Result<Self, PromptError> {
-        hook_ctx.set_output_tool(output_tool);
+    ) -> Result<(Self, CompletionReply), PromptError> {
+        hook_ctx.set_output_tool(prepared.policy.output_tool());
+        let streams = hook_ctx.is_streaming();
         let kind = EffectKind::Completion {
             request: request.into(),
             stream: streams,
@@ -136,138 +126,92 @@ impl<S> CompletionScope<S> {
                 runner.config.record_telemetry_content,
             );
         }
-        Ok(Self {
-            scope,
-            answer: None,
-            state: State::Open,
-            source: PhantomData,
-        })
-    }
-}
-
-impl<M> CompletionScope<M> {
-    /// Mark the completion sent, or refuse a second send: one scope is one
-    /// dispatch id, sent once.
-    fn send(&mut self) -> Result<(EffectKind, EffectId), PromptError> {
-        if !matches!(self.state, State::Open) {
-            let report = ErrorReport::new(ErrorKind::Internal, "a completion was dispatched twice");
-            self.answer = Some(Err(report.clone()));
-            return Err(PromptError::Report(report));
-        }
-        self.state = State::Dispatched;
-        Ok((self.scope.kind.clone(), self.scope.id))
+        let handlers = &runner.config.handlers;
+        let model = &prepared.model;
+        let (id, key, kind) = (scope.id, model.key().clone(), scope.kind.clone());
+        let reply = if streams {
+            chat_span.in_scope(|| {
+                let events = handlers.serve_stream(id, key, kind, None);
+                let stream = CompletionStream::relay(model.label().to_string(), events);
+                CompletionReply::Streaming(stream)
+            })
+        } else {
+            let call = chat_span.in_scope(|| handlers.serve(id, key, kind, Beside::default()));
+            CompletionReply::Unary(call.await)
+        };
+        let attempt = Self {
+            pending: Some(scope),
+            response: None,
+        };
+        Ok((attempt, reply))
     }
 
-    /// The choice of the recorded response, empty when there is none.
-    pub(crate) fn choice(&self) -> &[AssistantContent] {
-        let response = self.answer.as_ref().and_then(|answer| answer.as_ref().ok());
-        response.map_or(&[], |response| &response.choice)
+    pub(super) fn choice(&self) -> &[AssistantContent] {
+        self.response.as_ref().map_or(&[], |r| &r.choice)
     }
 
     /// Settle an accepted turn: fire `on_outcome` with the recorded response
     /// and return the hook's action with that response.
-    pub(crate) async fn close(
+    pub(super) async fn close(
         &mut self,
         runner: &AgentRunner,
         ctx: &HookContext,
     ) -> Result<(OutcomeAction, &CompletionResponse), PromptError> {
         let action = self.fire(runner, ctx, None).await;
-        match &self.answer {
-            Some(Ok(response)) => Ok((action, response)),
-            _ => Err(PromptError::Report(no_answer())),
+        match &self.response {
+            Some(response) => Ok((action, response)),
+            None => Err(PromptError::Report(no_answer())),
         }
     }
 
     /// Fire the outcome once: the recorded answer, else `error`. No-op once
     /// settled. Outside [`Self::close`] it is observe-only, so a replacement
     /// is ignored.
-    pub(crate) async fn fire(
+    pub(super) async fn fire(
         &mut self,
         runner: &AgentRunner,
         ctx: &HookContext,
         error: Option<&PromptError>,
     ) -> OutcomeAction {
-        if let State::Settled = std::mem::replace(&mut self.state, State::Settled) {
+        let Some(scope) = self.pending.take() else {
             return OutcomeAction::Proceed;
-        }
+        };
         // Nothing observes the outcome: skip building it.
         let observed = StepEventKind::for_family(rig_core::effect::EffectFamily::Completion);
         if !runner.config.hooks.observes(observed) {
             return OutcomeAction::Proceed;
         }
-        let outcome = match &self.answer {
+        let outcome = match &self.response {
             // The hook sees the turn's normalized fields, not the abort marker.
-            Some(Ok(response)) => {
+            Some(response) => {
                 let mut folded = response
                     .clone()
                     .with_optional_finish_reason(response.finish_reason());
                 folded.aborted = None;
                 Ok(Answered::Completion(folded.into()))
             }
-            Some(Err(report)) => Err(report.clone()),
             None => Err(error.map_or_else(no_answer, report_of)),
         };
-        self.scope.close(runner, ctx, &outcome, None, None).await
+        scope.close(runner, ctx, &outcome, None, None).await
     }
-}
 
-impl CompletionScope<UnaryTurnSource> {
-    /// Dispatch the unary completion and record the handler's answer.
-    pub(crate) async fn dispatch_response(
+    pub(super) fn record_unary(
         &mut self,
-        runner: &AgentRunner,
-        model: &ModelHandle,
+        answer: Result<Answered, ErrorReport>,
     ) -> Result<&CompletionResponse, PromptError> {
-        let (kind, id) = self.send()?;
-        let served = runner
-            .config
-            .handlers
-            .serve(id, model.key().clone(), kind, Beside::default());
-        let answer = served.await.and_then(CompletionRequest::unwrap);
-        let answer = self.answer.insert(answer).as_ref();
-        answer.map_err(|report| PromptError::Report(report.clone()))
-    }
-}
-
-impl CompletionScope<StreamingTurnSource> {
-    /// Dispatch the streaming completion; [`Self::finish_stream`] records its
-    /// end.
-    pub(crate) fn dispatch_stream(
-        &mut self,
-        runner: &AgentRunner,
-        model: &ModelHandle,
-    ) -> Result<CompletionStream, PromptError> {
-        let (kind, id) = self.send()?;
-        let events = runner
-            .config
-            .handlers
-            .serve_stream(id, model.key().clone(), kind, None);
-        Ok(CompletionStream::relay(model.label().to_string(), events))
+        Ok(self.response.insert(CompletionRequest::unwrap(answer?)?))
     }
 
-    /// End `stream` and record its response or error here and, with the
-    /// reply's usage, in `run`. The recorded response is returned so the turn
-    /// can amend the choice the hooks see. When `observe_outcome` is false,
-    /// `response.raw` is moved out instead of cloned because no outcome hook
-    /// reads it.
-    pub(crate) async fn finish_stream(
+    /// Drain `stream` and record its response and usage. The turn can amend
+    /// the choice hooks see. Move the raw payload if no hook needs it.
+    pub(super) async fn finish_stream(
         &mut self,
         stream: CompletionStream,
         run: &mut AgentRun,
         span: &tracing::Span,
         observe_outcome: bool,
     ) -> Result<(&mut CompletionResponse, CompletionCall), PromptError> {
-        let response = match stream.finish().await {
-            Ok(response) => self.answer.insert(Ok(response)),
-            Err(error) => {
-                let error = PromptError::from(error);
-                self.answer = Some(Err(report_of(&error)));
-                return Err(error);
-            }
-        };
-        let Ok(response) = response else {
-            return Err(PromptError::Report(no_answer()));
-        };
+        let response = self.response.insert(stream.finish().await?);
         span.record_token_usage(&response.usage);
         let raw = if observe_outcome {
             response.raw.clone()

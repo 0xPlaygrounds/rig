@@ -150,7 +150,6 @@ default-members = [
     "crates/rig-agent",
     "crates/rig-http",
     "crates/rig-reqwest",
-    "crates/rig-tungstenite",
     "crates/rig-typesafeai",
     "crates/rig-bedrock",
     "crates/rig-candle",
@@ -163,6 +162,8 @@ default-members = [
     "examples/frozen_api",
 ]
 exclude = [
+    # Only the generated changelog remains.
+    "crates/rig-tungstenite",
     # Data/infra dirs under examples/ that are not Cargo packages.
     "examples/documents",
     "examples/otel",
@@ -456,20 +457,9 @@ rig-surrealdb = { path = "crates/rig-surrealdb", version = "0.48.0-rc.2", option
 rig-vectorize = { path = "crates/rig-vectorize", version = "0.48.0-rc.2", optional = true, default-features = false }
 rig-vertexai = { path = "crates/rig-vertexai", version = "0.48.0-rc.2", optional = true, default-features = false }
 
-# The bundled websocket backend is native-only (tungstenite needs a tokio
-# reactor and raises a `compile_error!` on wasm), so it is scoped to non-wasm
-# targets. On wasm, `websocket` then adds nothing and still compiles, and a
-# browser backend is written against `rig::ws_client`, the escape hatch the
-# backend's own wasm error message prescribes.
-#
-# Not `default-features = false`, unlike the other optional companions: the
-# backend's own `default = ["rustls"]` is what guarantees that enabling
-# `websocket` always yields a socket that can do `wss://`. Turning defaults off
-# here would let `--no-default-features --features websocket` compile a
-# TLS-less backend that fails every handshake at runtime.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-rig-tungstenite = { path = "crates/rig-tungstenite", version = "0.48.0-rc.2", optional = true }
-# The WebRTC edge is native-only too: its stack needs sockets and builds a C
+rig-http = { path = "crates/rig-http", version = "0.48.0-rc.2", optional = true, features = ["tungstenite-rustls"] }
+# The WebRTC edge is native-only: its stack needs sockets and builds a C
 # crypto library, both confined to that crate.
 rig-webrtc = { path = "crates/rig-webrtc", version = "0.48.0-rc.2", optional = true }
 # Local Silero ONNX voice activity detection is native-only too.
@@ -552,24 +542,10 @@ socks = ["reqwest", "rig-reqwest/socks"]
 # Provider clients built with no transport named (`OpenAI::from_env()`) send
 # through the bundled reqwest client: rig-core's `reqwest` feature.
 reqwest = ["dep:rig-reqwest", "rig-core/reqwest", "rig-typesafeai?/reqwest"]
-# The bundled websocket backend (`rig-tungstenite`) and the provider websocket
-# sessions it drives, through rig-core's `tungstenite` feature. Independent of
-# the HTTP transport axis: a session borrows the provider client for its
-# request mapping, so `reqwest` comes along for the client, not for the socket.
-#
-# `websocket` is the API gate — it is what `pub use rig_tungstenite` is cfg'd
-# on — and each of the three spellings is usable on its own. `rig-tungstenite`'s own `default = ["rustls"]` applies (see its
-# dependency line), so `websocket` always has a working TLS stack; the
-# `websocket-*-tls` spellings add the workspace-wide TLS feature on top, which
-# is also what wires the backend up for `native-tls`.
-#
-# Additive features cannot express "replace rustls with native-tls": a
-# native-tls-ONLY socket means depending on `rig-tungstenite` directly with
-# `default-features = false, features = ["native-tls"]`. Through the facade,
-# `websocket-native-tls` gets you a working native-tls socket with rustls also
-# compiled in. That trade is deliberate — a build that silently cannot speak
-# `wss://` is worse than one that compiles a TLS stack it does not use.
-websocket = ["reqwest", "dep:rig-tungstenite", "rig-core/tungstenite"]
+# Provider clients use reqwest, but the socket itself needs only rig-http.
+# Bare `websocket` gets wss from rig-http even without defaults. The facade
+# adds native TLS to rustls. For native TLS alone use rig-http directly.
+websocket = ["reqwest", "dep:rig-http", "rig-core/tungstenite"]
 websocket-rustls = ["websocket", "rustls"]
 websocket-native-tls = ["websocket", "native-tls"]
 # A WebRTC peer connection as links (`rig-webrtc`): a data channel and an
@@ -581,7 +557,6 @@ vad = ["dep:rig-vad"]
 rustls = [
   "rig-core/rustls",
   "rig-reqwest?/rustls",
-  "rig-tungstenite?/rustls",
   "rig-fastembed?/hf-hub-rustls-tls",
   "rig-helixdb?/rustls",
   "rig-lancedb?/rig-rustls",
@@ -591,7 +566,6 @@ rustls = [
 native-tls = [
   "rig-core/native-tls",
   "rig-reqwest?/native-tls",
-  "rig-tungstenite?/native-tls",
   "rig-fastembed?/hf-hub-native-tls",
   "rig-helixdb?/native-tls",
   "rig-lancedb?/rig-native-tls",

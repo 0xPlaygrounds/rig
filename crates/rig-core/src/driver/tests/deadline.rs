@@ -109,7 +109,13 @@ impl Transport<Echo> for Case {
                     ));
                 }
                 Stall => return Opening::failed(ProviderError::Stalled(MS(7))),
-                Backoff | Encode | Fallback | BadRetry => {
+                BadRetry => {
+                    return Opening::ready(
+                        Opened::failed(ProviderError::TimedOut(MS(7)))
+                            .with_request_id(Some("req-1".into())),
+                    );
+                }
+                Backoff | Encode | Fallback => {
                     return Opening::failed(ProviderError::TimedOut(MS(7)));
                 }
                 Permit | Enter => {}
@@ -183,6 +189,33 @@ impl std::task::Wake for Order {
     fn wake(self: Arc<Self>) {
         self.record("wake");
     }
+}
+
+#[test]
+fn cancelling_notified_front_passes_capacity_to_the_latest_waker() {
+    use std::pin::Pin;
+    use std::task::{Context, Waker};
+
+    let pool = PermitPool::new(1);
+    let held = pool.try_acquire();
+    let mut first = pool.acquire();
+    let mut next = pool.acquire();
+    let order = Arc::new(Order {
+        pool: pool.clone(),
+        events: Mutex::default(),
+    });
+    let waker = Waker::from(order.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(Pin::new(&mut first).poll(&mut cx).is_pending());
+    let mut stale = Context::from_waker(Waker::noop());
+    assert!(Pin::new(&mut next).poll(&mut stale).is_pending());
+    drop(held);
+    assert!(pool.try_acquire().is_none());
+    assert!(Pin::new(&mut next).poll(&mut cx).is_pending());
+    drop(first);
+    assert_eq!(*crate::lock(&order.events), [("wake", 1); 2]);
+    assert!(Pin::new(&mut next).poll(&mut cx).is_ready());
+    assert_eq!(pool.available(), 1);
 }
 
 struct Primary {
@@ -313,6 +346,7 @@ async fn encode_error_ends_a_retry_but_leaves_a_primary_live_until_drop() {
             assert_eq!(capture.values_of("outcome"), [json!("cancelled")]);
         } else {
             assert!(matches!(item, Ready(Some(Err(ProviderError::Request(_))))));
+            assert_eq!(stream.partial().provider_request_id, None);
         }
         assert_eq!(case.state().sends, [(MS(0), 1)]);
         assert_eq!(pool.available(), 1);

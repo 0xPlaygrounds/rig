@@ -18,8 +18,8 @@ use anyhow::Result;
 use rig_agent::{
     AgentBuilder,
     agent::{
-        AgentHook, CompletionCallAction, CompletionCallEvent, DispatchAction, DispatchEvent,
-        HookContext, OutcomeAction, OutcomeEvent,
+        AgentHook, CompletionCallEvent, DispatchAction, DispatchEvent, HookAction, HookContext,
+        OutcomeAction, OutcomeEvent, RequestPatch,
     },
     completion::Usage,
     tool::{Tool, ToolContext},
@@ -61,15 +61,12 @@ impl AgentHook for RunBudget {
         &self,
         ctx: &HookContext,
         _: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         let used = ctx.scratchpad().get::<Used>().unwrap_or_default().tokens;
         if used >= self.max_tokens {
-            return CompletionCallAction::stop(format!(
-                "token budget: {used} of {} used",
-                self.max_tokens
-            ));
+            return HookAction::stop(format!("token budget: {used} of {} used", self.max_tokens));
         }
-        CompletionCallAction::continue_run()
+        HookAction::Continue
     }
 
     async fn on_dispatch(&self, ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {

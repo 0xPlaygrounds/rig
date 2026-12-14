@@ -415,11 +415,6 @@ impl Wire for NativeChat {
 
     fn encode(&self, request: CompletionRequest, mode: Mode) -> Result<Encoded, EncodeError> {
         let body = self.body(&request, mode)?;
-        crate::providers::internal::trace_json(
-            crate::providers::internal::LogTarget::Completions,
-            "Cohere chat request",
-            &body,
-        );
         let request = self.provider.post(CHAT_PATH).body(body.into_body())?;
         let framing = match mode {
             Mode::Streaming => Framing::Sse,

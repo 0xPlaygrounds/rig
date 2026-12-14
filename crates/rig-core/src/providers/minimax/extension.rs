@@ -63,7 +63,7 @@ pub mod reply {
     use serde_json::Value;
 
     use super::{MiniMaxChat, MiniMaxExt};
-    use crate::completion::{BoundExtra, Extra};
+    use crate::completion::{Extra, ExtraKey, On};
     use crate::providers::anthropic::extension::reply as anthropic;
 
     /// The first choice's `message.reasoning_details`: the reasoning, split
@@ -75,9 +75,9 @@ pub mod reply {
     /// `base_resp`: MiniMax's status envelope.
     pub const BASE_RESP: Extra<MiniMaxChat, Value> = Extra::new(MiniMaxChat(()), &["base_resp"]);
     /// Anthropic's [`STOP_REASON`](anthropic::STOP_REASON) on MiniMax.
-    pub const STOP_REASON: BoundExtra<MiniMaxExt, String> = anthropic::STOP_REASON.on();
+    pub const STOP_REASON: ExtraKey<On<MiniMaxExt>, String> = anthropic::STOP_REASON.on();
     /// Anthropic's [`STOP_SEQUENCE`](anthropic::STOP_SEQUENCE) on MiniMax.
-    pub const STOP_SEQUENCE: BoundExtra<MiniMaxExt, String> = anthropic::STOP_SEQUENCE.on();
+    pub const STOP_SEQUENCE: ExtraKey<On<MiniMaxExt>, String> = anthropic::STOP_SEQUENCE.on();
 }
 
 #[cfg(test)]

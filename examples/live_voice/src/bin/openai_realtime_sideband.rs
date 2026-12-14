@@ -16,8 +16,8 @@ use live_voice::call::call;
 use rig::link::socket::Sockets;
 use rig::live::{AudioFormat, LiveSetup};
 use rig::providers::openai::{OpenAIConfig, realtime::Realtime};
-use rig::rig_tungstenite::TungsteniteClient;
 use rig::session::LinkSession;
+use rig::tungstenite::TungsteniteClient;
 
 #[tokio::main]
 async fn main() -> Result<()> {

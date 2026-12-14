@@ -118,7 +118,6 @@ fn builds(id: &str) -> Option<Vec<(String, Features)>> {
                 "rig-core",
                 "rig-http",
                 "rig-reqwest",
-                "rig-tungstenite",
                 "rig-agent",
                 "rig-rmcp",
                 "rig-cassette-minimal",

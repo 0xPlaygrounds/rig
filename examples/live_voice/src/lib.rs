@@ -25,8 +25,8 @@ use rig::http_client::{NoBody, Request};
 use rig::link::socket::Sockets;
 use rig::link::{Ordered, Protocol};
 use rig::live::{LiveControl, LiveEvent, LiveLane, LiveMedia, LiveSetup, ReplyStatus, Voice};
-use rig::rig_tungstenite::TungsteniteClient;
 use rig::session::{Clock, LinkSession};
+use rig::tungstenite::TungsteniteClient;
 use serde_json::json;
 
 /// The clip the examples speak when none is named: "What is the weather in Paris right now".
@@ -188,14 +188,19 @@ where
                     speaker.play(&chunk.data)?;
                 }
                 LiveEvent::ToolCall {
+                    reply,
                     call,
                     name,
                     arguments,
-                    ..
                 } => {
                     println!("tool call {call}: {name} {arguments}");
                     let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                    control(&mut session, now, LiveControl::ToolResult { call, output })?;
+                    let result = LiveControl::ToolResult {
+                        reply,
+                        call,
+                        output,
+                    };
+                    control(&mut session, now, result)?;
                     quiet_since = None;
                 }
                 LiveEvent::ReplyEnded { reply, status, .. } => {

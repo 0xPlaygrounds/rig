@@ -362,11 +362,6 @@ impl Wire for Chat {
 
     fn encode(&self, request: CompletionRequest, mode: Mode) -> Result<Encoded, EncodeError> {
         let body = self.body(&request, mode)?;
-        let target = match mode {
-            Mode::Unary => crate::providers::internal::LogTarget::Completions,
-            Mode::Streaming => crate::providers::internal::LogTarget::Streaming,
-        };
-        crate::providers::internal::trace_json(target, "Ollama chat request", &body);
         let request = self
             .provider
             .request(http::Method::POST, CHAT_PATH)

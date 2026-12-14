@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 
 use crate::completion::ToolDefinition;
 
-use super::AudioFormat;
+use super::{AudioFormat, AudioRoute, LiveWire};
 
 /// Speaker voice identity for a live session.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -196,6 +196,28 @@ pub struct LiveCapabilities {
     pub output_formats: Vec<AudioFormat>,
     /// Protocol limits for application-side pre-flight checks.
     pub limits: LiveLimits,
+}
+
+impl LiveCapabilities {
+    /// Audio capabilities for wires with the same event formats in both directions.
+    pub(crate) fn for_wire<W: LiveWire>(
+        cut: CutSupport,
+        event_formats: &[AudioFormat],
+        track_input: AudioFormat,
+        track_output: AudioFormat,
+    ) -> Self {
+        let (cut, input_formats, output_formats) = match W::AUDIO {
+            AudioRoute::Events => (cut, event_formats.to_vec(), event_formats.to_vec()),
+            AudioRoute::Track => (cut, vec![track_input], vec![track_output]),
+            AudioRoute::Elsewhere => (CutSupport::None, Vec::new(), Vec::new()),
+        };
+        Self {
+            cut,
+            input_formats,
+            output_formats,
+            ..Self::default()
+        }
+    }
 }
 
 /// Validate that an optional `extra` payload is a JSON object.

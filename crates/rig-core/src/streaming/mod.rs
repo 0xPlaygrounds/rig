@@ -19,6 +19,7 @@ use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -28,7 +29,6 @@ use crate::driver::{Reply, record_request_id};
 use crate::error::{ErrorReport, ProviderError};
 pub use crate::json_utils::parse_partial_arguments;
 use crate::operation::{Completion, ReplyFold};
-use crate::providers::internal::{LogTarget, trace_json};
 use crate::session::{LinkSession, Turn};
 use crate::wasm_compat::{WasmBoxedStream, WasmCompatSend};
 use crate::wire::document::Reassemble;
@@ -117,6 +117,9 @@ pub(crate) trait Reading<Op: Operation>: WasmCompatSend {
     /// The reply's state and the items not taken yet.
     fn reply(&mut self) -> (&mut State<Op>, &mut Items<Op>);
     fn state(&self) -> &State<Op>;
+    fn omitted_retry_delay(&self) -> Option<Duration> {
+        None
+    }
     /// Drop the link, the decoder and the items not taken, keeping the state.
     fn abort(&mut self);
     fn into_state(self: Box<Self>) -> State<Op>;
@@ -209,7 +212,11 @@ impl<Op: Operation> Streamed<Op> {
             }
             if let Some(item) = state.take(items) {
                 if let Err(error) = &item {
-                    record_request_id(&self.span, error.provider_request_id());
+                    // The error can carry the opening id or a distinct provider id.
+                    let id = error.provider_request_id();
+                    if !self.opened || id != state.request_id.as_deref() {
+                        record_request_id(&self.span, id);
+                    }
                     self.failed = Some(error.clone());
                     self.reading.abort();
                 }
@@ -229,10 +236,6 @@ impl<Op: Operation> Streamed<Op> {
                 record_request_id(&self.span, state.request_id.as_deref());
             }
             self.ended = !matches!(turn, Ok(ControlFlow::Continue(())));
-            let whole = state.raw.as_ref().or(state.document.as_ref());
-            if let (Ok(ControlFlow::Break(())), Some(document)) = (&turn, whole) {
-                trace_json(LogTarget::Completions, "reply", document);
-            }
             // The error is the reply's last item.
             items.extend(turn.err().map(Err));
         }
@@ -245,6 +248,20 @@ impl<Op: Operation> Streamed<Op> {
     /// [`ProviderError::Truncated`].
     pub async fn finish(self) -> Result<Op::Response, ProviderError> {
         self.finish_routed().await.map_err(|(error, _)| error)
+    }
+
+    /// Like [`Self::finish`], but pairs the original error with `Some(delay)`
+    /// if the driver skipped an allowed retry because its delay would reach
+    /// or exceed the total deadline. This includes errors already yielded.
+    /// `None` means no such delay was recorded, not necessarily that retries
+    /// were exhausted. Relays do not carry this information.
+    pub async fn finish_with_omitted_retry_delay(
+        mut self,
+    ) -> Result<Op::Response, (ProviderError, Option<Duration>)> {
+        while self.next().await.is_some() {}
+        let delay = self.reading.omitted_retry_delay();
+        self.finish_drained_routed()
+            .map_err(|(error, _)| (error, delay))
     }
 
     /// [`Self::finish`], with a failure paired with the request path of the

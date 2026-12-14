@@ -6,7 +6,7 @@
 //! after a fatal event. None of that involves a socket, so none of it is tested
 //! through one. The socket's own rules are the adapter's tests in
 //! `rig_core::link::socket`, and the real backend is exercised end-to-end in
-//! `rig-tungstenite`'s own suite.
+//! `rig-http`'s own suite.
 
 #![allow(clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 

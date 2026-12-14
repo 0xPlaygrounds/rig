@@ -65,10 +65,10 @@ use crate::http_client::{MultipartForm, NoBody, Request};
 #[cfg(test)]
 use crate::live::encode;
 use crate::live::{
-    Answer, AudioFormat, AudioRoute, CommandId, CommandIds, CutSupport, ErrorClass, LanguageTag,
-    LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveExtension, LiveInput,
-    LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket,
-    LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies, ReplyEndReason,
+    Answer, AudioFormat, AudioRoute, CallClosed, CommandId, CommandIds, CutSupport, ErrorClass,
+    LanguageTag, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveInput,
+    LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket, LiveWire,
+    Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies, ReplyEndReason,
     ReplyStatus, SetupError, Voice, VoiceId, admitted, closed, decode, encode_audio_frame,
     extra_overrides, merged, parse_object, send, send_mic_frame, text, validate_extra_object,
     validate_named_voice, validate_tool_object_schema,
@@ -81,9 +81,11 @@ use crate::session::{Input, Machine, MainHandoff, Turn, Tx};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RealtimeControl {
     /// Update the input audio transcription language in place via
-    /// `session.update`. A matching language echo can acknowledge the
-    /// command only after the link takes its frame. Stepping with a bare
-    /// [`Tx`] queues frames but does not hand them to a link.
+    /// `session.update`. A language echo acknowledges the oldest matching
+    /// pending command whose frame the link has taken. The echo confirms
+    /// the observed language, not which command set it. A late echo after
+    /// timeout can match a newer request for the same language. Stepping
+    /// with a bare [`Tx`] queues frames without handing them to a link.
     SetLanguage(LanguageTag),
 }
 
@@ -567,7 +569,7 @@ impl<W: LiveWire> Realtime<W> {
                 .filter(|lang| !lang.is_empty());
             let pending = &mut self.pending_language_updates;
             if let Some(lang) = returned_lang
-                && let Some((command, _)) = pending.take_first_matching(|(tag, frame)| {
+                && let Some((command, _)) = pending.take(|_, (tag, frame)| {
                     out.handed_over(*frame) && tag.as_str().eq_ignore_ascii_case(lang)
                 })
             {
@@ -628,7 +630,10 @@ impl<W: LiveWire> Realtime<W> {
         } else {
             ReplyEndReason::Provider
         };
-        if let Some(ended) = self.replies.end(reply, status, why, retire) {
+        if let Some(ended) = self.replies.end(reply, status, why) {
+            if retire {
+                self.replies.retire(reply, CallClosed::ReplyEnded, out)?;
+            }
             out.emit(ended)?;
         }
         self.answer(out)
@@ -649,7 +654,9 @@ impl<W: LiveWire> Realtime<W> {
                     }
                 }),
             )?;
-            if due.last {
+            let last = due.last;
+            self.replies.queued(&due.call, out)?;
+            if last {
                 out.send(
                     LiveLane::Control,
                     r#"{"type":"response.create"}"#.to_owned(),
@@ -661,6 +668,7 @@ impl<W: LiveWire> Realtime<W> {
 }
 
 /// The provider's `error` object as an event, parsed lazily from its raw slice.
+#[derive(Default)]
 pub(super) struct ParsedProviderError {
     pub(super) code: Option<String>,
     pub(super) message: String,
@@ -745,12 +753,10 @@ struct RealtimeItem<'a> {
     call_id: OptStr<'a>,
 }
 
-impl<W: LiveWire> LiveExtension for Realtime<W> {
+impl<W: LiveWire> LiveMachine for Realtime<W> {
     type NativeControl = RealtimeControl;
     type NativeEvent = Infallible;
-}
 
-impl<W: LiveWire> LiveMachine for Realtime<W> {
     fn next_command_id(&self) -> CommandId {
         self.ids.next()
     }
@@ -760,27 +766,15 @@ impl<W: LiveWire> LiveMachine for Realtime<W> {
     }
 
     fn capabilities(&self) -> LiveCapabilities {
-        let (cut, input_formats, output_formats) = match W::AUDIO {
-            AudioRoute::Elsewhere => (CutSupport::None, Vec::new(), Vec::new()),
-            AudioRoute::Events => {
-                let formats = self.dialect.formats().to_vec();
-                (CutSupport::Provider, formats.clone(), formats)
-            }
-            // A track's audio is decoded to the format the app chose.
-            AudioRoute::Track => (
-                CutSupport::Provider,
-                vec![self.input_format],
-                vec![self.replies.format],
-            ),
-        };
         LiveCapabilities {
-            history_at_start: false,
             text_input: true,
-            cut,
             language_in_place: self.transcription_model.is_some(),
-            input_formats,
-            output_formats,
-            limits: LiveLimits::default(),
+            ..LiveCapabilities::for_wire::<W>(
+                CutSupport::Provider,
+                self.dialect.formats(),
+                self.input_format,
+                self.replies.format,
+            )
         }
     }
 
@@ -936,20 +930,39 @@ impl<W: LiveWire> Machine for Realtime<W> {
         input: Input<LiveInput<RealtimeControl>, W>,
         out: &mut Tx<W, LiveEvent>,
     ) -> Turn {
+        let turn = self.advance(now, input, out);
+        self.replies.finish_turn(turn, out)
+    }
+
+    fn transport_failed(&mut self, out: &mut Tx<W, LiveEvent>) {
+        let _ = self.replies.close_calls(CallClosed::MachineFailed, out);
+    }
+
+    fn deadline(&self) -> Option<Duration> {
+        self.pending_language_updates.next_deadline()
+    }
+}
+
+impl<W: LiveWire> Realtime<W> {
+    fn advance(
+        &mut self,
+        now: Duration,
+        input: Input<LiveInput<RealtimeControl>, W>,
+        out: &mut Tx<W, LiveEvent>,
+    ) -> Turn {
         let frame = match input {
             Input::Frame(_, frame) => frame,
             Input::Command(command) => return self.ask(now, command, out),
             Input::Closed(close) => {
                 let close_err = LiveError::from_close(close.as_ref());
-                self.replies.fail_unsettled(&close_err, out)?;
+                self.replies
+                    .close_calls(CallClosed::Session(close_err), out)?;
                 return closed(close, out);
             }
             Input::Failed(error) => {
-                let fail_err = LiveError::Closed {
-                    code: 1006,
-                    reason: "link failed".to_owned(),
-                };
-                self.replies.fail_unsettled(&fail_err, out)?;
+                let fail_err = LiveError::abnormal("link failed");
+                self.replies
+                    .close_calls(CallClosed::Session(fail_err), out)?;
                 return Err(error);
             }
             Input::Opened(_) => {
@@ -960,12 +973,7 @@ impl<W: LiveWire> Machine for Realtime<W> {
                 return Ok(ControlFlow::Continue(()));
             }
             Input::Tick => {
-                for command in self.pending_language_updates.drain_expired(now) {
-                    out.emit(LiveEvent::Refused {
-                        command,
-                        error: LiveError::ReceiptTimedOut,
-                    })?;
-                }
+                self.pending_language_updates.expire(now, out)?;
                 return Ok(ControlFlow::Continue(()));
             }
             Input::Lane(..) | Input::Datagram(_) => {
@@ -1132,6 +1140,7 @@ impl<W: LiveWire> Machine for Realtime<W> {
                     && let Some(reply) = self.replies.saying(response_id)
                 {
                     let _unheard = self.replies.cut(reply, Duration::MAX);
+                    self.replies.cut_calls(reply, out)?;
                 }
                 let named = self.replies.of(response_id);
                 // A stop that names another reply than the one playing is late: that one goes on.
@@ -1145,7 +1154,8 @@ impl<W: LiveWire> Machine for Realtime<W> {
                     && item.kind.as_str() == "function_call_output"
                 {
                     // Whichever connection gave the result, the call waits for none.
-                    self.replies.cancel(item.call_id.as_str());
+                    self.replies
+                        .cancel(item.call_id.as_str(), CallClosed::Withdrawn, out)?;
                 }
             }
             "conversation.item.truncated" => {
@@ -1162,11 +1172,11 @@ impl<W: LiveWire> Machine for Realtime<W> {
                     .as_deref()
                     .or(parsed.event_id.as_deref())
                     .and_then(|wire| self.ids.parse_wire_id(wire))
-                    .filter(|cmd| {
+                    .and_then(|id| {
                         self.pending_language_updates
-                            .take_if(*cmd, |(_, frame)| out.handed_over(*frame))
-                            .is_some()
-                    });
+                            .take(|cmd, (_, frame)| cmd == id && out.handed_over(*frame))
+                    })
+                    .map(|(command, _)| command);
                 let class = self.options.error_policy.classify(
                     parsed.code.as_deref(),
                     parsed.param.as_deref(),
@@ -1179,29 +1189,10 @@ impl<W: LiveWire> Machine for Realtime<W> {
                     class,
                 };
                 if class == ErrorClass::EndsSession {
-                    for call in self.replies.drain_unsettled_calls() {
-                        out.emit(LiveEvent::ToolCallFailed {
-                            call,
-                            error: error.clone(),
-                        })?;
-                    }
-                    for pending_cmd in self.pending_language_updates.drain_all() {
-                        out.emit(LiveEvent::Refused {
-                            command: pending_cmd,
-                            error: error.clone(),
-                        })?;
-                    }
+                    self.replies
+                        .close_calls(CallClosed::Session(error.clone()), out)?;
                 }
-                match command {
-                    Some(cmd) => out.emit(LiveEvent::Refused {
-                        command: cmd,
-                        error,
-                    })?,
-                    None => out.emit(LiveEvent::Error(error))?,
-                }
-                if class == ErrorClass::EndsSession {
-                    out.close(None);
-                }
+                self.pending_language_updates.report(command, error, out)?;
             }
             _ => {
                 if self.options.raw_events {
@@ -1215,12 +1206,6 @@ impl<W: LiveWire> Machine for Realtime<W> {
         Ok(ControlFlow::Continue(()))
     }
 
-    fn deadline(&self) -> Option<Duration> {
-        self.pending_language_updates.next_deadline()
-    }
-}
-
-impl<W: LiveWire> Realtime<W> {
     /// Tell a typed frame also as [`LiveEvent::Raw`] when raw events are on,
     /// so an observer of raw frames keeps it.
     fn mirror(
@@ -1313,6 +1298,7 @@ impl<W: LiveWire> Realtime<W> {
                         return Ok(ControlFlow::Continue(()));
                     }
                 };
+                self.replies.cut_calls(reply, out)?;
                 // A reply the provider is cancelling itself takes no cancel.
                 if generating && !self.interrupting {
                     out.send(
@@ -1343,15 +1329,17 @@ impl<W: LiveWire> Realtime<W> {
                     )?;
                 }
             }
-            LiveInput::Control(command, LiveControl::ToolResult { call, output }) => {
-                if let Err(unknown) = self.replies.answer(&call, output) {
-                    out.emit(LiveEvent::Refused {
-                        command,
-                        error: unknown,
-                    })?;
-                }
-                self.answer(out)?;
-            }
+            LiveInput::Control(
+                command,
+                LiveControl::ToolResult {
+                    reply,
+                    call,
+                    output,
+                },
+            ) => match self.replies.answer(reply, &call, output) {
+                Ok(()) => self.answer(out)?,
+                Err(error) => out.emit(LiveEvent::Refused { command, error })?,
+            },
             LiveInput::Control(command, LiveControl::Native(RealtimeControl::SetLanguage(tag))) => {
                 let Some(model) = self.transcription_model.as_deref() else {
                     out.emit(LiveEvent::Refused {
@@ -1364,11 +1352,14 @@ impl<W: LiveWire> Realtime<W> {
                 };
                 let pending = &mut self.pending_language_updates;
                 let deadline = self.options.receipt_deadline;
-                if let Err(error) = pending.check_register(command, deadline) {
-                    out.emit(LiveEvent::Refused { command, error })?;
-                    return Ok(ControlFlow::Continue(()));
-                }
-                let wire_id = self.ids.wire_id(command);
+                let (wire_id, register) =
+                    match pending.prepare(&mut self.ids, command, now, deadline) {
+                        Ok(register) => register,
+                        Err(error) => {
+                            out.emit(LiveEvent::Refused { command, error })?;
+                            return Ok(ControlFlow::Continue(()));
+                        }
+                    };
                 let transcription = transcription_json(self.dialect, model, &tag);
                 let audio = json!({"audio": {"input": {"transcription": transcription}}});
                 let session = match self.dialect {
@@ -1387,12 +1378,9 @@ impl<W: LiveWire> Realtime<W> {
                     })?;
                     return Ok(ControlFlow::Continue(()));
                 };
-                // Nothing can change the preflighted table during the enqueue.
-                pending
-                    .register_with(command, now, deadline, (tag, frame))
-                    .map_err(|error| ProviderError::Response(error.to_string()))?;
+                register((tag, frame));
             }
-            LiveInput::Control(_, LiveControl::Close) => out.close(None),
+            LiveInput::Control(_, LiveControl::Close) => self.replies.local_close(out)?,
         }
         Ok(ControlFlow::Continue(()))
     }

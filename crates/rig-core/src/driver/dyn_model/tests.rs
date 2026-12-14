@@ -18,7 +18,19 @@ use crate::test_utils::{
 fn spans_of(body: impl FnOnce()) -> Vec<Value> {
     let capture = TraceCapture::default();
     tracing::subscriber::with_default(capture.subscriber(), body);
-    capture.spans().iter().map(CapturedSpan::summary).collect()
+    let mut spans: Vec<_> = capture.spans().iter().map(CapturedSpan::summary).collect();
+    for span in &mut spans {
+        if span.get("name").and_then(Value::as_str) == Some("provider_request") {
+            // Separate calls need not take the same wall time.
+            let values = span.get_mut("values").expect("span values");
+            let timing = |key: &str| values.get(key).and_then(Value::as_u64).expect(key);
+            assert!(timing("first_byte_ms") <= timing("duration_ms"));
+            for key in ["first_byte_ms", "duration_ms"] {
+                *values.get_mut(key).expect(key) = json!(0);
+            }
+        }
+    }
+    spans
 }
 
 fn request() -> CompletionRequest {

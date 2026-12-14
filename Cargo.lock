@@ -14126,6 +14126,7 @@ dependencies = [
  "rig-gemini-grpc",
  "rig-helixdb",
  "rig-history-conformance",
+ "rig-http",
  "rig-lancedb",
  "rig-memory",
  "rig-milvus",
@@ -14140,7 +14141,6 @@ dependencies = [
  "rig-sqlite",
  "rig-surrealdb",
  "rig-test-support",
- "rig-tungstenite",
  "rig-typesafeai",
  "rig-vad",
  "rig-vectorize",
@@ -14404,7 +14404,6 @@ dependencies = [
  "rig-http",
  "rig-live-fakes",
  "rig-reqwest",
- "rig-tungstenite",
  "schemars 1.2.1",
  "serde",
  "serde_json",
@@ -14413,6 +14412,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-test",
+ "tokio-tungstenite 0.29.0",
  "tracing",
  "tracing-opentelemetry 0.33.0",
  "tracing-subscriber",
@@ -14688,8 +14688,10 @@ dependencies = [
  "memchr",
  "mime",
  "serde",
+ "socket2 0.6.3",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite 0.29.0",
  "url",
 ]
 
@@ -15180,20 +15182,6 @@ dependencies = [
  "two-face",
  "unicode-segmentation",
  "unicode-width 0.2.2",
-]
-
-[[package]]
-name = "rig-tungstenite"
-version = "0.48.0-rc.2"
-dependencies = [
- "bytes",
- "futures",
- "http",
- "rig-http",
- "socket2 0.6.3",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite 0.29.0",
 ]
 
 [[package]]

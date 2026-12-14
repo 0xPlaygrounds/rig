@@ -238,40 +238,63 @@ const MAX_EMPTY_CHUNKS: usize = 4096;
 /// Reads at most `limit` bytes of `body`, and one more to learn whether it
 /// was longer. A read error ends the read and keeps the bytes before it, as
 /// does a body that sends more than 4096 empty chunks.
-pub async fn read_bounded(mut body: BoxedStream, limit: usize) -> BoundedBody {
+pub async fn read_bounded(body: BoxedStream, limit: usize) -> BoundedBody {
+    read_prefix(body, limit, limit).await
+}
+
+// Count the entire response against the limit even when only a diagnostic prefix is needed.
+async fn read_prefix(mut body: BoxedStream, mut remaining: usize, keep: usize) -> BoundedBody {
     use futures::StreamExt;
     let mut bytes = Vec::new();
-    let mut failure = None;
     let mut empty = 0;
-    while let Some(chunk) = body.next().await {
-        match chunk {
-            Ok(chunk) if chunk.is_empty() => {
-                empty += 1;
-                if empty > MAX_EMPTY_CHUNKS {
-                    failure = Some(Error::transient("response body sent too many empty chunks"));
-                    break;
-                }
-            }
-            Ok(chunk) => {
-                let room = limit.saturating_add(1).saturating_sub(bytes.len());
-                bytes.extend_from_slice(chunk.get(..room).unwrap_or(&chunk));
-                if bytes.len() > limit {
-                    break;
-                }
-            }
-            Err(error) => {
-                failure = Some(error);
-                break;
+    let mut truncated = false;
+    let failure = loop {
+        let chunk = match body.next().await {
+            Some(Ok(chunk)) => chunk,
+            Some(Err(error)) => break Some(error),
+            None => break None,
+        };
+        if chunk.is_empty() {
+            empty += 1;
+            if empty > MAX_EMPTY_CHUNKS {
+                break Some(Error::transient("response body sent too many empty chunks"));
             }
         }
-    }
-    let truncated = bytes.len() > limit;
-    bytes.truncate(limit);
+        let room = keep.saturating_sub(bytes.len());
+        bytes.extend_from_slice(chunk.get(..room).unwrap_or(&chunk));
+        let Some(left) = remaining.checked_sub(chunk.len()) else {
+            truncated = true;
+            break None;
+        };
+        remaining = left;
+    };
     BoundedBody {
         bytes: bytes.into(),
         truncated,
         failure,
     }
+}
+
+/// Reads a non-success body under a hard response limit. Returns `None` on
+/// excess. Counts past the diagnostic prefix without storing the rest. A
+/// failed read keeps only provider bytes, not local error text.
+pub async fn read_limited_error_body(body: BoxedStream, limit: usize) -> Option<String> {
+    // Allow for a leading BOM and one byte to distinguish exact fit from truncation.
+    let keep = limit.min(DEFAULT_ERROR_BODY_LIMIT + BOM.len() + 1);
+    let read = read_prefix(body, limit, keep).await;
+    (!read.truncated).then(|| error_text(&read))
+}
+
+const BOM: &[u8] = b"\xef\xbb\xbf";
+
+fn error_text(read: &BoundedBody) -> String {
+    let bytes = read.bytes.strip_prefix(BOM).unwrap_or(&read.bytes);
+    let prefix = bytes.get(..DEFAULT_ERROR_BODY_LIMIT).unwrap_or(bytes);
+    let mut text = String::from_utf8_lossy(prefix).into_owned();
+    if read.truncated || prefix.len() < bytes.len() {
+        text.push_str("\n[Response body truncated after 64 KiB]");
+    }
+    text
 }
 
 /// The error a non-success reply becomes: its status and headers, and at
@@ -282,21 +305,12 @@ pub async fn read_bounded(mut body: BoxedStream, limit: usize) -> BoundedBody {
 /// the same reply gives the same error whichever transport carried it.
 pub async fn into_status_error(status: StatusCode, headers: HeaderMap, body: BoxedStream) -> Error {
     let read = read_bounded(body, DEFAULT_ERROR_BODY_LIMIT).await;
-    let mut text = match read.failure {
-        Some(failure) if read.bytes.is_empty() => {
-            format!("failed to read error response body: {failure}")
+    let text = match &read.failure {
+        Some(error) if read.bytes.is_empty() => {
+            format!("failed to read error response body: {error}")
         }
-        _ => {
-            let bytes = read
-                .bytes
-                .strip_prefix(b"\xef\xbb\xbf")
-                .unwrap_or(&read.bytes);
-            String::from_utf8_lossy(bytes).into_owned()
-        }
+        _ => error_text(&read),
     };
-    if read.truncated {
-        text.push_str("\n[Response body truncated after 64 KiB]");
-    }
     Error::non_success_with_details(status, headers, text)
 }
 

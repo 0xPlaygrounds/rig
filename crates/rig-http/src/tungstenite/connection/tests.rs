@@ -45,7 +45,7 @@ fn a_raw_frame_carries_no_protocol_payload() {
 /// flush waits on the waker it was given first: room to write wakes the sender.
 #[tokio::test]
 async fn a_write_waker_made_before_the_other_half_waited_wakes_it_too() {
-    use crate::native::tests::serve;
+    use crate::tungstenite::tests::serve;
     use futures::StreamExt as _;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
@@ -63,7 +63,7 @@ async fn a_write_waker_made_before_the_other_half_waited_wakes_it_too() {
     })
     .await;
     let request = url.into_client_request().expect("request");
-    let (socket, _) = crate::native::handshake(request, None)
+    let (socket, _) = crate::tungstenite::handshake(request, None)
         .await
         .expect("the upgrade");
     let (mut up, down) = split(socket, Handle::current());

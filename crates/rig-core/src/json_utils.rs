@@ -144,6 +144,22 @@ pub fn canonical(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// Serializes borrowed fields in key order. The wrapper determines how
+/// nested values (notably numbers) are serialized.
+pub(crate) fn serialize_sorted_object<'a, S: serde::Serializer, T: Serialize>(
+    fields: &'a serde_json::Map<String, serde_json::Value>,
+    serializer: S,
+    wrap: impl Fn(&'a serde_json::Value) -> T,
+) -> Result<S::Ok, S::Error> {
+    let entries = fields.iter().map(|(key, value)| (key, wrap(value)));
+    if fields.keys().is_sorted() {
+        return serializer.collect_map(entries);
+    }
+    let mut entries: Vec<_> = entries.collect();
+    entries.sort_unstable_by_key(|(key, _)| *key);
+    serializer.collect_map(entries)
+}
+
 /// Borrows a [`serde_json::Value`] and serializes object keys in
 /// lexicographic order without cloning or rebuilding the value tree.
 struct CanonicalRef<'a>(&'a serde_json::Value);
@@ -151,23 +167,7 @@ struct CanonicalRef<'a>(&'a serde_json::Value);
 impl Serialize for CanonicalRef<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0 {
-            serde_json::Value::Object(map) => {
-                if map.len() <= 1
-                    || map
-                        .keys()
-                        .zip(map.keys().skip(1))
-                        .all(|(left, right)| left <= right)
-                {
-                    return serializer
-                        .collect_map(map.iter().map(|(key, value)| (key, Self(value))));
-                }
-                let mut entries: Vec<(&str, &serde_json::Value)> = map
-                    .iter()
-                    .map(|(key, value)| (key.as_str(), value))
-                    .collect();
-                entries.sort_unstable_by_key(|(left, _)| *left);
-                serializer.collect_map(entries.into_iter().map(|(key, value)| (key, Self(value))))
-            }
+            serde_json::Value::Object(map) => serialize_sorted_object(map, serializer, Self),
             serde_json::Value::Array(items) => serializer.collect_seq(items.iter().map(Self)),
             other => other.serialize(serializer),
         }
@@ -821,7 +821,9 @@ impl Lenient for serde_json::Value {
     }
 
     fn at(&self, pointer: &str) -> Option<&serde_json::Value> {
-        resolve_pointer(self, pointer).filter(|value| !value.is_null())
+        pointer_tokens(pointer)?
+            .try_fold(self, |value, key| member(value, &key))
+            .filter(|value| !value.is_null())
     }
 
     fn as_u64_lenient(&self) -> Option<u64> {
@@ -836,62 +838,29 @@ impl Lenient for serde_json::Value {
     }
 }
 
-/// Resolves an RFC 6901 JSON Pointer without per-segment `String` allocations
-/// in the common unescaped case.
-fn resolve_pointer<'a>(
-    mut target: &'a serde_json::Value,
-    pointer: &str,
-) -> Option<&'a serde_json::Value> {
-    if pointer.is_empty() {
-        return Some(target);
-    }
-    let rest = pointer.strip_prefix('/')?;
-    for token in rest.split('/') {
-        target = match target {
-            serde_json::Value::Object(map) => {
-                if token.contains('~') {
-                    let unescaped = unescape_pointer_token(token);
-                    map.get(unescaped.as_str())?
-                } else {
-                    map.get(token)?
-                }
-            }
-            serde_json::Value::Array(list) => {
-                let index = parse_pointer_index(token)?;
-                list.get(index)?
-            }
-            _ => return None,
-        };
-    }
-    Some(target)
-}
-
-fn parse_pointer_index(token: &str) -> Option<usize> {
-    if token.starts_with('+') || (token.len() > 1 && token.starts_with('0')) {
+/// Decode an RFC 6901 path once, borrowing unescaped keys. Empty keys are
+/// significant, including a trailing one. Option writers validate escapes first.
+pub(crate) fn pointer_tokens(pointer: &str) -> Option<impl Iterator<Item = Cow<'_, str>>> {
+    if !pointer.is_empty() && !pointer.starts_with('/') {
         return None;
     }
-    token.parse::<usize>().ok()
+    Some(pointer.split('/').skip(1).map(|key| {
+        if key.contains('~') {
+            Cow::Owned(key.replace("~1", "/").replace("~0", "~"))
+        } else {
+            Cow::Borrowed(key)
+        }
+    }))
 }
 
-fn unescape_pointer_token(token: &str) -> String {
-    let mut out = String::with_capacity(token.len());
-    let mut rest = token;
-    while let Some(tilde) = rest.find('~') {
-        if let Some(before) = rest.get(..tilde) {
-            out.push_str(before);
+/// Read a decoded key. Only arrays require a canonical unsigned index.
+pub(crate) fn member<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if value.is_array() {
+        if key.starts_with('+') || (key.len() > 1 && key.starts_with('0')) {
+            return None;
         }
-        let after = rest.get(tilde + 1..).unwrap_or_default();
-        if let Some(tail) = after.strip_prefix('1') {
-            out.push('/');
-            rest = tail;
-        } else if let Some(tail) = after.strip_prefix('0') {
-            out.push('~');
-            rest = tail;
-        } else {
-            out.push('~');
-            rest = after;
-        }
+        value.get(key.parse::<usize>().ok()?)
+    } else {
+        value.get(key)
     }
-    out.push_str(rest);
-    out
 }

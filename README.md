@@ -116,8 +116,10 @@ model line becomes
 and the tool stay as they are.
 
 - A dozen vector stores behind one interface.
-- Agents with tools, streaming and typed hooks.
+- Agents with tools, streaming and typed hooks. `rig::tool::Review` lets a supervisor answer once before a deadline, even when the agent is paused.
 - Completion, embedding, transcription, audio and image models.
+- `Streamed::finish_with_omitted_retry_delay` reports when the driver skipped a retry because its delay would reach or exceed the total deadline.
+- In live voice sessions, pass both `reply` and `call` from `LiveEvent::ToolCall` to `LiveControl::ToolResult`. `LiveEvent::ToolCallEnded` reports when the result is queued locally or the call closes without one.
 - OpenTelemetry GenAI conventions.
 - `rig-core` and `rig-agent` build for browser WASM.
 
@@ -126,6 +128,11 @@ Cargo features, for example `cargo add rig --features memory,fastembed`.
 [docs.rs lists every feature](https://docs.rs/crate/rig/latest/features).
 For scoped SQLite or PostgreSQL sessions, see [rig-memory](crates/rig-memory)
 and the [rig-ecs persistence guide](crates/rig-ecs#rig-ecs).
+
+On native targets, `websocket` exposes `rig::tungstenite::TungsteniteClient`
+with rustls. `websocket-native-tls` adds native TLS alongside rustls. For
+websockets without reqwest or with native TLS alone, use
+[rig-http](crates/rig-http#native-websockets) directly.
 
 ## Community
 

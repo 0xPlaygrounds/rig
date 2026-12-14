@@ -7,7 +7,7 @@ use super::completion::usage_of;
 use crate::error::{EncodeError, ProviderError};
 use crate::json_utils::Lenient;
 use crate::operation::Transcription;
-use crate::providers::internal::{object, trace_json_to};
+use crate::providers::internal::object;
 use crate::transcription;
 use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
 
@@ -62,7 +62,6 @@ fn transcription_body(
         "toolConfig": Value::Null,
         "systemInstruction": json!({ "parts": instruction, "role": "model" }),
     };
-    trace_json_to!("rig::transcription", "Gemini transcription request", &body);
     Ok(serde_json::to_vec(&body)?)
 }
 

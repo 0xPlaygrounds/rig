@@ -12,7 +12,7 @@ use anyhow::Result;
 use futures::stream;
 use rig_agent::{
     AgentBuilder,
-    agent::{AgentHook, HookContext, ModelSelection, ModelSelectionAction},
+    agent::{AgentHook, HookAction, HookContext, ModelRef, ModelSelection},
     completion::{CompletionRequest, CompletionResponse, Usage},
     tool::{Tool, ToolContext},
 };
@@ -138,11 +138,11 @@ impl AgentHook for RouteModels {
         &self,
         context: &HookContext,
         _event: ModelSelection<'_>,
-    ) -> ModelSelectionAction {
+    ) -> HookAction<ModelRef> {
         if context.turn() == 1 {
-            ModelSelectionAction::select("fast")
+            HookAction::select("fast")
         } else {
-            ModelSelectionAction::select("strong")
+            HookAction::select("strong")
         }
     }
 }

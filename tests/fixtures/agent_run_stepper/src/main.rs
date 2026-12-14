@@ -162,7 +162,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &model.capabilities(),
                     prompt,
                     &history,
-                    catalog.definitions().to_vec(),
+                    catalog.definitions(),
                     run.output_tool_name(),
                     None,
                 )?;

@@ -1,7 +1,6 @@
 //! Command identities, receipt tracking, error classification, and raw-frame
 //! options for live voice sessions.
 
-use std::collections::VecDeque;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,7 +8,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::{LiveError, SetupError};
+use super::{LiveError, LiveEvent, LiveWire, SetupError};
+use crate::error::ProviderError;
+use crate::session::Tx;
 
 /// Default timeout waiting for the provider's close acknowledgment after
 /// sending a session close request.
@@ -25,6 +26,11 @@ pub struct CommandId(NonZeroU64);
 
 impl CommandId {
     /// Wrap a non-zero command sequence number.
+    ///
+    /// Built-in machines refuse receipted controls unless their ids strictly
+    /// increase in send-queue order, even after receipt settlement or eviction.
+    /// Queuing a raw id advances automatic allocation past it. Queuing the
+    /// maximum id exhausts the session's receipted commands.
     #[must_use]
     pub const fn new(raw: NonZeroU64) -> Self {
         Self(raw)
@@ -49,6 +55,7 @@ impl fmt::Display for CommandId {
 pub(crate) struct CommandIds {
     prefix: &'static str,
     next: AtomicU64,
+    last_receipted: Option<CommandId>,
 }
 
 impl CommandIds {
@@ -56,11 +63,16 @@ impl CommandIds {
         Self {
             prefix,
             next: AtomicU64::new(1),
+            last_receipted: None,
         }
     }
 
     pub(crate) fn prefix(&self) -> &'static str {
         self.prefix
+    }
+
+    pub(crate) fn set_prefix(&mut self, prefix: &'static str) {
+        self.prefix = prefix;
     }
 
     pub(crate) fn next(&self) -> CommandId {
@@ -72,10 +84,6 @@ impl CommandIds {
             .unwrap_or(u64::MAX);
         let non_zero = NonZeroU64::new(raw).unwrap_or(NonZeroU64::MAX);
         CommandId::new(non_zero)
-    }
-
-    pub(crate) fn wire_id(&self, id: CommandId) -> String {
-        format!("{}-{}", self.prefix, id.get())
     }
 
     pub(crate) fn parse_wire_id(&self, wire: &str) -> Option<CommandId> {
@@ -114,167 +122,136 @@ struct PendingReceipt<M> {
     meta: M,
 }
 
-/// Bounded table of in-flight receipted commands, matched by [`CommandId`]
-/// rather than arrival order, carrying optional per-command metadata `M` that
-/// is evicted and drained together with the receipt entry.
+/// Pending commands in admission order, with their correlation metadata.
 #[derive(Debug)]
-pub(crate) struct Receipts<M = ()> {
-    limit: usize,
-    pending: VecDeque<PendingReceipt<M>>,
-}
+pub(crate) struct Receipts<M>(Vec<PendingReceipt<M>>);
 
 impl<M> Default for Receipts<M> {
     fn default() -> Self {
-        Self::with_limit(MAX_PENDING_RECEIPTS)
+        Self(Vec::new())
     }
 }
 
 impl<M> Receipts<M> {
-    pub(crate) fn with_limit(limit: usize) -> Self {
-        Self {
-            limit: limit.max(1),
-            pending: VecDeque::new(),
-        }
-    }
-
-    /// Check whether `command` can be registered without mutating state.
-    pub(crate) fn check_register(
-        &self,
+    /// Reserve admission without evicting anything until the caller commits.
+    /// Dropping the reservation leaves every pending receipt intact.
+    pub(crate) fn prepare<'a>(
+        &'a mut self,
+        ids: &'a mut CommandIds,
         command: CommandId,
+        now: Duration,
         deadline: Option<Duration>,
-    ) -> Result<(), LiveError> {
-        if self.pending.iter().any(|entry| entry.command == command) {
+    ) -> Result<(String, impl FnOnce(M) + 'a), LiveError> {
+        if self.0.iter().any(|entry| entry.command == command) {
             return Err(LiveError::Invalid(SetupError::new(
                 "client_event_id",
                 command.to_string(),
                 "duplicate pending command id",
             )));
         }
-        if self.pending.len() >= self.limit
-            && (deadline.is_some() || !self.pending.iter().any(|entry| entry.due.is_none()))
-        {
-            return Err(LiveError::TooManyPendingCommands { limit: self.limit });
+        if Some(command) <= ids.last_receipted {
+            return Err(LiveError::Invalid(SetupError::new(
+                "client_event_id",
+                command.to_string(),
+                "receipted command ids must increase",
+            )));
         }
-        Ok(())
-    }
-
-    /// Record a command and its metadata waiting for a provider receipt.
-    ///
-    /// Rejects duplicate in-flight command ids. When a finite `deadline` is
-    /// set and the table is full, fails with [`LiveError::TooManyPendingCommands`].
-    /// When `deadline` is `None` and the table is full, evicts the oldest
-    /// untimed entry (and its metadata) so long sessions whose peer omits an
-    /// acknowledgment cannot wedge permanently while memory stays bounded.
-    pub(crate) fn register_with(
-        &mut self,
-        command: CommandId,
-        now: Duration,
-        deadline: Option<Duration>,
-        meta: M,
-    ) -> Result<(), LiveError> {
-        self.check_register(command, deadline)?;
-        if self.pending.len() >= self.limit
-            && deadline.is_none()
-            && let Some(pos) = self.pending.iter().position(|entry| entry.due.is_none())
-        {
-            self.pending.remove(pos);
-        }
+        let evict = if self.0.len() == MAX_PENDING_RECEIPTS {
+            let oldest = self.0.iter().position(|entry| entry.due.is_none());
+            Some(oldest.filter(|_| deadline.is_none()).ok_or(
+                LiveError::TooManyPendingCommands {
+                    limit: MAX_PENDING_RECEIPTS,
+                },
+            )?)
+        } else {
+            None
+        };
         let due = deadline.map(|timeout| now.saturating_add(timeout));
-        self.pending
-            .push_back(PendingReceipt { command, due, meta });
+        let wire = format!("{}-{command}", ids.prefix);
+        let register = move |meta| {
+            ids.last_receipted = Some(command);
+            let next = ids.next.get_mut();
+            *next = (*next).max(command.get().saturating_add(1));
+            if let Some(pos) = evict {
+                self.0.remove(pos);
+            }
+            self.0.push(PendingReceipt { command, due, meta });
+        };
+        Ok((wire, register))
+    }
+
+    /// Outstanding commands and their admission metadata, without settling them.
+    pub(crate) fn pending(&self) -> impl Iterator<Item = (CommandId, &M)> {
+        self.0.iter().map(|entry| (entry.command, &entry.meta))
+    }
+
+    /// Update admission metadata without changing command order or deadlines.
+    pub(crate) fn metadata_mut(&mut self) -> impl Iterator<Item = &mut M> {
+        self.0.iter_mut().map(|entry| &mut entry.meta)
+    }
+
+    /// Take the first eligible receipt, leaving mismatches in place.
+    pub(crate) fn take(
+        &mut self,
+        mut matches: impl FnMut(CommandId, &M) -> bool,
+    ) -> Option<(CommandId, M)> {
+        let pos = self.0.iter().position(|e| matches(e.command, &e.meta))?;
+        let entry = self.0.remove(pos);
+        Some((entry.command, entry.meta))
+    }
+
+    pub(crate) fn next_deadline(&self) -> Option<Duration> {
+        self.0.iter().filter_map(|entry| entry.due).min()
+    }
+
+    /// Settle all due receipts in admission order, even with mixed deadlines.
+    pub(crate) fn expire<W: LiveWire, E>(
+        &mut self,
+        now: Duration,
+        out: &mut Tx<W, LiveEvent<E>>,
+    ) -> Result<(), ProviderError> {
+        for entry in self
+            .0
+            .extract_if(.., |e| e.due.is_some_and(|due| due <= now))
+        {
+            out.emit(LiveEvent::Refused {
+                command: entry.command,
+                error: LiveError::ReceiptTimedOut,
+            })?;
+        }
         Ok(())
     }
 
-    /// Remove and return the metadata of a pending command by id, regardless
-    /// of order.
-    pub(crate) fn take_meta(&mut self, command: CommandId) -> Option<M> {
-        let pos = self
-            .pending
-            .iter()
-            .position(|entry| entry.command == command)?;
-        self.pending.remove(pos).map(|entry| entry.meta)
-    }
-
-    /// Remove and return the metadata of a pending command only when `matches`
-    /// accepts its metadata.
-    pub(crate) fn take_if(
+    /// Report the correlated refusal or session error after any fatal drain.
+    pub(crate) fn report<W: LiveWire, E>(
         &mut self,
-        command: CommandId,
-        matches: impl FnOnce(&M) -> bool,
-    ) -> Option<M> {
-        let pos = self
-            .pending
-            .iter()
-            .position(|entry| entry.command == command)?;
-        if !self
-            .pending
-            .get(pos)
-            .is_some_and(|entry| matches(&entry.meta))
-        {
-            return None;
-        }
-        self.pending.remove(pos).map(|entry| entry.meta)
-    }
-
-    /// Remove and return the first pending `(CommandId, M)` whose metadata
-    /// satisfies `matches`.
-    pub(crate) fn take_first_matching(
-        &mut self,
-        mut matches: impl FnMut(&M) -> bool,
-    ) -> Option<(CommandId, M)> {
-        let pos = self.pending.iter().position(|entry| matches(&entry.meta))?;
-        self.pending
-            .remove(pos)
-            .map(|entry| (entry.command, entry.meta))
-    }
-
-    /// Drain all remaining pending command ids in FIFO order (used on fatal
-    /// session termination so callers waiting on receipts get a terminal event).
-    pub(crate) fn drain_all(&mut self) -> Vec<CommandId> {
-        self.pending.drain(..).map(|entry| entry.command).collect()
-    }
-
-    /// Earliest receipt timeout among pending commands, if any.
-    pub(crate) fn next_deadline(&self) -> Option<Duration> {
-        self.pending.iter().filter_map(|entry| entry.due).min()
-    }
-
-    /// Remove and return all pending commands whose deadline has arrived by `now`.
-    pub(crate) fn drain_expired(&mut self, now: Duration) -> Vec<CommandId> {
-        let mut expired = Vec::new();
-        let mut idx = 0;
-        while idx < self.pending.len() {
-            let is_due = self
-                .pending
-                .get(idx)
-                .and_then(|entry| entry.due)
-                .is_some_and(|due| now >= due);
-            if is_due {
-                if let Some(entry) = self.pending.remove(idx) {
-                    expired.push(entry.command);
-                }
-            } else {
-                idx = idx.saturating_add(1);
+        command: Option<CommandId>,
+        error: LiveError,
+        out: &mut Tx<W, LiveEvent<E>>,
+    ) -> Result<(), ProviderError> {
+        let fatal = matches!(
+            error,
+            LiveError::Provider {
+                class: ErrorClass::EndsSession,
+                ..
+            }
+        );
+        if fatal {
+            for entry in self.0.drain(..) {
+                out.emit(LiveEvent::Refused {
+                    command: entry.command,
+                    error: error.clone(),
+                })?;
             }
         }
-        expired
-    }
-}
-
-impl Receipts<()> {
-    #[allow(dead_code)]
-    pub(crate) fn register(
-        &mut self,
-        command: CommandId,
-        now: Duration,
-        deadline: Option<Duration>,
-    ) -> Result<(), LiveError> {
-        self.register_with(command, now, deadline, ())
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn take(&mut self, command: CommandId) -> bool {
-        self.take_meta(command).is_some()
+        out.emit(match command {
+            Some(command) => LiveEvent::Refused { command, error },
+            None => LiveEvent::Error(error),
+        })?;
+        if fatal {
+            out.close(None);
+        }
+        Ok(())
     }
 }
 
@@ -627,9 +604,9 @@ pub fn split_at_lines(text: &str, max_bytes: usize) -> Vec<String> {
 /// Per-session options shared across live voice machines.
 ///
 /// Providers apply the options supported by their wire protocol: `raw_events`
-/// applies to all JSON live wires; `error_policy` applies to OpenAI GPT Live
-/// and Realtime; `receipt_deadline` and `close_wait` apply to wires that wait
-/// for provider receipts and orderly close acknowledgments (OpenAI GPT Live).
+/// applies to all JSON live wires. OpenAI GPT Live and Realtime apply
+/// `error_policy` and `receipt_deadline`. GPT Live also uses `close_wait`
+/// while waiting for an orderly close acknowledgment.
 /// A deadline of `Some(Duration::ZERO)` becomes due immediately on the next
 /// eligible tick.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -642,7 +619,12 @@ pub struct LiveOptions {
     /// `response.audio_transcript.done`. It mirrors no other typed frame.
     pub raw_events: bool,
     /// Timeout waiting for a command receipt before emitting
-    /// [`LiveError::ReceiptTimedOut`]. `None` disables receipt timeouts.
+    /// [`LiveError::ReceiptTimedOut`]. Timed commands refuse admission at
+    /// capacity. `None` is best effort: at capacity the oldest untimed
+    /// receipt is forgotten without notification. Timed entries never roll off.
+    /// Deadlines apply only while the session is running. A fatal provider
+    /// error refuses outstanding commands. On orderly close or link failure,
+    /// stop waiting for receipts when the session ends.
     pub receipt_deadline: Option<Duration>,
     /// Policy deciding which provider errors the session survives.
     pub error_policy: ErrorPolicy,

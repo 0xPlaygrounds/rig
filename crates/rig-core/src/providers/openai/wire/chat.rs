@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use crate::catalog::ModelFacts;
 use crate::completion::options::{BaseInput, RawAt, Rewrite, request_params};
-use crate::completion::{CompletionRequest, FinishReason, ProviderCapabilities, Replay};
+use crate::completion::{
+    CompletionRequest, Cost, FinishReason, ProviderCapabilities, Replay, Usage,
+};
 use crate::error::{EncodeError, ProviderError};
 use crate::json_utils::Lenient;
 use crate::json_utils::remove_preserving_order;
@@ -828,11 +830,6 @@ impl Wire for Chat {
             body,
             crate::providers::openai::options::Endpoint::ChatCompletions,
         )?;
-        crate::providers::internal::trace_json(
-            crate::providers::internal::LogTarget::Completions,
-            "OpenAI Chat Completions request",
-            &body,
-        );
         let request = builder.body(body.into_body())?;
         let framing = match mode {
             Mode::Streaming => Framing::Sse,
@@ -1238,7 +1235,8 @@ pub struct ChatDecoder {
     audio_id: Option<Value>,
     /// The calls still open, in the order they opened.
     calls: Vec<OpenCall>,
-    usage: Option<Value>,
+    usage: Option<Usage>,
+    reply_cost: Option<Cost>,
     /// The top-level [`reported::REPLY_FIELDS`] as last stated.
     reply_fields: Map<String, Value>,
     /// The writer index of the message's first text block, which the
@@ -1279,13 +1277,11 @@ impl ChatDecoder {
             let index = choice.get("index").and_then(Value::as_u64);
             index.is_none_or(|index| index == 0)
         });
-        if let Some(usage) = frame.get("usage").filter(|v| !v.is_null()).or_else(|| {
-            choice
-                .and_then(|choice| choice.get("usage"))
-                .filter(|v| !v.is_null())
-        }) && self.usage.as_ref() != Some(usage)
-        {
-            self.usage = Some(usage.clone());
+        if let Some(usage) = frame.at("/usage").or_else(|| choice?.at("/usage")) {
+            self.usage = Some(normalized_usage(usage, &self.quirks));
+        }
+        if frame.at("/cost").is_some() {
+            self.reply_cost = reported::reply_cost(frame);
         }
         for key in reported::REPLY_FIELDS {
             if let Some(value) = frame.get(key).filter(|value| !value.is_null())
@@ -1689,14 +1685,17 @@ impl ChatDecoder {
         Ok(())
     }
 
+    /// A gateway may send its cost before or after usage, or instead of it.
+    fn reported_usage(&self) -> Usage {
+        let usage = self.usage.unwrap_or_default();
+        usage.cost(usage.cost.or(self.reply_cost))
+    }
+
     /// One `chat.completion.chunk`.
     fn chunk(&mut self, frame: &Value, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
         let choice = self.absorb(frame);
-        if let Some(usage) = self.usage.as_ref() {
-            out.usage(
-                normalized_usage(usage, &self.quirks)
-                    .cost(reported::cost(self.usage.as_ref(), &self.reply_fields)),
-            );
+        if self.usage.is_some() {
+            out.usage(self.reported_usage());
         }
         let Some(choice) = choice else {
             return Ok(());
@@ -1754,15 +1753,8 @@ impl ChatDecoder {
                 out.cite(text, citation);
             }
         }
-        let cost = reported::cost(self.usage.as_ref(), &self.reply_fields);
-        let usage = self
-            .usage
-            .as_ref()
-            .map(|usage| normalized_usage(usage, &self.quirks))
-            .unwrap_or_default()
-            .cost(cost);
         Ok(out.end(Finish {
-            usage,
+            usage: self.reported_usage(),
             reason: self.finish.take(),
             response_id: self.response_id.take(),
             model: self.response_model.take(),
@@ -1938,14 +1930,9 @@ impl Decoder<Completion> for ChatDecoder {
 /// says it sits beside the prompt; output is the remainder of the total when
 /// unreported; and the reasoning count is left out where the dialect's
 /// cannot be trusted ([`Quirks::reliable_reasoning_count`]).
-fn normalized_usage(usage: &Value, quirks: &Quirks) -> crate::completion::Usage {
-    let count = |key: &str| usage.get(key).and_then(Value::as_u64);
-    let nested = |object: &str, key: &str| {
-        usage
-            .get(object)
-            .and_then(|obj| obj.get(key))
-            .and_then(Value::as_u64)
-    };
+fn normalized_usage(usage: &Value, quirks: &Quirks) -> Usage {
+    let count = |key: &str| usage.get(key)?.as_u64();
+    let nested = |object: &str, key: &str| usage.get(object)?.get(key)?.as_u64();
     let detail = |object: &str, key: &str| nested(object, key).or(usage.obj(object).map(|_| 0));
     let (prompt, completion, total) = (
         count("prompt_tokens"),
@@ -1962,7 +1949,8 @@ fn normalized_usage(usage: &Value, quirks: &Quirks) -> crate::completion::Usage 
             prompt
         }
     });
-    crate::completion::Usage {
+    Usage {
+        cost: reported::usage_cost(usage),
         input_tokens: input,
         output_tokens: completion
             .or_else(|| total.map(|total| total.saturating_sub(input.unwrap_or(0)))),

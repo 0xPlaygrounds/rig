@@ -23,8 +23,8 @@ use std::fmt;
 use std::future::Future;
 use std::num::NonZeroU64;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 
 use futures::{Sink, Stream};
@@ -239,7 +239,8 @@ struct ObservationGuard {
     observer: Arc<dyn Observer>,
     call: CallId,
     attempt: u32,
-    finished: bool,
+    // WebSocket halves share this guard. Claim the terminal event before calling out.
+    finished: AtomicBool,
 }
 
 impl ObservationGuard {
@@ -248,13 +249,32 @@ impl ObservationGuard {
             observer,
             call,
             attempt,
-            finished: false,
+            finished: AtomicBool::new(false),
         }
     }
 
-    fn complete(&mut self) {
-        if !self.finished {
-            self.finished = true;
+    fn observe_request(&self, body: &[u8]) {
+        if !self.finished.load(Ordering::Acquire) {
+            self.observer.observe(Observation::Request {
+                call: self.call,
+                attempt: self.attempt,
+                body,
+            });
+        }
+    }
+
+    fn observe_chunk(&self, bytes: &[u8]) {
+        if !self.finished.load(Ordering::Acquire) {
+            self.observer.observe(Observation::Chunk {
+                call: self.call,
+                attempt: self.attempt,
+                bytes,
+            });
+        }
+    }
+
+    fn complete(&self) {
+        if !self.finished.swap(true, Ordering::AcqRel) {
             self.observer.observe(Observation::Completed {
                 call: self.call,
                 attempt: self.attempt,
@@ -262,9 +282,8 @@ impl ObservationGuard {
         }
     }
 
-    fn interrupt(&mut self) {
-        if !self.finished {
-            self.finished = true;
+    fn interrupt(&self) {
+        if !self.finished.swap(true, Ordering::AcqRel) {
             self.observer.observe(Observation::Interrupted {
                 call: self.call,
                 attempt: self.attempt,
@@ -340,7 +359,7 @@ where
                 attempt,
                 body: body_slice,
             });
-            let mut guard = ObservationGuard::new(Arc::clone(&observer), call, attempt);
+            let guard = ObservationGuard::new(Arc::clone(&observer), call, attempt);
             match inner.send(req).await {
                 Ok(response) => {
                     let (parts, body) = response.into_parts();
@@ -362,88 +381,9 @@ where
     }
 }
 
-#[derive(Clone)]
-struct SharedGuard(Arc<Mutex<ObservationGuard>>);
-
-impl SharedGuard {
-    fn new(guard: ObservationGuard) -> Self {
-        Self(Arc::new(Mutex::new(guard)))
-    }
-
-    fn observe_request(&self, body: &[u8]) {
-        let target = {
-            let guard = self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (!guard.finished).then(|| (Arc::clone(&guard.observer), guard.call, guard.attempt))
-        };
-        if let Some((observer, call, attempt)) = target {
-            observer.observe(Observation::Request {
-                call,
-                attempt,
-                body,
-            });
-        }
-    }
-
-    fn observe_chunk(&self, bytes: &[u8]) {
-        let target = {
-            let guard = self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (!guard.finished).then(|| (Arc::clone(&guard.observer), guard.call, guard.attempt))
-        };
-        if let Some((observer, call, attempt)) = target {
-            observer.observe(Observation::Chunk {
-                call,
-                attempt,
-                bytes,
-            });
-        }
-    }
-
-    fn complete(&self) {
-        let target = {
-            let mut guard = self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.finished {
-                None
-            } else {
-                guard.finished = true;
-                Some((Arc::clone(&guard.observer), guard.call, guard.attempt))
-            }
-        };
-        if let Some((observer, call, attempt)) = target {
-            observer.observe(Observation::Completed { call, attempt });
-        }
-    }
-
-    fn interrupt(&self) {
-        let target = {
-            let mut guard = self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.finished {
-                None
-            } else {
-                guard.finished = true;
-                Some((Arc::clone(&guard.observer), guard.call, guard.attempt))
-            }
-        };
-        if let Some((observer, call, attempt)) = target {
-            observer.observe(Observation::Interrupted { call, attempt });
-        }
-    }
-}
-
 struct ObservedWsSink {
     inner: FrameSink,
-    guard: SharedGuard,
+    guard: Arc<ObservationGuard>,
 }
 
 impl Sink<Frame> for ObservedWsSink {
@@ -496,8 +436,7 @@ impl Sink<Frame> for ObservedWsSink {
 
 struct ObservedWsStream {
     inner: crate::wasm_compat::WasmBoxedStream<'static, Result<Frame>>,
-    guard: SharedGuard,
-    saw_close: bool,
+    guard: Arc<ObservationGuard>,
 }
 
 impl Stream for ObservedWsStream {
@@ -511,7 +450,6 @@ impl Stream for ObservedWsStream {
                     Frame::Text(text) => this.guard.observe_chunk(text.as_bytes()),
                     Frame::Binary(bytes) => this.guard.observe_chunk(bytes.as_ref()),
                     Frame::Close(close) => {
-                        this.saw_close = true;
                         if close.as_ref().is_none_or(|c| c.code == 1000) {
                             this.guard.complete();
                         } else {
@@ -527,11 +465,8 @@ impl Stream for ObservedWsStream {
                 Poll::Ready(Some(Err(err)))
             }
             None => {
-                if this.saw_close {
-                    this.guard.complete();
-                } else {
-                    this.guard.interrupt();
-                }
+                // A received Close already claimed its terminal event.
+                this.guard.interrupt();
                 Poll::Ready(None)
             }
         }
@@ -558,7 +493,7 @@ where
                 attempt,
                 body: &[],
             });
-            let mut guard = ObservationGuard::new(Arc::clone(&observer), call, attempt);
+            let guard = ObservationGuard::new(Arc::clone(&observer), call, attempt);
             match inner.connect(request, options).await {
                 Ok(ws) => {
                     observer.observe(Observation::Status {
@@ -566,15 +501,14 @@ where
                         attempt,
                         status: ws.status.as_u16(),
                     });
-                    let shared = SharedGuard::new(guard);
+                    let shared = Arc::new(guard);
                     let sink: FrameSink = Box::pin(ObservedWsSink {
                         inner: ws.sink,
-                        guard: shared.clone(),
+                        guard: Arc::clone(&shared),
                     });
                     let stream = Box::pin(ObservedWsStream {
                         inner: ws.stream,
                         guard: shared,
-                        saw_close: false,
                     });
                     Ok(WebSocket {
                         status: ws.status,

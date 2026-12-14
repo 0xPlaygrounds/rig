@@ -513,6 +513,9 @@ fn sharing_and_erasing_keep_a_cheap_key() {
     assert_eq!(handler.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(again.serves_custom("test"));
     assert!(!again.serves_custom("other"));
+    let mapped = again.map_stream("same", |_| |item| vec![item]);
+    assert!(mapped.serves_custom("test"));
+    assert!(!mapped.serves_custom("other"));
     assert_eq!(handler.0.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 

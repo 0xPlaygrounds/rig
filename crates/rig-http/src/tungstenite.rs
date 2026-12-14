@@ -1,11 +1,17 @@
-//! The backend itself, compiled on native targets only.
+//! Native [`WebSocketClientExt`] implementation over tokio-tungstenite.
+//! The caller polls each socket in the current Tokio runtime or the lazy
+//! fallback provided by [`crate::runtime`].
+//!
+//! ```
+//! let backend = rig_http::tungstenite::TungsteniteClient::new();
+//! ```
 
 pub use tokio_tungstenite;
 
 mod connection;
 
-use rig_http::http_client::{Error, NoBody, Request, Result};
-use rig_http::ws_client::{ConnectOptions, WebSocket, WebSocketClientExt};
+use crate::http_client::{Error, NoBody, Request, Result};
+use crate::ws_client::{ConnectOptions, WebSocket, WebSocketClientExt};
 use std::time::Duration;
 use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -38,9 +44,9 @@ impl WebSocketClientExt for TungsteniteClient {
         options: ConnectOptions,
     ) -> Result<WebSocket> {
         let request = client_request(request)?;
-        let handle = rig_http::runtime::handle()?;
+        let handle = crate::runtime::handle()?;
         let (socket, response) =
-            rig_http::runtime::bind(Box::pin(handshake(request, options.timeout)))?.await?;
+            crate::runtime::bind(Box::pin(handshake(request, options.timeout)))?.await?;
         let (parts, _) = response.into_parts();
         let (up, down) = connection::split(socket, handle);
         Ok(WebSocket {
@@ -91,7 +97,7 @@ async fn handshake(
         return connect.await;
     };
 
-    match rig_http::wasm_compat::timeout(timeout, connect).await {
+    match crate::wasm_compat::timeout(timeout, connect).await {
         Ok(result) => result,
         Err(_) => Err(Error::transient(ConnectTimeout(timeout))),
     }

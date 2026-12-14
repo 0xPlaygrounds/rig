@@ -173,9 +173,9 @@ fn key_schema(ty: &syn::Type) -> Option<(String, String)> {
 }
 
 /// The path array a key's constructor takes after its schema, as in
-/// `Opt::new(Schema(()), &["a", "b"])`, `Opt::with_encoder(Schema(()),
+/// `Opt::new(Schema(()), &["a", "b"])`, `Opt::with_codec(Schema(()),
 /// &["a"], encode)`, `MapOpt::new(Schema(()), &["a"])` or
-/// `Extra::with_decoder(Schema(()), &["a"], decode)`.
+/// `Extra::with_codec(Schema(()), &["a"], decode)`.
 fn key_path(expr: &syn::Expr) -> Option<Vec<String>> {
     let syn::Expr::Call(call) = expr else {
         return None;

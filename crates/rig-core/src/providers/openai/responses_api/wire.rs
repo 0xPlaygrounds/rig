@@ -172,11 +172,6 @@ impl Wire for Responses {
             Mode::Unary
         };
         let body = self.responses_request(&request, super::Delivery::Http(mode))?;
-        crate::providers::internal::trace_json(
-            crate::providers::internal::LogTarget::Completions,
-            "Responses completion request",
-            &body,
-        );
         let request = builder
             .header(http::header::CONTENT_TYPE, "application/json")
             .body(body.into_body())?;

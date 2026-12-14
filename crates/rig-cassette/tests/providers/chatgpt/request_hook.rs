@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rig::agent::{
-    AgentHook, CompletionCallAction, CompletionCallEvent, OutcomeAction, OutcomeEvent,
+    AgentHook, CompletionCallEvent, HookAction, OutcomeAction, OutcomeEvent, RequestPatch,
 };
 use rig::completion::Message;
 use rig::message::UserContent;
@@ -27,9 +27,9 @@ impl AgentHook for SessionIdHook<'_> {
         &self,
         _ctx: &rig::agent::HookContext,
         event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         let Message::User { content } = event.prompt else {
-            return CompletionCallAction::stop("expected a user message");
+            return HookAction::stop("expected a user message");
         };
         let prompt_text = content
             .iter()
@@ -43,9 +43,9 @@ impl AgentHook for SessionIdHook<'_> {
         match self.seen_prompt.lock() {
             Ok(mut seen_prompt) => {
                 *seen_prompt = Some(format!("{}:{prompt_text}", self.session_id));
-                CompletionCallAction::continue_run()
+                HookAction::Continue
             }
-            Err(_) => CompletionCallAction::stop("prompt hook state unavailable"),
+            Err(_) => HookAction::stop("prompt hook state unavailable"),
         }
     }
 

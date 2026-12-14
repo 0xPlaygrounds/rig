@@ -36,15 +36,12 @@ pub use rig_core::*;
 #[cfg_attr(docsrs, doc(cfg(feature = "reqwest")))]
 pub use rig_reqwest;
 
-/// The bundled `tokio-tungstenite` websocket backend (`rig-tungstenite`), on
-/// native targets. With the `websocket` feature,
-/// `model.responses_websocket().connect()` opens a session over it with no
-/// backend named; without it, rig has no websocket backend and a session is
-/// opened with `responses_websocket().connect_with(..)` and any
+/// Native websocket backend. `model.responses_websocket().connect()` uses
+/// it by default. Use `connect_with(..)` for another
 /// [`rig_core::ws_client::WebSocketClientExt`] implementation.
 #[cfg(all(feature = "websocket", not(target_family = "wasm")))]
 #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
-pub use rig_tungstenite;
+pub use rig_http::tungstenite;
 
 /// A WebRTC peer connection as links (`rig-webrtc`), on native targets: a
 /// data channel of text messages and an audio track each way, opened with an
@@ -155,8 +152,8 @@ pub mod tool {
     pub use rig_agent::tool::{RegisteredTool, ToolCatalog, ToolSet};
     pub use rig_core::tool::builtin;
     pub use rig_core::tool::{
-        ContextValue, DynamicTool, Tool, ToolContext, ToolContextError, ToolEmbedding,
-        tool_definition, tool_name,
+        CancelReason, CancelScope, CancelToken, ContextValue, DynamicTool, Review, ReviewEnd, Tool,
+        ToolContext, ToolContextError, ToolEmbedding, tool_definition, tool_name,
     };
     pub use rig_core::tool::{
         IntoToolOutput, ToolErrorKind, ToolExecutionError, ToolOutput, ToolResult,

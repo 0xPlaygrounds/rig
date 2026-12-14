@@ -3,8 +3,8 @@ use futures::TryStreamExt;
 use serde_json::{Value, json};
 
 use crate::agent::{
-    AgentBuilder, AgentHook, AgentRunner, CompletionCallAction, CompletionCallEvent,
-    DispatchAction, DispatchEvent, HookContext, RequestPatch,
+    AgentBuilder, AgentHook, AgentRunner, CompletionCallEvent, DispatchAction, DispatchEvent,
+    HookAction, HookContext, RequestPatch,
 };
 use crate::completion::{CompletionRequest, Usage};
 use crate::test_utils::{
@@ -23,9 +23,9 @@ impl AgentHook for SelectAndRewriteTools {
         &self,
         ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         let tool = if ctx.turn() == 1 { "add" } else { "subtract" };
-        CompletionCallAction::patch(RequestPatch::new().active_tools([tool]))
+        HookAction::Apply(RequestPatch::new().active_tools([tool]))
     }
 
     async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {

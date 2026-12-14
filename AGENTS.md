@@ -18,11 +18,11 @@ signatures, module paths, and feature flags.
 
 ## Fast Loop
 
-- Iterate with `cargo nextest run --locked --profile local -p <crate> [filter]`;
-  leave workspace-wide and facade `--all-features` runs to CI.
-- Before pushing, run `cargo xtask verify --affected --base origin/main`: the
-  checks CI's plan selects for the diff, but the Docker and macOS jobs.
-- Keep incremental compilation on.
+- Review the diff, push only when authorized, and monitor GitHub PR CI for
+  the exact PR head SHA. Let CI build and test.
+- Run local builds or tests only when explicitly requested. For focused
+  debugging, use `cargo nextest run --locked --profile local -p <crate> [filter]`
+  with incremental compilation on.
 
 ## Efficient Investigation
 
@@ -136,8 +136,8 @@ to make verification pass.
 ## Verification
 
 Follow [DEVELOPING.md](DEVELOPING.md) for check selection, independent review,
-and authorized publication. Run the smallest useful local check; docs-only
-edits get diff and link review, not Rust builds. Keep progress reports outside
+and authorized publication. Review docs-only edits for consistency and links.
+Keep progress reports outside
 the repository and never claim merge readiness with required checks pending.
 
 ## Merging

@@ -411,7 +411,7 @@ where
     Fut: Future<Output = ()>,
 {
     let (cassette, openai) = openai_cassette(spec).await;
-    let live = rig::rig_tungstenite::TungsteniteClient::new();
+    let live = rig::tungstenite::TungsteniteClient::new();
     let links = cassette.links(RESPONSES_SOCKET_RULES, live);
     let body = links.drive(test_body(openai, links.clone()));
     let result = AssertUnwindSafe(body).catch_unwind().await;
@@ -660,7 +660,7 @@ pub(super) async fn openai_voice(
     let cassette = ProviderCassette::start_at(via, "openai", spec, origin, mode, path).await;
     let config =
         OpenAIConfig::new(cassette.api_key("OPENAI_API_KEY")).with_base_url(cassette.base_url());
-    let links = cassette.links(rules, rig::rig_tungstenite::TungsteniteClient::new());
+    let links = cassette.links(rules, rig::tungstenite::TungsteniteClient::new());
     (cassette, config, links)
 }
 
@@ -689,7 +689,7 @@ pub(super) async fn openai_call(
     let cassette = ProviderCassette::start_at(via, "openai", spec, origin, mode, path).await;
     let key = cassette.api_key("OPENAI_API_KEY");
     let config = OpenAIConfig::new(key.clone()).with_base_url(cassette.base_url());
-    let sockets = rig::rig_tungstenite::TungsteniteClient::new();
+    let sockets = rig::tungstenite::TungsteniteClient::new();
     let live = crate::peer::Peers::new(sockets, "oai-events", move |offer| {
         let upstream = OpenAIConfig::new(key.clone()).with_base_url(origin);
         exchange(upstream, rig::rig_reqwest::ReqwestClient::default(), offer)

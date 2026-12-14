@@ -12,8 +12,7 @@ use super::hook::{HookStack, RequestPatch};
 use super::runner::AgentRunner;
 use super::typed::TypedRun;
 use crate::handlers::{Handlers, ModelHandle};
-use crate::run::spec::RunSpec;
-use crate::run::{AgentRun, OutputMode};
+use crate::run::{AgentRun, spec::RunSpec};
 use crate::{
     completion::{CompletionRequest, Message, PromptError, ToolDefinition},
     run::response::PromptResponse,
@@ -22,8 +21,7 @@ use crate::{
 use rig_core::completion::ModelRef;
 use rig_core::effect::{HandlerDescriptor, HandlerKey, Key, RetrieveQuery};
 use rig_core::error::ProviderError;
-
-use rig_core::{message::ToolChoice, wasm_compat::WasmCompatSend};
+use rig_core::wasm_compat::WasmCompatSend;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -83,22 +81,14 @@ pub(crate) async fn build_prepared_completion_request(
     }
     let mut tool_snapshot = tool_server_handle.snapshot_with_dynamic(&dynamic_tool_ids);
 
-    let capabilities = model.capabilities();
-    let unforced = unforce_output_tool(&runner.config.spec, &capabilities);
-    let (spec, committed_output_tool) = match &unforced {
-        Some((spec, true)) => (spec, None),
-        Some((spec, false)) => (spec, committed_output_tool),
-        None => (&*runner.config.spec, committed_output_tool),
-    };
-
     let crate::run::PreparedRequest {
         request, policy, ..
-    } = crate::run::prepare::prepare_request(
-        spec,
-        &capabilities,
+    } = crate::run::prepare::prepare_agent_request(
+        &runner.config.spec,
+        model.capabilities(),
         prompt,
         chat_history,
-        tool_snapshot.take_definitions(),
+        tool_snapshot.definitions(),
         committed_output_tool,
         request_patch,
     )?;
@@ -115,45 +105,6 @@ pub(crate) async fn build_prepared_completion_request(
         max_tokens: request.max_tokens,
     };
     Ok((request, prepared))
-}
-
-/// Rig's own structured-output flow (the extractor) forces its output tool.
-/// For a model that rejects a forced tool choice, drop that force: use native
-/// structured output where the wire composes it with tools, else keep the
-/// output tool at `auto`, and say so in the preamble either way. A caller's
-/// own forced choice outside that flow is left alone. Returns the spec
-/// unforced, and whether the output tool was replaced by native output.
-fn unforce_output_tool(
-    spec: &RunSpec,
-    capabilities: &rig_core::completion::ProviderCapabilities,
-) -> Option<(RunSpec, bool)> {
-    let name = spec.output_tool_name.as_deref()?;
-    let forced = matches!(
-        spec.tool_choice,
-        Some(ToolChoice::Required | ToolChoice::Specific { .. })
-    );
-    if !capabilities.rejects_forced_tool_choice || !forced || spec.output_schema.is_none() {
-        return None;
-    }
-    let mut spec = spec.clone();
-    spec.tool_choice = None;
-    let native = capabilities.composes_native_output_with_tools;
-    let line = if native {
-        format!(
-            "The `{name}` tool is not available for this model. Reply with only the JSON \
-             object you would have passed to it."
-        )
-    } else {
-        format!("Call the `{name}` tool with your answer instead of replying in text.")
-    };
-    spec.preamble = Some(match spec.preamble.take() {
-        Some(preamble) => format!("{preamble}\n\n{line}"),
-        None => line,
-    });
-    if native {
-        spec.output_mode = OutputMode::Native;
-    }
-    Some((spec, native))
 }
 
 /// Configured model, request settings, hooks, and tool registry for runs.

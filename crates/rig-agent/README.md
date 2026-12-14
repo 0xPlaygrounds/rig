@@ -151,11 +151,11 @@ impl AgentHook for RouteModels {
         &self,
         context: &HookContext,
         _event: ModelSelection<'_>,
-    ) -> ModelSelectionAction {
+    ) -> HookAction<ModelRef> {
         if context.turn() == 1 {
-            ModelSelectionAction::select("fast")
+            HookAction::select("fast")
         } else {
-            ModelSelectionAction::select("strong")
+            HookAction::select("strong")
         }
     }
 }
@@ -180,6 +180,12 @@ ordinary value semantics. Concurrent runs keep independent default and
 hook-stack snapshots; explicitly synchronized state captured by a hook follows
 that hook's own clone semantics. See the credential-free
 `runtime_model_routing` example for a complete two-model tool round trip.
+
+For hooks returning `HookAction<T>`, `Continue` keeps the current value and
+`Stop(reason)` cancels the run. `Apply` takes a `Message` at run start, a
+`RequestPatch` before a completion, a `ModelRef` at model selection, or a
+`RetryRequest` after a turn. Delta hooks return `HookAction` without a payload,
+so they can only continue or stop.
 
 Hook stacks preserve registration order, including nested stacks. Request patches
 merge; dispatch patches and outcome replacements feed later hooks. Denials,
@@ -249,6 +255,12 @@ registration it advertised even after the registry replaced it. Explicit keys
 are preserved verbatim: reusing one replaces its binding, even across tool
 names. Standalone registry execution runs inline rather than through an agent's
 handlers.
+
+`ToolCatalog::definitions()` collects a `Vec<Arc<ToolDefinition>>` in
+advertisement order. Pass it directly to `prepare_request`. The catalog keeps
+its pinned registrations, so later reads return the same shared definitions.
+For allocation-free inspection, use `catalog.iter()` and borrow each
+registration's definition with `tool.definition()`.
 
 ## Target support
 

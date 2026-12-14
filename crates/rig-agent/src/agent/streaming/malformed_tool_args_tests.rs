@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use super::MultiTurnStreamItem;
 use crate::AgentRun;
-use crate::agent::hook::{AgentHook, HookContext};
+use crate::agent::hook::{AgentHook, CompletionCallEvent, HookAction, HookContext, RequestPatch};
 use crate::agent::{
     AgentBuilder, AgentRunner, InvalidToolCallAction, InvalidToolCallContext, InvalidToolCallReason,
 };
@@ -130,13 +130,11 @@ impl AgentHook for Decide {
     async fn on_completion_call(
         &self,
         _ctx: &HookContext,
-        _event: crate::agent::CompletionCallEvent<'_>,
-    ) -> crate::agent::CompletionCallAction {
+        _event: CompletionCallEvent<'_>,
+    ) -> HookAction<RequestPatch> {
         match &self.choice {
-            Some(choice) => crate::agent::CompletionCallAction::patch(
-                crate::agent::RequestPatch::new().tool_choice(choice.clone()),
-            ),
-            None => crate::agent::CompletionCallAction::Continue,
+            Some(choice) => HookAction::Apply(RequestPatch::new().tool_choice(choice.clone())),
+            None => HookAction::Continue,
         }
     }
 

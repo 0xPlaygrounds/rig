@@ -13,17 +13,19 @@ use crate::completion::options::FinalBody;
 use crate::driver::{Emitted, Model, Opened, Opening};
 use crate::error::{EncodeError, ProviderError};
 use crate::http_client::{self, NoBody};
-use crate::json_utils::remove_preserving_order;
+use crate::json_utils::Lenient;
 use crate::link::{Ordered, Protocol, Sole};
 use crate::operation::{Completion, ReplyFold};
+use crate::providers::internal::wire::decode_known;
 use crate::providers::openai::responses_api::streaming::{
-    ResponsesDecoder, ResponsesEvent, classify_responses_payload, document, is_lifecycle_event,
+    ResponsesDecoder, ResponsesEvent, classify_socket_payload, document, done_body,
+    is_lifecycle_event, terminal_status,
 };
 use crate::providers::openai::responses_api::wire::Responses;
 use crate::session::{Clock, Input, LinkSession, Machine, Turn, Tx};
 use crate::streaming::Item;
 use crate::wire::reply::Note;
-use crate::wire::{Call, Mode, Operation, Wire, WireFrame};
+use crate::wire::{Call, Decoder, Flow, Mode, Operation, Out, Wire, WireEvent};
 use crate::ws_client::{ConnectOptions, WebSocketClientExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -129,11 +131,17 @@ impl ResponsesWebSocketDoneEvent {
     /// Returns the response ID if the payload includes one.
     #[must_use]
     pub fn response_id(&self) -> Option<&str> {
-        self.response.get("id").and_then(Value::as_str)
+        self.response.str("id")
     }
 
-    fn status(&self) -> Option<&str> {
-        self.response.get("status").and_then(Value::as_str)
+    fn frame(&self) -> Result<Classified, ProviderError> {
+        if !self.response.is_object() {
+            return Err(ProviderError::Provider(
+                "OpenAI websocket turn ended with response.done before a terminal response body was available".to_owned(),
+            ));
+        }
+        terminal_response_result(&self.response)?;
+        Ok(done_body(&self.response))
     }
 }
 
@@ -171,7 +179,7 @@ impl ResponsesWebSocketEvent {
     #[must_use]
     pub fn response_id(&self) -> Option<&str> {
         match self {
-            Self::Response { response, .. } => response.get("id").and_then(Value::as_str),
+            Self::Response { response, .. } => response.str("id"),
             Self::Done(done) => done.response_id(),
             Self::Item(_) | Self::Error(_) | Self::Unknown(_) => None,
         }
@@ -181,19 +189,13 @@ impl ResponsesWebSocketEvent {
     #[must_use]
     pub fn is_terminal(&self) -> bool {
         match self {
-            Self::Response { kind, .. } => is_terminal_kind(kind),
-            Self::Error(_) | Self::Done(_) => true,
+            Self::Response { kind, response } => {
+                terminal_status(kind, response.str("status")).is_some()
+            }
+            Self::Done(_) | Self::Error(_) => true,
             Self::Item(_) | Self::Unknown(_) => false,
         }
     }
-}
-
-/// Whether a lifecycle event of `kind` ends the turn.
-fn is_terminal_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "response.completed" | "response.failed" | "response.incomplete"
-    )
 }
 
 /// A builder for an OpenAI Responses WebSocket session.
@@ -266,7 +268,7 @@ impl ResponsesWebSocketSessionBuilder {
     #[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
     #[cfg_attr(docsrs, doc(cfg(feature = "tungstenite")))]
     pub async fn connect(self) -> Result<ResponsesWebSocketSession, ProviderError> {
-        self.connect_with(&rig_tungstenite::TungsteniteClient::new())
+        self.connect_with(&rig_http::tungstenite::TungsteniteClient::new())
             .await
     }
 
@@ -359,7 +361,6 @@ pub struct ResponsesTold {
 /// The reply of a turn that ended, not folded yet.
 pub struct ResponsesReply {
     folding: Result<Folding, ProviderError>,
-    ended: bool,
     provider: String,
     span: tracing::Span,
 }
@@ -368,12 +369,12 @@ impl ResponsesReply {
     /// Fold the turn's events into the normalized response, whose `raw` is
     /// the `Response` they rebuild, as a stream's is. A failed turn, an
     /// error event, a frame the decoder refused and a terminal event with
-    /// no response body are each the error.
+    /// no response body each fail the reply. The first frame failure wins,
+    /// including its request ID when the error carries a provider response.
     pub fn response(self) -> Result<completion::CompletionResponse, ProviderError> {
         let _entered = self.span.enter();
         let (reply, out) = self.folding?;
-        let fed = self.ended.then_some(()).ok_or(ProviderError::Truncated);
-        crate::driver::settle(reply.state, out.events, fed, &self.provider, Value::Null).outcome
+        crate::driver::settle(reply.state, out.events, Ok(()), &self.provider, Value::Null).outcome
     }
 
     /// Log what the reply noted, under the turn's span, for a caller who
@@ -387,42 +388,46 @@ impl ResponsesReply {
     }
 }
 
-/// One turn's reply machine, with what it emitted.
-type Folding = (
-    Box<crate::driver::Reply<Completion, WireFrame, ResponsesDecoder, document::Response>>,
-    Emitted<Completion, WireFrame>,
-);
+type Classified = WireEvent<ResponsesEvent>;
 
-/// The turn in flight.
-struct Flight {
-    /// The turn's reply, until a frame fails it.
-    folding: Result<Folding, ProviderError>,
-    /// When the create was queued, or the turn's last event was read.
-    last_event: Duration,
-    /// The turn's span, which every step of its reply runs under.
-    span: tracing::Span,
+/// The socket already classified the frame for the public event reader.
+struct SocketDecoder(ResponsesDecoder);
+
+impl Decoder<Completion, Classified> for SocketDecoder {
+    type Event = ResponsesEvent;
+
+    fn classify(&self, frame: Classified) -> Classified {
+        frame
+    }
+
+    fn decode(
+        &mut self,
+        event: ResponsesEvent,
+        out: Out<'_, Completion>,
+    ) -> Result<Flow, ProviderError> {
+        self.0.decode(event, out)
+    }
 }
 
-impl Flight {
+/// One turn's reply machine, with what it emitted.
+type Folding = (
+    Box<crate::driver::Reply<Completion, Classified, SocketDecoder, document::Response>>,
+    Emitted<Completion, Classified>,
+);
+
+impl ResponsesReply {
     /// Step the reply with the frame of one event, or fail it with why the
     /// event fails the turn. Returns whether the frame ended the reply.
-    fn feed(&mut self, frame: Result<String, ProviderError>) -> bool {
+    fn feed(&mut self, frame: Result<Classified, ProviderError>) -> bool {
         let _entered = self.span.enter();
-        let fed = frame.and_then(|payload| {
-            let (reply, out) = self.folding.as_mut().map_err(|error| error.clone())?;
-            let frame = Input::Frame(Sole, WireFrame::Text(payload));
-            reply.step(Duration::ZERO, frame, out)
-        });
-        match fed {
+        let Ok((reply, out)) = &mut self.folding else {
+            return false;
+        };
+        match frame.and_then(|frame| reply.step(Duration::ZERO, Input::Frame(Sole, frame), out)) {
             Ok(turn) => turn.is_break(),
-            Err(mut error) => {
-                // The error replaces the reply, so what the reply noted is
-                // logged here and the request id it carried moves over.
-                if let Ok((reply, _)) = &mut self.folding {
-                    reply.state.notes.drain(..).for_each(Note::log);
-                    error = error.with_provider_request_id(reply.state.request_id.take());
-                }
-                self.folding = Err(error);
+            Err(error) => {
+                reply.state.notes.drain(..).for_each(Note::log);
+                self.folding = Err(error.with_provider_request_id(reply.state.request_id.take()));
                 false
             }
         }
@@ -443,13 +448,12 @@ impl Flight {
 }
 
 /// The state of a Responses WebSocket session: at most one turn in flight,
-/// and the response id the next turn chains from. A completed or incomplete
-/// response sets it, and a failed one, an error event or
-/// [`ResponsesAsk::Forget`] clears it. A `response.done` that ends a turn
-/// with status `completed` or `incomplete`, or with none, sets it to its own
-/// id and clears it when it has none; with `in_progress` or `queued` it
-/// leaves it, and with any other status clears it. A turn in flight that
-/// reads no event for the event timeout fails the session as
+/// and the response id the next turn chains from. Only a terminal frame
+/// accepted by the reply decoder sets the chain to its response id. A missing
+/// id, a rejected frame or [`ResponsesAsk::Forget`] clears it. This includes
+/// a `response.completed` whose body reports failure or cancellation. A
+/// `response.done` with `in_progress` or `queued` leaves the chain unchanged.
+/// A turn in flight that reads no event for the event timeout fails the session as
 /// [`ProviderError::Stalled`]. A link that closes or fails under a turn
 /// fails the session with that end.
 pub struct ResponsesTurns {
@@ -459,8 +463,8 @@ pub struct ResponsesTurns {
     /// `Some(None)` when that turn's response had no id: such a done is
     /// awaited until the next turn reads any event.
     pending_done: Option<Option<String>>,
-    /// Set by a create and taken only by [`Self::land`], at a terminal event.
-    flight: Option<Flight>,
+    /// The pending reply and the time of its create or last event.
+    flight: Option<(ResponsesReply, Duration)>,
     event_timeout: Option<Duration>,
     /// The request id the handshake gave, which every turn's reply carries.
     request_id: Option<String>,
@@ -547,11 +551,6 @@ impl ResponsesTurns {
             self.wire
                 .responses_request(&completion_request, super::Delivery::WebSocket)?,
         );
-        crate::providers::internal::trace_json(
-            crate::providers::internal::LogTarget::Completions,
-            "OpenAI websocket request",
-            &payload,
-        );
         let payload = serde_json::to_string(&payload)?;
         let span = call.span;
         Ok(ResponsesCreate {
@@ -572,9 +571,7 @@ impl ResponsesTurns {
         payload: String,
         out: &mut Tx<ResponsesSocket, ResponsesTold>,
     ) -> Turn {
-        let Some(event) = parse_server_event(&payload)? else {
-            return Ok(ControlFlow::Continue(()));
-        };
+        let (event, frame) = parse_server_event(&payload)?;
         if let ResponsesWebSocketEvent::Done(done) = &event
             && let Some(pending) = &self.pending_done
             && pending.as_deref() == done.response_id()
@@ -582,60 +579,37 @@ impl ResponsesTurns {
             self.pending_done = None;
             return Ok(ControlFlow::Continue(()));
         }
-        let ended = match &mut self.flight {
-            Some(flight) => {
-                // A done that names no response is the last turn's only before this turn's first event.
-                self.pending_done.take_if(|pending| pending.is_none());
-                flight.last_event = now;
-                flight.feed(reply_frame(&event, payload))
-            }
-            None => false,
-        };
-        let provider = self.wire.describe().name.to_owned();
-        let reply = self.land(&event).map(|flight| ResponsesReply {
-            folding: flight.folding,
-            ended,
-            provider,
-            span: flight.span,
-        });
+        let reply = self.advance(now, &event, frame);
         out.emit(ResponsesTold { event, reply })?;
         Ok(ControlFlow::Continue(()))
     }
 
-    /// End the turn in flight if `event` is terminal, and set what the next
-    /// turn chains from. The only way out of a turn.
-    fn land(&mut self, event: &ResponsesWebSocketEvent) -> Option<Flight> {
+    /// A terminal event releases the turn even if the decoder rejected it.
+    /// Only a decoded end can supply the next turn's response id.
+    fn advance(
+        &mut self,
+        now: Duration,
+        event: &ResponsesWebSocketEvent,
+        frame: Result<Classified, ProviderError>,
+    ) -> Option<ResponsesReply> {
+        let (reply, last_event) = self.flight.as_mut()?;
+        // An id-less trailer can only precede the new turn's first event.
+        self.pending_done.take_if(|pending| pending.is_none());
+        *last_event = now;
+        let ended = reply.feed(frame);
         if !event.is_terminal() {
             return None;
         }
-        let flight = self.flight.take()?;
-        match event {
-            ResponsesWebSocketEvent::Response { kind, response } => {
-                let id = response.get("id").and_then(Value::as_str);
-                // An incomplete turn still produced a response the next
-                // turn can chain from, like a completed one.
-                self.previous_response_id =
-                    id.filter(|_| kind != "response.failed").map(str::to_owned);
-                self.pending_done = Some(id.map(str::to_owned));
-            }
-            ResponsesWebSocketEvent::Done(done) => {
-                match done.status() {
-                    Some("completed" | "incomplete") | None => {
-                        self.previous_response_id = done.response_id().map(str::to_owned);
-                    }
-                    Some("in_progress" | "queued") => {}
-                    Some(_) => self.previous_response_id = None,
-                }
-                self.pending_done = None;
-            }
-            ResponsesWebSocketEvent::Error(_)
-            | ResponsesWebSocketEvent::Item(_)
-            | ResponsesWebSocketEvent::Unknown(_) => {
-                self.previous_response_id = None;
-                self.pending_done = None;
-            }
+        let (reply, _) = self.flight.take()?;
+        let id = || event.response_id().map(str::to_owned);
+        self.pending_done = matches!(event, ResponsesWebSocketEvent::Response { .. }).then(id);
+        if let ResponsesWebSocketEvent::Done(done) = event
+            && matches!(done.response.str("status"), Some("in_progress" | "queued"))
+        {
+            return Some(reply);
         }
-        Some(flight)
+        self.previous_response_id = if ended { id() } else { None };
+        Some(reply)
     }
 }
 
@@ -657,15 +631,16 @@ impl Machine for ResponsesTurns {
                     return Err(in_flight());
                 }
                 out.send(Sole, create.payload)?;
-                let (decoder, document) = (self.wire.decoder(), self.wire.reassembler());
+                let decoder = SocketDecoder(self.wire.decoder());
+                let document = self.wire.reassembler();
                 let reply = crate::driver::Reply::new(create.fold, decoder, Some(document));
-                let flight = self.flight.insert(Flight {
+                let mut flight = ResponsesReply {
                     folding: Ok((Box::new(reply), Default::default())),
-                    last_event: now,
+                    provider: self.wire.describe().name.to_owned(),
                     span: create.span,
-                });
-                // A turn has no reply of its own to name: the handshake's id names it.
+                };
                 flight.identify(self.request_id.as_ref());
+                self.flight = Some((flight, now));
             }
             Input::Command(ResponsesAsk::Forget) => self.previous_response_id = None,
             Input::Frame(Sole, payload) => return self.read(now, payload, out),
@@ -693,7 +668,7 @@ impl Machine for ResponsesTurns {
                     crate::driver::http_transport::request_id_from(headers, header)
                 });
                 // A create commanded before the link's opening was read is in flight unnamed.
-                if let Some(flight) = &mut self.flight {
+                if let Some((flight, _)) = &mut self.flight {
                     flight.identify(self.request_id.as_ref());
                 }
             }
@@ -703,7 +678,7 @@ impl Machine for ResponsesTurns {
     }
 
     fn deadline(&self) -> Option<Duration> {
-        let last_event = self.flight.as_ref()?.last_event;
+        let (_, last_event) = self.flight.as_ref()?;
         Some(last_event.saturating_add(self.event_timeout?))
     }
 }
@@ -749,6 +724,9 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
     }
 
     /// Return the response ID retained for automatic chaining, if any.
+    /// `Some` does not confirm that the decoder accepted the latest turn.
+    /// A `response.done` with status `queued` or `in_progress` leaves the
+    /// prior ID unchanged.
     #[must_use]
     pub fn previous_response_id(&self) -> Option<&str> {
         self.session.as_ref()?.machine().previous_response_id()
@@ -841,12 +819,15 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
 
     /// Returns the next server event, waiting for one only while a turn is in flight.
     ///
-    /// Each event of a turn is also fed to the turn's reply, as
-    /// [`Self::completion`] needs, so reading by hand costs the decoding and
-    /// keeps the reply's parts until the terminal event. An event of an
-    /// unknown kind is reported in the log by that reply, and not once a
-    /// frame has failed it. Dropping this call leaves the turn in flight
-    /// with its reply: read on with this method, or close.
+    /// This reader and the reply share one classification of each streaming
+    /// frame. Lifecycle events expose the body as sent, even when the event
+    /// tag determines a different final status in the reply. For the decoded
+    /// result, use [`Self::completion`] instead of [`Self::send`] and
+    /// `next_event`. It starts its own turn and cannot decode a prior turn.
+    /// Reading by hand still keeps the reply's parts until the terminal event.
+    /// The reply logs unknown event kinds until a frame fails it. Dropping
+    /// this call leaves the turn in flight with its reply: read on with this
+    /// method, or close.
     pub async fn next_event(&mut self) -> Result<ResponsesWebSocketEvent, ProviderError> {
         let told = self.told().await?;
         if let Some(reply) = told.reply {
@@ -949,43 +930,8 @@ impl<C> Drop for ResponsesWebSocketSession<C> {
     }
 }
 
-/// What the reply of the turn in flight is fed for `event`, which arrived
-/// as `payload`, or why the event fails the turn.
-fn reply_frame(event: &ResponsesWebSocketEvent, payload: String) -> Result<String, ProviderError> {
-    match event {
-        // A failed turn is reported from its own envelope; only a completed
-        // or incomplete one reaches the decoder, whose end closes the turn.
-        ResponsesWebSocketEvent::Response { kind, response } if is_terminal_kind(kind) => {
-            terminal_response_result(response).map(|()| payload)
-        }
-        // `response.done` carries the response object itself, which is the
-        // decoder's whole-body shape: hand it over as the frame it is.
-        ResponsesWebSocketEvent::Done(done) if done.response.is_object() => {
-            terminal_response_result(&done.response)?;
-            Ok(serde_json::to_string(&done.response)?)
-        }
-        ResponsesWebSocketEvent::Done(done) => {
-            let id = done.response_id();
-            let id = id.map(|id| format!(" (response_id={id})"));
-            Err(ProviderError::Provider(format!(
-                "OpenAI websocket turn ended with response.done before a terminal response body was available{}",
-                id.unwrap_or_default()
-            )))
-        }
-        // Genuine provider error event: preserve the serialized payload
-        // (code + message + any extra fields) so provider_response_json()
-        // parses it, matching the response.failed path. No HTTP status on
-        // the websocket stream, so status: None.
-        ResponsesWebSocketEvent::Error(error) => Err(provider_error_from_event(error)),
-        // Unknown frames keep their raw payload.
-        ResponsesWebSocketEvent::Response { .. }
-        | ResponsesWebSocketEvent::Item(_)
-        | ResponsesWebSocketEvent::Unknown(_) => Ok(payload),
-    }
-}
-
 fn terminal_response_result(response: &Value) -> Result<(), ProviderError> {
-    match response.get("status").and_then(Value::as_str) {
+    match response.str("status") {
         // An incomplete response (e.g. hitting `max_output_tokens`) is a
         // genuine terminal: the partial output and usage are kept, and the
         // decoder maps its status and reason to the finish.
@@ -1012,52 +958,43 @@ fn provider_error_from_event(error: &ResponsesWebSocketErrorEvent) -> ProviderEr
     )
 }
 
-/// Decode WebSocket error and done events or delegate to Responses classification.
-/// Return parsing and classification errors; preserve unknown payloads. An
-/// unmodeled payload is reported by the note of the reply it is fed to.
-fn parse_server_event(payload: &str) -> Result<Option<ResponsesWebSocketEvent>, ProviderError> {
-    #[derive(Deserialize)]
-    struct EventType {
-        #[serde(rename = "type")]
-        kind: String,
-    }
+/// A malformed event fails the session. A valid event can still fail just
+/// the reply. Keep the full classified frame for the document reassembler.
+fn parse_server_event(
+    payload: &str,
+) -> Result<(ResponsesWebSocketEvent, Result<Classified, ProviderError>), ProviderError> {
+    use ResponsesWebSocketEvent as Event;
+    use serde::de::Error as _;
 
-    let event_type = serde_json::from_str::<EventType>(payload)?;
-    match event_type.kind.as_str() {
-        "error" => serde_json::from_str(payload)
-            .map(|e| Some(ResponsesWebSocketEvent::Error(e)))
-            .map_err(ProviderError::from),
-        "response.done" => serde_json::from_str(payload)
-            .map(|d| Some(ResponsesWebSocketEvent::Done(d)))
-            .map_err(ProviderError::from),
-        _ => Ok(
-            match crate::driver::triage(classify_responses_payload(payload))? {
-                Item::Event(ResponsesEvent::Frame {
-                    kind, mut frame, ..
-                }) => {
-                    if is_lifecycle_event(&kind) {
-                        let response = frame
-                            .as_object_mut()
-                            .and_then(|frame| remove_preserving_order(frame, "response"))
-                            .unwrap_or_else(|| Value::Object(Map::new()));
-                        Some(ResponsesWebSocketEvent::Response { kind, response })
-                    } else {
-                        Some(ResponsesWebSocketEvent::Item(frame))
-                    }
-                }
-                // Only the event types above reach here: a frame without a
-                // `type` is not a websocket event.
-                Item::Event(ResponsesEvent::Whole(value)) => {
-                    Some(ResponsesWebSocketEvent::Unknown(value.into()))
-                }
-                Item::Event(ResponsesEvent::Failure(body)) => {
-                    return Err(ProviderError::from_provider_body(body));
-                }
-                Item::Event(ResponsesEvent::Sentinel) => None,
-                Item::Unknown(value) => Some(ResponsesWebSocketEvent::Unknown(value)),
-            },
-        ),
-    }
+    let classified = classify_socket_payload(payload);
+    let (event, frame) = crate::driver::triage(classified, |item| match item {
+        Item::Event(ResponsesEvent::Failure(raw)) => decode_known(raw.as_bytes()).map(Event::Error),
+        Item::Event(ResponsesEvent::Frame { kind, .. }) if kind == "response.done" => {
+            decode_known(payload.as_bytes()).map(Event::Done)
+        }
+        Item::Event(ResponsesEvent::Frame { kind, frame, .. }) if is_lifecycle_event(kind) => {
+            Ok(Event::Response {
+                kind: kind.clone(),
+                response: frame
+                    .get("response")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Map::new())),
+            })
+        }
+        Item::Event(ResponsesEvent::Frame { frame, .. }) => Ok(Event::Item(frame.clone())),
+        Item::Unknown(value) if value.value().is_object() => Ok(Event::Unknown(value)),
+        _ => Err(serde_json::Error::missing_field("type")),
+    })?;
+    let event = event?;
+    let frame = match &event {
+        Event::Error(error) => Err(provider_error_from_event(error)),
+        Event::Done(done) => done.frame(),
+        Event::Response { response, .. } if event.is_terminal() => {
+            terminal_response_result(response).map(|()| frame)
+        }
+        _ => Ok(frame),
+    };
+    Ok((event, frame))
 }
 
 /// Build the handshake request: the websocket URL derived from the client's

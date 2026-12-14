@@ -24,7 +24,7 @@ use std::{
         Arc, PoisonError, RwLock,
         atomic::{AtomicU64, Ordering},
     },
-    task::Poll,
+    task::{Poll, ready},
 };
 
 use futures::StreamExt;
@@ -38,14 +38,14 @@ use rig_core::{
         Key, RetrieveQuery, RetrievedDocuments, ToolCallRequest,
     },
     error::{ErrorKind, ErrorReport},
-    serve::{Dispatch, DispatchContext, ErasedHandler, Recorder, Serve, catch_panics},
+    serve::{Dispatch, DispatchContext, ErasedHandler, Recorder, Reply, Serve, catch_panics},
     streaming::{CompletionStream, Relayed},
     tool::{PublishedContext, ToolContext, ToolResult},
     vector_store::{
         VectorSearchIdResult, VectorSearchResult,
         request::{Filter, VectorSearchRequest},
     },
-    wasm_compat::{WasmBoxedStream, WasmCompatSend},
+    wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend},
 };
 
 /// A keyed table of effect handlers, dispatched inline. Clones share the
@@ -430,15 +430,18 @@ impl Handlers {
             );
             return Box::pin(futures::stream::iter([Err(report)]));
         }
-        let events = ServeStream {
-            state: ServeStreamState::YieldOnce(Some(ServeStreamStart {
-                handlers: self.clone(),
-                id,
-                key,
-                kind,
+        let handlers = self.clone();
+        let events = ServeStream::Opening(Box::pin(async move {
+            yield_once().await;
+            let beside = Beside {
                 handler,
-            })),
-        };
+                ..Beside::default()
+            };
+            let (handler, dispatch, _) = handlers.open(id, &key, &kind, beside)?;
+            drop(handlers);
+            drop(key);
+            Ok(handler.handle(kind, dispatch).await)
+        }));
         Box::pin(tracing_futures::Instrument::instrument(
             events,
             tracing::Span::current(),
@@ -513,18 +516,10 @@ type Opened = Result<
 /// How many items of a streamed reply are read ahead of its consumer.
 const READ_AHEAD: usize = 64;
 
-struct ServeStreamStart {
-    handlers: Handlers,
-    id: EffectId,
-    key: HandlerKey,
-    kind: EffectKind,
-    handler: Option<ErasedHandler>,
-}
-
-enum ServeStreamState {
-    YieldOnce(Option<ServeStreamStart>),
-    ReadyToOpen(Option<ServeStreamStart>),
-    Opening(rig_core::wasm_compat::WasmBoxedFuture<'static, rig_core::serve::Reply>),
+/// Concrete stream powering [`Handlers::serve_stream`] without an extra
+/// `async_stream` generator layer per streamed delta.
+enum ServeStream {
+    Opening(WasmBoxedFuture<'static, Result<Reply, ErrorReport>>),
     Streaming {
         events: WasmBoxedStream<'static, Result<Relayed, ErrorReport>>,
         ahead: VecDeque<Result<Relayed, ErrorReport>>,
@@ -532,12 +527,6 @@ enum ServeStreamState {
         ended: bool,
     },
     Done,
-}
-
-/// Concrete stream powering [`Handlers::serve_stream`] without an extra
-/// `async_stream` generator layer per streamed delta.
-struct ServeStream {
-    state: ServeStreamState,
 }
 
 impl futures::Stream for ServeStream {
@@ -549,42 +538,14 @@ impl futures::Stream for ServeStream {
     ) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         loop {
-            match &mut this.state {
-                ServeStreamState::YieldOnce(start) => {
-                    let start = start.take();
-                    this.state = ServeStreamState::ReadyToOpen(start);
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
-                ServeStreamState::ReadyToOpen(start) => {
-                    let Some(start) = start.take() else {
-                        this.state = ServeStreamState::Done;
-                        return Poll::Ready(None);
-                    };
-                    let beside = Beside {
-                        handler: start.handler,
-                        ..Beside::default()
-                    };
-                    match start
-                        .handlers
-                        .open(start.id, &start.key, &start.kind, beside)
-                    {
-                        Ok((handler, dispatch, _)) => {
-                            let kind = start.kind;
-                            this.state = ServeStreamState::Opening(Box::pin(async move {
-                                handler.handle(kind, dispatch).await
-                            }));
-                        }
-                        Err(report) => {
-                            this.state = ServeStreamState::Done;
-                            return Poll::Ready(Some(Err(report)));
-                        }
+            match this {
+                Self::Opening(fut) => match ready!(fut.as_mut().poll(cx)) {
+                    Err(report) => {
+                        *this = Self::Done;
+                        return Poll::Ready(Some(Err(report)));
                     }
-                }
-                ServeStreamState::Opening(fut) => match fut.as_mut().poll(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(reply) => {
-                        this.state = ServeStreamState::Streaming {
+                    Ok(reply) => {
+                        *this = Self::Streaming {
                             events: reply.into_stream(),
                             ahead: VecDeque::with_capacity(READ_AHEAD),
                             drained: false,
@@ -592,7 +553,7 @@ impl futures::Stream for ServeStream {
                         };
                     }
                 },
-                ServeStreamState::Streaming {
+                Self::Streaming {
                     events,
                     ahead,
                     drained,
@@ -613,7 +574,7 @@ impl futures::Stream for ServeStream {
                     }
                     if *drained {
                         let was_ended = *ended;
-                        this.state = ServeStreamState::Done;
+                        *this = Self::Done;
                         if !was_ended {
                             return Poll::Ready(Some(Err(rig_core::serve::stream_truncated())));
                         }
@@ -621,7 +582,7 @@ impl futures::Stream for ServeStream {
                     }
                     return Poll::Pending;
                 }
-                ServeStreamState::Done => return Poll::Ready(None),
+                Self::Done => return Poll::Ready(None),
             }
         }
     }

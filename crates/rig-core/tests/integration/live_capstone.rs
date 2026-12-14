@@ -33,8 +33,8 @@ use rig_core::providers::openai::gpt_live::{
 use rig_core::providers::openai::{GPT_LIVE_1_1, OpenAIConfig};
 use rig_core::session::{Clock as SessionClock, LinkSession};
 use rig_http::observer::{Observation, Observed, Observer, observing};
+use rig_http::tungstenite::TungsteniteClient;
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
-use rig_tungstenite::TungsteniteClient;
 use serde_json::{Value, json};
 
 #[derive(Clone)]
