@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use rig_core::catalog::{Catalog, Connector, ModelStatus};
 use rig_core::http_client::{
-    self, Bytes, DynHttpClient, Error, HttpClientExt, Request, RequestBody, Response,
+    self, Bytes, DynHttpClient, Error, HttpClientExt, Request, RequestBody, Response, ResponseBody,
 };
-use rig_core::wasm_compat::{WasmBoxedStream, WasmCompatSend};
+use rig_core::wasm_compat::WasmCompatSend;
 use rig_ecs::commands::RunCommand;
 use rig_ecs::prelude::*;
 use rig_harness::harness_protocol::SessionId;
@@ -54,10 +54,7 @@ impl HttpClientExt for Backend {
     fn send(
         &self,
         request: Request<RequestBody>,
-    ) -> impl Future<
-        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
-    > + WasmCompatSend
-    + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
         // A credential refresh.
         let refresh = request.uri().host() == Some("auth.openai.com");
         let stalls = self.stalls;
@@ -91,12 +88,8 @@ impl HttpClientExt for Backend {
             if let Some(held) = held {
                 held.recv().await.ok();
             }
-            let (sender, chunks) = async_channel::bounded(1);
-            sender
-                .try_send(Ok(Bytes::from_static(body.as_bytes())))
-                .ok();
-            let chunks: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(chunks);
-            Ok(Response::builder().status(status).body(chunks)?)
+            let body = ResponseBody::Complete(Bytes::from_static(body.as_bytes()));
+            Ok(Response::builder().status(status).body(body)?)
         }
     }
 }

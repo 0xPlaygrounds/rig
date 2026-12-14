@@ -11,9 +11,11 @@ use rig_core::decision::{
     Evaluate, Query, Question, ScoreLevel,
 };
 use rig_core::error::FailureClass;
-use rig_core::http_client::{Bytes, DynHttpClient, Error as HttpError, HttpClientExt, RequestBody};
+use rig_core::http_client::{
+    Bytes, DynHttpClient, Error as HttpError, HttpClientExt, RequestBody, ResponseBody,
+};
 use rig_core::providers::openai::OpenAIConfig;
-use rig_core::wasm_compat::WasmBoxedStream;
+use rig_core::wasm_compat::WasmCompatSend;
 use serde_json::json;
 
 #[derive(Clone)]
@@ -27,12 +29,8 @@ impl HttpClientExt for FixedReplyHttp {
     fn send(
         &self,
         req: http::Request<RequestBody>,
-    ) -> impl std::future::Future<
-        Output = std::result::Result<
-            Response<WasmBoxedStream<'static, Result<Bytes, HttpError>>>,
-            HttpError,
-        >,
-    > + rig_core::wasm_compat::WasmCompatSend
+    ) -> impl Future<Output = Result<Response<ResponseBody>, HttpError>>
+    + WasmCompatSend
     + 'static {
         let status = self.status;
         let body = self.body.clone();
@@ -52,9 +50,9 @@ impl HttpClientExt for FixedReplyHttp {
             if let Some(loc) = location {
                 builder = builder.header("location", loc);
             }
-            let stream: WasmBoxedStream<'static, Result<Bytes, HttpError>> =
-                Box::pin(futures::stream::once(async move { Ok(body) }));
-            builder.body(stream).map_err(HttpError::Protocol)
+            builder
+                .body(ResponseBody::Complete(body))
+                .map_err(HttpError::Protocol)
         }
     }
 }
@@ -386,12 +384,8 @@ impl HttpClientExt for ErrorHttp {
     fn send(
         &self,
         _req: http::Request<RequestBody>,
-    ) -> impl std::future::Future<
-        Output = Result<
-            http::Response<WasmBoxedStream<'static, Result<Bytes, HttpError>>>,
-            HttpError,
-        >,
-    > + rig_core::wasm_compat::WasmCompatSend
+    ) -> impl Future<Output = Result<Response<ResponseBody>, HttpError>>
+    + WasmCompatSend
     + 'static {
         let err = (self.0)();
         async move { Err(err) }

@@ -475,7 +475,7 @@ async fn send(
     let sent = async {
         let response = rig_reqwest::shared().send(request).await?;
         let response = http_client::reject_non_success(response).await?;
-        http_client::read_all(response.into_body()).await
+        response.into_body().read_all().await
     };
     let body = sent.await.map_err(|error| match error.non_success_body() {
         Some(body) => format!("{error}: {body}"),

@@ -1,5 +1,4 @@
 use super::*;
-use crate::http_client::read_all;
 use crate::test_utils::RecordingHttpClient;
 use bytes::Bytes;
 use futures::executor::block_on;
@@ -19,7 +18,7 @@ fn unary_request_and_reply_pass_through_unchanged() {
     let erased = DynHttpClient::new(inner.clone());
 
     let response = block_on(erased.send(request("hello"))).expect("send");
-    let body = block_on(read_all(response.into_body())).expect("body");
+    let body = block_on(response.into_body().read_all()).expect("body");
     assert_eq!(body, Bytes::from_static(br#"{"ok":true}"#));
 
     let captured = inner.requests();
@@ -333,10 +332,7 @@ mod middleware {
         fn send(
             &self,
             _req: Request<RequestBody>,
-        ) -> impl Future<
-            Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
-        > + WasmCompatSend
-        + 'static {
+        ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
             std::future::ready(Err(crate::http_client::Error::transient(
                 std::io::Error::other("connection reset"),
             )))
@@ -449,6 +445,6 @@ fn non_success_replies_pass_through_as_responses() {
     let erased = DynHttpClient::new(inner);
     let response = block_on(erased.send(request(""))).expect("a reply");
     assert_eq!(response.status(), http::StatusCode::TOO_MANY_REQUESTS);
-    let body = block_on(read_all(response.into_body())).expect("body");
+    let body = block_on(response.into_body().read_all()).expect("body");
     assert_eq!(body, Bytes::from_static(b"slow"));
 }

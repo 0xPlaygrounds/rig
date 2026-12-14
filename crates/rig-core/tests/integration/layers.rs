@@ -18,10 +18,10 @@ use rig_core::completion::CompletionRequest;
 use rig_core::decision::{DecisionRequest, Question};
 use rig_core::driver::{Backoff, Deadline, Hedge, PermitPool, PolicyClock, RetryPolicy};
 use rig_core::error::FailureClass;
-use rig_core::http_client::{DynHttpClient, Error, HttpClientExt, RequestBody};
+use rig_core::http_client::{DynHttpClient, Error, HttpClientExt, RequestBody, ResponseBody};
 use rig_core::observer::{AttemptMeta, Observation, Observed, Observer, observing};
 use rig_core::providers::openai::OpenAIConfig;
-use rig_core::wasm_compat::{WasmBoxedFuture, WasmBoxedStream};
+use rig_core::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
 
 #[derive(Clone, Default)]
 struct ManualClock {
@@ -123,10 +123,7 @@ impl HttpClientExt for ClockedHttp {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl std::future::Future<
-        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
-    > + Send
-    + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
         let clock = self.clock.clone();
         let steps = Arc::clone(&self.steps);
         let seen = Arc::clone(&self.seen);
@@ -147,22 +144,18 @@ impl HttpClientExt for ClockedHttp {
                 .unwrap_or(ScriptStep::Hang);
             match step {
                 ScriptStep::Immediate(status, body) => {
-                    let stream: WasmBoxedStream<'static, Result<Bytes, Error>> =
-                        Box::pin(futures::stream::iter([Ok(body)]));
                     Ok(Response::builder()
                         .status(status)
                         .header("content-type", "application/json")
-                        .body(stream)?)
+                        .body(ResponseBody::Complete(body))?)
                 }
                 ScriptStep::RateLimited { delay, retry_after } => {
                     clock.sleep_until(sent_at.saturating_add(delay)).await;
                     let body = Bytes::from_static(b"private: try again in 9s");
-                    let stream: WasmBoxedStream<'static, Result<Bytes, Error>> =
-                        Box::pin(futures::stream::iter([Ok(body)]));
                     Ok(Response::builder()
                         .status(StatusCode::TOO_MANY_REQUESTS)
                         .header("retry-after", retry_after)
-                        .body(stream)?)
+                        .body(ResponseBody::Complete(body))?)
                 }
                 ScriptStep::Delayed {
                     delay,
@@ -171,18 +164,16 @@ impl HttpClientExt for ClockedHttp {
                 } => {
                     let due = sent_at.saturating_add(delay);
                     clock.sleep_until(due).await;
-                    let stream: WasmBoxedStream<'static, Result<Bytes, Error>> =
-                        Box::pin(futures::stream::iter([Ok(body)]));
                     Ok(Response::builder()
                         .status(status)
                         .header("content-type", "application/json")
-                        .body(stream)?)
+                        .body(ResponseBody::Complete(body))?)
                 }
                 ScriptStep::Hang => {
                     std::future::pending::<()>().await;
-                    let stream: WasmBoxedStream<'static, Result<Bytes, Error>> =
-                        Box::pin(futures::stream::empty());
-                    Ok(Response::builder().status(StatusCode::OK).body(stream)?)
+                    Ok(Response::builder()
+                        .status(StatusCode::OK)
+                        .body(ResponseBody::Empty)?)
                 }
             }
         }
@@ -778,9 +769,8 @@ async fn unary_fold_failure_lets_hedge_win_and_retry_after_survives_scrubbing() 
         fn send(
             &self,
             _req: Request<RequestBody>,
-        ) -> impl std::future::Future<
-            Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
-        > + Send
+        ) -> impl Future<Output = Result<Response<ResponseBody>, Error>>
+        + WasmCompatSend
         + 'static {
             let retry_after = self.retry_after;
             let seen_at = Arc::clone(&self.seen_at);
@@ -797,22 +787,18 @@ async fn unary_fold_failure_lets_hedge_win_and_retry_after_survives_scrubbing() 
                     }
                 };
                 if count == 1 || !fail_first_only {
-                    let stream: WasmBoxedStream<'static, Result<Bytes, Error>> =
-                        Box::pin(futures::stream::iter([Ok(Bytes::from_static(
-                            br#"{"error":{"message":"slow down secret"}}"#,
-                        ))]));
                     Ok(Response::builder()
                         .status(StatusCode::TOO_MANY_REQUESTS)
                         .header("retry-after", retry_after)
                         .header("content-type", "application/json")
-                        .body(stream)?)
+                        .body(ResponseBody::Complete(Bytes::from_static(
+                            br#"{"error":{"message":"slow down secret"}}"#,
+                        )))?)
                 } else {
-                    let stream: WasmBoxedStream<'static, Result<Bytes, Error>> =
-                        Box::pin(futures::stream::iter([Ok(decide_ok(0.9))]));
                     Ok(Response::builder()
                         .status(StatusCode::OK)
                         .header("content-type", "application/json")
-                        .body(stream)?)
+                        .body(ResponseBody::Complete(decide_ok(0.9)))?)
                 }
             }
         }
@@ -886,9 +872,8 @@ async fn post_commit_deadline_preserves_delivered_partial_state() -> Result<()> 
         fn send(
             &self,
             _req: Request<RequestBody>,
-        ) -> impl std::future::Future<
-            Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
-        > + Send
+        ) -> impl Future<Output = Result<Response<ResponseBody>, Error>>
+        + WasmCompatSend
         + 'static {
             async move {
                 let first = Bytes::from(format!(
@@ -901,11 +886,10 @@ async fn post_commit_deadline_preserves_delivered_partial_state() -> Result<()> 
                         "choices": [{"index": 0, "delta": {"role": "assistant", "content": "already-delivered"}, "finish_reason": null}]
                     })
                 ));
-                let stream: WasmBoxedStream<'static, Result<Bytes, Error>> =
-                    Box::pin(async_stream::stream! {
-                        yield Ok(first);
-                        std::future::pending::<()>().await;
-                    });
+                let stream = ResponseBody::stream(async_stream::stream! {
+                    yield Ok(first);
+                    std::future::pending::<()>().await;
+                });
                 Ok(Response::builder()
                     .status(StatusCode::OK)
                     .header("content-type", "text/event-stream")

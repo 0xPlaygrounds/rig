@@ -21,8 +21,8 @@ fn non_success_headers_absent_when_not_captured() {
     assert!(error.non_success_headers().is_some_and(HeaderMap::is_empty));
 }
 
-fn body(chunks: Vec<Result<Bytes, Error>>) -> WasmBoxedStream<'static, Result<Bytes, Error>> {
-    Box::pin(futures::stream::iter(chunks))
+fn body(chunks: Vec<Result<Bytes, Error>>) -> ResponseBody {
+    ResponseBody::stream(futures::stream::iter(chunks))
 }
 
 fn error_of(chunks: Vec<Result<Bytes, Error>>) -> Error {
@@ -71,7 +71,7 @@ fn diagnostic_truncation_does_not_hide_a_later_limit_violation() {
             ])
         };
         let limit = DEFAULT_ERROR_BODY_LIMIT + 3 + tail;
-        let read = |max| futures::executor::block_on(read_limited_error_body(chunks(), max));
+        let read = |max| futures::executor::block_on(chunks().read_limited_error_body(max));
         assert!(read(limit - 1).is_none());
         let expected = error_of(vec![Ok(prefix.clone()), Ok(vec![b'y'; tail].into())]);
         assert_eq!(read(limit).as_deref(), expected.non_success_body());
@@ -87,19 +87,18 @@ fn reads_past_the_limit_only_until_excess_is_observed() {
         observed.fetch_add(1, Ordering::SeqCst);
         Ok(Bytes::from(vec![b'x'; 64 * 1024]))
     });
-    let read = futures::executor::block_on(read_bounded(Box::pin(stream), 64 * 1024));
+    let read = futures::executor::block_on(ResponseBody::stream(stream).read_bounded(64 * 1024));
     assert_eq!(reads.load(Ordering::SeqCst), 2);
-    assert!(read.truncated);
+    assert!(matches!(read.end, BodyEnd::Truncated));
     assert_eq!(read.bytes.len(), 64 * 1024);
 }
 
 #[test]
 fn endless_empty_chunks_end_the_read_untruncated() {
     let stream = futures::stream::repeat_with(|| Ok(Bytes::new()));
-    let read = futures::executor::block_on(read_bounded(Box::pin(stream), 16));
-    assert!(!read.truncated);
+    let read = futures::executor::block_on(ResponseBody::stream(stream).read_bounded(16));
     assert!(read.bytes.is_empty());
-    assert!(read.failure.is_some());
+    assert!(matches!(read.end, BodyEnd::Failed(Error::Transient(_))));
 }
 
 #[test]
@@ -144,9 +143,9 @@ fn utf8_is_decoded_across_chunks_and_replaced_where_cut() {
 #[test]
 fn read_all_keeps_one_chunk_uncopied_and_joins_more() {
     let one = Bytes::from_static(b"whole");
-    let read = futures::executor::block_on(read_all(body(vec![Ok(one.clone())])));
+    let read = futures::executor::block_on(body(vec![Ok(one.clone())]).read_all());
     assert!(read.is_ok_and(|read| read.as_ptr() == one.as_ptr()));
     let parts = vec![Ok(Bytes::from_static(b"a")), Ok(Bytes::from_static(b"bc"))];
-    let read = futures::executor::block_on(read_all(body(parts)));
+    let read = futures::executor::block_on(body(parts).read_all());
     assert!(read.is_ok_and(|read| read == "abc"));
 }

@@ -192,7 +192,7 @@ impl Offer {
         let sent = async {
             let response = http_client::reject_non_success(http.send(request).await?).await?;
             let (reply, body) = response.into_parts();
-            Ok::<_, http_client::Error>((reply, http_client::read_all(body).await?))
+            Ok::<_, http_client::Error>((reply, body.read_all().await?))
         };
         let (reply, body) = sent.await.map_err(ProviderError::from_transport_error)?;
         let answer = (self.read)(&reply.headers, &body)?;
@@ -412,9 +412,7 @@ async fn execute_once<H: HttpClientExt>(
     request.extensions_mut().insert(http_client::NoRedirects);
     let response = http.send(request).await.map_err(map_live_http_error)?;
     let (parts, body) = response.into_parts();
-    let bytes = http_client::read_all(body)
-        .await
-        .map_err(map_live_http_error)?;
+    let bytes = body.read_all().await.map_err(map_live_http_error)?;
     Ok((parts.status, bytes))
 }
 

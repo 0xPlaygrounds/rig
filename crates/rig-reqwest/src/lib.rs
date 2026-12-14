@@ -182,9 +182,9 @@ impl From<reqwest::Client> for ReqwestClient {
 use bytes::Bytes;
 use rig_http::http_client::{
     DynHttpClient, Error, HttpClientExt, MultipartForm, Request, RequestBody, Response,
-    multipart::PartContent, retryable_status,
+    ResponseBody, multipart::PartContent, retryable_status,
 };
-use rig_http::wasm_compat::*;
+use rig_http::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use std::sync::Arc;
 
 /// A transport build failure that displays the source chain and retains the
@@ -259,9 +259,7 @@ fn response_head(response: &mut reqwest::Response) -> http::response::Builder {
 
 /// `response` as a transport-agnostic response whose body streams with the
 /// request's reactor context. Every status is a response.
-async fn into_response(
-    mut response: reqwest::Response,
-) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error> {
+fn into_response(mut response: reqwest::Response) -> Result<Response<ResponseBody>, Error> {
     let res = response_head(&mut response);
 
     use futures::StreamExt;
@@ -270,8 +268,7 @@ async fn into_response(
         .map(|chunk| chunk.map_err(from_reqwest));
     #[cfg(not(target_family = "wasm"))]
     let stream = rig_http::runtime::bind_stream(stream)?;
-    let stream: WasmBoxedStream<'static, Result<Bytes, Error>> = Box::pin(stream);
-    res.body(stream).map_err(Error::Protocol)
+    res.body(ResponseBody::stream(stream)).map_err(Error::Protocol)
 }
 
 /// A part's content type was not a MIME type reqwest would accept.
@@ -468,52 +465,35 @@ async fn follow_redirects(
     Ok(response)
 }
 
-/// Sends `parts` with `payload` through `client` and reads the reply with
-/// `convert`. The reactor is selected on first poll and kept through the
-/// conversion.
-fn send_with<C, T, F>(
-    client: &C,
-    parts: http::request::Parts,
-    payload: Result<Payload, Error>,
-    convert: impl FnOnce(reqwest::Response) -> F + WasmCompatSend + 'static,
-) -> impl Future<Output = Result<T, Error>> + WasmCompatSend + 'static
-where
-    C: Execute,
-    F: Future<Output = Result<T, Error>> + WasmCompatSend,
-{
+/// The reactor selected on first poll also binds the response body.
+fn send_with(
+    client: &impl Execute,
+    req: Request<RequestBody>,
+) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+    let (parts, body) = req.into_parts();
+    // Reject invalid MIME types locally rather than sending incomplete metadata.
+    let payload = match body {
+        RequestBody::Bytes(bytes) => Ok(Payload::Bytes(bytes)),
+        RequestBody::Multipart(form) => multipart_form(form).map(Payload::Form),
+    };
     let sent = client.execute(parts, payload);
     async move {
         let sent = sent?;
-        let operation = async move { convert(sent.await?).await };
+        let operation = async move { into_response(sent.await?) };
         #[cfg(not(target_family = "wasm"))]
         let operation = rig_http::runtime::bind(operation)?;
         operation.await
     }
 }
 
-/// [`HttpClientExt`] for a client that implements [`Execute`].
-macro_rules! http_client_ext {
-    ($client:ty) => {
-        impl HttpClientExt for $client {
-            fn send(
-                &self,
-                req: Request<RequestBody>,
-            ) -> impl Future<
-                Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
-            > + WasmCompatSend
-            + 'static {
-                let (parts, body) = req.into_parts();
-                // Reject invalid MIME types locally rather than sending incomplete metadata.
-                let payload = match body {
-                    RequestBody::Bytes(bytes) => Ok(Payload::Bytes(bytes)),
-                    RequestBody::Multipart(form) => multipart_form(form).map(Payload::Form),
-                };
-                send_with(self, parts, payload, into_response)
-            }
-        }
-    };
+impl HttpClientExt for ReqwestClient {
+    fn send(
+        &self,
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+        send_with(self, req)
+    }
 }
-http_client_ext!(ReqwestClient);
 
 #[cfg(any(
     feature = "reqwest-middleware-rustls",

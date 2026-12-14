@@ -60,10 +60,10 @@ use futures::Stream;
 pub(crate) use rig_core::http_client::RequestBody;
 use rig_core::http_client::{
     self, Bytes, DynHttpClient, HeaderMap, HeaderValue, HttpClientExt, Request, Response,
-    StatusCode,
+    ResponseBody, StatusCode,
 };
 use rig_core::serve::Serving;
-use rig_core::wasm_compat::{WasmBoxedStream, WasmCompatSend};
+use rig_core::wasm_compat::WasmCompatSend;
 use rig_core::wire::Mode;
 
 mod line;
@@ -477,10 +477,7 @@ impl HttpClientExt for Recorded {
         &self,
         req: Request<RequestBody>,
     ) -> impl Future<
-        Output = Result<
-            Response<WasmBoxedStream<'static, Result<Bytes, http_client::Error>>>,
-            http_client::Error,
-        >,
+        Output = Result<Response<ResponseBody>, http_client::Error>,
     > + WasmCompatSend
     + 'static {
         let req = uncompressed(req);
@@ -492,11 +489,7 @@ impl HttpClientExt for Recorded {
             match sent.await {
                 Ok(response) => {
                     recording.response(&response, streamed);
-                    Ok(response.map(
-                        |body| -> WasmBoxedStream<'static, Result<Bytes, http_client::Error>> {
-                            Box::pin(Tapped { body, recording })
-                        },
-                    ))
+                    Ok(response.map(|body| ResponseBody::stream(Tapped { body, recording })))
                 }
                 Err(error) => {
                     recording.failed(&error);
@@ -509,7 +502,7 @@ impl HttpClientExt for Recorded {
 
 /// A streamed body whose chunks are recorded as they pass.
 struct Tapped {
-    body: WasmBoxedStream<'static, Result<Bytes, http_client::Error>>,
+    body: ResponseBody,
     recording: Recording,
 }
 
@@ -518,7 +511,7 @@ impl Stream for Tapped {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        let polled = this.body.as_mut().poll_next(cx);
+        let polled = Pin::new(&mut this.body).poll_next(cx);
         match &polled {
             Poll::Ready(Some(Ok(chunk))) => this.recording.chunk(chunk),
             Poll::Ready(Some(Err(error))) => this.recording.failed(error),

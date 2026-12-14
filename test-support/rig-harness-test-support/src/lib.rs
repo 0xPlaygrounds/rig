@@ -17,7 +17,8 @@ use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector, ModelSpec, Transport};
 use rig_core::effect::EffectId;
 use rig_core::http_client::{
-    self, DynHttpClient, Error, HttpClientExt, Method, Request, RequestBody, Response, Uri,
+    self, DynHttpClient, Error, HttpClientExt, Method, Request, RequestBody, Response, ResponseBody,
+    Uri,
 };
 use rig_core::message::{Message as ChatMessage, ToolFunction, ToolName};
 use rig_core::operation::Completion;
@@ -25,7 +26,7 @@ use rig_core::providers::registry::{ConnectError, ProviderId};
 use rig_core::serve::ErasedHandler;
 use rig_core::serve::adapters::ModelAdapter;
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
-use rig_core::wasm_compat::{WasmBoxedStream, WasmCompatSend};
+use rig_core::wasm_compat::WasmCompatSend;
 use rig_ecs::effects::Handler;
 use rig_ecs::prelude::*;
 use rig_ecs::session_log::SessionStore;
@@ -231,13 +232,7 @@ impl HttpClientExt for Offline {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<
-        Output = Result<
-            Response<WasmBoxedStream<'static, Result<http_client::Bytes, Error>>>,
-            Error,
-        >,
-    > + WasmCompatSend
-    + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
         std::future::ready(Self::refuse(req.method(), req.uri()))
     }
 }

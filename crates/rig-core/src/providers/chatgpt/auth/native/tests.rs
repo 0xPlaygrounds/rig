@@ -3,12 +3,12 @@ use super::{
     extract_expiration_timestamp, format_refresh_error, poll_device_authorization,
     should_reauthenticate_after_refresh,
 };
-use crate::http_client::Error;
+use crate::http_client::{Error, ResponseBody};
 use crate::providers::auth::{AuthError, DeviceCodeHandler, MemoryTokenStore, StoreError, TokenStore};
 use crate::providers::chatgpt::auth::{AuthSource, Authenticator, STORE_KEY};
 use crate::test_utils::{MockHttpResponse, RecordingHttpClient, SequencedHttpClient};
-use crate::wasm_compat::{WasmBoxedFuture, WasmBoxedStream};
-use http::StatusCode;
+use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
+use http::{Response, StatusCode};
 use std::sync::Arc;
 
 #[test]
@@ -612,20 +612,12 @@ impl crate::http_client::HttpClientExt for OkWithStatus {
     fn send(
         &self,
         _req: http::Request<crate::http_client::RequestBody>,
-    ) -> impl Future<
-        Output = Result<
-            http::Response<WasmBoxedStream<'static, Result<bytes::Bytes, Error>>>,
-            Error,
-        >,
-    > + crate::wasm_compat::WasmCompatSend
-    + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
         let body = bytes::Bytes::from_static(self.1.as_bytes());
-        let body: WasmBoxedStream<'static, Result<bytes::Bytes, Error>> =
-            Box::pin(futures::stream::iter([Ok(body)]));
         std::future::ready(
-            http::Response::builder()
+            Response::builder()
                 .status(self.0)
-                .body(body)
+                .body(ResponseBody::Complete(body))
                 .map_err(crate::http_client::Error::Protocol),
         )
     }

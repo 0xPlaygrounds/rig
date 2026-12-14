@@ -7,7 +7,7 @@
 
 use bytes::Bytes;
 use futures::StreamExt;
-use rig_http::http_client::{HttpClientExt, Request, RequestBody, read_all};
+use rig_http::http_client::{HttpClientExt, Request, RequestBody};
 use rig_reqwest::ReqwestClient;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -97,7 +97,7 @@ fn unary_request_without_a_tokio_runtime() {
     let body: Bytes = block_on(async {
         let response = client.send(request).await.expect("send");
         assert_eq!(response.status(), http::StatusCode::OK);
-        read_all(response.into_body()).await.expect("body")
+        response.into_body().read_all().await.expect("body")
     });
     assert_eq!(&body[..], b"hello from std");
 }
@@ -146,7 +146,7 @@ async fn unary_request_inside_a_tokio_runtime() {
         .expect("request");
     let body = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let response = client.send(request).await.expect("send");
-        read_all(response.into_body()).await.expect("body")
+        response.into_body().read_all().await.expect("body")
     })
     .await
     .expect("request/body deadline");
@@ -177,7 +177,7 @@ fn bodies_can_move_off_the_request_executor() {
         ))
         .expect("request deadline")
         .expect("response");
-    let body = block_on(read_all(response.into_body())).expect("body");
+    let body = block_on(response.into_body().read_all()).expect("body");
     assert_eq!(&body[..], b"moved unary");
 
     let request = Request::builder()

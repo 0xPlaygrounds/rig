@@ -13,8 +13,8 @@ use futures::StreamExt;
 use super::{Exchange, Opened, Opening, Transport};
 use crate::error::ProviderError;
 use crate::http_client::framing::{Framer, Framing};
-use crate::http_client::{self, Error, HttpClientExt, RequestBody};
-use crate::wasm_compat::{WasmBoxedStream, WasmCompatSend, WasmCompatSync};
+use crate::http_client::{self, BodyEnd, HttpClientExt, RequestBody, ResponseBody};
+use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use crate::wire::{Body, Encoded, Mode, Wire, WireFrame};
 
 /// Request extension carrying an incremental byte limit on the response body
@@ -92,7 +92,7 @@ struct HttpExchange {
 impl HttpExchange {
     async fn reply(
         self,
-        response: http::Response<WasmBoxedStream<'static, Result<http_client::Bytes, Error>>>,
+        response: http::Response<ResponseBody>,
         streamed: Option<Framer>,
         provisional: Option<Arc<Mutex<Option<Box<ProviderError>>>>>,
     ) -> Opened<WireFrame> {
@@ -119,7 +119,8 @@ impl HttpExchange {
             };
             Ok(Opened::new(futures::stream::once(async move {
                 let error = match self.max_response_bytes {
-                    Some(limit) => http_client::read_limited_error_body(body, limit)
+                    Some(limit) => body
+                        .read_limited_error_body(limit)
                         .await
                         .map(|text| details(status, read_headers, text))
                         .ok_or(ProviderError::TooLarge { limit }),
@@ -174,19 +175,17 @@ impl HttpExchange {
         }
     }
 
-    async fn whole(
-        &self,
-        body: WasmBoxedStream<'static, Result<http_client::Bytes, Error>>,
-    ) -> Result<Opened<WireFrame>, ProviderError> {
+    async fn whole(&self, body: ResponseBody) -> Result<Opened<WireFrame>, ProviderError> {
         let bytes = match self.max_response_bytes {
             Some(limit) => {
-                let read = http_client::read_bounded(body, limit).await;
-                if read.truncated {
-                    return Err(ProviderError::TooLarge { limit });
+                let read = body.read_bounded(limit).await;
+                match read.end {
+                    BodyEnd::Complete => Ok(read.bytes),
+                    BodyEnd::Truncated => return Err(ProviderError::TooLarge { limit }),
+                    BodyEnd::Failed(error) => Err(error),
                 }
-                read.failure.map_or(Ok(read.bytes), Err)
             }
-            None => http_client::read_all(body).await,
+            None => body.read_all().await,
         }
         .map_err(|error| self.rejection(error))?;
         let body = bytes.as_ref();
@@ -205,11 +204,7 @@ impl HttpExchange {
 }
 
 /// Drain each chunk before reading another. A failure is the last frame.
-fn framed(
-    body: WasmBoxedStream<'static, Result<http_client::Bytes, Error>>,
-    mut framer: Framer,
-    exchange: HttpExchange,
-) -> Opened<WireFrame> {
+fn framed(body: ResponseBody, mut framer: Framer, exchange: HttpExchange) -> Opened<WireFrame> {
     let limit = exchange.max_response_bytes;
     let mut body = Some(body);
     let mut remaining = limit.unwrap_or_default();

@@ -1,6 +1,7 @@
 use super::*;
-use crate::http_client::{self, Error, RequestBody};
-use crate::wasm_compat::WasmBoxedStream;
+use crate::http_client::{self, Error, RequestBody, ResponseBody};
+use crate::wasm_compat::WasmCompatSend;
+use http::Response;
 
 /// A spec's cached-read ratio comes from its pricing; a spec with no price
 /// keeps the default, as does every other parameter.
@@ -490,13 +491,7 @@ impl http_client::HttpClientExt for ReadRefusal {
     fn send(
         &self,
         _: http::Request<RequestBody>,
-    ) -> impl Future<
-        Output = Result<
-            http::Response<WasmBoxedStream<'static, Result<http_client::Bytes, Error>>>,
-            Error,
-        >,
-    > + crate::wasm_compat::WasmCompatSend
-    + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
         use bytes::Bytes;
         use futures::{StreamExt, stream};
 
@@ -512,9 +507,8 @@ impl http_client::HttpClientExt for ReadRefusal {
                 None => std::future::pending().await,
             }
         });
-        let body: WasmBoxedStream<'static, Result<http_client::Bytes, Error>> =
-            Box::pin(prefix.chain(rest));
-        async move { Ok(http::Response::builder().status(status).body(body)?) }
+        let body = ResponseBody::stream(prefix.chain(rest));
+        async move { Ok(Response::builder().status(status).body(body)?) }
     }
 }
 

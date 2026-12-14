@@ -208,97 +208,154 @@ impl From<NoBody> for Bytes {
 /// The most of a non-success reply's body its error keeps.
 pub const DEFAULT_ERROR_BODY_LIMIT: usize = 64 * 1024;
 
-/// Reads `body` to its end. A body of one chunk is returned uncopied.
-pub async fn read_all(
-    mut body: WasmBoxedStream<'static, Result<Bytes, Error>>,
-) -> Result<Bytes, Error> {
-    use futures::StreamExt;
-    let Some(first) = body.next().await.transpose()? else {
-        return Ok(Bytes::new());
-    };
-    let Some(second) = body.next().await.transpose()? else {
-        return Ok(first);
-    };
-    let mut all = [first, second].concat();
-    while let Some(chunk) = body.next().await {
-        all.extend_from_slice(&chunk?);
-    }
-    Ok(all.into())
-}
-
-/// The head of a body, read by [`read_bounded`].
+/// The head of a body, read by [`ResponseBody::read_bounded`].
 #[derive(Debug)]
 pub struct BoundedBody {
     /// At most the limit's bytes, in order.
     pub bytes: Bytes,
-    /// Whether the body held more than the limit.
-    pub truncated: bool,
-    /// The error that ended the read, after `bytes` arrived.
-    pub failure: Option<Error>,
+    /// Why reading stopped, independent of the number of retained bytes.
+    pub end: BodyEnd,
 }
 
-/// The most empty chunks [`read_bounded`] accepts before it gives up on a
-/// body that never makes progress.
-const MAX_EMPTY_CHUNKS: usize = 4096;
-
-/// Reads at most `limit` bytes of `body`, and one more to learn whether it
-/// was longer. A read error ends the read and keeps the bytes before it, as
-/// does a body that sends more than 4096 empty chunks.
-pub async fn read_bounded(
-    body: WasmBoxedStream<'static, Result<Bytes, Error>>,
-    limit: usize,
-) -> BoundedBody {
-    read_prefix(body, limit, limit).await
+/// The first condition that ended a bounded read.
+#[derive(Debug)]
+pub enum BodyEnd {
+    /// The source ended within the limit.
+    Complete,
+    /// The source delivered more than the limit.
+    Truncated,
+    /// The source or the empty-chunk guard failed before completion.
+    Failed(Error),
 }
 
-// Count the entire response against the limit even when only a diagnostic prefix is needed.
-async fn read_prefix(
-    mut body: WasmBoxedStream<'static, Result<Bytes, Error>>,
-    mut remaining: usize,
-    keep: usize,
-) -> BoundedBody {
-    use futures::StreamExt;
-    let mut bytes = Vec::new();
-    let mut empty = 0;
-    let mut truncated = false;
-    let failure = loop {
-        let chunk = match body.next().await {
-            Some(Ok(chunk)) => chunk,
-            Some(Err(error)) => break Some(error),
-            None => break None,
-        };
-        if chunk.is_empty() {
-            empty += 1;
-            if empty > MAX_EMPTY_CHUNKS {
-                break Some(Error::transient("response body sent too many empty chunks"));
+impl BoundedBody {
+    /// Lossy UTF-8 of the bytes received, or the read error if no bytes arrived.
+    /// The text may contain sensitive provider data.
+    pub fn diagnostic(&self) -> String {
+        match &self.end {
+            BodyEnd::Failed(error) if self.bytes.is_empty() => {
+                format!("failed to read error response body: {error}")
             }
+            _ => String::from_utf8_lossy(&self.bytes).into_owned(),
         }
-        let room = keep.saturating_sub(bytes.len());
-        bytes.extend_from_slice(chunk.get(..room).unwrap_or(&chunk));
-        let Some(left) = remaining.checked_sub(chunk.len()) else {
-            truncated = true;
-            break None;
-        };
-        remaining = left;
-    };
-    BoundedBody {
-        bytes: bytes.into(),
-        truncated,
-        failure,
     }
 }
 
-/// Reads a non-success body under a hard response limit. Returns `None` on
-/// excess. Counts past the diagnostic prefix without storing the rest. A
-/// failed read keeps only provider bytes, not local error text.
-pub async fn read_limited_error_body(
-    body: WasmBoxedStream<'static, Result<Bytes, Error>>,
-    limit: usize,
-) -> Option<String> {
-    // Allow for a leading BOM and one byte to distinguish exact fit from truncation.
-    let keep = limit.min(DEFAULT_ERROR_BODY_LIMIT + BOM.len() + 1);
-    let read = read_prefix(body, limit, keep).await;
-    (!read.truncated).then(|| error_text(&read))
+/// The most empty chunks [`ResponseBody::read_bounded`] accepts before it gives up on a
+/// body that never makes progress.
+const MAX_EMPTY_CHUNKS: usize = 4096;
+
+/// An HTTP reply's unread bytes. Polling yields the transport's chunks in order.
+/// Dropping the body drops its source without polling it again.
+#[non_exhaustive]
+pub enum ResponseBody {
+    /// No chunks.
+    Empty,
+    /// Exactly one chunk, even for zero bytes.
+    Complete(Bytes),
+    /// A live source or a replay with its original chunk boundaries.
+    Streaming(WasmBoxedStream<'static, Result<Bytes, Error>>),
+}
+
+impl futures::Stream for ResponseBody {
+    type Item = Result<Bytes, Error>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        let body = self.get_mut();
+        match body {
+            Self::Empty => Poll::Ready(None),
+            Self::Complete(bytes) => {
+                let chunk = std::mem::take(bytes);
+                *body = Self::Empty;
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            Self::Streaming(stream) => stream.as_mut().poll_next(cx),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Empty => (0, Some(0)),
+            Self::Complete(_) => (1, Some(1)),
+            Self::Streaming(stream) => stream.size_hint(),
+        }
+    }
+}
+
+impl ResponseBody {
+    /// Own a lazy source without polling it.
+    pub fn stream(
+        source: impl futures::Stream<Item = Result<Bytes, Error>> + WasmCompatSend + 'static,
+    ) -> Self {
+        Self::Streaming(Box::pin(source))
+    }
+
+    /// Reads the remaining body without a size limit. A body of one chunk is returned uncopied.
+    pub async fn read_all(mut self) -> Result<Bytes, Error> {
+        use futures::StreamExt;
+        let Some(first) = self.next().await.transpose()? else {
+            return Ok(Bytes::new());
+        };
+        let Some(second) = self.next().await.transpose()? else {
+            return Ok(first);
+        };
+        let mut all = [first, second].concat();
+        while let Some(chunk) = self.next().await {
+            all.extend_from_slice(&chunk?);
+        }
+        Ok(all.into())
+    }
+
+    /// Keeps at most `limit` bytes. Stops on the first chunk past the limit.
+    /// A read error or more than 4096 empty chunks ends the read and keeps
+    /// the bytes before the failure.
+    pub async fn read_bounded(self, limit: usize) -> BoundedBody {
+        self.read_prefix(limit, limit).await
+    }
+
+    // Count the entire response against the limit even when only a diagnostic prefix is needed.
+    async fn read_prefix(mut self, mut remaining: usize, keep: usize) -> BoundedBody {
+        use futures::StreamExt;
+        let mut bytes = Vec::new();
+        let mut empty = 0;
+        let end = loop {
+            let chunk = match self.next().await {
+                Some(Ok(chunk)) => chunk,
+                Some(Err(error)) => break BodyEnd::Failed(error),
+                None => break BodyEnd::Complete,
+            };
+            if chunk.is_empty() {
+                empty += 1;
+                if empty > MAX_EMPTY_CHUNKS {
+                    break BodyEnd::Failed(Error::transient("response body sent too many empty chunks"));
+                }
+            }
+            let room = keep.saturating_sub(bytes.len());
+            bytes.extend_from_slice(chunk.get(..room).unwrap_or(&chunk));
+            let Some(left) = remaining.checked_sub(chunk.len()) else {
+                break BodyEnd::Truncated;
+            };
+            remaining = left;
+        };
+        BoundedBody {
+            bytes: bytes.into(),
+            end,
+        }
+    }
+
+    /// Reads a non-success body under a hard response limit. Returns `None` on
+    /// excess. Counts past the diagnostic prefix without storing the rest. A
+    /// failed read keeps only provider bytes, not local error text.
+    pub async fn read_limited_error_body(self, limit: usize) -> Option<String> {
+        // Allow for a leading BOM and one byte to distinguish exact fit from truncation.
+        let keep = limit.min(DEFAULT_ERROR_BODY_LIMIT + BOM.len() + 1);
+        let read = self.read_prefix(limit, keep).await;
+        (!matches!(read.end, BodyEnd::Truncated)).then(|| error_text(&read))
+    }
 }
 
 const BOM: &[u8] = b"\xef\xbb\xbf";
@@ -307,7 +364,7 @@ fn error_text(read: &BoundedBody) -> String {
     let bytes = read.bytes.strip_prefix(BOM).unwrap_or(&read.bytes);
     let prefix = bytes.get(..DEFAULT_ERROR_BODY_LIMIT).unwrap_or(bytes);
     let mut text = String::from_utf8_lossy(prefix).into_owned();
-    if read.truncated || prefix.len() < bytes.len() {
+    if matches!(read.end, BodyEnd::Truncated) || prefix.len() < bytes.len() {
         text.push_str("\n[Response body truncated after 64 KiB]");
     }
     text
@@ -322,22 +379,21 @@ fn error_text(read: &BoundedBody) -> String {
 pub async fn into_status_error(
     status: StatusCode,
     headers: HeaderMap,
-    body: WasmBoxedStream<'static, Result<Bytes, Error>>,
+    body: ResponseBody,
 ) -> Error {
-    let read = read_bounded(body, DEFAULT_ERROR_BODY_LIMIT).await;
-    let text = match &read.failure {
-        Some(error) if read.bytes.is_empty() => {
-            format!("failed to read error response body: {error}")
-        }
-        _ => error_text(&read),
+    let read = body.read_bounded(DEFAULT_ERROR_BODY_LIMIT).await;
+    let text = if read.bytes.is_empty() {
+        read.diagnostic()
+    } else {
+        error_text(&read)
     };
     Error::non_success_with_details(status, headers, text)
 }
 
 /// `response` when its status is a success, else its [`into_status_error`].
 pub async fn reject_non_success(
-    response: Response<WasmBoxedStream<'static, Result<Bytes, Error>>>,
-) -> Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error> {
+    response: Response<ResponseBody>,
+) -> Result<Response<ResponseBody>, Error> {
     if response.status().is_success() {
         return Ok(response);
     }
@@ -361,10 +417,7 @@ pub trait HttpClientExt: WasmCompatSend + WasmCompatSync {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<
-        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
-    > + WasmCompatSend
-    + 'static;
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static;
 }
 
 #[cfg(test)]

@@ -276,7 +276,7 @@ where
     let req = req.map_err(http_client::Error::Protocol)?;
     let response = http.send(req.map(Into::into)).await?;
     let response = http_client::reject_non_success(response).await?;
-    Ok(http_client::read_all(response.into_body()).await?)
+    Ok(response.into_body().read_all().await?)
 }
 
 /// `summary`, with the trimmed `description` in parentheses when it has text.

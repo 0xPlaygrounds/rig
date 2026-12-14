@@ -702,7 +702,9 @@ fn fetch_json(
             if !status.is_success() {
                 return Err(FetchError::Failed);
             }
-            let bytes = http_client::read_all(response.into_body())
+            let bytes = response
+                .into_body()
+                .read_all()
                 .await
                 .map_err(|_| FetchError::Failed)?;
             serde_json::from_slice(&bytes).map_err(|_| FetchError::Failed)

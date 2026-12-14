@@ -1,9 +1,10 @@
 use super::*;
-use crate::http_client::Error as HttpError;
+use crate::http_client::{Error as HttpError, ResponseBody};
 use crate::kit::{Manual, Memory};
 use crate::link::Recv;
 use crate::session::{Clock, LinkSession};
-use crate::wasm_compat::WasmBoxedStream;
+use crate::wasm_compat::WasmCompatSend;
+use http::Response;
 use std::borrow::Cow;
 use std::task::Poll;
 
@@ -166,18 +167,12 @@ fn asked<T>(request: &Request<T>, body: Value) {
 }
 
 impl Replying {
-    fn reply(
-        self,
-    ) -> std::future::Ready<
-        Result<http::Response<WasmBoxedStream<'static, Result<Bytes, HttpError>>>, HttpError>,
-    > {
+    fn reply(self) -> std::future::Ready<Result<Response<ResponseBody>, HttpError>> {
         let body = bytes::Bytes::from_static(self.2.as_bytes());
-        let reply = http::Response::builder()
+        let reply = Response::builder()
             .status(self.0)
             .header(http::header::LOCATION, self.1);
-        let body: WasmBoxedStream<'static, Result<Bytes, HttpError>> =
-            Box::pin(futures::stream::iter([Ok(body)]));
-        std::future::ready(reply.body(body).map_err(Into::into))
+        std::future::ready(reply.body(ResponseBody::Complete(body)).map_err(Into::into))
     }
 }
 
@@ -185,12 +180,8 @@ impl crate::http_client::HttpClientExt for Replying {
     fn send(
         &self,
         sent: Request<crate::http_client::RequestBody>,
-    ) -> impl Future<
-        Output = Result<
-            http::Response<WasmBoxedStream<'static, Result<Bytes, HttpError>>>,
-            HttpError,
-        >,
-    > + Send
+    ) -> impl Future<Output = Result<Response<ResponseBody>, HttpError>>
+    + WasmCompatSend
     + 'static {
         let text = |part: &crate::http_client::multipart::Part| match part.content() {
             crate::http_client::multipart::PartContent::Text(text) => text.clone().into(),

@@ -512,9 +512,9 @@ async fn streamed_chunk_failures_obey_the_same_privacy_policy_after_output() {
 
 #[tokio::test]
 async fn a_scrubbed_chunk_error_does_not_inherit_the_opening_request_id() {
-    use crate::http_client::{Error, HttpClientExt, RequestBody, Response};
+    use crate::http_client::{Error, HttpClientExt, RequestBody, Response, ResponseBody};
     use crate::test_utils::SequencedStreamingHttpClient;
-    use crate::wasm_compat::{WasmBoxedStream, WasmCompatSend};
+    use crate::wasm_compat::WasmCompatSend;
 
     #[derive(Clone)]
     struct WithOpeningId(SequencedStreamingHttpClient);
@@ -523,9 +523,8 @@ async fn a_scrubbed_chunk_error_does_not_inherit_the_opening_request_id() {
         fn send(
             &self,
             request: http::Request<RequestBody>,
-        ) -> impl Future<
-            Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
-        > + WasmCompatSend
+        ) -> impl Future<Output = Result<Response<ResponseBody>, Error>>
+        + WasmCompatSend
         + 'static {
             let reply = HttpClientExt::send(&self.0, request);
             async move {

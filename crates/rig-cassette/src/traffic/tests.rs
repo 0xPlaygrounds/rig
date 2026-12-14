@@ -4,10 +4,11 @@ use std::sync::{Arc, Mutex};
 use futures::StreamExt;
 use rig_core::effect::{EffectId, HandlerKey};
 use rig_core::http_client::{
-    self, Bytes, HeaderMap, HeaderValue, HttpClientExt, Request, RequestBody, Response, StatusCode,
+    self, Bytes, HeaderMap, HeaderValue, HttpClientExt, Request, RequestBody, Response,
+    ResponseBody, StatusCode,
 };
 use rig_core::serve::Serving;
-use rig_core::wasm_compat::{WasmBoxedStream, WasmCompatSend};
+use rig_core::wasm_compat::WasmCompatSend;
 use serde_json::{Value, json};
 
 use super::TrafficLog;
@@ -40,19 +41,17 @@ impl HttpClientExt for Scripted {
         &self,
         _req: Request<RequestBody>,
     ) -> impl Future<
-        Output = Result<
-            Response<WasmBoxedStream<'static, Result<Bytes, http_client::Error>>>,
-            http_client::Error,
-        >,
+        Output = Result<Response<ResponseBody>, http_client::Error>,
     > + WasmCompatSend
     + 'static {
-        let chunks: Vec<Result<Bytes, http_client::Error>> = self
-            .chunks
-            .iter()
-            .map(|chunk| Ok(Bytes::from(chunk.clone())))
-            .collect();
-        let body: WasmBoxedStream<'static, Result<Bytes, http_client::Error>> =
-            Box::pin(futures::stream::iter(chunks));
+        let body = match self.chunks.as_slice() {
+            [] => ResponseBody::Empty,
+            [chunk] => ResponseBody::Complete(Bytes::from(chunk.clone())),
+            _ => {
+                let chunks = self.chunks.clone().into_iter().map(|s| Ok(Bytes::from(s)));
+                ResponseBody::stream(futures::stream::iter(chunks))
+            }
+        };
         let mut response = Response::new(body);
         *response.status_mut() = self.status;
         *response.headers_mut() = self.reply();
@@ -66,10 +65,7 @@ pub(crate) trait Checked: HttpClientExt {
     async fn checked<B: Into<RequestBody>>(
         &self,
         request: Request<B>,
-    ) -> Result<
-        Response<WasmBoxedStream<'static, Result<Bytes, http_client::Error>>>,
-        http_client::Error,
-    > {
+    ) -> Result<Response<ResponseBody>, http_client::Error> {
         http_client::reject_non_success(self.send(request.map(Into::into)).await?).await
     }
 
@@ -77,10 +73,7 @@ pub(crate) trait Checked: HttpClientExt {
     async fn streamed<B: Into<RequestBody>>(
         &self,
         mut request: Request<B>,
-    ) -> Result<
-        Response<WasmBoxedStream<'static, Result<Bytes, http_client::Error>>>,
-        http_client::Error,
-    > {
+    ) -> Result<Response<ResponseBody>, http_client::Error> {
         request
             .extensions_mut()
             .insert(rig_core::wire::Mode::Streaming);
@@ -151,9 +144,7 @@ async fn exchange(provider: Scripted, request: Request<Bytes>, streamed: bool) -
             let _: Vec<_> = response.into_body().collect().await;
         }
     } else if let Ok(response) = http.checked(request).await {
-        rig_core::http_client::read_all(response.into_body())
-            .await
-            .ok();
+        response.into_body().read_all().await.ok();
     }
     log.flush();
     written
@@ -414,9 +405,7 @@ async fn a_call_is_written_against_its_own_conversations_last_one() {
     let http = log.wrap_http(provider);
     for body in [first, other, second] {
         let response = http.checked(request(body)).await.expect("a reply");
-        rig_core::http_client::read_all(response.into_body())
-            .await
-            .expect("its body");
+        response.into_body().read_all().await.expect("its body");
     }
     log.flush();
     let lines = written.lines();
@@ -477,9 +466,7 @@ async fn a_request_completes_while_the_writer_is_stuck_and_the_log_is_gone() {
     let http = log.wrap_http(ok_reply());
     // The first line takes the writer and holds it at the gate.
     let first = http.checked(request("{}")).await.expect("a reply");
-    rig_core::http_client::read_all(first.into_body())
-        .await
-        .expect("a body");
+    first.into_body().read_all().await.expect("a body");
     let last = http.checked(request("{}")).await.expect("a reply");
     drop(log);
     drop(http);
@@ -489,7 +476,7 @@ async fn a_request_completes_while_the_writer_is_stuck_and_the_log_is_gone() {
     let body = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         tokio::task::spawn_blocking(move || {
-            futures::executor::block_on(http_client::read_all(last.into_body()))
+            futures::executor::block_on(last.into_body().read_all())
         }),
     )
     .await

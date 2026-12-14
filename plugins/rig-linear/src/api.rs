@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use rig_core::http_client::{
     Bytes, DEFAULT_ERROR_BODY_LIMIT, DynHttpClient, HttpClientExt, Request, RequestBody,
-    StatusCode, read_all, read_bounded,
+    StatusCode,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1192,15 +1192,10 @@ async fn send(http: &DynHttpClient, request: Request<Bytes>) -> Result<Bytes, Ap
         let response = http.send(request.map(RequestBody::Bytes)).await?;
         let (reply, body) = response.into_parts();
         if reply.status.is_success() {
-            return Ok(read_all(body).await?);
+            return Ok(body.read_all().await?);
         }
-        let read = read_bounded(body, DEFAULT_ERROR_BODY_LIMIT).await;
-        let text = match read.failure {
-            Some(error) if read.bytes.is_empty() => {
-                format!("failed to read error response body: {error}")
-            }
-            _ => String::from_utf8_lossy(&read.bytes).into_owned(),
-        };
+        let read = body.read_bounded(DEFAULT_ERROR_BODY_LIMIT).await;
+        let text = read.diagnostic();
         Err(failed(reply.status, &reply.headers, &text))
     };
     tokio::time::timeout(TIMEOUT, exchange)

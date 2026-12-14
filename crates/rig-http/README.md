@@ -28,6 +28,12 @@ fn erase(client: impl HttpClientExt + Clone + 'static) -> DynHttpClient {
 }
 ```
 
+`send` returns a future for `Result<Response<ResponseBody>, Error>`. Every
+HTTP status is a reply. Use `ResponseBody::Complete(bytes)` for one chunk,
+`ResponseBody::Empty` for none, or `ResponseBody::stream(source)` for lazy
+chunks. The body implements `Stream`. Consume it with `read_bounded(limit)`
+for a prefix and any read failure, or `read_all()` for an unlimited read.
+
 The `test-utils` feature adds HTTP client doubles for tests.
 
 ## Native websockets

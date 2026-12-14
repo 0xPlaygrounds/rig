@@ -2,14 +2,14 @@
 //! and WebSocket, task isolation, dropped-stream `Interrupted`, and zero
 //! header/key exposure.
 
-use rig_http::wasm_compat::WasmBoxedStream;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use futures::{SinkExt as _, StreamExt as _};
 use http::{Request, Response, StatusCode};
-use rig_http::http_client::{Error, HttpClientExt, NoBody, RequestBody};
+use rig_http::http_client::{Error, HttpClientExt, NoBody, RequestBody, ResponseBody};
 use rig_http::observer::{AttemptMeta, CallId, Observation, Observed, Observer, observing};
+use rig_http::wasm_compat::WasmCompatSend;
 use rig_http::ws_client::{CloseFrame, ConnectOptions, Frame, WebSocket, WebSocketClientExt};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,15 +99,11 @@ impl HttpClientExt for StubHttp {
     fn send(
         &self,
         _req: Request<RequestBody>,
-    ) -> impl std::future::Future<
-        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
-    > + Send
-    + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
         let status = self.status;
         let chunks = self.chunks.clone();
         async move {
-            let stream: WasmBoxedStream<'static, Result<Bytes, Error>> =
-                Box::pin(futures::stream::iter(chunks.into_iter().map(Ok)));
+            let stream = ResponseBody::stream(futures::stream::iter(chunks.into_iter().map(Ok)));
             let resp = Response::builder()
                 .status(status)
                 .header("x-secret-response-header", "RESP_SECRET_CANARY")
@@ -172,7 +168,7 @@ async fn observed_http_tracks_lifecycle_isolation_interruption_and_hides_headers
     if let Some(req) = build_req(b"unscoped", None)
         && let Ok(resp) = client.send(req).await
     {
-        let _ = rig_http::http_client::read_all(resp.into_body()).await;
+        let _ = resp.into_body().read_all().await;
     }
     assert!(obs_outer.snapshot().is_empty());
 
@@ -190,7 +186,7 @@ async fn observed_http_tracks_lifecycle_isolation_interruption_and_hides_headers
         if let Some(req) = build_req(b"outer-body", Some(call_meta))
             && let Ok(resp) = client.send(req).await
         {
-            let _ = rig_http::http_client::read_all(resp.into_body()).await;
+            let _ = resp.into_body().read_all().await;
         }
 
         // Spawned task with its own observer must NOT leak into obs_outer.
@@ -200,7 +196,7 @@ async fn observed_http_tracks_lifecycle_isolation_interruption_and_hides_headers
                 if let Some(req) = build_req(b"spawned-body", None)
                     && let Ok(resp) = client_for_spawn.send(req).await
                 {
-                    let _ = rig_http::http_client::read_all(resp.into_body()).await;
+                    let _ = resp.into_body().read_all().await;
                 }
             },
         ));
@@ -278,7 +274,7 @@ async fn observed_http_tracks_lifecycle_isolation_interruption_and_hides_headers
         if let Some(req) = build_req(b"body-a", None)
             && let Ok(resp) = client_a.send(req).await
         {
-            let _ = rig_http::http_client::read_all(resp.into_body()).await;
+            let _ = resp.into_body().read_all().await;
         }
     });
     let fut_b = observing(Arc::clone(&obs_b) as Arc<dyn Observer>, async move {
@@ -286,7 +282,7 @@ async fn observed_http_tracks_lifecycle_isolation_interruption_and_hides_headers
         if let Some(req) = build_req(b"body-b", None)
             && let Ok(resp) = client_b.send(req).await
         {
-            let _ = rig_http::http_client::read_all(resp.into_body()).await;
+            let _ = resp.into_body().read_all().await;
         }
     });
     let _ = futures::future::join(fut_a, fut_b).await;

@@ -5,7 +5,7 @@
 
 use bytes::Bytes;
 use futures::StreamExt;
-use rig_http::http_client::{Error, HttpClientExt, Request, RequestBody, read_all};
+use rig_http::http_client::{Error, HttpClientExt, Request, RequestBody};
 use rig_reqwest::ReqwestClient;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -51,7 +51,9 @@ async fn a_body_cut_short_is_transient() {
         .body(RequestBody::Bytes(Bytes::new()))
         .expect("request");
     let response = client().send(request).await.expect("headers");
-    let error = read_all(response.into_body())
+    let error = response
+        .into_body()
+        .read_all()
         .await
         .expect_err("the body is cut short");
     assert!(matches!(error, Error::Transient(_)), "{error:?}");

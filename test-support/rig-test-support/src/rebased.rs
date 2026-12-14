@@ -4,9 +4,9 @@
 //! and this is how its replay reaches the recording.
 
 use rig_core::http_client::{
-    Bytes, DynHttpClient, Error, HttpClientExt, Request, RequestBody, Response,
+    DynHttpClient, Error, HttpClientExt, Request, RequestBody, Response, ResponseBody,
 };
-use rig_core::wasm_compat::{WasmBoxedStream, WasmCompatSend};
+use rig_core::wasm_compat::WasmCompatSend;
 
 /// Requests under `from` are sent under `to` through `inner`; any other
 /// request is sent unchanged.
@@ -42,10 +42,7 @@ impl HttpClientExt for Rebased {
     fn send(
         &self,
         req: Request<RequestBody>,
-    ) -> impl Future<
-        Output = Result<Response<WasmBoxedStream<'static, Result<Bytes, Error>>>, Error>,
-    > + WasmCompatSend
-    + 'static {
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
         self.inner.send(self.rebase(req))
     }
 }
