@@ -1089,7 +1089,7 @@ fn sync_section(
             Name::new("linear"),
             LinearSection,
             SectionOf(main),
-            PromptSection::new(PromptSection::ORDER_PROJECT, SECTION_TAG, text),
+            PromptSection::new(PromptSection::ORDER_ENVIRONMENT, SECTION_TAG, text),
         ));
     }
 
@@ -1113,7 +1113,7 @@ fn sync_section(
             LinearIssueSection,
             SectionOf(main),
             PromptSection::new(
-                PromptSection::ORDER_PROJECT,
+                PromptSection::ORDER_ENVIRONMENT,
                 ISSUE_SECTION_TAG,
                 issue_text.to_owned(),
             ),

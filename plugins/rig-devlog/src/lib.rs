@@ -536,7 +536,7 @@ fn spawn_prompt_section(
     commands.spawn((
         Name::new("prompt:devlog"),
         DevlogPromptSection,
-        PromptSection::new(PromptSection::ORDER_PROJECT, PROMPT_TAG, text),
+        PromptSection::new(PromptSection::ORDER_ENVIRONMENT, PROMPT_TAG, text),
         SectionOf(agent),
     ));
 }

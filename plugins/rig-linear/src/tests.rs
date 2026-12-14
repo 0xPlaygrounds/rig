@@ -1699,6 +1699,17 @@ fn run_start_gate_waits_for_prefetch_renders_chronological_issue_and_keeps_turn_
     };
 
     let turn1_sections = snapshot_sections(app.world_mut());
+    let mut sections = app.world_mut().query::<(&SectionOf, &PromptSection)>();
+    for tag in [ISSUE_SECTION_TAG, SECTION_TAG] {
+        assert!(
+            sections.iter(app.world()).any(|(owner, section)| {
+                owner.0 == main
+                    && section.tag == tag
+                    && section.order == PromptSection::ORDER_ENVIRONMENT
+            }),
+            "<{tag}> must follow stable instructions and skills"
+        );
+    }
     let issue_body = turn1_sections
         .iter()
         .find(|(tag, _)| tag == "issue")
