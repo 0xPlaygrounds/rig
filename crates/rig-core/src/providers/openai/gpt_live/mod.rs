@@ -19,9 +19,11 @@
 //! a cut of the reply that announced it. The backend still waits for the
 //! result, so the client must answer the call even after the cut. Such a
 //! call stays tracked under its reply's number after that reply is no
-//! longer kept, at most 256 of them at once. A result names only a call's
-//! id, so a backend call and a client delegation that wait under one id
-//! fail the session, while an id named again by the same kind is ignored.
+//! longer kept, at most 256 of them at once. On the wire a result names
+//! only the call id, so a backend call and a client delegation that wait
+//! under one id fail the session. The same kind repeating an id is ignored.
+//! At most 256 receipted standalone backend responses may be outstanding.
+//! A new one beyond that limit fails the session rather than losing ownership.
 //! A cut holds the reply's audio back until the
 //! provider falls silent, sounds or speaks again after it heard the person,
 //! or delegates, whichever comes first; the reply ends there and the next
@@ -1092,7 +1094,7 @@ impl<W: LiveWire> GptLive<W> {
                         && decoded.delegation.is_none()
                         && let Some(id) = &decoded.response
                     {
-                        self.own_standalone_response(id);
+                        self.own_standalone_response(id)?;
                     }
                     let response_id = decoded.response.clone();
                     let terminal = decoded.terminal;
@@ -1195,7 +1197,7 @@ impl<W: LiveWire> GptLive<W> {
                         .or_else(|| nested.and_then(|response| response.id.as_option()))
                         .filter(|id| !id.is_empty())
                     {
-                        self.own_standalone_response(id);
+                        self.own_standalone_response(id)?;
                     }
                 }
             }
@@ -1448,6 +1450,15 @@ impl<W: LiveWire> GptLive<W> {
     ) -> BackendTarget {
         if let Some(id) = response {
             if self.retired_responses.iter().any(|r| r == id) {
+                // Completion blocks replays but leaves unanswered calls open to withdrawal.
+                if terminal == BackendTerminal::Failed
+                    && self
+                        .standalone_backend_calls
+                        .iter()
+                        .any(|call| call.response.as_deref() == Some(id))
+                {
+                    return BackendTarget::Standalone;
+                }
                 return BackendTarget::Retired;
             }
             if self
@@ -1485,7 +1496,7 @@ impl<W: LiveWire> GptLive<W> {
     /// sole-owner inference cannot bind it. The receipt cannot tell a standalone
     /// run from the resumed turn of a delegation, so a sole delegation whose
     /// answered tool round has no call waiting keeps the run as its continuation.
-    fn own_standalone_response(&mut self, id: &str) {
+    fn own_standalone_response(&mut self, id: &str) -> Result<(), ProviderError> {
         let pending = &self.pending_backend_delegations;
         let resuming = pending.len() == 1
             && pending
@@ -1497,12 +1508,15 @@ impl<W: LiveWire> GptLive<W> {
             .iter()
             .chain(&self.standalone_responses);
         if resuming || known.any(|r| r == id) || seen.any(|r| r == id) {
-            return;
+            return Ok(());
         }
-        if self.standalone_responses.len() == MAX_PENDING_DECISIONS {
-            self.standalone_responses.pop_front();
+        if self.standalone_responses.len() >= MAX_PENDING_DECISIONS {
+            return Err(ProviderError::Response(
+                "too many outstanding standalone backend responses".into(),
+            ));
         }
         self.standalone_responses.push_back(id.to_owned());
+        Ok(())
     }
 
     /// Remember retired ids so a replay cannot claim another delegation or start a call.

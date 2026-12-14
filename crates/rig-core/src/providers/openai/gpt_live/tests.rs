@@ -2025,7 +2025,7 @@ fn a_receipted_standalone_run_cannot_claim_the_sole_pending_delegation() {
         let why = CallClosed::Withdrawn;
         (1, id.to_owned(), CallEnd::Closed { why, unsent: false })
     };
-    for nested in [true, false] {
+    for (nested, complete_first) in [(true, false), (false, false), (true, true), (false, true)] {
         let mut bench = holding_backend();
         let pending =
             |bench: &Bench<GptLive>| bench.session.machine().pending_backend_delegations.len();
@@ -2046,16 +2046,29 @@ fn a_receipted_standalone_run_cannot_claim_the_sole_pending_delegation() {
         bench.read([created.clone()]);
         let accepted = |ev: &LiveEvent<_>| matches!(ev, LiveEvent::Accepted { command, .. } if *command == run);
         assert!(bench.told().iter().any(accepted));
-        bench.read([standalone_call("x", "a"), backend_failure("a")]);
+        bench.read([standalone_call("x", "a")]);
+        if complete_first {
+            bench.read([backend_completion("a")]);
+            assert!(call_ends(&bench.told()).is_empty());
+            bench.read([standalone_call("replay", "a")]);
+            assert!(
+                bench
+                    .told()
+                    .iter()
+                    .all(|ev| matches!(ev, LiveEvent::Native(GptLiveEvent::Backend { .. })))
+            );
+        }
+        bench.read([backend_failure("a")]);
         assert_eq!(
             call_ends(&bench.told()),
             [withdrawn("x")],
-            "the standalone failure withdrew A's call (nested: {nested})"
+            "nested: {nested}, complete_first: {complete_first}"
         );
         assert_eq!(pending(&bench), 1);
         // A replay has no receipt left, and its response is retired.
         bench.read([
             created,
+            backend_failure("a"),
             standalone_call("late", "a"),
             backend_completion("a"),
         ]);
@@ -2065,6 +2078,40 @@ fn a_receipted_standalone_run_cannot_claim_the_sole_pending_delegation() {
         assert_eq!(call_ends(&bench.told()), [withdrawn("y")]);
         assert_eq!(pending(&bench), 0);
     }
+}
+
+#[test]
+fn outstanding_standalone_responses_fail_closed_at_capacity() {
+    let mut bench = holding_backend();
+    let mut owned = backend_call_of("y");
+    if let Some(slot) = owned.pointer_mut("/event/response_id") {
+        *slot = json!("b");
+    }
+    bench.read([backend_owner("A", "b"), owned]);
+    let created = |bench: &mut Bench<GptLive>, i: usize| {
+        let run = bench.native(GptLiveControl::RunBackend);
+        json!({"type":"response.created","client_event_id":format!("c-{run}"),
+            "response":{"id":format!("a{i}")}})
+    };
+    for i in (0..MAX_PENDING_DECISIONS).chain([0]) {
+        let event = created(&mut bench, i);
+        bench.read([event]);
+        let _ = bench.told();
+    }
+    let active = &bench.session.machine().standalone_responses;
+    assert_eq!(active.len(), MAX_PENDING_DECISIONS);
+    assert_eq!(active.front().map(String::as_str), Some("a0"));
+    bench.read([backend_completion("a1")]);
+    let replacement = created(&mut bench, MAX_PENDING_DECISIONS);
+    bench.read([replacement]);
+    let _ = bench.told();
+    let overflow = created(&mut bench, MAX_PENDING_DECISIONS + 1);
+    let frame = crate::link::Recv::Frame(LiveLane::Control, overflow.to_string());
+    bench.link.script().inbound.push_back(frame);
+    assert!(matches!(
+        bench.turn(),
+        std::task::Poll::Ready(Err(ProviderError::Response(_)))
+    ));
 }
 
 #[test]

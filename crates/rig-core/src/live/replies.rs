@@ -200,8 +200,7 @@ fn too_many(what: &str) -> ProviderError {
 /// backend calls outstanding. Those calls stay tracked under their reply's
 /// number, up to `KEPT * CALLS` of them. Where there is no such reply, or a
 /// reply makes a thirty-third call, the session fails. So does a call whose
-/// id an outstanding call of the other kind holds: a result names only the
-/// id, so it could not be routed.
+/// id an outstanding call of the other kind holds.
 pub(crate) struct Replies {
     pub(crate) format: AudioFormat,
     count: u64,
