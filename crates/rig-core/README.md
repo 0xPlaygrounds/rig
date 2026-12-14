@@ -192,6 +192,8 @@ read the reply, on the client's transport. One driver runs every model.
 Chat-compatible dialects use the shared `Chat` wire and decoder with
 `Dialect` data and `BodyRewrite` hooks rather than duplicating request conversion.
 This keeps normalization, retry classification, and telemetry consistent.
+`Streamed::finish_with_omitted_retry_delay` pairs the original error with the
+retry delay when waiting would reach or exceed the total deadline.
 
 An operation (`wire::Operation`) names its request, event and response types,
 which event ends a reply, and the fold one reply's events pass through; it is

@@ -19,6 +19,7 @@ use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -117,6 +118,9 @@ pub(crate) trait Reading<Op: Operation>: WasmCompatSend {
     /// The reply's state and the items not taken yet.
     fn reply(&mut self) -> (&mut State<Op>, &mut Items<Op>);
     fn state(&self) -> &State<Op>;
+    fn omitted_retry_delay(&self) -> Option<Duration> {
+        None
+    }
     /// Drop the link, the decoder and the items not taken, keeping the state.
     fn abort(&mut self);
     fn into_state(self: Box<Self>) -> State<Op>;
@@ -245,6 +249,20 @@ impl<Op: Operation> Streamed<Op> {
     /// [`ProviderError::Truncated`].
     pub async fn finish(self) -> Result<Op::Response, ProviderError> {
         self.finish_routed().await.map_err(|(error, _)| error)
+    }
+
+    /// Like [`Self::finish`], but pairs the original error with `Some(delay)`
+    /// if the driver skipped an allowed retry because its delay would reach
+    /// or exceed the total deadline. This includes errors already yielded.
+    /// `None` means no such delay was recorded, not necessarily that retries
+    /// were exhausted. Relays do not carry this information.
+    pub async fn finish_with_omitted_retry_delay(
+        mut self,
+    ) -> Result<Op::Response, (ProviderError, Option<Duration>)> {
+        while self.next().await.is_some() {}
+        let delay = self.reading.omitted_retry_delay();
+        self.finish_drained_routed()
+            .map_err(|(error, _)| (error, delay))
     }
 
     /// [`Self::finish`], with a failure paired with the request path of the

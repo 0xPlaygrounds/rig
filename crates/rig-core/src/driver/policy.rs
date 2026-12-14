@@ -908,6 +908,7 @@ pub(crate) struct PlannedReading<W: Wire, T: Transport<W>> {
     /// `0` = primary model; `1..=fallback.models.len()` = fallback index + 1.
     model_index: usize,
     retries_used: u32,
+    omitted_retry_delay: Option<Duration>,
     stall_resends_used: u8,
     started_at: Option<Duration>,
     total_deadline_at: Option<Duration>,
@@ -941,6 +942,7 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
             primary_model: launch.primary_model,
             model_index: 0,
             retries_used: 0,
+            omitted_retry_delay: None,
             stall_resends_used: 0,
             started_at: None,
             total_deadline_at: None,
@@ -1359,9 +1361,7 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
             if let Some(deadline_at) = self.total_deadline_at
                 && now.saturating_add(wait) >= deadline_at
             {
-                // Waiting would exceed the remaining total deadline; return the
-                // original provider failure immediately rather than sleeping
-                // only to time out.
+                self.omitted_retry_delay = Some(wait);
                 return Err(error);
             }
             if wait.is_zero() {
@@ -1641,6 +1641,10 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
             Stage::Committed(attempt) => &attempt.session.machine.state,
             _ => &self.placeholder_state,
         }
+    }
+
+    fn omitted_retry_delay(&self) -> Option<Duration> {
+        self.omitted_retry_delay
     }
 
     fn abort(&mut self) {

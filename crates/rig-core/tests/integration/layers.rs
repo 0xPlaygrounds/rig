@@ -213,6 +213,57 @@ impl Observer for AttemptRecorder {
 }
 
 #[tokio::test]
+async fn omitted_retry_delay_distinguishes_deadline_from_exhaustion() -> Result<()> {
+    use std::task::Poll::Ready;
+
+    let first = Duration::from_millis(40);
+    let second = Duration::from_millis(80);
+    let status = StatusCode::SERVICE_UNAVAILABLE;
+    let body = Bytes::from_static(br#"{"error":{"message":"busy"}}"#);
+    let busy = || ScriptStep::Immediate(status, body.clone());
+    for (retries, total_ms, expected) in [
+        (2, 120, Some(second)),
+        (2, 119, Some(second)),
+        (1, 120, None),
+    ] {
+        for read_error in [false, true] {
+            let clock = ManualClock::default();
+            let http = ClockedHttp::new(clock.clone(), vec![busy(), busy()]);
+            let model = OpenAIConfig::new("sk-test")
+                .with_base_url("https://example.test/v1")
+                .connect(DynHttpClient::new(http.clone()))
+                .chat("gpt-4o-mini")
+                .with_clock(Arc::new(clock.clone()))
+                .layer(Deadline::total(Duration::from_millis(total_ms)))
+                .layer(RetryPolicy::new(retries).with_backoff(Backoff::exponential(first, second)));
+            let mut stream = model.stream(CompletionRequest::new("hello"))?;
+            ensure!(futures::poll!(stream.next()).is_pending());
+            ensure!(http.seen().len() == 1);
+            clock.advance(first);
+            if read_error {
+                let Ready(Some(Err(error))) = futures::poll!(stream.next()) else {
+                    anyhow::bail!("expected the second 503 without another wait");
+                };
+                ensure!(error.provider_response_status() == Some(status));
+                clock.advance(Duration::from_secs(1));
+            }
+            let finish = stream.finish_with_omitted_retry_delay();
+            tokio::pin!(finish);
+            let Ready(Err((error, omitted))) = futures::poll!(&mut finish) else {
+                anyhow::bail!("expected the original failure immediately");
+            };
+            ensure!(error.provider_response_status() == Some(status));
+            ensure!(
+                omitted == expected,
+                "{retries} retries, {total_ms}ms: {omitted:?}"
+            );
+            ensure!(http.seen().get(1).is_some_and(|(at, _, _)| *at == first));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn retry_backoff_zero_vs_three_and_spent_quota_never_retried() -> Result<()> {
     // 1. retries = 3: 503 -> wait 100ms -> 503 -> wait 200ms -> 200.
     let clock = ManualClock::default();
