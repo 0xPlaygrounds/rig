@@ -1,40 +1,17 @@
 # Development verification
 
 `xtask/src/verify/checks.rs` defines the available checks shared by CI and
-the optional local planner. The default workflow is minimal relevant local
-checks, independent review, prompt authorized publication, and comprehensive
-GitHub CI. Broad local verification is not a prerequisite for creating or
-updating a PR.
+the optional local planner. Review the diff, push when authorized, and let
+GitHub PR CI build and test. Monitor checks for the exact PR head SHA.
+Do not duplicate CI before pushing.
 
-Before publication, inspect the intended diff against its actual merge base,
-preserve unrelated changes, check formatting/whitespace as applicable, and run
-the smallest useful check for the changed behavior. A focused regression test
-or narrow compile check can suffice for code. For documentation or instructions,
-review the diff and links/consistency; do not run Rust compilation, full docs,
-or workspace tests merely because instructions changed.
-
-Workspace-wide tests, all-features builds, every provider/example, full
-docs/doctests, WASM matrices, Docker suites, and dependency-floor checks belong
-in CI by default. Explain the concrete need before an expensive local check;
-do not invent hypothetical risks to justify a full local gate. Install only the
-prerequisites the small local checks you choose need. Iterate on one package
-with the `local` nextest profile ([Local builds](#local-builds)).
-
-Before pushing, run what CI's plan for the change selects (`--affected`): the
-tests of every package that can observe the change, each with only the
-features that observe it, and every other check whose build compiles a changed
-package. The Docker suites and the macOS job are left to CI. A change to a
-shared input (the workspace manifest, CI, xtask, nextest or Cargo
-configuration, test support, scripts) selects every check; `--dry-run` shows the
-selection first.
+Run local builds or tests only when explicitly requested. For local debugging,
+see [Local builds](#local-builds) or use the optional planner commands below.
+`--affected` leaves Docker and macOS jobs to CI. Add `--dry-run` to see the
+selection without running the checks.
 
 ```sh
-cargo xtask verify --affected --base origin/main   # before every push
-```
-
-Other modes, for explicit requests or deliberate debugging:
-
-```sh
+cargo xtask verify --affected --base origin/main   # run selected local checks
 cargo xtask verify --plan --base origin/main       # print the plan CI would run
 cargo xtask verify --full                          # every check; assess its cost first
 cargo xtask verify --check core-all                # one check by id, in full
@@ -48,6 +25,8 @@ Verification always replays cassettes (`RIG_PROVIDER_TEST_MODE=replay`), never
 records, and never regenerates goldens.
 
 ## Choosing a focused check
+
+For explicitly requested local debugging:
 
 | Change | Useful local evidence |
 | --- | --- |
@@ -141,8 +120,8 @@ is deliberate.
 
 ## Local builds
 
-- `cargo nextest run --locked --profile local -p <crate> [filter]` is the inner
-  loop. The `local` profile has no retries, stops at the first failure, and
+- For focused tests, use `cargo nextest run --locked --profile local -p <crate> [filter]`.
+  The `local` profile has no retries, stops at the first failure, and
   skips the service suites and the trybuild cases (`--ignore-default-filter`
   runs them). The nested-Cargo builds are `guard-*` checks: the facade's
   runs its fixture's `cargo check`s directly, and the others are `#[ignore]`d
@@ -289,32 +268,29 @@ cargo xtask catalog sync --from ../api.json
 
 Finish implementation, examples, tests, migration notes, and scope review.
 Inspect the complete intended diff against its actual merge base, including
-staged, unstaged, and relevant untracked files. Complete minimal relevant local
-checks and independent full-diff review before authorized publication.
+staged, unstaged, and relevant untracked files. Preserve unrelated changes
+and complete independent full-diff review before authorized publication.
 Validate findings; fix confirmed P0/P1 and in-scope lower-severity issues, or
-document why lower-severity findings should remain. After fixes, rerun only
-useful targeted checks and the independent review; repeat if new confirmed
-P0/P1 issues appear. Do not restart the full local suite after each fix.
+document why lower-severity findings should remain. Repeat independent review
+after fixes.
 
 Commit/push/open a PR promptly when the task authorizes it; do not delay
 publication to duplicate CI locally. This policy does not independently
 authorize commits, pushes, PR creation, merging, or comments on PRs/issues.
 Do not comment on PRs/issues unless asked.
 
-After publication, inspect required checks on the current committed head and
+After each push, monitor required checks for the exact PR head SHA and inspect
 actionable review feedback. CI is the comprehensive verification gate. Confirm
 selected jobs cover the task's acceptance criteria; report and address missing
 coverage within scope — absent or skipped coverage is not successful
 verification. Preserve CI coverage, required checks, feature-isolation
 matrices, regression tests, and assertions; never disable jobs or skip failing
-checks to speed publication. Fix in-scope failures with targeted checks and
-push when authorized; report unrelated failures or missing prerequisites
-without broadening scope.
+checks to speed publication. Fix in-scope failures and push when authorized;
+report unrelated failures or missing prerequisites without broadening scope.
 
-Report publication and verification separately: "PR opened; CI pending" is a
-valid publication handoff, and an ordinary request to open a PR does not require
-waiting for CI; continue monitoring when the task asks for completion through
-CI. Never claim fully verified or ready to merge with required checks pending
+Report publication and verification separately. Use "PR opened; CI pending"
+while monitoring the current head. Never claim fully verified or ready to
+merge with required checks pending
 or failing, confirmed P0/P1 findings, or unresolved required work. Keep the
 handoff concise: PR link, review findings, local checks actually run, CI status,
 and concrete blockers. Keep one verification ledger outside the repository
