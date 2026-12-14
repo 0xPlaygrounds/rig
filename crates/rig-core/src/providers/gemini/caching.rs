@@ -36,7 +36,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use indexmap::IndexMap;
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
@@ -544,13 +545,13 @@ pub(crate) fn short_digest(digest: &str) -> &str {
 const PREFIX_KEYS: [&[&str]; 3] = [&SYSTEM_INSTRUCTION, &["tools"], &TOOL_CONFIG];
 
 /// A `generateContent` body, its contents kept as their exact bytes.
-pub(crate) struct Parsed {
+pub(crate) struct Parsed<'a> {
     /// Every other top-level field, in order, as exact bytes.
-    pub(crate) rest: Vec<(String, Box<RawValue>)>,
+    pub(crate) rest: Vec<(String, &'a RawValue)>,
     /// `systemInstruction`, `tools` and `toolConfig`, when present and not
     /// null, in either spelling.
-    pub(crate) prefix: [Option<Box<RawValue>>; 3],
-    pub(crate) contents: Vec<Box<RawValue>>,
+    pub(crate) prefix: [Option<&'a RawValue>; 3],
+    pub(crate) contents: Vec<&'a RawValue>,
     pub(crate) has_cached_content: bool,
 }
 
@@ -558,9 +559,9 @@ pub(crate) struct Parsed {
 /// as it is: one that is no JSON object of the expected shape, or one that
 /// sets a prefix field in both of its spellings, which only the provider
 /// can choose between.
-pub(crate) fn parse(bytes: &[u8]) -> Option<Parsed> {
+pub(crate) fn parse(bytes: &[u8]) -> Option<Parsed<'_>> {
     // A repeated key keeps its first place and its last value, as `IndexMap::insert` does.
-    let members: IndexMap<String, Box<RawValue>> = serde_json::from_slice(bytes).ok()?;
+    let members: IndexMap<String, &RawValue> = serde_json::from_slice(bytes).ok()?;
     let mut parsed = Parsed {
         rest: Vec::new(),
         prefix: [None, None, None],
@@ -614,7 +615,7 @@ pub(crate) struct Digested {
     pub(crate) contents: Vec<u64>,
 }
 
-pub(crate) fn digests(model: &str, parsed: &Parsed) -> Digested {
+pub(crate) fn digests(model: &str, parsed: &Parsed<'_>) -> Digested {
     let mut hasher = Sha256::new();
     hasher.update(model.as_bytes());
     let mut prefix = 0;
@@ -661,87 +662,24 @@ impl std::io::Write for HashCounter<'_> {
     }
 }
 
-/// Write `value` in canonical sorted-key compact JSON directly into `hasher`
-/// and return the compact JSON byte length of `value` with all
-/// `"thoughtSignature"` object entries removed.
-fn hash_canonical_and_count_scrubbed(hasher: &mut Sha256, value: &serde_json::Value) -> usize {
+/// Bytes removed from compact JSON by dropping all thought signatures.
+fn signature_bytes(value: &serde_json::Value) -> usize {
     match value {
-        serde_json::Value::Object(map) => {
-            hasher.update(b"{");
-            let mut scrubbed_len = 2usize; // `{` + `}`
-            let mut scrubbed_entries = 0usize;
-            let mut write_entry = |idx: usize, key: &str, val: &serde_json::Value| {
-                if idx > 0 {
-                    hasher.update(b",");
+        serde_json::Value::Array(items) => items.iter().map(signature_bytes).sum(),
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .map(|(key, value)| {
+                if key == "thoughtSignature" {
+                    // Drop the whole entry, including one comma if it has siblings.
+                    br#""thoughtSignature":"#.len()
+                        + crate::json_utils::json_len(value)
+                        + usize::from(fields.len() > 1)
+                } else {
+                    signature_bytes(value)
                 }
-                let mut kc = HashCounter { hasher, len: 0 };
-                let _ = serde_json::to_writer(&mut kc, key);
-                let key_len = kc.len;
-                hasher.update(b":");
-                let val_scrubbed_len = hash_canonical_and_count_scrubbed(hasher, val);
-                if key != "thoughtSignature" {
-                    if scrubbed_entries > 0 {
-                        scrubbed_len += 1;
-                    }
-                    scrubbed_len += key_len + 1 + val_scrubbed_len;
-                    scrubbed_entries += 1;
-                }
-            };
-            let sorted = map.len() <= 1
-                || map
-                    .keys()
-                    .zip(map.keys().skip(1))
-                    .all(|(left, right)| left <= right);
-            if sorted {
-                for (idx, (key, val)) in map.iter().enumerate() {
-                    write_entry(idx, key, val);
-                }
-            } else {
-                let mut entries: Vec<(&str, &serde_json::Value)> =
-                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                entries.sort_unstable_by_key(|(a, _)| *a);
-                for (idx, (key, val)) in entries.into_iter().enumerate() {
-                    write_entry(idx, key, val);
-                }
-            }
-            hasher.update(b"}");
-            scrubbed_len
-        }
-        serde_json::Value::Array(items) => {
-            hasher.update(b"[");
-            let mut scrubbed_len = 2usize; // `[` + `]`
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    hasher.update(b",");
-                    scrubbed_len += 1;
-                }
-                scrubbed_len += hash_canonical_and_count_scrubbed(hasher, item);
-            }
-            hasher.update(b"]");
-            scrubbed_len
-        }
-        serde_json::Value::Null => {
-            hasher.update(b"null");
-            4
-        }
-        serde_json::Value::Bool(true) => {
-            hasher.update(b"true");
-            4
-        }
-        serde_json::Value::Bool(false) => {
-            hasher.update(b"false");
-            5
-        }
-        serde_json::Value::Number(num) => {
-            let mut hc = HashCounter { hasher, len: 0 };
-            let _ = serde_json::to_writer(&mut hc, num);
-            hc.len
-        }
-        serde_json::Value::String(text) => {
-            let mut hc = HashCounter { hasher, len: 0 };
-            let _ = serde_json::to_writer(&mut hc, text);
-            hc.len
-        }
+            })
+            .sum(),
+        _ => 0,
     }
 }
 
@@ -755,8 +693,9 @@ fn digest(hasher: &mut Sha256, fragment: &str) -> u64 {
         hasher.update(fragment.as_bytes());
         return (fragment.len() / 4) as u64;
     };
-    let scrubbed_len = hash_canonical_and_count_scrubbed(hasher, &value);
-    (scrubbed_len / 4) as u64
+    let mut hash = HashCounter { hasher, len: 0 };
+    let _ = serde_json::to_writer(&mut hash, &crate::json_utils::CanonicalRef(&value));
+    ((hash.len - signature_bytes(&value)) / 4) as u64
 }
 
 /// Whether a content is the user's text: a new user turn, not a tool result.
@@ -787,55 +726,48 @@ pub(crate) fn is_user_text(raw: &RawValue) -> bool {
 }
 
 /// The body that reads `lease` instead of what it holds.
-pub(crate) fn stripped(parsed: &Parsed, lease: &Lease) -> Option<Vec<u8>> {
-    let name = serde_json::value::to_raw_value(&lease.name).ok()?;
-    let contents = serde_json::value::to_raw_value(&parsed.contents.get(lease.covers..)?).ok()?;
-    let mut out: IndexMap<&str, &RawValue> = IndexMap::new();
-    out.insert("cachedContent", &name);
-    out.insert("contents", &contents);
-    out.extend(
-        parsed
-            .rest
-            .iter()
-            .filter(|(key, _)| !CACHED_CONTENT.contains(&key.as_str()))
-            .map(|(key, value)| (key.as_str(), &**value)),
-    );
-    serde_json::to_vec(&out).ok()
+pub(crate) fn stripped(parsed: &Parsed<'_>, lease: &Lease) -> Option<Vec<u8>> {
+    let contents = parsed.contents.get(lease.covers..)?;
+    let mut bytes = Vec::new();
+    let mut writer = serde_json::Serializer::new(&mut bytes);
+    let mut out = writer.serialize_map(None).ok()?;
+    out.serialize_entry("cachedContent", &lease.name).ok()?;
+    out.serialize_entry("contents", contents).ok()?;
+    for (key, value) in &parsed.rest {
+        if !CACHED_CONTENT.contains(&key.as_str()) {
+            out.serialize_entry(key, value).ok()?;
+        }
+    }
+    out.end().ok()?;
+    Some(bytes)
 }
 
 /// The `cachedContents` create body for the first `covers` contents, from
 /// the request's own bytes.
 pub(crate) fn cache_body(
     model: &str,
-    parsed: &Parsed,
+    parsed: &Parsed<'_>,
     covers: usize,
     display_name: &str,
     ttl_secs: u64,
 ) -> Option<Vec<u8>> {
-    let mut bytes = b"{".to_vec();
-    let mut field = |key: &str, value: &str| {
-        if bytes.len() > 1 {
-            bytes.push(b',');
-        }
-        bytes.extend(format!("\"{key}\":").as_bytes());
-        bytes.extend(value.as_bytes());
-    };
-    field(
-        "model",
-        &serde_json::to_string(&format!("models/{model}")).ok()?,
-    );
-    field("displayName", &serde_json::to_string(display_name).ok()?);
-    field("ttl", &format!("\"{ttl_secs}s\""));
+    let contents = parsed.contents.get(..covers)?;
+    let mut bytes = Vec::new();
+    let mut writer = serde_json::Serializer::new(&mut bytes);
+    let mut out = writer.serialize_map(None).ok()?;
+    out.serialize_entry("model", &format!("models/{model}"))
+        .ok()?;
+    out.serialize_entry("displayName", display_name).ok()?;
+    out.serialize_entry("ttl", &format!("{ttl_secs}s")).ok()?;
     for (spellings, value) in PREFIX_KEYS.iter().zip(&parsed.prefix) {
         if let (Some(key), Some(value)) = (spellings.first(), value) {
-            field(key, value.get());
+            out.serialize_entry(key, value).ok()?;
         }
     }
-    if covers > 0 {
-        let contents = serde_json::value::to_raw_value(&parsed.contents.get(..covers)?).ok()?;
-        field("contents", contents.get());
+    if !contents.is_empty() {
+        out.serialize_entry("contents", contents).ok()?;
     }
-    bytes.push(b'}');
+    out.end().ok()?;
     Some(bytes)
 }
 

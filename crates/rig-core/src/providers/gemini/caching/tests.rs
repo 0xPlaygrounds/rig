@@ -114,12 +114,13 @@ fn a_book_shows_its_policy_and_prefix() {
 /// Answers `cachedContents` creates with `cachedContents/cache-<n>`, extends
 /// with a 403 and every other request with a short reply, recording the cache
 /// each one read. A create waits for `.1`. A cache named in `.2` answers a
-/// read with 403.
+/// read with 403. `.3` keeps the last inline body.
 #[derive(Clone, Default)]
 struct CacheServer(
     Arc<Mutex<(usize, Vec<Option<String>>)>>,
     Arc<futures::lock::Mutex<()>>,
     Arc<Mutex<HashSet<String>>>,
+    Arc<Mutex<Vec<u8>>>,
 );
 
 impl crate::driver::Transport<super::super::completion::GenerateContent> for CacheServer {
@@ -154,6 +155,11 @@ impl crate::driver::Transport<super::super::completion::GenerateContent> for Cac
         }
         let body = crate::test_utils::json_body(&payload.request);
         let read = body.get("cachedContent").and_then(|name| name.as_str());
+        if read.is_none()
+            && let crate::wire::Body::Bytes(bytes) = payload.request.into_body()
+        {
+            *crate::lock(&self.3) = bytes;
+        }
         let mut seen = crate::lock(&self.0);
         seen.1.push(read.map(str::to_owned));
         if read.is_some_and(|name| self.2.lock().expect("refused").contains(name)) {
@@ -375,6 +381,47 @@ async fn an_expired_shared_prefix_cache_is_replaced() {
     deletes.transport.2.store(false, Ordering::SeqCst);
     stuck.close(&deletes).await;
     assert!(stuck.leases().is_empty());
+}
+
+#[tokio::test]
+async fn cancelling_a_create_releases_the_next_request_to_create_and_replay_inline() {
+    use crate::driver::{Exchange, Model, Transport};
+    use crate::providers::gemini::{GeminiConfig, completion::GenerateContent};
+    use crate::wire::{Body, Mode, Wire};
+
+    let book = CacheBook::new(AutoCache::default()).with_clock(|| 1000);
+    let server = CacheServer::default();
+    let wire = GenerateContent::new(GeminiConfig::new("test-key"), "gemini-2.5-flash");
+    let model = Model::new(wire, server.clone()).caching(&book);
+    model.call(ask(0)).await.expect("the call answers");
+
+    let gate = server.1.lock().await;
+    let mut first = Box::pin(model.call(ask(1)));
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    assert!(book.create.try_lock().is_none());
+
+    let mut payload = model.wire.encode(ask(2), Mode::Unary).expect("encodes");
+    let Body::Bytes(bytes) = payload.request.body_mut() else {
+        panic!("expected JSON");
+    };
+    // Reserializing a parsed request would lose this whitespace.
+    bytes.extend_from_slice(b" \n");
+    let original = bytes.clone();
+    let mut next = Box::pin(model.transport.send(payload, Exchange::new(Mode::Unary)));
+    assert!(futures::poll!(next.as_mut()).is_pending());
+    drop(first);
+    assert!(futures::poll!(next.as_mut()).is_pending());
+    assert!(book.create.try_lock().is_none());
+    let name = "cachedContents/cache-1".to_owned();
+    crate::lock(&server.2).insert(name.clone());
+    drop(gate);
+    let opened = tokio::time::timeout(Duration::from_secs(2), next)
+        .await
+        .expect("the cancelled creation released the lock");
+    assert!(opened.is_ok());
+    assert_eq!(*crate::lock(&server.0), (1, vec![None, Some(name), None]));
+    assert_eq!(*crate::lock(&server.3), original);
+    assert!(book.leases().is_empty());
 }
 
 /// A request extension a test puts on a request to find it again.
@@ -873,6 +920,109 @@ fn lease(name: &str, digest: &str, covers: usize, expires_at: u64) -> Lease {
     }
 }
 
+#[test]
+fn signatures_affect_the_digest_but_not_the_estimate() {
+    use serde_json::json;
+
+    for signature in [json!("a\"b"), json!([null, {"thoughtSignature": 3}])] {
+        for siblings in [
+            json!({}),
+            json!({"a": 0}),
+            json!({"z": 1}),
+            json!({"a": 0, "z": 1}),
+        ] {
+            let mut signed = siblings.clone();
+            signed
+                .as_object_mut()
+                .expect("an object")
+                .insert("thoughtSignature".into(), signature.clone());
+            let with = json!([{"nested": signed}, 0]);
+            let without = json!([{"nested": siblings}, 0]);
+            let mut hash = Sha256::new();
+            let estimate = digest(&mut hash, &with.to_string());
+            let canonical = serde_json::to_vec(&crate::json_utils::canonical(with.clone()))
+                .expect("canonical JSON");
+            let unsigned = without.to_string().len();
+            assert_eq!(hash.finalize(), Sha256::digest(&canonical));
+            assert_eq!(signature_bytes(&with), canonical.len() - unsigned);
+            assert_eq!(estimate, (unsigned / 4) as u64);
+        }
+    }
+}
+
+#[test]
+fn cache_projections_retain_each_raw_content_at_every_split() {
+    let items = [
+        r#"{ "x":1, "x":2 }"#,
+        r#"{"text":"\u0062"}"#,
+        r#"{"value":1e-2}"#,
+    ];
+    let instruction = r#"{ "text":"\u0061" }"#;
+    let bytes = format!(
+        r#"{{"contents":false,"x":0,"y":null,"x":1e-2,"system_instruction":{instruction},"contents":[{}]}}"#,
+        items.join(", ")
+    );
+    let parsed = parse(bytes.as_bytes()).expect("last contents wins");
+    for split in 0..=items.len() {
+        let held = lease("cachedContents/c", "d", split, 4600);
+        let prefix = cache_body("m", &parsed, split, "desk", 60).expect("prefix");
+        let suffix = stripped(&parsed, &held).expect("suffix");
+        let prefix = parse(&prefix).expect("created cache");
+        let suffix = parse(&suffix).expect("read request");
+        assert_eq!(
+            prefix.prefix.first().copied().flatten().map(RawValue::get),
+            Some(instruction)
+        );
+        assert!(
+            suffix
+                .rest
+                .iter()
+                .filter(|(k, _)| k != "cachedContent")
+                .map(|(k, v)| (k.as_str(), v.get()))
+                .eq([("x", "1e-2"), ("y", "null")])
+        );
+        assert_eq!(prefix.contents.len(), split);
+        assert!(
+            prefix
+                .contents
+                .iter()
+                .chain(&suffix.contents)
+                .map(|v| v.get())
+                .eq(items)
+        );
+    }
+}
+
+#[test]
+fn raw_values_borrow_the_body_even_when_escaped_keys_replace_earlier_values() {
+    let bytes = std::str::from_utf8(CAMEL_PREFIX)
+        .expect("UTF-8")
+        .replace(r#""contents":"#, r#""contents":null,"cont\u0065nts":"#)
+        .replace(r#""tools":"#, r#""tools":[],"to\u006fls":"#)
+        .into_bytes();
+    let parsed = parse(&bytes).expect("last value wins");
+    let request = bytes.as_ptr_range();
+    let values = parsed
+        .contents
+        .iter()
+        .chain(parsed.prefix.iter().flatten())
+        .chain(parsed.rest.iter().map(|(_, value)| value));
+    assert_eq!(parsed.contents.len(), 2);
+    assert!(parsed.prefix.iter().all(Option::is_some));
+    assert_eq!(parsed.rest.len(), 1);
+    for raw in values {
+        let span = raw.get().as_bytes().as_ptr_range();
+        assert!(request.start <= span.start && span.end <= request.end);
+    }
+
+    let model = "gemini-2.5-flash";
+    let expected = digests(model, &parse(CAMEL_PREFIX).expect("the body parses"));
+    let actual = digests(model, &parsed);
+    assert_eq!(actual.d, expected.d);
+    assert_eq!(actual.prefix, expected.prefix);
+    assert_eq!(actual.contents, expected.contents);
+}
+
 /// A prefix field in its proto spelling is the prefix its camelCase one is:
 /// it is hashed, moves to the cache under the camelCase key, and leaves the
 /// request that reads the cache.
@@ -883,12 +1033,12 @@ fn a_snake_case_prefix_field_is_the_prefix_its_camel_case_one_is() {
     let model = "gemini-2.5-flash";
     let unprefixed = parse(br#"{"contents":[{"parts":[{"text":"Hi"}],"role":"user"},{"parts":[{"text":"Yo"}],"role":"model"}],"generationConfig":{"temperature":0.0}}"#)
         .expect("the body parses");
-    let digest = |parsed: &Parsed| digests(model, parsed).d;
+    let digest = |parsed: &Parsed<'_>| digests(model, parsed).d;
     assert_eq!(digest(&snake), digest(&camel));
     assert_ne!(digest(&snake), digest(&unprefixed));
     assert_eq!(digests(model, &snake).prefix, digests(model, &camel).prefix);
 
-    let body = |parsed: &Parsed| cache_body(model, parsed, 1, "rig", 300).expect("a cache body");
+    let body = |parsed: &Parsed<'_>| cache_body(model, parsed, 1, "rig", 300).expect("cache body");
     assert_eq!(body(&snake), body(&camel));
     let cache = String::from_utf8(body(&snake)).expect("utf-8");
     assert!(
@@ -1010,7 +1160,8 @@ fn an_unrepresentable_deadline_is_neither_planned_nor_a_panic() {
             "contents": [{"parts": [{"text": question}], "role": "user"}],
             "systemInstruction": {"parts": [{"text": "x".repeat(8192)}]},
         });
-        let parsed = parse(body.to_string().as_bytes()).expect("the body parses");
+        let bytes = body.to_string();
+        let parsed = parse(bytes.as_bytes()).expect("the body parses");
         digests(model, &parsed)
     };
     // The second conversation on a prefix shares it, which plans its cache.

@@ -195,7 +195,7 @@ where
     async fn create(
         &self,
         model: &str,
-        parsed: &Parsed,
+        parsed: &Parsed<'_>,
         create: &Create,
         plan: &Plan,
     ) -> Option<Lease> {
@@ -313,26 +313,29 @@ where
     fn send(&self, payload: Encoded, exchange: Exchange) -> Opening<WireFrame> {
         let this = self.clone();
         Opening::new(async move {
-            let path = payload.request.uri().path().to_owned();
+            let Some(model) = model_of(payload.request.uri().path()) else {
+                return this.inner.send(payload, exchange).await;
+            };
             let parsed = match payload.request.body() {
                 Body::Bytes(bytes) => parse(bytes),
                 Body::Multipart(_) => None,
             };
-            let (Some(model), Some(parsed)) = (model_of(&path), parsed) else {
+            let Some(parsed) = parsed else {
                 return this.inner.send(payload, exchange).await;
             };
             if parsed.has_cached_content {
                 return this.inner.send(payload, exchange).await;
             }
 
-            let digested = digests(&model, &parsed);
             let roll_allowed = match this.thought_replay {
                 ThoughtReplay::All => true,
                 ThoughtReplay::CurrentTurn => {
-                    parsed.contents.last().is_some_and(|c| is_user_text(c))
+                    parsed.contents.last().copied().is_some_and(is_user_text)
                 }
             };
-            let plan = this.book.plan(&model, &digested, roll_allowed);
+            let plan = this
+                .book
+                .plan(&model, &digests(&model, &parsed), roll_allowed);
             for idle in &plan.retire {
                 this.delete(idle).await;
             }
