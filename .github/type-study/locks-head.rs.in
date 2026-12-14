@@ -1,0 +1,121 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Poll;
+
+use anyhow::ensure;
+use bytes::Bytes;
+use rig_core::driver::{HttpCredentialSource, Signed};
+use rig_core::error::ProviderError;
+use rig_core::http_client::{Error, HeaderMap, HeaderValue, HttpClientExt, Request, RequestBody, Response, ResponseBody};
+use rig_core::providers::auth::{MemoryTokenStore, StoreError, StoreLock, TokenStore};
+use rig_core::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
+use tokio::sync::Mutex;
+
+#[derive(Default)]
+struct Source(AtomicUsize);
+
+impl HttpCredentialSource for Source {
+    async fn auth_headers(&self) -> Result<HeaderMap, ProviderError> {
+        let value = match self.0.fetch_add(1, Ordering::SeqCst) {
+            0 => "first-synthetic",
+            1 => "second-synthetic",
+            _ => return Err(ProviderError::request("synthetic failure")),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("x-generation", HeaderValue::from_static(value));
+        Ok(headers)
+    }
+}
+
+#[derive(Clone, Default)]
+struct Capture(Arc<Mutex<Vec<HeaderMap>>>);
+
+impl HttpClientExt for Capture {
+    fn send(
+        &self,
+        request: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+        let seen = self.0.clone();
+        async move {
+            seen.lock().await.push(request.into_parts().0.headers);
+            Ok(Response::new(ResponseBody::Empty))
+        }
+    }
+}
+
+#[tokio::test]
+async fn clones_resolve_per_call_and_fail_before_transport() -> anyhow::Result<()> {
+    let source = Arc::new(Source::default());
+    let capture = Capture::default();
+    let mut extras = HeaderMap::new();
+    extras.insert("x-generation", HeaderValue::from_static("stale-synthetic"));
+    extras.insert("x-extra", HeaderValue::from_static("extra-synthetic"));
+    let client = Signed::shared(capture.clone(), source.clone()).with_headers(extras);
+    let peer = client.clone();
+    let request = || {
+        let mut req = Request::new(RequestBody::Bytes(Bytes::new()));
+        req.headers_mut().insert("x-input", HeaderValue::from_static("input-synthetic"));
+        req
+    };
+    client.send(request()).await?;
+    peer.send(request()).await?;
+    ensure!(client.send(request()).await.is_err());
+    ensure!(source.0.load(Ordering::SeqCst) == 3);
+    ensure!(!format!("{client:?} {peer:?}").contains("-synthetic"));
+    let seen = capture.0.lock().await;
+    ensure!(seen.len() == 2);
+    for (headers, expected) in seen.iter().zip(["first-synthetic", "second-synthetic"]) {
+        ensure!(headers.get_all("x-generation").iter().count() == 1);
+        ensure!(headers.get("x-generation").is_some_and(|v| v == expected));
+        ensure!(headers.get("x-extra").is_some_and(|v| v == "extra-synthetic"));
+        ensure!(headers.get("x-input").is_some_and(|v| v == "input-synthetic"));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Store {
+    records: MemoryTokenStore,
+    locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+impl TokenStore for Store {
+    fn load<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, StoreError>> {
+        self.records.load(key)
+    }
+
+    fn save<'a>(&'a self, key: &'a str, record: &'a str) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
+        self.records.save(key, record)
+    }
+
+    fn delete<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
+        self.records.delete(key)
+    }
+
+    fn lock<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<StoreLock, StoreError>> {
+        Box::pin(async move {
+            let gate = self.locks.lock().await.entry(key.to_owned()).or_default().clone();
+            Ok(StoreLock::new(gate.lock_owned().await))
+        })
+    }
+}
+
+#[tokio::test]
+async fn exclusion_lasts_until_drop_and_is_per_key() -> anyhow::Result<()> {
+    let first: Arc<dyn TokenStore> = Arc::new(Store::default());
+    let second = first.clone();
+    let Poll::Ready(Ok(held)) = futures::poll!(first.lock("a")) else {
+        anyhow::bail!("first lock was not immediately available");
+    };
+    let mut waiter = second.lock("a");
+    ensure!(futures::poll!(&mut waiter).is_pending());
+    let Poll::Ready(Ok(other)) = futures::poll!(second.lock("b")) else {
+        anyhow::bail!("independent lock was not immediately available");
+    };
+    ensure!(futures::poll!(&mut waiter).is_pending());
+    drop(held);
+    ensure!(matches!(futures::poll!(&mut waiter), Poll::Ready(Ok(_))));
+    drop(other);
+    Ok(())
+}

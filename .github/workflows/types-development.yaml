@@ -48,6 +48,21 @@ jobs:
               git ls-files -z '*.rs' ':!.github/type-study/**' | "$RUNNER_TEMP/meter/target/debug/rig-meter" "${flags[@]}" > "$RUNNER_TEMP/results/$label-$scope.tsv"
             done
           done
+      - name: Measure the same external implementations after formatting
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/clients/tests"
+          cd "$RUNNER_TEMP/clients"
+          samples="$GITHUB_WORKSPACE/.github/type-study"
+          for revision in base head; do
+            for task in hooks locks vector; do cp "$samples/$task-$revision.rs.in" "tests/$task-$revision.rs"; done
+          done
+          cp "$samples/portable-base.rs.in" tests/portable-base.rs
+          cp "$samples/portable/src/lib.rs" tests/portable-head.rs
+          cd "$GITHUB_WORKSPACE"
+          rustfmt --edition 2024 "$RUNNER_TEMP"/clients/tests/*.rs
+          cd "$RUNNER_TEMP/clients"
+          printf '%s\0' tests/*.rs | "$RUNNER_TEMP/meter/target/debug/rig-meter" --consumers > "$RUNNER_TEMP/results/external.tsv"
       - name: Workspace formatter suggestions
         if: ${{ !cancelled() }}
         shell: bash
@@ -61,29 +76,6 @@ jobs:
           path: ${{ runner.temp }}/results/
           retention-days: 2
           if-no-files-found: error
-      - name: Direct and erased response allocation controls
-        shell: bash
-        run: |
-          for label in base head; do
-            dir="$RUNNER_TEMP/base"
-            if [[ $label == head ]]; then dir="$GITHUB_WORKSPACE"; fi
-            cd "$dir"
-            cp "$GITHUB_WORKSPACE/.github/type-study/probe.rs.in" crates/rig-http/tests/grand.rs
-            cargo check --locked -p rig-http --features test-utils
-          done
-          failed=0
-          for label in base head head base; do
-            echo "::group::candidate $label"
-            dir="$RUNNER_TEMP/base"
-            if [[ $label == head ]]; then dir="$GITHUB_WORKSPACE"; fi
-            cd "$dir"
-            cargo clean -p rig-http
-            /usr/bin/time -f "$label check elapsed=%e peakKiB=%M" cargo check --locked -p rig-http --features test-utils || failed=1
-            cargo test --locked -p rig-http --features test-utils --test grand -- --nocapture --test-threads=1 || failed=1
-            cargo test --locked -p rig-http --features test-utils --lib --test integration || failed=1
-            echo '::endgroup::'
-          done
-          exit "$failed"
   consumers:
     if: >-
       github.event.pull_request.draft &&
@@ -104,83 +96,29 @@ jobs:
           persist-credentials: false
       - name: Prepare baseline
         run: git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
-      - name: Test external portable adapters
+      - name: Run independent public consumers on both revisions
         shell: bash
         run: |
-          cp -R "$GITHUB_WORKSPACE/.github/type-study/portable" portable
-          cp Cargo.lock portable/
-          cargo test --manifest-path portable/Cargo.toml
-          for feature in local-only escape-key escape-record; do
-            log="$RUNNER_TEMP/$feature.log"
-            if cargo check --manifest-path portable/Cargo.toml --locked --tests --features "$feature" >"$log" 2>&1; then exit 1; fi
-            if [[ $feature == local-only ]]; then grep -E 'cannot be (sent|shared)|E0277' "$log"; else grep -E 'E0515|E0597' "$log"; fi
-          done
-          cargo check --manifest-path portable/Cargo.toml --locked --tests --target wasm32-unknown-unknown
-      - name: Test interrupted stream and late evidence consumers
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          cp "$GITHUB_WORKSPACE/.github/type-study/observe.rs.in" crates/rig-core/tests/observe.rs
-          cargo test --locked -p rig-core --features kit,test-utils --test observe -- --nocapture
-      - name: Check external decoder must feed its own reassembler
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          testfile=crates/rig-core/tests/wrong_document.rs
-          cp crates/rig-core/tests/integration/out_of_tree_decoder.rs "$testfile"
-          cargo check --locked -p rig-core --features kit,test-utils --test wrong_document
-          sed -i 's/impl Reassemble<Frame> for VendorDocument/impl Reassemble<Option<Frame>> for VendorDocument/;s/fn absorb(\&mut self, frame: \&Frame) {/fn absorb(\&mut self, item: \&Option<Frame>) { let Some(frame) = item else {return};/' "$testfile"
-          if cargo check --locked -p rig-core --features kit,test-utils --test wrong_document > "$RUNNER_TEMP/wrong.log" 2>&1; then exit 1; fi
-          grep -E 'Reassemble<Frame>|E0271' "$RUNNER_TEMP/wrong.log"
-      - name: Compare relay ownership and agent API consumers
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
+          src="$GITHUB_WORKSPACE/.github/type-study"
           failed=0
-          for dir in "$RUNNER_TEMP/base" "$GITHUB_WORKSPACE"; do
-            cd "$dir"
-            echo "::group::$(git rev-parse HEAD)"
-            for probe in relay_cost relay_probe; do
-              cp "$GITHUB_WORKSPACE/.github/type-study/$probe.rs.in" "crates/rig-core/tests/$probe.rs"
-              cargo test --locked -p rig-core --features kit,test-utils --test "$probe" -- --nocapture || failed=1
+          for label in base head; do
+            if [[ $label == head ]]; then cd "$GITHUB_WORKSPACE"; else cd "$RUNNER_TEMP/base"; fi
+            echo "::group::$label $(git rev-parse HEAD)"
+            cp "$src/hooks-$label.rs.in" crates/rig-http/tests/hooks.rs
+            cargo test --locked -p rig-http --test hooks --features test-utils || failed=1
+            cp "$src/locks-$label.rs.in" crates/rig-core/tests/locks.rs
+            for probe in voice duplex; do cp "$src/$probe.rs.in" "crates/rig-core/tests/$probe.rs"; done
+            for probe in locks duplex voice; do
+              cargo test --locked -p rig-core --test "$probe" --features kit,test-utils || failed=1
             done
-            revision=head
-            if [[ $dir == "$RUNNER_TEMP/base" ]]; then revision=base; fi
-            suite=crates/rig-core/tests/relay_probe.rs
-            for condition in 'assert_eq!(actual, expected, "missing provider origin");' 'assert_eq!(draft.usage, latest, "missing usage");'; do
-              sed "/^    eprintln!/i\    $condition" "$GITHUB_WORKSPACE/.github/type-study/relay_probe.rs.in" > "$suite"
-              if cargo test --locked -p rig-core --features kit,test-utils --test relay_probe > "$RUNNER_TEMP/regression.log" 2>&1; then
-                [[ $revision == head ]] || failed=1
-              else
-                grep -E 'missing provider origin|missing usage' "$RUNNER_TEMP/regression.log" || failed=1
-                [[ $revision == base ]] || { tail -35 "$RUNNER_TEMP/regression.log"; failed=1; }
-              fi
-            done
-            suite=crates/rig-core/tests/vector_consumer.rs
-            cp "$GITHUB_WORKSPACE/.github/type-study/vector-$revision.rs.in" "$suite"
-            if cargo test --locked -p rig-core --features kit,test-utils --test vector_consumer; then
-              for marker in NO_QUERY NO_SAMPLES; do
-                sed "s@// $marker: @@" "$suite" > crates/rig-core/tests/incomplete.rs
-                if cargo check --locked -p rig-core --features kit,test-utils --test incomplete >"$RUNNER_TEMP/partial.log" 2>&1; then failed=1; fi
-                grep -E 'E0599|E0308' "$RUNNER_TEMP/partial.log" || failed=1
-              done
-            else
-              failed=1
-            fi
-            suite=crates/rig-agent/tests/application.rs
-            cp "$GITHUB_WORKSPACE/.github/type-study/application.rs.in" "$suite"
-            if cargo test --locked -p rig-agent --features derive,test-utils --test application; then
-              sed 's/\.set(REGION, "eu")/.set(REGION, true)/' "$suite" > crates/rig-agent/tests/bad_region.rs
-              cp "$suite" crates/rig-agent/tests/forged.rs
-              echo 'const FORGED: OptionKey<Schema<OpenAiShared>, bool> = OptionKey::new(OpenAiShared(()), &["forged"]);' >> crates/rig-agent/tests/forged.rs
-              for probe in bad_region forged; do
-                log="$RUNNER_TEMP/$probe.log"
-                if cargo test --locked -p rig-agent --features derive,test-utils --test "$probe" --no-run >"$log" 2>&1; then failed=1; fi
-                if [[ $probe == bad_region ]]; then grep -E 'IntoOpt|E0277' "$log" || failed=1; else grep -E 'private fields|E0423' "$log" || failed=1; fi
-              done
-            else
-              failed=1
-            fi
+            sed '/B8_MODE/s/link::Ordered/link::Datagrams/' crates/rig-core/tests/duplex.rs > crates/rig-core/tests/wrong_mode.rs
+            if cargo test --locked -p rig-core --features kit,test-utils --test wrong_mode --no-run >"$RUNNER_TEMP/mode.log" 2>&1; then failed=1; fi
+            grep -E 'E0308|E0271' "$RUNNER_TEMP/mode.log" || { tail -30 "$RUNNER_TEMP/mode.log"; failed=1; }
+            cp "$src/veto.rs.in" crates/rig-agent/tests/veto.rs
+            cargo test --locked -p rig-agent --features derive,test-utils --test veto || failed=1
+            mkdir -p test-support/rig-harness-test-support/tests
+            cp "$src/plugin.rs.in" test-support/rig-harness-test-support/tests/plugin.rs
+            cargo test --locked -p rig-harness-test-support --no-default-features --test plugin || failed=1
             echo '::endgroup::'
           done
           exit "$failed"

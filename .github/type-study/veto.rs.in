@@ -1,0 +1,209 @@
+//! A6: stop at the first argument fragment, before the source releases the rest.
+use std::{
+    convert::Infallible,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    },
+    time::Duration,
+};
+
+use futures::StreamExt;
+use rig_agent::{
+    AgentBuilder, AgentHook, HookAction, HookContext,
+    agent::{MultiTurnStreamItem, ToolCallDelta},
+    completion::{CompletionRequest, PromptError},
+    tool::{Tool, ToolContext},
+};
+use rig_core::{
+    driver::{Exchange, Model, Opened, Opening, Transport},
+    message::{AssistantContent, CallId, Message, ToolResultContent, UserContent},
+    test_utils::{MockFrame, MockScript, MockStreamEvent},
+};
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+
+const ID: &str = "call_sum";
+const FIRST: &str = r#"{"x":17,"#;
+const LAST: &str = r#""y":25}"#;
+const VETO: &str = "user cancelled preview";
+
+#[derive(Default)]
+struct Trace {
+    release: Notify,
+    released: AtomicBool,
+    requests: AtomicUsize,
+    previews: AtomicUsize,
+    effects: AtomicUsize,
+}
+
+#[derive(Clone)]
+struct Script(Arc<Trace>);
+
+impl Transport<MockScript> for Script {
+    fn send(&self, request: CompletionRequest, _: Exchange) -> Opening<MockFrame> {
+        let trace = self.0.clone();
+        let turn = trace.requests.fetch_add(1, SeqCst);
+        if turn != 0 {
+            assert_eq!(turn, 1);
+            assert_eq!(trace.effects.load(SeqCst), 1);
+            check_pair(&request);
+        }
+        Opening::ready(Opened::new(async_stream::stream! {
+            if turn == 0 {
+                yield Ok(MockFrame::Event(MockStreamEvent::tool_call_name_delta(ID, "add")));
+                yield Ok(MockFrame::Event(MockStreamEvent::tool_call_arguments_delta(ID, FIRST)));
+                trace.release.notified().await;
+                trace.released.store(true, SeqCst);
+                yield Ok(MockFrame::Event(MockStreamEvent::tool_call_arguments_delta(ID, LAST)));
+                yield Ok(MockFrame::Event(MockStreamEvent::tool_call_end(ID)));
+            } else {
+                yield Ok(MockFrame::Event(MockStreamEvent::text("The sum is 42.")));
+            }
+            yield Ok(MockFrame::Event(MockStreamEvent::final_response_with_total_tokens(8)));
+        }))
+    }
+}
+
+fn check_pair(request: &CompletionRequest) {
+    let mut calls = 0;
+    let mut results = 0;
+    for message in &request.chat_history {
+        match &**message {
+            Message::Assistant(assistant) => {
+                for item in &assistant.content {
+                    if let AssistantContent::ToolCall(call) = item {
+                        assert_eq!(call.id, CallId::from_wire(ID));
+                        assert_eq!(call.function.name, "add");
+                        assert_eq!(call.function.arguments_value(), json!({"x":17,"y":25}));
+                        calls += 1;
+                    }
+                }
+            }
+            Message::User { content } => {
+                for item in content {
+                    if let UserContent::ToolResult(result) = item {
+                        assert_eq!(calls, 1);
+                        assert_eq!(result.call, CallId::from_wire(ID));
+                        assert_eq!(result.name, "add");
+                        assert_eq!(result.content.len(), 1);
+                        assert!(result.content.iter().any(|part| matches!(part,
+                            ToolResultContent::Text(text) if text.text == "42"
+                        )));
+                        results += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!((calls, results), (1, 1));
+}
+
+struct Add(Arc<Trace>);
+
+impl Tool for Add {
+    const NAME: &'static str = "add";
+    type Args = Value;
+    type Output = i64;
+    type Error = Infallible;
+
+    fn description(&self) -> String {
+        "Add two integers".into()
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type":"object", "required":["x","y"], "properties":{
+            "x":{"type":"integer"}, "y":{"type":"integer"}
+        }})
+    }
+
+    async fn call(&self, _: &mut ToolContext, args: Value) -> Result<i64, Infallible> {
+        self.0.effects.fetch_add(1, SeqCst);
+        assert!(self.0.released.load(SeqCst));
+        assert_eq!(args, json!({"x":17,"y":25}));
+        let number = |key: &str| args.get(key).and_then(Value::as_i64).unwrap_or_default();
+        Ok(number("x") + number("y"))
+    }
+}
+
+#[derive(Clone)]
+struct Preview {
+    trace: Arc<Trace>,
+    veto: bool,
+}
+
+impl AgentHook for Preview {
+    async fn on_tool_call_delta(&self, _: &HookContext, event: ToolCallDelta<'_>) -> HookAction {
+        assert_eq!(event.tool_name, "add");
+        assert_eq!(self.trace.effects.load(SeqCst), 0);
+        let index = self.trace.previews.fetch_add(1, SeqCst);
+        if index == 0 {
+            assert!(!self.trace.released.load(SeqCst));
+            assert_eq!(event.delta, FIRST);
+            assert_eq!(event.aggregated, FIRST);
+            assert!(serde_json::from_str::<Value>(event.aggregated).is_err());
+            println!("Preparing {}: {}", event.tool_name, event.aggregated);
+            if self.veto {
+                return HookAction::stop(VETO);
+            }
+            self.trace.release.notify_one();
+        } else {
+            assert_eq!(index, 1);
+            assert_eq!(event.delta, LAST);
+            assert_eq!(event.aggregated, format!("{FIRST}{LAST}"));
+        }
+        HookAction::Continue
+    }
+}
+
+async fn exercise(veto: bool) {
+    let trace = Arc::new(Trace::default());
+    let model = Model::new(MockScript::default(), Script(trace.clone()));
+    let agent = AgentBuilder::new(model).tool(Add(trace.clone())).build();
+    let mut stream = agent
+        .prompt("Add 17 and 25")
+        .add_hook(Preview { trace: trace.clone(), veto })
+        .max_turns(2)
+        .stream();
+    let (mut starts, mut results, mut answers, mut cancellations) = (0, 0, 0, 0);
+    let mut items = 0;
+    while let Some(item) = stream.next().await {
+        items += 1;
+        assert!(items <= 128);
+        match item {
+            Ok(MultiTurnStreamItem::ToolExecutionStarted { .. }) => starts += 1,
+            Ok(MultiTurnStreamItem::ToolResult { tool_result }) => {
+                assert_eq!(tool_result.call, CallId::from_wire(ID));
+                results += 1;
+            }
+            Ok(MultiTurnStreamItem::FinalResponse(response)) => {
+                assert_eq!(response.output(), "The sum is 42.");
+                answers += 1;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                assert!(matches!(&error, PromptError::Cancelled { reason, .. } if reason == VETO),
+                    "unexpected error: {error}");
+                cancellations += 1;
+            }
+        }
+    }
+    let completed = usize::from(!veto);
+    assert_eq!(trace.released.load(SeqCst), !veto);
+    assert_eq!(trace.previews.load(SeqCst), 1 + completed);
+    assert_eq!(trace.requests.load(SeqCst), 1 + completed);
+    assert_eq!(trace.effects.load(SeqCst), completed);
+    assert_eq!((starts, results, answers), (completed, completed, completed));
+    assert_eq!(cancellations, usize::from(veto));
+}
+
+#[tokio::test]
+async fn veto_during_entry() {
+    assert!(tokio::time::timeout(Duration::from_secs(5), exercise(true)).await.is_ok());
+}
+
+#[tokio::test]
+async fn allow_same_call() {
+    assert!(tokio::time::timeout(Duration::from_secs(5), exercise(false)).await.is_ok());
+}

@@ -1,0 +1,108 @@
+use std::ops::ControlFlow;
+use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use futures::{FutureExt, SinkExt};
+use rig_core::driver::{Exchange, Opened, Opening, Transport};
+use rig_core::error::ProviderError;
+use rig_core::kit::Manual;
+use rig_core::link::{Protocol, Recv, Sole};
+use rig_core::session::{Input, LinkSession, Machine, Tx};
+
+struct Feed;
+
+enum Dial {
+    Refuse,
+    Interrupt,
+}
+
+impl Protocol for Feed {
+    type Dial = Dial;
+    type Up = ();
+    type Down = u8;
+    type Lane = Sole;
+    type Mode = rig_core::link::Ordered; // B8_MODE
+}
+
+#[derive(Clone, Default)]
+struct Edge(Arc<AtomicUsize>);
+
+impl Transport<Feed> for Edge {
+    fn send(&self, dial: Dial, _: Exchange) -> Opening<u8, (), Sole, <Feed as Protocol>::Mode> {
+        let sends = Arc::clone(&self.0);
+        Opening::new(async move {
+            sends.fetch_add(1, Ordering::SeqCst);
+            if matches!(dial, Dial::Refuse) {
+                return Err(ProviderError::Provider("refused".into()));
+            }
+            let up = futures::sink::drain().sink_map_err(|never| match never {});
+            let down = futures::stream::iter([
+                Ok(Recv::Frame(Sole, 42)),
+                Err(ProviderError::Truncated),
+            ]);
+            Ok(Opened::duplex(up, down))
+        })
+    }
+}
+
+struct Reader;
+
+impl Machine for Reader {
+    type Link = Feed;
+    type Command = ();
+    type Event = u8;
+
+    fn step(
+        &mut self,
+        _: Duration,
+        input: Input<(), Feed>,
+        out: &mut Tx<Feed, u8>,
+    ) -> Result<ControlFlow<()>, ProviderError> {
+        match input {
+            Input::Frame(Sole, value) => out.emit(value)?,
+            Input::Failed(error) => return Err(error),
+            _ => {}
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+}
+
+#[test]
+fn unopened_dials_are_inert_and_refusal_fails_the_opening() {
+    let edge = Edge::default();
+    drop(edge.send(Dial::Interrupt, Exchange::duplex()));
+    assert_eq!(edge.0.load(Ordering::SeqCst), 0);
+    let opening = edge.send(Dial::Refuse, Exchange::duplex());
+    assert_eq!(edge.0.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        opening.now_or_never(),
+        Some(Err(ProviderError::Provider(reason))) if reason == "refused"
+    ));
+    assert_eq!(edge.0.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn an_open_link_delivers_its_frame_before_the_terminal_error() {
+    let edge = Edge::default();
+    let mut session = LinkSession::open(Reader, &edge, Dial::Interrupt);
+    assert_eq!(edge.0.load(Ordering::SeqCst), 0);
+    let clock = Manual::capped(1000);
+    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+    let mut frames = Vec::new();
+    let mut failed = false;
+    for _ in 0..8 {
+        match session.poll_turn(&mut cx, &clock) {
+            Poll::Ready(Ok(ControlFlow::Continue(()))) => frames.extend(session.event()),
+            Poll::Ready(Err(ProviderError::Truncated)) => {
+                failed = true;
+                break;
+            }
+            _ => break,
+        }
+    }
+    assert!(failed);
+    assert_eq!(frames, [42]);
+    assert_eq!(session.event(), None);
+    assert_eq!(edge.0.load(Ordering::SeqCst), 1);
+}
