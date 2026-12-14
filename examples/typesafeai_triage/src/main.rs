@@ -32,9 +32,7 @@ struct Assessment<R = ChoiceAnswer<Route>, U = ScoreAnswer<Urgency>, D = Predica
     duplicate_charge: D,
 }
 
-type AssessmentQuery = Assessment<Choice<Route>, Score<Urgency>, Predicate>;
-
-impl AssessmentQuery {
+impl Assessment<Choice<Route>, Score<Urgency>, Predicate> {
     fn new() -> Result<Self, ProviderError> {
         Ok(Self {
             route: Choice::<Route>::new(
@@ -118,7 +116,7 @@ async fn main() -> Result<()> {
     };
 
     // Questions share state, but none consumes another question's answer.
-    let result = client.evaluate(&ticket, AssessmentQuery::new()?).await?;
+    let result = client.evaluate(&ticket, Assessment::new()?).await?;
     let Assessment {
         route,
         urgency,

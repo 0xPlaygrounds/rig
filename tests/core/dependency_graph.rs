@@ -13,9 +13,7 @@ use super::verification_checks;
 /// `(package, `cargo tree` feature arguments, forbidden dependency names,
 /// required dependency names)`. Names may include `tokio-tungstenite/feature`.
 /// The lists are space-separated. Empty features select the package's defaults.
-type Graph = (&'static str, &'static str, &'static str, &'static str);
-
-const GRAPHS: &[Graph] = &[
+const GRAPHS: &[(&str, &str, &str, &str)] = &[
     (
         "rig-http",
         "",
