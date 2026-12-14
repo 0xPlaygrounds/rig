@@ -30,31 +30,25 @@ use crate::wire::{Decoder, Flow, Out, WireCitation, WireEvent, WireFrame};
 /// any other type passes through as unknown. `keepalive` is ChatGPT's idle
 /// heartbeat, read and skipped.
 fn is_known_responses_event_type(kind: &str) -> bool {
-    matches!(kind, "error" | "keepalive")
-        || is_lifecycle_event(kind)
-        || matches!(
-            kind.strip_prefix("response."),
-            Some(
-                "output_item.added"
-                    | "output_item.done"
-                    | "content_part.added"
-                    | "content_part.done"
-                    | "output_text.delta"
-                    | "output_text.done"
-                    | "refusal.delta"
-                    | "refusal.done"
-                    | "function_call_arguments.delta"
-                    | "function_call_arguments.done"
-                    | "custom_tool_call_input.delta"
-                    | "custom_tool_call_input.done"
-                    | "reasoning_summary_part.added"
-                    | "reasoning_summary_part.done"
-                    | "reasoning_summary_text.delta"
-                    | "reasoning_summary_text.done"
-                    | "reasoning_text.delta"
-                    | "reasoning_text.done"
-            )
-        )
+    if matches!(kind, "error" | "keepalive") || is_lifecycle_event(kind) {
+        return true;
+    }
+    let Some(event) = kind.strip_prefix("response.") else {
+        return false;
+    };
+    match event.split_once('.') {
+        Some(("output_item" | "content_part" | "reasoning_summary_part", "added" | "done")) => true,
+        Some((field, "delta" | "done")) => matches!(
+            field,
+            "output_text"
+                | "refusal"
+                | "function_call_arguments"
+                | "custom_tool_call_input"
+                | "reasoning_summary_text"
+                | "reasoning_text"
+        ),
+        _ => false,
+    }
 }
 
 /// Whether `kind` is a response lifecycle event, which carries the response
@@ -153,32 +147,27 @@ pub fn classify_responses_payload(data: &str) -> WireEvent<ResponsesEvent> {
     if data.trim() == "[DONE]" {
         return WireEvent::Known(ResponsesEvent::Sentinel);
     }
-    classify_response_frame(data).map(|frame| response_event(frame, || data.to_owned()))
+    classify_response_frame(data, false).map(|frame| response_event(frame, || data.to_owned()))
 }
 
 /// Classify the JSON frame before projecting errors to their verbatim payload.
-pub(in crate::providers::openai) fn classify_response_frame(data: &str) -> WireEvent<Value> {
+/// Socket frames always carry a tag and also recognize `response.done`.
+pub(in crate::providers::openai) fn classify_response_frame(
+    data: &str,
+    socket: bool,
+) -> WireEvent<Value> {
     wire::classify_tagged_or_markers_value(
         data,
         "type",
-        is_known_responses_event_type,
-        WHOLE_BODY_MARKERS,
+        |kind| (socket && kind == "response.done") || is_known_responses_event_type(kind),
+        if socket { &[] } else { WHOLE_BODY_MARKERS },
         true,
         8,
     )
 }
 
-/// Socket frames always carry a tag and also recognize `response.done`.
 pub(super) fn classify_socket_payload(data: &str) -> WireEvent<ResponsesEvent> {
-    wire::classify_tagged_or_markers_value(
-        data,
-        "type",
-        |kind| kind == "response.done" || is_known_responses_event_type(kind),
-        &[],
-        true,
-        8,
-    )
-    .map(|frame| response_event(frame, || data.to_owned()))
+    classify_response_frame(data, true).map(|frame| response_event(frame, || data.to_owned()))
 }
 
 fn response_event(frame: Value, raw: impl FnOnce() -> String) -> ResponsesEvent {
@@ -576,21 +565,18 @@ impl ResponsesDecoder {
             "message" => Kind::Message,
             _ => Kind::Reasoning,
         };
-        let known = self.addressed(frame, kind)?.and_then(|at| {
-            let slot = self.slots.get(at)?;
-            Some((at, slot.open, slot.kind == kind))
-        });
+        let known = self
+            .addressed(frame, kind)?
+            .filter(|at| self.slots.get(*at).is_some_and(|slot| slot.kind == kind));
         let slot = match known {
-            Some((slot, true, true)) => slot,
-            // A delta for an item that already closed is left to the item,
-            // which states its text.
-            Some((_, false, true)) => return Ok(()),
-            _ => self.added(
+            Some(at) => at,
+            None => self.added(
                 output_index(frame)?,
                 &json!({"type": if kind == Kind::Message { "message" } else { "reasoning" }}),
                 out,
             )?,
         };
+        // A closed item already stated its text.
         let Some(draft) = self.slots.get_mut(slot).filter(|slot| slot.open) else {
             return Ok(());
         };
@@ -708,20 +694,15 @@ impl ResponsesDecoder {
                 if kind == "response.output_item.added" {
                     return self.added(index, item, out).map(|_| ());
                 }
-                let known = self.addressed(&frame, Kind::of(item))?;
-                // At a named output index the item is the one there, as pi
-                // reads it, whatever id it states.
-                let restates = |slot: &Slot| {
-                    slot.kind == Kind::of(item)
-                        && (index.is_some()
-                            || item_id(item)
-                                .zip(slot.id.as_deref())
-                                .is_none_or(|(id, known)| id == known))
-                };
-                let known = known.and_then(|at| {
+                let kind = Kind::of(item);
+                let id = item_id(item);
+                // A named index takes precedence over a conflicting item id.
+                let known = self.addressed(&frame, kind)?.and_then(|at| {
                     let slot = self.slots.get(at)?;
-                    let same = item_id(item).is_some() && slot.id.as_deref() == item_id(item);
-                    Some((at, slot.open && restates(slot), same))
+                    let same = id.zip(slot.id.as_deref()).map(|(id, known)| id == known);
+                    let restates =
+                        slot.open && slot.kind == kind && (index.is_some() || same != Some(false));
+                    Some((at, restates, same == Some(true)))
                 });
                 let slot = match known {
                     Some((slot, true, _)) => slot,

@@ -8,15 +8,15 @@ use serde::Deserialize;
 
 use crate::driver::{Exchange, Model, Opening, Transport};
 use crate::error::ProviderError;
-use crate::providers::gemini::cached_content::CachedContents;
+use crate::providers::gemini::cached_content::{CachedContentUsage, CachedContents};
 use crate::providers::gemini::caching::{
-    CacheBook, Create, DELETE_TIMEOUT, Lease, Parsed, Plan, cache_body, digests, is_user_text,
-    parse, short_digest, stripped,
+    CacheBook, DELETE_TIMEOUT, Lease, Parsed, Plan, cache_body, digests, is_user_text, parse,
+    short_digest, stripped,
 };
 use crate::providers::gemini::completion::{GenerateContent, ThoughtReplay};
-use crate::providers::internal::wire::classify_untyped_line;
+use crate::providers::internal::wire::decode_known;
 use crate::wasm_compat::timeout;
-use crate::wire::{Body, Encoded, Framing, Mode, WireEvent, WireFrame};
+use crate::wire::{Body, Encoded, Framing, Mode, WireFrame};
 
 impl CacheBook {
     /// Keep each lease only if Google still has a cache under its name whose
@@ -106,11 +106,11 @@ impl<T> Model<GenerateContent, T> {
     }
 }
 
-fn model_of(path: &str) -> Option<String> {
+fn model_of(path: &str) -> Option<&str> {
     let rest = path.split("/models/").nth(1)?;
     let (model, verb) = rest.split_once(':')?;
     let verb = verb.split('?').next()?;
-    matches!(verb, "generateContent" | "streamGenerateContent").then(|| model.to_owned())
+    matches!(verb, "generateContent" | "streamGenerateContent").then_some(model)
 }
 
 /// Whether the provider said the cache `error` is about is gone.
@@ -130,13 +130,13 @@ where
         &self,
         method: http::Method,
         path: &str,
-        body: Option<Vec<u8>>,
+        body: Vec<u8>,
     ) -> Result<String, ProviderError> {
         let request = self
             .config
             .request(method, path)
             .header("Content-Type", "application/json")
-            .body(Body::Bytes(body.unwrap_or_default()))
+            .body(Body::Bytes(body))
             .map_err(ProviderError::request)?;
         let exchange = Exchange::new(Mode::Unary);
         let request = Encoded::new(request, Framing::Whole);
@@ -150,7 +150,7 @@ where
 
     async fn delete(&self, lease: &Lease) {
         let path = format!("/v1beta/{}", lease.name);
-        let request = self.resource(http::Method::DELETE, &path, None);
+        let request = self.resource(http::Method::DELETE, &path, Vec::new());
         let Ok(reply) = timeout(DELETE_TIMEOUT, request).await else {
             tracing::warn!(target: "gemini.cache", name = %lease.name, "cache delete timed out");
             return;
@@ -172,7 +172,7 @@ where
             .resource(
                 http::Method::PATCH,
                 &format!("/v1beta/{}?updateMask=ttl", lease.name),
-                Some(body),
+                body,
             )
             .await;
         if let Err(error) = reply {
@@ -188,17 +188,12 @@ where
         owned
     }
 
-    /// Create the cache `create` describes, unless a live one already exists
+    /// Create the cache `plan` describes, unless a live one already exists
     /// for its digest or the book closed since `plan`. Returns the lease to
     /// read. One that lands after a close stays in the book for a close to
     /// delete, and is not read.
-    async fn create(
-        &self,
-        model: &str,
-        parsed: &Parsed<'_>,
-        create: &Create,
-        plan: &Plan,
-    ) -> Option<Lease> {
+    async fn create(&self, model: &str, parsed: &Parsed<'_>, plan: &Plan) -> Option<Lease> {
+        let create = plan.create.as_ref()?;
         let _single = self.book.create.lock().await;
         if self.book.book().closes != plan.closes {
             return None;
@@ -218,7 +213,7 @@ where
         );
         let body = cache_body(model, parsed, create.covers, &display_name, create.ttl_secs)?;
         let reply = self
-            .resource(http::Method::POST, "/v1beta/cachedContents", Some(body))
+            .resource(http::Method::POST, "/v1beta/cachedContents", body)
             .await;
         let reply = match reply {
             Ok(reply) => reply,
@@ -233,7 +228,7 @@ where
                 }
                 let message = error
                     .provider_response_body()
-                    .and_then(|body| known(classify_untyped_line::<Envelope>(body.as_bytes())))
+                    .and_then(|body| decode_known::<Envelope>(body.as_bytes()).ok())
                     .map_or_else(|| error.to_string(), |envelope| envelope.error.message);
                 let status = error.provider_response_status().map(|s| s.as_u16());
                 self.book
@@ -246,15 +241,9 @@ where
         struct Resource {
             name: String,
             #[serde(default)]
-            usage_metadata: Option<Usage>,
+            usage_metadata: Option<CachedContentUsage>,
         }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Usage {
-            #[serde(default)]
-            total_token_count: u64,
-        }
-        let resource = known(classify_untyped_line::<Resource>(reply.as_bytes()))?;
+        let resource: Resource = decode_known(reply.as_bytes()).ok()?;
         let tokens = resource
             .usage_metadata
             .map_or(0, |usage| usage.total_token_count);
@@ -266,14 +255,6 @@ where
             return None;
         }
         Some(lease)
-    }
-}
-
-/// The decoded value of a classified payload, when it decoded.
-fn known<T>(event: WireEvent<T>) -> Option<T> {
-    match event {
-        WireEvent::Known(value) => Some(value),
-        _ => None,
     }
 }
 
@@ -298,7 +279,7 @@ fn final_cached(frame: &WireFrame) -> Option<u64> {
         #[serde(default)]
         candidates: Vec<Candidate>,
     }
-    let reply = known(classify_untyped_line::<Reply>(frame.as_str().as_bytes()))?;
+    let reply: Reply = decode_known(frame.as_str().as_bytes()).ok()?;
     let finished = reply
         .candidates
         .iter()
@@ -320,12 +301,9 @@ where
                 Body::Bytes(bytes) => parse(bytes),
                 Body::Multipart(_) => None,
             };
-            let Some(parsed) = parsed else {
+            let Some(parsed) = parsed.filter(|p| !p.has_cached_content) else {
                 return this.inner.send(payload, exchange).await;
             };
-            if parsed.has_cached_content {
-                return this.inner.send(payload, exchange).await;
-            }
 
             let roll_allowed = match this.thought_replay {
                 ThoughtReplay::All => true,
@@ -333,38 +311,33 @@ where
                     parsed.contents.last().copied().is_some_and(is_user_text)
                 }
             };
-            let plan = this
+            let mut plan = this
                 .book
-                .plan(&model, &digests(&model, &parsed), roll_allowed);
+                .plan(model, &digests(model, &parsed), roll_allowed);
             for idle in &plan.retire {
                 this.delete(idle).await;
             }
-            let mut read = plan.read.clone();
-            let mut line = plan.line.clone();
-            if let Some(create) = &plan.create
-                && let Some(lease) = this.create(&model, &parsed, create, &plan).await
-            {
-                if let Some(replaced) = &create.replaces
+            if let Some(lease) = this.create(model, &parsed, &plan).await {
+                if let Some(replaced) = &plan.read
+                    && replaced.covers > 0
                     && replaced.name != lease.name
                 {
                     this.delete(replaced).await;
                 }
                 if lease.covers > 0 {
-                    line = lease.digest.clone();
+                    plan.line.clone_from(&lease.digest);
                 }
-                read = Some(lease);
-            }
-            if let Some((lease, ttl_secs)) = &plan.extend
-                && read.as_ref().is_some_and(|read| read.name == lease.name)
-                && !this.extend(lease, *ttl_secs).await
+                plan.read = Some(lease);
+            } else if let (Some(lease), Some(ttl)) = (&plan.read, plan.extend)
+                && !this.extend(lease, ttl).await
             {
-                read = None;
+                plan.read = None;
             }
 
             // A request that reads a cache keeps the encoded one to resend
             // inline; any other goes out as encoded.
             let mut first = None;
-            let (opened, read_name) = if let Some(lease) = read
+            let (opened, read_name) = if let Some(lease) = plan.read
                 && let Some(body) = stripped(&parsed, &lease)
             {
                 let (parts, original) = payload.request.into_parts();
@@ -403,8 +376,10 @@ where
                 (this.inner.send(payload, exchange).await?, None)
             };
 
-            let book = this.book.clone();
-            let coverable = plan.coverable;
+            let book = this.book;
+            let Plan {
+                line, coverable, ..
+            } = plan;
             Ok(opened.map_frames(move |frames| {
                 let frames = futures::stream::iter(first).chain(frames);
                 frames.inspect(move |frame| {

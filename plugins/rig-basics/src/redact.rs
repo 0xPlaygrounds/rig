@@ -314,28 +314,28 @@ impl Secrets {
         let Some(mut redacted) = twice(self, &given) else {
             return Redaction::Unchanged;
         };
-        if rig_core::json_utils::from_value::<T>(&redacted).is_err() {
-            let mut strings = Vec::new();
-            changed(&given, &redacted, String::new(), &mut strings);
-            for at in strings {
-                let Some(Value::String(new)) = redacted.pointer(&at) else {
-                    continue;
-                };
-                let mut alone = given.clone();
-                if let Some(string) = alone.pointer_mut(&at) {
-                    *string = Value::from(new.as_str());
-                }
-                // Serde's own words for a name no variant has, whole from
-                // their start: `de::Error::unknown_variant`.
-                let unknown = format!("unknown variant `{new}`, expected ");
-                let variant = rig_core::json_utils::from_value::<T>(&alone)
-                    .is_err_and(|error| error.to_string().starts_with(&unknown));
-                if variant
-                    && let (Some(string), Some(old)) =
-                        (redacted.pointer_mut(&at), given.pointer(&at))
-                {
-                    string.clone_from(old);
-                }
+        if let Ok(value) = rig_core::json_utils::from_value::<T>(&redacted) {
+            return Redaction::Redacted(value);
+        }
+        let mut strings = Vec::new();
+        changed(&given, &redacted, String::new(), &mut strings);
+        for at in strings {
+            let Some(Value::String(new)) = redacted.pointer(&at) else {
+                continue;
+            };
+            let mut alone = given.clone();
+            if let Some(string) = alone.pointer_mut(&at) {
+                *string = Value::from(new.as_str());
+            }
+            // Serde's own words for a name no variant has, whole from
+            // their start: `de::Error::unknown_variant`.
+            let unknown = format!("unknown variant `{new}`, expected ");
+            let variant = rig_core::json_utils::from_value::<T>(&alone)
+                .is_err_and(|error| error.to_string().starts_with(&unknown));
+            if variant
+                && let (Some(string), Some(old)) = (redacted.pointer_mut(&at), given.pointer(&at))
+            {
+                string.clone_from(old);
             }
         }
         match rig_core::json_utils::from_value(&redacted) {
@@ -363,15 +363,18 @@ impl Secrets {
     /// (tools, schemas, media, settings) is the program's text or data a
     /// key's shape could match by chance. `None` when none held a secret.
     fn request(&self, request: &CompletionRequest) -> Option<CompletionRequest> {
-        let asked = self.request_once(request)?;
+        let mut asked = request.clone();
+        if !self.request_once(&mut asked) {
+            return None;
+        }
         // Again, for a secret a later field taught to show bare in an
         // earlier one.
-        Some(self.request_once(&asked).unwrap_or(asked))
+        self.request_once(&mut asked);
+        Some(asked)
     }
 
     /// One pass of [`Self::request`].
-    fn request_once(&self, request: &CompletionRequest) -> Option<CompletionRequest> {
-        let mut asked = request.clone();
+    fn request_once(&self, asked: &mut CompletionRequest) -> bool {
         let mut changed = false;
         for entry in &mut asked.chat_history {
             let redacted = match &**entry {
@@ -412,13 +415,10 @@ impl Secrets {
                 .into_iter()
                 .chain(props)
             {
-                if let Some(redacted) = owned(self.text(text)) {
-                    *text = redacted;
-                    changed = true;
-                }
+                changed |= self.redact(text);
             }
         }
-        changed.then_some(asked)
+        changed
     }
 
     /// `text` with each placeholder this run knows replaced by its secret.
@@ -721,55 +721,42 @@ fn redact_facts(
         )]));
         rig_core::json_utils::from_value(&facts).unwrap_or_default()
     };
-    let Ok(Value::Object(given)) = serde_json::to_value(&published.0) else {
+    let Ok(Value::Object(mut slots)) = serde_json::to_value(&published.0) else {
         published.0 = withheld_facts();
         return;
     };
-    let pass = |given: &Map<String, Value>, dropped: &mut Vec<String>| {
-        let mut out = Map::with_capacity(given.len());
+    // Learn from every slot before applying replacements to the originals.
+    // A slot withheld on either pass stays out.
+    let original = slots.len();
+    for apply in [false, true] {
         let mut changed = false;
-        for (key, value) in given {
-            if dropped.contains(key) {
-                continue;
-            }
+        slots.retain(|key, value| {
             let redacted = match key == FilesChanged::KEY {
                 true => redacted_files(value, &secrets),
                 false => secrets.redacted(value),
             };
             match redacted {
-                Redaction::Unchanged => {
-                    out.insert(key.clone(), value.clone());
-                }
+                Redaction::Unchanged => true,
                 Redaction::Redacted(redacted) => {
-                    out.insert(key.clone(), redacted);
                     changed = true;
+                    if apply {
+                        *value = redacted;
+                    }
+                    true
                 }
-                Redaction::Unrepresentable => {
-                    dropped.push(key.clone());
-                    changed = true;
-                }
+                Redaction::Unrepresentable => false,
             }
+        });
+        if !apply && !changed && slots.len() == original {
+            return;
         }
-        (out, changed)
-    };
-    // Again from the original values, for a secret a later slot taught to
-    // show bare in an earlier one, keeping slots withheld on the first
-    // pass excluded.
-    let mut dropped = Vec::new();
-    let (mut slots, mut changed) = pass(&given, &mut dropped);
-    if changed {
-        let (again, second_changed) = pass(&given, &mut dropped);
-        slots = again;
-        changed |= second_changed;
     }
     // After both passes, so no secret the run knows rewrites the marker.
-    if !dropped.is_empty() {
+    if slots.len() != original {
         slots.insert(WITHHELD_FACT.to_owned(), Value::from(WITHHELD));
     }
-    if changed {
-        published.0 = rig_core::json_utils::from_value(&Value::Object(slots))
-            .unwrap_or_else(|_| withheld_facts());
-    }
+    published.0 = rig_core::json_utils::from_value(&Value::Object(slots))
+        .unwrap_or_else(|_| withheld_facts());
 }
 
 /// A [`FilesChanged`] fact redacted in its own JSON: each path, each hunk's

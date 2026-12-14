@@ -10,7 +10,7 @@ use std::task::{Poll, ready};
 
 use futures::StreamExt;
 
-use super::{Exchange, Opened, Opening, Transport};
+use super::{Exchange, Frames, Opened, Opening, Transport};
 use crate::error::ProviderError;
 use crate::http_client::framing::{Framer, Framing};
 use crate::http_client::{self, BodyEnd, HttpClientExt, RequestBody, ResponseBody};
@@ -35,19 +35,15 @@ where
             relaxed_content_type,
             scrub_error_body,
         } = payload;
-        let mode = exchange.mode;
         request.extensions_mut().extend(exchange.extensions);
-        // A whole reply has nothing to stream: it is read as a unary one is,
-        // so its document is a fact of the reply in both modes.
-        let streamed = framing.framer().filter(|_| mode == Mode::Streaming);
-        // How the reply is read, for a transport that records it.
-        let read = if streamed.is_some() {
-            Mode::Streaming
-        } else {
+        // Record the actual read mode. A whole reply has a document in both modes.
+        let mode = if framing == Framing::Whole {
             Mode::Unary
+        } else {
+            exchange.mode
         };
-        request.extensions_mut().insert(read);
-        if streamed.is_some() && matches!(request.body(), Body::Multipart(_)) {
+        request.extensions_mut().insert(mode);
+        if mode == Mode::Streaming && matches!(request.body(), Body::Multipart(_)) {
             return Opening::failed(ProviderError::request(
                 "a multipart request cannot open a streamed reply",
             ));
@@ -56,7 +52,7 @@ where
             .extensions()
             .get::<MaxResponseBytes>()
             .map(|limit| limit.0);
-        accept_header(&mut request, framing);
+        default_headers(&mut request, framing);
         let path = request.uri().path().to_owned();
         let request = request.map(|body| match body {
             Body::Bytes(bytes) => RequestBody::Bytes(bytes.into()),
@@ -73,7 +69,7 @@ where
         let http = self.clone();
         Opening::new(async move {
             let opened = match HttpClientExt::send(&http, request).await {
-                Ok(response) => exchange.reply(response, streamed, provisional).await,
+                Ok(response) => exchange.reply(response, mode, provisional).await,
                 Err(error) => Opened::failed(exchange.rejection(error)),
             };
             Ok(opened.with_route(path))
@@ -93,7 +89,7 @@ impl HttpExchange {
     async fn reply(
         self,
         response: http::Response<ResponseBody>,
-        streamed: Option<Framer>,
+        mode: Mode,
         provisional: Option<Arc<Mutex<Option<Box<ProviderError>>>>>,
     ) -> Opened<WireFrame> {
         let (parts, body) = response.into_parts();
@@ -135,7 +131,9 @@ impl HttpExchange {
             wrong_content_type(&headers, self.framing, self.relaxed_content_type)
         {
             Err(self.rejection(error))
-        } else if let Some(framer) = streamed {
+        } else if mode == Mode::Streaming
+            && let Some(framer) = self.framing.framer()
+        {
             Ok(framed(body, framer, self))
         } else {
             self.whole(body).await
@@ -188,15 +186,18 @@ impl HttpExchange {
             None => body.read_all().await,
         }
         .map_err(|error| self.rejection(error))?;
-        let body = bytes.as_ref();
-        let document = serde_json::from_slice(body).ok();
-        let mut frames = self.framing.split(body);
-        let mut opened = match frames.pop() {
-            // The one frame of a whole reply is held inline.
-            Some(frame) if frames.is_empty() => Opened::once(Ok(frame)),
-            last => Opened::new(futures::stream::iter(
-                frames.into_iter().chain(last).map(Ok),
-            )),
+        let document = serde_json::from_slice(&bytes).ok();
+        let mut opened = if self.framing == Framing::Whole {
+            // A slice may reference a much larger transport buffer. Keep only its bytes.
+            let frame = (!bytes.is_empty()).then(|| WireFrame::from_bytes(bytes.to_vec()));
+            Opened::of(Frames::Once(frame.map(Ok)))
+        } else {
+            let mut frames = self.framing.split(&bytes);
+            if frames.len() <= 1 {
+                Opened::of(Frames::Once(frames.pop().map(Ok)))
+            } else {
+                Opened::new(futures::stream::iter(frames.into_iter().map(Ok)))
+            }
         };
         opened.meta.document = document;
         Ok(opened)
@@ -259,30 +260,19 @@ fn framed(body: ResponseBody, mut framer: Framer, exchange: HttpExchange) -> Ope
 /// The provider's transport request id, when it names such a header and the
 /// reply carries a non-empty value.
 pub(crate) fn request_id_from(headers: &http::HeaderMap, header: Option<&str>) -> Option<String> {
-    header.and_then(|header| {
-        headers
-            .get(header)
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    })
+    let id = headers.get(header?)?.to_str().ok()?;
+    (!id.is_empty()).then(|| id.to_owned())
 }
 
-/// Defaults byte-body requests to `application/json`, including bodyless GETs.
-/// Preserves an explicitly supplied content type.
-fn content_type(request: &mut http::Request<Body>) {
+/// Default byte bodies (including empty GETs) to JSON and request SSE for
+/// event streams. Preserve both headers when supplied by the wire.
+fn default_headers(request: &mut http::Request<Body>, framing: Framing) {
     if matches!(request.body(), Body::Bytes(_)) {
         request
             .headers_mut()
             .entry(http::header::CONTENT_TYPE)
             .or_insert(http::HeaderValue::from_static("application/json"));
     }
-}
-
-/// Add `Accept: text/event-stream` to an SSE request, without overriding an
-/// `Accept` the wire set itself.
-fn accept_header(request: &mut http::Request<Body>, framing: Framing) {
-    content_type(request);
     if framing == Framing::Sse {
         request
             .headers_mut()

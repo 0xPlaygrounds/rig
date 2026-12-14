@@ -56,7 +56,7 @@ pub use verify::{Verify, VerifyDecoder};
 /// }
 /// ```
 pub struct Whole<Op: Operation> {
-    stamp: fn(&mut Op::Response, Reply),
+    stamp: fn(&mut Op::Response, &Reply),
 }
 
 impl<Op: Operation> Whole<Op> {
@@ -66,8 +66,8 @@ impl<Op: Operation> Whole<Op> {
     }
 
     /// A fold that writes what the driver learned about the reply onto the
-    /// response with `stamp`. The stamp owns the metadata and can move the raw document.
-    pub fn stamping(stamp: fn(&mut Op::Response, Reply)) -> Self {
+    /// response with `stamp`.
+    pub fn stamping(stamp: fn(&mut Op::Response, &Reply)) -> Self {
         Self { stamp }
     }
 }
@@ -89,7 +89,7 @@ where
 
     fn finish(self, end: Op::End, reply: Reply) -> Result<Op::Response, ProviderError> {
         let mut response = end.into();
-        (self.stamp)(&mut response, reply);
+        (self.stamp)(&mut response, &reply);
         Ok(response)
     }
 }

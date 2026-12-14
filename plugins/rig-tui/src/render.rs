@@ -1284,12 +1284,15 @@ fn draw_choice(
             (at, list, preview, beside, keys)
         });
     let width = boxed.map_or(area.width.saturating_mul(4) / 5, |(_, list, ..)| list.width);
-    let more = shown.more(choosing);
+    let rows = shown.rows(choosing);
+    let more = rows
+        .get(choosing.selected)
+        .filter(|_| choosing.more)
+        .and_then(|row| shown.item(row)?.1.more);
     let body = wrap_all(
         &plain_lines(more.unwrap_or(shown.body), Style::new()),
         usize::from(width.saturating_sub(2).max(1)),
     );
-    let rows = shown.rows(choosing);
     // Room for the body, the typed line and the rows, up to 3/4 of the
     // screen.
     let wanted = body.len() + usize::from(!body.is_empty()) + 1 + rows.len() + 2;
@@ -1479,20 +1482,24 @@ fn inbox_lines(
     }
     lines.push(LookLine::default());
     for (_, message) in inbox {
-        let when = match message.mode {
-            DeliveryMode::Steer => "steering",
-            DeliveryMode::Queue => "after this turn",
-            DeliveryMode::Inform => "noted",
-        };
-        let text = message.text();
-        let mut rows = text.lines();
-        let first = Line::from(vec![
-            Span::from(format!("  ⏵ {when}: ")).dim(),
-            Span::from(rows.next().unwrap_or_default().to_owned()).dim(),
-        ]);
-        let rest = rows.map(|row| Line::from(format!("    {row}")).dim());
-        lines.extend(on_band(std::iter::once(first).chain(rest), theme.user));
+        inbox_message(message, theme, lines);
     }
+}
+
+fn inbox_message(message: &Incoming, theme: &Theme, lines: &mut Vec<LookLine>) {
+    let when = match message.mode {
+        DeliveryMode::Steer => "steering",
+        DeliveryMode::Queue => "after this turn",
+        DeliveryMode::Inform => "noted",
+    };
+    let text = message.text();
+    let mut rows = text.lines();
+    let first = Line::from(vec![
+        Span::from(format!("  ⏵ {when}: ")).dim(),
+        Span::from(rows.next().unwrap_or_default().to_owned()).dim(),
+    ]);
+    let rest = rows.map(|row| Line::from(format!("    {row}")).dim());
+    lines.extend(on_band(std::iter::once(first).chain(rest), theme.user));
 }
 
 #[cfg(test)]

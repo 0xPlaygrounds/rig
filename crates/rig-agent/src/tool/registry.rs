@@ -56,13 +56,7 @@ impl RegisteredTool {
     where
         T: Tool + 'static,
     {
-        let definition = tool_definition(&tool);
-        Self::from_parts(
-            definition,
-            None,
-            ErasedHandler::new(ToolAdapter::new(tool)),
-            ToolLiveness::default(),
-        )
+        Self::from_adapter(ToolAdapter::new(tool))
     }
 
     /// Register a retrievable tool with embedding context in its descriptor.
@@ -71,15 +65,16 @@ impl RegisteredTool {
     where
         T: ToolEmbedding + 'static,
     {
-        let adapter = ToolAdapter::retrievable(tool)?;
-        let definition = tool_definition(adapter.tool());
-        let embedding = adapter.embedding().cloned();
-        Ok(Self::from_parts(
-            definition,
-            embedding,
+        Ok(Self::from_adapter(ToolAdapter::retrievable(tool)?))
+    }
+
+    fn from_adapter<T: Tool + 'static>(adapter: ToolAdapter<T>) -> Self {
+        Self::from_parts(
+            tool_definition(adapter.tool()),
+            adapter.embedding().cloned(),
             ErasedHandler::new(adapter),
             ToolLiveness::default(),
-        ))
+        )
     }
 
     /// Register a runtime-defined tool.
@@ -118,14 +113,7 @@ impl RegisteredTool {
             )
         })?;
         Ok(Self {
-            definition: Arc::new(ToolDefinition {
-                name,
-                description,
-                parameters,
-                annotations: Default::default(),
-                strict: None,
-                provenance: None,
-            }),
+            definition: Arc::new(ToolDefinition::new(name, description, parameters)),
             embedding,
             key: Key::new_unchecked(descriptor.key),
             handler: ErasedHandler::new(handler),

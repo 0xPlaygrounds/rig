@@ -178,16 +178,15 @@ impl Wire for GenerateContent {
 
     fn encode(&self, request: CompletionRequest, mode: Mode) -> Result<Encoded, EncodeError> {
         // The request may name a model of its own; the wire's is the default.
-        let model = request.model.clone().unwrap_or_else(|| self.model.clone());
-        let replay = self.thought_replay;
+        let model = request.model.as_deref().unwrap_or(&self.model);
         let body = request_body(
             &request,
             self,
-            &model,
+            model,
             self.cached_content.as_deref(),
             |body| {
                 if let (ThoughtReplay::CurrentTurn, Some(Value::Array(contents))) =
-                    (replay, body.get_mut("contents"))
+                    (self.thought_replay, body.get_mut("contents"))
                 {
                     drop_finished_signatures(contents);
                 }
@@ -494,21 +493,19 @@ fn base(
     model: &str,
     input: &mut BaseInput<'_>,
 ) -> Result<Map<String, Value>, EncodeError> {
-    let extra_tools = input.raw_tools()?;
+    let mut tools = input.raw_tools()?;
     let schema = request
         .output_schema
-        .clone()
+        .as_ref()
         .map(|schema| schema.to_value());
-    let mime = schema.as_ref().map(|_| json!("application/json"));
-    let (temperature, max_tokens) = (
-        request.temperature.map(Value::from),
-        request.max_tokens.map(Value::from),
-    );
     let config = set_fields([
-        ("responseMimeType", mime),
+        (
+            "responseMimeType",
+            schema.as_ref().map(|_| json!("application/json")),
+        ),
         ("responseJsonSchema", schema),
-        ("temperature", temperature),
-        ("maxOutputTokens", max_tokens),
+        ("temperature", request.temperature.map(Value::from)),
+        ("maxOutputTokens", request.max_tokens.map(Value::from)),
     ]);
     let system: Vec<_> = instructions(request)
         .filter(|s| !s.is_empty())
@@ -533,32 +530,22 @@ fn base(
             )));
         }
     }
-    let declared: Vec<Value> = request.tools.iter().map(|tool| declaration(tool)).collect();
-    let declared = (!declared.is_empty()).then(|| {
-        Value::Object(set_fields([
-            ("functionDeclarations", Some(Value::Array(declared))),
-            ("codeExecution", Some(Value::Null)),
-        ]))
-    });
-    let tools: Vec<Value> = declared.into_iter().chain(extra_tools).collect();
+    if !request.tools.is_empty() {
+        let declarations: Vec<_> = request.tools.iter().map(|tool| declaration(tool)).collect();
+        tools.insert(
+            0,
+            object! { "functionDeclarations": Value::Array(declarations), "codeExecution": Value::Null },
+        );
+    }
     let contents = Value::Array(contents(&request.chat_history, target, model)?);
+    let config = (!config.is_empty()).then_some(Value::Object(config));
     let system = (!system.is_empty()).then(|| content(system, "model"));
-    let tool_config = request
-        .tool_choice
-        .as_ref()
-        .map_or(Value::Null, calling_config);
+    let choice = request.tool_choice.as_ref().map(calling_config);
     Ok(set_fields([
         ("contents", Some(contents)),
-        (
-            "generationConfig",
-            Some(if config.is_empty() {
-                Value::Null
-            } else {
-                Value::Object(config)
-            }),
-        ),
+        ("generationConfig", Some(config.unwrap_or(Value::Null))),
         ("safetySettings", Some(Value::Null)),
-        ("toolConfig", Some(tool_config)),
+        ("toolConfig", Some(choice.unwrap_or(Value::Null))),
         ("systemInstruction", Some(system.unwrap_or(Value::Null))),
         ("tools", (!tools.is_empty()).then_some(Value::Array(tools))),
     ]))
@@ -664,12 +651,13 @@ fn contents(
 }
 
 /// A content of `parts` in `role`.
-fn content(parts: Vec<Value>, role: &str) -> Value {
-    object! { "parts": parts, "role": role }
+pub(super) fn content(parts: Vec<Value>, role: &str) -> Value {
+    object! { "parts": Value::Array(parts), "role": role }
 }
 
-fn text_part(text: &str) -> Value {
-    json!({ "text": text, "thought": false })
+pub(super) fn text_part(text: impl Into<String>) -> Value {
+    let text = text.into();
+    object! { "text": text, "thought": false }
 }
 
 pub(super) fn unsendable() -> EncodeError {
@@ -750,10 +738,7 @@ fn user_part(part: &UserContent, ids: &WireIds, with_ids: bool) -> Result<Value,
                 ),
                 ("parts", (!parts.is_empty()).then_some(Value::Array(parts))),
             ]);
-            Value::Object(set_fields([
-                ("functionResponse", Some(Value::Object(response))),
-                ("thought", Some(Value::Bool(false))),
-            ]))
+            object! { "functionResponse": response, "thought": false }
         }
         UserContent::Image(image) => media(image.media_type.as_ref(), &image.data, true)?,
         // A text document goes as text, so that RAG context reads as prose.

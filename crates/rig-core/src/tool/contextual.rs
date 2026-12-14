@@ -415,8 +415,6 @@ pub fn tool_name<T: Tool>() -> ToolName {
 pub fn tool_definition<T: Tool>(tool: &T) -> ToolDefinition {
     let mut def = ToolDefinition::new(tool_name::<T>(), tool.description(), tool.parameters())
         .with_annotations(tool.annotations());
-    if let Some(provenance) = tool.provenance() {
-        def = def.with_provenance(provenance);
-    }
+    def.provenance = tool.provenance();
     def
 }

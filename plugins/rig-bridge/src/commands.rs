@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
@@ -23,7 +23,7 @@ use rig_harness::rig_ecs::tasks::Wake;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::harness::{Vendor, lock, run_cli_probe};
+use crate::harness::{Vendor, run_cli_probe};
 use crate::rpc;
 use crate::session::{Bridge, Dir, VendorStats};
 
@@ -70,18 +70,18 @@ pub(crate) struct HarnessEntry {
 /// Receiver drained into Rig's UI, catalog, and active [`Connection`]s each frame.
 #[derive(Resource)]
 pub(crate) struct SignalInbox {
-    rx: Mutex<mpsc::UnboundedReceiver<BridgeSignal>>,
+    rx: mpsc::UnboundedReceiver<BridgeSignal>,
     /// Agents whose `Connection` window was updated mid-turn and need one
     /// `Connection` refresh once `LastUsage` settles (clearing any stale
     /// `InputLimit` written from the call's pre-turn `SentTo` snapshot).
-    pending_refresh: Mutex<HashSet<Entity>>,
+    pending_refresh: HashSet<Entity>,
 }
 
 impl SignalInbox {
     pub(crate) fn new(rx: mpsc::UnboundedReceiver<BridgeSignal>) -> Self {
         Self {
-            rx: Mutex::new(rx),
-            pending_refresh: Mutex::default(),
+            rx,
+            pending_refresh: HashSet::new(),
         }
     }
 }
@@ -94,7 +94,7 @@ fn set_window(spec: &mut ModelSpec, limit: u32) {
 /// Drains queued bridge signals into notices, the model catalog, and active
 /// agent connections.
 pub(crate) fn drain_signals(
-    inbox: Option<Res<SignalInbox>>,
+    inbox: Option<ResMut<SignalInbox>>,
     mut notices: Option<MessageWriter<Notice>>,
     mut models: Option<ResMut<Models>>,
     wake: Option<Res<Wake>>,
@@ -102,22 +102,17 @@ pub(crate) fn drain_signals(
     agents: Query<(Entity, &Connection)>,
     mut commands: Commands,
 ) {
-    let Some(inbox) = inbox else {
+    let Some(mut inbox) = inbox else {
         return;
     };
-    let mut pending = lock(&inbox.pending_refresh);
     // Run before draining new signals so `conn.spec` already holds the
     // updated window from an earlier frame rather than a stale pre-command value.
     for (entity, conn) in &updated_usage {
-        if pending.remove(&entity) {
-            commands.entity(entity).insert(Connection {
-                spec: conn.spec.clone(),
-                handler: conn.handler.clone(),
-            });
+        if inbox.pending_refresh.remove(&entity) {
+            commands.entity(entity).insert(conn.clone());
         }
     }
-    let mut rx = lock(&inbox.rx);
-    while let Ok(signal) = rx.try_recv() {
+    while let Ok(signal) = inbox.rx.try_recv() {
         match signal {
             BridgeSignal::Notice {
                 agent,
@@ -164,38 +159,12 @@ pub(crate) fn drain_signals(
                             spec: Arc::new(spec),
                             handler: conn.handler.clone(),
                         });
-                        pending.insert(entity);
+                        inbox.pending_refresh.insert(entity);
                     }
                 }
             }
         }
     }
-}
-
-/// Runs `work` off the UI thread while keeping headless `-p` alive, then
-/// delivers its result as an info notice for `agent`.
-fn spawn_notice(
-    commands: &mut Commands,
-    handle: &BridgeHandle,
-    wake: Option<&Wake>,
-    agent: Entity,
-    work: impl FnOnce(&BridgeHandle) -> String + Send + 'static,
-) {
-    let holder = commands.spawn(KeepRunning).id();
-    let handle = handle.clone();
-    let wake = wake.cloned();
-    std::thread::spawn(move || {
-        let text = work(&handle);
-        let _ = handle.signals.send(BridgeSignal::Notice {
-            agent: Some(agent),
-            warn: false,
-            text,
-            release: Some(holder),
-        });
-        if let Some(wake) = wake {
-            wake.wake();
-        }
-    });
 }
 
 /// Dispatches `/bridge [status | usage | reset | prune]`.
@@ -213,17 +182,6 @@ pub(crate) fn command(
     };
     let notice = match args.args.split_whitespace().next().unwrap_or("status") {
         "status" => Notice::info(args.agent, format_status(&handle)),
-        "usage" => {
-            let http = models.and_then(|models| models.0.transport().shared());
-            spawn_notice(
-                &mut commands,
-                &handle,
-                wake.as_deref(),
-                args.agent,
-                move |h| collect_usage(h, http),
-            );
-            return;
-        }
         "reset" => {
             let text = match handle.bridge.reset() {
                 0 => "No warm bridge sessions were running.".to_owned(),
@@ -232,18 +190,35 @@ pub(crate) fn command(
             };
             Notice::info(args.agent, text)
         }
-        "prune" => {
-            spawn_notice(
-                &mut commands,
-                &handle,
-                wake.as_deref(),
-                args.agent,
-                |h| match h.bridge.prune() {
-                    0 => "No idle saved bridge sessions to prune.".to_owned(),
-                    1 => "Pruned 1 saved bridge session.".to_owned(),
-                    n => format!("Pruned {n} saved bridge sessions."),
-                },
-            );
+        subcommand @ ("usage" | "prune") => {
+            let usage = subcommand == "usage";
+            let http = models
+                .filter(|_| usage)
+                .and_then(|models| models.0.transport().shared());
+            // Keep headless runs alive until drain_signals delivers the reply.
+            let holder = commands.spawn(KeepRunning).id();
+            let handle = handle.into_inner().clone();
+            let wake = wake.as_deref().cloned();
+            std::thread::spawn(move || {
+                let text = if usage {
+                    collect_usage(&handle, http)
+                } else {
+                    match handle.bridge.prune() {
+                        0 => "No idle saved bridge sessions to prune.".to_owned(),
+                        1 => "Pruned 1 saved bridge session.".to_owned(),
+                        n => format!("Pruned {n} saved bridge sessions."),
+                    }
+                };
+                let _ = handle.signals.send(BridgeSignal::Notice {
+                    agent: Some(args.agent),
+                    warn: false,
+                    text,
+                    release: Some(holder),
+                });
+                if let Some(wake) = wake {
+                    wake.wake();
+                }
+            });
             return;
         }
         other => Notice::warn(
@@ -347,60 +322,50 @@ fn format_session_stats(stats: &VendorStats) -> String {
 
 fn collect_usage(handle: &BridgeHandle, http: Option<DynHttpClient>) -> String {
     let snap = handle.bridge.snapshot();
-    let scratch_root = handle.bridge.scratch_root();
-    let runtime = handle.bridge.runtime();
-    let results: Vec<(Vendor, String)> = std::thread::scope(|scope| {
+    let mut lines = vec![
+        "Bridge subscription usage & session totals:".to_owned(),
+        String::new(),
+    ];
+    std::thread::scope(|scope| {
         let jobs: Vec<_> = handle
             .installed
             .iter()
             .map(|entry| {
                 let http = http.as_ref();
+                let snap = &snap;
                 scope.spawn(move || {
-                    let plan = match &entry.program {
-                        None => "not installed".to_owned(),
-                        Some(program) => probe_vendor_usage(
-                            &handle.processes,
-                            runtime,
-                            http,
-                            entry.vendor,
-                            program,
-                            scratch_root,
-                        ),
-                    };
-                    (entry.vendor, plan)
+                    let vendor = entry.vendor;
+                    let plan = probe_vendor_usage(handle, entry, http);
+                    let session = snap
+                        .vendors
+                        .get(&vendor)
+                        .map(format_session_stats)
+                        .unwrap_or_else(|| "0 calls this session".to_owned());
+                    format!(
+                        "- {} (`{vendor}`): {plan} | session: {session}",
+                        vendor.label()
+                    )
                 })
             })
             .collect();
-        jobs.into_iter().filter_map(|job| job.join().ok()).collect()
+        lines.extend(jobs.into_iter().filter_map(|job| job.join().ok()));
     });
-    std::iter::once("Bridge subscription usage & session totals:".to_owned())
-        .chain(std::iter::once(String::new()))
-        .chain(results.into_iter().map(|(vendor, plan)| {
-            let session = snap
-                .vendors
-                .get(&vendor)
-                .map(format_session_stats)
-                .unwrap_or_else(|| "0 calls this session".to_owned());
-            format!(
-                "- {} (`{vendor}`): {plan} | session: {session}",
-                vendor.label()
-            )
-        }))
-        .collect::<Vec<_>>()
-        .join("\n")
+    lines.join("\n")
 }
 
 fn probe_vendor_usage(
-    processes: &Processes,
-    runtime: &tokio::runtime::Handle,
+    handle: &BridgeHandle,
+    entry: &HarnessEntry,
     http: Option<&DynHttpClient>,
-    vendor: Vendor,
-    program: &Path,
-    scratch_root: &Path,
 ) -> String {
-    match vendor {
+    let Some(program) = &entry.program else {
+        return "not installed".to_owned();
+    };
+    let processes = &handle.processes;
+    let runtime = handle.bridge.runtime();
+    match entry.vendor {
         Vendor::ClaudeCode => probe_claude_usage(processes, program),
-        Vendor::Codex => probe_codex_usage(processes, program, scratch_root),
+        Vendor::Codex => probe_codex_usage(processes, program, handle.bridge.scratch_root()),
         Vendor::Muse => probe_muse_usage(processes, program),
         Vendor::GrokBuild => probe_grok_usage(processes, runtime, http, program),
         Vendor::Antigravity => probe_antigravity_usage(runtime, http),

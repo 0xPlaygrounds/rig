@@ -205,10 +205,8 @@ impl TryFrom<State> for Conversation {
             halted: state.halted,
             next_id: state.next_id,
             next_aside: state.next_aside,
-            revision: 0,
             lineage: Lineage::DETACHED,
-            unsaved: Vec::new(),
-            clock: None,
+            ..Self::default()
         })
     }
 }
@@ -737,8 +735,7 @@ impl Conversation {
     pub fn push(&mut self, entry: impl Into<Entry>) -> MessageId {
         let entry = entry.into();
         let by = entry.author.clone();
-        let mut ids = self.push_entries(vec![entry], by);
-        ids.pop().unwrap_or(MessageId(self.next_id))
+        self.push_entries(vec![entry], by)
     }
 
     /// Pushes each of `messages` as its own entry without an author, in one
@@ -748,30 +745,22 @@ impl Conversation {
         self.push_entries(entries, None);
     }
 
-    fn push_entries(&mut self, entries: Vec<Entry>, by: Option<Author>) -> Vec<MessageId> {
+    /// Returns the last id assigned, or the next id for an empty batch.
+    fn push_entries(&mut self, mut entries: Vec<Entry>, by: Option<Author>) -> MessageId {
         if entries.is_empty() {
-            return Vec::new();
+            return self.next_id();
         }
-        let stop = (self.halted == Some(Halt::Stopped))
-            .then(|| Entry::new(Message::user(STOPPED)).by(Author::rig()));
-        let mut next = self.next_id;
-        let mut ids = Vec::with_capacity(entries.len());
-        let mut fill = |mut entry: Entry| {
-            let id = MessageId(next);
-            next = next.saturating_add(1);
-            entry.id = Some(id);
+        if self.halted == Some(Halt::Stopped) {
+            entries.insert(0, Entry::new(Message::user(STOPPED)).by(Author::rig()));
+        }
+        let mut last = self.next_id();
+        for (offset, entry) in entries.iter_mut().enumerate() {
+            last = MessageId(self.next_id.saturating_add(offset as u64));
+            entry.id = Some(last);
             entry.made = None;
-            (entry, id)
-        };
-        let stop = stop.map(|entry| fill(entry).0);
-        let entries = entries.into_iter().map(|entry| {
-            let (entry, id) = fill(entry);
-            ids.push(id);
-            entry
-        });
-        let entries = stop.into_iter().chain(entries).collect();
+        }
         self.record(Change::Push { entries }, by);
-        ids
+        last
     }
 
     /// Replaces entries in `range`, clamped to the conversation, with
@@ -985,14 +974,12 @@ impl Conversation {
         let ids = rewritten.iter().map(|(_, id, _)| *id).collect();
         let mut rewritten = rewritten.into_iter().peekable();
         let entries: Vec<Entry> = (first..=last)
-            .filter_map(|at| match rewritten.next_if(|(next, ..)| *next == at) {
-                Some((_, id, message)) => self.entry(at).map(|entry| Entry {
-                    message: Arc::new(message),
-                    id: Some(id),
-                    made: None,
-                    ..entry
-                }),
-                None => self.entry(at),
+            .filter_map(|at| {
+                let mut entry = self.entry(at)?;
+                if let Some((_, _, message)) = rewritten.next_if(|(next, ..)| *next == at) {
+                    entry.message = Arc::new(message);
+                }
+                Some(entry)
             })
             .collect();
         self.splice(first..=last, entries, by);
@@ -1036,7 +1023,9 @@ impl Conversation {
             .collect();
         self.set_entries(normalized.entries.clone(), by.clone());
         for (id, after) in moves {
-            self.move_aside(id, after, &by);
+            if let Some(aside) = self.aside(id).cloned() {
+                self.put_aside(id, aside.after(after), Some(&by));
+            }
         }
         normalized
     }
@@ -1055,13 +1044,7 @@ impl Conversation {
     /// unsaved aside is not recorded.
     pub fn add_aside(&mut self, aside: Aside) -> AsideId {
         let id = AsideId(self.next_aside);
-        if aside.saved {
-            let by = Some(aside.author.clone());
-            let aside = Some(aside);
-            self.record(Change::Aside { id, aside }, by);
-        } else {
-            self.place_aside(id, aside);
-        }
+        self.put_aside(id, aside, None);
         id
     }
 
@@ -1072,16 +1055,10 @@ impl Conversation {
         let Some(was_saved) = self.aside(id).map(|old| old.saved) else {
             return false;
         };
-        if aside.saved {
-            let by = Some(aside.author.clone());
-            let aside = Some(aside);
-            self.record(Change::Aside { id, aside }, by);
-        } else {
-            // The saved value loses it; the live one keeps it in its place.
-            self.place_aside(id, aside);
-            if was_saved {
-                self.log(Change::Aside { id, aside: None }, None);
-            }
+        let removed = was_saved && !aside.saved;
+        self.put_aside(id, aside, None);
+        if removed {
+            self.log(Change::Aside { id, aside: None }, None);
         }
         true
     }
@@ -1096,16 +1073,12 @@ impl Conversation {
         Some(aside)
     }
 
-    /// Makes aside `id` follow `after`, recorded as made by `by` when it is
-    /// saved.
-    fn move_aside(&mut self, id: AsideId, after: Option<MessageId>, by: &Author) {
-        let Some(aside) = self.aside(id).cloned() else {
-            return;
-        };
-        let aside = aside.after(after);
+    /// Record saved asides on behalf of their author unless another author moved them.
+    fn put_aside(&mut self, id: AsideId, aside: Aside, by: Option<&Author>) {
         if aside.saved {
+            let author = by.unwrap_or(&aside.author).clone();
             let aside = Some(aside);
-            self.record(Change::Aside { id, aside }, Some(by.clone()));
+            self.record(Change::Aside { id, aside }, Some(author));
         } else {
             self.place_aside(id, aside);
         }
@@ -1270,7 +1243,7 @@ impl Conversation {
         match change {
             Change::Push { entries } => {
                 let end = self.meta.len();
-                let next = self.new_ids(entries, &HashSet::new(), end..end)?;
+                let next = self.new_ids(entries, &HashMap::new(), end..end)?;
                 for entry in entries {
                     self.messages.push(entry.message.clone());
                     self.meta.push(meta(entry, entry.made.unwrap_or(at)));
@@ -1297,14 +1270,11 @@ impl Conversation {
                 }
                 let kept: HashMap<MessageId, u64> =
                     replaced.iter().map(|meta| (meta.id, meta.made)).collect();
-                let next = self.new_ids(with, &removed.iter().copied().collect(), from..to)?;
-                let metas: Vec<Meta> = with
-                    .iter()
-                    .map(|entry| {
-                        let made = entry.id.and_then(|id| kept.get(&id).copied());
-                        meta(entry, made.or(entry.made).unwrap_or(at))
-                    })
-                    .collect();
+                let next = self.new_ids(with, &kept, from..to)?;
+                let metas = with.iter().map(|entry| {
+                    let made = entry.id.and_then(|id| kept.get(&id).copied());
+                    meta(entry, made.or(entry.made).unwrap_or(at))
+                });
                 self.messages
                     .splice(from..to, with.iter().map(|entry| entry.message.clone()));
                 self.meta.splice(from..to, metas);
@@ -1344,7 +1314,7 @@ impl Conversation {
     fn new_ids(
         &self,
         entries: &[Entry],
-        reused: &HashSet<MessageId>,
+        reused: &HashMap<MessageId, u64>,
         range: Range<usize>,
     ) -> Result<u64, ApplyError> {
         let mut next = self.next_id;
@@ -1358,7 +1328,7 @@ impl Conversation {
                 next = id.0.saturating_add(1);
                 continue;
             }
-            let fits = reused.contains(&id)
+            let fits = reused.contains_key(&id)
                 || (id.0 < self.next_id
                     && !self.outside(range.clone(), &mut outside).contains(&id));
             if !fits || !seen.insert(id) {

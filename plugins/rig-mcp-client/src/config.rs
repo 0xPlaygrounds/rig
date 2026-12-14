@@ -512,24 +512,22 @@ impl Layout {
 /// `text` with `change` made by changing only the bytes of one member; `None`
 /// when its layout is not one this keeps, such as an object on one line.
 fn splice(text: &str, change: &Change, layout: &Layout) -> Option<String> {
-    let root = Spans::new(text).object()?;
+    let root = Object::at(text, 0)?;
     let servers = root.members.iter().find(|member| member.key == SERVERS);
     let edit = match (change, servers) {
-        (Change::Add(name, written), Some(servers)) => {
-            let object = Spans::at(text, servers.value).object()?;
-            let entry = Value::Object(Map::from_iter([(name.clone(), written.clone())]));
-            insert(text, &object, &entry, layout)?
-        }
+        (Change::Add(name, written), Some(servers)) => insert(
+            text,
+            &Object::at(text, servers.value)?,
+            name,
+            written,
+            layout,
+        )?,
         (Change::Add(name, written), None) => {
-            let servers = Map::from_iter([(name.clone(), written.clone())]);
-            let entry = Value::Object(Map::from_iter([(
-                SERVERS.to_owned(),
-                Value::Object(servers),
-            )]));
-            insert(text, &root, &entry, layout)?
+            let servers = Value::Object(Map::from_iter([(name.clone(), written.clone())]));
+            insert(text, &root, SERVERS, &servers, layout)?
         }
         (Change::Remove(name), Some(servers)) => {
-            let object = Spans::at(text, servers.value).object()?;
+            let object = Object::at(text, servers.value)?;
             let at = object
                 .members
                 .iter()
@@ -547,20 +545,15 @@ fn splice(text: &str, change: &Change, layout: &Layout) -> Option<String> {
     Some(format!("{}{with}{}", text.get(..from)?, text.get(to..)?))
 }
 
-/// The edit that adds the one member of `entry` after the last member of
-/// `object`, indented as it is, or into it when it is empty: from, to, and
-/// what goes there.
+/// The edit that appends `key: value` at the object's indentation.
 fn insert(
     text: &str,
     object: &Object,
-    entry: &Value,
+    key: &str,
+    value: &Value,
     layout: &Layout,
 ) -> Option<(usize, usize, String)> {
-    let Value::Object(entry) = entry else {
-        return None;
-    };
-    let (key, value) = entry.iter().next()?;
-    let key = Value::String(key.clone());
+    let key = serde_json::to_string(key).ok()?;
     let Some(last) = object.members.last() else {
         // An empty object: its member goes on a line of its own.
         let line = text.get(..object.open)?.rfind('\n').map_or(0, |at| at + 1);
@@ -583,12 +576,6 @@ fn insert(
     Some((last.end, last.end, added))
 }
 
-/// The byte spans of a JSON text serde_json read.
-struct Spans<'a> {
-    text: &'a [u8],
-    at: usize,
-}
-
 /// An object's spans: its braces and members.
 struct Object {
     open: usize,
@@ -605,121 +592,45 @@ struct Member {
     end: usize,
 }
 
-impl<'a> Spans<'a> {
-    fn new(text: &'a str) -> Self {
-        Self::at(text, 0)
-    }
-
-    fn at(text: &'a str, at: usize) -> Self {
-        Self {
-            text: text.as_bytes(),
-            at,
-        }
-    }
-
-    fn peek(&mut self) -> Option<u8> {
-        while self.text.get(self.at)?.is_ascii_whitespace() {
-            self.at += 1;
-        }
-        self.text.get(self.at).copied()
-    }
-
-    /// The object here.
-    fn object(&mut self) -> Option<Object> {
-        if self.peek()? != b'{' {
-            return None;
-        }
-        let open = self.at;
-        self.at += 1;
+impl Object {
+    /// Walks an already validated object. Let serde_json find each value's
+    /// exact end, including escapes and nested objects.
+    fn at(text: &str, at: usize) -> Option<Self> {
+        let offset = |tail: &str| text.len() - tail.len();
+        let mut tail = text.get(at..)?.trim_start();
+        let open = offset(tail);
+        tail = tail.strip_prefix('{')?.trim_start();
         let mut members = Vec::new();
-        loop {
-            match self.peek()? {
-                b'}' => {
-                    return Some(Object {
-                        open,
-                        close: self.at,
-                        members,
-                    });
-                }
-                b',' => self.at += 1,
-                b'"' => {
-                    let start = self.at;
-                    let key = self.string()?;
-                    if self.peek()? != b':' {
-                        return None;
-                    }
-                    self.at += 1;
-                    let value = {
-                        self.peek()?;
-                        self.at
-                    };
-                    self.value()?;
-                    members.push(Member {
-                        key,
-                        start,
-                        value,
-                        end: self.at,
-                    });
-                }
-                _ => return None,
+        while !tail.starts_with('}') {
+            let start = offset(tail);
+            let key = take::<String>(&mut tail)?;
+            tail = tail.trim_start().strip_prefix(':')?.trim_start();
+            let value = offset(tail);
+            take::<serde::de::IgnoredAny>(&mut tail)?;
+            members.push(Member {
+                key,
+                start,
+                value,
+                end: offset(tail),
+            });
+            tail = tail.trim_start();
+            if let Some(next) = tail.strip_prefix(',') {
+                tail = next.trim_start();
             }
         }
+        Some(Self {
+            open,
+            close: offset(tail),
+            members,
+        })
     }
+}
 
-    /// Skips the value here.
-    fn value(&mut self) -> Option<()> {
-        match self.peek()? {
-            b'"' => self.string().map(drop),
-            b'{' | b'[' => {
-                let mut depth = 0usize;
-                loop {
-                    match self.text.get(self.at)? {
-                        b'"' => {
-                            self.string()?;
-                            continue;
-                        }
-                        b'{' | b'[' => depth += 1,
-                        b'}' | b']' => {
-                            depth = depth.checked_sub(1)?;
-                            if depth == 0 {
-                                self.at += 1;
-                                return Some(());
-                            }
-                        }
-                        _ => {}
-                    }
-                    self.at += 1;
-                }
-            }
-            _ => {
-                let rest = self.text.get(self.at..)?;
-                let len = rest
-                    .iter()
-                    .position(|byte| {
-                        matches!(byte, b',' | b'}' | b']') || byte.is_ascii_whitespace()
-                    })
-                    .unwrap_or(rest.len());
-                self.at += len;
-                Some(())
-            }
-        }
-    }
-
-    /// The string here, unescaped.
-    fn string(&mut self) -> Option<String> {
-        let start = self.at;
-        self.at += 1;
-        loop {
-            match self.text.get(self.at)? {
-                b'\\' => self.at += 2,
-                b'"' => break,
-                _ => self.at += 1,
-            }
-        }
-        self.at += 1;
-        let raw = self.text.get(start..self.at)?;
-        serde_json::from_slice(raw).ok()
-    }
+fn take<T: serde::de::DeserializeOwned>(tail: &mut &str) -> Option<T> {
+    let mut stream = serde_json::Deserializer::from_str(tail).into_iter::<T>();
+    let value = stream.next()?.ok()?;
+    *tail = tail.get(stream.byte_offset()..)?;
+    Some(value)
 }
 
 /// The user's file in `home`, its changes locked by `home/mcp.lock`.

@@ -65,15 +65,14 @@ impl CrateRefs {
 
     /// Recognizes qualified context paths using resolved dependency names,
     /// including Cargo renames and `crate` self-references.
-    pub(crate) fn is_context_path(&self, segments: &[String]) -> bool {
-        match segments {
-            [root, tool, context] => {
-                self.context_roots.iter().any(|known| known == root)
-                    && tool == "tool"
-                    && context == "ToolContext"
-            }
-            _ => false,
-        }
+    pub(crate) fn is_context_path(&self, path: &syn::Path) -> bool {
+        let mut parts = path.segments.iter().map(|segment| &segment.ident);
+        matches!(
+            (parts.next(), parts.next(), parts.next(), parts.next()),
+            (Some(root), Some(tool), Some(context), None)
+                if tool == "tool" && context == "ToolContext"
+                    && self.context_roots.iter().any(|known| root == known.as_str())
+        )
     }
 }
 

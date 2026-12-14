@@ -105,41 +105,6 @@ pub struct ObserverOptions {
     pub observe_audio: bool,
 }
 
-struct FrameClass {
-    is_audio: bool,
-    is_startup: bool,
-    command: Option<CommandId>,
-}
-
-/// Structurally classify a JSON wire frame using the owning machine's
-/// predicates. Unparseable or non-object frames fail closed (`is_audio = true`)
-/// so truncated audio frames never leak when `observe_audio` is `false`.
-fn classify_frame(
-    prefix: &str,
-    frame: &str,
-    is_audio_frame: fn(&serde_json::Map<String, Value>) -> bool,
-    is_startup_frame: fn(&serde_json::Map<String, Value>) -> bool,
-) -> FrameClass {
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(frame) else {
-        return FrameClass {
-            is_audio: true,
-            is_startup: false,
-            command: None,
-        };
-    };
-    let is_audio = is_audio_frame(&map);
-    let is_startup = !is_audio && is_startup_frame(&map);
-    let command = map
-        .get("client_event_id")
-        .and_then(Value::as_str)
-        .and_then(|wire| parse_prefixed_wire_id(prefix, wire));
-    FrameClass {
-        is_audio,
-        is_startup,
-        command,
-    }
-}
-
 fn scrubbed_error_detail(error: &ProviderError) -> String {
     match error {
         ProviderError::ProviderResponse(resp) => match resp.status {
@@ -193,6 +158,23 @@ impl LiveTap {
         }
     }
 
+    /// Treat malformed or truncated frames as audio so they cannot leak.
+    fn visible(&self, frame: &str) -> Option<(bool, Option<CommandId>)> {
+        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(frame) else {
+            return self.options.observe_audio.then_some((false, None));
+        };
+        let audio = (self.is_audio_frame)(&map);
+        if audio && !self.options.observe_audio {
+            return None;
+        }
+        let startup = !audio && (self.is_startup_frame)(&map);
+        let command = map
+            .get("client_event_id")
+            .and_then(Value::as_str)
+            .and_then(|wire| parse_prefixed_wire_id(self.prefix, wire));
+        Some((startup, command))
+    }
+
     fn settle(&mut self, outcome: StartupOutcome) {
         if !self.startup_settled {
             self.startup_settled = true;
@@ -225,24 +207,17 @@ impl<W: LiveWire, E> SessionTap<W, LiveEvent<E>> for LiveTap {
     }
 
     fn prepare_send(&mut self, lane: LiveLane, frame: &String) {
-        self.pending_send = None;
-        let class = classify_frame(
-            self.prefix,
-            frame,
-            self.is_audio_frame,
-            self.is_startup_frame,
-        );
-        if !self.options.observe_audio && class.is_audio {
-            return;
-        }
-        if !self.saw_startup_frame && lane == LiveLane::Control && class.is_startup {
-            self.pending_send = Some(PendingSend::Startup(frame.clone()));
-            return;
-        }
-        self.pending_send = Some(PendingSend::Frame {
-            lane,
-            frame: frame.clone(),
-            command: class.command,
+        self.pending_send = self.visible(frame).map(|(startup, command)| {
+            let frame = frame.clone();
+            if !self.saw_startup_frame && lane == LiveLane::Control && startup {
+                PendingSend::Startup(frame)
+            } else {
+                PendingSend::Frame {
+                    lane,
+                    frame,
+                    command,
+                }
+            }
         });
     }
 
@@ -274,16 +249,9 @@ impl<W: LiveWire, E> SessionTap<W, LiveEvent<E>> for LiveTap {
     }
 
     fn on_received(&mut self, frame: &String) {
-        let class = classify_frame(
-            self.prefix,
-            frame,
-            self.is_audio_frame,
-            self.is_startup_frame,
-        );
-        if !self.options.observe_audio && class.is_audio {
-            return;
+        if self.visible(frame).is_some() {
+            self.observer.observe(LinkObservation::Received { frame });
         }
-        self.observer.observe(LinkObservation::Received { frame });
     }
 
     fn on_event(&mut self, event: &LiveEvent<E>) {

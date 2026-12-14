@@ -357,13 +357,8 @@ pub(crate) fn note_input_context(
         .map(|(e, _)| e);
     let picker = choosing.filter(|(_, c)| !c.in_input());
     let picking = picker.map(|(e, _)| e);
-    let selection = picker.and_then(|(entity, choosing)| {
-        let shown = choices.shown(entity)?;
-        match shown.rows(choosing).get(choosing.selected) {
-            Some(&pick::Row::Item(index)) => Some(index),
-            _ => None,
-        }
-    });
+    let selection =
+        picker.and_then(|(entity, choosing)| choices.shown(entity)?.selection(choosing));
     let completion = keyed
         .filter(|(.., main)| *main)
         .and_then(|(_, input, _)| view.completion.open_for(input));
@@ -610,7 +605,7 @@ pub(crate) fn read_input(
                 choosing
                     .filter
                     .push_str(text.lines().next().unwrap_or_default());
-                choosing.selected = shown.map_or(0, |s| s.found_row(&choosing, &s.rows(&choosing)));
+                choosing.selected = shown.map_or(0, |s| s.found_row(&choosing));
             } else if let Event::Key(key) = event
                 && let Some(shown) = shown
                 && let Some(chosen) = pick::choice_key(key, &mut choosing, &shown)

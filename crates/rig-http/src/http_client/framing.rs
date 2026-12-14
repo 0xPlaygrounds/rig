@@ -275,8 +275,6 @@ const BOM: [u8; 3] = [0xef, 0xbb, 0xbf];
 pub struct SseFramer {
     /// Bytes not yet consumed as a complete line.
     buffer: Vec<u8>,
-    /// How many bytes at the start of `buffer` hold no line end.
-    scanned: usize,
     /// The last line ended at a CR that was the last byte pushed, so an LF
     /// opening the next chunk completes that CRLF.
     after_cr: bool,
@@ -319,7 +317,6 @@ impl SseFramer {
     pub fn with_limit(limit: usize) -> Self {
         Self {
             buffer: Vec::new(),
-            scanned: 0,
             after_cr: false,
             ready: Vec::new(),
             event_type: String::new(),
@@ -408,18 +405,7 @@ impl SseFramer {
         }
         if !self.buffer.is_empty() {
             let buffer = std::mem::take(&mut self.buffer);
-            let start = self.offset;
-            self.offset = self.offset.saturating_add(buffer.len());
-            let (field, value) = self.line(
-                &String::from_utf8_lossy(&buffer),
-                &mut SseMode::Recording(&mut batch),
-            );
-            batch.lines.push(SseLine {
-                span: start..self.offset,
-                content: start..self.offset,
-                value: value.map(|at| start.saturating_add(at)..self.offset),
-                field,
-            });
+            self.consume_line(&buffer, buffer.len(), &mut SseMode::Recording(&mut batch));
         }
         self.dispatch(&mut SseMode::Recording(&mut batch));
         batch
@@ -440,103 +426,53 @@ impl SseFramer {
                 }
             }
         }
-        if self.buffer.is_empty() {
-            // Fast path: scan complete lines directly from `chunk` without
-            // copying it into `self.buffer`, retaining only any trailing
-            // incomplete bytes.
-            let mut rest = chunk;
-            while let Some((line, next)) = terminated_line(rest, 0) {
-                if self.consume_line(line, rest, next, mode) {
-                    return;
+        let buffer = std::mem::take(&mut self.buffer);
+        let tail = scan_lines(buffer, chunk, |mut rest, mut scanned| {
+            while let Some((line, next)) = terminated_line(rest, scanned) {
+                scanned = 0;
+                self.after_cr = next.is_empty() && rest.last() == Some(&b'\r');
+                self.consume_line(line, rest.len() - next.len(), mode);
+                if self.refused {
+                    return &[];
                 }
                 rest = next;
                 if matches!(mode, SseMode::Live) && self.held() > self.limit {
                     break;
                 }
             }
-            if !rest.is_empty() {
-                self.buffer.extend_from_slice(rest);
-                self.scanned = self.buffer.len();
-            } else {
-                self.scanned = 0;
-            }
-            return;
-        }
-        self.buffer.extend_from_slice(chunk);
-        // Taken out, so its lines are read in place while `line` changes the rest.
-        let buffer = std::mem::take(&mut self.buffer);
-        let mut rest = buffer.as_slice();
-        while let Some((line, next)) = terminated_line(rest, self.scanned) {
-            self.scanned = 0;
-            if self.consume_line(line, rest, next, mode) {
-                return;
-            }
-            rest = next;
-            if matches!(mode, SseMode::Live) && self.held() > self.limit {
-                break;
-            }
-        }
-        self.scanned = rest.len();
-        let consumed = buffer.len() - self.scanned;
-        self.buffer = buffer;
-        if self.scanned == 0 {
-            self.buffer.clear();
-        } else {
-            self.buffer.drain(..consumed);
+            rest
+        });
+        if !self.refused {
+            self.buffer = tail;
         }
     }
 
-    /// Processes one terminated line. Returns `true` if the framer refused the
-    /// stream and must stop immediately.
-    fn consume_line(
-        &mut self,
-        line: &[u8],
-        rest: &[u8],
-        next: &[u8],
-        mode: &mut SseMode<'_>,
-    ) -> bool {
+    /// `consumed` includes the line ending, if any. `line` does not.
+    fn consume_line(&mut self, line: &[u8], consumed: usize, mode: &mut SseMode<'_>) {
         let start = self.offset;
-        self.offset = self.offset.saturating_add(rest.len() - next.len());
-        self.since_dispatch = self.since_dispatch.saturating_add(rest.len() - next.len());
-        self.after_cr = next.is_empty() && rest.last() == Some(&b'\r');
-        // Validate UTF-8 in one pass on the common valid-UTF-8 path, avoiding
-        // both `decoded_len` and `String::from_utf8_lossy` double scans.
-        let (field, value) = match std::str::from_utf8(line) {
-            Ok(text) => {
-                if matches!(mode, SseMode::Live) {
-                    let decoded = self.held().saturating_add(text.len());
-                    if decoded > self.limit {
-                        self.refuse(decoded);
-                        return true;
-                    }
-                }
-                self.line(text, mode)
+        self.offset = self.offset.saturating_add(consumed);
+        self.since_dispatch = self.since_dispatch.saturating_add(consumed);
+        let text = std::str::from_utf8(line);
+        if matches!(mode, SseMode::Live) {
+            // Count replacement characters before allocating the lossy string.
+            let len = text.map_or_else(|_| decoded_len(line), str::len);
+            let asked = self.held().saturating_add(len);
+            if asked > self.limit {
+                return self.refuse(asked);
             }
-            Err(_) => {
-                // A byte that is not UTF-8 becomes a three-byte replacement:
-                // refuse before a line grows past the limit that way.
-                if matches!(mode, SseMode::Live) {
-                    let decoded = self.held().saturating_add(decoded_len(line));
-                    if decoded > self.limit {
-                        self.refuse(decoded);
-                        return true;
-                    }
-                }
-                self.line(&String::from_utf8_lossy(line), mode)
-            }
-        };
-        match mode {
-            SseMode::Live => self.refused,
-            SseMode::Recording(batch) => {
-                batch.lines.push(SseLine {
-                    span: start..self.offset,
-                    content: start..start.saturating_add(line.len()),
-                    value: value
-                        .map(|at| start.saturating_add(at)..start.saturating_add(line.len())),
-                    field,
-                });
-                false
-            }
+        }
+        let text = text
+            .map(Cow::Borrowed)
+            .unwrap_or_else(|_| String::from_utf8_lossy(line));
+        let (field, value) = self.line(&text, mode);
+        if let SseMode::Recording(batch) = mode {
+            let end = start.saturating_add(line.len());
+            batch.lines.push(SseLine {
+                span: start..self.offset,
+                content: start..end,
+                value: value.map(|at| start.saturating_add(at)..end),
+                field,
+            });
         }
     }
 
@@ -668,8 +604,6 @@ impl SseFramer {
 #[derive(Debug)]
 pub struct NdjsonFramer {
     buffer: Vec<u8>,
-    /// How many bytes at the start of `buffer` hold no line end.
-    scanned: usize,
     ready: Vec<Result<Vec<u8>, TooLarge>>,
     /// The most bytes of a line it holds.
     limit: usize,
@@ -695,7 +629,6 @@ impl NdjsonFramer {
     pub fn with_limit(limit: usize) -> Self {
         Self {
             buffer: Vec::new(),
-            scanned: 0,
             ready: Vec::new(),
             limit,
             skipping: false,
@@ -725,7 +658,6 @@ impl NdjsonFramer {
             if self.held() > self.limit {
                 let asked = self.held();
                 self.buffer = Vec::new();
-                self.scanned = 0;
                 self.skipping = true;
                 self.ready.push(Err(TooLarge {
                     limit: self.limit,
@@ -745,13 +677,12 @@ impl NdjsonFramer {
 
     /// Takes the lines `chunk` completes, keeping its unterminated end.
     fn lines(&mut self, chunk: &[u8]) {
-        if self.buffer.is_empty() {
-            let mut rest = chunk;
-            while let Some(end) = memchr::memchr(b'\n', rest) {
-                let Some((line, after)) = rest.split_at_checked(end) else {
-                    break;
-                };
+        let buffer = std::mem::take(&mut self.buffer);
+        self.buffer = scan_lines(buffer, chunk, |mut rest, mut scanned| {
+            while let Some((line, end)) = split_lf(rest, scanned) {
+                scanned = 0;
                 let line = line.strip_suffix(b"\r").unwrap_or(line);
+                // A CR that was not the line's end counts after all.
                 if line.len() > self.limit {
                     self.ready.push(Err(TooLarge {
                         limit: self.limit,
@@ -760,39 +691,10 @@ impl NdjsonFramer {
                 } else if !line.is_empty() {
                     self.ready.push(Ok(line.to_vec()));
                 }
-                rest = after.get(1..).unwrap_or_default();
+                rest = end.get(1..).unwrap_or_default();
             }
-            if !rest.is_empty() {
-                self.buffer.extend_from_slice(rest);
-                self.scanned = self.buffer.len();
-            } else {
-                self.scanned = 0;
-            }
-            return;
-        }
-        self.buffer.extend_from_slice(chunk);
-        let mut rest = self.buffer.as_slice();
-        while let Some((line, end)) = split_lf(rest, self.scanned) {
-            self.scanned = 0;
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            // A CR that was not the line's end counts after all.
-            if line.len() > self.limit {
-                self.ready.push(Err(TooLarge {
-                    limit: self.limit,
-                    asked: line.len(),
-                }));
-            } else if !line.is_empty() {
-                self.ready.push(Ok(line.to_vec()));
-            }
-            rest = end.get(1..).unwrap_or_default();
-        }
-        self.scanned = rest.len();
-        let consumed = self.buffer.len() - rest.len();
-        if rest.is_empty() {
-            self.buffer.clear();
-        } else {
-            self.buffer.drain(..consumed);
-        }
+            rest
+        });
     }
 
     /// The unterminated last line, if the stream ended with a nonempty one,
@@ -810,6 +712,24 @@ impl NdjsonFramer {
     pub fn pending(&self) -> usize {
         self.buffer.len()
     }
+}
+
+/// Scan a chunk in place unless it continues a partial line. The scanner
+/// skips the known prefix and returns the unconsumed suffix to keep.
+fn scan_lines(
+    mut buffer: Vec<u8>,
+    chunk: &[u8],
+    scan: impl FnOnce(&[u8], usize) -> &[u8],
+) -> Vec<u8> {
+    let scanned = buffer.len();
+    if scanned == 0 {
+        buffer.extend_from_slice(scan(chunk, 0));
+    } else {
+        buffer.extend_from_slice(chunk);
+        let remaining = scan(&buffer, scanned).len();
+        buffer.drain(..buffer.len() - remaining);
+    }
+    buffer
 }
 
 /// The bytes `line` takes once decoded, each run that is not UTF-8 as one

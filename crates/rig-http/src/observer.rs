@@ -339,20 +339,15 @@ impl Drop for ObservationGuard {
     }
 }
 
-struct ObservedStream<S, F> {
-    inner: S,
-    observe: F,
-}
-
-impl<S: Stream + Unpin, F: Fn(Option<&S::Item>) + Unpin> Stream for ObservedStream<S, F> {
-    type Item = S::Item;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        let item = ready!(Pin::new(&mut this.inner).poll_next(cx));
-        (this.observe)(item.as_ref());
+fn observe_stream<S: Stream + Unpin>(
+    mut stream: S,
+    observe: impl Fn(Option<&S::Item>),
+) -> impl Stream<Item = S::Item> {
+    futures::stream::poll_fn(move |cx| {
+        let item = ready!(Pin::new(&mut stream).poll_next(cx));
+        observe(item.as_ref());
         Poll::Ready(item)
-    }
+    })
 }
 
 impl<T> HttpClientExt for Observed<T>
@@ -377,14 +372,11 @@ where
             let response = inner.send(req).await?;
             guard.status(response.status());
             Ok(response.map(|inner| {
-                ResponseBody::stream(ObservedStream {
-                    inner,
-                    observe: move |item: Option<&Result<bytes::Bytes, Error>>| match item {
-                        Some(Ok(chunk)) => guard.chunk(chunk),
-                        Some(Err(_)) => guard.interrupt(),
-                        None => guard.complete(),
-                    },
-                })
+                ResponseBody::stream(observe_stream(inner, move |item| match item {
+                    Some(Ok(chunk)) => guard.chunk(chunk),
+                    Some(Err(_)) => guard.interrupt(),
+                    None => guard.complete(),
+                }))
             }))
         }
     }
@@ -457,10 +449,7 @@ where
                     inner: ws.sink,
                     guard: Arc::clone(&guard),
                 }),
-                stream: Box::pin(ObservedStream {
-                    inner: ws.stream,
-                    observe: move |item: Option<&Result<Frame, Error>>| guard.frame(item),
-                }),
+                stream: Box::pin(observe_stream(ws.stream, move |item| guard.frame(item))),
                 ..ws
             })
         }

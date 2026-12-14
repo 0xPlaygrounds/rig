@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Author, Entry, MessageId, ResultFacts};
 use crate::message::{
-    AssistantMessage, CallId, Message, Origin, StopReason, ToolCall, ToolName, UserContent,
+    AssistantMessage, CallId, Message, Origin, StopReason, ToolCall, UserContent,
 };
 use crate::tool::feedback::tool_result_message;
 
@@ -169,7 +169,7 @@ pub fn placed<T: Copy>(
 /// consecutive-assistant check but keep calls waiting.
 pub fn validate(messages: &[impl Borrow<Message>]) -> Result<(), PairingError> {
     let history = messages.iter().map(Borrow::borrow);
-    if let Some((_, error)) = parting_turns(history.clone().map(Some)).next() {
+    if let Some((_, error)) = parting_turns(history.clone()).next() {
         return Err(error);
     }
 
@@ -260,11 +260,7 @@ pub struct Paired {
 /// share an origin and ended the same way, and an empty turn before a tool
 /// result is left out; `repairs` reports the input as [`pair`] read it.
 pub fn repair(messages: Vec<Message>) -> Paired {
-    let shaped = shape(messages, true);
-    Paired {
-        messages: shaped.messages,
-        repairs: shaped.repairs,
-    }
+    shape(messages, true).paired()
 }
 
 /// `entries` repaired as [`repair`] repairs messages, keeping ids: what
@@ -353,10 +349,20 @@ pub fn normalize(entries: Vec<Entry>) -> Normalized {
 
 /// Messages after pairing, with the first walk's repairs. Only normalization
 /// tracks the input indices each message holds anything of.
+#[derive(Default)]
 struct Shaped {
     messages: Vec<Message>,
     sources: Vec<Vec<usize>>,
     repairs: Vec<PairingError>,
+}
+
+impl Shaped {
+    fn paired(self) -> Paired {
+        Paired {
+            messages: self.messages,
+            repairs: self.repairs,
+        }
+    }
 }
 
 /// `messages` read as a canonical conversation and paired, with adjacent
@@ -364,8 +370,13 @@ struct Shaped {
 /// paired again until none is left.
 fn shape(messages: Vec<Message>, merge_users: bool) -> Shaped {
     let canonical = |messages: Vec<Message>| {
-        let history = messages.into_iter().map(Some).collect();
-        walk(history, Pairing::canonical(), merge_users, true)
+        let omitted = parting_turns(messages.iter()).unzip();
+        walk(
+            messages.into_iter().map(Some),
+            Pairing::canonical(),
+            merge_users,
+            omitted,
+        )
     };
     let mut shaped = canonical(messages);
     // Each merge removes a turn, so this ends.
@@ -461,46 +472,31 @@ fn merge_turns(shaped: &mut Shaped) -> bool {
 /// - Adjacent non-empty user messages become one, and a system message
 ///   arriving while calls wait is held until they are answered.
 pub fn pair(history: Vec<Option<Message>>, pairing: Pairing) -> Paired {
-    let shaped = walk(history, pairing, true, false);
-    Paired {
-        messages: shaped.messages,
-        repairs: shaped.repairs,
-    }
+    walk(history.into_iter(), pairing, true, Default::default()).paired()
 }
 
-/// [`pair`]'s walk, omitting parting turns for canonical histories.
-/// Without `merge_users`, the content of adjacent user messages answers
-/// calls as one but stays in the message it came from, and a held system
+/// [`pair`]'s walk. Without `merge_users`, adjacent user messages answer
+/// calls as one but stay in the messages they came from, and a held system
 /// message goes after them whole.
 fn walk(
-    history: Vec<Option<Message>>,
+    history: impl ExactSizeIterator<Item = Option<Message>>,
     pairing: Pairing,
     merge_users: bool,
-    canonical: bool,
+    (mut parting, repairs): (Vec<usize>, Vec<PairingError>),
 ) -> Shaped {
-    let capacity = history.len();
     let mut walk = Walk {
         stored: pairing.stored.then(Vec::new),
         answers: pairing.answers,
         merge_users,
-        shaped: Vec::with_capacity(capacity),
-        sources: if merge_users {
-            Vec::new()
-        } else {
-            Vec::with_capacity(capacity)
+        output: Shaped {
+            messages: Vec::with_capacity(history.len()),
+            sources: Vec::with_capacity(if merge_users { 0 } else { history.len() }),
+            repairs,
         },
         ..Walk::default()
     };
-    let mut parting = Vec::new();
-    if canonical {
-        for (index, why) in parting_turns(history.iter().map(Option::as_ref)) {
-            parting.push(index);
-            walk.repairs.push(why);
-        }
-    }
     // The reverse scan left the earliest omitted turn on top.
     let mut iter = history
-        .into_iter()
         .enumerate()
         .filter(|(index, _)| parting.pop_if(|at| *at == *index).is_none())
         .peekable();
@@ -516,10 +512,11 @@ fn walk(
             Some(Message::Assistant(turn)) => {
                 let prev_after = walk.after_turn;
                 if let Some(prev_idx) = prev_after
-                    && let Some(Message::Assistant(before)) = walk.shaped.get(prev_idx)
+                    && let Some(Message::Assistant(before)) = walk.output.messages.get(prev_idx)
                     && turns_merge(before, &turn)
                 {
-                    walk.repairs
+                    walk.output
+                        .repairs
                         .push(PairingError::ConsecutiveAssistant { index });
                 }
                 walk.close();
@@ -527,7 +524,7 @@ fn walk(
                 walk.gap = false;
                 walk.waiting.start(index, &turn);
                 if !turn.content.is_empty() || prev_after.is_none() {
-                    walk.after_turn = Some(walk.shaped.len());
+                    walk.after_turn = Some(walk.output.messages.len());
                 }
                 walk.put(Message::Assistant(turn), Some(index));
             }
@@ -576,11 +573,7 @@ fn walk(
         }
     }
     walk.close();
-    Shaped {
-        messages: walk.shaped,
-        sources: walk.sources,
-        repairs: walk.repairs,
-    }
+    walk.output
 }
 
 pub(crate) fn is_result(part: &UserContent) -> bool {
@@ -596,19 +589,17 @@ pub fn close_pending<'a>(calls: impl IntoIterator<Item = &'a ToolCall>) -> Messa
 /// [`close_pending`], each error result saying `why`, such as why the
 /// calls never ran.
 pub fn close_pending_with<'a>(calls: impl IntoIterator<Item = &'a ToolCall>, why: &str) -> Message {
-    let calls = calls.into_iter();
     Message::User {
-        content: unanswered(calls.map(|call| (&call.id, &call.function.name)), why),
+        content: unanswered(calls, why),
     }
 }
 
-fn unanswered<'a>(
-    calls: impl IntoIterator<Item = (&'a CallId, &'a ToolName)>,
-    why: &str,
-) -> Vec<UserContent> {
+fn unanswered<'a>(calls: impl IntoIterator<Item = &'a ToolCall>, why: &str) -> Vec<UserContent> {
     calls
         .into_iter()
-        .map(|(id, name)| tool_result_message(id.clone(), name.clone(), why.to_owned()))
+        .map(|call| {
+            tool_result_message(call.id.clone(), call.function.name.clone(), why.to_owned())
+        })
         .collect()
 }
 
@@ -623,19 +614,19 @@ fn take<T>(waiting: &mut Vec<T>, matches: impl Fn(&T) -> bool) -> Option<T> {
 /// it, so such a turn can only part it from its call; a result after it is
 /// an orphan as the input reads, so the history was never valid.
 fn parting_turns<'a>(
-    history: impl DoubleEndedIterator<Item = Option<&'a Message>> + ExactSizeIterator,
+    history: impl DoubleEndedIterator<Item = &'a Message> + ExactSizeIterator,
 ) -> impl Iterator<Item = (usize, PairingError)> {
     let mut result = None;
     let reversed = history.enumerate().rev();
     reversed.filter_map(move |(index, message)| {
         match message {
-            Some(Message::System { .. }) => {}
-            Some(Message::User { content }) => {
+            Message::System { .. } => {}
+            Message::User { content } => {
                 if let Some(found) = content.iter().find_map(UserContent::as_tool_result) {
                     result = Some((index, &found.call));
                 }
             }
-            Some(Message::Assistant(turn)) if turn.content.is_empty() => {
+            Message::Assistant(turn) if turn.content.is_empty() => {
                 let (at, call_id) = result?;
                 let why = PairingError::OrphanToolResult {
                     index: at,
@@ -718,10 +709,7 @@ struct Walk {
     answers: bool,
     /// Whether the content of adjacent user messages becomes one message.
     merge_users: bool,
-    shaped: Vec<Message>,
-    /// Parallel to `shaped` only when preserving individual entries.
-    sources: Vec<Vec<usize>>,
-    repairs: Vec<PairingError>,
+    output: Shaped,
     waiting: Waiting,
     /// System messages that arrived while calls waited, with their indices.
     held: Vec<(usize, Message)>,
@@ -729,16 +717,16 @@ struct Walk {
     gap: bool,
     /// Non-empty user messages in the step, at most one when merging.
     pending: Vec<(Option<usize>, Vec<UserContent>)>,
-    /// Index in `shaped` of the turn just walked, when the last step was a
+    /// Index in `output.messages` of the turn just walked, when the last step was a
     /// turn. An empty turn after another leaves that one here.
     after_turn: Option<usize>,
 }
 
 impl Walk {
     fn put(&mut self, message: Message, source: Option<usize>) {
-        self.shaped.push(message);
+        self.output.messages.push(message);
         if !self.merge_users {
-            self.sources.push(source.into_iter().collect());
+            self.output.sources.push(source.into_iter().collect());
         }
     }
 
@@ -756,12 +744,14 @@ impl Walk {
                     false
                 }
                 Some(_) => true,
-                None => !self.waiting.answer(self.shaped.last(), &result.call),
+                None => !self
+                    .waiting
+                    .answer(self.output.messages.last(), &result.call),
             }
         });
         for part in orphans {
             if let UserContent::ToolResult(result) = part {
-                self.repairs.push(PairingError::OrphanToolResult {
+                self.output.repairs.push(PairingError::OrphanToolResult {
                     index,
                     call_id: result.call,
                 });
@@ -774,7 +764,7 @@ impl Walk {
     /// call, then the held system messages. The results go before its first
     /// non-result part, in call order. Nothing is pushed for empty content,
     /// and content after a gap is appended to a user message that ends
-    /// `shaped`. Without `merge_users`, each message's content stays its
+    /// `output.messages`. Without `merge_users`, each message's content stays its
     /// own, the made-up results go into the first, and the held system
     /// messages follow them all.
     fn close(&mut self) {
@@ -783,10 +773,10 @@ impl Walk {
         }
         let mut pending = std::mem::take(&mut self.pending);
         let missing = if self.answers {
-            let outstanding = self.waiting.missing(self.shaped.last());
+            let outstanding = self.waiting.missing(self.output.messages.last());
             let calls = outstanding.map(|(why, call)| {
-                self.repairs.push(why);
-                (&call.id, &call.function.name)
+                self.output.repairs.push(why);
+                call
             });
             unanswered(calls, NO_RESULT_PROVIDED)
         } else {
@@ -815,7 +805,7 @@ impl Walk {
             if content.is_empty() {
                 continue;
             }
-            match self.shaped.last_mut() {
+            match self.output.messages.last_mut() {
                 Some(Message::User { content: previous }) if self.gap => previous.extend(content),
                 _ => self.put(Message::User { content }, source),
             }

@@ -56,7 +56,7 @@ pub(crate) fn decode_backend_response_event(
     top_response: Option<String>,
     raw_event: &RawValue,
 ) -> Option<DecodedBackendEvent> {
-    let (frame, known) = match classify_response_frame(raw_event.get()) {
+    let (frame, known) = match classify_response_frame(raw_event.get(), false) {
         WireEvent::Known(frame) => (frame, true),
         WireEvent::Unknown { event_type, value } if !event_type.is_empty() => {
             (value.value().clone(), false)
@@ -116,16 +116,10 @@ pub(crate) fn decode_backend_response_event(
         "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
             BackendEvent::ReasoningDelta(frame.str("delta").unwrap_or_default().to_owned())
         }
-        kind => {
-            let call = match kind {
-                "response.output_item.done" => tool_call(&frame),
-                _ => None,
-            };
-            call.unwrap_or(BackendEvent::Other {
-                kind: kind.to_owned(),
-                payload: frame,
-            })
-        }
+        kind => tool_call(&frame).unwrap_or(BackendEvent::Other {
+            kind: kind.to_owned(),
+            payload: frame,
+        }),
     };
     Some(DecodedBackendEvent {
         delegation,
@@ -141,7 +135,9 @@ fn text<'a>(frame: &'a Value, path: &str) -> Option<&'a str> {
 
 fn tool_call(frame: &Value) -> Option<BackendEvent> {
     let item = frame.get("item")?;
-    if item.str("type") != Some("function_call") {
+    if frame.str("type") != Some("response.output_item.done")
+        || item.str("type") != Some("function_call")
+    {
         return None;
     }
     // An output item id cannot identify a function_call_output.

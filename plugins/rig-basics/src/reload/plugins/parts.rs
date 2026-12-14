@@ -9,7 +9,7 @@ use rig_harness::harness_protocol::config;
 use rig_harness::prelude::*;
 use rig_tui::status::{StatusParts, StatusSettings};
 
-use super::{Node, Part, Tree, hidden_in, parts_shown, shown_again, write_hide};
+use super::{Node, Part, Tree, hidden_in, parts_shown, write_hide};
 
 /// The parts the status line knows and its running `[status]`, while it
 /// runs.
@@ -52,9 +52,9 @@ impl Status<'_> {
     /// them, under their branch ticked.
     pub(super) fn as_running(&self, tree: &Tree, on: &[bool]) -> Vec<bool> {
         (tree.nodes.iter().zip(on))
-            .map(|((node, _), now)| match (node, tree.part(node)) {
-                (Node::Parts, _) => true,
-                (_, Some(part)) => !self.hides(part.name),
+            .map(|((node, _), now)| match node {
+                Node::Parts => true,
+                Node::Part(part) => !self.hides(part.name),
                 _ => *now,
             })
             .collect()
@@ -68,27 +68,6 @@ impl Status<'_> {
         let mut seen = std::collections::HashSet::new();
         hidden.retain(|name| seen.insert(name.clone()));
         hidden
-    }
-
-    /// Shows at once every part [`Self::hidden`] names, saying so for
-    /// `agent`, or why the file at `path` cannot be written.
-    pub(super) fn show_all(
-        &mut self,
-        path: &Path,
-        agent: Entity,
-        notices: &mut MessageWriter<Notice>,
-    ) {
-        let hidden = self.hidden(path);
-        if hidden.is_empty() {
-            return;
-        }
-        let changes: Vec<(&str, bool)> = hidden.iter().map(|name| (name.as_str(), true)).collect();
-        notices.write(shown_again(
-            path,
-            &hidden,
-            agent,
-            self.switch(path, &changes),
-        ));
     }
 
     /// Applies the switches of the parts of `tree` ticked in `on` with

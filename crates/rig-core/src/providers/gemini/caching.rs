@@ -276,7 +276,7 @@ struct Life {
 /// The calls seen on one prefix.
 #[derive(Default)]
 struct Lineage {
-    /// The conversations on it, by their first content.
+    /// Two distinct first contents suffice to prove sharing.
     firsts: HashSet<String>,
     /// When the current run of calls began: the calls one cache made then
     /// would have served.
@@ -525,10 +525,8 @@ impl Book {
                 self.hold(next);
             }
         }
-        if let Some(life) = self.lives.get_mut(&lease.name)
-            && life.ended.is_none()
-        {
-            life.ended = Some(now);
+        if let Some(life) = self.lives.get_mut(&lease.name) {
+            life.ended.get_or_insert(now);
         }
     }
 }
@@ -545,12 +543,13 @@ pub(crate) fn short_digest(digest: &str) -> &str {
 const PREFIX_KEYS: [&[&str]; 3] = [&SYSTEM_INSTRUCTION, &["tools"], &TOOL_CONFIG];
 
 /// A `generateContent` body, its contents kept as their exact bytes.
+#[derive(Default)]
 pub(crate) struct Parsed<'a> {
     /// Every other top-level field, in order, as exact bytes.
     pub(crate) rest: Vec<(String, &'a RawValue)>,
     /// `systemInstruction`, `tools` and `toolConfig`, when present and not
     /// null, in either spelling.
-    pub(crate) prefix: [Option<&'a RawValue>; 3],
+    pub(crate) prefix: [Option<&'a RawValue>; PREFIX_KEYS.len()],
     pub(crate) contents: Vec<&'a RawValue>,
     pub(crate) has_cached_content: bool,
 }
@@ -562,12 +561,7 @@ pub(crate) struct Parsed<'a> {
 pub(crate) fn parse(bytes: &[u8]) -> Option<Parsed<'_>> {
     // A repeated key keeps its first place and its last value, as `IndexMap::insert` does.
     let members: IndexMap<String, &RawValue> = serde_json::from_slice(bytes).ok()?;
-    let mut parsed = Parsed {
-        rest: Vec::new(),
-        prefix: [None, None, None],
-        contents: Vec::new(),
-        has_cached_content: false,
-    };
+    let mut parsed = Parsed::default();
     for (key, value) in members {
         if key == "contents" {
             parsed.contents = serde_json::from_str(value.get()).ok()?;
@@ -592,17 +586,10 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<Parsed<'_>> {
 }
 
 fn hex_32(bytes: &[u8; 32]) -> String {
-    const LUT: &[u8; 16] = b"0123456789abcdef";
-    let mut out = [0u8; 64];
-    for (i, &b) in bytes.iter().enumerate() {
-        if let Some(hi) = out.get_mut(i * 2) {
-            *hi = *LUT.get(usize::from(b >> 4)).unwrap_or(&b'0');
-        }
-        if let Some(lo) = out.get_mut(i * 2 + 1) {
-            *lo = *LUT.get(usize::from(b & 0x0f)).unwrap_or(&b'0');
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    let mut out = String::with_capacity(64);
+    let digits = bytes.iter().flat_map(|byte| [byte >> 4, byte & 15]);
+    out.extend(digits.filter_map(|digit| char::from_digit(u32::from(digit), 16)));
+    out
 }
 
 /// What the book reads off a body, before it takes its lock.
@@ -779,7 +766,7 @@ pub(crate) struct Plan {
     pub(crate) read: Option<Lease>,
     pub(crate) create: Option<Create>,
     pub(crate) retire: Vec<Lease>,
-    pub(crate) extend: Option<(Lease, u64)>,
+    pub(crate) extend: Option<u64>,
     pub(crate) line: String,
     pub(crate) coverable: u64,
     pub(crate) closes: u64,
@@ -793,7 +780,6 @@ pub(crate) struct Create {
     estimate: u64,
     /// The calibrated estimate the plan used.
     expected: u64,
-    pub(crate) replaces: Option<Lease>,
 }
 
 impl CacheBook {
@@ -803,15 +789,18 @@ impl CacheBook {
         let n = digested.contents.len();
         // `d` holds one digest per content boundary, `0..=n`.
         let at = |k: usize| digested.d.get(k).map_or("", String::as_str);
-        let (prefix_estimate, content_estimates) = (digested.prefix, &digested.contents);
-        let mut guard = self.book();
-        let book = &mut *guard;
-        let calibration = book.calibration.unwrap_or(1.0);
+        let prefix_estimate = digested.prefix;
+        let previous = digested
+            .contents
+            .get(..n.saturating_sub(1))
+            .unwrap_or_default();
+        let book = &mut *self.book();
+        let calibrated = |estimate: u64| (estimate as f64 * book.calibration.unwrap_or(1.0)) as u64;
 
         // Who shares this prefix: a second conversation on it (sub-agents,
         // concurrent users, or the conversation a compaction started).
         let lineage = book.lineages.entry(at(0).to_owned()).or_default();
-        if n >= 1 {
+        if n >= 1 && lineage.firsts.len() < 2 {
             lineage.firsts.insert(at(1).to_owned());
         }
         let shared = lineage.firsts.len() >= 2;
@@ -841,16 +830,10 @@ impl CacheBook {
                 .cloned()
         });
         let covered = read.as_ref().map_or(0, |lease| lease.covers);
-        let tail: u64 = content_estimates
-            .get(covered..n.saturating_sub(1).max(covered))
-            .unwrap_or_default()
-            .iter()
-            .sum();
+        let tail: u64 = previous.get(covered..).unwrap_or_default().iter().sum();
         let coverable = match &read {
-            Some(lease) => lease
-                .tokens
-                .saturating_add((tail as f64 * calibration) as u64),
-            None => ((prefix_estimate + tail) as f64 * calibration) as u64,
+            Some(lease) => lease.tokens.saturating_add(calibrated(tail)),
+            None => calibrated(prefix_estimate + tail),
         };
 
         // The conversation's line: its cache, or its first content when inline.
@@ -881,7 +864,6 @@ impl CacheBook {
 
         // A proven cache earns its replacement. Without one, a cache must look
         // likely to be read: this run of calls has to have shown enough reads.
-        let lineage = book.lineages.entry(at(0).to_owned()).or_default();
         let in_run =
             |start: &u64| ttl_secs.saturating_sub(EXPIRY_MARGIN_SECS) > now.saturating_sub(*start);
         if lineage.run_start.as_ref().is_some_and(in_run) {
@@ -899,7 +881,7 @@ impl CacheBook {
             .saturating_mul(1 + u64::from(prefix_unread));
 
         let mut plan = Plan {
-            read: read.clone(),
+            read,
             create: None,
             retire: idle,
             extend: None,
@@ -926,10 +908,10 @@ impl CacheBook {
             && !line
                 .failed_at
                 .is_some_and(|at| coverable < at.saturating_add(p.min_gain));
-        if read.is_none()
+        if plan.read.is_none()
             && shared
             && !prefix_leased
-            && (prefix_estimate as f64 * calibration) as u64 >= p.min_tokens
+            && calibrated(prefix_estimate) >= p.min_tokens
             && may_create
             && (prefix_proven || lineage.run_reads >= owed)
         {
@@ -939,11 +921,10 @@ impl CacheBook {
                 digest: at(0).to_owned(),
                 ttl_secs,
                 estimate: prefix_estimate,
-                expected: (prefix_estimate as f64 * calibration) as u64,
-                replaces: None,
+                expected: calibrated(prefix_estimate),
             });
         } else if n >= 2 && roll_allowed && may_create {
-            let cached = read.as_ref().map_or(0, |lease| lease.tokens);
+            let cached = plan.read.as_ref().map_or(0, |lease| lease.tokens);
             let gain = coverable.saturating_sub(cached);
             let held_hours = now.saturating_sub(line.rolled_at).max(60) as f64 / 3600.0;
             let cost = coverable as f64 * (1.0 + p.storage_ratio_per_hour * held_hours);
@@ -952,14 +933,8 @@ impl CacheBook {
                     covers: n - 1,
                     digest: at(n - 1).to_owned(),
                     ttl_secs,
-                    estimate: prefix_estimate
-                        + content_estimates
-                            .get(..n - 1)
-                            .unwrap_or_default()
-                            .iter()
-                            .sum::<u64>(),
+                    estimate: prefix_estimate + previous.iter().sum::<u64>(),
                     expected: coverable,
-                    replaces: read.clone().filter(|lease| lease.covers > 0),
                 });
             }
         }
@@ -967,11 +942,11 @@ impl CacheBook {
         // Extend a cache that would expire before its line's next call.
         if plan.create.is_none()
             && expires
-            && let Some(lease) = &read
+            && let Some(lease) = &plan.read
             && longest_gap > 0
             && lease.expires_at.saturating_sub(now) < longest_gap.saturating_mul(3) / 2
         {
-            plan.extend = Some((lease.clone(), ttl_secs));
+            plan.extend = Some(ttl_secs);
         }
         plan
     }
@@ -1026,11 +1001,9 @@ impl CacheBook {
                 lease.digest.clone(),
                 Line {
                     premium: 0.0,
-                    implicit: previous.implicit,
                     rolled_at: now,
-                    last_call: previous.last_call,
-                    longest_gap: previous.longest_gap,
                     failed_at: None,
+                    ..previous
                 },
             );
         }
@@ -1093,13 +1066,13 @@ impl CacheBook {
     pub(crate) fn extended(&self, lease: &Lease, ttl_secs: u64) -> bool {
         let now = self.now();
         let expires_at = deadline(now, ttl_secs).unwrap_or(u64::MAX);
-        let mut guard = self.book();
-        let book = &mut *guard;
-        let owned = book.owns(lease);
+        let book = &mut *self.book();
         let held = book.leases.get_mut(&lease.digest);
         let held = held.filter(|held| held.name == lease.name);
-        if let Some(owned) = held.or(book.displaced.get_mut(&lease.name)) {
-            owned.expires_at = expires_at;
+        let current = held.or_else(|| book.displaced.get_mut(&lease.name));
+        let owned = current.is_some();
+        if let Some(current) = current {
+            current.expires_at = expires_at;
         }
         if let Some(life) = book.lives.get_mut(&lease.name) {
             life.expires_at = expires_at;

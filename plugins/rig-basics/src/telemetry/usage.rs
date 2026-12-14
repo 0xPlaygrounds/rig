@@ -117,15 +117,10 @@ impl AgentUsage {
     /// `purpose`.
     pub(crate) fn record(&mut self, model: Option<&str>, purpose: Option<&str>, usage: &Usage) {
         self.total.record(usage);
-        if let Some(model) = model {
-            self.models
-                .entry(model.to_owned())
-                .or_default()
-                .record(usage);
-        }
-        if let Some(purpose) = purpose {
-            let purpose = self.purposes.entry(purpose.to_owned()).or_default();
-            purpose.record(usage);
+        for (key, split) in [(model, &mut self.models), (purpose, &mut self.purposes)] {
+            if let Some(key) = key {
+                split.entry(key.to_owned()).or_default().record(usage);
+            }
         }
     }
 }
@@ -490,13 +485,13 @@ fn usage(
         }
         None => {}
     }
-    let subagents: Vec<String> = families
+    let mut subagents = families
         .iter_descendants_depth_first::<Spawned>(args.agent)
         .filter_map(|child| everyone.get(child).ok())
         .filter(|(_, spent)| spent.total.calls > 0)
         .map(|(name, spent)| format!("  {name}: {}", calls(&spent.total)))
-        .collect();
-    if !subagents.is_empty() {
+        .peekable();
+    if subagents.peek().is_some() {
         lines.push("Its subagents:".to_owned());
         lines.extend(subagents);
     }

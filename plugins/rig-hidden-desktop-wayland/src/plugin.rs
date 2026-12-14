@@ -1,7 +1,7 @@
 //! The plugin: its tools, slash command, and settings, and the systems that guard batched
 //! `screen` calls, gate privileged ones, and elide old screenshots.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
@@ -22,7 +22,6 @@ use crate::schema::{
 };
 use crate::supervise::DesktopSession;
 use crate::sway_ipc;
-use crate::wl::Engine;
 
 /// Plugin origin name used in decisions, approvals, and conversation edits.
 pub const PLUGIN_NAME: &str = "rig-hidden-desktop-wayland";
@@ -296,30 +295,27 @@ pub(crate) fn build(app: &mut App) {
 /// against a fresh screenshot. The first is found among every call still present, and a
 /// same-slot successor is refused if an earlier call in that slot already [`Started`].
 pub(crate) fn refuse_batched_screen_calls(
-    all: Query<(Entity, &ForAgent, &InReply, &ToolRequest, Has<Started>), ToolCalls>,
+    all: Query<(&ForAgent, &InReply, &ToolRequest, Has<Started>), ToolCalls>,
     mut calls: Query<
-        (Entity, &ForAgent, &InReply, &ToolRequest, &mut Decision),
+        (&ForAgent, &InReply, &ToolRequest, &mut Decision),
         (Added<Admitted>, ToolCalls),
     >,
 ) {
     let is_screen = |request: &ToolRequest| request.call.function.name.as_str() == SCREEN_TOOL;
-    let mut first: HashMap<(Entity, MessageId), u32> = HashMap::new();
-    let mut started_slots: HashSet<(Entity, MessageId, u32)> = HashSet::new();
-    for (_, agent, place, request, started) in &all {
-        if is_screen(request) {
-            let at = place.at();
-            let index = first.entry((agent.0, at.reply)).or_insert(at.index);
-            *index = (*index).min(at.index);
-            if started {
-                started_slots.insert((agent.0, at.reply, at.index));
-            }
+    let mut first = HashMap::new();
+    for (agent, place, request, started) in &all {
+        if !is_screen(request) {
+            continue;
         }
-    }
-    for (_, agent, place, request, mut decision) in &mut calls {
         let at = place.at();
-        let not_first = first.get(&(agent.0, at.reply)) != Some(&at.index);
-        let slot_already_started = started_slots.contains(&(agent.0, at.reply, at.index));
-        if is_screen(request) && (not_first || slot_already_started) {
+        // At equal indices, a started call wins the tie and closes the slot.
+        let candidate = (at.index, !started);
+        let slot = first.entry((agent.0, at.reply)).or_insert(candidate);
+        *slot = (*slot).min(candidate);
+    }
+    for (agent, place, request, mut decision) in &mut calls {
+        let at = place.at();
+        if is_screen(request) && first.get(&(agent.0, at.reply)) != Some(&(at.index, true)) {
             decision.decide(
                 Decider::plugin(PLUGIN_NAME),
                 Outcome::refused(
@@ -652,7 +648,7 @@ fn run_desktop(
             )))
         }
         DesktopCmd::ClipboardGet => {
-            let text = slot.session()?.engine(cancel, Engine::clipboard_get)?;
+            let text = slot.session()?.engine(cancel, |e, _| e.clipboard_get())?;
             Ok(ToolOutput::text(text))
         }
         DesktopCmd::ClipboardSet { source } => {
@@ -660,7 +656,7 @@ fn run_desktop(
             let secret = source.is_secret();
             let text = source.resolve(MAX_CLIPBOARD_BYTES)?;
             let chars = text.chars().count();
-            session.engine(cancel, move |e| e.clipboard_set(text, secret))?;
+            session.engine(cancel, move |e, _| e.clipboard_set(text, secret))?;
             Ok(ToolOutput::text(sent(
                 "set the clipboard to",
                 secret,
@@ -693,26 +689,25 @@ fn run_screen(
     let (summary, region) = match input {
         ScreenInput::Screenshot(region) => ("screenshot".to_owned(), region),
         ScreenInput::Click(at, button, clicks) => {
-            let token = cancel.clone();
-            session.engine(cancel, move |e| e.click(at, button, clicks, &token))?;
+            session.engine(cancel, move |e, token| e.click(at, button, clicks, token))?;
             (format!("clicked {button:?} x{clicks} at {at:?}"), None)
         }
         ScreenInput::Move(at) => {
-            session.engine(cancel, move |e| e.move_to(at))?;
+            session.engine(cancel, move |e, _| e.move_to(at))?;
             (format!("moved to {at:?}"), None)
         }
         ScreenInput::Drag(from, to, button) => {
-            let token = cancel.clone();
-            session.engine(cancel, move |e| e.drag(from, to, button, &token))?;
+            session.engine(cancel, move |e, token| e.drag(from, to, button, token))?;
             (format!("dragged {button:?} from {from:?} to {to:?}"), None)
         }
         ScreenInput::Scroll(at, direction, amount) => {
-            let token = cancel.clone();
-            session.engine(cancel, move |e| e.scroll(at, direction, amount, &token))?;
+            session.engine(cancel, move |e, token| {
+                e.scroll(at, direction, amount, token)
+            })?;
             (format!("scrolled {direction:?} {amount} at {at:?}"), None)
         }
         ScreenInput::Key(keys, stroke) => {
-            session.engine(cancel, move |e| e.key(stroke))?;
+            session.engine(cancel, move |e, _| e.key(stroke))?;
             (format!("key `{keys}`"), None)
         }
         ScreenInput::Type(source) => {
@@ -720,9 +715,8 @@ fn run_screen(
             let secret = source.is_secret();
             let per_char = Duration::from_millis(15).saturating_mul(text.chars().count() as u32);
             let deadline = DesktopSession::deadline(per_char);
-            let token = cancel.clone();
-            let typed = session.engine_until(deadline, cancel, move |e| {
-                e.type_text(&text, secret, deadline, &token)
+            let typed = session.engine_until(deadline, cancel, move |e, token| {
+                e.type_text(&text, secret, deadline, token)
             })?;
             (sent("typed", secret, typed), None)
         }
@@ -775,7 +769,7 @@ fn visual(
     region: Option<[u32; 4]>,
     cancel: &CancelToken,
 ) -> Result<ToolOutput, DesktopError> {
-    let shot = session.engine(cancel, move |e| e.screenshot(region))?;
+    let shot = session.engine(cancel, move |e, _| e.screenshot(region))?;
     let kb = shot.png_bytes.len().div_ceil(1024);
     let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &shot.png_bytes);
     let text = format!(

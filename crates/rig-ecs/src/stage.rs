@@ -804,29 +804,6 @@ pub(crate) fn build(app: &mut App) {
         .configure_sets(
             AgentPass,
             (
-                Enter(Stage::Arrive),
-                Stage::Arrive,
-                Enter(Stage::Review),
-                Stage::Review,
-                Enter(Stage::Commit),
-                Stage::Commit,
-                Enter(Stage::Admit),
-                Stage::Admit,
-                Enter(Stage::Prepare),
-                Stage::Prepare,
-                Enter(Stage::Gate),
-                GateSystems::FromRecord,
-                Stage::Gate,
-                GateSystems::After,
-                GateSystems::Fallback,
-                Enter(Stage::Start),
-                Stage::Start,
-            )
-                .chain(),
-        )
-        .configure_sets(
-            AgentPass,
-            (
                 (
                     PrepareSystems::Input,
                     PrepareSystems::Compose,
@@ -853,21 +830,6 @@ pub(crate) fn build(app: &mut App) {
                 .run_if(any_with_component::<Forking>)
                 .after(Enter(Stage::Arrive))
                 .before(Stage::Arrive),
-        )
-        .configure_sets(
-            AgentPass,
-            (
-                Stage::Review,
-                Stage::Commit,
-                Stage::Admit,
-                Stage::Prepare,
-                GateSystems::FromRecord,
-                Stage::Gate,
-                GateSystems::After,
-                GateSystems::Fallback,
-                Stage::Start,
-            )
-                .distributive_run_if(moved_since_quiet),
         )
         .add_systems(
             AgentPass,
@@ -927,24 +889,33 @@ pub(crate) fn build(app: &mut App) {
                 .chain()
                 .in_set(AgentLoop),
         );
-    for stage in Stage::ALL {
-        app.add_systems(AgentPass, entering(stage).in_set(Enter(stage)));
-    }
-    // The conversations changed are saved between the stages, so a
-    // `ConversationChanged` reader in a later stage of the pass sees the change, and
-    // at the end of the pass; each save keeps followed components with
-    // their lines (`SaveConversations`).
+    // Each save publishes ConversationChanged before the next stage enters.
     let mut after: Option<InternedSystemSet> = None;
     for stage in Stage::ALL {
+        app.add_systems(AgentPass, entering(stage).in_set(Enter(stage)));
         let save = save_in_pass.before(Enter(stage));
         match after {
             Some(after) => app.add_systems(AgentPass, save.after(after)),
             None => app.add_systems(AgentPass, save),
         };
-        after = Some(match stage {
-            Stage::Gate => GateSystems::Fallback.intern(),
-            stage => stage.intern(),
-        });
+        if stage != Stage::Arrive {
+            app.configure_sets(AgentPass, stage.run_if(moved_since_quiet));
+        }
+        if stage == Stage::Gate {
+            use GateSystems::{After, Fallback, FromRecord};
+            app.configure_sets(
+                AgentPass,
+                (Enter(stage), FromRecord, stage, After, Fallback).chain(),
+            )
+            .configure_sets(
+                AgentPass,
+                (FromRecord, After, Fallback).distributive_run_if(moved_since_quiet),
+            );
+            after = Some(Fallback.intern());
+        } else {
+            app.configure_sets(AgentPass, stage.after(Enter(stage)));
+            after = Some(stage.intern());
+        }
     }
     app.add_systems(AgentPass, save_in_pass.after(Stage::Start));
 }

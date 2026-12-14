@@ -276,7 +276,7 @@ fn user_parts_keep_a_document_text_apart_from_media_sources() {
         VideoMediaType,
     };
 
-    let parts = user_parts(&[
+    let content = [
         UserContent::Document(DocumentContent {
             data: DocumentData::Text("notes".to_owned()),
             media_type: Some(DocumentMediaType::TXT),
@@ -305,7 +305,8 @@ fn user_parts_keep_a_document_text_apart_from_media_sources() {
             data: DocumentSourceKind::Unknown,
             ..Default::default()
         }),
-    ]);
+    ];
+    let parts = user_parts(&content);
 
     assert_eq!(
         serde_json::to_value(&parts).ok(),

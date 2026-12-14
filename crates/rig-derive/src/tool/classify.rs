@@ -1,6 +1,6 @@
 //! Classification of function parameters as the runtime execution context.
 
-use syn::{Attribute, Ident, Meta, Type};
+use syn::{Attribute, Ident, Type};
 
 use crate::resolve::CrateRefs;
 
@@ -22,14 +22,7 @@ fn is_tool_context_type(ty: &Type, refs: &CrateRefs) -> bool {
     let Type::Path(type_path) = peel(ty) else {
         return false;
     };
-    let segments = type_path
-        .path
-        .segments
-        .iter()
-        .map(|segment| segment.ident.to_string())
-        .collect::<Vec<_>>();
-
-    refs.is_context_path(&segments)
+    refs.is_context_path(&type_path.path)
 }
 
 /// Whether a function parameter explicitly marks itself as Rig's runtime
@@ -44,13 +37,7 @@ pub(crate) fn has_tool_context_marker(attrs: &[Attribute]) -> syn::Result<bool> 
             ));
         }
 
-        let Meta::List(list) = &attr.meta else {
-            return Err(syn::Error::new_spanned(
-                attr,
-                "expected `#[rig(context)]` on the runtime context parameter",
-            ));
-        };
-        let marker: Ident = list.parse_args().map_err(|_| {
+        let marker: Ident = attr.parse_args().map_err(|_| {
             syn::Error::new_spanned(
                 attr,
                 "expected `#[rig(context)]` on the runtime context parameter",

@@ -160,25 +160,19 @@ impl Wire for Responses {
         // caller wanted: the reply is framed the same way either way, and
         // the driver folds it.
         let codex = quirks.contract == ResponsesContract::Codex;
-        let streaming = matches!(mode, Mode::Streaming) || codex;
+        let mode = if codex { Mode::Streaming } else { mode };
         let builder = self.provider.completion_headers(
             &request,
             http::Request::post(self.provider.uri(quirks.path, None)),
         );
-        let mode = if streaming {
-            Mode::Streaming
-        } else {
-            Mode::Unary
-        };
         let body = self.responses_request(&request, super::Delivery::Http(mode))?;
         let request = builder
             .header(http::header::CONTENT_TYPE, "application/json")
             .body(body.into_body())?;
 
-        let framing = if streaming {
-            Framing::Sse
-        } else {
-            Framing::Whole
+        let framing = match mode {
+            Mode::Streaming => Framing::Sse,
+            Mode::Unary => Framing::Whole,
         };
         let encoded = Encoded::new(request, framing)
             .with_request_id_header(self.provider.dialect.request_id_header);

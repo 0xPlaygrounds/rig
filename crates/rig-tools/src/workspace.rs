@@ -119,9 +119,7 @@ pub trait Workspace: Send + Sync + fmt::Debug + 'static {
             }
             now => now?,
         };
-        let holds =
-            |held: &ContentHash| now.size <= MAX_FILE_BYTES && content_hash(&now.bytes) == *held;
-        if !held.is_some_and(holds) {
+        if !held.is_some_and(|held| now.holds(held)) {
             return Ok(Some(now));
         }
         self.write(path, bytes)?;
@@ -277,6 +275,10 @@ pub struct Contents {
 }
 
 impl Contents {
+    fn holds(&self, held: &ContentHash) -> bool {
+        self.size <= MAX_FILE_BYTES && content_hash(&self.bytes) == *held
+    }
+
     /// Whether the file holds bytes past [`bytes`](Self::bytes).
     pub fn cut(&self) -> bool {
         self.size > self.bytes.len() as u64
@@ -554,15 +556,23 @@ pub(crate) fn read_file<W: Workspace + ?Sized>(
     path: &Path,
     limit: u64,
 ) -> Observation<Vec<u8>> {
-    match workspace.stat(path) {
-        Ok(Stat::File { size, .. }) if size <= limit => match workspace.read(path, limit) {
+    observe(workspace.stat(path), limit, |_| workspace.read(path, limit))
+}
+
+fn observe(
+    stat: io::Result<Stat>,
+    limit: u64,
+    read: impl FnOnce(u64) -> io::Result<Contents>,
+) -> Observation<Vec<u8>> {
+    match stat {
+        Ok(Stat::File { size, .. }) if size <= limit => match read(size) {
             Ok(contents) if contents.size <= limit => Observation::Found(contents.bytes),
             Ok(_) => Observation::Excluded,
             Err(error) if error.kind() == ErrorKind::NotFound => Observation::Missing,
             Err(error) => Observation::Failed(error),
         },
         Ok(Stat::Missing) => Observation::Missing,
-        Ok(Stat::File { .. } | Stat::Dir | Stat::Other) => Observation::Excluded,
+        Ok(_) => Observation::Excluded,
         Err(error) => Observation::Failed(error),
     }
 }
@@ -660,6 +670,13 @@ fn left_behind(_from: &Path, _to: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
+fn read_bytes(file: File, size: u64, limit: u64) -> io::Result<Vec<u8>> {
+    let cap = usize::try_from(size.min(limit)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap.saturating_add(1));
+    file.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 impl Workspace for Local {
     fn stat(&self, path: &Path) -> io::Result<Stat> {
         match fs::metadata(path) {
@@ -682,35 +699,24 @@ impl Workspace for Local {
         }
         let file = File::open(path)?;
         let size = file.metadata()?.len();
-        let cap = usize::try_from(size.min(limit)).unwrap_or(0);
-        let mut bytes = Vec::with_capacity(cap.saturating_add(1));
-        file.take(limit).read_to_end(&mut bytes)?;
-        Ok(Contents { bytes, size })
+        Ok(Contents {
+            bytes: read_bytes(file, size, limit)?,
+            size,
+        })
     }
 
     fn read_files(&self, paths: &[PathBuf], limit: u64) -> Vec<Observation<Vec<u8>>> {
         paths
             .iter()
-            .map(|path| match fs::metadata(path) {
-                Ok(meta) if meta.is_file() && meta.len() <= limit => match File::open(path) {
-                    Ok(file) => {
-                        let cap = usize::try_from(meta.len()).unwrap_or(0);
-                        let mut bytes = Vec::with_capacity(cap.saturating_add(1));
-                        match file.take(limit.saturating_add(1)).read_to_end(&mut bytes) {
-                            Ok(_) if (bytes.len() as u64) <= limit => Observation::Found(bytes),
-                            Ok(_) => Observation::Excluded,
-                            Err(error) if error.kind() == ErrorKind::NotFound => {
-                                Observation::Missing
-                            }
-                            Err(error) => Observation::Failed(error),
-                        }
-                    }
-                    Err(error) if error.kind() == ErrorKind::NotFound => Observation::Missing,
-                    Err(error) => Observation::Failed(error),
-                },
-                Ok(_) => Observation::Excluded,
-                Err(error) if error.kind() == ErrorKind::NotFound => Observation::Missing,
-                Err(error) => Observation::Failed(error),
+            .map(|path| {
+                observe(self.stat(path), limit, |size| {
+                    // Probe one extra byte for growth after the stat without a second lookup.
+                    let bytes = read_bytes(File::open(path)?, size, limit.saturating_add(1))?;
+                    Ok(Contents {
+                        size: bytes.len() as u64,
+                        bytes,
+                    })
+                })
             })
             .collect()
     }
@@ -731,8 +737,7 @@ impl Workspace for Local {
                 created => created.map(|()| true)?,
             },
             Some(held) => write_atomic_if(path, bytes, || {
-                let now = self.read(path, MAX_FILE_BYTES)?;
-                Ok(now.size <= MAX_FILE_BYTES && content_hash(&now.bytes) == *held)
+                Ok(self.read(path, MAX_FILE_BYTES)?.holds(held))
             })?,
         };
         if wrote {

@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::catalog::ModelFacts;
@@ -16,8 +17,9 @@ use crate::completion::{
     CompletionRequest, Cost, FinishReason, ProviderCapabilities, Replay, Usage,
 };
 use crate::error::{EncodeError, ProviderError};
-use crate::json_utils::Lenient;
-use crate::json_utils::remove_preserving_order;
+use crate::json_utils::{
+    Lenient, ObjectCompleteness, is_whole_object, remove_preserving_order, value_to_json_cow,
+};
 #[cfg(test)]
 use crate::message::DocumentMediaType;
 use crate::message::{
@@ -392,11 +394,7 @@ impl Chat {
                         Replay::Identity(identity)
                             if identity.get("type").and_then(Value::as_str) == Some("thinking") =>
                         {
-                            part(
-                                at,
-                                json!({"type": "thinking",
-                                "thinking": [{"type": "text", "text": block.text}]}),
-                            );
+                            part(at, thinking_part(block.text.clone()));
                             None
                         }
                         Replay::Identity(identity) => identity.keys().next().cloned(),
@@ -1079,62 +1077,72 @@ const REASONING_TEXT_KEYS: [&str; 3] = ["reasoning_content", "reasoning", "reaso
 /// signed `thinking_blocks` a LiteLLM proxy returns for Claude.
 const REASONING_DETAIL_KEYS: [&str; 2] = ["reasoning_details", "thinking_blocks"];
 
-/// What one content part of a Chat message is. Every part becomes a block.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Part {
-    /// Answer text: a `text` part, or a `refusal` part's text.
-    Text(String),
-    /// Mistral and Magistral reasoning: a `thinking` part's text.
-    Thinking(String),
-    /// An image the model produced.
-    Image,
-    /// A part rig has no canonical meaning for, kept as it came.
-    Unknown,
+/// Choice and call indices are numbers, never numeric strings.
+fn wire_index(value: &Value) -> Option<u64> {
+    value.get("index")?.as_u64()
 }
 
-impl Part {
-    /// The part `part` is, by its `type`. A part with no `type` and a
-    /// string `text` is text.
-    pub(crate) fn of(part: &Value) -> Self {
-        let text = |key: &str| part.str(key).unwrap_or_default().to_owned();
-        match part.str("type") {
-            Some("text") => Self::Text(text("text")),
-            None if part.str("text").is_some() => Self::Text(text("text")),
-            Some("refusal") => Self::Text(text("refusal")),
-            Some("thinking") => Self::Thinking(match part.get("thinking") {
-                Some(Value::Array(chunks)) => chunks
-                    .iter()
-                    .filter_map(|chunk| chunk.str("text"))
-                    .collect(),
-                _ => text("thinking"),
-            }),
-            Some("image_url") => Self::Image,
-            _ => Self::Unknown,
-        }
+/// Empty ids and the string `null` stand for an absent id.
+fn stated_id(call: &Value) -> Option<Cow<'_, str>> {
+    match call.get("id")? {
+        Value::String(id) if !id.is_empty() && id != "null" => Some(Cow::Borrowed(id)),
+        id @ Value::Number(_) => Some(Cow::Owned(id.to_string())),
+        _ => None,
     }
 }
 
-/// What one tool call of a Chat message is.
-#[derive(Debug, PartialEq)]
-pub(crate) enum CallKind {
-    /// A function call: its arguments are JSON text.
-    Function,
-    /// A custom tool call: its input is free text, the call's `{"input"}`.
-    Custom,
-    /// A call kind rig cannot answer, kept but never sent back.
-    Unknown,
+/// The document retains nulls and recognizes either name. The writer uses
+/// the first non-null name and omits null arguments.
+struct CallDelta<'a> {
+    id: Option<Cow<'a, str>>,
+    name: Option<&'a str>,
+    named: bool,
+    arguments: Option<&'a Value>,
 }
 
-impl CallKind {
-    /// The kind of `call`, by its `type`; a call without one is a function
-    /// call.
-    pub(crate) fn of(call: &Value) -> Self {
-        match call.str("type") {
-            None | Some("function") => Self::Function,
-            Some("custom") => Self::Custom,
-            Some(_) => Self::Unknown,
+impl<'a> CallDelta<'a> {
+    fn read(call: &'a Value) -> Self {
+        let function = call.at("/function/name");
+        let custom = call.at("/custom/name");
+        let named = |name: &Value| name.as_str().is_some_and(|s| !s.is_empty());
+        Self {
+            id: stated_id(call),
+            name: function.or(custom).and_then(Value::as_str),
+            named: function.is_some_and(named) || custom.is_some_and(named),
+            arguments: call.get("function").and_then(|f| f.get("arguments")),
         }
     }
+
+    fn normalized(mut self) -> Self {
+        self.named = self.name.is_some_and(|name| !name.is_empty());
+        self.arguments = self.arguments.filter(|arg| !arg.is_null());
+        self
+    }
+
+    /// An anonymous fragment starts a call only after a complete, known
+    /// call and only if it brings a name or a nonempty argument spelling.
+    fn continues(
+        &self,
+        opaque: bool,
+        tracker: Option<&ObjectCompleteness>,
+        arguments: Option<&str>,
+    ) -> bool {
+        let starts = self.named || self.arguments.is_some_and(|arg| arg.as_str() != Some(""));
+        opaque || !starts || !complete(tracker, arguments)
+    }
+}
+
+fn complete(tracker: Option<&ObjectCompleteness>, arguments: Option<&str>) -> bool {
+    tracker.is_none_or(ObjectCompleteness::is_candidate) && arguments.is_some_and(is_whole_object)
+}
+
+fn opaque_call(call: &Value) -> bool {
+    !matches!(call.str("type"), None | Some("function" | "custom"))
+}
+
+fn thinking_part(text: String) -> Value {
+    let part = object! {"type": "text", "text": text};
+    object! {"type": "thinking", "thinking": Value::Array(vec![part])}
 }
 
 /// The kind of run a decoder is writing: answer text, or Mistral's
@@ -1148,12 +1156,13 @@ enum Writing {
 /// A tool call the reply has open: its writer index, the id it states,
 /// whether its kind is one rig cannot answer (an opaque item), and the
 /// function arguments streamed so far with an incremental completeness tracker.
+#[derive(Default)]
 struct OpenCall {
     at: usize,
     id: Option<String>,
     opaque: bool,
     arguments: String,
-    completeness: crate::json_utils::ObjectCompleteness,
+    completeness: ObjectCompleteness,
 }
 
 /// The chat-completions decoder: one state machine for a whole reply and a
@@ -1199,8 +1208,6 @@ pub struct ChatDecoder {
     finish: Option<FinishReason>,
     response_id: Option<String>,
     response_model: Option<String>,
-    /// Whether a finish reason or a whole reply ended the turn.
-    ended: bool,
     /// Whether a stream chunk arrived.
     chunked: bool,
 }
@@ -1221,10 +1228,10 @@ impl ChatDecoder {
         keep_text(&mut self.response_model, frame.str("model"));
         // `n > 1` streams interleave candidates told apart only by
         // `choices[].index`; candidate 0 is the turn, as in a whole reply.
-        let choice = frame.arr("choices").iter().find(|choice| {
-            let index = choice.get("index").and_then(Value::as_u64);
-            index.is_none_or(|index| index == 0)
-        });
+        let choice = frame
+            .arr("choices")
+            .iter()
+            .find(|choice| wire_index(choice).unwrap_or_default() == 0);
         if let Some(usage) = frame.at("/usage").or_else(|| choice?.at("/usage")) {
             self.usage = Some(normalized_usage(usage, &self.quirks));
         }
@@ -1253,7 +1260,6 @@ impl ChatDecoder {
         };
         if let Some(reason) = reason {
             self.finish = Some(reason);
-            self.ended = true;
         }
         Some(choice)
     }
@@ -1312,9 +1318,7 @@ impl ChatDecoder {
             let index = if whole && call.is_object() {
                 Some(position)
             } else {
-                call.get("index")
-                    .and_then(Value::as_u64)
-                    .and_then(|index| usize::try_from(index).ok())
+                wire_index(call).and_then(|index| usize::try_from(index).ok())
             };
             self.call(call, index, out)?;
         }
@@ -1378,63 +1382,63 @@ impl ChatDecoder {
         text: &str,
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
-        let index = match self.writing {
-            Some((current, index)) if current == writing => index,
-            _ => {
-                self.close_writing(out)?;
-                let index = out.fresh_index();
-                let block = match writing {
-                    Writing::Thinking => Block::Reasoning { redacted: false },
-                    Writing::Text => {
-                        self.first_text.get_or_insert(index);
-                        self.last_text = Some(index);
-                        Block::Text
-                    }
-                };
-                out.open(index, block, Value::Null)?;
-                self.writing = Some((writing, index));
+        if self.writing.is_some_and(|(current, _)| current != writing) {
+            self.close_writing(out)?;
+        }
+        let index = match writing {
+            Writing::Text => {
+                let index = out.run(Block::Text, text)?;
+                self.first_text.get_or_insert(index);
+                self.last_text = Some(index);
                 index
             }
+            Writing::Thinking => {
+                self.thinking_text.push_str(text);
+                out.run(Block::Reasoning { redacted: false }, text)?
+            }
         };
-        if writing == Writing::Thinking {
-            self.thinking_text.push_str(text);
-        }
-        out.push(index, text)
+        self.writing = Some((writing, index));
+        Ok(())
     }
 
     /// Close the run being written, holding its item: the thinking part,
     /// or the audio's id.
     fn close_writing(&mut self, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
-        let (index, item) = match self.writing.take() {
-            None => return Ok(()),
-            Some((Writing::Text, index)) => (
-                index,
-                self.audio_id
-                    .take()
-                    .map(|id| json!({ "audio": { "id": id } })),
-            ),
-            Some((Writing::Thinking, index)) => {
-                let text = std::mem::take(&mut self.thinking_text);
-                (
-                    index,
-                    Some(json!({"type": "thinking", "thinking": [{"type": "text", "text": text}]})),
-                )
-            }
+        let Some((writing, index)) = self.writing.take() else {
+            return Ok(());
+        };
+        let item = match writing {
+            Writing::Text => self
+                .audio_id
+                .take()
+                .map(|id| object! {"audio": object! {"id": id}}),
+            Writing::Thinking => Some(thinking_part(std::mem::take(&mut self.thinking_text))),
         };
         if let Some(item) = item {
             out.edit(index, |slot| *slot = item)?;
         }
-        out.finish(index)
+        out.end_run()
     }
 
-    /// One content part, through [`Part::of`].
-    #[deny(clippy::wildcard_enum_match_arm)]
+    /// Untagged text is text. Unknown parts survive as replayable items.
     fn part(&mut self, part: &Value, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
-        match Part::of(part) {
-            Part::Text(text) => self.write(Writing::Text, &text, out),
-            Part::Thinking(text) => self.write(Writing::Thinking, &text, out),
-            Part::Image => self.image(part, out),
-            Part::Unknown => {
+        let text = |key| part.str(key).unwrap_or_default();
+        match part.str("type") {
+            Some("text") => self.write(Writing::Text, text("text"), out),
+            None if part.str("text").is_some() => self.write(Writing::Text, text("text"), out),
+            Some("refusal") => self.write(Writing::Text, text("refusal"), out),
+            Some("thinking") => match part.get("thinking") {
+                Some(Value::Array(chunks)) => {
+                    let joined: String = chunks
+                        .iter()
+                        .filter_map(|chunk| chunk.str("text"))
+                        .collect();
+                    self.write(Writing::Thinking, &joined, out)
+                }
+                _ => self.write(Writing::Thinking, text("thinking"), out),
+            },
+            Some("image_url") => self.image(part, out),
+            _ => {
                 self.close_writing(out)?;
                 if let Some(citation) = reported::reference(part) {
                     match self.last_text {
@@ -1491,69 +1495,47 @@ impl ChatDecoder {
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
         self.close_writing(out)?;
-        let id = call.as_object().and_then(document::stated_id);
-        let arguments = call
-            .at("/function/arguments")
-            .map(crate::json_utils::value_to_json_cow);
-        let name = call
-            .at("/function/name")
-            .or_else(|| call.at("/custom/name"))
-            .and_then(Value::as_str);
-        let starts = name.is_some_and(|name| !name.is_empty())
-            || arguments.as_deref().is_some_and(|text| !text.is_empty());
+        let delta = CallDelta::read(call).normalized();
+        let id = delta.id.as_deref();
         let at = match index {
             Some(index) => index,
-            None => match id.as_deref() {
+            None => match id {
                 Some(id) => self
                     .calls
                     .iter()
                     .find(|open| open.id.as_deref() == Some(id)),
                 None => self.calls.last().filter(|open| {
-                    open.opaque
-                        || !open.completeness.is_candidate()
-                        || !crate::json_utils::is_whole_object(&open.arguments)
-                        || !starts
+                    delta.continues(open.opaque, Some(&open.completeness), Some(&open.arguments))
                 }),
             }
             .map_or_else(|| out.fresh_index(), |open| open.at),
         };
-        let opaque = match self.calls.iter_mut().find(|open| open.at == at) {
-            Some(open) => {
-                if let Some(new_id) = id.as_deref()
-                    && open.id.as_deref() != Some(new_id)
-                {
-                    open.id = Some(new_id.to_owned());
-                }
-                if let Some(fragment) = arguments.as_deref() {
-                    open.arguments.push_str(fragment);
-                    open.completeness.push(fragment);
-                }
-                open.opaque
-            }
+        let open = match self.calls.iter_mut().find(|open| open.at == at) {
+            Some(open) => open,
             None => {
-                let opaque = CallKind::of(call) == CallKind::Unknown;
+                let opaque = opaque_call(call);
                 if opaque {
                     out.open(at, Block::Opaque { replay: false }, Value::Null)?;
                 }
-                let args = arguments.as_deref().unwrap_or_default();
-                let mut completeness = crate::json_utils::ObjectCompleteness::default();
-                completeness.push(args);
-                self.calls.push(OpenCall {
+                self.calls.push_mut(OpenCall {
                     at,
-                    id: id.as_deref().map(str::to_owned),
                     opaque,
-                    arguments: args.to_owned(),
-                    completeness,
-                });
-                opaque
+                    ..OpenCall::default()
+                })
             }
         };
-        if !opaque {
+        keep_text(&mut open.id, id);
+        let arguments = delta.arguments.map(value_to_json_cow);
+        if let Some(fragment) = arguments.as_deref() {
+            open.arguments.push_str(fragment);
+            open.completeness.push(fragment);
+        }
+        if !open.opaque {
             out.fragment(
                 Some(at),
                 CallFragment {
-                    id: id.as_deref(),
-                    name,
+                    id,
+                    name: delta.name,
                     arguments: arguments.as_deref(),
                 },
             )?;
@@ -1589,7 +1571,7 @@ impl ChatDecoder {
             }
             let (mut input, mut complete) = (None, false);
             out.edit(call.at, |item| {
-                if CallKind::of(item) == CallKind::Custom {
+                if item.str("type") == Some("custom") {
                     let custom = item.at("/custom/input").cloned();
                     input = Some(custom.unwrap_or_else(|| Value::from("")));
                 }
@@ -1597,10 +1579,7 @@ impl ChatDecoder {
                     // Blank text reads as `{}`, but under the limit it is a
                     // call cut before its arguments.
                     Some(Value::String(text)) if cut && text.trim().is_empty() => false,
-                    Some(Value::String(text)) => matches!(
-                        crate::json_utils::parse_tool_arguments(text),
-                        Ok(Value::Object(_))
-                    ),
+                    Some(Value::String(text)) => is_whole_object(text),
                     Some(arguments) => arguments.is_object(),
                     None => input.is_some(),
                 };
@@ -1610,7 +1589,7 @@ impl ChatDecoder {
                 continue;
             }
             if let Some(input) = input {
-                out.announce(call.at, json!({ "input": input }))?;
+                out.announce(call.at, object! {"input": input})?;
             }
             if cut && !complete {
                 out.close(call.at)?;
@@ -1628,52 +1607,14 @@ impl ChatDecoder {
         usage.cost(usage.cost.or(self.reply_cost))
     }
 
-    /// One `chat.completion.chunk`.
-    fn chunk(&mut self, frame: &Value, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
-        let choice = self.absorb(frame);
-        if self.usage.is_some() {
-            out.usage(self.reported_usage());
-        }
-        let Some(choice) = choice else {
-            return Ok(());
-        };
-        if let Some(delta) = choice.get("delta").filter(|delta| delta.is_object()) {
-            self.delta(delta, false, out)?;
-        }
-        // Text and reasoning stay open until the stream ends, as pi closes
-        // its blocks (`openai-completions.ts` around 680): a provider may
-        // still send either after the finish chunk.
-        if self.finish == Some(FinishReason::ToolCalls) {
-            self.close_calls(out, false)?;
-        }
-        Ok(())
-    }
-
-    /// The `chat.completion` body: the one chunk whose delta is its whole
-    /// message, each call at its position in the list, then the end.
-    fn whole(
-        &mut self,
-        frame: &Value,
-        mut out: Out<'_, Completion>,
-    ) -> Result<Flow, ProviderError> {
-        let Some(choice) = self.absorb(frame) else {
-            return Err(ProviderError::Response(
-                "Response contained no choices".to_owned(),
-            ));
-        };
-        let Some(message) = choice.get("message").filter(|message| message.is_object()) else {
-            return Err(ProviderError::Response(
-                "Response did not contain a valid message or tool call".to_owned(),
-            ));
-        };
-        self.ended = true;
-        self.delta(message, true, &mut out)?;
-        self.finish(out)
-    }
-
-    /// Write the provider's end of the reply. Its `raw` is the wire's
-    /// reassembler's.
+    /// Close calls before the final text and reasoning items. A bare reply
+    /// contains no calls and never completes calls from earlier chunks.
     fn end(&mut self, mut out: Out<'_, Completion>) -> Result<Flow, ProviderError> {
+        self.close_calls(&mut out, true)?;
+        self.end_message(out)
+    }
+
+    fn end_message(&mut self, mut out: Out<'_, Completion>) -> Result<Flow, ProviderError> {
         self.close_writing(&mut out)?;
         self.close_reasoning(&mut out)?;
         self.cite_turn(&mut out);
@@ -1689,31 +1630,6 @@ impl ChatDecoder {
             model: self.response_model.take(),
             ..Finish::default()
         }))
-    }
-
-    /// The stream ended: flush the calls the provider delivered, then end
-    /// the reply. A stream no finish reason ended was cut short.
-    fn finish(&mut self, mut out: Out<'_, Completion>) -> Result<Flow, ProviderError> {
-        if !self.ended {
-            return Err(ProviderError::Truncated);
-        }
-        self.close_calls(&mut out, true)?;
-        self.end(out)
-    }
-
-    /// The `[DONE]` sentinel. A dialect whose streams omit the finish reason
-    /// ends a turn that streamed a chunk as a tool call when it holds one,
-    /// else a stop.
-    fn done(&mut self, out: Out<'_, Completion>) -> Result<Flow, ProviderError> {
-        if !self.ended && self.chunked && self.quirks.done_without_finish_reason {
-            self.finish = Some(if self.calls.is_empty() {
-                FinishReason::Stop
-            } else {
-                FinishReason::ToolCalls
-            });
-            self.ended = true;
-        }
-        self.finish(out)
     }
 }
 
@@ -1821,18 +1737,52 @@ impl Decoder<Completion> for ChatDecoder {
         match event {
             ChatEvent::Chunk(frame) => {
                 self.chunked = true;
-                self.chunk(&frame, &mut out)?;
+                let choice = self.absorb(&frame);
+                if self.usage.is_some() {
+                    out.usage(self.reported_usage());
+                }
+                if let Some(choice) = choice {
+                    if let Some(delta) = choice.get("delta").filter(|delta| delta.is_object()) {
+                        self.delta(delta, false, &mut out)?;
+                    }
+                    // Text, reasoning and incomplete calls may continue after a finish reason.
+                    if self.finish == Some(FinishReason::ToolCalls) {
+                        self.close_calls(&mut out, false)?;
+                    }
+                }
                 Ok(Flow::More)
             }
-            ChatEvent::Whole(frame) => self.whole(&frame, out),
-            ChatEvent::Done => self.done(out),
+            ChatEvent::Whole(frame) => {
+                let Some(choice) = self.absorb(&frame) else {
+                    return Err(ProviderError::Response(
+                        "Response contained no choices".to_owned(),
+                    ));
+                };
+                let Some(message) = choice.get("message").filter(|message| message.is_object())
+                else {
+                    return Err(ProviderError::Response(
+                        "Response did not contain a valid message or tool call".to_owned(),
+                    ));
+                };
+                self.delta(message, true, &mut out)?;
+                self.end(out)
+            }
+            ChatEvent::Done => {
+                if self.finish.is_none() && self.chunked && self.quirks.done_without_finish_reason {
+                    self.finish = Some(if self.calls.is_empty() {
+                        FinishReason::Stop
+                    } else {
+                        FinishReason::ToolCalls
+                    });
+                }
+                self.eof(out)
+            }
             // A bare string is the whole answer, ended: pi's stop for a
             // reply that names no reason.
             ChatEvent::BareText(text) => {
-                self.ended = true;
                 self.finish = Some(FinishReason::Stop);
                 self.write(Writing::Text, &text, &mut out)?;
-                self.end(out)
+                self.end_message(out)
             }
             ChatEvent::Failure(error) => {
                 if let Some(message) = envelope_message(&error) {
@@ -1846,7 +1796,10 @@ impl Decoder<Completion> for ChatDecoder {
     /// A stream that stops after a finish reason without `[DONE]` still
     /// ended: some dialects (Perplexity) never send the sentinel.
     fn eof(&mut self, out: Out<'_, Completion>) -> Result<Flow, ProviderError> {
-        self.finish(out)
+        if self.finish.is_none() {
+            return Err(ProviderError::Truncated);
+        }
+        self.end(out)
     }
 }
 
