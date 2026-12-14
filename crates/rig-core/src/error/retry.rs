@@ -4,23 +4,15 @@
 
 use std::time::{Duration, SystemTime};
 
-use super::ErrorReport;
+use super::{ErrorReport, ProviderResponseError};
 
 /// The code of a report that the request outgrew the context window.
 pub(crate) const CONTEXT_OVERFLOW: &str = "context_length_exceeded";
 
-impl ErrorReport {
-    /// The wait the provider asked for, as of `now`: the `retry-after-ms`
-    /// header (OpenAI), else `retry-after` in seconds or as an HTTP date,
-    /// else a hint in the body: Gemini's `"retryDelay": "2s"` or OpenAI's
-    /// "try again in 1.5s" or "try again in 6m0s".
-    pub fn retry_after(&self, now: SystemTime) -> Option<Duration> {
-        let header = |name: &str| {
-            self.provider_response_headers()
-                .and_then(|headers| headers.get(name))
-                .and_then(|value| value.to_str().ok())
-                .map(str::trim)
-        };
+impl ProviderResponseError {
+    pub(crate) fn retry_after(&self, now: impl FnOnce() -> SystemTime) -> Option<Duration> {
+        let headers = self.headers.as_ref();
+        let header = |name: &str| headers?.get(name)?.to_str().ok().map(str::trim);
         if let Some(millis) = header("retry-after-ms").and_then(|value| value.parse::<f64>().ok()) {
             return seconds(millis / 1000.0);
         }
@@ -29,26 +21,37 @@ impl ErrorReport {
                 Ok(secs) => seconds(secs),
                 Err(_) => httpdate::parse_http_date(value)
                     .ok()
-                    .map(|at| at.duration_since(now).unwrap_or_default()),
+                    .map(|at| at.duration_since(now()).unwrap_or_default()),
             };
         }
-        if let Some(hint) = self
-            .provider_response
-            .as_ref()
-            .and_then(|response| response.retry_after_hint.to_duration())
-        {
-            return Some(hint);
+        self.retry_after_hint
+            .to_duration()
+            .or_else(|| body_wait(&self.body))
+    }
+}
+
+fn body_wait(body: &str) -> Option<Duration> {
+    let body = body.to_ascii_lowercase();
+    let wait = |marker: &str| {
+        let (_, after) = body.split_once(marker)?;
+        hinted_wait(after.trim_start_matches([' ', ':', '"']))
+    };
+    wait("\"retrydelay\"").or_else(|| wait("try again in "))
+}
+
+impl ErrorReport {
+    /// The wait the provider asked for: `retry-after-ms`, else `retry-after`
+    /// in seconds or as an HTTP date, else a body hint such as Gemini's
+    /// `"retryDelay": "2s"` or OpenAI's "try again in 6m0s".
+    /// Dates are relative to `now` unless the transport scrubbed the reply.
+    /// Scrubbing resolves dates against the model clock at classification
+    /// and rounds the wait up to milliseconds. Waits over 16,777,213 ms
+    /// become the maximum driver timer. Serialization omits the wait.
+    pub fn retry_after(&self, now: SystemTime) -> Option<Duration> {
+        match &self.provider_response {
+            Some(response) => response.retry_after(|| now),
+            None => body_wait(&self.message),
         }
-        let body = self
-            .provider_response_body()
-            .unwrap_or(&self.message)
-            .to_ascii_lowercase();
-        ["\"retrydelay\"", "try again in "]
-            .iter()
-            .find_map(|marker| {
-                let after = body.get(body.find(marker)? + marker.len()..)?;
-                hinted_wait(after.trim_start_matches([' ', ':', '"']))
-            })
     }
 
     /// Whether this report says the request does not fit the model's
@@ -141,35 +144,29 @@ pub(super) fn hinted_wait(text: &str) -> Option<Duration> {
         if !digits.starts_with(|c: char| c.is_ascii_digit()) {
             return seconds(total?);
         }
-        let end = rest
-            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-            .unwrap_or(rest.len());
-        let amount: f64 = rest.get(..end)?.parse().ok()?;
-        let unit = rest.get(end..)?;
+        let end = rest.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
+        let (number, unit) = rest.split_at_checked(end)?;
+        let amount: f64 = number.parse().ok()?;
         let unit = if total.is_none() {
             unit.trim_start()
         } else {
             unit
         };
         // Go writes the micro sign; the Greek mu looks the same.
-        let (micro, unit) = match unit.strip_prefix(['\u{b5}', '\u{3bc}']) {
-            Some(unit) => (true, unit),
-            None => (false, unit),
-        };
-        let unit_end = unit
-            .find(|c: char| !c.is_ascii_alphabetic())
-            .unwrap_or(unit.len());
-        let scale = match (micro, unit.get(..unit_end)?) {
-            (false, "h") => 3600.0,
-            (false, "m") => 60.0,
-            (false, "s") => 1.0,
-            (false, "ms") => 0.001,
-            (false, "us") | (true, "s") => 1e-6,
-            (false, "ns") => 1e-9,
+        rest = unit
+            .strip_prefix(['\u{b5}', '\u{3bc}'])
+            .unwrap_or(unit)
+            .trim_start_matches(|c: char| c.is_ascii_alphabetic());
+        let scale = match unit.get(..unit.len().checked_sub(rest.len())?)? {
+            "h" => 3600.0,
+            "m" => 60.0,
+            "s" => 1.0,
+            "ms" => 0.001,
+            "us" | "\u{b5}s" | "\u{3bc}s" => 1e-6,
+            "ns" => 1e-9,
             _ => return None,
         };
         total = Some(total.unwrap_or(0.0) + amount * scale);
-        rest = unit.get(unit_end..)?;
     }
 }
 

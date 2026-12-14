@@ -3,7 +3,7 @@
 //! decided by [`CacheBook`] in [`crate::providers::gemini::caching`], from
 //! bytes alone.
 
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use serde::Deserialize;
 
 use crate::driver::{Exchange, Model, Opening, Transport};
@@ -137,10 +137,7 @@ where
             .header("Content-Type", "application/json")
             .body(Body::Bytes(body.unwrap_or_default()))
             .map_err(ProviderError::request)?;
-        let exchange = Exchange {
-            mode: Mode::Unary,
-            extensions: http::Extensions::new(),
-        };
+        let exchange = Exchange::new(Mode::Unary);
         let request = Encoded::new(request, Framing::Whole);
         let mut frames = self.inner.send(request, exchange).await?.frames;
         let mut body = String::new();
@@ -369,17 +366,27 @@ where
                     let (parts, original) = payload.request.into_parts();
                     let request = http::Request::from_parts(parts.clone(), Body::Bytes(body));
                     let sent = Encoded { request, ..payload };
-                    // How the read starts: a failed opening, or its first frame.
+                    let forbidden = |error: &ProviderError| {
+                        error.provider_response_status() == Some(http::StatusCode::FORBIDDEN)
+                    };
                     let start = async {
                         let mut opened = this.inner.send(sent, exchange.clone()).await?;
-                        let first = opened.frames.next_frame().await;
+                        // Don't hide an HTTP refusal behind a pending first frame.
+                        // A ready size error still takes precedence over cache recovery.
+                        let first = if exchange.mode == Mode::Streaming
+                            && let Some(head) = opened.meta.provisional.as_deref()
+                        {
+                            if !forbidden(head) {
+                                return Ok((None, opened));
+                            }
+                            opened.frames.next_frame().now_or_never().ok_or_else(|| head.clone())?
+                        } else {
+                            opened.frames.next_frame().await
+                        };
                         Ok::<_, ProviderError>((first, opened))
                     };
                     match start.await {
-                        Err(error) | Ok((Some(Err(error)), _))
-                            if error.provider_response_status()
-                                == Some(http::StatusCode::FORBIDDEN) =>
-                        {
+                        Err(error) | Ok((Some(Err(error)), _)) if forbidden(&error) => {
                             // Deleted elsewhere or expired early: forget it and send inline, once.
                             this.book.lost(&lease);
                             let request = http::Request::from_parts(parts, original);

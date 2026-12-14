@@ -116,6 +116,40 @@ fn a_body_hint_in_micro_or_nanoseconds_names_the_wait() {
 }
 
 #[test]
+fn scrubbing_keeps_hint_precedence_and_only_persists_the_verdict() -> anyhow::Result<()> {
+    let now = UNIX_EPOCH + Duration::from_secs(784_111_772);
+    let date = "Sun, 06 Nov 1994 08:49:37 GMT";
+    for (millis, after, expected) in [
+        (Some("250"), Some(date), Some(250)),
+        (Some("bad"), Some(date), Some(5000)),
+        (None, Some("0"), Some(0)),
+        (None, Some("bad"), None),
+        (None, None, Some(7000)),
+    ] {
+        let mut headers = http::HeaderMap::new();
+        if let Some(value) = millis {
+            headers.insert("retry-after-ms", http::HeaderValue::from_static(value));
+        }
+        if let Some(value) = after {
+            headers.insert("retry-after", http::HeaderValue::from_static(value));
+        }
+        let response = ProviderResponseError::new(
+            http::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"code":"quota_exceeded","retryDelay":"7s","message":"try again in 8s"}}"#,
+        )
+        .with_headers(Some(headers));
+        let wait = expected.map(Duration::from_millis);
+        anyhow::ensure!(response.retry_after(|| now) == wait);
+        let scrubbed = response.scrubbed(|| now);
+        anyhow::ensure!(scrubbed.retry_after(|| now) == wait);
+        let wire = serde_json::to_string(&scrubbed)?;
+        let stored: ProviderResponseError = serde_json::from_str(&wire)?;
+        anyhow::ensure!(!stored.is_retryable() && stored.retry_after(|| now).is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn a_retry_after_date_names_the_wait() {
     let mut headers = http::HeaderMap::new();
     headers.insert(

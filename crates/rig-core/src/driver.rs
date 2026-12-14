@@ -109,8 +109,9 @@ impl<W, T> Model<W, T> {
     /// [`ProviderError::Stalled`] once it sends no frame for `timeout`, from
     /// when it was sent to its first frame or between two, whatever other
     /// bytes arrive; `None`, or a timeout longer than a browser's timer
-    /// takes (about 24.8 days), waits indefinitely. A unary reply is never
-    /// timed: it sends nothing until it is whole.
+    /// takes (about 24.8 days), waits indefinitely. If HTTP already reported
+    /// a non-success status, idle returns that failure without the unfinished
+    /// body. Unary replies have no idle timer.
     pub fn with_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.idle_timeout = timeout;
         self
@@ -307,6 +308,8 @@ pub struct Exchange {
     /// What the HTTP transport puts in the request's extensions, such as
     /// the [`Serving`](crate::serve::Serving) of a dispatched effect.
     pub(crate) extensions: http::Extensions,
+    // A WASM policy clock need not be Send + Sync as HTTP extensions require.
+    clock: Option<policy::SharedClock>,
 }
 
 impl Exchange {
@@ -316,10 +319,11 @@ impl Exchange {
         Self::new(Mode::Streaming)
     }
 
-    fn new(mode: Mode) -> Self {
+    pub(crate) fn new(mode: Mode) -> Self {
         Self {
             mode,
             extensions: http::Extensions::new(),
+            clock: None,
         }
     }
 }
@@ -392,6 +396,8 @@ pub struct LinkMeta {
     pub route: Option<String>,
     /// The whole reply as one document, when the transport read one.
     pub document: Option<serde_json::Value>,
+    /// Already classified and scrubbed by the transport, pending body detail.
+    pub(crate) provisional: Option<Box<ProviderError>>,
 }
 
 /// A link: one frame already in hand, held inline, a stream of them, or the
@@ -689,6 +695,7 @@ pub(crate) struct Reply<Op: Operation, F, D, R, M = fn(bool) -> (Option<R>, Opti
     /// How long the reply may send no frame, and when the last one came.
     pub(crate) idle: Option<Duration>,
     last_frame: Duration,
+    provisional: Option<Box<ProviderError>>,
     frame: std::marker::PhantomData<fn(F)>,
 }
 
@@ -714,6 +721,7 @@ impl<Op: Operation, F, D, R, M> Reply<Op, F, D, R, M> {
             http: None,
             idle: None,
             last_frame: started_at,
+            provisional: None,
             frame: std::marker::PhantomData,
         }
     }
@@ -771,6 +779,7 @@ where
                 state.status = meta.status.map(|status| status.as_u16());
                 state.route = meta.route.unwrap_or_default();
                 state.document = meta.document;
+                self.provisional = meta.provisional;
                 self.http = self.http.take().map(|_| (meta.status, meta.headers));
                 if let Some(make) = self.make.take() {
                     (self.reassembler, self.decoder) = make(state.document.is_some());
@@ -782,6 +791,7 @@ where
             Input::Frame(Sole, frame) => {
                 // Only a frame restarts the wait: opening the reply and its first frame share one.
                 self.last_frame = now;
+                self.provisional = None;
                 let decoder = decoder?;
                 match decoder.classify(frame) {
                     WireEvent::Known(event) => {
@@ -806,7 +816,10 @@ where
             },
             Input::Tick => match self.idle {
                 Some(idle) if now >= self.last_frame.saturating_add(idle) => {
-                    Err(ProviderError::Stalled(idle))
+                    Err(match self.provisional.take() {
+                        Some(error) => *error,
+                        None => ProviderError::Stalled(idle),
+                    })
                 }
                 _ => return Ok(ControlFlow::Continue(())),
             },
@@ -851,14 +864,18 @@ pub(crate) struct Decoded<Op: Operation> {
     pub(crate) outcome: Result<Op::Response, ProviderError>,
 }
 
-/// A classified frame for a reader beside the reply: an event, an unmodeled
-/// payload, which the reply it is fed to notes, or a corrupt frame's error.
-pub(crate) fn triage<E>(event: WireEvent<E>) -> Result<Item<E>, ProviderError> {
-    match event {
-        WireEvent::Known(event) => Ok(Item::Event(event)),
-        WireEvent::Unknown { value, .. } => Ok(Item::Unknown(value)),
-        WireEvent::Corrupt(error) => Err(error.into()),
-    }
+/// Give a second reader a view of the event, retaining the classification
+/// and unmodeled discriminator for the reply. Corruption fails both readers.
+pub(crate) fn triage<E, T>(
+    frame: WireEvent<E>,
+    view: impl FnOnce(Item<&E>) -> T,
+) -> Result<(T, WireEvent<E>), ProviderError> {
+    let item = match frame {
+        WireEvent::Known(ref event) => Item::Event(event),
+        WireEvent::Unknown { ref value, .. } => Item::Unknown(value.clone()),
+        WireEvent::Corrupt(error) => return Err(error.into()),
+    };
+    Ok((view(item), frame))
 }
 
 /// Fold a fed reply as a stream does: its items, then its response, or the

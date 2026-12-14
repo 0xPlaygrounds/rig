@@ -83,6 +83,7 @@ enum SseScript {
     Answer(String),
     /// Emits one output token immediately, then stalls silently.
     FirstTokenThenStall(String),
+    Refused(StatusCode),
 }
 
 #[derive(Clone)]
@@ -151,6 +152,16 @@ impl HttpClientExt for SseHttp {
                 .and_then(|mut q| q.pop_front())
                 .unwrap_or(SseScript::CommentsOnly);
             let stream: BoxedStream = match script {
+                SseScript::Refused(status) => {
+                    let prefix = Bytes::from_static(br#"{"error":{"message":"private-prefix"#);
+                    let chunks = futures::stream::iter([Ok(prefix)]);
+                    let body: BoxedStream = Box::pin(chunks.chain(futures::stream::pending()));
+                    return Ok(Response::builder()
+                        .status(status)
+                        .header("x-request-id", "private-id")
+                        .header("retry-after", "0")
+                        .body(body)?);
+                }
                 SseScript::CommentsOnly => {
                     let clk = clock.clone();
                     Box::pin(async_stream::stream! {
@@ -179,6 +190,77 @@ impl HttpClientExt for SseHttp {
                 .body(stream)?)
         }
     }
+}
+
+#[tokio::test]
+async fn idle_after_refusal_spends_only_matching_typed_retries() -> Result<()> {
+    use rig_core::driver::{Backoff, RetryPolicy};
+    use rig_core::error::FailureClass;
+
+    let idle = Duration::from_secs(1);
+    for (status, class, sends) in [
+        (StatusCode::UNAUTHORIZED, FailureClass::Auth, 1),
+        (StatusCode::FORBIDDEN, FailureClass::Auth, 1),
+        (StatusCode::TOO_MANY_REQUESTS, FailureClass::RateLimited, 2),
+    ] {
+        for resends in [0, 2] {
+            let clock = ManualClock::default();
+            let scripts = (0..sends).map(|_| SseScript::Refused(status)).collect();
+            let http = SseHttp::new(clock.clone(), scripts);
+            let model = OpenAIConfig::new("sk-test")
+                .connect(DynHttpClient::new(http.clone()))
+                .chat("gpt-4o-mini")
+                .with_clock(Arc::new(clock.clone()))
+                .layer(StallPolicy::new(idle).with_resend_before_output(resends))
+                .layer(RetryPolicy::new(1).with_backoff(Backoff::fixed(Duration::ZERO)));
+            let finish = model.stream(CompletionRequest::new("hello"))?.finish();
+            tokio::pin!(finish);
+            for attempt in 1..=sends {
+                ensure!(futures::poll!(&mut finish).is_pending());
+                ensure!(http.sent_times().len() == attempt);
+                clock.advance(idle);
+            }
+            let std::task::Poll::Ready(Err(error)) = futures::poll!(&mut finish) else {
+                anyhow::bail!("expected {status} after {sends} sends");
+            };
+            ensure!(error.provider_response_status() == Some(status));
+            ensure!(error.failure_class() == class);
+            ensure!(error.provider_request_id() == Some("private-id"));
+            ensure!(error.provider_response_body() == Some(""));
+            let headers = error.provider_response_headers();
+            ensure!(headers.is_some_and(|h| h.contains_key("retry-after")));
+            ensure!(http.sent_times().len() == sends);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stalled_error_body_cannot_bypass_wire_privacy() -> Result<()> {
+    use rig_core::decision::{DecisionRequest, Question};
+
+    let clock = ManualClock::default();
+    let idle = Duration::from_secs(1);
+    let status = StatusCode::FORBIDDEN;
+    let http = SseHttp::new(clock.clone(), vec![SseScript::Refused(status)]);
+    let model = OpenAIConfig::new("sk-test")
+        .connect(DynHttpClient::new(http))
+        .decisions("gpt-6-luna")
+        .with_clock(Arc::new(clock.clone()))
+        .layer(StallPolicy::new(idle).with_resend_before_output(1));
+    let request = DecisionRequest::new("hi", vec![Question::predicate(Some("p".into()), "ok?")]);
+    let finish = model.stream(request)?.finish();
+    tokio::pin!(finish);
+    ensure!(futures::poll!(&mut finish).is_pending());
+    clock.advance(idle);
+    let std::task::Poll::Ready(Err(error)) = futures::poll!(&mut finish) else {
+        anyhow::bail!("expected a scrubbed refusal");
+    };
+    ensure!(error.provider_response_status() == Some(status));
+    ensure!(error.provider_request_id().is_none());
+    ensure!(error.provider_response_headers().is_none());
+    ensure!(!format!("{error:?} {error}").contains("private-"));
+    Ok(())
 }
 
 #[tokio::test]

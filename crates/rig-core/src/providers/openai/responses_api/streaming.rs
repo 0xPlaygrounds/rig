@@ -71,7 +71,7 @@ pub(crate) fn is_lifecycle_event(kind: &str) -> bool {
 /// body `stated`: `response.incomplete` and `response.failed` name theirs,
 /// and `response.completed` keeps a terminal `incomplete`, `failed` or
 /// `cancelled` its body states and is otherwise `completed`.
-fn terminal_status(kind: &str, stated: Option<&str>) -> Option<&'static str> {
+pub(super) fn terminal_status(kind: &str, stated: Option<&str>) -> Option<&'static str> {
     match kind {
         "response.completed" => match stated {
             Some("incomplete") => Some("incomplete"),
@@ -83,6 +83,18 @@ fn terminal_status(kind: &str, stated: Option<&str>) -> Option<&'static str> {
         "response.failed" => Some("failed"),
         _ => None,
     }
+}
+
+/// Normalize a lifecycle body for both decoding and recording. Return whether
+/// this is the final document. The public socket event keeps the stated body.
+fn normalize(kind: &str, response: &mut Value) -> bool {
+    let Some(status) = terminal_status(kind, response.str("status")) else {
+        return false;
+    };
+    if let Some(fields) = response.as_object_mut() {
+        fields.insert("status".to_owned(), Value::from(status));
+    }
+    true
 }
 
 /// A classified Responses payload.
@@ -112,12 +124,22 @@ pub enum ResponsesEvent {
 /// hold instead, always has one of.
 const WHOLE_BODY_MARKERS: &[&str] = &["object", "output", "status", "id", "error"];
 
-/// Classify one payload by its `type`; a payload without one is the unary
-/// response object or an error envelope.
-pub fn classify_responses_payload(data: &str) -> WireEvent<ResponsesEvent> {
-    if data.trim() == "[DONE]" {
-        return WireEvent::Known(ResponsesEvent::Sentinel);
+/// A socket `response.done` already holds parsed JSON. Keep the ordinary
+/// classifier's diagnostics for unmarked bodies and nested event tags.
+pub(super) fn done_body(body: &Value) -> WireEvent<ResponsesEvent> {
+    if body.get("type").is_some() || !WHOLE_BODY_MARKERS.iter().any(|key| body.get(key).is_some()) {
+        return classify_responses_payload(&body.to_string());
     }
+    WireEvent::Known(response_event(body.clone(), || body.to_string()))
+}
+
+fn error_envelope(body: &Value) -> bool {
+    body.get("error").is_some_and(|error| !error.is_null())
+        && body.get("output").is_none()
+        && body.get("status").is_none()
+}
+
+pub(super) fn classify_json(data: &str) -> WireEvent<Value> {
     wire::classify_tagged_or_markers_value(
         data,
         "type",
@@ -126,22 +148,28 @@ pub fn classify_responses_payload(data: &str) -> WireEvent<ResponsesEvent> {
         true,
         8,
     )
-    .map(|frame| match frame.str("type") {
-        Some("error") => ResponsesEvent::Failure(data.to_owned()),
+}
+
+/// Classify one payload by its `type`; a payload without one is the unary
+/// response object or an error envelope.
+pub fn classify_responses_payload(data: &str) -> WireEvent<ResponsesEvent> {
+    if data.trim() == "[DONE]" {
+        return WireEvent::Known(ResponsesEvent::Sentinel);
+    }
+    classify_json(data).map(|frame| response_event(frame, || data.to_owned()))
+}
+
+pub(super) fn response_event(frame: Value, raw: impl FnOnce() -> String) -> ResponsesEvent {
+    match frame.str("type") {
+        Some("error") => ResponsesEvent::Failure(raw()),
         Some(kind) => ResponsesEvent::Frame {
-            raw: (kind == "response.failed").then(|| data.to_owned()),
+            raw: (kind == "response.failed").then(raw),
             kind: kind.to_owned(),
             frame,
         },
-        None => {
-            let error = frame.get("error").is_some_and(|error| !error.is_null());
-            if error && frame.get("output").is_none() && frame.get("status").is_none() {
-                ResponsesEvent::Failure(data.to_owned())
-            } else {
-                ResponsesEvent::Whole(frame)
-            }
-        }
-    })
+        None if error_envelope(&frame) => ResponsesEvent::Failure(raw()),
+        None => ResponsesEvent::Whole(frame),
+    }
 }
 
 /// What an output item becomes.
@@ -980,12 +1008,7 @@ impl Decoder<Completion> for ResponsesDecoder {
                         .and_then(|frame| remove_preserving_order(frame, "response"))
                         .filter(Value::is_object)
                         .unwrap_or_else(|| json!({}));
-                    let stated = response.get("status").and_then(Value::as_str);
-                    if let Some(status) = terminal_status(&kind, stated)
-                        && let Some(fields) = response.as_object_mut()
-                    {
-                        fields.insert("status".to_owned(), Value::from(status));
-                    }
+                    normalize(&kind, &mut response);
                     self.finish(response, out)
                 }
                 "response.failed" => {

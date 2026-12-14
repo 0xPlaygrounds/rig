@@ -2,6 +2,28 @@ use super::ProviderResponseError;
 use crate::error::FailureClass;
 use http::StatusCode;
 
+#[test]
+fn scrubbed_wait_fits_the_reply_and_cannot_wrap() {
+    use std::time::Duration;
+
+    use super::CompactRetryAfter;
+
+    let fields = size_of::<Option<http::HeaderMap>>() + 4 * size_of::<String>();
+    assert!(size_of::<ProviderResponseError>() <= fields + 8);
+    for millis in [0, 1, 255, 256, 0xff_ff_fd, 0xff_ff_fe, u64::MAX] {
+        let wait = Duration::from_millis(millis);
+        let hint = CompactRetryAfter::from_duration(Some(wait));
+        let expected = if millis <= 0xff_ff_fd {
+            wait
+        } else {
+            crate::driver::LONGEST_TIMER
+        };
+        assert_eq!(hint.to_duration(), Some(expected));
+        let fractional = wait.saturating_sub(Duration::from_nanos(1));
+        assert_eq!(CompactRetryAfter::from_duration(Some(fractional)), hint);
+    }
+}
+
 /// The one funnel preserves a provider's status and body across every route:
 /// a non-success HTTP response, a 2xx provider error envelope, a non-HTTP
 /// (gRPC/SDK) transport, and a transport that reported the reply as an error.

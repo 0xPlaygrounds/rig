@@ -6,6 +6,8 @@
 //! let reply = ProviderResponseError::new(http::StatusCode::TOO_MANY_REQUESTS, "slow down");
 //! assert!(reply.is_retryable());
 //! ```
+use std::time::{Duration, SystemTime};
+
 use http::StatusCode;
 
 use crate::error::FailureClass;
@@ -52,11 +54,9 @@ pub struct ProviderResponseError {
     /// Pre-classified failure class preserved when `body` was scrubbed so
     /// status-only re-classification cannot promote a final 429 to retryable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) scrubbed_class: Option<FailureClass>,
-    /// Pre-parsed `Retry-After` wait preserved when headers and body are
-    /// scrubbed so retry policies can still honor server pacing without
-    /// retaining raw headers or body text (stored in 3 padding bytes so
-    /// `ProviderResponseError` and `LinkSession` do not grow).
+    scrubbed_class: Option<FailureClass>,
+    /// Scrubbed server wait, rounded up to milliseconds so a fractional
+    /// wait equal to the remaining budget cannot admit an early retry.
     #[serde(skip)]
     pub(crate) retry_after_hint: CompactRetryAfter,
 }
@@ -73,29 +73,20 @@ pub(crate) struct CompactRetryAfter([u8; 3]);
 impl CompactRetryAfter {
     const SENTINEL: u32 = 0x00FF_FFFF;
 
-    pub(crate) fn from_duration(duration: Option<std::time::Duration>) -> Self {
-        let Some(duration) = duration else {
-            return Self([0, 0, 0]);
-        };
-        let encoded = duration
-            .as_millis()
-            .checked_add(1)
-            .and_then(|ms| u32::try_from(ms).ok())
-            .filter(|&v| v < Self::SENTINEL)
-            .unwrap_or(Self::SENTINEL);
-        let [b0, b1, b2, _] = encoded.to_le_bytes();
+    fn from_duration(duration: Option<Duration>) -> Self {
+        let encoded = duration.map_or(0, |wait| {
+            let millis = wait.as_nanos().div_ceil(1_000_000);
+            millis.saturating_add(1).min(Self::SENTINEL.into())
+        });
+        let [b0, b1, b2, ..] = encoded.to_le_bytes();
         Self([b0, b1, b2])
     }
 
-    pub(crate) fn to_duration(self) -> Option<std::time::Duration> {
-        let [b0, b1, b2] = self.0;
-        let raw = u32::from_le_bytes([b0, b1, b2, 0]);
-        match raw {
-            0 => None,
+    pub(crate) fn to_duration(self) -> Option<Duration> {
+        let [a, b, c] = self.0;
+        match u32::from_le_bytes([a, b, c, 0]) {
             Self::SENTINEL => Some(crate::driver::LONGEST_TIMER),
-            v => Some(std::time::Duration::from_millis(u64::from(
-                v.saturating_sub(1),
-            ))),
+            raw => Some(Duration::from_millis(raw.checked_sub(1)?.into())),
         }
     }
 }
@@ -124,6 +115,24 @@ impl ProviderResponseError {
             route: None,
             scrubbed_class: None,
             retry_after_hint: CompactRetryAfter::default(),
+        }
+    }
+
+    /// Keep only the status, verdict and bounded wait. New transport fields
+    /// must not pass through scrubbing by default.
+    pub(crate) fn scrubbed(self, now: impl FnOnce() -> SystemTime) -> Self {
+        let class = self.failure_class();
+        let body = match self.status {
+            Some(code) => format!("HTTP {} ({class})", code.as_u16()),
+            None => format!("provider error ({class})"),
+        };
+        Self {
+            status: self.status,
+            scrubbed_class: Some(class),
+            transient: Some(class.is_transient()),
+            refusal: class == FailureClass::Refusal,
+            retry_after_hint: CompactRetryAfter::from_duration(self.retry_after(now)),
+            ..Self::without_status(body)
         }
     }
 

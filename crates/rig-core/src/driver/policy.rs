@@ -38,12 +38,10 @@ pub trait PolicyClock: WasmCompatSend + WasmCompatSync + 'static {
     /// Future completing once [`Self::now`] reaches `at`.
     fn sleep_until(&self, at: Duration) -> WasmBoxedFuture<'static, ()>;
 
-    /// Wall-clock timestamp used for parsing HTTP-date `Retry-After` headers.
+    /// Wall time for HTTP-date `Retry-After` headers, including those read
+    /// when the HTTP transport scrubs a failure before returning it.
     fn system_time(&self) -> std::time::SystemTime {
-        let since_epoch = web_time::SystemTime::now()
-            .duration_since(web_time::UNIX_EPOCH)
-            .unwrap_or_default();
-        std::time::UNIX_EPOCH + since_epoch
+        RetryPolicy::wall_system_time()
     }
 }
 
@@ -521,6 +519,9 @@ impl RetryPolicy {
 /// Only decoded wire frames reset `idle`; SSE comments and keepalive whitespace
 /// do not. Once the first item has been delivered to the caller, no resend
 /// occurs and a subsequent stall returns [`ProviderError::Stalled`].
+/// A non-success HTTP head rules out stall resend. If its body stalls, the
+/// status and headers alone determine the failure, subject to the wire's
+/// privacy settings. Retry and fallback still apply to that failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StallPolicy {
     /// Maximum silence between frames before failing as [`ProviderError::Stalled`].
@@ -1111,6 +1112,7 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
 
         let attempt_num = self.next_attempt;
         let mut exchange = self.exchange.clone();
+        exchange.clock = Some(self.model.clock.clone());
         exchange.extensions.insert(AttemptMeta {
             call: self.call_id,
             attempt: attempt_num,

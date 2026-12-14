@@ -514,10 +514,7 @@ async fn a_cached_send_keeps_its_http_version_and_extensions() {
     let mut payload = model.wire.encode(ask(1), Mode::Unary).expect("encodes");
     *payload.request.version_mut() = http::Version::HTTP_2;
     payload.request.extensions_mut().insert(Marker);
-    let exchange = Exchange {
-        mode: Mode::Unary,
-        extensions: http::Extensions::new(),
-    };
+    let exchange = Exchange::new(Mode::Unary);
     let sent = model.transport.send(payload, exchange).await;
 
     assert!(sent.is_ok());

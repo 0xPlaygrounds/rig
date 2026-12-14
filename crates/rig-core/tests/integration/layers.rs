@@ -61,6 +61,10 @@ impl ManualClock {
 }
 
 impl PolicyClock for ManualClock {
+    fn system_time(&self) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + self.now()
+    }
+
     fn now(&self) -> Duration {
         self.inner.lock().map(|st| st.now).unwrap_or_default()
     }
@@ -82,6 +86,10 @@ impl PolicyClock for ManualClock {
 
 enum ScriptStep {
     Immediate(StatusCode, Bytes),
+    RateLimited {
+        delay: Duration,
+        retry_after: String,
+    },
     Delayed {
         delay: Duration,
         status: StatusCode,
@@ -142,6 +150,15 @@ impl HttpClientExt for ClockedHttp {
                     Ok(Response::builder()
                         .status(status)
                         .header("content-type", "application/json")
+                        .body(stream)?)
+                }
+                ScriptStep::RateLimited { delay, retry_after } => {
+                    clock.sleep_until(sent_at.saturating_add(delay)).await;
+                    let body = Bytes::from_static(b"private: try again in 9s");
+                    let stream: BoxedStream = Box::pin(futures::stream::iter([Ok(body)]));
+                    Ok(Response::builder()
+                        .status(StatusCode::TOO_MANY_REQUESTS)
+                        .header("retry-after", retry_after)
                         .body(stream)?)
                 }
                 ScriptStep::Delayed {
@@ -210,6 +227,59 @@ impl Observer for AttemptRecorder {
             g.push(attempt);
         }
     }
+}
+
+#[tokio::test]
+async fn scrubbed_dates_use_reply_time_and_must_fit_strictly_before_the_deadline() -> Result<()> {
+    use std::task::Poll::Ready;
+
+    let delay = Duration::from_secs(1);
+    let wait = Duration::from_secs(5);
+    let due = delay + wait;
+    for budget_ms in [5999, 6000, 6001] {
+        let clock = ManualClock::default();
+        let limited = ScriptStep::RateLimited {
+            delay,
+            retry_after: httpdate::fmt_http_date(clock.system_time() + due),
+        };
+        let success = ScriptStep::Immediate(StatusCode::OK, decide_ok(0.9));
+        let http = ClockedHttp::new(clock.clone(), vec![limited, success]);
+        let budget = Duration::from_millis(budget_ms);
+        let model = OpenAIConfig::new("sk-test")
+            .with_base_url("https://example.test/v1")
+            .connect(DynHttpClient::new(http.clone()))
+            .decisions("gpt-6-luna")
+            .with_clock(Arc::new(clock.clone()))
+            .layer(Deadline::total(budget))
+            .layer(RetryPolicy::new(1).with_backoff(Backoff::fixed(Duration::ZERO)))
+            .erase();
+        let call = model.call(DecisionRequest::new(
+            "retry-after",
+            vec![Question::predicate(Some("ok".into()), "ok?")],
+        ));
+        tokio::pin!(call);
+        ensure!(futures::poll!(&mut call).is_pending());
+        clock.advance(delay);
+        if budget <= due {
+            let Ready(Err(error)) = futures::poll!(&mut call) else {
+                anyhow::bail!("expected the original 429 with {budget_ms}ms budget");
+            };
+            let report = error.report();
+            ensure!(report.http_status == Some(429) && http.seen().len() == 1);
+            ensure!(report.retry_after(clock.system_time()) == Some(wait));
+            ensure!(report.provider_response_headers().is_none());
+            ensure!(!format!("{report:?}").contains("private"));
+        } else {
+            ensure!(futures::poll!(&mut call).is_pending());
+            let tick = Duration::from_millis(1);
+            clock.advance(wait.saturating_sub(tick));
+            ensure!(futures::poll!(&mut call).is_pending() && http.seen().len() == 1);
+            clock.advance(tick);
+            ensure!(matches!(futures::poll!(&mut call), Ready(Ok(_))));
+            ensure!(http.seen().get(1).is_some_and(|(at, _, _)| *at == due));
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]

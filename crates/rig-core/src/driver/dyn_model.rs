@@ -159,8 +159,8 @@ impl<Op: Operation> DynModel<Op> {
     ) -> impl Future<Output = Result<Op::Response, ProviderError>> + WasmCompatSend + 'static {
         let inner = self.inner.clone();
         let exchange = Exchange {
-            mode: Mode::Unary,
             extensions,
+            ..Exchange::new(Mode::Unary)
         };
         async move { inner.open(request, exchange)?.finish().await }
     }
@@ -177,8 +177,8 @@ impl<Op: Operation> DynModel<Op> {
         extensions: http::Extensions,
     ) -> Result<Streamed<Op>, ProviderError> {
         let exchange = Exchange {
-            mode: Mode::Streaming,
             extensions,
+            ..Exchange::new(Mode::Streaming)
         };
         self.inner.open(request, exchange)
     }
