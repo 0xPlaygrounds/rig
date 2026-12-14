@@ -51,11 +51,19 @@ fn validate_voice(voice: &VoiceId) -> Result<(), SetupError> {
     }
 }
 
-fn voice_json(voice: &VoiceId) -> Value {
-    match voice {
-        VoiceId::Named(name) => Value::String(name.clone()),
-        VoiceId::Custom { id } => json!({"id": id}),
+fn session_audio(voice: Option<&VoiceId>, format: Option<AudioFormat>) -> Option<Value> {
+    let mut audio = Map::new();
+    if let Some(format) = format {
+        audio.insert("format".to_owned(), encode_audio_format(format));
     }
+    if let Some(voice) = voice {
+        let voice = match voice {
+            VoiceId::Named(name) => Value::String(name.clone()),
+            VoiceId::Custom { id } => json!({"id": id}),
+        };
+        audio.insert("output".to_owned(), json!({"voice": voice}));
+    }
+    (!audio.is_empty()).then_some(Value::Object(audio))
 }
 
 fn permissions_json(permissions: &Permissions) -> Value {
@@ -136,51 +144,34 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
             format!("at most {MAX_HISTORY_ITEMS} startup history items are supported"),
         ));
     }
+    let responses = matches!(config.delegation, Delegation::Responses(_));
     for item in &setup.history {
         match item {
             HistoryItem::Person(_) | HistoryItem::Assistant(_) => {}
             HistoryItem::ToolCall { id, name, .. } | HistoryItem::ToolResult { id, name, .. } => {
-                if !matches!(config.delegation, Delegation::Responses(_)) {
-                    return Err(SetupError::new(
-                        "history",
-                        "tool_history",
+                let invalid = |why| SetupError::new("history", "tool_history", why);
+                if !responses {
+                    return Err(invalid(
                         "tool call/result history items on GPT Live require Delegation::Responses",
                     ));
                 }
                 if id.trim().is_empty() || name.trim().is_empty() {
-                    return Err(SetupError::new(
-                        "history",
-                        "tool_history",
-                        "tool history items require non-empty id and name",
-                    ));
+                    return Err(invalid("tool history items require non-empty id and name"));
                 }
                 if let HistoryItem::ToolCall { arguments, .. } = item
                     && !arguments.is_object()
                 {
-                    return Err(SetupError::new(
-                        "history",
-                        "tool_history",
-                        "tool call history arguments must be a JSON object",
-                    ));
+                    return Err(invalid("tool call history arguments must be a JSON object"));
                 }
             }
             HistoryItem::Backend(value) => {
-                if !matches!(config.delegation, Delegation::Responses(_)) {
-                    return Err(SetupError::new(
-                        "history",
-                        "backend",
-                        "backend history items require Delegation::Responses",
-                    ));
+                let invalid = |why| SetupError::new("history", "backend", why);
+                if !responses {
+                    return Err(invalid("backend history items require Delegation::Responses"));
                 }
-                let valid_item = value
-                    .as_object()
-                    .and_then(|obj| obj.get("type"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|kind| !kind.trim().is_empty());
-                if !valid_item {
-                    return Err(SetupError::new(
-                        "history",
-                        "backend",
+                let kind = value.get("type").and_then(Value::as_str);
+                if kind.is_none_or(|kind| kind.trim().is_empty()) {
+                    return Err(invalid(
                         "backend history item must be a JSON object with a non-empty string `type`",
                     ));
                 }
@@ -452,38 +443,34 @@ pub(super) fn startup_session<W: LiveWire>(
     config: &GptConfig,
     input_format: AudioFormat,
 ) -> Result<Value, SetupError> {
-    // A track's codec is its offer's: the format is named only where audio is in the events.
-    let format = json!({"format": encode_audio_format(input_format)});
-    let audio = (W::AUDIO == AudioRoute::Events).then_some(format);
-    let voice = setup
-        .voice
-        .as_ref()
-        .map(|voice| json!({"output": {"voice": voice_json(voice)}}));
-    let audio = merged(merged(json!({}), audio), voice);
-    let audio = Some(json!({"audio": audio})).filter(|audio| audio != &json!({"audio": {}}));
-
-    let session = json!({
-        "model": setup.model,
-        "instructions": setup.instructions,
-        "store": config.store.unwrap_or(false),
-    });
-    let delegation =
-        encode_delegation(setup, config)?.map(|delegation| json!({"delegation": delegation}));
-    let client = config.client.as_ref().map(|perms| {
-        json!({
-            "client": {
-                "data_channel": {
-                    "allowed_client_events": permissions_json(&perms.send),
-                    "allowed_server_events": permissions_json(&perms.receive),
-                }
-            }
-        })
-    });
-    let built = merged(
-        merged(merged(merged(session, audio), delegation), client),
-        setup.extra.clone(),
+    let mut session = Map::new();
+    session.insert("model".to_owned(), Value::String(setup.model.clone()));
+    session.insert(
+        "instructions".to_owned(),
+        Value::String(setup.instructions.clone()),
     );
-    Ok(built)
+    session.insert(
+        "store".to_owned(),
+        Value::Bool(config.store.unwrap_or(false)),
+    );
+    // A track's codec is its offer's: the format is named only where audio is in the events.
+    let format = (W::AUDIO == AudioRoute::Events).then_some(input_format);
+    if let Some(audio) = session_audio(setup.voice.as_ref(), format) {
+        session.insert("audio".to_owned(), audio);
+    }
+    if let Some(delegation) = encode_delegation(setup, config)? {
+        session.insert("delegation".to_owned(), delegation);
+    }
+    if let Some(perms) = &config.client {
+        let client = json!({
+            "data_channel": {
+                "allowed_client_events": permissions_json(&perms.send),
+                "allowed_server_events": permissions_json(&perms.receive),
+            }
+        });
+        session.insert("client".to_owned(), client);
+    }
+    Ok(merged(Value::Object(session), setup.extra.clone()))
 }
 
 /// Build the startup `session` payload with frontend `history` placed in
@@ -596,7 +583,7 @@ pub(super) struct GptLiveFrame<'a> {
     pub(super) error: Option<&'a RawValue>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub(super) struct GptLiveSession<'a> {
     #[serde(default, borrow)]
     pub(super) id: OptStr<'a>,
@@ -669,34 +656,25 @@ pub(super) struct DecisionItemDelete<'a> {
 
 /// Decode a `transport.*` event from a [`GptLiveFrame`].
 pub(super) fn decode_transport_event(event: &GptLiveFrame<'_>) -> Option<TransportEvent> {
-    let call_id = event
-        .call_id
-        .as_option()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let digit = event
-        .digit
-        .as_option()
-        .or_else(|| event.digits.as_option())
-        .unwrap_or_default()
-        .to_owned();
+    let call_id = || super::nonempty(event.call_id.as_option());
+    let digit = || event.digit.as_option().unwrap_or(event.digits.as_str()).to_owned();
+    let duration_ms = event.duration_ms.0;
     match event.kind.as_str() {
-        "transport.ringing" => Some(TransportEvent::Ringing { call_id }),
-        "transport.answered" => Some(TransportEvent::Answered { call_id }),
+        "transport.ringing" => Some(TransportEvent::Ringing { call_id: call_id() }),
+        "transport.answered" => Some(TransportEvent::Answered { call_id: call_id() }),
         "transport.dtmf.received" => Some(TransportEvent::DtmfReceived {
-            digit,
-            duration_ms: event.duration_ms.0,
+            digit: digit(),
+            duration_ms,
         }),
         "transport.dtmf.send" => Some(TransportEvent::DtmfSend {
-            digit,
-            duration_ms: event.duration_ms.0,
+            digit: digit(),
+            duration_ms,
         }),
         "transport.failed" => {
             let nested = parse_provider_error(event.error);
-            let code = nested.code.or_else(|| {
-                let outer = event.code.as_option().filter(|s| !s.is_empty());
-                outer.map(str::to_owned)
-            });
+            let code = nested
+                .code
+                .or_else(|| super::nonempty(event.code.as_option()));
             let message = if nested.message.is_empty() {
                 event.message.as_str().to_owned()
             } else {
@@ -946,21 +924,23 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
             Value::from(instructions.as_str()),
         );
     }
-    if let Some(voice) = &patch.voice {
-        session.insert(
-            "audio".to_owned(),
-            json!({"output": {"voice": voice_json(voice)}}),
-        );
+    if let Some(audio) = session_audio(patch.voice.as_ref(), None) {
+        session.insert("audio".to_owned(), audio);
     }
     Ok(merged(Value::Object(session), patch.extra.clone()))
+}
+
+fn raw_object(raw: &RawValue) -> Option<Map<String, Value>> {
+    match serde_json::from_str(raw.get()).ok()? {
+        Value::Object(obj) => Some(obj),
+        _ => None,
+    }
 }
 
 /// Decode a `session` raw JSON object into a [`SessionSnapshot`], preserving
 /// any unmapped fields in `extra`.
 pub(super) fn decode_session_snapshot(raw: &RawValue) -> Option<SessionSnapshot> {
-    let Value::Object(mut obj) = serde_json::from_str::<Value>(raw.get()).ok()? else {
-        return None;
-    };
+    let mut obj = raw_object(raw)?;
     let take_str = |map: &mut Map<String, Value>, key: &str| match map.get(key) {
         Some(Value::String(_)) => remove_preserving_order(map, key).and_then(|v| match v {
             Value::String(s) => Some(s),
@@ -1011,9 +991,7 @@ pub(super) fn decode_usage_event(
     raw_context: Option<&RawValue>,
 ) -> Option<(LiveUsage, Option<ContextFill>)> {
     let usage = raw_usage.and_then(|raw| {
-        let Value::Object(obj) = serde_json::from_str::<Value>(raw.get()).ok()? else {
-            return None;
-        };
+        let obj = raw_object(raw)?;
         let flat = |key: &str| obj.get(key).and_then(Value::as_u64);
         let count = |details: Option<&Map<String, Value>>, key: &str, fallback: &str| {
             let detail = details.and_then(|d| d.get(key)).and_then(Value::as_u64);
@@ -1040,9 +1018,7 @@ pub(super) fn decode_usage_event(
     });
 
     let context = raw_context.and_then(|raw| {
-        let Value::Object(obj) = serde_json::from_str::<Value>(raw.get()).ok()? else {
-            return None;
-        };
+        let obj = raw_object(raw)?;
         let ratio = obj
             .get("usage_ratio")
             .or_else(|| obj.get("ratio"))

@@ -928,23 +928,15 @@ impl<W: LiveWire> GptLive<W> {
                 for item in std::mem::take(&mut self.backend_history) {
                     send(out, json!({"type": "response.item.create", "item": item}))?;
                 }
-                let parsed_session = event
+                let info = event
                     .session
-                    .and_then(|raw| serde_json::from_str::<GptLiveSession<'_>>(raw.get()).ok());
-                let (session, model) = match parsed_session {
-                    Some(info) => {
-                        let model = info.model.into_owned();
-                        let model = if model.is_empty() {
-                            self.configured_model.clone()
-                        } else {
-                            model
-                        };
-                        (
-                            Some(info.id.into_owned()).filter(|id| !id.is_empty()),
-                            model,
-                        )
-                    }
-                    None => (None, self.configured_model.clone()),
+                    .and_then(|raw| serde_json::from_str::<GptLiveSession<'_>>(raw.get()).ok())
+                    .unwrap_or_default();
+                let session = Some(info.id.into_owned()).filter(|id| !id.is_empty());
+                let model = if info.model.as_str().is_empty() {
+                    self.configured_model.clone()
+                } else {
+                    info.model.into_owned()
                 };
                 out.emit(LiveEvent::Ready {
                     session,
@@ -1208,15 +1200,6 @@ impl<W: LiveWire> GptLive<W> {
                     )?;
                 }
             }
-            "transport.ringing"
-            | "transport.answered"
-            | "transport.dtmf.received"
-            | "transport.dtmf.send"
-            | "transport.failed" => {
-                if let Some(transport) = decode_transport_event(&event) {
-                    out.emit(LiveEvent::Native(GptLiveEvent::Transport(transport)))?;
-                }
-            }
             "info" => {
                 let code = nonempty(event.code.as_option());
                 let message = event.message.into_owned();
@@ -1369,7 +1352,9 @@ impl<W: LiveWire> GptLive<W> {
             }
             "error" => self.handle_error(&event, None, parse_provider_error(event.error), out)?,
             _ => {
-                if self.options.raw_events {
+                if let Some(transport) = decode_transport_event(&event) {
+                    out.emit(LiveEvent::Native(GptLiveEvent::Transport(transport)))?;
+                } else if self.options.raw_events {
                     out.emit(LiveEvent::Raw(RawFrame {
                         kind: event.kind.into_owned(),
                         body: frame,
