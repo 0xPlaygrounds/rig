@@ -86,6 +86,24 @@ mod semantic_lifecycle {
     }
 
     #[test]
+    fn semantic_ownership_boundaries() {
+        let mut bench = ready();
+        let id = bench.native(GptLiveControl::Describe);
+        assert_eq!(ack(&mut bench, id, "session.updated"), 1);
+        let duplicate = LiveInput::Control(id, LiveControl::Native(GptLiveControl::Describe));
+        assert!(bench.session.command(Duration::ZERO, duplicate).is_ok());
+        let refused = bench.told().iter().any(|e| matches!(e, LiveEvent::Refused { command, .. } if *command == id));
+        let late = ack(&mut bench, id, "session.updated");
+        let mut bench = ready();
+        delegate(&mut bench, "a");
+        let raw = r#"{"type":"decision.completed","delegation_id":"a","decision":{"answers":[]},"decision":{"answers":[]}}"#;
+        bench.link.script().inbound.push_back(Recv::Frame(LiveLane::Control, raw.to_owned()));
+        let _ = bench.turn();
+        let owned = bench.told().iter().any(|e| matches!(e, LiveEvent::Native(GptLiveEvent::DecisionFailed { delegation: Some(id), .. }) if id == "a"));
+        println!("OWNERSHIP reuse_refused={refused} late_accepted={late} duplicate_payload_owned_failure={owned}");
+    }
+
+    #[test]
     fn semantic_receipts_at_257() {
         for deadline in [None, Some(Duration::from_secs(5))] {
             let mut bench = start(GptLive::new(setup(true)).with_receipt_deadline(deadline));
