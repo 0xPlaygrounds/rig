@@ -35,8 +35,14 @@ jobs:
           tree="$RUNNER_TEMP/semantic-fmt"
           git worktree add --detach "$tree" "$HEAD_SHA"
           trap 'git worktree remove --force "$tree"' EXIT
-          (cd "$tree" && cargo fmt --all)
-          git -C "$tree" diff --binary HEAD > "$RUNNER_TEMP/semantic-fmt.patch"
+          cd "$tree"
+          cargo fmt --all
+          git status --porcelain -z | while IFS= read -r -d '' entry; do
+            [[ $entry == ' M '*.rs ]] || { printf 'Unexpected change: %q\n' "$entry"; exit 1; }
+          done
+          metadata=$(git diff --summary HEAD)
+          [[ -z $metadata ]] || { echo 'Unexpected file metadata change'; exit 1; }
+          git diff --no-ext-diff --no-textconv --diff-filter=M HEAD -- '*.rs' > "$RUNNER_TEMP/semantic-fmt.patch"
 
       - name: Upload formatting patch
         id: fmt_upload
@@ -45,6 +51,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: semantic-fmt
+          overwrite: true
           path: ${{ runner.temp }}/semantic-fmt.patch
           if-no-files-found: error
           retention-days: 1
