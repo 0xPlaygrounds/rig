@@ -22,22 +22,23 @@
 
 use std::collections::BTreeMap;
 
+use serde::Deserialize;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde_json::{Map, Value, json};
 
 use crate::completion::Usage;
 use crate::decision::{
-    Answer, ChoiceOption, ChoiceValue, Decide, DecisionInput, DecisionMessage, DecisionPart,
-    DecisionRequest, DecisionResponse, Question, ScoreLevel, validate_question,
+    Answer, ChoiceValue, Decide, DecisionInput, DecisionMessage, DecisionPart, DecisionRequest,
+    DecisionResponse, Question, validate_question,
 };
 use crate::error::{EncodeError, ProviderError};
 use crate::http_client::NoRedirects;
-use crate::json_utils::remove_preserving_order;
 use crate::wire::{
     Body, Decoder, Descriptor, Encoded, Flow, Mode, Out, Wire, WireEvent, WireFrame,
 };
 
 use super::OpenAIConfig;
-use super::wire::encoded;
+use super::wire::{chat::reported, encoded};
 
 /// OpenAI's Decisions wire (`POST .../decisions`).
 #[derive(Clone, Debug, PartialEq)]
@@ -60,8 +61,14 @@ impl Decisions {
 
 /// Scrubbed decoder for OpenAI Decisions JSON replies.
 ///
-/// Parse failures report only the JSON error category and line/column position,
-/// never quoting rejected input values.
+/// Distribution keys must be unique after conversion to the answer's key type.
+/// HTTP checks repeated distribution members before they collapse into a map.
+/// Weights need not sum to one or favor the selected alternative.
+///
+/// Missing token counts stay absent. Reported counts must be unsigned integers,
+/// including detail counts. A nested cache read takes precedence over a flat one.
+/// Unknown root fields are retained. A non-null refusal takes precedence over
+/// answer data. Errors never quote rejected input values.
 #[derive(Default)]
 pub struct DecisionsDecoder;
 
@@ -73,8 +80,8 @@ impl Decoder<Decide> for DecisionsDecoder {
     }
 
     fn decode(&mut self, event: Self::Event, out: Out<'_, Decide>) -> Result<Flow, ProviderError> {
-        let value: Value = serde_json::from_slice(&event).map_err(scrubbed_json_error)?;
-        let response = decode_response(value)?;
+        let reply: Reply = serde_json::from_slice(&event).map_err(scrubbed_json_error)?;
+        let response = reply.decode()?;
         Ok(out.end(response))
     }
 }
@@ -215,36 +222,15 @@ fn encode_message(message: DecisionMessage) -> Result<Value, EncodeError> {
     }))
 }
 
-fn encode_instructions(value: Value) -> Result<String, EncodeError> {
-    match value {
-        Value::String(text) => Ok(text),
-        other => Ok(serde_json::to_string(&other)?),
-    }
-}
-
-fn encode_choice_option(option: ChoiceOption) -> Value {
-    match option.description {
-        None => option.value.to_json_value(),
-        Some(description) => json!({
-            "value": option.value.to_json_value(),
-            "description": description,
-        }),
-    }
-}
-
-fn encode_score_level(level: ScoreLevel) -> Value {
-    match level.description {
-        None => Value::from(level.value),
-        Some(description) => json!({
-            "value": level.value,
-            "description": description,
-        }),
+fn alternative(value: Value, description: Option<Value>) -> Value {
+    match description {
+        None => value,
+        Some(description) => json!({ "value": value, "description": description }),
     }
 }
 
 pub(crate) fn encode_question(question: Question) -> Result<Value, EncodeError> {
-    let mut obj = Map::new();
-    match question {
+    let (kind, name, instructions, options) = match question {
         Question::Predicate {
             name,
             instructions,
@@ -255,51 +241,43 @@ pub(crate) fn encode_question(question: Question) -> Result<Value, EncodeError> 
                     "OpenAI Decisions predicate questions do not accept criteria",
                 ));
             }
-            obj.insert("type".into(), Value::String("predicate".into()));
-            if let Some(name) = name {
-                obj.insert("name".into(), Value::String(name));
-            }
-            obj.insert(
-                "instructions".into(),
-                Value::String(encode_instructions(instructions)?),
-            );
+            ("predicate", name, instructions, None)
         }
         Question::Choice {
             name,
             instructions,
             choices,
         } => {
-            obj.insert("type".into(), Value::String("choice".into()));
-            if let Some(name) = name {
-                obj.insert("name".into(), Value::String(name));
-            }
-            obj.insert(
-                "instructions".into(),
-                Value::String(encode_instructions(instructions)?),
-            );
-            obj.insert(
-                "choices".into(),
-                Value::Array(choices.into_iter().map(encode_choice_option).collect()),
-            );
+            let choices = choices
+                .into_iter()
+                .map(|c| alternative(c.value.to_json_value(), c.description))
+                .collect();
+            ("choice", name, instructions, Some(("choices", choices)))
         }
         Question::Score {
             name,
             instructions,
             levels,
         } => {
-            obj.insert("type".into(), Value::String("score".into()));
-            if let Some(name) = name {
-                obj.insert("name".into(), Value::String(name));
-            }
-            obj.insert(
-                "instructions".into(),
-                Value::String(encode_instructions(instructions)?),
-            );
-            obj.insert(
-                "levels".into(),
-                Value::Array(levels.into_iter().map(encode_score_level).collect()),
-            );
+            let levels = levels
+                .into_iter()
+                .map(|l| alternative(l.value.into(), l.description))
+                .collect();
+            ("score", name, instructions, Some(("levels", levels)))
         }
+    };
+    let mut obj = Map::new();
+    obj.insert("type".into(), kind.into());
+    if let Some(name) = name {
+        obj.insert("name".into(), Value::String(name));
+    }
+    let instructions = match instructions {
+        Value::String(text) => text,
+        other => serde_json::to_string(&other)?,
+    };
+    obj.insert("instructions".into(), Value::String(instructions));
+    if let Some((key, options)) = options {
+        obj.insert(key.into(), Value::Array(options));
     }
     Ok(Value::Object(obj))
 }
@@ -322,332 +300,238 @@ fn decode_error(position: &str, category: &str) -> ProviderError {
     ProviderError::Response(format!("decisions decode error ({category} at {position})"))
 }
 
+#[derive(Deserialize)]
+struct Reply {
+    model: Option<String>,
+    usage: Option<Value>,
+    answers: Vec<WireAnswer>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
 pub(crate) fn decode_response(value: Value) -> Result<DecisionResponse, ProviderError> {
-    let Value::Object(mut obj) = value else {
-        return Err(decode_error("root", "expected_object"));
-    };
-    let model = match remove_preserving_order(&mut obj, "model") {
-        Some(Value::String(model)) => Some(model),
-        Some(Value::Null) | None => None,
-        Some(_) => return Err(decode_error("model", "expected_string")),
-    };
-    let usage = match remove_preserving_order(&mut obj, "usage") {
-        Some(Value::Object(usage_obj)) => Some(decode_usage(&usage_obj)),
-        Some(Value::Null) | None => None,
-        Some(_) => return Err(decode_error("usage", "expected_object")),
-    };
-    let raw_answers = match remove_preserving_order(&mut obj, "answers") {
-        Some(Value::Array(items)) => items,
-        _ => return Err(decode_error("answers", "expected_array")),
-    };
-    let mut answers = Vec::with_capacity(raw_answers.len());
-    for (idx, item) in raw_answers.into_iter().enumerate() {
-        answers.push(decode_answer(idx, item)?);
-    }
-    let extra: BTreeMap<String, Value> = obj.into_iter().collect();
-    Ok(DecisionResponse {
-        answers,
-        model,
-        usage,
-        extra,
-        provider_request_id: None,
-    })
+    crate::json_utils::from_value::<Reply>(&value)
+        .map_err(scrubbed_json_error)?
+        .decode()
 }
 
-fn decode_usage(obj: &Map<String, Value>) -> Usage {
-    let input = obj.get("input_tokens").and_then(Value::as_u64);
-    let output = obj.get("output_tokens").and_then(Value::as_u64);
-    let total = obj.get("total_tokens").and_then(Value::as_u64);
-    let cached = obj
-        .get("input_tokens_details")
-        .and_then(Value::as_object)
-        .and_then(|details| details.get("cached_tokens"))
-        .and_then(Value::as_u64)
-        .or_else(|| obj.get("cached_input_tokens").and_then(Value::as_u64));
-    Usage::new()
-        .input_tokens(input)
-        .output_tokens(output)
-        .total_tokens(total)
-        .cached_input_tokens(cached)
-}
-
-fn decode_answer(index: usize, value: Value) -> Result<Answer, ProviderError> {
-    let Value::Object(mut obj) = value else {
-        return Err(decode_error(
-            &format!("answers[{index}]"),
-            "expected_object",
-        ));
-    };
-    let name = match remove_preserving_order(&mut obj, "name") {
-        Some(Value::String(name)) => Some(name),
-        Some(Value::Null) | None => None,
-        Some(_) => {
-            return Err(decode_error(
-                &format!("answers[{index}].name"),
-                "expected_string",
-            ));
-        }
-    };
-    if let Some(refusal) = remove_preserving_order(&mut obj, "refusal").filter(|v| !v.is_null()) {
-        let reason = match refusal {
-            Value::String(reason) => Some(reason),
-            Value::Object(ref map) => map
-                .get("reason")
-                .or_else(|| map.get("message"))
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            _ => {
-                return Err(decode_error(
-                    &format!("answers[{index}].refusal"),
-                    "expected_string_or_object",
-                ));
-            }
-        };
-        return Ok(Answer::Refusal { name, reason });
-    }
-    let kind = remove_preserving_order(&mut obj, "type")
-        .and_then(|v| match v {
-            Value::String(s) => Some(s),
-            _ => None,
+impl Reply {
+    fn decode(self) -> Result<DecisionResponse, ProviderError> {
+        Ok(DecisionResponse {
+            model: self.model,
+            usage: self.usage.as_ref().map(decode_usage).transpose()?,
+            answers: self
+                .answers
+                .into_iter()
+                .enumerate()
+                .map(|(index, answer)| answer.decode(index))
+                .collect::<Result<_, _>>()?,
+            extra: self.extra,
+            provider_request_id: None,
         })
-        .ok_or_else(|| decode_error(&format!("answers[{index}].type"), "missing_or_invalid"))?;
-    match kind.as_str() {
-        "refusal" => {
-            let reason = remove_preserving_order(&mut obj, "reason")
-                .or_else(|| remove_preserving_order(&mut obj, "message"))
-                .and_then(|v| match v {
-                    Value::String(s) => Some(s),
-                    _ => None,
-                });
-            Ok(Answer::Refusal { name, reason })
-        }
-        "predicate" => {
-            let probability = required_f64(&obj, "probability", index)?;
-            let distribution = remove_preserving_order(&mut obj, "distribution")
-                .filter(|v| !v.is_null())
-                .map(|v| decode_predicate_distribution(v, index))
-                .transpose()?;
-            Ok(Answer::Predicate {
-                name,
-                probability,
-                distribution,
-            })
-        }
-        "choice" => {
-            let choice_raw = remove_preserving_order(&mut obj, "choice")
-                .ok_or_else(|| decode_error(&format!("answers[{index}].choice"), "missing"))?;
-            let choice = decode_choice_value(choice_raw, &format!("answers[{index}].choice"))?;
-            let confidence = optional_f64(&obj, "confidence", index)?;
-            let distribution = remove_preserving_order(&mut obj, "distribution")
-                .filter(|v| !v.is_null())
-                .map(|v| decode_choice_distribution(v, index))
-                .transpose()?;
-            Ok(Answer::Choice {
-                name,
-                choice,
-                confidence,
-                distribution,
-            })
-        }
-        "score" => {
-            let score = required_f64(&obj, "score", index)?;
-            let confidence = optional_f64(&obj, "confidence", index)?;
-            let distribution = remove_preserving_order(&mut obj, "distribution")
-                .filter(|v| !v.is_null())
-                .map(|v| decode_score_distribution(v, index))
-                .transpose()?;
-            Ok(Answer::Score {
-                name,
-                score,
-                confidence,
-                distribution,
-                legend: None,
-            })
-        }
-        _ => Err(decode_error(
-            &format!("answers[{index}].type"),
-            "unknown_answer_type",
-        )),
     }
 }
 
-fn required_f64(obj: &Map<String, Value>, field: &str, index: usize) -> Result<f64, ProviderError> {
-    let value = obj
-        .get(field)
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite())
-        .ok_or_else(|| decode_error(&format!("answers[{index}].{field}"), "expected_number"))?;
-    Ok(value)
-}
-
-fn optional_f64(
-    obj: &Map<String, Value>,
-    field: &str,
-    index: usize,
-) -> Result<Option<f64>, ProviderError> {
-    match obj.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => value
-            .as_f64()
-            .filter(|v| v.is_finite())
-            .map(Some)
-            .ok_or_else(|| decode_error(&format!("answers[{index}].{field}"), "expected_number")),
+fn decode_usage(usage: &Value) -> Result<Usage, ProviderError> {
+    if !usage.is_object() {
+        return Err(decode_error("usage", "expected_object"));
     }
-}
-
-fn decode_choice_value(value: Value, position: &str) -> Result<ChoiceValue, ProviderError> {
-    match value {
-        Value::Bool(flag) => Ok(ChoiceValue::Boolean(flag)),
-        Value::String(label) => Ok(ChoiceValue::String(label)),
-        _ => Err(decode_error(position, "expected_boolean_or_string")),
+    for key in ["input_tokens_details", "output_tokens_details"] {
+        if usage.get(key).is_some_and(|v| !v.is_object()) {
+            return Err(decode_error(key, "expected_object"));
+        }
     }
+    let count = |path: &str| {
+        usage
+            .pointer(path)
+            .map(|v| v.as_u64().ok_or_else(|| decode_error(path, "expected_count")))
+            .transpose()
+    };
+    let cached = count("/input_tokens_details/cached_tokens")?.or(count("/cached_input_tokens")?);
+    let cost = reported::cost(Some(usage), &Map::new());
+    if usage.get("cost").is_some() && cost.is_none() {
+        return Err(decode_error("usage.cost", "invalid_cost"));
+    }
+    Ok(Usage::new()
+        .input_tokens(count("/input_tokens")?)
+        .output_tokens(count("/output_tokens")?)
+        .total_tokens(count("/total_tokens")?)
+        .cached_input_tokens(cached)
+        .cache_creation_input_tokens(count("/input_tokens_details/cache_write_tokens")?)
+        .reasoning_tokens(count("/output_tokens_details/reasoning_tokens")?)
+        .cost(cost))
 }
 
-fn decode_predicate_distribution(
-    value: Value,
-    index: usize,
-) -> Result<BTreeMap<ChoiceValue, f64>, ProviderError> {
-    let raw = decode_choice_distribution(value, index)?;
-    let mut out = BTreeMap::new();
-    for (k, p) in raw {
-        let key = match k {
-            ChoiceValue::String(ref label) if label == "true" => ChoiceValue::Boolean(true),
-            ChoiceValue::String(ref label) if label == "false" => ChoiceValue::Boolean(false),
-            other => other,
+#[derive(Deserialize)]
+struct WireAnswer {
+    name: Option<String>,
+    distribution: Option<Distribution>,
+    #[serde(flatten)]
+    fields: Map<String, Value>,
+}
+
+fn refusal_reason(fields: &Map<String, Value>) -> Option<String> {
+    fields
+        .get("reason")
+        .or_else(|| fields.get("message"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn number(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|n| n.is_finite())
+}
+
+impl WireAnswer {
+    fn decode(self, index: usize) -> Result<Answer, ProviderError> {
+        let name = self.name;
+        let mut fields = self.fields;
+        let error = |field: &str, category| {
+            decode_error(&format!("answers[{index}].{field}"), category)
         };
+        if let Some(refusal) = fields.remove("refusal").filter(|v| !v.is_null()) {
+            let reason = match refusal {
+                Value::String(reason) => Some(reason),
+                Value::Object(obj) => refusal_reason(&obj),
+                _ => return Err(error("refusal", "expected_string_or_object")),
+            };
+            return Ok(Answer::Refusal { name, reason });
+        }
+        let required = |key: &str| {
+            fields
+                .get(key)
+                .and_then(number)
+                .ok_or_else(|| error(key, "expected_number"))
+        };
+        let confidence = || match fields.get("confidence") {
+            None | Some(Value::Null) => Ok(None),
+            Some(_) => required("confidence").map(Some),
+        };
+        let choices = |normalize: fn(ChoiceValue) -> ChoiceValue| {
+            decode_distribution(
+                self.distribution.as_ref(),
+                index,
+                &["choice", "value"],
+                |s| Some(normalize(s.into())),
+                |v| ChoiceValue::deserialize(v).ok().map(normalize),
+            )
+        };
+        match fields.get("type").and_then(Value::as_str) {
+            Some("refusal") => Ok(Answer::Refusal {
+                name,
+                reason: refusal_reason(&fields),
+            }),
+            Some("predicate") => Ok(Answer::Predicate {
+                name,
+                probability: required("probability")?,
+                distribution: choices(|key| match key {
+                    ChoiceValue::String(s) if s == "true" => true.into(),
+                    ChoiceValue::String(s) if s == "false" => false.into(),
+                    other => other,
+                })?,
+            }),
+            Some("choice") => Ok(Answer::Choice {
+                name,
+                choice: fields
+                    .get("choice")
+                    .and_then(|v| ChoiceValue::deserialize(v).ok())
+                    .ok_or_else(|| error("choice", "expected_boolean_or_string"))?,
+                confidence: confidence()?,
+                distribution: choices(std::convert::identity)?,
+            }),
+            Some("score") => Ok(Answer::Score {
+                name,
+                score: required("score")?,
+                confidence: confidence()?,
+                distribution: decode_distribution(
+                    self.distribution.as_ref(),
+                    index,
+                    &["level", "score", "value"],
+                    |s| s.parse().ok(),
+                    Value::as_i64,
+                )?,
+                legend: None,
+            }),
+            _ => Err(error("type", "unknown_answer_type")),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Distribution {
+    Rows(Vec<Members>),
+    Object(Members),
+    // Defer the shape error until we know the answer is not a refusal.
+    Invalid(IgnoredAny),
+}
+
+// A JSON map would discard repeated members before the typed key check.
+struct Members(Vec<(String, Value)>);
+
+impl<'de> Deserialize<'de> for Members {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Collect;
+        impl<'de> Visitor<'de> for Collect {
+            type Value = Members;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a distribution object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Members, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    entries.push(entry);
+                }
+                Ok(Members(entries))
+            }
+        }
+        d.deserialize_map(Collect)
+    }
+}
+
+fn decode_distribution<K: Ord>(
+    distribution: Option<&Distribution>,
+    index: usize,
+    aliases: &[&str],
+    label: impl Fn(&str) -> Option<K>,
+    value: impl Fn(&Value) -> Option<K>,
+) -> Result<Option<BTreeMap<K, f64>>, ProviderError> {
+    let error = |category| decode_error(&format!("answers[{index}].distribution"), category);
+    let mut out = BTreeMap::new();
+    let mut insert = |key: Option<K>, probability: &Value| {
+        let key = key.ok_or_else(|| error("invalid_key"))?;
+        let p = number(probability).ok_or_else(|| error("expected_number"))?;
         if out.insert(key, p).is_some() {
-            return Err(decode_error(
-                &format!("answers[{index}].distribution"),
-                "duplicate_key",
-            ));
+            return Err(error("duplicate_key"));
         }
+        Ok(())
+    };
+    match distribution {
+        None => return Ok(None),
+        Some(Distribution::Object(Members(entries))) => {
+            for (key, p) in entries {
+                insert(label(key), p)?;
+            }
+        }
+        Some(Distribution::Rows(rows)) => {
+            for Members(fields) in rows {
+                let field = |names: &[&str]| {
+                    let mut found = fields.iter().filter(|(k, _)| names.contains(&k.as_str()));
+                    let (_, v) = found.next().ok_or_else(|| error("missing_field"))?;
+                    if found.next().is_some() {
+                        return Err(error("duplicate_key"));
+                    }
+                    Ok(v)
+                };
+                insert(value(field(aliases)?), field(&["probability"])?)?;
+            }
+        }
+        Some(Distribution::Invalid(_)) => return Err(error("expected_object_or_array")),
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
-fn decode_choice_distribution(
-    value: Value,
-    index: usize,
-) -> Result<BTreeMap<ChoiceValue, f64>, ProviderError> {
-    let mut out = BTreeMap::new();
-    match value {
-        Value::Object(map) => {
-            for (k, v) in map {
-                let p = v.as_f64().filter(|p| p.is_finite()).ok_or_else(|| {
-                    decode_error(&format!("answers[{index}].distribution"), "expected_number")
-                })?;
-                if out.insert(ChoiceValue::String(k), p).is_some() {
-                    return Err(decode_error(
-                        &format!("answers[{index}].distribution"),
-                        "duplicate_key",
-                    ));
-                }
-            }
-            Ok(out)
-        }
-        Value::Array(items) => {
-            for (entry_idx, entry) in items.into_iter().enumerate() {
-                let Value::Object(mut map) = entry else {
-                    return Err(decode_error(
-                        &format!("answers[{index}].distribution[{entry_idx}]"),
-                        "expected_object",
-                    ));
-                };
-                let key_val = remove_preserving_order(&mut map, "choice")
-                    .or_else(|| remove_preserving_order(&mut map, "value"))
-                    .ok_or_else(|| {
-                        decode_error(
-                            &format!("answers[{index}].distribution[{entry_idx}].value"),
-                            "missing",
-                        )
-                    })?;
-                let key = decode_choice_value(
-                    key_val,
-                    &format!("answers[{index}].distribution[{entry_idx}].value"),
-                )?;
-                let p = map
-                    .get("probability")
-                    .and_then(Value::as_f64)
-                    .filter(|p| p.is_finite())
-                    .ok_or_else(|| {
-                        decode_error(
-                            &format!("answers[{index}].distribution[{entry_idx}].probability"),
-                            "expected_number",
-                        )
-                    })?;
-                if out.insert(key, p).is_some() {
-                    return Err(decode_error(
-                        &format!("answers[{index}].distribution[{entry_idx}].value"),
-                        "duplicate_key",
-                    ));
-                }
-            }
-            Ok(out)
-        }
-        _ => Err(decode_error(
-            &format!("answers[{index}].distribution"),
-            "expected_object_or_array",
-        )),
-    }
-}
-
-fn decode_score_distribution(
-    value: Value,
-    index: usize,
-) -> Result<BTreeMap<i64, f64>, ProviderError> {
-    let mut out = BTreeMap::new();
-    match value {
-        Value::Object(map) => {
-            for (k, v) in map {
-                let level = k.parse::<i64>().map_err(|_| {
-                    decode_error(
-                        &format!("answers[{index}].distribution"),
-                        "expected_integer_key",
-                    )
-                })?;
-                let p = v.as_f64().filter(|p| p.is_finite()).ok_or_else(|| {
-                    decode_error(&format!("answers[{index}].distribution"), "expected_number")
-                })?;
-                out.insert(level, p);
-            }
-            Ok(out)
-        }
-        Value::Array(items) => {
-            for (entry_idx, entry) in items.into_iter().enumerate() {
-                let Value::Object(map) = entry else {
-                    return Err(decode_error(
-                        &format!("answers[{index}].distribution[{entry_idx}]"),
-                        "expected_object",
-                    ));
-                };
-                let level = map
-                    .get("level")
-                    .or_else(|| map.get("score"))
-                    .or_else(|| map.get("value"))
-                    .and_then(Value::as_i64)
-                    .ok_or_else(|| {
-                        decode_error(
-                            &format!("answers[{index}].distribution[{entry_idx}].level"),
-                            "expected_integer",
-                        )
-                    })?;
-                let p = map
-                    .get("probability")
-                    .and_then(Value::as_f64)
-                    .filter(|p| p.is_finite())
-                    .ok_or_else(|| {
-                        decode_error(
-                            &format!("answers[{index}].distribution[{entry_idx}].probability"),
-                            "expected_number",
-                        )
-                    })?;
-                out.insert(level, p);
-            }
-            Ok(out)
-        }
-        _ => Err(decode_error(
-            &format!("answers[{index}].distribution"),
-            "expected_object_or_array",
-        )),
-    }
-}
+#[cfg(test)]
+mod tests;

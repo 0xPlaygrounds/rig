@@ -126,6 +126,129 @@ fn joined_and_mapped_queries_collect_and_decode_in_order() -> anyhow::Result<()>
 }
 
 #[test]
+fn live_uses_the_http_contract_only_for_the_matching_delegation() -> anyhow::Result<()> {
+    use crate::live::tests::Bench;
+    use crate::live::{LiveEvent::Native, LiveSetup};
+    use crate::providers::openai::gpt_live::GptLiveEvent::{Decided, DecisionFailed, Delegated};
+    use crate::providers::openai::gpt_live::{Delegation, GptLive};
+    use crate::wire::{WireFrame, decode_reply};
+
+    let wire = OpenAIConfig::new("").decisions("gpt-6-luna");
+    let flag = json!({"type":"choice", "name":"c", "choice":"true", "distribution":{"true":1.0}});
+    let predicate = |p: f64| json!({"type":"predicate", "name":"p", "probability":p});
+    for (other, expected) in [
+        (ChoiceValue::from(false), ChoiceValue::from(true)),
+        (ChoiceValue::from("true"), ChoiceValue::from("true")),
+    ] {
+        let questions = vec![
+            Question::predicate(Some("p".into()), "Ready?"),
+            Question::choice(
+                Some("c".into()),
+                "Pick",
+                vec![ChoiceOption::new(true), ChoiceOption::new(other)],
+            ),
+        ];
+        let machine = GptLive::new(LiveSetup {
+            model: "gpt-live-1".into(),
+            voice: Some("marin".into()),
+            ..LiveSetup::default()
+        })
+        .with_delegation(Delegation::Decisions {
+            model: wire.model.clone(),
+            questions: questions.clone(),
+        });
+        let request = DecisionRequest::new("state", questions);
+        let mut bench = Bench::open(machine);
+        bench.read([json!({"type":"session.started", "session":{"id":"s", "model":"gpt-live-1"}})]);
+        for (i, (answers, valid)) in [
+            (json!([flag, predicate(0.0)]), true),
+            (json!([flag, {"name":"p", "refusal":"no"}]), true),
+            (json!([flag, predicate(-0.1)]), false),
+            (json!([flag, predicate(1.2)]), false),
+            (json!([flag]), false),
+            (json!([flag, {"name":"c", "type":"predicate", "probability":0.5}]), false),
+            (json!([flag, {"name":"p", "type":"choice", "choice":true}]), false),
+            (json!([predicate(1.0), {"name":"c", "type":"choice", "choice":"unknown"}]), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("delegation_{i}");
+            bench.read([json!({
+                "type":"session.delegation.created", "delegation":{"id":id, "target":"decisions"}
+            })]);
+            ensure!(bench.told().iter().any(|event| matches!(event,
+                Native(Delegated { delegation, .. }) if delegation == &id
+            )));
+            if i == 0 {
+                bench.read([
+                    json!({"type":"decision.completed", "trigger_id":"t", "answers":[flag]}),
+                    json!({"type":"decision.completed", "trigger_id":"u", "answers":[predicate(1.2)]}),
+                ]);
+                let events = bench.told();
+                let [
+                    Native(Decided { decision, .. }),
+                    Native(DecisionFailed { delegation: None, .. }),
+                ] = events.as_slice() else {
+                    anyhow::bail!("triggers must check bounds without applying pending questions");
+                };
+                ensure!(matches!(decision.answers.as_slice(),
+                    [Answer::Choice { choice, .. }] if choice.as_str() == Some("true")
+                ));
+            }
+            let body = json!({"answers":answers});
+            let frame = WireFrame::Bytes(serde_json::to_vec(&body)?);
+            let http = decode_reply(&wire, &request, Mode::Unary, [frame]);
+            ensure!(http.is_ok() == valid);
+            bench.read([json!({"type":"decision.event", "delegation_id":id,
+                "event":{"type":"decision.completed", "decision":body}})]);
+            match (http, bench.told().as_slice()) {
+                (Ok(reply), [Native(Decided { decision, .. })]) => {
+                    ensure!(decision.answers == reply.answers);
+                    ensure!(matches!(decision.answers.last(), Some(Answer::Choice {
+                        choice, distribution: Some(dist), ..
+                    }) if choice == &expected && dist.contains_key(&expected)));
+                }
+                (Err(_), [Native(DecisionFailed { delegation: Some(d), .. })]) if d == &id => {}
+                _ => anyhow::bail!("HTTP and Live disagreed on case {i}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn direct_score_decoders_agree_on_rubric_and_bounds() -> anyhow::Result<()> {
+    let typed = Score::new("Rate", [(Risk::Low, "low"), (Risk::High, "high")])?;
+    let dynamic = DynamicScore::new("Rate", ["low", "high"])?;
+    for (index, p, high, valid) in [
+        (1, 1.0, "high", true),
+        (-1, 0.5, "high", false),
+        (2, 0.5, "high", false),
+        (1, f64::NAN, "high", false),
+        (1, 1.0, "low", false),
+    ] {
+        let answers = [Answer::Score {
+            name: None,
+            score: 0.5,
+            confidence: Some(1.0),
+            distribution: Some(BTreeMap::from([(0, 0.0), (index, p)])),
+            legend: Some(BTreeMap::from([(0, json!("low")), (1, json!(high))])),
+        }];
+        ensure!(typed.decode(&answers).is_ok() == valid);
+        ensure!(dynamic.decode(&answers).is_ok() == valid);
+        if valid {
+            let (a, _) = typed.decode(&answers)?;
+            let (b, _) = dynamic.decode(&answers)?;
+            ensure!(a.probabilities.get(&Risk::High) == Some(&p));
+            ensure!(b.probabilities.get(&1) == Some(&p));
+            ensure!(b.legend.get(&1) == Some(&json!("high")));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn image_detail_round_trips_original_and_other() -> anyhow::Result<()> {
     ensure!(serde_json::to_value(ImageDetail::Original)? == json!("original"));
     ensure!(serde_json::to_value(ImageDetail::Other("ultra".into()))? == json!("ultra"));

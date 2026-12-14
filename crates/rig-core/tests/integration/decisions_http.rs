@@ -282,6 +282,53 @@ async fn openai_decisions_scrubs_http_prose_decode_values_and_rejects_redirects(
     Ok(())
 }
 
+#[tokio::test]
+async fn distribution_keys_are_unique_before_and_after_conversion() -> Result<()> {
+    let call = |question: Question, answer: &str, distribution: &str| {
+        let body = format!(r#"{{"answers":[{{{answer},"distribution":{distribution}}}]}}"#);
+        async move {
+            OpenAIConfig::new("offline")
+                .connect(DynHttpClient::new(FixedReplyHttp {
+                    status: StatusCode::OK,
+                    body: Bytes::from(body),
+                    location: None,
+                }))
+                .decisions("gpt-6-luna")
+                .call(DecisionRequest::new("hi", vec![question]))
+                .await
+        }
+    };
+    let score = Question::score(None, "rate", vec![ScoreLevel::new(0), ScoreLevel::new(1)]);
+    let selected = r#""type":"score","score":0.5"#;
+    for distribution in [
+        r#"{"0":0.25,"1":0,"1":0.75}"#,
+        r#"{"0":0.25,"01":0,"1":0.75}"#,
+        r#"{"-0":0.25,"0":0,"1":0.75}"#,
+        r#"[{"level":0,"value":1,"probability":1}]"#,
+    ] {
+        let result = call(score.clone(), selected, distribution).await;
+        ensure!(result.is_err_and(|e| e.to_string().contains("duplicate")));
+    }
+    let choice = Question::choice(
+        None,
+        "pick",
+        vec![ChoiceOption::new(true), ChoiceOption::new("true")],
+    );
+    let selected = r#""type":"choice","choice":true"#;
+    let repeated = r#"{"true":0.5,"\u0074rue":0.5}"#;
+    let result = call(choice.clone(), selected, repeated).await;
+    ensure!(result.is_err_and(|e| e.to_string().contains("duplicate")));
+    let distinct = r#"[{"choice":true,"probability":0.1},{"value":"true","probability":0.7}]"#;
+    let reply = call(choice, selected, distinct).await?;
+    ensure!(matches!(
+        reply.answers.first(),
+        Some(Answer::Choice { distribution: Some(d), .. })
+            if d.get(&ChoiceValue::from(true)) == Some(&0.1)
+                && d.get(&ChoiceValue::from("true")) == Some(&0.7)
+    ));
+    Ok(())
+}
+
 #[derive(Clone)]
 struct ErrorHttp(fn() -> rig_core::http_client::Error);
 

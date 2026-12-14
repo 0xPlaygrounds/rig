@@ -3,8 +3,17 @@
 //! A [`Decide`] operation evaluates one or more independent [`Question`]s
 //! against a shared [`DecisionInput`] and returns [`Answer`]s in question
 //! order. Both OpenAI's Decisions endpoint and TypeSafe's Jev provider
-//! implement [`Wire<Op = Decide>`](crate::wire::Wire), and live voice
-//! delegation reuses the same [`Question`] and [`Answer`] types.
+//! implement [`Wire<Op = Decide>`](crate::wire::Wire).
+//!
+//! HTTP replies and GPT Live completions for pending Decisions delegations
+//! must match the question count, kinds, alternatives and rubrics. Fully named
+//! batches align by ID. Other batches are positional and any echoed ID must
+//! match. A string such as `"true"` resolves to a declared boolean only if the
+//! literal string is not an alternative. Refusals retain their slots.
+//!
+//! Without a matching delegation, Live preserves wire order and choice types.
+//! Scores must still be finite and probabilities and confidence in `0..=1`.
+//! Invalid completions emit `DecisionFailed` without closing the session.
 //!
 //! ```no_run
 //! use rig_core::decision::{Choice, Evaluate, Query};
