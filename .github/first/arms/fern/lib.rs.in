@@ -1,0 +1,186 @@
+//! A bounded dialogue over an injected provider. The provider owns the wire
+//! format, the caller owns tools and display, and the reducer owns turn rules.
+
+use std::future::Future;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    Invalid,
+    Interrupted,
+    Refused,
+    Cancelled,
+    Limit,
+}
+
+pub enum Event<P> {
+    Text(String),
+    Call { id: String, name: String, fragment: String },
+    Value(P),
+    Usage(u64),
+    Ignore,
+    Refusal,
+    End,
+}
+
+// Custom providers translate one bounded record at a time. Premature EOF is
+// an interruption. A new request carries only the preceding batch's replies.
+pub trait Provider {
+    type Value;
+    type Reply;
+
+    fn start(&mut self, prompt: &str, replies: &[Self::Reply])
+        -> impl Future<Output = Result<(), Stop>>;
+    fn read(&mut self) -> impl Future<Output = Result<String, Stop>>;
+    fn decode(&self, line: &str) -> Result<Event<Self::Value>, Stop>;
+}
+
+// Register one named tool. Decode is pure; only execute may cause effects.
+pub struct Tool<'a, D, E> {
+    pub name: &'a str,
+    pub decode: D,
+    pub execute: E,
+}
+
+#[derive(Debug)]
+pub struct Outcome<P> {
+    pub text: String,
+    pub usage: Option<u64>,
+    pub result: Result<Option<P>, Stop>,
+}
+
+pub struct Budget {
+    pub turns: usize,
+    pub records: usize,
+    pub record_bytes: usize,
+}
+
+struct Pending {
+    id: String,
+    arguments: String,
+}
+
+struct Turn<P> {
+    value: Option<P>,
+    calls: Vec<Pending>,
+}
+
+enum Action {
+    Continue,
+    Display(String),
+    Meter(u64),
+    Finish,
+}
+
+impl<P> Turn<P> {
+    // Consume the old state. No partial pick or call escapes a failed step.
+    fn step(mut self, event: Event<P>, tool: &str) -> Result<(Self, Action), Stop> {
+        let action = match event {
+            Event::Text(text) => Action::Display(text),
+            Event::Usage(n) => Action::Meter(n),
+            Event::Ignore => Action::Continue,
+            Event::Refusal => return Err(Stop::Refused),
+            Event::End => Action::Finish,
+            Event::Value(value) => {
+                if self.value.is_some() {
+                    return Err(Stop::Invalid);
+                }
+                self.value = Some(value);
+                Action::Continue
+            }
+            Event::Call { id, name, fragment } => {
+                if id.is_empty() || name != tool {
+                    return Err(Stop::Invalid);
+                }
+                if let Some(call) = self.calls.iter_mut().find(|call| call.id == id) {
+                    call.arguments.push_str(&fragment);
+                } else {
+                    self.calls.push(Pending { id, arguments: fragment });
+                }
+                Action::Continue
+            }
+        };
+        Ok((self, action))
+    }
+
+    // Validate the entire batch before constructing any executable work.
+    fn finish<C>(self, more: bool, decode: &impl Fn(&str) -> Result<C, Stop>)
+        -> Result<Decision<P, C>, Stop>
+    {
+        if self.calls.is_empty() {
+            return Ok(Decision::Answer(self.value));
+        }
+        if self.value.is_some() {
+            return Err(Stop::Invalid);
+        }
+        if !more {
+            return Err(Stop::Limit);
+        }
+        self.calls.into_iter()
+            .map(|call| Ok((call.id, decode(&call.arguments)?)))
+            .collect::<Result<Vec<_>, Stop>>()
+            .map(Decision::Invoke)
+    }
+}
+
+enum Decision<P, C> {
+    Answer(Option<P>),
+    Invoke(Vec<(String, C)>),
+}
+
+// Streaming shell. Pass |_| true to collect without displaying. Returning
+// false stops after collecting that delta, before any subsequent read.
+pub async fn converse<S, C, D, E>(
+    mut source: S,
+    prompt: &str,
+    budget: Budget,
+    tool: Tool<'_, D, E>,
+    mut display: impl FnMut(&str) -> bool,
+) -> Outcome<S::Value>
+where
+    S: Provider,
+    D: Fn(&str) -> Result<C, Stop>,
+    E: FnMut(&str, C) -> S::Reply,
+{
+    let Tool { name, decode, mut execute } = tool;
+    let mut text = String::new();
+    let mut usage = None;
+    let result = async {
+        let mut prior = Some(0_u64);
+        let mut replies = Vec::new();
+        for n in 0..budget.turns {
+            usage = None;
+            source.start(prompt, &replies).await?;
+            let mut state = Turn { value: None, calls: Vec::new() };
+            let mut remaining = budget.records;
+            loop {
+                remaining = remaining.checked_sub(1).ok_or(Stop::Limit)?;
+                let line = source.read().await?;
+                if line.len() > budget.record_bytes {
+                    return Err(Stop::Limit);
+                }
+                let (next, action) = state.step(source.decode(&line)?, name)?;
+                state = next;
+                match action {
+                    Action::Continue => (),
+                    Action::Meter(count) => usage = prior.and_then(|p| p.checked_add(count)),
+                    Action::Display(delta) => {
+                        text.push_str(&delta);
+                        if !display(&delta) {
+                            return Err(Stop::Cancelled);
+                        }
+                    }
+                    Action::Finish => break,
+                }
+            }
+            match state.finish(n + 1 < budget.turns, &decode)? {
+                Decision::Answer(value) => return Ok(value),
+                Decision::Invoke(batch) => {
+                    prior = usage;
+                    replies = batch.into_iter().map(|(id, args)| execute(&id, args)).collect();
+                }
+            }
+        }
+        Err(Stop::Limit)
+    }.await;
+    Outcome { text, usage, result }
+}

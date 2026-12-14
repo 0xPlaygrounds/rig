@@ -1,0 +1,149 @@
+use bench_port::{End, Port, Report};
+use candidate::{Plan, Stop, Tool};
+use serde::Deserialize;
+
+// Custom provider. The rest of the program never handles vendor frames.
+mod concierge {
+    use bench_port::{Branch, Day, Port};
+    use candidate::{Answer, Event, Provider, Stop};
+    use serde::de::{Error, MapAccess, Visitor};
+    use serde::{Deserialize, Deserializer};
+    use serde_json::{json, value::RawValue};
+    use std::fmt;
+
+    pub struct Vendor(pub Port);
+
+    #[derive(Deserialize)]
+    struct Call {
+        id: String,
+        name: String,
+        args: String,
+    }
+
+    #[derive(Deserialize)]
+    struct Pickup {
+        branch: String,
+        day: String,
+    }
+
+    // Keep duplicate fields visible. An unrecognized key is metadata only
+    // when the same object contains exactly one recognized event.
+    struct Frame;
+
+    impl<'de> Visitor<'de> for Frame {
+        type Value = Event<(Branch, Day)>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("one concierge event")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut event = None;
+            while let Some(key) = map.next_key::<String>()? {
+                let raw = map.next_value::<&RawValue>()?.get();
+                let next = match key.as_str() {
+                    "say" => Event::Text(serde_json::from_str(raw).map_err(M::Error::custom)?),
+                    "usage" => Event::Usage(serde_json::from_str(raw).map_err(M::Error::custom)?),
+                    "native" => Event::Ignore,
+                    "refuse" => Event::Refusal(serde_json::from_str(raw).map_err(M::Error::custom)?),
+                    "end" if raw == "true" => Event::End,
+                    "call" if raw.starts_with('{') => {
+                        let Call { id, name, args } = serde_json::from_str(raw).map_err(M::Error::custom)?;
+                        Event::Fragment { id, name, args }
+                    }
+                    // Structured pickup: no unknown spelling or implicit defaults.
+                    "pick" if raw.starts_with('{') => {
+                        let pick: Pickup = serde_json::from_str(raw).map_err(M::Error::custom)?;
+                        let branch = match pick.branch.as_str() {
+                            "East" => Branch::East,
+                            "West" => Branch::West,
+                            _ => return Err(M::Error::custom("invalid branch")),
+                        };
+                        let day = match pick.day.as_str() {
+                            "today" => Day::Today,
+                            "tomorrow" => Day::Tomorrow,
+                            _ => return Err(M::Error::custom("invalid day")),
+                        };
+                        Event::Payload((branch, day))
+                    }
+                    "end" | "call" | "pick" => return Err(M::Error::custom("invalid event shape")),
+                    _ => continue,
+                };
+                if event.replace(next).is_some() {
+                    return Err(M::Error::custom("multiple events"));
+                }
+            }
+            event.ok_or_else(|| M::Error::custom("missing event"))
+        }
+    }
+
+    impl Provider<i64> for Vendor {
+        type Payload = (Branch, Day);
+
+        // Continuation: preserve service results, not an inferred sum.
+        async fn start(&mut self, prompt: &str, results: &[Answer<i64>]) -> Result<(), Stop> {
+            let rows: Vec<_> = results.iter().map(|r| json!({"id": r.id, "sum": r.value})).collect();
+            let request = json!({"ask": prompt, "results": rows});
+            self.0.open(request.to_string()).await.map_err(|_| Stop::Interrupted)
+        }
+
+        async fn read(&mut self) -> Result<Option<String>, Stop> {
+            self.0.pull().await.map_err(|_| Stop::Interrupted)
+        }
+
+        fn decode(&self, line: &str) -> Result<Event<Self::Payload>, Stop> {
+            let mut de = serde_json::Deserializer::from_str(line);
+            let event = (&mut de).deserialize_map(Frame).map_err(|_| Stop::Invalid)?;
+            de.end().map_err(|_| Stop::Invalid)?;
+            Ok(event)
+        }
+    }
+}
+
+// Client-owned local tool and its input contract.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Add {
+    x: i64,
+    y: i64,
+}
+
+fn parse_add(args: &str) -> Result<Add, Stop> {
+    if !args.trim_start().starts_with('{') {
+        return Err(Stop::Invalid);
+    }
+    let add: Add = serde_json::from_str(args).map_err(|_| Stop::Invalid)?;
+    let range = -1_000_000..=1_000_000;
+    if range.contains(&add.x) && range.contains(&add.y) {
+        Ok(add)
+    } else {
+        Err(Stop::Invalid)
+    }
+}
+
+pub async fn play(port: Port, prompt: &str) -> Report {
+    let plan = Plan {
+        tools: &[Tool { name: "add", parse: parse_add }],
+        turns: 2,
+        frames_per_turn: 64,
+        frame_bytes: 4096,
+    };
+    let conversation = plan.run(
+        concierge::Vendor(port.clone()),
+        prompt,
+        |id, add| port.add(id, add.x, add.y),
+        |delta| port.show(delta),
+    ).await;
+    let (end, pick) = match conversation.outcome {
+        Ok(pick) => (End::Complete, pick),
+        Err(stop) => (match stop {
+            Stop::Invalid => End::Invalid,
+            Stop::Interrupted => End::Interrupted,
+            Stop::Refused(_) => End::Refused,
+            Stop::Cancelled => End::Cancelled,
+            Stop::Limit => End::Limit,
+        }, None),
+    };
+    let total = conversation.log.total();
+    Report { text: conversation.log.text, pick, total, end }
+}

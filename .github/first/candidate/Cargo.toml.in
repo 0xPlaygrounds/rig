@@ -1,0 +1,13 @@
+[package]
+name = "candidate"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+futures.workspace = true

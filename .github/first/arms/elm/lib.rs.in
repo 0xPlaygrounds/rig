@@ -1,0 +1,184 @@
+//! Bounded chat with optional typed results, observation and local tools.
+
+use std::convert::Infallible;
+
+#[derive(Debug)]
+pub enum Stop {
+    Invalid,
+    Interrupted,
+    Limit,
+    Cancelled,
+    Refused(String),
+}
+
+#[derive(Debug)]
+pub struct Answer<T> {
+    pub text: String,
+    pub usage: Option<u64>,
+    pub outcome: Result<Option<T>, Stop>,
+}
+
+pub struct Receipt<R> {
+    pub id: String,
+    pub value: R,
+}
+
+// Structured output is typed by the provider. Use Infallible for text alone.
+pub enum Event<T> {
+    Text(String),
+    Output(T),
+    Usage(u64),
+    Argument { id: String, name: String, fragment: String },
+    Ignore,
+    Finish,
+}
+
+// Provider capability. One next reads at most one bounded frame.
+#[allow(async_fn_in_trait)]
+pub trait Provider {
+    type Output;
+    type Reply;
+
+    async fn start(&mut self, prompt: &str, replies: &[Receipt<Self::Reply>]) -> Result<(), Stop>;
+    async fn next(&mut self) -> Result<Event<Self::Output>, Stop>;
+}
+
+// A registered tool set can use an enum for heterogeneous prepared calls.
+// Parsing is independent of the instance holding execution authority.
+pub trait Tools<R> {
+    type Prepared;
+
+    fn accepts(name: &str) -> bool;
+    fn prepare(name: &str, arguments: &str) -> Result<Self::Prepared, Stop>;
+    fn execute(&mut self, id: &str, call: Self::Prepared) -> R;
+}
+
+pub struct Disabled;
+
+impl<R> Tools<R> for Disabled {
+    type Prepared = Infallible;
+
+    fn accepts(_: &str) -> bool {
+        false
+    }
+
+    fn prepare(_: &str, _: &str) -> Result<Infallible, Stop> {
+        Err(Stop::Invalid)
+    }
+
+    fn execute(&mut self, _: &str, call: Infallible) -> R {
+        match call {}
+    }
+}
+
+pub struct Chat<P, A = Disabled> {
+    provider: P,
+    tools: A,
+    turns: usize,
+    frames: usize,
+}
+
+impl<P: Provider> Chat<P> {
+    pub fn new(provider: P, frames_per_turn: usize) -> Self {
+        Self { provider, tools: Disabled, turns: 1, frames: frames_per_turn }
+    }
+
+    pub fn tools<A: Tools<P::Reply>>(self, tools: A, max_turns: usize) -> Chat<P, A> {
+        Chat { provider: self.provider, tools, turns: max_turns, frames: self.frames }
+    }
+}
+
+struct Pending {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+impl<P: Provider, A: Tools<P::Reply>> Chat<P, A> {
+    // Ordinary collection and cancellable streaming use the same drive loop.
+    pub async fn collect(&mut self, prompt: &str) -> Answer<P::Output> {
+        self.observe(prompt, |_| true).await
+    }
+
+    pub async fn observe(
+        &mut self,
+        prompt: &str,
+        mut show: impl FnMut(&str) -> bool,
+    ) -> Answer<P::Output> {
+        let mut text = String::new();
+        let mut usage = None;
+        let outcome = self.drive(prompt, &mut text, &mut usage, &mut show).await;
+        Answer { text, usage, outcome }
+    }
+
+    async fn drive(
+        &mut self,
+        prompt: &str,
+        text: &mut String,
+        usage: &mut Option<u64>,
+        show: &mut impl FnMut(&str) -> bool,
+    ) -> Result<Option<P::Output>, Stop> {
+        let mut replies = Vec::new();
+        for turn in 0..self.turns {
+            self.provider.start(prompt, &replies).await?;
+            let previous = if turn == 0 { Some(0) } else { usage.take() };
+            let mut output = None;
+            let mut calls: Vec<Pending> = Vec::new();
+            let mut remaining = self.frames;
+            loop {
+                remaining = remaining.checked_sub(1).ok_or(Stop::Limit)?;
+                match self.provider.next().await? {
+                    Event::Ignore => {}
+                    Event::Finish => break,
+                    Event::Usage(n) => *usage = previous.and_then(|p| p.checked_add(n)),
+                    Event::Text(delta) => {
+                        text.push_str(&delta);
+                        if !show(&delta) {
+                            return Err(Stop::Cancelled);
+                        }
+                    }
+                    Event::Output(item) => {
+                        if output.replace(item).is_some() {
+                            return Err(Stop::Invalid);
+                        }
+                    }
+                    Event::Argument { id, name, fragment } => {
+                        if id.is_empty() || !A::accepts(&name) {
+                            return Err(Stop::Invalid);
+                        }
+                        if let Some(call) = calls.iter_mut().find(|call| call.id == id) {
+                            if call.name != name {
+                                return Err(Stop::Invalid);
+                            }
+                            call.arguments.push_str(&fragment);
+                        } else {
+                            calls.push(Pending { id, name, arguments: fragment });
+                        }
+                    }
+                }
+            }
+            if calls.is_empty() {
+                return Ok(output);
+            }
+            if output.is_some() {
+                return Err(Stop::Invalid);
+            }
+            if turn + 1 == self.turns {
+                return Err(Stop::Limit);
+            }
+
+            // Continuation: preflight the whole ordered batch before any effect.
+            let mut ready = Vec::with_capacity(calls.len());
+            for call in calls {
+                let prepared = A::prepare(&call.name, &call.arguments)?;
+                ready.push((call.id, prepared));
+            }
+            replies.clear();
+            for (id, prepared) in ready {
+                let value = self.tools.execute(&id, prepared);
+                replies.push(Receipt { id, value });
+            }
+        }
+        Err(Stop::Limit)
+    }
+}

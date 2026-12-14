@@ -1,0 +1,175 @@
+use bench_port::{Branch, Day, End, Port, Report};
+use candidate::{Limits, Observation, Stop, Tools};
+use serde::{Deserialize, de::DeserializeOwned};
+
+fn object<T: DeserializeOwned>(s: &str) -> Result<T, Stop> {
+    if !s.trim_start().starts_with('{') {
+        return Err(Stop::Invalid);
+    }
+    serde_json::from_str(s).map_err(|_| Stop::Invalid)
+}
+
+// Custom provider. No tool execution or conversation policy lives here.
+mod regional {
+    use super::{Branch, Day, Observation, Port, Stop, object};
+    use candidate::{Provider, Receipt};
+    use serde::{Deserialize, Deserializer};
+    use serde_json::{json, value::RawValue};
+
+    pub struct Connection(pub Port);
+
+    // A present null is still a field. In particular native:null counts as an event.
+    #[derive(Default)]
+    struct Field(Option<Box<RawValue>>);
+
+    impl<'de> Deserialize<'de> for Field {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            Box::<RawValue>::deserialize(d).map(|raw| Self(Some(raw)))
+        }
+    }
+
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct Frame {
+        say: Field,
+        call: Field,
+        pick: Field,
+        usage: Field,
+        native: Field,
+        refuse: Field,
+        end: Field,
+    }
+
+    #[derive(Deserialize)]
+    struct Fragment {
+        id: String,
+        name: String,
+        args: String,
+    }
+
+    // Structured pickup. Validation produces the application's own domain types.
+    #[derive(Deserialize)]
+    struct Pickup {
+        branch: String,
+        day: String,
+    }
+
+    impl Pickup {
+        fn validate(self) -> Result<(Branch, Day), Stop> {
+            let branch = match self.branch.as_str() {
+                "East" => Branch::East,
+                "West" => Branch::West,
+                _ => return Err(Stop::Invalid),
+            };
+            let day = match self.day.as_str() {
+                "today" => Day::Today,
+                "tomorrow" => Day::Tomorrow,
+                _ => return Err(Stop::Invalid),
+            };
+            Ok((branch, day))
+        }
+    }
+
+    impl Provider<i64> for Connection {
+        type Pick = (Branch, Day);
+
+        async fn open(&self, prompt: &str, results: &[Receipt<i64>]) -> Result<(), Stop> {
+            let sums: Vec<_> = results.iter().map(|r| {
+                json!({"id": r.id, "sum": r.output})
+            }).collect();
+            let request = json!({"ask": prompt, "results": sums});
+            self.0.open(request.to_string()).await.map_err(|_| Stop::Interrupted)
+        }
+
+        async fn next(&self) -> Result<Option<String>, Stop> {
+            self.0.pull().await.map_err(|_| Stop::Interrupted)
+        }
+
+        fn decode(&self, line: &str) -> Result<Observation<Self::Pick>, Stop> {
+            let f: Frame = object(line)?;
+            let fields = (f.say.0, f.call.0, f.pick.0, f.usage.0, f.native.0, f.refuse.0, f.end.0);
+            let bad = |_| Stop::Invalid;
+            match fields {
+                (Some(s), None, None, None, None, None, None) => {
+                    serde_json::from_str(s.get()).map(Observation::Text).map_err(bad)
+                }
+                (None, Some(c), None, None, None, None, None) => {
+                    let Fragment { id, name, args } = object(c.get())?;
+                    Ok(Observation::Fragment { id, name, args })
+                }
+                (None, None, Some(p), None, None, None, None) => {
+                    object::<Pickup>(p.get())?.validate().map(Observation::Pick)
+                }
+                (None, None, None, Some(n), None, None, None) => {
+                    serde_json::from_str(n.get()).map(Observation::Usage).map_err(bad)
+                }
+                (None, None, None, None, Some(raw), None, None) => {
+                    Ok(Observation::Native(raw.get().to_owned()))
+                }
+                (None, None, None, None, None, Some(r), None) => {
+                    serde_json::from_str(r.get()).map(Observation::Refusal).map_err(bad)
+                }
+                (None, None, None, None, None, None, Some(end)) if end.get() == "true" => {
+                    Ok(Observation::End)
+                }
+                _ => Err(Stop::Invalid),
+            }
+        }
+    }
+}
+
+// Client tool registration. The service, not the model or client, prices the sum.
+struct Desk<'a>(&'a Port);
+
+#[derive(Deserialize)]
+struct Add {
+    x: i64,
+    y: i64,
+}
+
+impl Tools for Desk<'_> {
+    type Job = Add;
+    type Output = i64;
+
+    fn supports(&self, name: &str) -> bool {
+        name == "add"
+    }
+
+    fn prepare(&self, name: &str, args: &str) -> Result<Add, Stop> {
+        let job: Add = object(args)?;
+        let allowed = -1_000_000..=1_000_000;
+        if self.supports(name) && allowed.contains(&job.x) && allowed.contains(&job.y) {
+            Ok(job)
+        } else {
+            Err(Stop::Invalid)
+        }
+    }
+
+    fn execute(&self, id: &str, job: Add) -> i64 {
+        self.0.add(id, job.x, job.y)
+    }
+}
+
+// Display incrementally and still collect the entire conversation.
+pub async fn play(port: bench_port::Port, prompt: &str) -> bench_port::Report {
+    let vendor = regional::Connection(port.clone());
+    let tools = Desk(&port);
+    let limits = Limits { turns: 2, frames: 64, bytes_per_frame: 4096 };
+    let journal = limits.observe(&vendor, prompt, &tools, |event| match event {
+        Observation::Text(s) => port.show(s),
+        _ => true,
+    }).await;
+    Report {
+        text: journal.text(),
+        pick: journal.pick().copied(),
+        total: journal.usage(),
+        end: match journal.status() {
+            Ok(()) => End::Complete,
+            Err(Stop::Refused) => End::Refused,
+            Err(Stop::Invalid) => End::Invalid,
+            Err(Stop::Interrupted) => End::Interrupted,
+            Err(Stop::Cancelled) => End::Cancelled,
+            Err(Stop::Limit) => End::Limit,
+        },
+    }
+}

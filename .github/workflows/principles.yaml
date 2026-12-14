@@ -1,0 +1,105 @@
+name: First principles study
+on: pull_request
+permissions:
+  contents: read
+concurrency:
+  group: first-principles-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  study:
+    if: >-
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'research/rig-first-principles'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: north
+            arms: 'quartz larch fir dune'
+          - group: east
+            arms: 'reed elm kite'
+          - group: west
+            arms: 'salt ash fern'
+          - group: south
+            arms: 'oak'
+    runs-on: ubuntu-latest
+    timeout-minutes: 32
+    env:
+      RUSTUP_TOOLCHAIN: 1.97.1
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      ARMS: ${{ matrix.arms }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Pin tools and test measurement controls
+        shell: bash
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal --component rustfmt --target wasm32-unknown-unknown --no-self-update
+          rustc -Vv
+          lscpu | grep -E '^(Model name|CPU\(s\)|Architecture):'
+          mkdir "$RUNNER_TEMP/out"
+          cp -R .github/first/meter "$RUNNER_TEMP/meter"
+          cp Cargo.lock "$RUNNER_TEMP/meter/"
+          cargo build --manifest-path "$RUNNER_TEMP/meter/Cargo.toml"
+          "$RUNNER_TEMP/meter/target/debug/rig-meter" --check
+      - name: Compare frozen public applications
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          study="$GITHUB_WORKSPACE/.github/first"
+          measure="$RUNNER_TEMP/meter/target/debug/rig-meter"
+          failed=0
+          for arm in $ARMS; do
+            echo "::group::$arm"
+            out="$RUNNER_TEMP/out/$arm"
+            dir="$RUNNER_TEMP/$arm"
+            mkdir -p "$dir"/{app,candidate,port} "$out"
+            cd "$dir"
+            for f in Cargo.toml app/Cargo.toml candidate/Cargo.toml port/Cargo.toml port/lib.rs app/main.rs app/measurement.rs app/labwasm.rs; do
+              cp "$study/$f.in" "$f"
+            done
+            cp "$GITHUB_WORKSPACE/Cargo.lock" .
+            cp "$study/cases.json" app/
+            cp "$study/arms/$arm/lib.rs.in" candidate/lib.rs
+            cp "$study/arms/$arm/app.rs.in" app/lib.rs
+            if [[ $arm == oak ]]; then
+              for f in candidate/Cargo.toml app/Cargo.toml; do
+                echo "rig-core = { path = \"$GITHUB_WORKSPACE/crates/rig-core\", default-features = false, features = [\"kit\",\"test-utils\",\"derive\"] }" >> "$f"
+                echo "rig-agent = { path = \"$GITHUB_WORKSPACE/crates/rig-agent\", default-features = false, features = [\"derive\",\"test-utils\"] }" >> "$f"
+                echo 'async-stream = "=0.3.6"' >> "$f"
+                echo 'thiserror = "=2.0.21"' >> "$f"
+              done
+            fi
+            rustfmt --edition 2024 candidate/lib.rs app/lib.rs || failed=1
+            printf '%s\0' candidate/lib.rs app/lib.rs | "$measure" --top=0 > "$out/source.tsv" || failed=1
+            printf '%s\0' candidate/lib.rs app/lib.rs | "$measure" --edges-only > "$out/edges.tsv" || failed=1
+            "$RUNNER_TEMP/meter/target/debug/surface" candidate/lib.rs > "$out/api.txt" || failed=1
+            printf '\n#[cfg(target_arch="wasm32")] mod labwasm;\n' >> app/lib.rs
+            if ! cargo tree --edges normal --prefix none > "$out/deps.txt"; then failed=1; echo "::endgroup::"; continue; fi
+            cp Cargo.lock "$out/"
+            if /usr/bin/time -f 'cold %e %M' -o "$out/time.txt" cargo build --locked --release -p application --bin trial > "$out/native.txt" 2>&1; then
+              stat -c %s target/release/trial > "$out/binary.txt"
+              if timeout 40s target/release/trial > "$out/run.txt" 2>&1; then echo "$arm native OK"; else echo "$arm native FAILED"; failed=1; fi
+              grep -E '^(MISS|SCORE|MEASURE)' "$out/run.txt" | cut -c1-160 | head -30 || true
+            else
+              echo "$arm failed to build"; tail -60 "$out/native.txt"; failed=1
+            fi
+            if cargo build --locked -p application --lib --release --target wasm32-unknown-unknown > "$out/wasm.txt" 2>&1; then
+              file=target/wasm32-unknown-unknown/release/application.wasm
+              stat -c %s "$file" >> "$out/binary.txt"
+              if timeout 15s node -e 'const mod=new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));const inst=new WebAssembly.Instance(mod,{});if(inst.exports.concierge_check()!==1)throw Error("smoke");console.log("wasm OK")' "$file" >> "$out/wasm.txt" 2>&1; then echo "$arm wasm OK"; else tail -15 "$out/wasm.txt"; failed=1; fi
+            else tail -40 "$out/wasm.txt"; failed=1; fi
+            echo '::endgroup::'
+          done
+          exit "$failed"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: trial-${{ matrix.group }}
+          path: ${{ runner.temp }}/out
+          retention-days: 2
+          if-no-files-found: error

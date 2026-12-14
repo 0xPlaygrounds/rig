@@ -1,0 +1,200 @@
+//! A dialogue is a model, a connection and a set of local actions.
+//! `chat.ask(prompt).await` collects the same output as `chat.stream(prompt, observe).await`.
+
+use serde::de::DeserializeOwned;
+use std::{collections::BTreeMap, rc::Rc};
+
+// Provider vocabulary. A call fragment is data, not permission to execute.
+pub enum Event<P> {
+    Text(String),
+    Call { id: String, name: String, fragment: String },
+    Output(P),
+    Usage(u64),
+    Ignore,
+    Refuse(String),
+    Done,
+}
+
+pub struct Receipt<R> {
+    pub id: String,
+    pub value: R,
+}
+
+#[derive(Debug)]
+pub struct Invalid;
+
+pub trait Model {
+    type Output;
+    type Reply;
+    fn request(&self, prompt: &str, replies: &[Receipt<Self::Reply>]) -> String;
+    fn decode(&self, line: &str) -> Result<Event<Self::Output>, Invalid>;
+}
+
+// Transport effects are local futures, including in a browser.
+#[allow(async_fn_in_trait)]
+pub trait Connection {
+    type Error;
+    async fn start(&mut self, request: String) -> Result<(), Self::Error>;
+    async fn next(&mut self) -> Result<Option<String>, Self::Error>;
+}
+
+#[derive(Debug)]
+pub enum Stop<E> {
+    Refused(String),
+    Invalid,
+    Transport(E),
+    Eof,
+    Cancelled,
+    Limit,
+}
+
+pub struct Answer<P, E> {
+    pub text: String,
+    pub usage: Option<u64>,
+    pub outcome: Result<Option<P>, Stop<E>>,
+}
+
+pub struct Limits {
+    pub turns: usize,
+    pub lines: usize,
+    pub bytes_per_line: usize,
+}
+
+struct Call {
+    name: String,
+    id: String,
+    args: String,
+}
+
+// Different argument types disappear only after each tool has produced a typed action.
+struct Action<'a, R>(Box<dyn FnOnce(&str) -> R + 'a>);
+struct Tool<'a, R> {
+    prepare: Box<dyn Fn(&str) -> Result<Action<'a, R>, Invalid> + 'a>,
+}
+
+pub struct Chat<'a, M: Model, C> {
+    model: M,
+    connection: C,
+    limits: Limits,
+    tools: BTreeMap<String, Tool<'a, M::Reply>>,
+}
+
+impl<'a, M: Model, C: Connection> Chat<'a, M, C> {
+    pub fn new(model: M, connection: C, limits: Limits) -> Self {
+        Self { model, connection, limits, tools: BTreeMap::new() }
+    }
+
+    /// Register or replace a named tool. Deserialization and validation must be pure.
+    pub fn tool<A: DeserializeOwned + 'a>(
+        &mut self,
+        name: &str,
+        valid: impl Fn(&A) -> bool + 'a,
+        execute: impl Fn(&str, A) -> M::Reply + 'a,
+    ) {
+        let execute = Rc::new(execute);
+        let prepare = move |json: &str| {
+            let args: A = serde_json::from_str(json).map_err(|_| Invalid)?;
+            if !valid(&args) {
+                return Err(Invalid);
+            }
+            let run = Rc::clone(&execute);
+            Ok(Action(Box::new(move |id| run(id, args))))
+        };
+        self.tools.insert(name.into(), Tool { prepare: Box::new(prepare) });
+    }
+
+    // Ordinary collection and streaming share one interpreter.
+    pub async fn ask(&mut self, prompt: &str) -> Answer<M::Output, C::Error> {
+        self.stream(prompt, |_| true).await
+    }
+
+    /// Returning false stops after the observed delta, before any further effect.
+    pub async fn stream(
+        &mut self,
+        prompt: &str,
+        mut observe: impl FnMut(&str) -> bool,
+    ) -> Answer<M::Output, C::Error> {
+        let mut text = String::new();
+        let mut usage = None;
+        let outcome = self.drive(prompt, &mut observe, &mut text, &mut usage).await;
+        Answer { text, usage, outcome }
+    }
+
+    async fn drive(
+        &mut self,
+        prompt: &str,
+        observe: &mut impl FnMut(&str) -> bool,
+        text: &mut String,
+        usage: &mut Option<u64>,
+    ) -> Result<Option<M::Output>, Stop<C::Error>> {
+        let mut replies = Vec::new();
+        for turn in 0..self.limits.turns {
+            let request = self.model.request(prompt, &replies);
+            self.connection.start(request).await.map_err(Stop::Transport)?;
+            let prior = if turn == 0 { Some(0) } else { *usage };
+            *usage = None;
+            let mut calls: Vec<Call> = Vec::new();
+            let mut output = None;
+            let mut remaining = self.limits.lines;
+            loop {
+                remaining = remaining.checked_sub(1).ok_or(Stop::Limit)?;
+                let line = self.connection.next().await.map_err(Stop::Transport)?.ok_or(Stop::Eof)?;
+                if line.len() > self.limits.bytes_per_line {
+                    return Err(Stop::Limit);
+                }
+                match self.model.decode(&line).map_err(|_| Stop::Invalid)? {
+                    Event::Ignore => (),
+                    Event::Refuse(reason) => return Err(Stop::Refused(reason)),
+                    Event::Done => break,
+                    Event::Text(delta) => {
+                        text.push_str(&delta);
+                        if !observe(&delta) {
+                            return Err(Stop::Cancelled);
+                        }
+                    }
+                    Event::Usage(count) => *usage = prior.and_then(|n| n.checked_add(count)),
+                    Event::Output(value) => {
+                        if output.replace(value).is_some() {
+                            return Err(Stop::Invalid);
+                        }
+                    }
+                    Event::Call { id, name, fragment } => {
+                        if id.is_empty() || !self.tools.contains_key(&name) {
+                            return Err(Stop::Invalid);
+                        }
+                        if let Some(call) = calls.iter_mut().find(|call| call.id == id) {
+                            if call.name != name {
+                                return Err(Stop::Invalid);
+                            }
+                            call.args.push_str(&fragment);
+                        } else {
+                            calls.push(Call { id, name, args: fragment });
+                        }
+                    }
+                }
+            }
+            if calls.is_empty() {
+                return Ok(output);
+            }
+            if output.is_some() {
+                return Err(Stop::Invalid);
+            }
+            if turn + 1 == self.limits.turns {
+                return Err(Stop::Limit);
+            }
+
+            // Continuation: admit the entire ordered batch before committing any effect.
+            let mut batch = Vec::new();
+            for call in calls {
+                let tool = self.tools.get(&call.name).ok_or(Stop::Invalid)?;
+                let action = (tool.prepare)(&call.args).map_err(|_| Stop::Invalid)?;
+                batch.push((call.id, action));
+            }
+            for (id, action) in batch {
+                let value = (action.0)(&id);
+                replies.push(Receipt { id, value });
+            }
+        }
+        Err(Stop::Limit)
+    }
+}

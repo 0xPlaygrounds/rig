@@ -1,0 +1,12 @@
+[workspace]
+members = ["app", "candidate", "port"]
+resolver = "3"
+
+[workspace.dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.154", features = ["raw_value"] }
+futures = "=0.3.34"
+
+[profile.release]
+opt-level = 2
+strip = "debuginfo"

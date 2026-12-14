@@ -1,0 +1,140 @@
+//! Bounded conversations over a caller-owned connection.
+//! For collection alone, pass `|_| true` as the text observer.
+
+use std::future::Future;
+
+/// A provider decodes one frame. `K` identifies a registered tool.
+pub enum Event<P, K = ()> {
+    Text(String),
+    Selection(P),
+    Usage(u64),
+    Fragment { id: String, tool: K, args: String },
+    Ignore,
+    Refusal(String),
+    End,
+}
+
+pub enum Finish<P> {
+    Complete(Option<P>),
+    Refused(String),
+    Invalid,
+    Interrupted,
+    Cancelled,
+    Limit,
+}
+
+pub struct Conversation<P> {
+    pub text: String,
+    pub usage: Option<u64>,
+    pub finish: Finish<P>,
+}
+
+pub struct Limits {
+    pub turns: usize,
+    pub frames_per_turn: usize,
+    pub frame_bytes: usize,
+}
+
+impl Limits {
+    /// Open with the prior turn's ordered replies, initially empty. Read one
+    /// frame at a time. The transport must bound allocation before delivery.
+    /// `observe` can stop generation. `prepare` must be pure. Only `execute`
+    /// may perform tool effects. Unrepresentable usage totals are unavailable.
+    pub async fn run<P, K: Eq, A, R, E, Open, Read>(
+        &self,
+        mut open: impl FnMut(Vec<(String, R)>) -> Open,
+        mut read: impl FnMut() -> Read,
+        mut decode: impl FnMut(&str) -> Option<Event<P, K>>,
+        mut observe: impl FnMut(&str) -> bool,
+        prepare: impl Fn(K, &str) -> Option<A>,
+        mut execute: impl FnMut(&str, A) -> R,
+    ) -> Conversation<P>
+    where
+        Open: Future<Output = Result<(), E>>,
+        Read: Future<Output = Result<Option<String>, E>>,
+    {
+        let mut text = String::new();
+        let mut usage = None;
+        let mut replies = Vec::new();
+        let mut remaining = self.turns;
+        let finish = 'session: loop {
+            if remaining == 0 {
+                break Finish::Limit;
+            }
+            remaining -= 1;
+            let prior = if remaining == self.turns - 1 { Some(0_u64) } else { usage };
+            usage = None;
+            if open(replies).await.is_err() {
+                break Finish::Interrupted;
+            }
+
+            // Collect one turn, preserving first appearance across interleaving.
+            let mut calls: Vec<(String, K, String)> = Vec::new();
+            let mut selection = None;
+            let mut frames = 0;
+            loop {
+                let Ok(Some(line)) = read().await else {
+                    break 'session Finish::Interrupted;
+                };
+                if frames == self.frames_per_turn || line.len() > self.frame_bytes {
+                    break 'session Finish::Limit;
+                }
+                frames += 1;
+                match decode(&line) {
+                    None => break 'session Finish::Invalid,
+                    Some(Event::Text(delta)) => {
+                        text.push_str(&delta);
+                        if !observe(&delta) {
+                            break 'session Finish::Cancelled;
+                        }
+                    }
+                    Some(Event::Usage(n)) => usage = prior.and_then(|p| p.checked_add(n)),
+                    Some(Event::Selection(p)) => {
+                        if selection.replace(p).is_some() {
+                            break 'session Finish::Invalid;
+                        }
+                    }
+                    Some(Event::Fragment { id, tool, args }) => {
+                        if id.is_empty() {
+                            break 'session Finish::Invalid;
+                        }
+                        if let Some((_, kind, buffer)) = calls.iter_mut().find(|c| c.0 == id) {
+                            if *kind != tool {
+                                break 'session Finish::Invalid;
+                            }
+                            buffer.push_str(&args);
+                        } else {
+                            calls.push((id, tool, args));
+                        }
+                    }
+                    Some(Event::Ignore) => (),
+                    Some(Event::Refusal(reason)) => break 'session Finish::Refused(reason),
+                    Some(Event::End) => break,
+                }
+            }
+
+            if calls.is_empty() {
+                break Finish::Complete(selection);
+            }
+            if selection.is_some() {
+                break Finish::Invalid;
+            }
+            if remaining == 0 {
+                break Finish::Limit;
+            }
+            // Validate the entire batch before the first effect.
+            let mut ready = Vec::with_capacity(calls.len());
+            for (id, tool, args) in calls {
+                let Some(call) = prepare(tool, &args) else {
+                    break 'session Finish::Invalid;
+                };
+                ready.push((id, call));
+            }
+            replies = ready.into_iter().map(|(id, call)| {
+                let result = execute(&id, call);
+                (id, result)
+            }).collect();
+        };
+        Conversation { text, usage, finish }
+    }
+}

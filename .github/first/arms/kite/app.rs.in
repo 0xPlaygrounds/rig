@@ -1,0 +1,195 @@
+use bench_port::{Branch, Day, End, Port, Report};
+use candidate::{Budget, Failure, Tool};
+use serde::{Deserialize, de::DeserializeOwned};
+
+// Require objects even for structs that Serde could decode positionally.
+fn object<T: DeserializeOwned>(source: &str) -> Result<T, Failure> {
+    if !source.trim_start().starts_with('{') {
+        return Err(Failure::Invalid);
+    }
+    serde_json::from_str(source).map_err(|_| Failure::Invalid)
+}
+
+struct Pickup {
+    branch: Branch,
+    day: Day,
+}
+
+// Vendor wire format and connection handling.
+mod vendor {
+    use super::{Branch, Day, Failure, Pickup, Port, object};
+    use candidate::{Event, Model, Reply};
+    use futures::{Stream, stream};
+    use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
+    use serde::{Deserialize, Deserializer};
+    use serde_json::{json, value::RawValue};
+    use std::fmt;
+
+    pub(super) struct Connection(pub Port);
+
+    impl Model<i64> for Connection {
+        type Pick = Pickup;
+
+        async fn turn(
+            &mut self,
+            prompt: &str,
+            results: &[Reply<i64>],
+        ) -> Result<impl Stream<Item = Result<Event<Pickup>, Failure>>, Failure> {
+            let results: Vec<_> = results.iter().map(|reply| {
+                json!({"id": reply.id, "sum": reply.value})
+            }).collect();
+            let request = json!({"ask": prompt, "results": results});
+            self.0.open(request.to_string()).await.map_err(|_| Failure::Interrupted)?;
+            Ok(stream::try_unfold(self.0.clone(), |port| async move {
+                let line = port.pull().await.map_err(|_| Failure::Interrupted)?;
+                let Some(line) = line else { return Ok(None) };
+                if line.len() > 4096 {
+                    return Err(Failure::Limit);
+                }
+                let Frame(event) = serde_json::from_str(&line).map_err(|_| Failure::Invalid)?;
+                Ok(Some((event, port)))
+            }))
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct Call {
+        id: String,
+        name: String,
+        args: String,
+    }
+
+    #[derive(Deserialize)]
+    struct Selection {
+        branch: String,
+        day: String,
+    }
+
+    // Structured output. Match exact wire strings, not enum object syntax.
+    fn pickup(raw: &RawValue) -> Result<Pickup, Failure> {
+        let selection: Selection = object(raw.get())?;
+        let branch = match selection.branch.as_str() {
+            "East" => Branch::East,
+            "West" => Branch::West,
+            _ => return Err(Failure::Invalid),
+        };
+        let day = match selection.day.as_str() {
+            "today" => Day::Today,
+            "tomorrow" => Day::Tomorrow,
+            _ => return Err(Failure::Invalid),
+        };
+        Ok(Pickup { branch, day })
+    }
+
+    struct Frame(Event<Pickup>);
+
+    // Visit keys directly so duplicate event tags cannot collapse into one.
+    impl<'de> Deserialize<'de> for Frame {
+        fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+            decoder.deserialize_map(Fields)
+        }
+    }
+
+    struct Fields;
+
+    impl<'de> Visitor<'de> for Fields {
+        type Value = Frame;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("one event")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Frame, A::Error> {
+            let mut frame = None;
+            while let Some(key) = map.next_key::<String>()? {
+                let event = match key.as_str() {
+                    "say" => Event::Text(map.next_value()?),
+                    "usage" => Event::Usage(map.next_value()?),
+                    "pick" => {
+                        let raw = map.next_value::<&RawValue>()?;
+                        Event::Pick(pickup(raw).map_err(|_| A::Error::custom("invalid pick"))?)
+                    }
+                    "call" => {
+                        let raw = map.next_value::<&RawValue>()?;
+                        let Call { id, name, args } = object(raw.get())
+                            .map_err(|_| A::Error::custom("invalid call"))?;
+                        Event::Fragment { id, name, args }
+                    }
+                    "native" => {
+                        map.next_value::<IgnoredAny>()?;
+                        Event::Skip
+                    }
+                    "refuse" => {
+                        map.next_value::<String>()?;
+                        Event::Refuse
+                    }
+                    "end" => {
+                        if !map.next_value::<bool>()? {
+                            return Err(A::Error::custom("expected true"));
+                        }
+                        Event::End
+                    }
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                        continue;
+                    }
+                };
+                if frame.replace(Frame(event)).is_some() {
+                    return Err(A::Error::custom("multiple events"));
+                }
+            }
+            frame.ok_or_else(|| A::Error::custom("missing event"))
+        }
+    }
+}
+
+// Local tool. The service owns the result, not the decoder.
+struct Add(Port);
+
+#[derive(Deserialize)]
+struct Terms {
+    x: i64,
+    y: i64,
+}
+
+impl Tool for Add {
+    const NAME: &'static str = "add";
+    type Input = Terms;
+    type Output = i64;
+
+    fn prepare(&self, arguments: &str) -> Result<Terms, Failure> {
+        let terms: Terms = object(arguments)?;
+        let allowed = -1_000_000..=1_000_000;
+        if allowed.contains(&terms.x) && allowed.contains(&terms.y) {
+            Ok(terms)
+        } else {
+            Err(Failure::Invalid)
+        }
+    }
+
+    fn invoke(&mut self, id: &str, terms: Terms) -> i64 {
+        self.0.add(id, terms.x, terms.y)
+    }
+}
+
+// Client chooses provider, tool, limits and incremental display.
+pub async fn play(port: Port, prompt: &str) -> Report {
+    let answer = candidate::chat(
+        vendor::Connection(port.clone()),
+        prompt,
+        Add(port.clone()),
+        Budget { turns: 2, events_per_turn: 64 },
+        |delta| port.show(delta),
+    ).await;
+    let (end, pick) = match answer.outcome {
+        Ok(value) => (End::Complete, value.map(|p| (p.branch, p.day))),
+        Err(reason) => (match reason {
+            Failure::Invalid => End::Invalid,
+            Failure::Interrupted => End::Interrupted,
+            Failure::Limit => End::Limit,
+            Failure::Refused => End::Refused,
+            Failure::Cancelled => End::Cancelled,
+        }, None),
+    };
+    Report { text: answer.text, total: answer.total, pick, end }
+}

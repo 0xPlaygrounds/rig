@@ -1,0 +1,173 @@
+use bench_port::{End, Port, Report};
+use candidate::{Stop, Tools};
+use serde::Deserialize;
+
+// Both tool inputs and provider records must be objects, not positional arrays.
+fn object<T: serde::de::DeserializeOwned>(input: &str) -> Option<T> {
+    if !input.trim_start().starts_with('{') {
+        return None;
+    }
+    serde_json::from_str(input).ok()
+}
+
+// Custom vendor. Only this module knows the event and continuation wire formats.
+mod regional {
+    use super::object;
+    use bench_port::{Branch, Day, Port};
+    use candidate::{Event, Provider, Reply, Stop};
+    use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
+    use serde::{Deserialize, Deserializer};
+    use serde_json::{json, value::RawValue};
+    use std::fmt;
+
+    pub struct Connection(pub Port);
+
+    impl Provider for Connection {
+        type Selection = (Branch, Day);
+        type Output = i64;
+
+        async fn start(&mut self, prompt: &str, replies: &[Reply<i64>]) -> Result<(), Stop> {
+            let results: Vec<_> = replies.iter().map(|reply| {
+                json!({"id": reply.id, "sum": reply.output})
+            }).collect();
+            let request = json!({"ask": prompt, "results": results});
+            self.0.open(request.to_string()).await.map_err(|_| Stop::Interrupted)
+        }
+
+        async fn read(&mut self) -> Result<String, Stop> {
+            self.0.pull().await.map_err(|_| Stop::Interrupted)?.ok_or(Stop::Interrupted)
+        }
+
+        fn decode(&self, frame: &str) -> Result<Event<Self::Selection>, Stop> {
+            let mut decoder = serde_json::Deserializer::from_str(frame);
+            let event = decoder.deserialize_map(Frame).map_err(|_| Stop::Invalid)?;
+            decoder.end().map_err(|_| Stop::Invalid)?;
+            event
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Fragment {
+        id: String,
+        name: String,
+        args: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Pickup {
+        branch: String,
+        day: String,
+    }
+
+    // Visit keys before collapsing them into a map, so repeated events are visible.
+    struct Frame;
+
+    impl<'de> Visitor<'de> for Frame {
+        type Value = Result<Event<(Branch, Day)>, Stop>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("one regional event")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut found = None;
+            while let Some(key) = map.next_key::<String>()? {
+                let event = match key.as_str() {
+                    "say" => Ok(Event::Text(map.next_value()?)),
+                    "usage" => Ok(Event::Usage(map.next_value()?)),
+                    "native" => {
+                        map.next_value::<IgnoredAny>()?;
+                        Ok(Event::Ignore)
+                    }
+                    "refuse" => {
+                        map.next_value::<String>()?;
+                        Err(Stop::Refused)
+                    }
+                    "end" => {
+                        if !map.next_value::<bool>()? {
+                            return Err(M::Error::custom("expected true"));
+                        }
+                        Ok(Event::End)
+                    }
+                    "call" => {
+                        let raw: &RawValue = map.next_value()?;
+                        let Fragment { id, name, args } = object(raw.get())
+                            .ok_or_else(|| M::Error::custom("invalid call"))?;
+                        Ok(Event::Fragment { id, name, args })
+                    }
+                    "pick" => {
+                        let raw: &RawValue = map.next_value()?;
+                        let pick: Pickup = object(raw.get())
+                            .ok_or_else(|| M::Error::custom("invalid pickup"))?;
+                        let branch = match pick.branch.as_str() {
+                            "East" => Branch::East,
+                            "West" => Branch::West,
+                            _ => return Err(M::Error::custom("invalid branch")),
+                        };
+                        let day = match pick.day.as_str() {
+                            "today" => Day::Today,
+                            "tomorrow" => Day::Tomorrow,
+                            _ => return Err(M::Error::custom("invalid day")),
+                        };
+                        Ok(Event::Selection((branch, day)))
+                    }
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                        continue;
+                    }
+                };
+                if found.replace(event).is_some() {
+                    return Err(M::Error::custom("multiple events"));
+                }
+            }
+            found.ok_or_else(|| M::Error::custom("missing event"))
+        }
+    }
+}
+
+// Application tool registration and validation.
+struct Concierge(Port);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Add {
+    x: i64,
+    y: i64,
+}
+
+impl Tools<i64> for Concierge {
+    type Action = Add;
+
+    fn supports(&self, name: &str) -> bool {
+        name == "add"
+    }
+
+    fn prepare(&self, name: &str, args: &str) -> Option<Add> {
+        let add: Add = object(args)?;
+        let range = -1_000_000..=1_000_000;
+        (self.supports(name) && range.contains(&add.x) && range.contains(&add.y)).then_some(add)
+    }
+
+    fn execute(&mut self, id: &str, add: Add) -> i64 {
+        self.0.add(id, add.x, add.y)
+    }
+}
+
+pub async fn play(port: Port, prompt: &str) -> Report {
+    let mut vendor = regional::Connection(port.clone());
+    let mut tools = Concierge(port.clone());
+    let chat = candidate::stream(&mut vendor, prompt, &mut tools, |delta| port.show(delta)).await;
+    let (pick, end) = match chat.outcome {
+        Ok(pick) => (pick, End::Complete),
+        Err(stop) => (None, match stop {
+            Stop::Refused => End::Refused,
+            Stop::Invalid => End::Invalid,
+            Stop::Interrupted => End::Interrupted,
+            Stop::Cancelled => End::Cancelled,
+            Stop::Limit => End::Limit,
+        }),
+    };
+    Report { text: chat.text, pick, total: chat.total, end }
+}
