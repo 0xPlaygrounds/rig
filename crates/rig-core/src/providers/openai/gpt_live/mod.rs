@@ -2262,12 +2262,9 @@ impl<W: LiveWire> GptLive<W> {
             }
             _ => {}
         }
-        let (wire, register) = self.receipts.prepare(
-            &mut self.ids,
-            command,
-            now,
-            self.options.receipt_deadline,
-        )?;
+        let (wire, register) =
+            self.receipts
+                .prepare(&mut self.ids, command, now, self.options.receipt_deadline)?;
         let client_event_id = &wire;
         let create = |out: &mut _, item: ResponseItem<'_>| {
             let pending = match item {

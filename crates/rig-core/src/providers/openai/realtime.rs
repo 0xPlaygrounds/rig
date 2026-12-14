@@ -1352,13 +1352,14 @@ impl<W: LiveWire> Realtime<W> {
                 };
                 let pending = &mut self.pending_language_updates;
                 let deadline = self.options.receipt_deadline;
-                let (wire_id, register) = match pending.prepare(&mut self.ids, command, now, deadline) {
-                    Ok(register) => register,
-                    Err(error) => {
-                        out.emit(LiveEvent::Refused { command, error })?;
-                        return Ok(ControlFlow::Continue(()));
-                    }
-                };
+                let (wire_id, register) =
+                    match pending.prepare(&mut self.ids, command, now, deadline) {
+                        Ok(register) => register,
+                        Err(error) => {
+                            out.emit(LiveEvent::Refused { command, error })?;
+                            return Ok(ControlFlow::Continue(()));
+                        }
+                    };
                 let transcription = transcription_json(self.dialect, model, &tag);
                 let audio = json!({"audio": {"input": {"transcription": transcription}}});
                 let session = match self.dialect {

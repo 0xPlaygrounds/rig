@@ -2251,10 +2251,12 @@ fn raw_extras_cannot_replace_configured_decision_questions() {
     assert_eq!(machine.startup().err().map(|e| e.field), Some("extra"));
 
     let mut bench = strict_predicate(question);
-    let update = |extra| GptLiveControl::Update(SessionPatch {
-        extra: Some(extra),
-        ..SessionPatch::default()
-    });
+    let update = |extra| {
+        GptLiveControl::Update(SessionPatch {
+            extra: Some(extra),
+            ..SessionPatch::default()
+        })
+    };
     let mut untyped = ready();
     let _ = untyped.native(update(replacement.clone()));
     assert_eq!(
@@ -2428,7 +2430,10 @@ fn a_delayed_ack_cannot_settle_a_reused_command_id() {
     let ack = |id: CommandId| json!({"type":"session.updated","client_event_id":format!("c-{id}")});
     raw(&mut bench, old);
     bench.read([ack(old)]);
-    assert!(matches!(bench.told().first(), Some(LiveEvent::Accepted { .. })));
+    assert!(matches!(
+        bench.told().first(),
+        Some(LiveEvent::Accepted { .. })
+    ));
     let sent = bench.sent().len();
     for id in [old, CommandId::new(std::num::NonZeroU64::MIN)] {
         raw(&mut bench, id);
@@ -2448,10 +2453,14 @@ fn a_delayed_ack_cannot_settle_a_reused_command_id() {
     let last = CommandId::new(std::num::NonZeroU64::MAX);
     raw(&mut bench, last);
     bench.read([ack(last)]);
-    assert!(matches!(bench.told().first(), Some(LiveEvent::Accepted { command, .. }) if *command == last));
+    assert!(
+        matches!(bench.told().first(), Some(LiveEvent::Accepted { command, .. }) if *command == last)
+    );
     assert_eq!(bench.native(GptLiveControl::Describe), last);
     bench.read([ack(last)]);
-    assert!(matches!(bench.told().as_slice(), [LiveEvent::Refused { command, .. }] if *command == last));
+    assert!(
+        matches!(bench.told().as_slice(), [LiveEvent::Refused { command, .. }] if *command == last)
+    );
 }
 
 #[test]
