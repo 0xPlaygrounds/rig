@@ -16,7 +16,9 @@
 //! }
 //! ```
 
+use crate::activity::{Activity, ActivityStatus};
 use crate::sessions::forks::tree::family;
+use crate::subagents::Lifecycle;
 use bevy_ecs::query::QueryData;
 use bevy_ecs::system::SystemParam;
 use rig_core::conversation::short_id;
@@ -26,7 +28,8 @@ use rig_ecs::fork::ForkedFrom;
 use rig_ecs::model::ModelChoice;
 use rig_harness::pick::{PickItem, Picker};
 use rig_harness::prelude::{
-    AppPluginExt, CurrentAgentPlugin, CurrentAgentSystems, MainAgentQuery, ShownAgent, main_agent,
+    AppPluginExt, CurrentAgentPlugin, CurrentAgentSystems, MainAgentQuery, ShownAgent, WorkDir,
+    main_agent,
 };
 
 use bevy_app::prelude::*;
@@ -112,6 +115,9 @@ struct Listed {
     name: &'static Name,
     model: Option<&'static ModelChoice>,
     busy: Has<ActiveTurn>,
+    activity: Option<&'static Activity>,
+    lifecycle: Option<&'static Lifecycle>,
+    dir: Option<&'static WorkDir>,
     from: Option<&'static ForkedFrom>,
     columns: Option<&'static AgentColumns>,
 }
@@ -132,6 +138,30 @@ struct Agents<'w, 's> {
 }
 
 impl Agents<'_, '_> {
+    fn state(&self, agent: &ListedItem<'_, '_>, working: bool) -> String {
+        if let Some(activity) = agent.activity.filter(|activity| activity.is_busy()) {
+            if activity.status == ActivityStatus::RunningTools && !activity.tools.is_empty() {
+                let names: Vec<_> = activity
+                    .tools
+                    .iter()
+                    .map(|tool| tool.name.as_str())
+                    .collect();
+                return names.join(", ");
+            }
+            return activity.status.to_string();
+        }
+        match agent.lifecycle {
+            Some(Lifecycle::WaitingOn(other)) => self.agents.get(*other).map_or_else(
+                |_| "waiting".to_owned(),
+                |other| format!("waiting on {}", other.id.short()),
+            ),
+            Some(Lifecycle::Working) => "working".to_owned(),
+            _ if working => "working".to_owned(),
+            Some(Lifecycle::Finished(_)) => "finished".to_owned(),
+            None => "idle".to_owned(),
+        }
+    }
+
     /// A line per agent, top-level agents by id with the agents each
     /// spawned below it, and the position of `agent`'s line.
     fn items(&self, agent: Option<Entity>) -> (Vec<PickItem>, usize) {
@@ -191,11 +221,10 @@ impl Agents<'_, '_> {
                 ""
             };
             let model = listed.model.map_or("no model", |model| model.0.as_str());
-            let state = if working(listed.entity) {
-                "working"
-            } else {
-                "idle"
-            };
+            let state = self.state(&listed, working(listed.entity));
+            let dir = listed
+                .dir
+                .map_or_else(String::new, |dir| format!(" · {}", dir.0.display()));
             let mut own: Vec<&AgentColumn> = (listed.columns.into_iter())
                 .flat_map(|of| of.iter())
                 .filter_map(|column| self.columns.get(column).ok())
@@ -213,7 +242,7 @@ impl Agents<'_, '_> {
                     format!(" · {count} {noun} (/tree)")
                 });
             let label = format!(
-                "{}{} {} · {model} · {state}{current}{from}{own}{branches}",
+                "{}{} {} · {model} · {state}{current}{from}{own}{branches}{dir}",
                 "  ".repeat(depth),
                 listed.name,
                 listed.id.short(),
@@ -228,6 +257,26 @@ impl Agents<'_, '_> {
 #[derive(Component)]
 struct AgentList;
 
+/// Resolve only among agents the caller may address. An exact id wins even
+/// when it is also a prefix. On ambiguity return the matching full ids.
+pub(crate) fn resolve<'a, T>(
+    wanted: &str,
+    candidates: impl Iterator<Item = (T, &'a AgentId)>,
+) -> Result<Option<T>, Vec<&'a str>> {
+    let mut found = None;
+    let mut ids = Vec::new();
+    for (item, id) in candidates {
+        if id.0 == wanted {
+            return Ok(Some(item));
+        }
+        if id.0.starts_with(wanted) {
+            ids.push(id.0.as_str());
+            found = Some(item);
+        }
+    }
+    if ids.len() > 1 { Err(ids) } else { Ok(found) }
+}
+
 /// `/agents`: picks an agent to show, each listed under the agent that
 /// spawned it, marked when it is current or a fork, with its
 /// [`AgentColumn`]s, or shows the one whose id starts with the argument.
@@ -238,13 +287,13 @@ fn agents(
     mut notices: MessageWriter<Notice>,
 ) {
     if !args.args.is_empty() {
-        match (agents.agents.iter()).find(|agent| agent.id.0.starts_with(&args.args)) {
-            Some(agent) => show(agent.entity, &mut commands),
-            None => {
-                let why = format!("No agent's id starts with `{}`.", args.args);
-                notices.write(Notice::error(args.agent, why));
-            }
-        }
+        let candidates = agents.agents.iter().map(|a| (a.entity, a.id));
+        let why = match resolve(&args.args, candidates) {
+            Ok(Some(agent)) => return show(agent, &mut commands),
+            Ok(None) => format!("No agent's id starts with `{}`.", args.args),
+            Err(ids) => format!("Ambiguous agent id. Choose one of: {}.", ids.join(", ")),
+        };
+        notices.write(Notice::error(args.agent, why));
         return;
     }
     let (items, selected) = agents.items(Some(args.agent));

@@ -56,6 +56,9 @@ rig-harness's public API. Each plugin is its own name in `[plugins]` of
   helpers included, in dollars (priced calls only) or tokens
   (`BudgetPlugin`);
 - `subagents`: the `task`, `message` and `wait` tools (`SubagentsPlugin`).
+  Give `task` an existing local directory by absolute path in `cwd` to
+  set the worker's `WorkDir`. Nested tasks inherit it. `/agents` shows
+  assigned directories and live activity, including open tool names.
 
 In TUI, print and JSON runs, `--tools=read,write` limits that run to those
 tools, and `--tools=` leaves it none. Each agent keeps its own access within

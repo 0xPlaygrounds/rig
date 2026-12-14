@@ -51,6 +51,9 @@ It runs on Linux and macOS with Rust 1.97.1 or newer.
 - `rig --json` stays running for a script or another agent to drive: one
   request per line on stdin, one event per line on stdout, until stdin
   closes. `rig help-agents` prints the whole protocol.
+- Optional [native subagents](docs/agent/tools.md#subagents) work in the same
+  session. Assign each an existing worktree with `task`'s `cwd` and use
+  `/agents` to see what it is doing or send it a follow-up.
 
 The [agent guide](docs/agent.md) covers the rest, and the
 [plugin guide](crates/rig-harness/PLUGINS.md) shows how to write a plugin.

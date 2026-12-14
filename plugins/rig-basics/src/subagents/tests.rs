@@ -1,3 +1,7 @@
+mod diamond;
+mod fanin;
+mod protocol;
+
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::io;
@@ -146,6 +150,59 @@ impl Session {
     fn answer_by(&mut self, agent: Entity, model: &MockCompletionModel) {
         if let Some(connection) = connect(model) {
             self.app.world_mut().entity_mut(agent).insert(connection);
+        }
+    }
+
+    /// Hold each model until the test chooses whose answer to deliver.
+    fn scripted() -> Self {
+        let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+        Self::with(&MemoryStore::default(), Some(&model), |app| {
+            app.init_resource::<AnswerInPlace>()
+                .add_systems(AgentPass, hold_or_answer.in_set(Stage::Gate));
+        })
+    }
+
+    fn wait(&mut self, from: Entity, to: Entity) -> Entity {
+        let args = json!({"agent": self.short(to)});
+        let world = self.app.world_mut();
+        let turn = world.get::<ActiveTurn>(from).map(ActiveTurn::turn);
+        let wait = start_call(world, from, (WAIT, "wait"), args).unwrap_or(Entity::PLACEHOLDER);
+        world
+            .entity_mut(wait)
+            .insert(CallOf(turn.unwrap_or(Entity::PLACEHOLDER)));
+        self.passes(|world| world.get::<Awaits>(wait).is_some());
+        assert!(self.app.world().get::<Awaits>(wait).is_some());
+        wait
+    }
+
+    fn answer(&mut self, agent: Entity) {
+        self.app.world_mut().resource_mut::<AnswerInPlace>().0 = Some(agent);
+        self.release::<TurnCall>(agent);
+        self.advance();
+    }
+
+    fn advance(&mut self) {
+        for _ in 0..3 {
+            self.app.update();
+        }
+    }
+
+    fn release<C: Component>(&mut self, child: Entity) {
+        let world = self.app.world_mut();
+
+        let holds: Vec<Entity> = world
+            .query::<(Entity, &HoldOf)>()
+            .iter(world)
+            .filter(|(_, hold)| {
+                world.get::<C>(hold.0).is_some()
+                    && world
+                        .get::<ForAgent>(hold.0)
+                        .is_some_and(|of| of.0 == child)
+            })
+            .map(|(hold, _)| hold)
+            .collect();
+        for hold in holds {
+            world.despawn(hold);
         }
     }
 
@@ -361,6 +418,51 @@ fn a_correction_reaches_a_working_subagent_with_its_next_model_call() {
     assert_eq!(child_model.request_count(), 2);
     let reports = session.to(session.parent);
     assert_eq!(reports, [("m1", DeliveryMode::Steer, "Built with plan B.")]);
+}
+
+#[test]
+fn waking_a_direct_wait_does_not_license_a_cycle_through_another_peer() {
+    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let mut session = Session::new(&MemoryStore::default(), Some(&model));
+    session
+        .app
+        .add_systems(AgentPass, hold_turn_calls.in_set(Stage::Gate));
+    let (a, b, c) = (session.task("a"), session.task("b"), session.task("c"));
+    for (from, to, id) in [(a, b, "ab"), (b, c, "bc")] {
+        let ask = json!({"agent": session.short(to), "text": "Research."});
+        assert!(session.call(from, MESSAGE, id, ask).contains("Sent"));
+    }
+    session.app.update();
+    session.wait(a, c);
+    let ask = json!({"agent": session.short(a), "text": "Question."});
+    let answer = session.call(c, MESSAGE, "ca", ask);
+    assert!(answer.contains("waiting for your report"), "{answer}");
+}
+
+#[test]
+fn ambiguous_short_ids_cannot_address_a_child() {
+    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let mut session = Session::new(&MemoryStore::default(), Some(&model));
+    for suffix in ["a", "b"] {
+        let request = SpawnSubagent {
+            id: Some(AgentId(format!("12345678-{suffix}"))),
+            ..SpawnSubagent::task(suffix, "Review.")
+        };
+        session
+            .app
+            .world_mut()
+            .spawn((request, ForAgent(session.parent)));
+    }
+    session.passes(|_| false);
+    assert_eq!(session.children(session.parent).len(), 2);
+    let ask = |id| json!({"agent": id, "text": "Correction."});
+    let refused = session.call(session.parent, MESSAGE, "m", ask("12345678"));
+    assert!(
+        refused.contains("ambiguous") && refused.contains("12345678-b"),
+        "{refused}"
+    );
+    let sent = session.call(session.parent, MESSAGE, "n", ask("12345678-b"));
+    assert!(sent.contains("Sent"), "{sent}");
 }
 
 #[test]
@@ -604,6 +706,59 @@ fn what_a_parent_knows_of_the_environment_goes_to_every_subagent_below_it() {
     };
     assert!(told(child) && told(grandchild));
     assert!(!told(session.parent));
+}
+
+#[test]
+fn task_directory_belongs_to_its_branch_and_cannot_be_replaced_below_it() {
+    let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+    let store = MemoryStore::default();
+    let services = |app: &mut App| {
+        app.add_plugins(rig_harness::services::ServicesPlugin);
+    };
+    let mut session = Session::with(&store, Some(&model), services);
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let args = |cwd: serde_json::Value| json!({ "description": "review", "prompt": "Review.", "cwd": cwd });
+    let answer = session.call(session.parent, TASK, "review", args(json!(dir)));
+    let child = session.last_child(session.parent);
+    assert!(answer.contains("Started subagent"), "{answer}");
+    let refusal = session.call(child, TASK, "replace", args(json!(dir.join("src"))));
+    assert!(refusal.contains("inherit"), "{refusal}");
+    assert!(session.children(child).is_empty());
+    session.call(child, TASK, "nested", args(json!(null)));
+    let grandchild = session.last_child(child);
+    let sibling = session.task("sibling");
+    let world = session.app.world();
+    for agent in [child, grandchild] {
+        assert_eq!(world.get::<WorkDir>(agent), Some(&WorkDir(dir.clone())));
+    }
+    for agent in [session.parent, sibling] {
+        assert!(world.get::<WorkDir>(agent).is_none());
+    }
+    for invalid in [
+        json!("src"),
+        json!(dir.join("Cargo.toml")),
+        json!(dir.join("absent")),
+    ] {
+        let refusal = session.call(session.parent, TASK, "invalid", args(invalid));
+        assert!(refusal.contains("cwd"), "{refusal}");
+    }
+    assert_eq!(session.children(session.parent), [child, sibling]);
+    session
+        .app
+        .add_systems(AgentPass, hold_turn_calls.in_set(Stage::Gate));
+    session.app.update();
+    assert!(
+        session
+            .to(child)
+            .iter()
+            .any(|(_, _, text)| text.contains(&format!("{dir:?}")))
+    );
+    drop(session);
+
+    let mut restored = Session::with(&store, None, services);
+    let world = restored.app.world_mut();
+    let mut dirs = world.query_filtered::<&WorkDir, With<Subtask>>();
+    assert_eq!(dirs.iter(world).filter(|cwd| cwd.0 == dir).count(), 2);
 }
 
 /// A read-only tool's options.
@@ -1313,21 +1468,8 @@ fn a_report_the_parents_log_failed_to_keep_reaches_it_once_after_the_restore() {
         session.app.update();
         // The subagent answers; its log keeps the answer, and the parent's
         // append with the report fails.
-        let world = session.app.world_mut();
-        world.resource_mut::<Released>().0 = Some(child);
-        let holds: Vec<Entity> = world
-            .query::<(Entity, &HoldOf)>()
-            .iter(world)
-            .filter(|(_, hold)| {
-                world
-                    .get::<ForAgent>(hold.0)
-                    .is_some_and(|of| of.0 == child)
-            })
-            .map(|(hold, _)| hold)
-            .collect();
-        for hold in holds {
-            world.despawn(hold);
-        }
+        session.app.world_mut().resource_mut::<Released>().0 = Some(child);
+        session.release::<TurnCall>(child);
         run_until(&mut session.app, &session.wakes, |world| {
             world.resource::<SessionLog>().failure().is_some()
         });
@@ -1434,19 +1576,7 @@ fn a_subagent_that_waits_on_a_stopped_one_reports_as_stopped_after_a_quit_or_a_c
         assert!(said.contains("in the background"), "{said}");
         let world = session.app.world_mut();
         world.resource_mut::<AnswerInPlace>().0 = Some(a);
-        let holds: Vec<(Entity, Entity)> = world
-            .query::<(Entity, &HoldOf)>()
-            .iter(world)
-            .map(|(hold, &HoldOf(call))| (hold, call))
-            .collect();
-        for (hold, call) in holds {
-            if world
-                .get::<ForAgent>(call)
-                .is_some_and(|&ForAgent(of)| of == a)
-            {
-                world.despawn(hold);
-            }
-        }
+        session.release::<TurnCall>(a);
         let wakes = &session.wakes;
         run_until(
             &mut session.app,
