@@ -11,9 +11,8 @@ mod wire;
 pub use rig_core::decision::{
     Answer, AnswerExtra, CheckedAnswers, Choice, ChoiceAnswer, ChoiceOption, ChoiceValue, Decide,
     DecisionInput, DecisionRequest, DecisionResponse, DecisionSources, DynamicQuery, DynamicScore,
-    DynamicScoreAnswer, Evaluate,
-    EvaluationResult, JoinedQuery, MappedQuery, NamedQuery, Predicate, PredicateAnswer, Query,
-    Question, Score, ScoreAnswer, ScoreLevel,
+    DynamicScoreAnswer, Evaluate, EvaluationResult, JoinedQuery, MappedQuery, NamedQuery,
+    Predicate, PredicateAnswer, Query, Question, Score, ScoreAnswer, ScoreLevel,
 };
 pub use wire::{Jev, JevConfig, JevDecoder};
 

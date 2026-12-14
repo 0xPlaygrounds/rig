@@ -215,7 +215,10 @@ fn merged_body_pointers_preserve_empty_keys() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let document = serde_json::to_value(&body)?;
     for path in ["/a~1b/", "/a~1b//0", "/a~1b//1/~0", "/a~1b//+1", "/tools/"] {
-        anyhow::ensure!(body.pointer(path) == document.pointer(path), "mismatch at {path}");
+        anyhow::ensure!(
+            body.pointer(path) == document.pointer(path),
+            "mismatch at {path}"
+        );
     }
     Ok(())
 }

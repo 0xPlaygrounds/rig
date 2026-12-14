@@ -167,7 +167,9 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
             HistoryItem::Backend(value) => {
                 let invalid = |why| SetupError::new("history", "backend", why);
                 if !responses {
-                    return Err(invalid("backend history items require Delegation::Responses"));
+                    return Err(invalid(
+                        "backend history items require Delegation::Responses",
+                    ));
                 }
                 let kind = value.get("type").and_then(Value::as_str);
                 if kind.is_none_or(|kind| kind.trim().is_empty()) {
@@ -657,7 +659,13 @@ pub(super) struct DecisionItemDelete<'a> {
 /// Decode a `transport.*` event from a [`GptLiveFrame`].
 pub(super) fn decode_transport_event(event: &GptLiveFrame<'_>) -> Option<TransportEvent> {
     let call_id = || super::nonempty(event.call_id.as_option());
-    let digit = || event.digit.as_option().unwrap_or(event.digits.as_str()).to_owned();
+    let digit = || {
+        event
+            .digit
+            .as_option()
+            .unwrap_or(event.digits.as_str())
+            .to_owned()
+    };
     let duration_ms = event.duration_ms.0;
     match event.kind.as_str() {
         "transport.ringing" => Some(TransportEvent::Ringing { call_id: call_id() }),

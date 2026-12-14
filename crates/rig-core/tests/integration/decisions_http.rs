@@ -704,10 +704,16 @@ fn source_capture_preserves_labels_without_changing_the_wire_dialect() -> Result
             .answers
             .sources()
             .ok_or_else(|| anyhow::anyhow!("missing source"))?;
-        ensure!(sources.read::<serde_json::Value>(0).is_ok_and(|raw| raw == row));
+        ensure!(
+            sources
+                .read::<serde_json::Value>(0)
+                .is_ok_and(|raw| raw == row)
+        );
         ensure!(sources.document() == Some(frame.as_bytes()));
-        ensure!(matches!(captured.answers.first(), Some(Answer::Score { distribution, .. })
-            if distribution.is_some() == (field == "distribution")));
+        ensure!(
+            matches!(captured.answers.first(), Some(Answer::Score { distribution, .. })
+            if distribution.is_some() == (field == "distribution"))
+        );
     }
     Ok(())
 }
