@@ -359,7 +359,6 @@ impl Wire for MockScript {
     type Op = Completion;
     type Payload = CompletionRequest;
     type Frame = MockFrame;
-    type Event = MockFrame;
     type Decoder = MockDecoder;
     type Reassembler = MockDocument;
 

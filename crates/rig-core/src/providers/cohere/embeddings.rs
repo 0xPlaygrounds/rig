@@ -111,8 +111,7 @@ impl Wire for Embeddings {
     type Op = Embedding;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = Result<EmbeddingResponse, String>;
-    type Decoder = DocumentDecoder<Embedding, Self::Event>;
+    type Decoder = DocumentDecoder<Embedding, Result<EmbeddingResponse, String>>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -165,8 +164,7 @@ impl Wire for ImageEmbeddings {
     type Op = ImageEmbedding;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = Result<ImageEmbeddingResponse, String>;
-    type Decoder = DocumentDecoder<ImageEmbedding, Self::Event>;
+    type Decoder = DocumentDecoder<ImageEmbedding, Result<ImageEmbeddingResponse, String>>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {

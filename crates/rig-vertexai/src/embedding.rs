@@ -289,7 +289,6 @@ impl Wire for PredictEmbedding {
     type Op = Embedding;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Event = PredictResponse;
     type Decoder = DocumentDecoder<Embedding, PredictResponse>;
     type Reassembler = rig_core::wire::document::Unreassembled;
 

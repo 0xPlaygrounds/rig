@@ -877,11 +877,11 @@ pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
     type Payload: WasmCompatSend + 'static;
     /// One unit of a reply, as the transport delivers it.
     type Frame: WasmCompatSend + 'static;
-    /// The decoder's classified event, which the reassembler reads too.
-    type Event: WasmCompatSend + 'static;
-    /// The decoder for one of its replies. Each step lends it a writer
-    /// that lasts that step.
-    type Decoder: Decoder<Self::Op, Self::Frame, Event = Self::Event> + WasmCompatSend + 'static;
+    /// The decoder for one reply. Its [`Decoder::Event`] is the classified
+    /// event the reassembler reads. Each step lends it a writer for that step.
+    type Decoder: Decoder<Self::Op, Self::Frame, Event: WasmCompatSend + 'static>
+        + WasmCompatSend
+        + 'static;
     /// What rebuilds a reply's provider document from its events when the
     /// transport reports no whole document, as for a stream. The driver
     /// hands it every known event before the decoder decodes it, and
@@ -889,7 +889,8 @@ pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
     /// decoders record `raw` themselves names [`document::Unreassembled`];
     /// a completion wire cannot, because it does not
     /// [`Serve`](document::Serves) completions.
-    type Reassembler: document::Reassemble<Self::Event> + document::Serves<Self::Op>;
+    type Reassembler: document::Reassemble<<Self::Decoder as Decoder<Self::Op, Self::Frame>>::Event>
+        + document::Serves<Self::Op>;
 
     /// What the wire says about itself.
     fn describe(&self) -> Descriptor<'_>;

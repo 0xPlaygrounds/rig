@@ -4,7 +4,7 @@ use super::{
     should_reauthenticate_after_refresh,
 };
 use crate::http_client::Error;
-use crate::providers::auth::{AuthError, DeviceCodeHandler, MemoryTokenStore, TokenStore};
+use crate::providers::auth::{AuthError, DeviceCodeHandler, MemoryTokenStore, StoreError, TokenStore};
 use crate::providers::chatgpt::auth::{AuthSource, Authenticator, STORE_KEY};
 use crate::test_utils::{MockHttpResponse, RecordingHttpClient, SequencedHttpClient};
 use crate::wasm_compat::{WasmBoxedFuture, WasmBoxedStream};
@@ -113,11 +113,7 @@ fn stored(store: &Arc<MemoryTokenStore>) -> Authenticator {
 }
 
 async fn kept(store: &MemoryTokenStore) -> anyhow::Result<serde_json::Value> {
-    let text = store
-        .load(STORE_KEY)
-        .await
-        .map_err(anyhow::Error::from_boxed)?
-        .unwrap_or_default();
+    let text = store.load(STORE_KEY).await?.unwrap_or_default();
     Ok(serde_json::from_str(&text)?)
 }
 
@@ -132,10 +128,7 @@ async fn kept_credential_is_reused_unchanged() -> anyhow::Result<()> {
         "account_id": "synthetic-cached-account"
     });
     let store = Arc::new(MemoryTokenStore::default());
-    store
-        .save(STORE_KEY, &fixture.to_string())
-        .await
-        .map_err(anyhow::Error::from_boxed)?;
+    store.save(STORE_KEY, &fixture.to_string()).await?;
     let http = RecordingHttpClient::new("");
     let context = stored(&store).auth_context(&http).await?;
     anyhow::ensure!(
@@ -164,10 +157,7 @@ async fn refresh_keeps_rotated_tokens_in_the_store() -> anyhow::Result<()> {
         "refresh_token": "synthetic-old-refresh",
         "expires_at": 0
     });
-    store
-        .save(STORE_KEY, &expired.to_string())
-        .await
-        .map_err(anyhow::Error::from_boxed)?;
+    store.save(STORE_KEY, &expired.to_string()).await?;
     let http = RecordingHttpClient::new(
         r#"{"access_token":"synthetic-new-token","refresh_token":"synthetic-new-refresh"}"#,
     );
@@ -190,10 +180,7 @@ async fn refresh_keeps_rotated_tokens_in_the_store() -> anyhow::Result<()> {
 struct Turns(std::sync::Mutex<std::collections::VecDeque<Option<String>>>);
 
 impl TokenStore for Turns {
-    fn load<'a>(
-        &'a self,
-        _: &'a str,
-    ) -> WasmBoxedFuture<'a, Result<Option<String>, Box<dyn std::error::Error + Send + Sync>>> {
+    fn load<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, StoreError>> {
         let next = self
             .0
             .lock()
@@ -203,18 +190,11 @@ impl TokenStore for Turns {
         Box::pin(async move { Ok(next) })
     }
 
-    fn save<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a str,
-    ) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
-        Box::pin(async { Err("the vault is read-only".into()) })
+    fn save<'a>(&'a self, _: &'a str, _: &'a str) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
+        Box::pin(async { Err(StoreError::new("the vault is read-only")) })
     }
 
-    fn delete<'a>(
-        &'a self,
-        _: &'a str,
-    ) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
+    fn delete<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -325,26 +305,16 @@ async fn a_sign_in_the_store_cannot_keep_fails() {
 struct LockedVault;
 
 impl TokenStore for LockedVault {
-    fn load<'a>(
-        &'a self,
-        _: &'a str,
-    ) -> WasmBoxedFuture<'a, Result<Option<String>, Box<dyn std::error::Error + Send + Sync>>> {
-        Box::pin(async { Err("the vault is locked".into()) })
+    fn load<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, StoreError>> {
+        Box::pin(async { Err(StoreError::new("the vault is locked")) })
     }
 
-    fn save<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a str,
-    ) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
-        Box::pin(async { Err("the vault is locked".into()) })
+    fn save<'a>(&'a self, _: &'a str, _: &'a str) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
+        Box::pin(async { Err(StoreError::new("the vault is locked")) })
     }
 
-    fn delete<'a>(
-        &'a self,
-        _: &'a str,
-    ) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
-        Box::pin(async { Err("the vault is locked".into()) })
+    fn delete<'a>(&'a self, _: &'a str) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
+        Box::pin(async { Err(StoreError::new("the vault is locked")) })
     }
 }
 
@@ -421,10 +391,7 @@ async fn sign_out_revokes_the_tokens_and_deletes_the_record() -> anyhow::Result<
         "refresh_token": "synthetic-refresh",
         "expires_at": i64::MAX
     });
-    store
-        .save(STORE_KEY, &record.to_string())
-        .await
-        .map_err(anyhow::Error::from_boxed)?;
+    store.save(STORE_KEY, &record.to_string()).await?;
     let http = RecordingHttpClient::new("");
     let auth = stored(&store);
     let signed_out = auth.sign_out(&http).await?;
@@ -454,13 +421,7 @@ async fn sign_out_revokes_the_tokens_and_deletes_the_record() -> anyhow::Result<
         ],
         "{sent:?}"
     );
-    anyhow::ensure!(
-        store
-            .load(STORE_KEY)
-            .await
-            .map_err(anyhow::Error::from_boxed)?
-            .is_none()
-    );
+    anyhow::ensure!(store.load(STORE_KEY).await?.is_none());
     anyhow::ensure!(auth.sign_out(&http).await? == SignedOut::NotSignedIn);
     Ok(())
 }
@@ -471,10 +432,7 @@ async fn a_refused_revocation_still_deletes_the_record() -> anyhow::Result<()> {
     use crate::providers::chatgpt::auth::SignedOut;
 
     let store = Arc::new(MemoryTokenStore::default());
-    store
-        .save(STORE_KEY, r#"{"refresh_token":"synthetic-refresh"}"#)
-        .await
-        .map_err(anyhow::Error::from_boxed)?;
+    store.save(STORE_KEY, r#"{"refresh_token":"synthetic-refresh"}"#).await?;
     let http = SequencedHttpClient::new([MockHttpResponse::error(
         StatusCode::SERVICE_UNAVAILABLE,
         "down",
@@ -484,13 +442,7 @@ async fn a_refused_revocation_still_deletes_the_record() -> anyhow::Result<()> {
         matches!(&signed_out, SignedOut::Forgotten { revoked: Err(why) } if why.contains("refresh_token")),
         "{signed_out:?}"
     );
-    anyhow::ensure!(
-        store
-            .load(STORE_KEY)
-            .await
-            .map_err(anyhow::Error::from_boxed)?
-            .is_none()
-    );
+    anyhow::ensure!(store.load(STORE_KEY).await?.is_none());
     Ok(())
 }
 
@@ -688,10 +640,7 @@ async fn invalid_grant_asks_for_sign_in() -> anyhow::Result<()> {
         "refresh_token": "synthetic-old-refresh",
         "expires_at": 0
     });
-    store
-        .save(STORE_KEY, &expired.to_string())
-        .await
-        .map_err(anyhow::Error::from_boxed)?;
+    store.save(STORE_KEY, &expired.to_string()).await?;
     let http = OkWithStatus(
         StatusCode::BAD_REQUEST,
         r#"{"error":"invalid_grant","error_description":"refresh token already used"}"#,

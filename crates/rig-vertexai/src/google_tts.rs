@@ -166,7 +166,6 @@ impl Wire for GoogleTts {
     type Op = AudioGeneration;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Event = SynthesizeResponse;
     type Decoder = DocumentDecoder<AudioGeneration, SynthesizeResponse>;
     type Reassembler = rig_core::wire::document::Unreassembled;
 

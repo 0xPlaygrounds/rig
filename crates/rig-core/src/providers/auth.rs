@@ -86,16 +86,9 @@ pub enum AuthError {
         #[source]
         source: http_client::Error,
     },
-    /// The [`TokenStore`] could not load or save a credential.
-    #[error("token store failed: {0}")]
-    Store(
-        #[cfg(not(target_family = "wasm"))]
-        #[source]
-        Box<dyn std::error::Error + Send + Sync>,
-        #[cfg(target_family = "wasm")]
-        #[source]
-        Box<dyn std::error::Error>,
-    ),
+    /// A credential store operation failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
 }
 
 /// The credential a signed-in request is sent with.
@@ -154,7 +147,7 @@ impl<S> Shell<S> {
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(crate) async fn hold(&self, key: &str) -> Result<Held<'_>, AuthError> {
         let refresh = self.refresh_lock.lock().await;
-        let store = self.store.lock(key).await.map_err(AuthError::Store)?;
+        let store = self.store.lock(key).await?;
         Ok(Held {
             _refresh: refresh,
             _store: store,
@@ -183,7 +176,7 @@ impl<'a> Held<'a> {
         let Held { _store, _refresh } = self;
         drop(_store);
         let out = wait.await;
-        let store = shell.store.lock(key).await.map_err(AuthError::Store)?;
+        let store = shell.store.lock(key).await?;
         Ok((
             out,
             Held {
@@ -319,5 +312,5 @@ mod store;
 
 #[cfg(not(target_family = "wasm"))]
 pub use store::{FileStoreError, FileTokenStore};
-pub use store::{MemoryTokenStore, StoreLock, TokenStore};
+pub use store::{MemoryTokenStore, StoreError, StoreLock, TokenStore};
 pub(crate) use store::{load_record, save_record};

@@ -321,7 +321,6 @@ impl Wire for Echo {
     type Op = Completion;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Event = Frame;
     type Decoder = EchoDecoder;
     type Reassembler = EchoDocument;
 
@@ -1227,7 +1226,6 @@ fn a_stream_the_driver_cannot_send_is_a_request_failure() {
         type Op = Completion;
         type Payload = Encoded;
         type Frame = WireFrame;
-        type Event = Frame;
         type Decoder = EchoDecoder;
         type Reassembler = EchoDocument;
         fn describe(&self) -> Descriptor<'_> {

@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rig_core::providers::auth::{MemoryTokenStore, StoreLock, TokenStore};
+use rig_core::providers::auth::{MemoryTokenStore, StoreError, StoreLock, TokenStore};
 use rig_core::wasm_compat::WasmBoxedFuture;
 
 /// Counts the locks taken and released, as a lock table in a database would.
@@ -32,72 +32,23 @@ struct LeasedStore {
 }
 
 impl TokenStore for LeasedStore {
-    #[cfg(not(target_family = "wasm"))]
-    fn load<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> WasmBoxedFuture<'a, Result<Option<String>, Box<dyn std::error::Error + Send + Sync>>> {
+    fn load<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, StoreError>> {
         self.records.load(key)
     }
 
-    #[cfg(target_family = "wasm")]
-    fn load<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> WasmBoxedFuture<'a, Result<Option<String>, Box<dyn std::error::Error>>> {
-        self.records.load(key)
-    }
-
-    #[cfg(not(target_family = "wasm"))]
     fn save<'a>(
         &'a self,
         key: &'a str,
         record: &'a str,
-    ) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
+    ) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
         self.records.save(key, record)
     }
 
-    #[cfg(target_family = "wasm")]
-    fn save<'a>(
-        &'a self,
-        key: &'a str,
-        record: &'a str,
-    ) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error>>> {
-        self.records.save(key, record)
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    fn delete<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
+    fn delete<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<(), StoreError>> {
         self.records.delete(key)
     }
 
-    #[cfg(target_family = "wasm")]
-    fn delete<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> WasmBoxedFuture<'a, Result<(), Box<dyn std::error::Error>>> {
-        self.records.delete(key)
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    fn lock<'a>(
-        &'a self,
-        _key: &'a str,
-    ) -> WasmBoxedFuture<'a, Result<StoreLock, Box<dyn std::error::Error + Send + Sync>>> {
-        Box::pin(async move {
-            self.leases.taken.fetch_add(1, Ordering::SeqCst);
-            Ok(StoreLock::new(Lease(self.leases.clone())))
-        })
-    }
-
-    #[cfg(target_family = "wasm")]
-    fn lock<'a>(
-        &'a self,
-        _key: &'a str,
-    ) -> WasmBoxedFuture<'a, Result<StoreLock, Box<dyn std::error::Error>>> {
+    fn lock<'a>(&'a self, _key: &'a str) -> WasmBoxedFuture<'a, Result<StoreLock, StoreError>> {
         Box::pin(async move {
             self.leases.taken.fetch_add(1, Ordering::SeqCst);
             Ok(StoreLock::new(Lease(self.leases.clone())))

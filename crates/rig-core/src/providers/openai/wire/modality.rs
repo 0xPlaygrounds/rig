@@ -21,6 +21,7 @@ use crate::providers::internal::wire::classify_untyped_line;
 use crate::providers::openai::embedding::{
     CompatibleEmbeddingResponse, model_dimensions_from_identifier,
 };
+use crate::providers::openai::transcription::TranscriptionResponse;
 use crate::transcription::TranscriptionRequest;
 use crate::wire::{
     Body, Capabilities, Decoder, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Out, Wire,
@@ -621,7 +622,6 @@ impl Wire for Embeddings {
     type Op = Embedding;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = CompatibleEmbeddingResponse;
     type Decoder = EmbeddingsDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 
@@ -847,8 +847,7 @@ impl Wire for Transcriptions {
     type Op = Transcription;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = crate::providers::openai::transcription::TranscriptionResponse;
-    type Decoder = DocumentDecoder<Transcription, Self::Event>;
+    type Decoder = DocumentDecoder<Transcription, TranscriptionResponse>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -1031,7 +1030,6 @@ impl Wire for Images {
     type Op = crate::operation::ImageGeneration;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = ImagesEvent;
     type Decoder = ImagesDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 
@@ -1208,7 +1206,6 @@ impl Wire for Speech {
     type Op = crate::operation::AudioGeneration;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = Vec<u8>;
     type Decoder = SpeechDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 
@@ -1433,7 +1430,6 @@ impl Wire for Models {
     type Op = ModelListing;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = ModelList;
     type Decoder = ModelsDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 
@@ -1529,8 +1525,7 @@ impl Wire for Rerank {
     type Op = RerankOp;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = RerankReply;
-    type Decoder = DocumentDecoder<RerankOp, Self::Event>;
+    type Decoder = DocumentDecoder<RerankOp, RerankReply>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -1625,7 +1620,6 @@ impl Wire for Verify {
     type Op = VerifyOp;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = ();
     type Decoder = VerifyDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 

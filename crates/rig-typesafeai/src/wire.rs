@@ -168,7 +168,6 @@ impl Wire for JevConfig {
     type Op = Decide;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Event = Vec<u8>;
     type Decoder = JevDecoder;
     type Reassembler = rig_core::wire::document::Unreassembled;
 

@@ -69,8 +69,7 @@ impl Wire for Embeddings {
     type Op = crate::operation::Embedding;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = gemini_api_types::EmbeddingResponse;
-    type Decoder = DocumentDecoder<Self::Op, Self::Event>;
+    type Decoder = DocumentDecoder<Self::Op, gemini_api_types::EmbeddingResponse>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {

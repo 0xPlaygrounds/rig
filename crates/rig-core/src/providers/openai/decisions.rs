@@ -100,7 +100,6 @@ impl Wire for Decisions {
     type Op = Decide;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Event = Vec<u8>;
     type Decoder = DecisionsDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 
