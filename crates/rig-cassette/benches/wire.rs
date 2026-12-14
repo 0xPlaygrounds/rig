@@ -1112,13 +1112,11 @@ fn cohere_citations_120(bencher: divan::Bencher, kind: &str) {
     ensure(cited == 120, || {
         format!("{kind}: expected 120 citations, got {cited}")
     });
-    bencher
-        .with_inputs(frame)
-        .bench_local_values(|frame| {
-            let reply = or_exit(
-                rig_core::test_utils::history::decode(&wire, rig_core::wire::Mode::Unary, [frame]),
-                "decode",
-            );
-            reply.choice.len()
-        });
+    bencher.with_inputs(frame).bench_local_values(|frame| {
+        let reply = or_exit(
+            rig_core::test_utils::history::decode(&wire, rig_core::wire::Mode::Unary, [frame]),
+            "decode",
+        );
+        reply.choice.len()
+    });
 }
