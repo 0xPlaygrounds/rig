@@ -619,10 +619,8 @@ pub(crate) fn drive_agent(
                             && run.can_retry_turn()
                             && run.is_awaiting_unrecorded_model()
                             && turn_retries_used < policy.retries
-                            && let Some(class) = retryable_turn_error_class(&err)
-                            && policy.allows(class)
+                            && let Some(wait) = turn_retry_delay(policy, &err, turn_retries_used)
                         {
-                            let wait = turn_retry_delay(policy, &err, turn_retries_used);
                             turn_retries_used = turn_retries_used.saturating_add(1);
                             rig_core::driver::RetryPolicy::sleep_bounded(wait).await;
                             continue 'outer;
@@ -1491,30 +1489,23 @@ fn is_caller_visible_stream_item(item: &Item<StreamEvent>) -> bool {
     matches!(item, Item::Event(_))
 }
 
-/// Failure class for a failed model turn eligible for whole-turn retry.
-/// Cancellation and hook denials are never retried.
-fn retryable_turn_error_class(err: &PromptError) -> Option<rig_core::error::FailureClass> {
-    match err {
-        PromptError::Provider(provider) => Some(provider.failure_class()),
-        PromptError::Report(report)
-            if !matches!(report.kind, ErrorKind::Cancelled | ErrorKind::Denied) =>
-        {
-            Some(report.failure_class())
-        }
-        _ => None,
-    }
-}
-
-/// Backoff delay before retrying a failed model turn.
+/// Delay for an eligible turn retry. Cancellation and hook denials never retry.
 fn turn_retry_delay(
     policy: &rig_core::driver::RetryPolicy,
     err: &PromptError,
     retry_index: u32,
-) -> std::time::Duration {
-    let now = rig_core::driver::RetryPolicy::wall_system_time();
+) -> Option<std::time::Duration> {
+    let now = rig_core::driver::RetryPolicy::wall_system_time;
     match err {
-        PromptError::Provider(provider) => policy.delay_for(provider, retry_index, now),
-        PromptError::Report(report) => policy.delay_for_report(report, retry_index, now),
-        _ => policy.backoff.delay(retry_index),
+        PromptError::Provider(provider) if policy.allows(provider.failure_class()) => {
+            Some(policy.delay_for(provider, retry_index, now()))
+        }
+        PromptError::Report(report)
+            if !matches!(report.kind, ErrorKind::Cancelled | ErrorKind::Denied)
+                && policy.allows(report.failure_class()) =>
+        {
+            Some(policy.delay_for_report(report, retry_index, now()))
+        }
+        _ => None,
     }
 }

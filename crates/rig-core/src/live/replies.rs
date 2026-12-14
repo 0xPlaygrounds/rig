@@ -475,15 +475,13 @@ impl Replies {
         arguments: String,
         answer: Owed,
     ) -> Result<Option<LiveEvent<E>>, ProviderError> {
-        let backend = matches!(answer, Owed::Backend);
-        let other = |call: &Call| match call.answer {
-            Owed::Backend => call.id == id && !backend,
-            Owed::Waiting | Owed::Given(_) => call.id == id && backend,
-            Owed::Done => false,
+        let clash = match (self.tracked(id), &answer) {
+            (Some(Owed::Backend), Owed::Waiting)
+            | (Some(Owed::Waiting | Owed::Given(_)), Owed::Backend) => true,
+            (Some(_), _) => return Ok(None),
+            (None, _) => false,
         };
-        let clash = self.calls().any(other);
-        let known = !clash && self.made(id);
-        let open = |reply: &&mut Reply| !known && matches!(reply.stage, Stage::Open);
+        let open = |reply: &&mut Reply| matches!(reply.stage, Stage::Open);
         let Some(made) = self.reply(reply).filter(open) else {
             return Ok(None);
         };
@@ -520,22 +518,22 @@ impl Replies {
         matches!(kept.stage, Stage::Open).then(|| CALLS.saturating_sub(kept.calls.len()))
     }
 
-    /// Each tracked call: the outstanding backend calls of replies no longer
-    /// kept, then the calls of the kept replies.
-    fn calls(&self) -> impl Iterator<Item = &Call> {
+    /// A call id stays reserved while detached or in a kept reply.
+    fn tracked(&self, id: &str) -> Option<&Owed> {
         let detached = self.detached.iter().map(|(_, call)| call);
-        detached.chain(self.kept.iter().flat_map(|reply| &reply.calls))
+        let kept = self.kept.iter().flat_map(|reply| &reply.calls);
+        let call = detached.chain(kept).find(|call| call.id == id)?;
+        Some(&call.answer)
     }
 
     /// Whether a tracked call has the id `id`.
     pub(crate) fn made(&self, id: &str) -> bool {
-        self.calls().any(|call| call.id == id)
+        self.tracked(id).is_some()
     }
 
     /// Whether a backend call of the id `id` still waits for its result.
     pub(crate) fn awaits_backend(&self, id: &str) -> bool {
-        let backend = |call: &Call| call.id == id && matches!(call.answer, Owed::Backend);
-        self.calls().any(backend)
+        matches!(self.tracked(id), Some(Owed::Backend))
     }
 
     fn calls_mut(&mut self) -> impl Iterator<Item = (u64, &mut Call)> {
