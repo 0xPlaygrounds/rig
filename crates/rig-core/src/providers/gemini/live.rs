@@ -1046,6 +1046,10 @@ impl Machine for GeminiLive {
         turn
     }
 
+    fn transport_failed(&mut self, out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>) {
+        let _ = self.replies.close_calls(CallClosed::MachineFailed, out);
+    }
+
     fn deadline(&self) -> Option<Duration> {
         self.last_activity
             .and_then(|at| self.silent_timeout.map(|limit| at.saturating_add(limit)))

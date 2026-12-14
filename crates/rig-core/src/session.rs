@@ -576,6 +576,11 @@ pub trait Machine {
         out: &mut Tx<Self::Link, Self::Event>,
     ) -> Turn;
 
+    /// Emit final events when a turn fails during hand-over or heartbeat,
+    /// outside [`Self::step`]. The link is gone. Only emit events, never queue
+    /// frames. The session reports the original error after these events.
+    fn transport_failed(&mut self, _out: &mut Tx<Self::Link, Self::Event>) {}
+
     /// When the machine wants an [`Input::Tick`] if no other input comes
     /// first, as time since the session began. It gets one tick until it moves.
     fn deadline(&self) -> Option<Duration> {
@@ -1136,6 +1141,7 @@ impl<M: Machine> LinkSession<M> {
         clock: &impl Clock,
         mut resume: Resume<M, Real<M>>,
     ) -> Done {
+        let is_turn = matches!(resume, Resume::Turn);
         let Self {
             machine,
             tx,
@@ -1177,6 +1183,8 @@ impl<M: Machine> LinkSession<M> {
                                 // ping/flush failure never leaves a broken link running.
                                 *phase = Phase::Gone(close::Gone::Dropped);
                                 *timer = None;
+                                machine.transport_failed(tx);
+                                flush_tap_parts(tx, tap.as_deref_mut());
                                 if let Some(cell) = tap.as_deref_mut() {
                                     cell.0.on_session_ended(Some(&err));
                                 }
@@ -1196,6 +1204,9 @@ impl<M: Machine> LinkSession<M> {
                     return Done::Turn(turn);
                 }
                 Act::Closed(closed) => {
+                    if is_turn && matches!(closed, Poll::Ready(Err(_))) {
+                        machine.transport_failed(tx);
+                    }
                     flush_tap_parts(tx, tap.as_deref_mut());
                     if let Some(cell) = tap.as_deref_mut() {
                         match &closed {

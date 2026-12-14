@@ -899,6 +899,115 @@ const ORDERS: &[(&str, usize, bool)] = &[
 /// The provider's word for each of the letters `DKFIU`.
 const STATUSES: [&str; 5] = ["completed", "cancelled", "failed", "incomplete", "odd"];
 
+fn weather_call() -> Value {
+    json!({"type": "response.function_call_arguments.done", "response_id": "a", "call_id": "c", "name": "get_weather", "arguments": "{}"})
+}
+
+fn ended_call(why: CallClosed, unsent: bool) -> LiveEvent {
+    LiveEvent::ToolCallEnded {
+        reply: 1,
+        call: "c".into(),
+        end: CallEnd::Closed { why, unsent },
+    }
+}
+
+#[test]
+fn a_transport_failure_ends_a_call_with_a_held_result_once() {
+    use crate::error::LinkError;
+    use crate::session::Limits;
+
+    enum Failure {
+        Send,
+        Flush,
+        Stuck,
+        Read,
+    }
+    use Failure::*;
+    let bound = Limits::default().stuck.expect("stuck bound");
+    for failure in [Send, Flush, Stuck, Read] {
+        let mut bench = ready(false);
+        bench.read([created("a"), weather_call()]);
+        let _ = bench.told();
+        bench.control(LiveControl::ToolResult {
+            call: "c".into(),
+            output: "sunny".into(),
+        });
+        if matches!(failure, Send | Stuck) {
+            bench.link.script().blocked.push(LiveLane::Control);
+            bench.control(LiveControl::Text("next".into()));
+            assert!(bench.session.pending(LiveLane::Control) > 0);
+        }
+        assert!(bench.told().is_empty());
+        match failure {
+            Send | Flush => bench.link.script().broken = true,
+            Stuck => bench.clock.advance(bound),
+            Read => bench.link.script().cut = true,
+        }
+        let turn = bench.turn();
+        if matches!(failure, Stuck) {
+            assert!(matches!(
+                turn,
+                Poll::Ready(Err(ProviderError::Link(LinkError::Stuck { .. })))
+            ));
+        } else {
+            assert!(matches!(turn, Poll::Ready(Err(ProviderError::Truncated))));
+        }
+        let why = match failure {
+            Read => CallClosed::Session(LiveError::Closed {
+                code: 1006,
+                reason: "link failed".into(),
+            }),
+            _ => CallClosed::MachineFailed,
+        };
+        assert_eq!(bench.told(), [ended_call(why, true)]);
+        assert!(matches!(
+            bench.turn(),
+            Poll::Ready(Ok(ControlFlow::Break(())))
+        ));
+        assert!(bench.told().is_empty());
+    }
+}
+
+#[test]
+fn a_failed_heartbeat_ends_the_call_announced_in_the_same_turn() {
+    use crate::driver::Opened;
+    use crate::link::{Outgoing, Recv};
+    use crate::session::LinkSession;
+
+    let up = futures::sink::unfold((), |(), item| async move {
+        match item {
+            Outgoing::Ping(_) => Err(ProviderError::Truncated),
+            _ => Ok(()),
+        }
+    });
+    let frames = [
+        json!({"type": "session.created"}),
+        json!({"type": "session.updated"}),
+        created("a"),
+        weather_call(),
+    ];
+    let down = frames.map(|v| Ok(Recv::Frame(LiveLane::Control, v.to_string())));
+    let opened = Opened::duplex(up, futures::stream::iter(down));
+    let mut session = LinkSession::from_opened(Realtime::new(setup()), opened);
+    let clock = crate::kit::Manual::default();
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    for _ in 0..4 {
+        assert!(matches!(
+            session.poll_turn(&mut cx, &clock),
+            Poll::Ready(Ok(ControlFlow::Continue(())))
+        ));
+    }
+    session = session.with_heartbeat(Some(Duration::from_secs(1)));
+    assert!(matches!(
+        session.poll_turn(&mut cx, &clock),
+        Poll::Ready(Err(ProviderError::Truncated))
+    ));
+    let mut events = std::iter::from_fn(|| session.event());
+    assert!(events.any(|e| matches!(e, LiveEvent::ToolCall { call, .. } if call == "c")));
+    let end = ended_call(CallClosed::MachineFailed, false);
+    assert_eq!(events.collect::<Vec<_>>(), [end]);
+}
+
 #[test]
 fn a_full_queue_distinguishes_the_result_from_the_follow_up_request() {
     for room in [0, 1] {

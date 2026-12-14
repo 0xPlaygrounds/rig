@@ -948,6 +948,10 @@ impl<W: LiveWire> Machine for Realtime<W> {
         turn
     }
 
+    fn transport_failed(&mut self, out: &mut Tx<W, LiveEvent>) {
+        let _ = self.replies.close_calls(CallClosed::MachineFailed, out);
+    }
+
     fn deadline(&self) -> Option<Duration> {
         self.pending_language_updates.next_deadline()
     }

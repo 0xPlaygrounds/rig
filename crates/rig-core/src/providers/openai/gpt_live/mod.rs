@@ -730,6 +730,10 @@ impl<W: LiveWire> Machine for GptLive<W> {
         turn
     }
 
+    fn transport_failed(&mut self, out: &mut Tx<W, LiveEvent<GptLiveEvent>>) {
+        let _ = self.replies.close_calls(CallClosed::MachineFailed, out);
+    }
+
     fn deadline(&self) -> Option<Duration> {
         let track_due = (self.ready && self.closing.is_none() && W::AUDIO == AudioRoute::Events)
             .then(|| self.input_track.deadline())
