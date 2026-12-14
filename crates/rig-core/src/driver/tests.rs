@@ -138,7 +138,10 @@ enum Frame {
         usage: Option<Usage>,
     },
     /// The provider's in-band failure, ending the stream without an end.
-    Error { message: String },
+    Error {
+        message: String,
+        text: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, serde::Deserialize)]
@@ -172,7 +175,12 @@ impl Decoder<Completion> for EchoDecoder {
                 out.run(Block::Text, &text)?;
             }
             Frame::Stop { usage } => return self.end(out, usage),
-            Frame::Error { message } => return Err(ProviderError::Provider(message)),
+            Frame::Error { message, text } => {
+                if let Some(text) = text {
+                    out.run(Block::Text, &text)?;
+                }
+                return Err(ProviderError::Provider(message));
+            }
             Frame::Tool {
                 name,
                 arguments,
@@ -462,6 +470,67 @@ async fn a_middleware_refusal_keeps_its_request_id() {
         Some(http::StatusCode::TOO_MANY_REQUESTS)
     );
     assert_eq!(error.provider_request_id(), Some("req_mw"));
+}
+
+#[tokio::test]
+async fn an_item_and_error_in_one_turn_commit_only_a_stream() {
+    use super::{Backoff, Exchange, Opened, Opening, RetryPolicy};
+    use crate::observer::AttemptMeta;
+    use crate::streaming::{Item, StreamEvent};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[derive(Clone)]
+    struct Mixed(Arc<AtomicUsize>);
+
+    impl Transport<Echo> for Mixed {
+        fn send(&self, _: Encoded, exchange: Exchange) -> Opening<WireFrame> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let attempt = exchange
+                .extensions
+                .get::<AttemptMeta>()
+                .expect("attempt")
+                .attempt;
+            let body = if attempt == 1 {
+                r#"{"type":"error","text":"first","message":"cut"}"#
+            } else {
+                UNARY_BODY
+            };
+            let frames = futures::stream::iter([Ok(WireFrame::Text(body.into()))]);
+            Opening::ready(Opened::new(frames).with_request_id(Some(format!("req-{attempt}"))))
+        }
+    }
+
+    let class = ProviderError::Provider("cut".into()).failure_class();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let model = Model::new(Echo::sse_unary(), Mixed(opens.clone())).layer(
+        RetryPolicy::new(1)
+            .on([class])
+            .with_backoff(Backoff::fixed(Duration::ZERO)),
+    );
+    let mut stream = model.stream(prompt()).expect("open");
+    let items = stream.by_ref().collect::<Vec<_>>().await;
+    assert!(matches!(
+        items.as_slice(),
+        [
+            Ok(Item::Event(StreamEvent::Start { .. })),
+            Ok(Item::Event(StreamEvent::Text { text, .. })),
+            Err(ProviderError::Provider(message)),
+        ] if text == "first" && message == "cut"
+    ));
+    let partial = stream.partial();
+    assert_eq!(partial.text(), "first");
+    assert_eq!(partial.provider_request_id.as_deref(), Some("req-1"));
+    assert!(
+        matches!(stream.finish().await, Err(ProviderError::Provider(message)) if message == "cut")
+    );
+
+    assert_eq!(opens.load(Ordering::Relaxed), 1);
+
+    let unary = model.call(prompt()).await.expect("retry succeeds");
+    assert_eq!(unary.text(), "hi there");
+    assert_eq!(unary.provider_request_id.as_deref(), Some("req-2"));
 }
 
 /// A transport whose reply sends `frames`, then fails.
