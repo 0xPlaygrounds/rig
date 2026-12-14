@@ -26,6 +26,29 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Capture formatting patch from pinned PR head
+        id: fmt
+        if: github.event.pull_request.draft
+        continue-on-error: true
+        shell: bash
+        run: |
+          tree="$RUNNER_TEMP/semantic-fmt"
+          git worktree add --detach "$tree" "$HEAD_SHA"
+          trap 'git worktree remove --force "$tree"' EXIT
+          (cd "$tree" && cargo fmt --all)
+          git -C "$tree" diff --binary HEAD > "$RUNNER_TEMP/semantic-fmt.patch"
+
+      - name: Upload formatting patch
+        id: fmt_upload
+        if: steps.fmt.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: semantic-fmt
+          path: ${{ runner.temp }}/semantic-fmt.patch
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Prepare both revisions with probes from PR head
         shell: bash
         run: |
@@ -97,3 +120,9 @@ jobs:
             echo '::endgroup::'
           done
           exit "$failed"
+
+      - name: Propagate formatting failures after comparison
+        if: >-
+          !cancelled() &&
+          (steps.fmt.outcome == 'failure' || steps.fmt_upload.outcome == 'failure')
+        run: exit 1
