@@ -109,7 +109,13 @@ impl Transport<Echo> for Case {
                     ));
                 }
                 Stall => return Opening::failed(ProviderError::Stalled(MS(7))),
-                Backoff | Encode | Fallback | BadRetry => {
+                BadRetry => {
+                    return Opening::ready(
+                        Opened::failed(ProviderError::TimedOut(MS(7)))
+                            .with_request_id(Some("req-1".into())),
+                    );
+                }
+                Backoff | Encode | Fallback => {
                     return Opening::failed(ProviderError::TimedOut(MS(7)));
                 }
                 Permit | Enter => {}
@@ -313,6 +319,7 @@ async fn encode_error_ends_a_retry_but_leaves_a_primary_live_until_drop() {
             assert_eq!(capture.values_of("outcome"), [json!("cancelled")]);
         } else {
             assert!(matches!(item, Ready(Some(Err(ProviderError::Request(_))))));
+            assert_eq!(stream.partial().provider_request_id, None);
         }
         assert_eq!(case.state().sends, [(MS(0), 1)]);
         assert_eq!(pool.available(), 1);

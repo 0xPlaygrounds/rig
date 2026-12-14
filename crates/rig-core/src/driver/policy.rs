@@ -1266,13 +1266,18 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
             return Poll::Pending;
         }
         let now = self.clock.now();
-        match self.handle_pre_commit_failure(now, error) {
-            Ok(()) => Poll::Ready(None),
-            Err(terminal) => {
-                save(&mut self.placeholder_state);
-                self.fail_all(now, terminal).map(Some)
+        let Some(wait) = self.replay_delay(now, &error) else {
+            save(&mut self.placeholder_state);
+            return self.fail_all(now, error).map(Some);
+        };
+        if wait.is_zero() {
+            if let Err(error) = self.start_racing(now) {
+                return self.fail_all(now, error).map(Some);
             }
+        } else {
+            self.stage = Stage::Backoff(Timer::new(&self.clock, now.saturating_add(wait)));
         }
+        Poll::Ready(None)
     }
 
     fn publish(&mut self, turn: Turn) -> Poll<Turn> {
@@ -1305,13 +1310,8 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         Poll::Ready(Err(error))
     }
 
-    /// Handle a pre-commit failure after all concurrent attempts in the current
-    /// race have failed. Decides stall-resend → retry → fallback → terminal.
-    fn handle_pre_commit_failure(
-        &mut self,
-        now: Duration,
-        error: ProviderError,
-    ) -> Result<(), ProviderError> {
+    /// Select a replay and its delay, or return `None` to surface the original failure.
+    fn replay_delay(&mut self, now: Duration, error: &ProviderError) -> Option<Duration> {
         // 1. Pre-output stall resend (`T3`).
         if self.prepared_request.is_some()
             && matches!(error, ProviderError::Stalled(_))
@@ -1319,7 +1319,7 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
             && self.stall_resends_used < stall.resend_before_output
         {
             self.stall_resends_used = self.stall_resends_used.saturating_add(1);
-            return self.start_racing(now);
+            return Some(Duration::ZERO);
         }
 
         // 2. Typed retry policy (`X2`).
@@ -1330,33 +1330,29 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         {
             let retry_idx = self.retries_used;
             self.retries_used = self.retries_used.saturating_add(1);
-            let wait = retry.delay_for(&error, retry_idx, self.clock.0.system_time());
+            let wait = retry.delay_for(error, retry_idx, self.clock.0.system_time());
             if let Some(deadline) = &self.deadline
                 && now.saturating_add(wait) >= deadline.due
             {
                 self.omitted_retry_delay = Some(wait);
-                return Err(error);
+                return None;
             }
-            if wait.is_zero() {
-                return self.start_racing(now);
-            }
-            self.stage = Stage::Backoff(Timer::new(&self.clock, now.saturating_add(wait)));
-            return Ok(());
+            return Some(wait);
         }
 
         // 3. Fallback model (`T8`).
         if let Some(fallback) = &self.plan.fallback
             && let Some(next_model) = fallback.models.get(self.model_index)
-            && fallback.matches(&error)
+            && fallback.matches(error)
             && self.can_fallback_to(next_model)
         {
             self.model_index = self.model_index.saturating_add(1);
             self.retries_used = 0;
             self.stall_resends_used = 0;
-            return self.start_racing(now);
+            return Some(Duration::ZERO);
         }
 
-        Err(error)
+        None
     }
 }
 
