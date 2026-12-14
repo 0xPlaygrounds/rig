@@ -162,7 +162,7 @@ pub(crate) fn serialize_sorted_object<'a, S: serde::Serializer, T: Serialize>(
 
 /// Borrows a [`serde_json::Value`] and serializes object keys in
 /// lexicographic order without cloning or rebuilding the value tree.
-struct CanonicalRef<'a>(&'a serde_json::Value);
+pub(crate) struct CanonicalRef<'a>(pub(crate) &'a serde_json::Value);
 
 impl Serialize for CanonicalRef<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {

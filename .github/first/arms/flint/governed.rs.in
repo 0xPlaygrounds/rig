@@ -1,5 +1,0 @@
-use bench_port::{Port, Report};
-
-pub async fn play(port: Port, prompt: &str) -> Report {
-    super::display(port, prompt, super::Policy::Governed).await
-}
