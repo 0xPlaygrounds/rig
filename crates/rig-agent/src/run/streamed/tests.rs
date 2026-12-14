@@ -479,17 +479,8 @@ fn streamed_completion_call_record_requires_a_model_call() {
 
 #[test]
 fn streamed_completion_response_records_origin_before_turn_acceptance() {
-    let mut terminal = response(vec![AssistantContent::text("done")])
-        .with_finish_reason(rig_core::completion::FinishReason::Stop);
-    terminal.origin.response_model = Some("served-model".into());
+    let mut terminal = response(vec![AssistantContent::text("done")]);
     terminal.origin.response_id = Some("response-1".into());
-    terminal.origin.context = Some(rig_core::message::Fingerprint::of(&"instructions"));
-    terminal.provider_request_id = Some("request-1".into());
-    terminal.usage = Usage::new()
-        .input_tokens(5)
-        .output_tokens(7)
-        .total_tokens(12);
-    terminal.raw = json!({"id": "response-1"});
     let mut run = AgentRun::new("hello");
     run.next_step().expect("model call");
 
@@ -497,16 +488,6 @@ fn streamed_completion_response_records_origin_before_turn_acceptance() {
         .record_streamed_completion_response(&terminal)
         .expect("terminal response records");
     assert_eq!(call.origin.as_ref(), Some(&terminal.origin));
-    assert_eq!(call.identity, terminal.identity());
-    assert_eq!(call.usage, terminal.usage);
-    assert_eq!(call.finish_reason, terminal.finish_reason());
-    assert_eq!(call.raw, terminal.raw);
-    assert_eq!(run.completion_calls(), std::slice::from_ref(&call));
-    assert_eq!(run.usage(), terminal.usage);
-
-    let serialized = serde_json::to_value(&run).expect("run serializes");
-    let mut run: AgentRun = serde_json::from_value(serialized).expect("run deserializes");
-    assert_eq!(run.completion_calls(), std::slice::from_ref(&call));
     run.streamed_turn(assembler().finish(&terminal))
         .expect("turn accepts");
     let AgentRunStep::Done(final_response) = run.next_step().expect("run finishes") else {

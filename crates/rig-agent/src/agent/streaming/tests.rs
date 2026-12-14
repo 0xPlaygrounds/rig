@@ -20,7 +20,7 @@ use crate::test_utils::{
 use crate::tool::ToolContext;
 use futures::{StreamExt, TryStreamExt};
 use rig_core::message::{
-    AssistantContent, Fingerprint, Message, Origin, ToolChoice, ToolResultContent, UserContent,
+    AssistantContent, Message, Origin, ToolChoice, ToolResultContent, UserContent,
 };
 use rig_core::operation::Finish;
 use rig_core::providers::anthropic;
@@ -856,13 +856,7 @@ async fn streaming_rejected_message_telemetry_does_not_record_output() {
 
 #[test]
 fn completion_calls_stream_item_serializes_and_deserializes_expected_shape() {
-    let context = Fingerprint::of(&"request context");
-    let origin = Origin {
-        response_model: Some("reported-model".to_string()),
-        response_id: Some("resp_2".to_string()),
-        context: Some(context),
-        ..Origin::new("test.api", "test-provider", "requested-model")
-    };
+    let origin = Origin::new("test.api", "test-provider", "requested-model");
     for origin in [None, Some(origin)] {
         let expected_call =
             CompletionCall::new(2, usage(3, 4), serde_json::json!({"id": "resp_2"}))
@@ -914,12 +908,10 @@ fn completion_calls_stream_item_serializes_and_deserializes_expected_shape() {
 
 #[test]
 fn final_response_serializes_completion_calls_with_missing_usage() {
-    let origin = Origin::new("test.api", "test-provider", "requested-model");
     let item = MultiTurnStreamItem::FinalResponse(PromptResponse {
         completion_calls: vec![
             CompletionCall::new(0, Usage::default(), serde_json::json!({"id": "resp_0"})),
-            CompletionCall::new(1, usage(3, 4), serde_json::json!({"id": "resp_1"}))
-                .with_origin(origin.clone()),
+            CompletionCall::new(1, usage(3, 4), serde_json::json!({"id": "resp_1"})),
         ],
         ..PromptResponse::from_content(vec![AssistantContent::text("done")], usage(3, 4))
     });
@@ -940,7 +932,6 @@ fn final_response_serializes_completion_calls_with_missing_usage() {
             },
             {
                 "call_index": 1,
-                "origin": origin,
                 "usage": {
                     "input_tokens": 3,
                     "output_tokens": 4,

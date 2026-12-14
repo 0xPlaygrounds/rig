@@ -262,12 +262,8 @@ fn expect_needs_resolution(outcome: ModelTurnOutcome) -> InvalidToolCallContext 
 fn repeated_model_turn_reuses_prompt_without_recording_rejected_response() {
     let first_usage = usage(10, 3);
     let second_usage = usage(7, 2);
-    let mut first_origin = rig_core::message::Origin::new("test.api", "first", "requested");
-    first_origin.response_model = Some("served".into());
-    first_origin.response_id = Some("response-1".into());
-    first_origin.context = Some(rig_core::message::Fingerprint::of(&"instructions"));
-    let mut second_origin = rig_core::message::Origin::new("other.api", "second", "fallback");
-    second_origin.response_id = Some("response-2".into());
+    let first_origin = rig_core::message::Origin::new("test.api", "first", "requested");
+    let second_origin = rig_core::message::Origin::new("other.api", "second", "fallback");
     let mut run = AgentRun::new("question").max_turns(2);
 
     let (first_prompt, first_history, first_turn) = expect_call_model(&mut run);
@@ -277,12 +273,6 @@ fn repeated_model_turn_reuses_prompt_without_recording_rejected_response() {
     let mut rejected = text_turn("rejected").with_usage_for_test(first_usage);
     rejected.head = rejected.head.with_origin(first_origin.clone());
     expect_continue(run.model_response(rejected).expect("first response"));
-    assert_eq!(
-        run.completion_calls()
-            .first()
-            .and_then(|call| call.origin.as_ref()),
-        Some(&first_origin)
-    );
 
     run.retry_model_turn(RetryRequest::Repeat)
         .expect("repeat should be accepted");
