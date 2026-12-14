@@ -244,10 +244,7 @@ fn top_n_10_from_500_dim384(bencher: Bencher<'_, '_>) {
     let rt = rt();
     let index = build_populated_index(&rt, 500);
     bencher.bench_local(|| {
-        let req = VectorSearchRequest::<SqliteSearchFilter>::builder()
-            .query("search query")
-            .samples(10)
-            .build();
+        let req = VectorSearchRequest::<SqliteSearchFilter>::new("search query", 10);
         rt.block_on(async {
             let hits = or_exit(index.top_n::<BenchDoc>(req).await, "top_n");
             divan::black_box(hits.len())
@@ -260,10 +257,7 @@ fn top_n_ids_10_from_500_dim384(bencher: Bencher<'_, '_>) {
     let rt = rt();
     let index = build_populated_index(&rt, 500);
     bencher.bench_local(|| {
-        let req = VectorSearchRequest::<SqliteSearchFilter>::builder()
-            .query("search query")
-            .samples(10)
-            .build();
+        let req = VectorSearchRequest::<SqliteSearchFilter>::new("search query", 10);
         rt.block_on(async {
             let hits = or_exit(index.top_n_ids(req).await, "top_n_ids");
             divan::black_box(hits.len())

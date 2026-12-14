@@ -68,10 +68,7 @@ async fn main() -> Result<(), anyhow::Error> {
     // query vector
     let query = "What does \"glarb-glarb\" mean?";
 
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(2)
-        .build();
+    let req = VectorSearchRequest::new(query, 2);
 
     let results = vector_store.top_n::<WordDefinition>(req).await?;
 

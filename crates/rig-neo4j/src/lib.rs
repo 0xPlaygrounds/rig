@@ -39,10 +39,7 @@
 //!     // ❗IMPORTANT: reuse the model the stored embeddings were generated with.
 //!     let index = client.get_index(model, "moviePlotsEmbedding").await?;
 //!
-//!     let req = VectorSearchRequest::builder()
-//!         .query("Batman")
-//!         .samples(3)
-//!         .build();
+//!     let req = VectorSearchRequest::new("Batman", 3);
 //!
 //!     let results = index.top_n::<Movie>(req).await?;
 //!     println!("{results:#?}");

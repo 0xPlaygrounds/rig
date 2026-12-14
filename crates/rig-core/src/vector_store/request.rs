@@ -3,9 +3,8 @@
 //! ```
 //! use rig_core::vector_store::request::{VectorSearchRequest, Filter, SearchFilter};
 //!
-//! let request: VectorSearchRequest = VectorSearchRequest::builder()
-//!     .query("guide").samples(5)
-//!     .filter(Filter::eq("category", serde_json::json!("manual"))).build();
+//! let request: VectorSearchRequest = VectorSearchRequest::new("guide", 5)
+//!     .with_filter(Filter::eq("category", serde_json::json!("manual")));
 //! assert_eq!(request.samples(), 5);
 //! ```
 
@@ -13,29 +12,67 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
-use crate::markers::{Missing, Provided};
-
-/// A vector search request for querying a [`super::VectorStoreIndex`].
+/// A search for [`super::VectorStoreIndex`] with backend filter type `F`.
 ///
-/// The type parameter `F` specifies the filter type (defaults to [`Filter<serde_json::Value>`]).
-/// Use [`VectorSearchRequest::builder()`] to construct instances.
+/// [`Self::new`] supplies both required fields. In a [`Self::template`], `()`
+/// stands for a field not yet supplied. Only a complete request can be searched.
+///
+/// ```compile_fail,E0308
+/// use rig_core::vector_store::{VectorStoreIndex, request::VectorSearchRequest};
+/// async fn search<I: VectorStoreIndex>(index: &I) {
+///     let request = VectorSearchRequest::<I::Filter>::template().with_samples(3);
+///     let _ = index.top_n_ids(request).await;
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use rig_core::vector_store::{VectorStoreIndex, request::VectorSearchRequest};
+/// async fn search<I: VectorStoreIndex>(index: &I) {
+///     let request = VectorSearchRequest::<I::Filter>::template().with_query("guide");
+///     let _ = index.top_n::<String>(request).await;
+/// }
+/// ```
 #[derive(Clone, Serialize, Deserialize, Debug)]
-pub struct VectorSearchRequest<F = Filter<serde_json::Value>> {
-    /// The query text to embed and search with.
-    query: String,
-    /// Maximum number of results to return.
-    samples: u64,
-    /// Minimum similarity score for results.
+pub struct VectorSearchRequest<F = Filter<serde_json::Value>, Q = String, S = u64> {
+    query: Q,
+    samples: S,
     #[serde(default, deserialize_with = "crate::json_utils::floats")]
     threshold: Option<f64>,
-    /// Filter expression to narrow results by metadata.
     filter: Option<F>,
 }
 
-impl<Filter> VectorSearchRequest<Filter> {
-    /// Creates a [`VectorSearchRequestBuilder`] which you can use to instantiate this struct.
-    pub fn builder() -> VectorSearchRequestBuilder<Filter> {
-        VectorSearchRequestBuilder::<Filter>::default()
+impl<F> Default for VectorSearchRequest<F, (), ()> {
+    fn default() -> Self {
+        Self {
+            query: (),
+            samples: (),
+            threshold: None,
+            filter: None,
+        }
+    }
+}
+
+impl<F> VectorSearchRequest<F> {
+    /// Creates a search without checking query emptiness or sample count.
+    pub fn new(query: impl Into<String>, samples: u64) -> Self
+    where
+        F: SearchFilter,
+    {
+        Self::template().with_query(query).with_samples(samples)
+    }
+
+    /// Starts a reusable search with neither query nor sample count set.
+    ///
+    /// ```
+    /// use rig_core::vector_store::request::VectorSearchRequest;
+    ///
+    /// let template = VectorSearchRequest::template().with_samples(5);
+    /// let first: VectorSearchRequest = template.clone().with_query("guide");
+    /// let second = template.with_query("manual");
+    /// assert_eq!(first.samples(), second.samples());
+    /// ```
+    pub fn template() -> VectorSearchRequest<F, (), ()> {
+        VectorSearchRequest::default()
     }
 
     /// The query to be embedded and used in similarity search.
@@ -54,7 +91,7 @@ impl<Filter> VectorSearchRequest<Filter> {
     }
 
     /// Returns a reference to the optional filter expression.
-    pub fn filter(&self) -> Option<&Filter> {
+    pub fn filter(&self) -> Option<&F> {
         self.filter.as_ref()
     }
 
@@ -62,9 +99,9 @@ impl<Filter> VectorSearchRequest<Filter> {
     ///
     /// This is useful for converting between filter representations, such as
     /// translating the canonical [`super::request::Filter`] to a backend-specific filter type.
-    pub fn map_filter<T, F>(self, f: F) -> VectorSearchRequest<T>
+    pub fn map_filter<T, M>(self, f: M) -> VectorSearchRequest<T>
     where
-        F: Fn(Filter) -> T,
+        M: Fn(F) -> T,
     {
         VectorSearchRequest {
             query: self.query,
@@ -77,9 +114,9 @@ impl<Filter> VectorSearchRequest<Filter> {
     /// Transforms the filter type using a provided function which can additionally return a result.
     ///
     /// Useful for converting between filter representations where the conversion can potentially fail (eg, unrepresentable or invalid values).
-    pub fn try_map_filter<T, F>(self, f: F) -> Result<VectorSearchRequest<T>, FilterError>
+    pub fn try_map_filter<T, M>(self, f: M) -> Result<VectorSearchRequest<T>, FilterError>
     where
-        F: Fn(Filter) -> Result<T, FilterError>,
+        M: Fn(F) -> Result<T, FilterError>,
     {
         let filter = self.filter.map(f).transpose()?;
 
@@ -89,6 +126,43 @@ impl<Filter> VectorSearchRequest<Filter> {
             threshold: self.threshold,
             filter,
         })
+    }
+}
+
+impl<F, Q, S> VectorSearchRequest<F, Q, S>
+where
+    F: SearchFilter,
+{
+    /// Sets or replaces the query text.
+    pub fn with_query(self, query: impl Into<String>) -> VectorSearchRequest<F, String, S> {
+        VectorSearchRequest {
+            query: query.into(),
+            samples: self.samples,
+            threshold: self.threshold,
+            filter: self.filter,
+        }
+    }
+
+    /// Sets or replaces the maximum number of results.
+    pub fn with_samples(self, samples: u64) -> VectorSearchRequest<F, Q, u64> {
+        VectorSearchRequest {
+            query: self.query,
+            samples,
+            threshold: self.threshold,
+            filter: self.filter,
+        }
+    }
+
+    /// Sets or replaces the minimum similarity score without validating it.
+    pub fn with_threshold(mut self, threshold: f64) -> Self {
+        self.threshold = Some(threshold);
+        self
+    }
+
+    /// Sets or replaces the metadata filter.
+    pub fn with_filter(mut self, filter: F) -> Self {
+        self.filter = Some(filter);
+        self
     }
 }
 
@@ -482,78 +556,6 @@ impl Filter<serde_json::Value> {
                 .is_some_and(|ord| ord == Ordering::Less),
             And(l, r) => l.satisfies(value) && r.satisfies(value),
             Or(l, r) => l.satisfies(value) || r.satisfies(value),
-        }
-    }
-}
-
-/// Builder for [`VectorSearchRequest`]. Requires `query` and `samples`.
-#[derive(Clone, Serialize, Deserialize, Debug)]
-pub struct VectorSearchRequestBuilder<F = Filter<serde_json::Value>, Q = Missing, S = Missing> {
-    query: Q,
-    samples: S,
-    threshold: Option<f64>,
-    filter: Option<F>,
-}
-
-impl<F> Default for VectorSearchRequestBuilder<F, Missing, Missing> {
-    fn default() -> Self {
-        Self {
-            query: Missing,
-            samples: Missing,
-            threshold: None,
-            filter: None,
-        }
-    }
-}
-
-impl<F, Q, S> VectorSearchRequestBuilder<F, Q, S>
-where
-    F: SearchFilter,
-{
-    /// Sets the query text. Required.
-    pub fn query<T>(self, query: T) -> VectorSearchRequestBuilder<F, Provided<String>, S>
-    where
-        T: Into<String>,
-    {
-        VectorSearchRequestBuilder {
-            query: Provided(query.into()),
-            samples: self.samples,
-            threshold: self.threshold,
-            filter: self.filter,
-        }
-    }
-
-    /// Sets the maximum number of results. Required.
-    pub fn samples(self, samples: u64) -> VectorSearchRequestBuilder<F, Q, Provided<u64>> {
-        VectorSearchRequestBuilder {
-            query: self.query,
-            samples: Provided(samples),
-            threshold: self.threshold,
-            filter: self.filter,
-        }
-    }
-
-    /// Sets the minimum similarity threshold.
-    pub fn threshold(mut self, threshold: f64) -> Self {
-        self.threshold = Some(threshold);
-        self
-    }
-
-    /// Sets a filter expression.
-    pub fn filter(mut self, filter: F) -> Self {
-        self.filter = Some(filter);
-        self
-    }
-}
-
-impl<F> VectorSearchRequestBuilder<F, Provided<String>, Provided<u64>> {
-    /// Builds without validating query emptiness, sample count, or threshold.
-    pub fn build(self) -> VectorSearchRequest<F> {
-        VectorSearchRequest {
-            query: self.query.0,
-            samples: self.samples.0,
-            threshold: self.threshold,
-            filter: self.filter,
         }
     }
 }

@@ -625,10 +625,7 @@ impl Tool for SearchNotes {
         let Some(notes) = &self.notes else {
             return Ok("No notes are indexed; run `gem index <dir>`.".to_owned());
         };
-        let request = VectorSearchRequest::builder()
-            .query(args.query)
-            .samples(3)
-            .build();
+        let request = VectorSearchRequest::new(args.query, 3);
         let hits = notes
             .index
             .top_n::<Note>(request)

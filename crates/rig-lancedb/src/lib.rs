@@ -474,10 +474,8 @@ impl VectorStoreIndex for LanceDbVectorIndex {
     /// let vector_store_index =
     ///     LanceDbVectorIndex::new(table, model, "id", SearchParams::default()).await?;
     ///
-    /// let req = VectorSearchRequest::builder()
-    ///     .query("My boss says I zindle too much, what does that mean?")
-    ///     .samples(1)
-    ///     .build();
+    /// let query = "My boss says I zindle too much, what does that mean?";
+    /// let req = VectorSearchRequest::new(query, 1);
     ///
     /// let results = vector_store_index.top_n::<String>(req).await?;
     /// # Ok(())

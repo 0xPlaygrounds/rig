@@ -81,10 +81,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let vector_store = LanceDbVectorIndex::new(table, model, "id", search_params).await?;
     let query = "I'm always looking for my phone, I always seem to forget it in the most counterintuitive places. What's the word for this feeling?";
 
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query, 1);
 
     // Query the index
     let results = vector_store.top_n::<Word>(req).await?;

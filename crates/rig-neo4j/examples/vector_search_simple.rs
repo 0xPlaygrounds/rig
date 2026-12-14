@@ -132,10 +132,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let query1 = "What is a glarb?";
     let query2 = "What is a linglingdong?";
 
-    let req = VectorSearchRequest::builder()
-        .query(query1)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query1, 1);
 
     // Query the index
     let results = index
@@ -147,10 +144,7 @@ async fn main() -> Result<(), anyhow::Error> {
 
     println!("Results: {results:?}");
 
-    let req = VectorSearchRequest::builder()
-        .query(query2)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query2, 1);
 
     let id_results = index.top_n_ids(req).await?.into_iter().collect::<Vec<_>>();
 

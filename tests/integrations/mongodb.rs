@@ -159,10 +159,7 @@ async fn vector_search(host: &str, port: u16) {
     );
 
     let query = "What is a linglingdong?";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query, 1);
 
     // The documents inserted after the index was made reach the search
     // service on its own time.

@@ -98,10 +98,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let query =
         "I need to buy something in a fictional universe. What type of money can I use for this?";
 
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query, 1);
 
     let results = index
         .top_n::<WordDefinition>(req)

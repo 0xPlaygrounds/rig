@@ -519,10 +519,10 @@ impl ToolServerHandle {
         retrieval_indexes
             .into_iter()
             .map(|index| {
-                let req = rig_core::vector_store::request::VectorSearchRequest::builder()
-                    .query(text.clone())
-                    .samples(index.samples as u64)
-                    .build();
+                let req = rig_core::vector_store::request::VectorSearchRequest::new(
+                    text.clone(),
+                    index.samples as u64,
+                );
                 let kind = rig_core::effect::EffectKind::Retrieve {
                     query: rig_core::effect::RetrieveQuery::TopNIds {
                         req: req.map_filter(rig_core::vector_store::request::Filter::interpret),

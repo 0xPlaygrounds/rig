@@ -122,10 +122,7 @@ enum FieldType {
 /// )
 /// .await?;
 ///
-/// let req = VectorSearchRequest::builder()
-///     .query("My boss says I zindle too much, what does that mean?")
-///     .samples(1)
-///     .build();
+/// let req = VectorSearchRequest::new("My boss says I zindle too much, what does that mean?", 1);
 ///
 /// // Query the index
 /// let definitions = index

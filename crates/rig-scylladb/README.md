@@ -37,10 +37,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ).await?;
     
     // Query the store
-    let req = VectorSearchRequest::builder()
-        .query("search query")
-        .samples(5)
-        .build();
+    let req = VectorSearchRequest::new("search query", 5);
     let results = vector_store.top_n::<Document>(req).await?;
     
     for result in results {

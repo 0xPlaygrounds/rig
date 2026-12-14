@@ -1988,10 +1988,10 @@ async fn hand_drive(program: &Program, resume: Resume) {
                 // as the stack merges them.
                 let mut turn_patch = patch_for_turn(program, turn);
                 if let (Some(context), Some(samples)) = (&context, program.dynamic_context) {
-                    let req = rig_core::vector_store::request::VectorSearchRequest::builder()
-                        .query(query.clone())
-                        .samples(samples as u64)
-                        .build();
+                    let req = rig_core::vector_store::request::VectorSearchRequest::new(
+                        query.clone(),
+                        samples as u64,
+                    );
                     let results = within(context.top_n::<serde_json::Value>(req))
                         .await
                         .expect("the replayer answered the context query");

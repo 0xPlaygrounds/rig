@@ -105,11 +105,8 @@ async fn vector_search_test() {
     let index = vector_store.index(model);
     let query = "What is a glarb?";
     let samples = 1;
-    let req = VectorSearchRequest::builder()
-        .samples(samples)
-        .query(query)
-        .filter(SqliteSearchFilter::eq("id", "doc1".into()))
-        .build();
+    let req = VectorSearchRequest::new(query, samples)
+        .with_filter(SqliteSearchFilter::eq("id", "doc1".into()));
 
     // Query the index
     let results = index.top_n::<serde_json::Value>(req).await.expect("");

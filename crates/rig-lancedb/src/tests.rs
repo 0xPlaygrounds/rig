@@ -57,7 +57,7 @@ async fn top_n_ids_returns_the_same_distance_as_top_n() -> anyhow::Result<()> {
         OriginEmbedding,
     );
     let index = LanceDbVectorIndex::new(table, model, "id", SearchParams::default()).await?;
-    let request = || VectorSearchRequest::builder().query("q").samples(1).build();
+    let request = || VectorSearchRequest::new("q", 1);
 
     let documents = index.top_n::<Value>(request()).await?;
     let ids = index.top_n_ids(request()).await?;
@@ -127,7 +127,7 @@ async fn inserted_documents_are_found_by_search() -> anyhow::Result<()> {
             ])
             .await?;
 
-        let request = || VectorSearchRequest::builder().query("q").samples(3).build();
+        let request = || VectorSearchRequest::new("q", 3);
         let found = index.top_n::<Value>(request()).await?;
         let found_ids = found.iter().map(|r| r.id.as_str()).collect::<Vec<_>>();
         anyhow::ensure!(
@@ -144,8 +144,8 @@ async fn inserted_documents_are_found_by_search() -> anyhow::Result<()> {
         anyhow::ensure!(ids == found_ids, "top_n_ids found {ids:?}");
 
         let among = |ids: Vec<Value>| {
-            let request = VectorSearchRequest::builder().query("q").samples(3);
-            request.filter(LanceDBFilter::in_values("id", ids)).build()
+            let request = VectorSearchRequest::new("q", 3);
+            request.with_filter(LanceDBFilter::in_values("id", ids))
         };
         let far = index.top_n_ids(among(vec![json!("far")])).await?;
         anyhow::ensure!(far.len() == 1, "`far` alone matched {far:?}");

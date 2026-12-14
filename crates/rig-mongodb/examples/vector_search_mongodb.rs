@@ -109,10 +109,7 @@ async fn main() -> Result<(), anyhow::Error> {
         MongoDbVectorIndex::new(collection, model, "vector_index", SearchParams::new()).await?;
 
     let query = "What is a linglingdong?";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query, 1);
 
     // Query the index
     let results = index.top_n::<Word>(req.clone()).await?;

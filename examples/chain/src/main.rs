@@ -60,10 +60,7 @@ async fn main() -> Result<(), anyhow::Error> {
     // prompt the agent. (The old pipeline ran the lookup "in parallel" with a
     // passthrough of the query; since the passthrough is instant, a plain
     // sequential lookup is equivalent and clearer.)
-    let req = VectorSearchRequest::builder()
-        .query(QUERY)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(QUERY, 1);
     let prompt = match index.top_n::<String>(req).await {
         Ok(docs) => lookup_context(docs, QUERY),
         Err(err) => {

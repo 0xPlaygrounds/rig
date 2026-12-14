@@ -55,10 +55,7 @@ async fn main() -> Result<(), anyhow::Error> {
     vector_store.insert_documents(documents).await?;
 
     let query = "What is a flurbo?";
-    let vector_req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(5)
-        .build();
+    let vector_req = VectorSearchRequest::new(query, 5);
 
     let docs = vector_store.top_n::<WordDefinition>(vector_req).await?;
 

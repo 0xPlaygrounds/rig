@@ -134,14 +134,11 @@ SQLite's JSON extraction operators in the filter key:
 use rig_core::vector_store::request::{SearchFilter, VectorSearchRequest};
 use rig_sqlite::SqliteSearchFilter;
 
-let req = VectorSearchRequest::builder()
-    .query("release notes")
-    .samples(5)
-    .filter(SqliteSearchFilter::eq(
+let req = VectorSearchRequest::new("release notes", 5)
+    .with_filter(SqliteSearchFilter::eq(
         "metadata->>'$.source'",
         serde_json::json!("docs"),
-    ))
-    .build();
+    ));
 ```
 
 Use `->>` when you want SQLite to compare a JSON value as a SQL scalar, such as

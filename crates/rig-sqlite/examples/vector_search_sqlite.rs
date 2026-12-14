@@ -115,10 +115,7 @@ async fn main() -> Result<(), anyhow::Error> {
 
     let query = "What is a linglingdong?";
     let samples = 1;
-    let req = VectorSearchRequest::builder()
-        .samples(samples)
-        .query(query)
-        .build();
+    let req = VectorSearchRequest::new(query, samples);
 
     // Query the index
     let results = index
