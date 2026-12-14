@@ -19,7 +19,7 @@ use tokio::time::Instant;
 use crate::SessionLink;
 use crate::activity::{Activity, Redactor, head};
 use crate::api::{
-    Api, ApiError, Credentials, IssueDetails, Mutation, Seen, Session, authorization,
+    Api, ApiError, Credentials, IssueDetails, Mutation, Seen, Session, Started, authorization,
 };
 use crate::webhook::Prompted;
 
@@ -220,27 +220,6 @@ pub(crate) enum Told {
         /// The person's name.
         by: Option<String>,
     },
-}
-
-/// What the task tells the app once the session is there.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Started {
-    /// The agent session's id.
-    pub(crate) id: String,
-    /// Where a person sees the session.
-    pub(crate) url: Option<String>,
-    /// The issue's identifier, when known.
-    pub(crate) issue: Option<String>,
-    /// Whether the session already had a non-empty plan on Linear.
-    pub(crate) has_plan: bool,
-    /// Pre-fetched issue details, when returned.
-    pub(crate) issue_details: Option<crate::api::IssueDetails>,
-    /// Comment that initiated the session, when Linear attached one.
-    pub(crate) source_comment: Option<crate::api::SourceComment>,
-    /// Frozen prior elicitation body when attaching to a waiting session.
-    pub(crate) last_elicitation: Option<String>,
-    /// Exchanged client-credentials access token to add to `Linear.redactor`.
-    pub(crate) exchanged_token: Option<String>,
 }
 
 /// The most non-ending activities kept ahead of [`Job::Close`], so the
@@ -472,7 +451,7 @@ async fn start<'a>(
             let mut created = pacer
                 .request(|| api.create_session_on_issue(&details.id, identifier.clone()))
                 .await?;
-            created.issue_details = Some(details);
+            created.started.issue_details = Some(details);
             created
         }
         Target::Session(id) | Target::Saved(id) => {
@@ -486,34 +465,26 @@ async fn start<'a>(
     pacer.deadline = None;
     let catch_up = matches!(config.target, Target::Session(_));
     let (inbox, unanswered) = Inbox::attach(&mut session, catch_up, config.skip_creation_prompt);
+    let mut started = session.started;
+    started.exchanged_token = exchanged_token;
     // Only these two fields survive a refresh. The prompt snapshot belongs to the app.
     let mut workflow = IssueDetails::default();
-    if let Some(details) = &session.issue_details {
-        workflow.viewer_id.clone_from(&details.viewer_id);
-        workflow.team_states.clone_from(&details.team_states);
+    if let Some(details) = &mut started.issue_details {
+        workflow.viewer_id = details.viewer_id.take();
+        workflow.team_states = std::mem::take(&mut details.team_states);
     }
     let connected = Connected {
         api,
         config,
         issue_id: session.issue_id,
         workflow,
-        keep_existing_plan: catch_up && session.has_plan,
+        keep_existing_plan: catch_up && started.has_plan,
         redactor,
         pacer,
         last_write: None,
         last_action: None,
         ended: false,
         inbox,
-    };
-    let started = Started {
-        id: session.id,
-        url: session.url,
-        issue: session.issue,
-        has_plan: session.has_plan,
-        issue_details: session.issue_details,
-        source_comment: session.source_comment,
-        last_elicitation: session.last_elicitation,
-        exchanged_token,
     };
     Ok((connected, started, unanswered))
 }
@@ -543,7 +514,7 @@ impl Inbox {
         skip_creation_prompt: bool,
     ) -> (Self, Vec<Told>) {
         let mut inbox = Self {
-            session: session.id.clone(),
+            session: session.started.id.clone(),
             seen: HashSet::new(),
             open: true,
             strayed: false,
@@ -718,14 +689,10 @@ impl Connected<'_> {
                 .request(|| self.api.issue(issue_id, false))
                 .await?;
         } else {
-            let current = self
-                .pacer
+            self.pacer
                 .request(|| self.api.issue_current_state(issue_id))
-                .await?;
-            details.delegate_id = current.delegate_id;
-            details.state_id = current.id;
-            details.state_name = current.name;
-            details.state_type = current.state_type;
+                .await?
+                .take_state(details);
         }
         Ok(())
     }
@@ -747,58 +714,36 @@ impl Connected<'_> {
             return;
         }
         let details = &self.workflow;
-        if let (Some(viewer), Some(delegate)) = (&details.viewer_id, &details.delegate_id)
-            && delegate != viewer
-        {
-            return;
-        }
-        if crate::api::is_terminal_or_protected(
-            details.state_name.as_deref(),
-            details.state_type.as_deref(),
-            &self.config.protected_states,
-        ) {
+        if details.delegated_elsewhere() || details.protected(&self.config.protected_states) {
             return;
         }
         let matched = match target {
-            StateTarget::Named(target_name) => {
-                let matched = details
-                    .team_states
-                    .iter()
-                    .find(|s| s.name.trim().eq_ignore_ascii_case(target_name.trim()));
+            StateTarget::Named(name) => {
+                let matched = details.named_state(name);
                 if matched.is_none() {
-                    warn!("Linear: workflow state {target_name:?} not found on team");
+                    warn!("Linear: workflow state {name:?} not found on team");
                 }
                 matched
             }
             StateTarget::Resume => {
-                let Some(waiting) = waiting else {
+                let Some(waiting) = waiting.filter(|name| details.in_state(name)) else {
                     return;
                 };
-                if !details
-                    .state_name
-                    .as_deref()
-                    .is_some_and(|name| name.trim().eq_ignore_ascii_case(waiting))
-                {
-                    return;
-                }
-                crate::api::resolve_started_state_id(
-                    &details.team_states,
-                    self.config.started_state.as_deref(),
-                    &self.config.protected_states,
-                    Some(waiting),
-                )
-                .and_then(|id| details.team_states.iter().find(|state| state.id == id))
+                details
+                    .started_state_id(
+                        self.config.started_state.as_deref(),
+                        &self.config.protected_states,
+                        Some(waiting),
+                    )
+                    .and_then(|id| details.team_states.iter().find(|state| state.id == id))
             }
         };
         let Some(matched) = matched else {
             return;
         };
-        let already = details.state_id.as_deref() == Some(matched.id.as_str())
-            || details
-                .state_name
-                .as_deref()
-                .is_some_and(|n| n.trim().eq_ignore_ascii_case(matched.name.trim()));
-        if already {
+        if details.state_id.as_deref() == Some(matched.id.as_str())
+            || details.in_state(&matched.name)
+        {
             return;
         }
         let input = serde_json::json!({ "stateId": matched.id });

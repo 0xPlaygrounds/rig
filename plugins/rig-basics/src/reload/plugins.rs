@@ -24,6 +24,8 @@
 //! `rig plugin enable` and `rig plugin disable` change the same file from a
 //! shell, with the same rules.
 
+use std::sync::Arc;
+
 use rig_harness::harness_protocol::config::{
     self, BUILT_IN, BuiltIn, Extra, Plugins, SettingsFile,
 };
@@ -110,7 +112,6 @@ const PARTS: &str = "Status line parts";
 
 /// The `/plugins` list against settings.toml: its plugins, its tree, and
 /// the file as read with what it turns on, which changes are tried on.
-#[derive(Clone, Debug)]
 struct Tree {
     /// The tree's rows in its order, each with the position of its branch.
     nodes: Vec<(Node, Option<usize>)>,
@@ -135,7 +136,7 @@ impl Tree {
     fn new(
         file: SettingsFile,
         before: Plugins,
-        running: &[(String, Option<String>)],
+        running: &[(&str, Option<&str>)],
         parts: Vec<Part>,
     ) -> Self {
         let rows = rows(&before, running);
@@ -322,9 +323,9 @@ fn runs(plugins: &Plugins, plugin: &str) -> bool {
 
 /// The `/plugins` list: its tree, against settings.toml, and the agent it
 /// is for.
-#[derive(Component)]
+#[derive(Component, Clone)]
 struct PluginsPicker {
-    tree: Tree,
+    tree: Arc<Tree>,
     agent: Entity,
 }
 
@@ -333,9 +334,8 @@ struct PluginsPicker {
 /// and the answers offered.
 #[derive(Component)]
 struct LeaveQuestion {
-    tree: Tree,
+    list: PluginsPicker,
     on: Vec<bool>,
-    agent: Entity,
     at: usize,
     reload: Reload,
     answers: &'static [Leave],
@@ -412,21 +412,24 @@ fn plugins(
             return;
         }
     };
-    let short =
-        |name: &Name| config::built_in(name).map_or(name.to_string(), |it| it.name.to_owned());
-    let running: Vec<(String, Option<String>)> = (running.iter())
+    let running: Vec<_> = running
+        .iter()
         .map(|(name, by)| {
             let by = by
                 .and_then(|by| running.get(by.0).ok())
-                .map(|(name, _)| name);
-            (name.to_string(), by.map(short))
+                .map(|(name, _)| config::built_in(name).map_or(name.as_str(), |it| it.name));
+            (name.as_str(), by)
         })
         .collect();
     #[cfg(feature = "tui")]
     let parts = status.parts();
     #[cfg(not(feature = "tui"))]
     let parts = Vec::new();
-    let tree = Tree::new(file, chosen, &running, parts);
+    let list = PluginsPicker {
+        tree: Arc::new(Tree::new(file, chosen, &running, parts)),
+        agent: args.agent,
+    };
+    let tree = &list.tree;
     let interactive = invoked.is_some_and(|invoked| invoked.interactive());
     if defaults {
         let on = tree.defaults();
@@ -483,7 +486,7 @@ fn plugins(
             return;
         }
         let reload = Reload::here(&slash_commands);
-        ask(&mut commands, (tree, on), args.agent, 0, reload);
+        ask(&mut commands, list, on, 0, reload);
         return;
     }
     if !interactive {
@@ -502,19 +505,19 @@ fn plugins(
         return;
     }
     let on: Vec<_> = tree.nodes.iter().map(|(node, _)| tree.on(node)).collect();
-    list(&mut commands, tree, &on, args.agent, 0);
+    open_list(&mut commands, list, &on, 0);
 }
 
-/// Opens the list of `tree` for `agent` with `on` ticked and node `at`
-/// selected.
-fn list(commands: &mut Commands, tree: Tree, on: &[bool], agent: Entity, at: usize) {
+/// Opens the list with `on` ticked and node `at` selected.
+fn open_list(commands: &mut Commands, list: PluginsPicker, on: &[bool], at: usize) {
+    let tree = &list.tree;
     let trial = tree.trial(on);
     let mut picker = Picker::new("Plugins")
-        .for_agent(agent)
+        .for_agent(list.agent)
         .body(body(&trial))
         .multiple();
     picker.selected = at;
-    let details = details(&tree, on, &trial);
+    let details = details(tree, on, &trial);
     picker.items = (tree.nodes.iter().zip(on).zip(details))
         .map(|(((node, parent), ticked), detail)| {
             let (label, more) = match node {
@@ -536,11 +539,7 @@ fn list(commands: &mut Commands, tree: Tree, on: &[bool], agent: Entity, at: usi
     // The terminal view gives the preview its half of the screen from the
     // first frame only when the picker comes with one.
     let shown = tree.about(at, on);
-    let mut list = commands.spawn((
-        picker,
-        PickPreview::Text(shown),
-        PluginsPicker { tree, agent },
-    ));
+    let mut list = commands.spawn((picker, PickPreview::Text(shown), list));
     #[cfg(feature = "tui")]
     list.insert(rig_tui::ChoiceKeys(vec![(
         rig_tui::crossterm::event::KeyCode::Enter,
@@ -727,38 +726,67 @@ fn ticks(count: usize, positions: &[usize]) -> Vec<bool> {
 /// ([`config::tree_order`]), with their own choice in `chosen`, the
 /// branch keeping each off, and whether `running` holds each and the
 /// plugin that added it.
-fn rows(chosen: &Plugins, running: &[(String, Option<String>)]) -> Vec<Row> {
-    let choice = |plugin: &str| {
-        let on = chosen.own.iter().any(|on| on == plugin);
-        (on, chosen.off_with(plugin))
+fn rows(chosen: &Plugins, running: &[(&str, Option<&str>)]) -> Vec<Row> {
+    let row = |krate: &str, plugin: &str, name: String, builtin: Option<&BuiltIn>| {
+        let on = chosen.own.iter().any(|own| own == plugin);
+        let branch_off = chosen.off_with(plugin);
+        let found = running.iter().find(|(runs, _)| *runs == plugin);
+        let runs = found.is_some();
+        let by = found.and_then(|(_, by)| *by);
+        let runs_on = on && branch_off.is_none() || by.is_some();
+        let essential = builtin.and_then(|it| it.essential);
+        let unbuilt = builtin.filter(|it| !it.available()).map(|it| it.targets);
+        let mut state = match unbuilt {
+            Some(targets) => format!("off here: {} only", targets.join("/")),
+            None => state(on, branch_off, (runs, by)),
+        };
+        let prefix = if builtin.is_some() {
+            ""
+        } else {
+            "Your plugins · "
+        };
+        let mut about = format!(
+            "{name}\n{prefix}{}\n{plugin}\n\n{}\n",
+            place(krate, plugin),
+            states(builtin.map(|it| it.on), (on, branch_off), (runs, by))
+        );
+        if let Some(it) = builtin.filter(|it| !it.targets.is_empty()) {
+            about.push_str(&format!("Builds on {} only.\n", it.targets.join(" and ")));
+        }
+        about.push_str(&branch(branch_off.filter(|_| by.is_none())));
+        about.push_str(reload(runs_on, runs));
+        if let Some(what) = essential {
+            if runs_on {
+                about.push_str(&format!("Essential: turning it off takes away {what}.\n"));
+            } else {
+                state.push_str(&format!(" [warning: takes away {what}]"));
+                about.push_str(&format!("Warning: off, which takes away {what}.\n"));
+            }
+        }
+        about.push('\n');
+        if let Some(it) = builtin {
+            about.push_str(it.about);
+        }
+        Row {
+            plugin: plugin.to_owned(),
+            krate: krate.to_owned(),
+            name,
+            on,
+            default: builtin.is_none_or(|it| it.on && it.available()),
+            unbuilt,
+            state,
+            essential,
+            about,
+        }
     };
-    let runs = |plugin: &str| {
-        let found = running.iter().find(|(runs, _)| runs == plugin);
-        (found.is_some(), found.and_then(|(_, by)| by.as_deref()))
-    };
-    let built_ins = (BUILT_IN.iter()).map(|built_in| {
-        let plugin = built_in.plugin;
-        built_in_row(built_in, choice(plugin), runs(plugin))
-    });
-    let mut names: Vec<String> = (BUILT_IN.iter())
-        .map(|built_in| built_in.name.to_owned())
-        .chain(
-            chosen
-                .extra
-                .iter()
-                .map(|extra| extra_name(extra, &chosen.extra)),
-        )
-        .collect();
-    for (index, extra) in chosen.extra.iter().enumerate() {
-        unique(&mut names, BUILT_IN.len() + index, extra);
-    }
-    let extras = (chosen
-        .extra
+    let built_ins = BUILT_IN
         .iter()
-        .zip(names.into_iter().skip(BUILT_IN.len())))
-    .map(|(extra, name)| {
-        let plugin = &extra.plugin;
-        extra_row(extra, name, choice(plugin), runs(plugin))
+        .map(|it| row(it.krate, it.plugin, it.name.to_owned(), Some(it)));
+    let extras = chosen.extra.iter().map(|extra| {
+        let name = extra_name(extra, &chosen.extra);
+        let mut row = row(&extra.krate, &extra.plugin, name, None);
+        row.about.push_str(&format!("From {}.", extra.source));
+        row
     });
     // Every extra's crate is after rig's.
     config::tree_order(built_ins.chain(extras).collect(), |row: &Row| {
@@ -870,129 +898,29 @@ fn place(krate: &str, plugin: &str) -> String {
     }
 }
 
-/// Renames the extra `extra` at `at` in `names` while another row has its
-/// name: to its type path, then to its crate and type path, which no other
-/// row has since an extra's type path is its own and no name but these
-/// holds `: `.
-fn unique(names: &mut [String], at: usize, extra: &Extra) {
-    let candidates = [
-        extra.plugin.clone(),
-        format!("{}: {}", extra.krate, extra.plugin),
-    ];
-    for candidate in candidates {
-        let Some(name) = names.get(at) else {
-            return;
-        };
-        let taken = (names.iter().enumerate()).any(|(other, it)| other != at && it == name);
-        if !taken {
-            return;
-        }
-        if let Some(name) = names.get_mut(at) {
-            *name = candidate;
-        }
-    }
-}
-
-/// The row of rig's plugin `built_in`, its own choice `on` and the branch
-/// keeping it off.
-fn built_in_row(
-    built_in: &BuiltIn,
-    (on, branch_off): (bool, Option<&str>),
-    (runs, by): (bool, Option<&str>),
-) -> Row {
-    let runs_on = on && branch_off.is_none() || by.is_some();
-    let mut state = if built_in.available() {
-        state(on, branch_off, (runs, by))
-    } else {
-        format!("off here: {} only", built_in.targets.join("/"))
-    };
-    if let Some(what) = built_in.essential.filter(|_| !runs_on) {
-        state.push_str(&format!(" [warning: takes away {what}]"));
-    }
-    let mut about = format!(
-        "{}\n{}\n{}\n\n{}\n",
-        built_in.name,
-        place(built_in.krate, built_in.plugin),
-        built_in.plugin,
-        states(Some(built_in.on), (on, branch_off), (runs, by)),
-    );
-    if !built_in.targets.is_empty() {
-        about.push_str(&format!(
-            "Builds on {} only.\n",
-            built_in.targets.join(" and ")
-        ));
-    }
-    about.push_str(&branch(branch_off.filter(|_| by.is_none())));
-    about.push_str(reload(runs_on, runs));
-    match (built_in.essential, runs_on) {
-        (Some(what), true) => {
-            about.push_str(&format!("Essential: turning it off takes away {what}.\n"));
-        }
-        (Some(what), false) => {
-            about.push_str(&format!("Warning: off, which takes away {what}.\n"));
-        }
-        (None, _) => {}
-    }
-    about.push('\n');
-    about.push_str(built_in.about);
-    Row {
-        plugin: built_in.plugin.to_owned(),
-        krate: built_in.krate.to_owned(),
-        name: built_in.name.to_owned(),
-        on,
-        default: built_in.on && built_in.available(),
-        unbuilt: (!built_in.available()).then_some(built_in.targets),
-        state,
-        essential: built_in.essential,
-        about,
-    }
-}
-
-/// The name `extra` is shown by before [`unique`]: its crate when it is the
-/// crate's only extra, else its crate and type name when no other of the
-/// crate's has that type name, else its type path.
+/// Extras have disjoint labels: a crate, a crate and type separated by a
+/// space, or a unique path containing `::`. Only built-ins can collide.
 fn extra_name(extra: &Extra, extras: &[Extra]) -> String {
-    let last = |plugin: &str| plugin.rsplit("::").next().unwrap_or(plugin).to_owned();
-    let mut others = (extras.iter())
+    let taken = |name: &str| BUILT_IN.iter().any(|it| it.name == name);
+    let mut others = extras
+        .iter()
         .filter(|other| other.krate == extra.krate && other.plugin != extra.plugin)
         .peekable();
+    let last = extra.plugin.rsplit("::").next().unwrap_or_default();
     if others.peek().is_none() {
-        return extra.krate.clone();
+        if !taken(&extra.krate) {
+            return extra.krate.clone();
+        }
+    } else if !others.any(|other| other.plugin.rsplit("::").next() == Some(last)) {
+        let label = format!("{} {last}", extra.krate);
+        if !taken(&label) {
+            return label;
+        }
     }
-    let name = last(&extra.plugin);
-    if others.any(|other| last(&other.plugin) == name) {
-        return extra.plugin.clone();
-    }
-    format!("{} {name}", extra.krate)
-}
-
-/// The row of the extra plugin `extra`, shown as `name`, its own choice
-/// `on` and the branch keeping it off.
-fn extra_row(
-    extra: &Extra,
-    name: String,
-    (on, branch_off): (bool, Option<&str>),
-    (runs, by): (bool, Option<&str>),
-) -> Row {
-    let about = format!(
-        "{name}\nYour plugins · {}\n{}\n\n{}\n{}{}\nFrom {}.",
-        place(&extra.krate, &extra.plugin),
-        extra.plugin,
-        states(None, (on, branch_off), (runs, by)),
-        branch(branch_off.filter(|_| by.is_none())),
-        reload(on && branch_off.is_none() || by.is_some(), runs),
-        extra.source,
-    );
-    Row {
-        plugin: extra.plugin.clone(),
-        krate: extra.krate.clone(),
-        name,
-        on,
-        default: true,
-        unbuilt: None,
-        state: state(on, branch_off, (runs, by)),
-        essential: None,
-        about,
+    if taken(&extra.plugin) {
+        format!("{}: {}", extra.krate, extra.plugin)
+    } else {
+        extra.plugin.clone()
     }
 }
 
@@ -1116,24 +1044,6 @@ fn settings_path(home: Option<&RigHome>) -> std::path::PathBuf {
     home.map_or_else(Home::from_env, |h| h.0.clone()).settings()
 }
 
-/// Applies status-line part ticks immediately and reports write errors.
-#[cfg(feature = "tui")]
-fn apply_status(
-    home: Option<&RigHome>,
-    list: &PluginsPicker,
-    on: &[bool],
-    status: &mut parts::Status,
-    notices: &mut MessageWriter<Notice>,
-) {
-    let path = settings_path(home);
-    if let Err(why) = status.apply(&path, &list.tree, on) {
-        notices.write(Notice::error(
-            list.agent,
-            format!("{} is unchanged: {why}", path.display()),
-        ));
-    }
-}
-
 /// Draws `+ on`, `- off` and the count of changes on each list as the
 /// user ticks, and shows or hides the status line's parts ticked at once,
 /// then ticks each part as shown; a part that cannot be written is ticked
@@ -1152,14 +1062,14 @@ fn mark(
         let on = ticks(list.tree.nodes.len(), &ticked.0);
         #[cfg(feature = "tui")]
         {
-            apply_status(home.as_deref(), list, &on, &mut status, &mut notices);
+            status.apply(home.as_deref(), list, &on, &mut notices);
             // A branch switch leaves its parts' own ticks behind: the list
             // opens again with each part ticked as shown.
             let running = status.as_running(&list.tree, &on);
             if running != on {
                 let at = highlights.get(entity).map_or(shown.selected, |h| h.0);
                 commands.entity(entity).try_despawn();
-                self::list(&mut commands, list.tree.clone(), &running, list.agent, at);
+                open_list(&mut commands, list.clone(), &running, at);
                 continue;
             }
         }
@@ -1207,15 +1117,15 @@ fn leave(
         (None, None) => return,
     };
     #[cfg(feature = "tui")]
-    apply_status(home.as_deref(), list, &on, &mut status, &mut notices);
+    status.apply(home.as_deref(), list, &on, &mut notices);
     if list.tree.changed(&on).next().is_none() {
         return;
     }
     let at = highlighted.map_or(shown.selected, |h| h.0);
     ask(
         &mut commands,
-        (list.tree.clone(), on),
-        list.agent,
+        list.clone(),
+        on,
         at,
         Reload::here(&slash_commands),
     );
@@ -1329,15 +1239,10 @@ fn sum(tree: &Tree, on: &[bool], trial: &Trial, after: &Plugins) -> Vec<String> 
 /// writing. It offers to reload now only where `reload` says one can run,
 /// and else says why; changes that leave the file unreadable offer only to
 /// keep editing or leave.
-fn ask(
-    commands: &mut Commands,
-    (tree, on): (Tree, Vec<bool>),
-    agent: Entity,
-    at: usize,
-    reload: Reload,
-) {
+fn ask(commands: &mut Commands, list: PluginsPicker, on: Vec<bool>, at: usize, reload: Reload) {
+    let tree = &list.tree;
     let trial = tree.trial(&on);
-    let mut lines = turned_lines(&tree, &trial, "Turn", ": ");
+    let mut lines = turned_lines(tree, &trial, "Turn", ": ");
     let answers: &[Leave] = match (&trial.after, reload) {
         (Err(why), _) => {
             lines.push(format!(
@@ -1346,7 +1251,7 @@ fn ask(
             &[Leave::Edit, Leave::Discard]
         }
         (Ok(after), reload) => {
-            lines.extend(sum(&tree, &on, &trial, after));
+            lines.extend(sum(tree, &on, &trial, after));
             if let Some(why) = reload.why_not() {
                 lines.push(format!("\n{why}"));
             }
@@ -1363,15 +1268,16 @@ fn ask(
         1 => "1 plugin change".to_owned(),
         count => format!("{count} plugin changes"),
     };
-    let mut picker = Picker::new(title).for_agent(agent).body(lines.join("\n"));
+    let mut picker = Picker::new(title)
+        .for_agent(list.agent)
+        .body(lines.join("\n"));
     picker.items = (answers.iter())
         .map(|answer| PickItem::new(answer.label(), ""))
         .collect();
     drop(trial);
     let question = LeaveQuestion {
-        tree,
+        list,
         on,
-        agent,
         at,
         reload,
         answers,
@@ -1407,23 +1313,16 @@ fn answer(
     let Some(&leave) = leave else {
         return;
     };
-    let LeaveQuestion {
-        tree,
-        on,
-        agent,
-        at,
-        reload,
-        ..
-    } = question;
+    let list = &question.list;
     match leave {
         Leave::Edit => {
-            list(&mut commands, tree.clone(), on, *agent, *at);
+            open_list(&mut commands, list.clone(), &question.on, question.at);
             return;
         }
         Leave::Discard => return,
         Leave::Reload | Leave::Later => {}
     }
-    let trial = tree.trial(on);
+    let trial = list.tree.trial(&question.on);
     let changes = &trial.changes;
     let path = settings_path(home.as_deref());
     let edited = config::edit(&path, |file| {
@@ -1431,21 +1330,21 @@ fn answer(
     });
     if let Err(why) = edited {
         notices.write(Notice::error(
-            *agent,
+            list.agent,
             format!("{} is unchanged: {why}", path.display()),
         ));
         return;
     }
-    let said = turned_lines(tree, &trial, "turned", " ");
+    let said = turned_lines(&list.tree, &trial, "turned", " ");
     let then = match (leave, status) {
-        (Leave::Reload, Some(mut status)) => match status.ask(*agent, Rebuild::Build) {
+        (Leave::Reload, Some(mut status)) => match status.ask(list.agent, Rebuild::Build) {
             Ok(()) => "Reloading once no turn runs.",
             Err(why) => why,
         },
-        _ => reload.later(),
+        _ => question.reload.later(),
     };
     notices.write(Notice::info(
-        *agent,
+        list.agent,
         format!("{}: {}. {then}", path.display(), said.join("; ")),
     ));
 }

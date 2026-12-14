@@ -78,15 +78,6 @@ pub(crate) fn token_url(api_url: &str) -> String {
     format!("{origin}/oauth/token")
 }
 
-/// Current workflow status and delegate snapshot for an issue.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct CurrentIssueState {
-    pub(crate) id: Option<String>,
-    pub(crate) name: Option<String>,
-    pub(crate) state_type: Option<String>,
-    pub(crate) delegate_id: Option<String>,
-}
-
 /// One workflow state of the issue's team.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct TeamState {
@@ -94,41 +85,6 @@ pub(crate) struct TeamState {
     pub(crate) name: String,
     pub(crate) state_type: String,
     pub(crate) position: f64,
-}
-
-/// One issue relation or linked sub-issue on the current Linear issue.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct LinkedIssue {
-    pub(crate) relation: String,
-    pub(crate) identifier: String,
-    pub(crate) title: String,
-    pub(crate) url: String,
-    pub(crate) state_name: Option<String>,
-}
-
-/// An attachment on a Linear issue.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct IssueAttachment {
-    pub(crate) title: String,
-    pub(crate) url: String,
-    pub(crate) source_type: Option<String>,
-}
-
-/// A comment on a Linear issue.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct IssueComment {
-    pub(crate) id: String,
-    pub(crate) created_at: String,
-    pub(crate) author: String,
-    pub(crate) body: String,
-}
-
-/// The comment that triggered an agent session, if any.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SourceComment {
-    pub(crate) id: String,
-    pub(crate) author: String,
-    pub(crate) body: String,
 }
 
 /// Pre-fetched Linear issue context and team workflow metadata.
@@ -146,23 +102,22 @@ pub(crate) struct IssueDetails {
     pub(crate) priority_label: Option<String>,
     pub(crate) assignee_name: Option<String>,
     pub(crate) parent: Option<(String, String)>,
-    pub(crate) project_id: Option<String>,
     pub(crate) project_name: Option<String>,
     pub(crate) labels: Vec<String>,
-    pub(crate) attachments: Vec<IssueAttachment>,
-    pub(crate) comments: Vec<IssueComment>,
+    /// Markdown fragments. Redaction and truncation apply to the entire section.
+    pub(crate) attachments: String,
+    pub(crate) comments: String,
     pub(crate) comments_has_next_page: bool,
-    pub(crate) linked_issues: Vec<LinkedIssue>,
+    pub(crate) linked_issues: String,
     pub(crate) viewer_id: Option<String>,
     pub(crate) delegate_id: Option<String>,
-    pub(crate) team_id: Option<String>,
     pub(crate) team_states: Vec<TeamState>,
 }
 
 /// Whether a state name or Linear state type represents a completed/canceled
 /// state or one of the caller-configured protected workflow states that
 /// automated transitions must not overwrite.
-pub(crate) fn is_terminal_or_protected(
+fn is_terminal_or_protected(
     state_name: Option<&str>,
     state_type: Option<&str>,
     protected_states: &[String],
@@ -183,45 +138,59 @@ pub(crate) fn is_terminal_or_protected(
     terminal_type || protected_name
 }
 
-/// Finds a team state id matching `target` by trimmed ASCII case-insensitive name.
-pub(crate) fn resolve_state_id<'a>(states: &'a [TeamState], target: &str) -> Option<&'a str> {
-    let target = target.trim();
-    if target.is_empty() {
-        return None;
-    }
-    states
-        .iter()
-        .find(|state| state.name.trim().eq_ignore_ascii_case(target))
-        .map(|state| state.id.as_str())
-}
-
-/// Resolves the target "started" state id by name first, then falling back to
-/// the lowest-position `started` state that is neither protected nor excluded.
-pub(crate) fn resolve_started_state_id<'a>(
-    states: &'a [TeamState],
-    wanted: Option<&str>,
-    protected_states: &[String],
-    excluded_name: Option<&str>,
-) -> Option<&'a str> {
-    if let Some(id) = wanted.and_then(|name| resolve_state_id(states, name)) {
-        return Some(id);
-    }
-    states
-        .iter()
-        .filter(|state| {
-            (state.state_type.is_empty() || state.state_type.eq_ignore_ascii_case("started"))
-                && !excluded_name.is_some_and(|name| state.name.trim().eq_ignore_ascii_case(name))
-                && !is_terminal_or_protected(
-                    Some(&state.name),
-                    Some(&state.state_type),
-                    protected_states,
-                )
-        })
-        .min_by(|a, b| a.position.total_cmp(&b.position))
-        .map(|state| state.id.as_str())
-}
-
 impl IssueDetails {
+    pub(crate) fn delegated_elsewhere(&self) -> bool {
+        matches!((&self.viewer_id, &self.delegate_id), (Some(viewer), Some(delegate)) if delegate != viewer)
+    }
+
+    pub(crate) fn protected(&self, names: &[String]) -> bool {
+        is_terminal_or_protected(
+            self.state_name.as_deref(),
+            self.state_type.as_deref(),
+            names,
+        )
+    }
+
+    pub(crate) fn in_state(&self, name: &str) -> bool {
+        self.state_name
+            .as_deref()
+            .is_some_and(|n| n.trim().eq_ignore_ascii_case(name.trim()))
+    }
+
+    pub(crate) fn named_state(&self, name: &str) -> Option<&TeamState> {
+        self.team_states
+            .iter()
+            .find(|state| state.name.trim().eq_ignore_ascii_case(name.trim()))
+    }
+
+    /// Prefer an explicit name, then the lowest-position eligible started state.
+    pub(crate) fn started_state_id(
+        &self,
+        wanted: Option<&str>,
+        protected: &[String],
+        excluded: Option<&str>,
+    ) -> Option<&str> {
+        if let Some(state) = wanted
+            .filter(|name| !name.trim().is_empty())
+            .and_then(|name| self.named_state(name))
+        {
+            return Some(&state.id);
+        }
+        self.team_states
+            .iter()
+            .filter(|state| {
+                (state.state_type.is_empty() || state.state_type.eq_ignore_ascii_case("started"))
+                    && !excluded.is_some_and(|name| state.name.trim().eq_ignore_ascii_case(name))
+                    && !is_terminal_or_protected(
+                        Some(&state.name),
+                        Some(&state.state_type),
+                        protected,
+                    )
+            })
+            .min_by(|a, b| a.position.total_cmp(&b.position))
+            .map(|state| state.id.as_str())
+    }
+
     /// Builds the `IssueUpdateInput` to claim this issue, or `None` if nothing
     /// should change. Never steals or transitions an issue already delegated to
     /// a different app/user. When `started_state` is configured, non-terminal,
@@ -233,70 +202,59 @@ impl IssueDetails {
         protected_states: &[String],
     ) -> Option<Value> {
         let viewer = self.viewer_id.as_deref()?;
-        if self.delegate_id.as_deref().is_some_and(|d| d != viewer) {
+        if self.delegated_elsewhere() {
             return None;
         }
         let mut input = serde_json::Map::new();
         if self.delegate_id.is_none() {
             input.insert("delegateId".to_owned(), Value::from(viewer));
         }
-        let terminal_or_protected = is_terminal_or_protected(
-            self.state_name.as_deref(),
-            self.state_type.as_deref(),
-            protected_states,
-        );
-        let is_started_type = self
+        let started = self
             .state_type
             .as_deref()
             .is_some_and(|t| t.trim().eq_ignore_ascii_case("started"));
-        let allow_from_current =
-            !terminal_or_protected && (started_state.is_some() || !is_started_type);
-        if allow_from_current
-            && let Some(target_id) =
-                resolve_started_state_id(&self.team_states, started_state, protected_states, None)
+        if !self.protected(protected_states)
+            && (started_state.is_some() || !started)
+            && !started_state.is_some_and(|name| self.in_state(name))
+            && let Some(id) = self.started_state_id(started_state, protected_states, None)
+            && self.state_id.as_deref() != Some(id)
         {
-            let already_target = self.state_id.as_deref() == Some(target_id)
-                || started_state.is_some_and(|wanted| {
-                    self.state_name
-                        .as_deref()
-                        .is_some_and(|name| name.trim().eq_ignore_ascii_case(wanted.trim()))
-                });
-            if !already_target {
-                input.insert("stateId".to_owned(), Value::from(target_id));
-            }
+            input.insert("stateId".to_owned(), Value::from(id));
         }
         (!input.is_empty()).then_some(Value::Object(input))
     }
 }
 
-/// A session on an issue, once created or attached to.
+/// What the task tells the app once the session is there.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Session {
+pub(crate) struct Started {
     /// The agent session's id.
     pub(crate) id: String,
-    /// When Linear created the session, when Linear said.
-    pub(crate) created_at: Option<String>,
-    /// Where a person sees it, when Linear said.
+    /// Where a person sees the session.
     pub(crate) url: Option<String>,
-    /// Whether the session already has a non-empty plan on Linear.
-    pub(crate) has_plan: bool,
-    /// The issue's identifier, such as `ENG-123`, when known.
+    /// The issue's identifier, when known.
     pub(crate) issue: Option<String>,
-    /// The issue's id, when known.
-    pub(crate) issue_id: Option<String>,
-    /// Issue details and team workflow states, when returned.
+    /// Whether the session already had a non-empty plan on Linear.
+    pub(crate) has_plan: bool,
+    /// Pre-fetched issue details, when returned.
     pub(crate) issue_details: Option<IssueDetails>,
-    /// The comment that initiated this session, when Linear attached one.
-    pub(crate) source_comment: Option<SourceComment>,
-    /// The prompts already on the session at attach time.
-    pub(crate) initial_prompts: Vec<Seen>,
-    /// When the session last got an answer (a response, an error or a
-    /// question), as Linear writes it; `None` when it never did or was just
-    /// created.
-    pub(crate) answered_at: Option<String>,
-    /// Body of the most recent unanswered/latest elicitation if the latest
-    /// answer activity was an elicitation.
+    /// Comment that initiated the session, when Linear attached one.
+    pub(crate) source_comment: Option<String>,
+    /// Frozen prior elicitation body when attaching to a waiting session.
     pub(crate) last_elicitation: Option<String>,
+    /// Exchanged client-credentials access token to add to `Linear.redactor`.
+    pub(crate) exchanged_token: Option<String>,
+}
+
+/// The opening event and the inputs to the sender's catch-up decision.
+#[derive(Default)]
+pub(crate) struct Session {
+    pub(crate) started: Started,
+    pub(crate) issue_id: Option<String>,
+    pub(crate) created_at: Option<String>,
+    pub(crate) initial_prompts: Vec<Seen>,
+    /// Last response, error or question, as Linear writes it.
+    pub(crate) answered_at: Option<String>,
 }
 
 /// The API at one endpoint, signed one way.
@@ -405,16 +363,13 @@ impl Api {
         let viewer_id = parsed.viewer.and_then(|v| non_empty(v.id));
         parsed
             .issue
-            .and_then(|found| found.into_details(viewer_id.as_deref()))
+            .and_then(|found| found.into_details(viewer_id))
             .ok_or_else(|| ApiError::Reply(format!("no issue {issue}")))
     }
 
     /// Refreshes only the issue's current workflow state (`id`, `name`, `type`)
     /// and `delegate` id.
-    pub(crate) async fn issue_current_state(
-        &self,
-        issue: &str,
-    ) -> Result<CurrentIssueState, ApiError> {
+    pub(crate) async fn issue_current_state(&self, issue: &str) -> Result<WireIssue, ApiError> {
         let data = self
             .graphql(
                 "query IssueCurrentState($id: String!) { issue(id: $id) { id delegate { id } state { id name type } } }",
@@ -423,16 +378,9 @@ impl Api {
             .await?;
         let parsed: WireIssueQuery = serde_json::from_value(data)
             .map_err(|why| ApiError::Reply(format!("invalid issue state reply: {why}")))?;
-        let Some(found) = parsed.issue else {
-            return Err(ApiError::Reply(format!("no issue {issue}")));
-        };
-        let state = found.state.unwrap_or_default();
-        Ok(CurrentIssueState {
-            id: non_empty(state.id),
-            name: non_empty(state.name),
-            state_type: non_empty(state.kind),
-            delegate_id: found.delegate.and_then(|d| non_empty(d.id)),
-        })
+        parsed
+            .issue
+            .ok_or_else(|| ApiError::Reply(format!("no issue {issue}")))
     }
 
     /// Creates an agent session on the issue with id `issue_id`, reading any
@@ -459,17 +407,15 @@ impl Api {
             return Err(ApiError::Reply("the created session has no id".to_owned()));
         };
         Ok(Session {
-            id: id.to_owned(),
-            created_at: None,
-            url: text(session, "/url"),
-            has_plan: false,
-            issue: identifier,
+            started: Started {
+                id: id.to_owned(),
+                url: text(session, "/url"),
+                issue: identifier,
+                ..Default::default()
+            },
             issue_id: Some(issue_id.to_owned()),
-            issue_details: None,
-            source_comment: None,
             initial_prompts: initial_prompts_nodes(session.pointer("/activities/nodes")),
-            answered_at: None,
-            last_elicitation: None,
+            ..Default::default()
         })
     }
 
@@ -498,7 +444,7 @@ impl Api {
         let Some(session) = parsed.agent_session else {
             return Err(ApiError::Reply(format!("no agent session {id}")));
         };
-        Ok(session.into_session(id, viewer_id.as_deref()))
+        Ok(session.into_session(id, viewer_id))
     }
 }
 
@@ -656,7 +602,8 @@ struct WireId {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct WireNamed {
-    id: Option<String>,
+    #[serde(rename = "id")]
+    _id: Option<String>,
     name: Option<String>,
 }
 
@@ -749,7 +696,8 @@ struct WireRelation {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct WireTeam {
-    id: Option<String>,
+    #[serde(rename = "id")]
+    _id: Option<String>,
     states: Option<WireNodes<WireState>>,
 }
 
@@ -762,7 +710,7 @@ struct WireIssueQuery {
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
-struct WireIssue {
+pub(crate) struct WireIssue {
     id: Option<String>,
     identifier: Option<String>,
     url: Option<String>,
@@ -828,7 +776,7 @@ struct WireSession {
 }
 
 impl WireSession {
-    fn into_session(self, id: &str, viewer_id: Option<&str>) -> Session {
+    fn into_session(self, id: &str, viewer_id: Option<String>) -> Session {
         let issue = self
             .issue
             .as_ref()
@@ -836,10 +784,13 @@ impl WireSession {
         let issue_id = self.issue.as_ref().and_then(|issue| issue.id.clone());
         let issue_details = self.issue.and_then(|found| found.into_details(viewer_id));
         let source_comment = self.source_comment.and_then(|comment| {
-            Some(SourceComment {
-                id: comment.id?,
-                author: wire_author_name(comment.user.as_ref(), comment.external_user.as_ref()),
-                body: comment.body?,
+            comment.id?;
+            let body = comment.body?;
+            let author = wire_author_name(comment.user.as_ref(), comment.external_user.as_ref());
+            Some(if body.trim().is_empty() {
+                String::new()
+            } else {
+                format!("\n## Triggering Comment ({author})\n{}\n", body.trim())
             })
         });
         let latest_answer = nodes(self.answers).next().unwrap_or_default();
@@ -848,25 +799,39 @@ impl WireSession {
             .filter(|content| content.kind.as_deref() == Some("AgentActivityElicitationContent"))
             .and_then(|content| content.body);
         Session {
-            id: id.to_owned(),
-            created_at: self.created_at,
-            url: self.url,
-            has_plan: has_plan(self.plan.as_ref()),
-            issue,
+            started: Started {
+                id: id.to_owned(),
+                url: self.url,
+                has_plan: has_plan(self.plan.as_ref()),
+                issue,
+                issue_details,
+                source_comment,
+                last_elicitation,
+                exchanged_token: None,
+            },
             issue_id,
-            issue_details,
-            source_comment,
+            created_at: self.created_at,
             initial_prompts: initial_prompts_nodes(
                 self.activities.as_ref().and_then(|a| a.get("nodes")),
             ),
             answered_at: latest_answer.created_at,
-            last_elicitation,
         }
     }
 }
 
 impl WireIssue {
-    fn into_details(self, viewer_id: Option<&str>) -> Option<IssueDetails> {
+    /// Moves the mutable workflow fields without replacing the cached team or viewer.
+    pub(crate) fn take_state(&mut self, details: &mut IssueDetails) {
+        let state = self.state.take().unwrap_or_default();
+        details.state_id = non_empty(state.id);
+        details.state_name = non_empty(state.name);
+        details.state_type = non_empty(state.kind);
+        details.delegate_id = self.delegate.take().and_then(|d| non_empty(d.id));
+    }
+
+    fn into_details(mut self, viewer_id: Option<String>) -> Option<IssueDetails> {
+        let mut details = IssueDetails::default();
+        self.take_state(&mut details);
         let id = non_empty(self.id)?;
         let parent = self.parent.and_then(|parent| {
             let ident = non_empty(parent.identifier)?;
@@ -879,11 +844,7 @@ impl WireIssue {
             .filter_map(|att| {
                 let url = att.url?;
                 let title = non_empty(att.title).unwrap_or_else(|| url.clone());
-                Some(IssueAttachment {
-                    title,
-                    url,
-                    source_type: non_empty(att.source_type),
-                })
+                Some(format!("- [{title}]({url}){}\n", suffix(att.source_type)))
             })
             .collect();
         let comments_has_next_page = self
@@ -892,13 +853,15 @@ impl WireIssue {
             .and_then(|c| c.page_info.as_ref())
             .and_then(|p| p.has_next_page)
             .unwrap_or(false);
-        let mut comments: Vec<IssueComment> = self
-            .comments
-            .and_then(|c| c.nodes)
-            .unwrap_or_default()
+        let mut comments = self.comments.and_then(|c| c.nodes).unwrap_or_default();
+        fn chronological(c: &WireComment) -> (&str, &Option<String>) {
+            (c.created_at.as_deref().unwrap_or_default(), &c.id)
+        }
+        comments.sort_by(|a, b| chronological(a).cmp(&chronological(b)));
+        let comments = comments
             .into_iter()
             .filter_map(|comment| {
-                let cid = comment.id?;
+                comment.id?;
                 let body = comment.body?;
                 if body
                     .trim_start()
@@ -906,19 +869,15 @@ impl WireIssue {
                 {
                     return None;
                 }
-                Some(IssueComment {
-                    id: cid,
-                    created_at: comment.created_at.unwrap_or_default(),
-                    author: wire_author_name(comment.user.as_ref(), comment.external_user.as_ref()),
-                    body,
-                })
+                let author =
+                    wire_author_name(comment.user.as_ref(), comment.external_user.as_ref());
+                Some(format!(
+                    "### {author}{}\n{}\n\n",
+                    suffix(comment.created_at),
+                    body.trim()
+                ))
             })
             .collect();
-        comments.sort_by(|a, b| {
-            a.created_at
-                .cmp(&b.created_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
 
         let linked_issues =
             collect_linked_issues(self.children, self.relations, self.inverse_relations);
@@ -934,7 +893,6 @@ impl WireIssue {
             })
             .collect();
         let project = self.project.unwrap_or_default();
-        let state = self.state.unwrap_or_default();
 
         Some(IssueDetails {
             id,
@@ -943,33 +901,32 @@ impl WireIssue {
             title: non_empty(self.title).unwrap_or_default(),
             description: non_empty(self.description),
             branch_name: non_empty(self.branch_name),
-            state_id: non_empty(state.id),
-            state_name: non_empty(state.name),
-            state_type: non_empty(state.kind),
             priority_label: non_empty(self.priority_label),
             assignee_name: self.assignee.and_then(|a| non_empty(a.name)),
             parent,
-            project_id: non_empty(project.id),
             project_name: non_empty(project.name),
             labels,
             attachments,
             comments,
             comments_has_next_page,
             linked_issues,
-            viewer_id: viewer_id.filter(|v| !v.is_empty()).map(str::to_owned),
-            delegate_id: self.delegate.and_then(|d| non_empty(d.id)),
-            team_id: non_empty(team.id),
+            viewer_id,
             team_states,
+            ..details
         })
     }
+}
+
+fn suffix(value: Option<String>) -> String {
+    non_empty(value).map_or_else(String::new, |s| format!(" ({s})"))
 }
 
 fn collect_linked_issues(
     children: Option<WireNodes<WireLinkedNode>>,
     relations: Option<WireNodes<WireRelation>>,
     inverse_relations: Option<WireNodes<WireRelation>>,
-) -> Vec<LinkedIssue> {
-    let mut out = Vec::new();
+) -> String {
+    let mut out = String::new();
     let mut seen = std::collections::HashSet::new();
     let mut push = |relation: &str, node: WireLinkedNode| {
         let Some(identifier) = non_empty(node.identifier) else {
@@ -978,13 +935,16 @@ fn collect_linked_issues(
         if !seen.insert(identifier.clone()) {
             return;
         }
-        out.push(LinkedIssue {
-            relation: relation.to_owned(),
-            identifier,
-            title: node.title.unwrap_or_default(),
-            url: node.url.unwrap_or_default(),
-            state_name: node.state.and_then(|s| non_empty(s.name)),
-        });
+        let label = match non_empty(node.title) {
+            Some(title) => format!("{identifier}: {title}"),
+            None => identifier,
+        };
+        let target = match non_empty(node.url) {
+            Some(url) => format!("[{label}]({url})"),
+            None => label,
+        };
+        let state = suffix(node.state.and_then(|s| s.name));
+        out.push_str(&format!("- {relation} {target}{state}\n"));
     };
     for child in nodes(children) {
         push("sub-issue", child);

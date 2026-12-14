@@ -38,7 +38,7 @@ use crate::generation::{
 };
 #[cfg(test)]
 use crate::loader::*;
-use crate::loader::{LoadedModel, load_gguf_model, load_model_with_family};
+use crate::loader::{LoadedModel, ModelSource, load_model_with_family};
 #[cfg(test)]
 use crate::profile::{ArtifactFormat, definition_for};
 #[cfg(test)]
@@ -68,11 +68,6 @@ pub struct CandleModelBuilder<'a> {
     family: Option<ConversationProtocol>,
     generation: GenerationConfig,
     max_concurrent_requests: usize,
-}
-
-enum ModelSource<'a> {
-    Owned(ModelArtifacts),
-    BorrowedGguf(GgufModelData<'a>),
 }
 
 impl CandleModel {
@@ -228,14 +223,8 @@ impl<'a> CandleModelBuilder<'a> {
     pub fn build(self) -> Result<CandleModel, CandleError> {
         validate_generation(&self.generation, None)?;
         let concurrency = ConcurrencyGate::new(self.max_concurrent_requests)?;
-        let loaded = match self.source {
-            ModelSource::Owned(artifacts) => {
-                load_model_with_family(artifacts, self.family, self.generation, concurrency)?
-            }
-            ModelSource::BorrowedGguf(data) => {
-                load_gguf_model(data, self.family, self.generation, concurrency)?
-            }
-        };
+        let loaded =
+            load_model_with_family(self.source, self.family, self.generation, concurrency)?;
         Ok(CandleModel {
             state: Arc::new(loaded),
         })

@@ -10,8 +10,9 @@ use tokenizers::Tokenizer;
 
 use crate::CandleError;
 use crate::profile::{
-    ConfigValues, ConversationProtocol, ProfileDefinition, validate_config_requirements,
-    validate_dimensions, validate_token_id, validate_tokenizer_requirements,
+    ArtifactFormat, ConfigValues, ConversationProtocol, ProfileDefinition,
+    validate_config_requirements, validate_dimensions, validate_token_id,
+    validate_tokenizer_requirements,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -412,28 +413,23 @@ pub(crate) fn validate_qwen3_gguf_metadata(
         true,
     )?;
     let requirements = gguf_requirements(definition)?;
-    match content.metadata.get("tokenizer.chat_template") {
-        Some(gguf_file::Value::String(template))
+    match metadata(content, "tokenizer.chat_template")? {
+        gguf_file::Value::String(template)
             if requirements
                 .chat_template_markers
                 .iter()
                 .all(|required| template.contains(required)) => {}
-        Some(_) => {
+        _ => {
             return Err(CandleError::ArtifactMismatch {
                 artifact: "model.gguf",
                 reason: "Qwen3 tokenizer.chat_template does not contain the official Hermes tool and no-thinking protocol markers".to_string(),
             });
         }
-        None => {
-            return Err(CandleError::InvalidQuantizedCheckpoint(
-                "missing `tokenizer.chat_template` metadata".to_string(),
-            ));
-        }
     }
     Ok(())
 }
 
-fn gguf_requirements(
+pub(crate) fn gguf_requirements(
     definition: &ProfileDefinition,
 ) -> Result<&crate::profile::GgufRequirements, CandleError> {
     definition.gguf.as_ref().ok_or_else(|| {
@@ -450,17 +446,12 @@ pub(crate) fn validate_gguf_tokenizer_vocabulary(
     tokenizer: &Tokenizer,
     allow_padding: bool,
 ) -> Result<(), CandleError> {
-    let tokens = match content.metadata.get("tokenizer.ggml.tokens") {
-        Some(gguf_file::Value::Array(tokens)) => tokens,
-        Some(value) => {
+    let tokens = match metadata(content, "tokenizer.ggml.tokens")? {
+        gguf_file::Value::Array(tokens) => tokens,
+        value => {
             return Err(CandleError::InvalidQuantizedCheckpoint(format!(
                 "metadata `tokenizer.ggml.tokens` must be an array, found {value:?}"
             )));
-        }
-        None => {
-            return Err(CandleError::InvalidQuantizedCheckpoint(
-                "missing `tokenizer.ggml.tokens` metadata".to_string(),
-            ));
         }
     };
     if tokens.len() != vocab_size {
@@ -507,14 +498,21 @@ pub(crate) fn validate_gguf_tokenizer_vocabulary(
     Ok(())
 }
 
+fn metadata<'a>(
+    content: &'a gguf_file::Content,
+    key: &str,
+) -> Result<&'a gguf_file::Value, CandleError> {
+    content
+        .metadata
+        .get(key)
+        .ok_or_else(|| CandleError::InvalidQuantizedCheckpoint(format!("missing `{key}` metadata")))
+}
+
 pub(crate) fn metadata_usize(
     content: &gguf_file::Content,
     key: &str,
 ) -> Result<usize, CandleError> {
-    let value = content.metadata.get(key).ok_or_else(|| {
-        CandleError::InvalidQuantizedCheckpoint(format!("missing `{key}` metadata"))
-    })?;
-    match value {
+    match metadata(content, key)? {
         gguf_file::Value::U32(value) => Ok(*value as usize),
         gguf_file::Value::U64(value) => usize::try_from(*value).map_err(|_| {
             CandleError::InvalidQuantizedCheckpoint(format!(
@@ -528,14 +526,11 @@ pub(crate) fn metadata_usize(
 }
 
 pub(crate) fn metadata_f64(content: &gguf_file::Content, key: &str) -> Result<f64, CandleError> {
-    match content.metadata.get(key) {
-        Some(gguf_file::Value::F32(value)) => Ok(f64::from(*value)),
-        Some(gguf_file::Value::F64(value)) => Ok(*value),
-        Some(value) => Err(CandleError::InvalidQuantizedCheckpoint(format!(
+    match metadata(content, key)? {
+        gguf_file::Value::F32(value) => Ok(f64::from(*value)),
+        gguf_file::Value::F64(value) => Ok(*value),
+        value => Err(CandleError::InvalidQuantizedCheckpoint(format!(
             "metadata `{key}` must be floating point, found {value:?}"
-        ))),
-        None => Err(CandleError::InvalidQuantizedCheckpoint(format!(
-            "missing `{key}` metadata"
         ))),
     }
 }
@@ -545,67 +540,55 @@ pub(crate) fn require_metadata_string(
     key: &str,
     expected: &str,
 ) -> Result<(), CandleError> {
-    match content.metadata.get(key) {
-        Some(gguf_file::Value::String(actual)) if actual.eq_ignore_ascii_case(expected) => Ok(()),
-        Some(value) => Err(CandleError::ArtifactMismatch {
+    match metadata(content, key)? {
+        gguf_file::Value::String(actual) if actual.eq_ignore_ascii_case(expected) => Ok(()),
+        value => Err(CandleError::ArtifactMismatch {
             artifact: "model.gguf",
             reason: format!("metadata `{key}` must be `{expected}`, found {value:?}"),
         }),
-        None => Err(CandleError::InvalidQuantizedCheckpoint(format!(
-            "missing `{key}` metadata"
-        ))),
     }
 }
 
-/// Per-layer weight shapes shared by the Llama-architecture GGUF and
-/// safetensors layouts: (GGUF suffix, safetensors suffix, shape).
-fn llama_layer_shapes(config: &Config) -> [(&'static str, &'static str, Vec<usize>); 9] {
+fn validate_llama_tensors(
+    config: &Config,
+    format: ArtifactFormat,
+    has_output: bool,
+    check: impl Fn(&str, &[usize]) -> Result<(), CandleError>,
+) -> Result<(), CandleError> {
+    let name = |gguf, safetensors| match format {
+        ArtifactFormat::Gguf => gguf,
+        ArtifactFormat::Safetensors => safetensors,
+    };
     let hidden = config.hidden_size;
+    let embedding = [config.vocab_size, hidden];
+    check(
+        name("token_embd.weight", "model.embed_tokens.weight"),
+        &embedding,
+    )?;
+    check(name("output_norm.weight", "model.norm.weight"), &[hidden])?;
+    if !config.tie_word_embeddings || has_output {
+        check(name("output.weight", "lm_head.weight"), &embedding)?;
+    }
     let intermediate = config.intermediate_size;
     let kv_size = (hidden / config.num_attention_heads) * config.num_key_value_heads;
-    [
-        (
-            "attn_q.weight",
-            "self_attn.q_proj.weight",
-            vec![hidden, hidden],
-        ),
-        (
-            "attn_k.weight",
-            "self_attn.k_proj.weight",
-            vec![kv_size, hidden],
-        ),
-        (
-            "attn_v.weight",
-            "self_attn.v_proj.weight",
-            vec![kv_size, hidden],
-        ),
-        (
-            "attn_output.weight",
-            "self_attn.o_proj.weight",
-            vec![hidden, hidden],
-        ),
-        (
-            "ffn_gate.weight",
-            "mlp.gate_proj.weight",
-            vec![intermediate, hidden],
-        ),
-        (
-            "ffn_down.weight",
-            "mlp.down_proj.weight",
-            vec![hidden, intermediate],
-        ),
-        (
-            "ffn_up.weight",
-            "mlp.up_proj.weight",
-            vec![intermediate, hidden],
-        ),
-        ("attn_norm.weight", "input_layernorm.weight", vec![hidden]),
-        (
-            "ffn_norm.weight",
-            "post_attention_layernorm.weight",
-            vec![hidden],
-        ),
-    ]
+    let prefix = name("blk", "model.layers");
+    let layers: [(&str, &[usize]); 9] = [
+        (name("attn_q", "self_attn.q_proj"), &[hidden, hidden]),
+        (name("attn_k", "self_attn.k_proj"), &[kv_size, hidden]),
+        (name("attn_v", "self_attn.v_proj"), &[kv_size, hidden]),
+        (name("attn_output", "self_attn.o_proj"), &[hidden, hidden]),
+        (name("ffn_gate", "mlp.gate_proj"), &[intermediate, hidden]),
+        (name("ffn_down", "mlp.down_proj"), &[hidden, intermediate]),
+        (name("ffn_up", "mlp.up_proj"), &[intermediate, hidden]),
+        (name("attn_norm", "input_layernorm"), &[hidden]),
+        (name("ffn_norm", "post_attention_layernorm"), &[hidden]),
+    ];
+    for layer in 0..config.num_hidden_layers {
+        for &(suffix, shape) in &layers {
+            check(&format!("{prefix}.{layer}.{suffix}.weight"), shape)?;
+        }
+    }
+    Ok(())
 }
 
 fn reject_disallowed_dtypes(
@@ -645,26 +628,12 @@ pub(crate) fn validate_gguf_tensors(
                 .to_string(),
         ));
     }
-    validate_gguf_tensor(
-        content,
-        "token_embd.weight",
-        &[config.vocab_size, config.hidden_size],
-    )?;
-    validate_gguf_tensor(content, "output_norm.weight", &[config.hidden_size])?;
-    if !config.tie_word_embeddings || content.tensor_infos.contains_key("output.weight") {
-        validate_gguf_tensor(
-            content,
-            "output.weight",
-            &[config.vocab_size, config.hidden_size],
-        )?;
-    }
-    let layer_shapes = llama_layer_shapes(config);
-    for layer in 0..config.num_hidden_layers {
-        for (suffix, _, shape) in &layer_shapes {
-            validate_gguf_tensor(content, &format!("blk.{layer}.{suffix}"), shape)?;
-        }
-    }
-    Ok(())
+    validate_llama_tensors(
+        config,
+        ArtifactFormat::Gguf,
+        content.tensor_infos.contains_key("output.weight"),
+        |name, shape| validate_gguf_tensor(content, name, shape).map(|_| ()),
+    )
 }
 
 pub(crate) fn validate_qwen3_gguf_tensors(
@@ -720,21 +689,22 @@ pub(crate) fn validate_qwen3_gguf_tensors(
         requirements.mixed_matrix_dtypes,
         requirements.norm_dtypes,
     );
+    let layers: [(&str, &[usize], &[GgmlDType]); 11] = [
+        ("attn_q.weight", &[query_size, hidden], matrix),
+        ("attn_k.weight", &[kv_size, hidden], matrix),
+        ("attn_v.weight", &[kv_size, hidden], mixed),
+        ("attn_output.weight", &[hidden, query_size], matrix),
+        ("attn_q_norm.weight", &[config.head_dim], norm),
+        ("attn_k_norm.weight", &[config.head_dim], norm),
+        ("ffn_gate.weight", &[intermediate, hidden], matrix),
+        ("ffn_down.weight", &[hidden, intermediate], mixed),
+        ("ffn_up.weight", &[intermediate, hidden], matrix),
+        ("attn_norm.weight", &[hidden], norm),
+        ("ffn_norm.weight", &[hidden], norm),
+    ];
     for layer in 0..config.num_hidden_layers {
-        for (suffix, shape, dtypes) in [
-            ("attn_q.weight", vec![query_size, hidden], matrix),
-            ("attn_k.weight", vec![kv_size, hidden], matrix),
-            ("attn_v.weight", vec![kv_size, hidden], mixed),
-            ("attn_output.weight", vec![hidden, query_size], matrix),
-            ("attn_q_norm.weight", vec![config.head_dim], norm),
-            ("attn_k_norm.weight", vec![config.head_dim], norm),
-            ("ffn_gate.weight", vec![intermediate, hidden], matrix),
-            ("ffn_down.weight", vec![hidden, intermediate], mixed),
-            ("ffn_up.weight", vec![intermediate, hidden], matrix),
-            ("attn_norm.weight", vec![hidden], norm),
-            ("ffn_norm.weight", vec![hidden], norm),
-        ] {
-            validate_gguf_tensor_dtype(content, &format!("blk.{layer}.{suffix}"), &shape, dtypes)?;
+        for &(suffix, shape, dtypes) in &layers {
+            validate_gguf_tensor_dtype(content, &format!("blk.{layer}.{suffix}"), shape, dtypes)?;
         }
     }
     Ok(())
@@ -775,26 +745,9 @@ pub(crate) fn validate_gguf_tensor(
 pub(crate) fn validate_checkpoint(weights: &[u8], config: &Config) -> Result<(), CandleError> {
     let tensors = SafeTensors::deserialize(weights)
         .map_err(|error| CandleError::InvalidCheckpoint(error.to_string()))?;
-    validate_tensor(
-        &tensors,
-        "model.embed_tokens.weight",
-        &[config.vocab_size, config.hidden_size],
-    )?;
-    validate_tensor(&tensors, "model.norm.weight", &[config.hidden_size])?;
-    if !config.tie_word_embeddings {
-        validate_tensor(
-            &tensors,
-            "lm_head.weight",
-            &[config.vocab_size, config.hidden_size],
-        )?;
-    }
-    let layer_shapes = llama_layer_shapes(config);
-    for layer in 0..config.num_hidden_layers {
-        for (_, suffix, shape) in &layer_shapes {
-            validate_tensor(&tensors, &format!("model.layers.{layer}.{suffix}"), shape)?;
-        }
-    }
-    Ok(())
+    validate_llama_tensors(config, ArtifactFormat::Safetensors, false, |name, shape| {
+        validate_tensor(&tensors, name, shape)
+    })
 }
 
 pub(crate) fn validate_tensor(

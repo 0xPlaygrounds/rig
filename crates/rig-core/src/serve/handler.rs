@@ -543,10 +543,7 @@ impl Dispatch {
 
     /// Find a scope by its concrete type: the one attached last.
     pub fn scope<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
-        self.scopes
-            .iter()
-            .rev()
-            .find_map(|scope| Arc::downcast::<T>(scope.clone()).ok())
+        crate::tool::context::find_scope(&self.scopes)
     }
 
     /// Copy the scope handles for an inline or tool dispatch.

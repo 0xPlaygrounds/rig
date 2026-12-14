@@ -20,7 +20,7 @@ use std::sync::{
 
 use crate::handlers::{Handlers, WeakHandlers};
 use rig_core::error::ProviderError;
-use rig_core::serve::adapters::RetrieveAdapter;
+use rig_core::serve::{ErasedHandler, adapters::RetrieveAdapter};
 use rig_core::{
     effect::{Family, HandlerKey, Key, RetrieveQuery, ToolCallRequest},
     vector_store::{VectorStoreIndex, request::DynamicSearchFilter},
@@ -38,11 +38,10 @@ static NEXT_REGISTRY: AtomicU64 = AtomicU64::new(0);
 
 /// A retrieval index registered for tool retrieval: its key and how many
 /// tools to sample.
-#[derive(Clone)]
 struct RetrievalIndex {
     samples: usize,
     key: HandlerKey,
-    handler: rig_core::serve::ErasedHandler,
+    handler: ErasedHandler,
 }
 
 #[derive(Default)]
@@ -66,25 +65,21 @@ impl ToolServerState {
         Key::new_unchecked(HandlerKey::from(format!("{}/tool:{name}#{n}", self.owner)))
     }
 
-    /// The tables still alive, forgetting the dropped ones.
-    fn tables(&mut self) -> Vec<Handlers> {
-        let mut live = Vec::with_capacity(self.tables.len());
-        self.tables.retain(|table| match table.upgrade() {
-            Some(table) => {
-                live.push(table);
-                true
-            }
-            None => false,
+    /// Visit attached tables without keeping dropped tables alive.
+    fn for_each_table(&mut self, mut visit: impl FnMut(Handlers)) {
+        self.tables.retain(|table| {
+            let Some(table) = table.upgrade() else {
+                return false;
+            };
+            visit(table);
+            true
         });
-        live
     }
 
-    fn publish(&mut self, tool: &RegisteredTool) {
-        for table in self.tables() {
-            register_generated(
-                table.register_erased(tool.key().raw().clone(), tool.handler().clone()),
-            );
-        }
+    fn publish(&mut self, key: &HandlerKey, handler: &ErasedHandler) {
+        self.for_each_table(|table| {
+            register_generated(table.register_erased(key.clone(), handler.clone()));
+        });
     }
 
     /// Take the key of `name`'s registration off the tables, unless a later
@@ -95,9 +90,9 @@ impl ToolServerState {
         };
         if self.bindings.get(&key).is_some_and(|owner| owner == name) {
             self.bindings.remove(&key);
-            for table in self.tables() {
+            self.for_each_table(|table| {
                 table.deregister(&key);
-            }
+            });
         }
     }
 
@@ -126,7 +121,7 @@ impl ToolServerState {
         if !same_key {
             self.unpublish(&name);
         }
-        self.publish(&tool);
+        self.publish(tool.key().raw(), tool.handler());
         self.bindings.insert(tool.key().raw().clone(), name.clone());
         self.toolset.insert_registration(
             name.clone(),
@@ -199,7 +194,7 @@ pub struct ToolServer {
     owner: Option<String>,
     /// Retrieval indexes by sample count, keyed once the registry knows its
     /// owner label.
-    retrieval_indexes: Vec<(usize, rig_core::serve::ErasedHandler)>,
+    retrieval_indexes: Vec<(usize, ErasedHandler)>,
     toolset: ToolSet,
 }
 
@@ -261,7 +256,7 @@ impl ToolServer {
         toolset: ToolSet,
     ) -> Self {
         self.retrieval_indexes
-            .push((sample, rig_core::serve::ErasedHandler::new(handler)));
+            .push((sample, ErasedHandler::new(handler)));
         self.toolset.add_retrievable_tools(toolset);
         self
     }
@@ -330,9 +325,7 @@ impl ToolServerHandle {
             for (samples, handler) in server.retrieval_indexes {
                 let n = state.retrieval_indexes.len();
                 let key = HandlerKey::from(format!("{}/retrieve:tools#{n}", state.owner));
-                for table in state.tables() {
-                    register_generated(table.register_erased(key.clone(), handler.clone()));
-                }
+                state.publish(&key, &handler);
                 state.retrieval_indexes.push(RetrievalIndex {
                     samples,
                     key,
@@ -389,10 +382,10 @@ impl ToolServerHandle {
         prompt: Option<String>,
     ) -> Result<Vec<Arc<ToolDefinition>>, ProviderError> {
         let searches = self
-            .retrieval_queries(prompt)
+            .retrieval_queries(prompt, |index| index.handler.clone())
             .into_iter()
-            .map(|(index, kind)| async move {
-                rig_core::serve::serve_inline(&index.handler, kind)
+            .map(|(handler, kind)| async move {
+                rig_core::serve::serve_inline(&handler, kind)
                     .await
                     .and_then(retrieved_ids)
                     .map_err(|report| {
@@ -422,23 +415,21 @@ impl ToolServerHandle {
         &self,
         prompt: Option<String>,
     ) -> Vec<(HandlerKey, rig_core::effect::EffectKind)> {
-        self.retrieval_queries(prompt)
-            .into_iter()
-            .map(|(index, kind)| (index.key, kind))
-            .collect()
+        self.retrieval_queries(prompt, |index| index.key.clone())
     }
 
     /// One `TopNIds` retrieval per index for `prompt`, none without one.
-    fn retrieval_queries(
+    fn retrieval_queries<T>(
         &self,
         prompt: Option<String>,
-    ) -> Vec<(RetrievalIndex, rig_core::effect::EffectKind)> {
+        target: impl Fn(&RetrievalIndex) -> T,
+    ) -> Vec<(T, rig_core::effect::EffectKind)> {
         let Some(text) = prompt else {
             return Vec::new();
         };
-        let retrieval_indexes = self.state().retrieval_indexes.clone();
-        retrieval_indexes
-            .into_iter()
+        self.state()
+            .retrieval_indexes
+            .iter()
             .map(|index| {
                 let req = rig_core::vector_store::request::VectorSearchRequest::new(
                     text.clone(),
@@ -449,7 +440,7 @@ impl ToolServerHandle {
                         req: req.map_filter(rig_core::vector_store::request::Filter::interpret),
                     },
                 };
-                (index, kind)
+                (target(index), kind)
             })
             .collect()
     }
@@ -513,7 +504,6 @@ impl ManagedToolSink for ToolServerHandle {
     ) -> HashMap<String, ManagedToolToken> {
         let mut state = self.state_mut();
         let mut refreshed = HashMap::with_capacity(tools.len());
-        let mut managed_order = Vec::with_capacity(tools.len());
         let mut seen = std::collections::HashSet::with_capacity(tools.len());
 
         state.retire_disconnected_tools();
@@ -537,8 +527,8 @@ impl ManagedToolSink for ToolServerHandle {
                 || previous.is_some_and(|token| state.owns(&name, &token))
             {
                 let (name, token) = state.register_managed(tool);
-                refreshed.insert(name.clone(), token);
-                managed_order.push(name);
+                state.toolset.move_to_end(&name);
+                refreshed.insert(name, token);
             } else {
                 tracing::debug!(
                     tool_name = name,
@@ -551,10 +541,6 @@ impl ManagedToolSink for ToolServerHandle {
             if state.owns(&name, &token) {
                 state.remove(&name);
             }
-        }
-
-        for name in managed_order {
-            state.toolset.move_to_end(&name);
         }
 
         refreshed

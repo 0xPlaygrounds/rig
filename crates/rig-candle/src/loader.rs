@@ -1,13 +1,13 @@
 //! Artifact parsing and Candle weight loading.
 
+use std::io::Cursor;
 #[cfg(all(test, not(target_family = "wasm")))]
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use candle_core::Device;
 use candle_core::quantized::gguf_file;
 use candle_nn::VarBuilder;
-use candle_transformers::models::llama::{Cache, Config, Llama, LlamaConfig};
+use candle_transformers::models::llama::{Cache, Llama, LlamaConfig};
 use candle_transformers::models::quantized_llama::ModelWeights as QuantizedLlama;
 use candle_transformers::models::quantized_qwen3::ModelWeights as QuantizedQwen3;
 use tokenizers::Tokenizer;
@@ -17,20 +17,18 @@ use crate::CandleError;
 use crate::artifacts::ModelData;
 use crate::artifacts::{GgufModelData, ModelArtifacts, require_nonempty};
 use crate::generation::GenerationConfig;
-#[cfg(target_family = "wasm")]
-use crate::profile::ModelArchitecture;
 use crate::profile::{
-    ArtifactFormat, ConversationProtocol, ValidatedProfile, definition_for, validate_identity,
-    validate_tokenizer_requirements,
+    ArtifactFormat, ConversationProtocol, ProfileDefinition, ValidatedProfile, definition_for,
+    validate_identity, validate_tokenizer_requirements,
 };
 #[cfg(all(test, not(target_family = "wasm")))]
 use crate::runtime::TestControl;
 use crate::runtime::{ConcurrencyGate, RuntimeDevice};
 use crate::validation::{
-    ModelIdentity, Qwen3Config, detect_model_family, metadata_usize, validate_checkpoint,
-    validate_family_config, validate_gguf_metadata, validate_gguf_tensors, validate_model_config,
-    validate_qwen3_config, validate_qwen3_gguf_metadata, validate_qwen3_gguf_tensors,
-    validate_tokenizer,
+    ModelIdentity, Qwen3Config, detect_model_family, gguf_requirements, metadata_usize,
+    validate_checkpoint, validate_family_config, validate_gguf_metadata, validate_gguf_tensors,
+    validate_model_config, validate_qwen3_config, validate_qwen3_gguf_metadata,
+    validate_qwen3_gguf_tensors, validate_tokenizer,
 };
 
 pub(crate) struct LoadedModel {
@@ -63,138 +61,56 @@ pub(crate) enum LoadedWeights {
     },
 }
 
-struct PreparedModel {
-    model_id: String,
-    profile: ValidatedProfile,
-    tokenizer: Tokenizer,
-    backend: PreparedBackend,
+pub(crate) enum ModelSource<'a> {
+    Owned(ModelArtifacts),
+    BorrowedGguf(GgufModelData<'a>),
 }
 
-/// The weight loader a prepared profile selected, with the configuration it
-/// loads from.
-enum PreparedBackend {
-    LlamaSafetensors(Config),
-    LlamaGguf(Config),
-    Qwen3Gguf(Qwen3Config),
+impl From<ModelArtifacts> for ModelSource<'_> {
+    fn from(artifacts: ModelArtifacts) -> Self {
+        Self::Owned(artifacts)
+    }
 }
 
-pub(crate) fn load_model_with_family(
-    artifacts: ModelArtifacts,
+pub(crate) fn load_model_with_family<'a>(
+    source: impl Into<ModelSource<'a>>,
     selected_family: Option<ConversationProtocol>,
     generation: GenerationConfig,
     concurrency: ConcurrencyGate,
 ) -> Result<LoadedModel, CandleError> {
-    let data = match artifacts {
-        ModelArtifacts::Safetensors(data) => data,
-        ModelArtifacts::Gguf(data) => {
-            return load_gguf_model(
-                GgufModelData {
-                    config: &data.config,
-                    tokenizer: &data.tokenizer,
-                    weights: &data.weights,
-                },
-                selected_family,
-                generation,
-                concurrency,
-            );
+    // Candle consumes the safetensors buffer, but reads GGUF in place.
+    enum Weights<'a> {
+        Safetensors(Vec<u8>),
+        Gguf(&'a [u8]),
+    }
+    let source = source.into();
+    let (config_bytes, tokenizer_bytes, weights) = match source {
+        ModelSource::Owned(ModelArtifacts::Safetensors(crate::ModelData {
+            ref config,
+            ref tokenizer,
+            weights,
+        })) => (
+            config.as_slice(),
+            tokenizer.as_slice(),
+            Weights::Safetensors(weights),
+        ),
+        ModelSource::Owned(ModelArtifacts::Gguf(ref data)) => (
+            data.config.as_slice(),
+            data.tokenizer.as_slice(),
+            Weights::Gguf(&data.weights),
+        ),
+        ModelSource::BorrowedGguf(data) => {
+            (data.config, data.tokenizer, Weights::Gguf(data.weights))
         }
     };
-    require_nonempty(&data.config, "config")?;
-    require_nonempty(&data.tokenizer, "tokenizer")?;
-    require_nonempty(&data.weights, "weights")?;
-
-    let prepared = prepare_model(
-        &data.config,
-        &data.tokenizer,
-        selected_family,
-        ArtifactFormat::Safetensors,
-    )?;
-    let PreparedBackend::LlamaSafetensors(config) = prepared.backend else {
-        return Err(CandleError::UnsupportedModelFamily(
-            "a GGUF profile cannot be loaded from safetensors artifacts".to_string(),
-        ));
+    require_nonempty(config_bytes, "config")?;
+    require_nonempty(tokenizer_bytes, "tokenizer")?;
+    let (bytes, artifact_format) = match &weights {
+        Weights::Safetensors(bytes) => (bytes.as_slice(), ArtifactFormat::Safetensors),
+        Weights::Gguf(bytes) => (*bytes, ArtifactFormat::Gguf),
     };
-
+    require_nonempty(bytes, "weights")?;
     let runtime = RuntimeDevice::cpu();
-    validate_checkpoint(&data.weights, &config)?;
-    let load = || {
-        let builder = VarBuilder::from_buffered_safetensors(
-            data.weights,
-            runtime.cache_dtype(),
-            runtime.device(),
-        )
-        .map_err(|error| CandleError::InvalidCheckpoint(error.to_string()))?;
-        let model = Llama::load(builder, &config)
-            .map_err(|error| CandleError::ModelLoading(error.to_string()))?;
-        let base_cache = Cache::new(true, runtime.cache_dtype(), &config, runtime.device())
-            .map_err(|error| CandleError::ModelLoading(error.to_string()))?;
-        Ok((model, base_cache))
-    };
-    #[cfg(not(target_family = "wasm"))]
-    let (model, base_cache) = runtime.device().with_context(load)?;
-    #[cfg(target_family = "wasm")]
-    let (model, base_cache) = load()?;
-
-    Ok(LoadedModel {
-        model_id: prepared.model_id,
-        model: LoadedWeights::Safetensors { model, base_cache },
-        runtime,
-        tokenizer: prepared.tokenizer,
-        profile: prepared.profile,
-        generation,
-        concurrency,
-        #[cfg(all(test, not(target_family = "wasm")))]
-        test_control: None,
-    })
-}
-
-pub(crate) fn load_gguf_model(
-    data: GgufModelData<'_>,
-    selected_family: Option<ConversationProtocol>,
-    generation: GenerationConfig,
-    concurrency: ConcurrencyGate,
-) -> Result<LoadedModel, CandleError> {
-    require_nonempty(data.config, "config")?;
-    require_nonempty(data.tokenizer, "tokenizer")?;
-    require_nonempty(data.weights, "weights")?;
-    let prepared = prepare_model(
-        data.config,
-        data.tokenizer,
-        selected_family,
-        ArtifactFormat::Gguf,
-    )?;
-    #[cfg(target_family = "wasm")]
-    if prepared.profile.definition.architecture == ModelArchitecture::Qwen3 {
-        return Err(CandleError::UnsupportedModelFamily(
-            "the validated Qwen3-4B profile is native-only because its runtime memory exceeds wasm32 linear-memory capacity; use SmolLM2 for WASM"
-                .to_string(),
-        ));
-    }
-    let runtime = RuntimeDevice::cpu();
-    let load = || load_gguf(data.weights, &prepared, runtime.device());
-    #[cfg(not(target_family = "wasm"))]
-    let model = runtime.device().with_context(load)?;
-    #[cfg(target_family = "wasm")]
-    let model = load()?;
-    Ok(LoadedModel {
-        model_id: prepared.model_id,
-        model,
-        runtime,
-        tokenizer: prepared.tokenizer,
-        profile: prepared.profile,
-        generation,
-        concurrency,
-        #[cfg(all(test, not(target_family = "wasm")))]
-        test_control: None,
-    })
-}
-
-fn prepare_model(
-    config_bytes: &[u8],
-    tokenizer_bytes: &[u8],
-    selected_family: Option<ConversationProtocol>,
-    artifact_format: ArtifactFormat,
-) -> Result<PreparedModel, CandleError> {
     let identity: ModelIdentity = serde_json::from_slice(config_bytes)
         .map_err(|error| CandleError::Configuration(error.to_string()))?;
     let tokenizer = Tokenizer::from_bytes(tokenizer_bytes)
@@ -213,7 +129,7 @@ fn prepare_model(
         }
         definition_for(detected, artifact_format)
     };
-    let (profile, backend) = if is_qwen3 {
+    let (profile, model) = if is_qwen3 {
         let config: Qwen3Config = serde_json::from_slice(config_bytes)
             .map_err(|error| CandleError::Configuration(error.to_string()))?;
         let definition = select(ConversationProtocol::Qwen3)?;
@@ -231,7 +147,32 @@ fn prepare_model(
             config.max_position_embeddings,
             stops,
         )?;
-        (profile, PreparedBackend::Qwen3Gguf(config))
+        if cfg!(target_family = "wasm") {
+            return Err(CandleError::UnsupportedModelFamily(
+                "the validated Qwen3-4B profile is native-only because its runtime memory exceeds wasm32 linear-memory capacity; use SmolLM2 for WASM"
+                    .to_string(),
+            ));
+        }
+        let device = runtime.device();
+        let load = || {
+            let mut reader = Cursor::new(bytes);
+            let content = read_gguf(&mut reader, definition)?;
+            validate_qwen3_gguf_metadata(&content, &config, &tokenizer, definition)?;
+            validate_qwen3_gguf_tensors(&content, &config, definition)?;
+            QuantizedQwen3::from_gguf(content, &mut reader, device)
+                .map_err(|error| CandleError::ModelLoading(error.to_string()))
+        };
+        #[cfg(not(target_family = "wasm"))]
+        let model = device.with_context(load)?;
+        #[cfg(target_family = "wasm")]
+        let model = load()?;
+        (
+            profile,
+            LoadedWeights::QuantizedQwen3 {
+                template: model,
+                pool: Mutex::default(),
+            },
+        )
     } else {
         let llama_config: LlamaConfig = serde_json::from_slice(config_bytes)
             .map_err(|error| CandleError::Configuration(error.to_string()))?;
@@ -251,17 +192,54 @@ fn prepare_model(
             config.max_position_embeddings,
             stops,
         )?;
-        let backend = match artifact_format {
-            ArtifactFormat::Safetensors => PreparedBackend::LlamaSafetensors(config),
-            ArtifactFormat::Gguf => PreparedBackend::LlamaGguf(config),
+        let load = || -> Result<LoadedWeights, CandleError> {
+            match weights {
+                Weights::Safetensors(weights) => {
+                    validate_checkpoint(&weights, &config)?;
+                    let builder = VarBuilder::from_buffered_safetensors(
+                        weights,
+                        runtime.cache_dtype(),
+                        runtime.device(),
+                    )
+                    .map_err(|error| CandleError::InvalidCheckpoint(error.to_string()))?;
+                    let model = Llama::load(builder, &config)
+                        .map_err(|error| CandleError::ModelLoading(error.to_string()))?;
+                    let base_cache =
+                        Cache::new(true, runtime.cache_dtype(), &config, runtime.device())
+                            .map_err(|error| CandleError::ModelLoading(error.to_string()))?;
+                    Ok(LoadedWeights::Safetensors { model, base_cache })
+                }
+                Weights::Gguf(bytes) => {
+                    let mut reader = Cursor::new(bytes);
+                    let content = read_gguf(&mut reader, definition)?;
+                    validate_gguf_metadata(&content, &config, &tokenizer, definition)?;
+                    validate_gguf_tensors(&content, &config, definition)?;
+                    let template =
+                        QuantizedLlama::from_gguf(content, &mut reader, runtime.device())
+                            .map_err(|error| CandleError::ModelLoading(error.to_string()))?;
+                    Ok(LoadedWeights::QuantizedLlama {
+                        template,
+                        pool: Mutex::default(),
+                    })
+                }
+            }
         };
-        (profile, backend)
+        #[cfg(not(target_family = "wasm"))]
+        let model = runtime.device().with_context(load)?;
+        #[cfg(target_family = "wasm")]
+        let model = load()?;
+        (profile, model)
     };
-    Ok(PreparedModel {
+    Ok(LoadedModel {
         model_id: model_id(profile.definition.protocol, config_bytes, tokenizer_bytes),
-        profile,
+        model,
+        runtime,
         tokenizer,
-        backend,
+        profile,
+        generation,
+        concurrency,
+        #[cfg(all(test, not(target_family = "wasm")))]
+        test_control: None,
     })
 }
 
@@ -302,15 +280,12 @@ pub(crate) fn load_model(
     )
 }
 
-fn load_gguf(
-    weights: &[u8],
-    prepared: &PreparedModel,
-    device: &Device,
-) -> Result<LoadedWeights, CandleError> {
-    let mut reader = std::io::Cursor::new(weights);
-    let content = gguf_file::Content::read(&mut reader)
+fn read_gguf(
+    reader: &mut Cursor<&[u8]>,
+    definition: &ProfileDefinition,
+) -> Result<gguf_file::Content, CandleError> {
+    let content = gguf_file::Content::read(reader)
         .map_err(|error| CandleError::InvalidQuantizedCheckpoint(error.to_string()))?;
-    let definition = prepared.profile.definition;
     let expected_architecture = definition.config_identity.model_type;
     match content.metadata.get("general.architecture") {
         Some(gguf_file::Value::String(architecture)) if architecture == expected_architecture => {}
@@ -325,12 +300,7 @@ fn load_gguf(
             ));
         }
     }
-    let requirements = definition.gguf.as_ref().ok_or_else(|| {
-        CandleError::UnsupportedModelFamily(format!(
-            "{} does not support GGUF artifacts",
-            definition.name
-        ))
-    })?;
+    let requirements = gguf_requirements(definition)?;
     match content.metadata.get("general.file_type") {
         // Q4_K_M legitimately uses auxiliary F32/Q5/Q6/Q8 encodings for
         // selected tensors; per-tensor validation below enforces that mix.
@@ -355,29 +325,5 @@ fn load_gguf(
             requirements.quantization_version
         )));
     }
-    match &prepared.backend {
-        PreparedBackend::LlamaGguf(config) => {
-            validate_gguf_metadata(&content, config, &prepared.tokenizer, definition)?;
-            validate_gguf_tensors(&content, config, definition)?;
-            QuantizedLlama::from_gguf(content, &mut reader, device)
-                .map(|template| LoadedWeights::QuantizedLlama {
-                    template,
-                    pool: Mutex::new(Vec::new()),
-                })
-                .map_err(|error| CandleError::ModelLoading(error.to_string()))
-        }
-        PreparedBackend::Qwen3Gguf(config) => {
-            validate_qwen3_gguf_metadata(&content, config, &prepared.tokenizer, definition)?;
-            validate_qwen3_gguf_tensors(&content, config, definition)?;
-            QuantizedQwen3::from_gguf(content, &mut reader, device)
-                .map(|template| LoadedWeights::QuantizedQwen3 {
-                    template,
-                    pool: Mutex::new(Vec::new()),
-                })
-                .map_err(|error| CandleError::ModelLoading(error.to_string()))
-        }
-        PreparedBackend::LlamaSafetensors(_) => Err(CandleError::UnsupportedModelFamily(
-            "a safetensors profile cannot be loaded from GGUF artifacts".to_string(),
-        )),
-    }
+    Ok(content)
 }

@@ -14,6 +14,7 @@
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -54,7 +55,7 @@ pub struct ToolContext {
     /// Live runtime scopes, excluded from serialization and equality.
     /// Publication clears them before the result is resolved.
     #[serde(skip)]
-    scopes: Vec<std::sync::Arc<dyn Any + Send + Sync>>,
+    scopes: Vec<Arc<dyn Any + Send + Sync>>,
 }
 
 /// Explicitly published, durable tool-result metadata. Unlike [`ToolContext`],
@@ -219,6 +220,14 @@ fn get_slot<T: ContextValue>(
     map.get(T::KEY).map(decode).transpose()
 }
 
+/// Only the innermost matching scope needs another owner.
+pub(crate) fn find_scope<T: Any + Send + Sync>(
+    scopes: &[Arc<dyn Any + Send + Sync>],
+) -> Option<Arc<T>> {
+    let scope = scopes.iter().rfind(|scope| scope.is::<T>())?;
+    Arc::downcast(scope.clone()).ok()
+}
+
 impl ToolContext {
     /// Create an empty context.
     pub const fn new() -> Self {
@@ -293,25 +302,26 @@ impl ToolContext {
     }
 
     /// Attach one of the driver's scopes for the call (see the field).
-    pub fn with_scope(mut self, scope: std::sync::Arc<dyn Any + Send + Sync>) -> Self {
+    pub fn with_scope(mut self, scope: Arc<dyn Any + Send + Sync>) -> Self {
         self.scopes.push(scope);
         self
     }
 
     /// Attach the driver's scopes for the call, as the sink carries them.
-    pub fn with_scopes(mut self, scopes: Vec<std::sync::Arc<dyn Any + Send + Sync>>) -> Self {
-        self.scopes.extend(scopes);
+    pub fn with_scopes(mut self, scopes: Vec<Arc<dyn Any + Send + Sync>>) -> Self {
+        if self.scopes.is_empty() {
+            self.scopes = scopes;
+        } else {
+            self.scopes.extend(scopes);
+        }
         self
     }
 
     /// Returns the innermost attached scope of type `T`, the one attached
     /// last, or `None` if absent: a dispatch nested in a tool's call sees
     /// its own scope over the call's.
-    pub fn scope<T: Any + Send + Sync>(&self) -> Option<std::sync::Arc<T>> {
-        self.scopes
-            .iter()
-            .rev()
-            .find_map(|scope| std::sync::Arc::downcast::<T>(scope.clone()).ok())
+    pub fn scope<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        find_scope(&self.scopes)
     }
 
     /// Drop the scopes: the call is over and the context is data again.
@@ -367,8 +377,8 @@ pub struct PublishedContext(std::sync::Mutex<Option<ToolContext>>);
 
 impl PublishedContext {
     /// An empty one, shared between the driver and the sink.
-    pub fn new() -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self::default())
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
     }
 
     /// The recorder's non-consuming snapshot. Publish before resolving the

@@ -42,9 +42,9 @@ pub use rig_basics::external_session::{
 };
 
 use crate::activity::{Activity, Call, Redactor, Reply, head, pull_request};
-use crate::api::Credentials;
+use crate::api::{Credentials, Started};
 use crate::plan::Plan;
-use crate::send::{Config, InitialPlan, Job, Listen, Started, Target, Told};
+use crate::send::{Config, InitialPlan, Job, Listen, Target, Told};
 
 mod activity;
 mod api;
@@ -772,7 +772,7 @@ fn section_with_elicitation(
 /// attachments, linked issues and chronological comments, scrubbed and capped at [`ISSUE_MAX_CHARS`].
 fn render_issue_section(
     details: &crate::api::IssueDetails,
-    source_comment: Option<&crate::api::SourceComment>,
+    source_comment: Option<&str>,
     redactor: &Redactor,
 ) -> Option<String> {
     let has_content = !details.title.is_empty()
@@ -804,14 +804,14 @@ fn render_issue_section(
             None => out.push_str(&format!("- State: {state}\n")),
         }
     }
-    if let Some(priority) = &details.priority_label {
-        out.push_str(&format!("- Priority: {priority}\n"));
-    }
-    if let Some(assignee) = &details.assignee_name {
-        out.push_str(&format!("- Assignee: {assignee}\n"));
-    }
-    if let Some(branch) = &details.branch_name {
-        out.push_str(&format!("- Branch: {branch}\n"));
+    for (label, value) in [
+        ("Priority", &details.priority_label),
+        ("Assignee", &details.assignee_name),
+        ("Branch", &details.branch_name),
+    ] {
+        if let Some(value) = value {
+            out.push_str(&format!("- {label}: {value}\n"));
+        }
     }
     if let Some((parent_id, parent_title)) = &details.parent {
         if parent_title.is_empty() {
@@ -836,40 +836,16 @@ fn render_issue_section(
         out.push_str(description);
         out.push('\n');
     }
-    if let Some(comment) = source_comment.filter(|c| !c.body.trim().is_empty()) {
-        out.push_str(&format!("\n## Triggering Comment ({})\n", comment.author));
-        out.push_str(comment.body.trim());
-        out.push('\n');
+    if let Some(comment) = source_comment {
+        out.push_str(comment);
     }
     if !details.attachments.is_empty() {
         out.push_str("\n## Attachments\n");
-        for att in &details.attachments {
-            match &att.source_type {
-                Some(kind) => out.push_str(&format!("- [{}]({}) ({kind})\n", att.title, att.url)),
-                None => out.push_str(&format!("- [{}]({})\n", att.title, att.url)),
-            }
-        }
+        out.push_str(&details.attachments);
     }
     if !details.linked_issues.is_empty() {
         out.push_str("\n## Linked Issues\n");
-        for linked in &details.linked_issues {
-            let label = if linked.title.is_empty() {
-                linked.identifier.clone()
-            } else {
-                format!("{}: {}", linked.identifier, linked.title)
-            };
-            let target = if linked.url.is_empty() {
-                label
-            } else {
-                format!("[{label}]({})", linked.url)
-            };
-            match &linked.state_name {
-                Some(state) => {
-                    out.push_str(&format!("- {} {target} ({state})\n", linked.relation));
-                }
-                None => out.push_str(&format!("- {} {target}\n", linked.relation)),
-            }
-        }
+        out.push_str(&details.linked_issues);
     }
     if !details.comments.is_empty() || details.comments_has_next_page {
         out.push_str("\n## Comments\n");
@@ -879,18 +855,7 @@ fn render_issue_section(
                  chronological order).\n\n",
             );
         }
-        for comment in &details.comments {
-            if comment.created_at.is_empty() {
-                out.push_str(&format!("### {}\n", comment.author));
-            } else {
-                out.push_str(&format!(
-                    "### {} ({})\n",
-                    comment.author, comment.created_at
-                ));
-            }
-            out.push_str(comment.body.trim());
-            out.push_str("\n\n");
-        }
+        out.push_str(&details.comments);
     }
     let scrubbed = redactor.text(&out);
     Some(head(scrubbed.trim(), ISSUE_MAX_CHARS))
@@ -1206,7 +1171,7 @@ impl Linear {
             && let Some(details) = &started.issue_details
         {
             self.issue_section =
-                render_issue_section(details, started.source_comment.as_ref(), &self.redactor);
+                render_issue_section(details, started.source_comment.as_deref(), &self.redactor);
         }
         if let Some(url) = started.url {
             self.session_url = Some(url.clone());

@@ -9,7 +9,7 @@ use rig_harness::harness_protocol::config;
 use rig_harness::prelude::*;
 use rig_tui::status::{StatusParts, StatusSettings};
 
-use super::{Node, Part, Tree, hidden_in, parts_shown, write_hide};
+use super::{Node, Part, PluginsPicker, Tree, hidden_in, parts_shown, settings_path, write_hide};
 
 /// The parts the status line knows and its running `[status]`, while it
 /// runs.
@@ -39,15 +39,6 @@ impl Status<'_> {
         (self.settings.as_ref()).is_some_and(|settings| settings.hide.iter().any(|it| it == name))
     }
 
-    /// The parts of `tree` whose ticks in `on` differ from the running
-    /// setting: each part's name and whether to show it.
-    pub(super) fn switches(&self, tree: &Tree, on: &[bool]) -> Vec<(&'static str, bool)> {
-        (parts_shown(tree, on))
-            .filter(|(part, shown)| *shown == self.hides(part.name))
-            .map(|(part, shown)| (part.name, shown))
-            .collect()
-    }
-
     /// `on` with the parts of `tree` ticked as the running setting shows
     /// them, under their branch ticked.
     pub(super) fn as_running(&self, tree: &Tree, on: &[bool]) -> Vec<bool> {
@@ -70,20 +61,28 @@ impl Status<'_> {
         hidden
     }
 
-    /// Applies the switches of the parts of `tree` ticked in `on` with
-    /// [`Self::switch`], when there are any. Returns the error and the
-    /// file it names when it cannot be written.
+    /// Writes only ticks that differ from the running status line.
     pub(super) fn apply(
         &mut self,
-        path: &Path,
-        tree: &Tree,
+        home: Option<&RigHome>,
+        list: &PluginsPicker,
         on: &[bool],
-    ) -> Result<(), config::Error> {
-        let switches = self.switches(tree, on);
+        notices: &mut MessageWriter<Notice>,
+    ) {
+        let switches: Vec<_> = parts_shown(&list.tree, on)
+            .filter(|(part, shown)| *shown == self.hides(part.name))
+            .map(|(part, shown)| (part.name, shown))
+            .collect();
         if switches.is_empty() {
-            return Ok(());
+            return;
         }
-        self.switch(path, &switches)
+        let path = settings_path(home);
+        if let Err(why) = self.switch(&path, &switches) {
+            notices.write(Notice::error(
+                list.agent,
+                format!("{} is unchanged: {why}", path.display()),
+            ));
+        }
     }
 
     /// Shows each part `changes` names `true` and hides each named `false`,
