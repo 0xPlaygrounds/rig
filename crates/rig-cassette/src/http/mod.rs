@@ -34,6 +34,7 @@ use rig_core::redact;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fmt;
@@ -406,43 +407,29 @@ impl DirectRecorder {
         )
     }
 
-    /// Scrub and keep one exchange the proxy or a
-    /// [`direct_http`](ProviderCassette::direct_http) client recorded, finishing
-    /// its ledger first. One that got no reply
-    /// has nothing to replay, and a multipart request is only in the ledger.
-    /// An exchange whose reply did not end the way replay would serve it
-    /// refuses the recording ([`incomplete`]).
+    /// Finish the ledger before refusing incomplete replies. Multipart
+    /// requests are only in the ledger, never in the replay fixture.
     pub(crate) fn record_exchange(&self, exchange: &Exchange, ledger: Option<ledger::ReplyLedger>) {
-        let body = exchange.response_bytes().unwrap_or_default();
+        // A failed stream with no ledger needs no contiguous copy to refuse it.
+        let body = std::cell::LazyCell::new(|| exchange.response_bytes().unwrap_or_default());
         if let Some(ledger) = ledger {
             ledger.finish(&body);
         }
-        let refusal = match (exchange.status, exchange.incomplete(&body)) {
-            (None, _) => Some(format!(
-                "the request {} {} got no reply ({})",
-                exchange.method,
-                uri_path(&exchange.uri),
-                exchange
-                    .error
-                    .as_deref()
-                    .unwrap_or("it was cancelled before its headers"),
-            )),
-            (Some(_), Some(why)) => {
-                let kind = if matches!(exchange.reply, traffic::Reply::Stream(_)) {
-                    "streamed reply"
-                } else {
-                    "reply"
+        if let Some(why) = exchange.incomplete(|| body.as_ref()) {
+            let method = &exchange.method;
+            let path = uri_path(&exchange.uri);
+            let error = exchange.error.as_deref();
+            let text = if exchange.status.is_none() {
+                let error = error.unwrap_or("it was cancelled before its headers");
+                format!("the request {method} {path} {why} ({error})")
+            } else {
+                let kind = match exchange.reply {
+                    traffic::Reply::Stream(_) => "streamed reply",
+                    traffic::Reply::Unary(_) => "reply",
                 };
-                Some(format!(
-                    "the {kind} to {} {} {why} ({})",
-                    exchange.method,
-                    uri_path(&exchange.uri),
-                    exchange.error.as_deref().unwrap_or("no error recorded"),
-                ))
-            }
-            (Some(_), None) => None,
-        };
-        if let Some(text) = refusal {
+                let error = error.unwrap_or("no error recorded");
+                format!("the {kind} to {method} {path} {why} ({error})")
+            };
             self.refuse(self.refusal_text(exchange, &text));
             return;
         }
@@ -545,10 +532,10 @@ impl DirectRecorder {
     /// is anywhere in it. A fixture is searched as written, and in every key,
     /// string and number it parses to, its base64 bodies decoded.
     fn learned_in(&self, written: &str) -> bool {
-        let mut all = json!([written]);
-        if let Ok(fixture) = try_parse_cassette_interactions(Path::new(""), written) {
-            all = json!([written, fixture, decoded_base64_body_texts(&fixture)]);
-        }
+        let all = match try_parse_cassette_interactions(Path::new(""), written) {
+            Ok(fixture) => json!([written, fixture, decoded_base64_body_texts(&fixture)]),
+            Err(_) => json!([written]),
+        };
         crate::lock(&self.scrubber).finds(&all)
     }
 
@@ -2198,10 +2185,10 @@ fn body_matches(
     actual == expected
 }
 
-fn decode_body(body: &str, encoding: BodyEncoding) -> Result<Vec<u8>, base64::DecodeError> {
+fn decode_body(body: &str, encoding: BodyEncoding) -> Result<Cow<'_, [u8]>, base64::DecodeError> {
     match encoding {
-        BodyEncoding::Utf8 => Ok(body.as_bytes().to_vec()),
-        BodyEncoding::Base64 => BASE64_STANDARD.decode(body),
+        BodyEncoding::Utf8 => Ok(Cow::Borrowed(body.as_bytes())),
+        BodyEncoding::Base64 => BASE64_STANDARD.decode(body).map(Cow::Owned),
     }
 }
 
@@ -2690,9 +2677,8 @@ pub fn cassette_account_failures(contents: &str) -> Vec<CassetteAccountFailure> 
         .enumerate()
         .filter_map(|(index, interaction)| {
             let body = interaction.then.body.as_deref().unwrap_or_default();
-            let body = decode_body(body, interaction.then.body_encoding)
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                .unwrap_or_default();
+            let bytes = decode_body(body, interaction.then.body_encoding).unwrap_or_default();
+            let body = String::from_utf8_lossy(&bytes);
             reply_account_failure(interaction.then.status, &body).map(|failure| {
                 CassetteAccountFailure {
                     index,
@@ -2718,9 +2704,9 @@ pub fn cassette_stored_state(provider: &str, contents: &str) -> Vec<String> {
         return Vec::new();
     }
     let interactions = parse_cassette_interactions(Path::new("<cassette>"), contents);
-    let body_bytes = |body: Option<&str>, encoding: BodyEncoding| {
+    fn body_bytes(body: Option<&str>, encoding: BodyEncoding) -> Cow<'_, [u8]> {
         decode_body(body.unwrap_or_default(), encoding).unwrap_or_default()
-    };
+    }
     // Only a DELETE the provider accepted (2xx) removed the response.
     let deleted: Vec<&str> = interactions
         .iter()

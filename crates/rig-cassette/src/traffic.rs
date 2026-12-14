@@ -226,7 +226,7 @@ impl Exchange {
     /// ([`crate::scrub::stopped_at_frame_boundary`]: a provider's reader stops
     /// at its final event or record), a unary body that failed or was never
     /// read, and no reply at all are not whole.
-    pub(crate) fn incomplete(&self, body: &[u8]) -> Option<&'static str> {
+    pub(crate) fn incomplete<'a>(&self, body: impl FnOnce() -> &'a [u8]) -> Option<&'static str> {
         if self.status.is_none() {
             return Some("got no reply");
         }
@@ -242,7 +242,7 @@ impl Exchange {
                     .flat_map(crate::scrub::header_pairs);
                 (!crate::scrub::stopped_at_frame_boundary(
                     crate::scrub::recordable_pairs(headers),
-                    body,
+                    body(),
                 ))
                 .then_some("stopped before it was complete")
             }
@@ -258,13 +258,15 @@ impl Exchange {
             Reply::Unary(body) if body.is_empty() && self.end != End::Complete => None,
             Reply::Unary(body) => Some(Cow::Borrowed(body)),
             Reply::Stream(chunks) => Some(match chunks.as_slice() {
-                [(_, chunk)] => Cow::Borrowed(chunk),
-                _ => Cow::Owned(
-                    chunks
-                        .iter()
-                        .flat_map(|(_, chunk)| chunk.iter().copied())
-                        .collect(),
-                ),
+                [(_, chunk)] => Cow::Borrowed(chunk.as_ref()),
+                _ => {
+                    let mut bytes =
+                        Vec::with_capacity(chunks.iter().map(|(_, chunk)| chunk.len()).sum());
+                    for (_, chunk) in chunks {
+                        bytes.extend_from_slice(chunk);
+                    }
+                    Cow::Owned(bytes)
+                }
             }),
         }
     }

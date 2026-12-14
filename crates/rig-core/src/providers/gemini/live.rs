@@ -21,6 +21,7 @@
 //! # }
 //! ```
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::ops::ControlFlow;
@@ -472,79 +473,64 @@ fn send_setup(
 /// Group startup `HistoryItem`s into Gemini `clientContent.turns`, merging
 /// adjacent same-role items into a single turn while preserving tool calls
 /// (`functionCall`) and tool results (`functionResponse`).
-fn encode_initial_history_turns(history: &[HistoryItem]) -> Vec<Value> {
-    let mut turns: Vec<(String, Vec<Value>)> = Vec::new();
-    let push_part = |turns: &mut Vec<(String, Vec<Value>)>, role: &str, part: Value| {
-        if let Some((last_role, parts)) = turns.last_mut()
-            && last_role == role
+fn encode_initial_history_turns<'a>(history: &'a [HistoryItem]) -> Vec<ClientTurn<'a>> {
+    let mut turns: Vec<ClientTurn<'a>> = Vec::new();
+    let mut push = |role: &'a str, part: ClientPart<'a>| {
+        if let Some(last) = turns.last_mut()
+            && last.role == role
         {
-            parts.push(part);
+            last.parts.to_mut().push(part);
         } else {
-            turns.push((role.to_owned(), vec![part]));
+            turns.push(ClientTurn {
+                role,
+                parts: Cow::Owned(vec![part]),
+            });
         }
     };
-
     for item in history {
         match item {
-            HistoryItem::Person(text) => push_part(&mut turns, "user", json!({"text": text})),
-            HistoryItem::Assistant(text) => push_part(&mut turns, "model", json!({"text": text})),
+            HistoryItem::Person(text) => push("user", ClientPart::Text(text)),
+            HistoryItem::Assistant(text) => push("model", ClientPart::Text(text)),
             HistoryItem::ToolCall {
                 id,
                 name,
                 arguments,
             } => {
                 let args = if arguments.is_object() {
-                    arguments.clone()
+                    Cow::Borrowed(arguments)
                 } else {
-                    json!({})
+                    Cow::Owned(json!({}))
                 };
-                push_part(
-                    &mut turns,
-                    "model",
-                    json!({
-                        "functionCall": {
-                            "id": id,
-                            "name": name,
-                            "args": args,
-                        }
-                    }),
-                );
+                push("model", ClientPart::FunctionCall { id, name, args });
             }
             HistoryItem::ToolResult { id, name, output } => {
                 let response = if output.is_object() {
-                    output.clone()
+                    ToolOutput::Value(output)
                 } else {
-                    json!({"output": output})
+                    ToolOutput::Wrapped { output }
                 };
-                push_part(
-                    &mut turns,
+                push(
                     "user",
-                    json!({
-                        "functionResponse": {
-                            "id": id,
-                            "name": name,
-                            "response": response,
-                        }
-                    }),
+                    ClientPart::FunctionResponse(FunctionResponse { id, name, response }),
                 );
             }
-            HistoryItem::Backend(val) => {
-                if let Some(obj) = val.as_object()
-                    && let Some(role) = obj.get("role").and_then(Value::as_str)
-                    && let Some(parts) = obj.get("parts").and_then(Value::as_array)
-                {
+            HistoryItem::Backend(value) => {
+                if let Some((role, parts)) = history_parts(value) {
                     for part in parts {
-                        push_part(&mut turns, role, part.clone());
+                        push(role, ClientPart::Backend(part));
                     }
                 }
             }
         }
     }
-
     turns
-        .into_iter()
-        .map(|(role, parts)| json!({"role": role, "parts": parts}))
-        .collect()
+}
+
+fn history_parts(value: &Value) -> Option<(&str, &[Value])> {
+    Some((
+        value.get("role")?.as_str()?,
+        value.get("parts")?.as_array()?,
+    ))
 }
 
 /// Parse a Google protobuf JSON duration (for example `"30s"`, `"1.5s"`,
@@ -704,7 +690,7 @@ struct GeminiInlineData<'a> {
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum ClientFrame<'a> {
     ClientContent {
-        turns: [ClientTurn<'a>; 1],
+        turns: &'a [ClientTurn<'a>],
         turn_complete: bool,
     },
     ToolResponse {
@@ -714,25 +700,36 @@ enum ClientFrame<'a> {
 
 #[derive(Serialize)]
 struct ClientTurn<'a> {
-    role: &'static str,
-    parts: [ClientTextPart<'a>; 1],
+    role: &'a str,
+    parts: Cow<'a, [ClientPart<'a>]>,
 }
 
-#[derive(Serialize)]
-struct ClientTextPart<'a> {
-    text: &'a str,
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum ClientPart<'a> {
+    Text(&'a str),
+    FunctionCall {
+        id: &'a str,
+        name: &'a str,
+        args: Cow<'a, Value>,
+    },
+    FunctionResponse(FunctionResponse<'a>),
+    #[serde(untagged)]
+    Backend(&'a Value),
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct FunctionResponse<'a> {
     id: &'a str,
     name: &'a str,
     response: ToolOutput<'a>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(untagged)]
 enum ToolOutput<'a> {
+    Value(&'a Value),
+    Wrapped { output: &'a Value },
     Object(&'a RawValue),
     Text { output: &'a str },
 }
@@ -829,14 +826,8 @@ fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
                 item.validate_tool()?
             }
             HistoryItem::Backend(val) => {
-                let ok = val.as_object().is_some_and(|obj| {
-                    obj.get("role")
-                        .and_then(Value::as_str)
-                        .is_some_and(|r| matches!(r, "user" | "model"))
-                        && obj
-                            .get("parts")
-                            .and_then(Value::as_array)
-                            .is_some_and(|parts| !parts.is_empty())
+                let ok = history_parts(val).is_some_and(|(role, parts)| {
+                    matches!(role, "user" | "model") && !parts.is_empty()
                 });
                 if !ok {
                     return Err(SetupError::new(
@@ -1056,12 +1047,10 @@ impl GeminiLive {
                 if let Some(turns) = history_turns {
                     send(
                         out,
-                        json!({
-                            "clientContent": {
-                                "turns": turns,
-                                "turnComplete": false,
-                            }
-                        }),
+                        ClientFrame::ClientContent {
+                            turns: &turns,
+                            turn_complete: false,
+                        },
                     )?;
                 }
                 self.flush_pre_roll(now, out)?;
@@ -1252,9 +1241,9 @@ impl GeminiLive {
                 send(
                     out,
                     ClientFrame::ClientContent {
-                        turns: [ClientTurn {
+                        turns: &[ClientTurn {
                             role: "user",
-                            parts: [ClientTextPart { text: &said }],
+                            parts: Cow::Borrowed(&[ClientPart::Text(&said)]),
                         }],
                         turn_complete: true,
                     },

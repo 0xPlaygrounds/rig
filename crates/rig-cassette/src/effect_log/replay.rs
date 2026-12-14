@@ -8,7 +8,7 @@
 //! ```
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
 };
 
@@ -140,6 +140,14 @@ impl EffectLogReplayer {
         } else {
             describe(key, first.map(|record| &record.kind), log)?
         };
+        let mut stream_errors = BTreeMap::new();
+        let records = records.inspect(|record| {
+            if let Some(errors) = log.header.stream_errors.get(&record.id) {
+                stream_errors
+                    .entry(record.id)
+                    .or_insert_with(|| errors.clone());
+            }
+        });
         let queue = if by_id {
             let mut map = BTreeMap::new();
             for record in records {
@@ -157,16 +165,6 @@ impl EffectLogReplayer {
         } else {
             ReplayQueue::Ordered(records.cloned().collect())
         };
-        let stream_errors = log
-            .header
-            .stream_errors
-            .iter()
-            .filter(|(id, _)| match &queue {
-                ReplayQueue::Ordered(records) => records.iter().any(|record| record.id == **id),
-                ReplayQueue::ById(records) => records.contains_key(id),
-            })
-            .map(|(id, errors)| (*id, errors.clone()))
-            .collect();
         Ok(Self {
             descriptor: HandlerDescriptor {
                 key: key.clone(),
@@ -218,17 +216,11 @@ impl EffectLogReplayer {
 
     fn build_for_log(log: &EffectLog, by_id: bool) -> Result<Vec<Self>, ErrorReport> {
         Self::check_header(log)?;
-        let mut keys: Vec<&HandlerKey> = Vec::new();
-        for key in log
-            .iter()
+        let mut seen = BTreeSet::new();
+        log.iter()
             .map(|record| &record.key)
             .chain(required_rows(log).flat_map(|row| row.keys()))
-        {
-            if !keys.contains(&key) {
-                keys.push(key);
-            }
-        }
-        keys.into_iter()
+            .filter(|key| seen.insert(*key))
             .map(|key| Self::build_for_key(log, key, by_id))
             .collect()
     }

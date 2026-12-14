@@ -900,10 +900,7 @@ impl crate::completion::ReplayTarget for Messages {
         use crate::message::AssistantContent;
         match block {
             AssistantContent::Opaque(opaque) => opaque.kind() != Some("container"),
-            AssistantContent::Reasoning(reasoning) => {
-                (!reasoning.redacted && !reasoning.text.trim().is_empty())
-                    || block.native_item().is_some()
-            }
+            AssistantContent::Reasoning(_) => !block.is_blank(),
             _ => true,
         }
     }

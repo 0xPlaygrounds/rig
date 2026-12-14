@@ -169,11 +169,8 @@ impl Open {
                 mut fields,
                 input,
             } => {
-                let parsed = if input.trim().is_empty() {
-                    json!({})
-                } else {
-                    serde_json::from_str(&input).unwrap_or(Value::String(input))
-                };
+                let parsed = rig_core::json_utils::parse_tool_arguments(&input)
+                    .unwrap_or(Value::String(input));
                 let input = if raw || parsed.is_object() {
                     parsed
                 } else if hosted {

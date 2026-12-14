@@ -471,24 +471,25 @@ impl<'a, P: Protocol, M: Machine<Link = P>, E: Edge> Core<'a, M, E> {
                 return Act::Dial(dial, Dialing(stage, Asked::Close(hand)));
             }
         }
+        if matches!(self.phase, Phase::Live(_, Wire::Plain(_))) && self.tx.close.asked() {
+            let status = self.tx.close.owes_status();
+            let waits = self.tx.lanes.waits();
+            return self.ended(verdict(How::Plain { status, waits }));
+        }
+        let next = match next {
+            Next::Flushed(flushed) => Next::Flushed(flushed.filter(|_| {
+                self.tx.close.asked() && !self.tx.lanes.waits() && self.tx.lanes.refused.is_none()
+            })),
+            other @ (Next::Begin | Next::Frames(_) | Next::Ready(..) | Next::Drain) => other,
+        };
         let (link, scan) = match (self.phase, next) {
-            (phase @ Phase::Live(_, Wire::Plain(_)), _) if self.tx.close.asked() => {
-                let status = self.tx.close.owes_status();
-                let waits = self.tx.lanes.waits();
-                return Self { phase, ..self }.ended(verdict(How::Plain { status, waits }));
-            }
-            (Phase::Live(_, Wire::Full(link)), Next::Flushed(Some(flushed)))
-                if self.tx.close.asked()
-                    && !self.tx.lanes.waits()
-                    && self.tx.lanes.refused.is_none() =>
-            {
+            (phase @ (Phase::Live(_, Wire::Opening(_) | Wire::Plain(_)) | Phase::Gone(_)), _)
+            | (phase, Next::Flushed(None)) => return Self { phase, ..self }.rest(now, hand),
+            (Phase::Live(_, Wire::Full(link)), Next::Flushed(Some(flushed))) => {
                 return Act::Shut(link, self.tx.close.status(), Shutting(hand, flushed));
             }
-            (phase @ (Phase::Live(_, Wire::Opening(_) | Wire::Plain(_)) | Phase::Gone(_)), _)
-            | (phase, Next::Flushed(_)) => return Self { phase, ..self }.rest(now, hand),
             (Phase::Live(_, Wire::Full(link)), Next::Begin) => (link, Some(Scan::START)),
             (Phase::Live(_, Wire::Full(link)), Next::Frames(scan)) => (link, Some(scan)),
-            // Only take a frame once the edge is ready and the fresh bound passed.
             (Phase::Live(_, Wire::Full(link)), Next::Ready(lane, scan)) => {
                 match self.tx.lanes.take(lane, now) {
                     Taken::Frame(frame, receipt) => {
@@ -582,14 +583,19 @@ impl<'a, P: Protocol, M: Machine<Link = P>, E: Edge> Core<'a, M, E> {
         if let Some((dial, stage)) = self.phase.dial() {
             return Act::Dial(dial, Dialing(stage, Asked::Turn(run, due)));
         }
+        if !reading {
+            return self.idle(run, due);
+        }
         match self.phase {
-            Phase::Live(Stage::Running, Wire::Plain(frames)) if reading => {
+            Phase::Live(Stage::Running, Wire::Plain(frames)) => {
                 Act::Read(Reader::Plain(frames), Reading(run, due))
             }
-            Phase::Live(Stage::Running, Wire::Full(link)) if reading => {
+            Phase::Live(Stage::Running, Wire::Full(link)) => {
                 Act::Read(Reader::Full(link), Reading(run, due))
             }
-            Phase::Live(..) | Phase::Gone(_) => self.idle(run, due),
+            phase @ (Phase::Live(Stage::Over, _)
+            | Phase::Live(_, Wire::Opening(_))
+            | Phase::Gone(_)) => Self { phase, ..self }.idle(run, due),
         }
     }
 

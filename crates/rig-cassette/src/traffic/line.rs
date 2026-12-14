@@ -45,7 +45,7 @@ pub(super) fn line(exchange: &Exchange, pid: u32, bases: &mut Bases) -> Value {
     let request_uninspected = prepared.request_withheld().is_some();
     let response_uninspected = prepared.response_withheld().is_some()
         || exchange
-            .incomplete(raw_response.as_deref().unwrap_or_default())
+            .incomplete(|| raw_response.as_deref().unwrap_or_default())
             .is_some();
     drop(raw_response);
     let response_headers = response_headers.map(|original| {

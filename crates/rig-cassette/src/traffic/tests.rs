@@ -627,8 +627,9 @@ fn whether_a_reply_ended_whole_is_one_rule() {
             Some("stopped before it was complete"),
         ),
     ] {
+        let body = exchange.response_bytes().unwrap_or_default();
         assert_eq!(
-            exchange.incomplete(&exchange.response_bytes().unwrap_or_default()),
+            exchange.incomplete(|| body.as_ref()),
             expected,
             "{:?} {:?}",
             exchange.status,

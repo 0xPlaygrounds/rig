@@ -1130,10 +1130,7 @@ async fn record(
             link,
             ..recorded_response(status.as_u16(), headers, body.as_bytes())
         };
-        CassetteInteraction {
-            when: when.clone(),
-            then,
-        }
+        CassetteInteraction { when, then }
     };
     let dialled = live(request, options).await;
     std::mem::forget(dialling);
