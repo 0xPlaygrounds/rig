@@ -35,11 +35,15 @@ pub enum CallClosed {
     Withdrawn,
     /// Local tracking reached its limit.
     Evicted,
-    /// The app closed the session.
+    /// The app asked to close the session. The call closes at the request,
+    /// before the provider confirms the shutdown.
     LocalClose,
-    /// The link closed or the provider ended the session.
+    /// The link closed or the provider ended the session. A shutdown the
+    /// provider confirms closes the calls still outstanding this way.
     Session(LiveError),
-    /// The machine returned an error, for example when the send queue filled.
+    /// The session failed on this side with no provider verdict: the machine
+    /// returned an error, for example when the send queue filled, or a
+    /// handover or heartbeat failed.
     MachineFailed,
 }
 
@@ -150,6 +154,12 @@ impl Reply {
         !self.calls.iter().all(done)
     }
 
+    /// Whether the reply ended and only backend calls of it are outstanding.
+    fn leaves_backend_only(&self) -> bool {
+        let free = |call: &Call| matches!(call.answer, Owed::Done | Owed::Backend);
+        self.ended() && self.calls.iter().all(free)
+    }
+
     /// Each part with the bytes of this reply's audio before it.
     fn placed(&self) -> impl Iterator<Item = (u64, &Part)> {
         self.parts.iter().scan(0_u64, |before, part| {
@@ -186,12 +196,18 @@ fn too_many(what: &str) -> ProviderError {
 /// announced. A second start of a named reply and a second cut do nothing.
 ///
 /// Eight replies are kept. The next one takes the place of the oldest that
-/// ended with no call waiting. Where there is none, or a reply makes a
-/// thirty-third call, the session fails.
+/// ended with no call waiting, or else of the oldest that ended with only
+/// backend calls outstanding. Those calls stay tracked under their reply's
+/// number, up to `KEPT * CALLS` of them. Where there is no such reply, or a
+/// reply makes a thirty-third call, the session fails. So does a call whose
+/// id an outstanding call of the other kind holds: a result names only the
+/// id, so it could not be routed.
 pub(crate) struct Replies {
     pub(crate) format: AudioFormat,
     count: u64,
     kept: VecDeque<Reply>,
+    /// Outstanding backend calls of replies no longer kept, with their reply.
+    detached: Vec<(u64, Call)>,
     held: u64,
 }
 
@@ -202,6 +218,7 @@ impl Replies {
             format,
             count: 0,
             kept: VecDeque::new(),
+            detached: Vec::new(),
             held: 0,
         }
     }
@@ -215,8 +232,19 @@ impl Replies {
         if self.kept.len() == KEPT {
             let settled = |reply: &Reply| reply.ended() && !reply.waits();
             let oldest = self.kept.iter().position(settled);
-            self.kept
-                .remove(oldest.ok_or_else(|| too_many("replies in progress"))?);
+            let oldest = oldest.or_else(|| self.kept.iter().position(Reply::leaves_backend_only));
+            let oldest = oldest.ok_or_else(|| too_many("replies in progress"))?;
+            let waits = |call: &Call| !matches!(call.answer, Owed::Done);
+            let leaving = self.kept.get(oldest).map(|reply| reply.calls.iter());
+            let leaving = leaving.map_or(0, |calls| calls.filter(|&call| waits(call)).count());
+            if self.detached.len().saturating_add(leaving) > KEPT.saturating_mul(CALLS) {
+                return Err(too_many("backend tool calls in progress"));
+            }
+            if let Some(gone) = self.kept.remove(oldest) {
+                let number = gone.number;
+                let calls = gone.calls.into_iter().filter(waits);
+                self.detached.extend(calls.map(|call| (number, call)));
+            }
         }
         self.count = self
             .count
@@ -425,6 +453,13 @@ impl Replies {
         self.announce(reply, (id, name), arguments, Owed::Waiting)
     }
 
+    /// Note the backend call `call` of `reply`, which outlives a cut and the
+    /// keeping of its reply. Announced as [`Self::call`] is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::call`], a call whose id an outstanding call of the other
+    /// kind holds fails the session.
     pub(crate) fn backend_call<E>(
         &mut self,
         reply: u64,
@@ -441,11 +476,23 @@ impl Replies {
         arguments: String,
         answer: Owed,
     ) -> Result<Option<LiveEvent<E>>, ProviderError> {
-        let known = self.made(id);
+        let backend = matches!(answer, Owed::Backend);
+        let other = |call: &Call| match call.answer {
+            Owed::Backend => call.id == id && !backend,
+            Owed::Waiting | Owed::Given(_) => call.id == id && backend,
+            Owed::Done => false,
+        };
+        let clash = self.calls().any(other);
+        let known = !clash && self.made(id);
         let open = |reply: &&mut Reply| !known && matches!(reply.stage, Stage::Open);
         let Some(made) = self.reply(reply).filter(open) else {
             return Ok(None);
         };
+        if clash {
+            return Err(ProviderError::Response(
+                "a live session with a backend and a client tool call of one id".to_owned(),
+            ));
+        }
         if made.calls.len() == CALLS {
             return Err(too_many("tool calls in one reply"));
         }
@@ -474,16 +521,28 @@ impl Replies {
         matches!(kept.stage, Stage::Open).then(|| CALLS.saturating_sub(kept.calls.len()))
     }
 
-    /// Whether a kept reply made a call of the id `id`.
+    /// Each tracked call: the outstanding backend calls of replies no longer
+    /// kept, then the calls of the kept replies.
+    fn calls(&self) -> impl Iterator<Item = &Call> {
+        let detached = self.detached.iter().map(|(_, call)| call);
+        detached.chain(self.kept.iter().flat_map(|reply| &reply.calls))
+    }
+
+    /// Whether a tracked call has the id `id`.
     pub(crate) fn made(&self, id: &str) -> bool {
-        let mut calls = self.kept.iter().flat_map(|reply| &reply.calls);
-        calls.any(|call| call.id == id)
+        self.calls().any(|call| call.id == id)
+    }
+
+    /// Whether a backend call of the id `id` still waits for its result.
+    pub(crate) fn awaits_backend(&self, id: &str) -> bool {
+        let backend = |call: &Call| call.id == id && matches!(call.answer, Owed::Backend);
+        self.calls().any(backend)
     }
 
     fn waiting(&mut self, id: &str) -> Result<&mut Call, LiveError> {
-        self.kept
-            .iter_mut()
-            .flat_map(|reply| &mut reply.calls)
+        let detached = self.detached.iter_mut().map(|(_, call)| call);
+        detached
+            .chain(self.kept.iter_mut().flat_map(|reply| &mut reply.calls))
             .find(|call| call.id == id && matches!(call.answer, Owed::Waiting | Owed::Backend))
             .ok_or_else(|| LiveError::UnknownCall(id.to_owned()))
     }
@@ -528,26 +587,31 @@ impl Replies {
         why: Option<&CallClosed>,
         out: &mut Tx<W, LiveEvent<E>>,
     ) -> Result<(), ProviderError> {
-        for reply in &mut self.kept {
-            for call in &mut reply.calls {
-                if matches!(call.answer, Owed::Done) || !select(reply.number, call) {
-                    continue;
-                }
-                let end = match why {
-                    None => CallEnd::Queued,
-                    Some(why) => CallEnd::Closed {
-                        why: why.clone(),
-                        unsent: matches!(call.answer, Owed::Given(_)),
-                    },
-                };
-                out.emit(LiveEvent::ToolCallEnded {
-                    reply: reply.number,
-                    call: call.id.clone(),
-                    end,
-                })?;
-                call.answer = Owed::Done;
+        let detached = self.detached.iter_mut().map(|(reply, call)| (*reply, call));
+        let kept = self.kept.iter_mut().flat_map(|reply| {
+            let number = reply.number;
+            reply.calls.iter_mut().map(move |call| (number, call))
+        });
+        for (reply, call) in detached.chain(kept) {
+            if matches!(call.answer, Owed::Done) || !select(reply, call) {
+                continue;
             }
+            let end = match why {
+                None => CallEnd::Queued,
+                Some(why) => CallEnd::Closed {
+                    why: why.clone(),
+                    unsent: matches!(call.answer, Owed::Given(_)),
+                },
+            };
+            out.emit(LiveEvent::ToolCallEnded {
+                reply,
+                call: call.id.clone(),
+                end,
+            })?;
+            call.answer = Owed::Done;
         }
+        let done = |(_, call): &(u64, Call)| matches!(call.answer, Owed::Done);
+        self.detached.retain(|call| !done(call));
         Ok(())
     }
 

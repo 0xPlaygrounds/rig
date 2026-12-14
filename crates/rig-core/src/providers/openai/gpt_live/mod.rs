@@ -17,7 +17,11 @@
 //!
 //! The provider takes no cut. A call from the Responses backend outlives
 //! a cut of the reply that announced it. The backend still waits for the
-//! result, so the client must answer the call even after the cut.
+//! result, so the client must answer the call even after the cut. Such a
+//! call stays tracked under its reply's number after that reply is no
+//! longer kept, at most 256 of them at once. A result names only a call's
+//! id, so a backend call and a client delegation that wait under one id
+//! fail the session, while an id named again by the same kind is ignored.
 //! A cut holds the reply's audio back until the
 //! provider falls silent, sounds or speaks again after it heard the person,
 //! or delegates, whichever comes first; the reply ends there and the next
@@ -965,7 +969,7 @@ impl<W: LiveWire> GptLive<W> {
                 match target {
                     DelegationTarget::Client => {
                         // A delegation named again is no new one, and begins no reply.
-                        if self.replies.made(call) {
+                        if self.replies.made(call) && !self.replies.awaits_backend(call) {
                             return Ok(ControlFlow::Continue(()));
                         }
                         // A reply that was cut delegates nothing: the next one does.

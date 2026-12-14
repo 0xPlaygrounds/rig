@@ -2305,6 +2305,169 @@ fn session_failure_reports_each_unanswered_backend_call_once_even_after_a_cut() 
     }
 }
 
+fn backend_call_of(id: &str) -> Value {
+    let mut call = backend_call();
+    if let Some(slot) = call.pointer_mut("/event/item/call_id") {
+        *slot = json!(id);
+    }
+    call
+}
+
+/// The `(reply, call, end)` of each tool call that ended.
+fn call_ends(events: &[LiveEvent<GptLiveEvent>]) -> Vec<(u64, String, CallEnd)> {
+    let ended = |event: &LiveEvent<GptLiveEvent>| match event {
+        LiveEvent::ToolCallEnded { reply, call, end } => Some((*reply, call.clone(), end.clone())),
+        _ => None,
+    };
+    events.iter().filter_map(ended).collect()
+}
+
+#[test]
+fn backend_calls_that_outlive_their_cuts_do_not_pin_the_kept_replies() {
+    // One reply more than a session keeps, each cut with its backend call pending.
+    const REPLIES: u64 = 9;
+    for withdrawn in [false, true] {
+        let mut bench = holding_backend();
+        bench.read([backend_owner("A", "a")]);
+        for reply in 1..=REPLIES {
+            bench.read([backend_call_of(&format!("c{reply}"))]);
+            let events = bench.told();
+            let call = format!("c{reply}");
+            assert!(
+                events.iter().any(|ev| matches!(ev,
+                    LiveEvent::ToolCall { reply: of, call: id, .. } if *of == reply && *id == call
+                )),
+                "reply {reply} announces its call: {events:?}"
+            );
+            assert!(call_ends(&events).is_empty(), "reply {reply}: {events:?}");
+            bench.control(LiveControl::Cut {
+                reply,
+                played: Duration::ZERO,
+            });
+            assert_eq!(bench.told(), [LiveEvent::NotTruncated { reply }]);
+        }
+        let mut expected = Vec::new();
+        if !withdrawn {
+            // The oldest reply is no longer kept: its call still takes one result.
+            let before = bench.sent().len();
+            bench.control(LiveControl::ToolResult {
+                call: "c1".into(),
+                output: "ok".into(),
+            });
+            assert_eq!(
+                call_ends(&bench.told()),
+                [(1, "c1".to_owned(), CallEnd::Queued)]
+            );
+            assert_eq!(bench.sent().len(), before + 1);
+            let again = bench.control(LiveControl::ToolResult {
+                call: "c1".into(),
+                output: "ok".into(),
+            });
+            let refused = LiveEvent::Refused {
+                command: again,
+                error: LiveError::UnknownCall("c1".into()),
+            };
+            assert_eq!(bench.told(), [refused]);
+            bench.read([json!({"type":"error","error":{"code":"fatal","message":"over"}})]);
+        } else {
+            expected.push((1, "c1".to_owned()));
+            bench.read([json!({"type":"response.event","event":{
+                "type":"response.failed","response":{"id":"a"}
+            }})]);
+        }
+        expected.extend((2..=REPLIES).map(|reply| (reply, format!("c{reply}"))));
+        let mut ends = call_ends(&bench.told());
+        ends.sort_by_key(|(reply, ..)| *reply);
+        for (_, _, end) in &ends {
+            let why = match end {
+                CallEnd::Closed { why, unsent: false } => Some(why),
+                _ => None,
+            };
+            let right = match why {
+                Some(CallClosed::Withdrawn) => withdrawn,
+                Some(CallClosed::Session(_)) => !withdrawn,
+                _ => false,
+            };
+            assert!(right, "withdrawn={withdrawn}: {end:?}");
+        }
+        let ended: Vec<_> = ends
+            .into_iter()
+            .map(|(reply, call, _)| (reply, call))
+            .collect();
+        assert_eq!(ended, expected, "withdrawn={withdrawn}");
+    }
+}
+
+#[test]
+fn a_backend_and_a_client_call_of_one_id_fail_the_session_in_either_order() {
+    let client =
+        || json!({"type":"session.delegation.created","delegation":{"id":"x","target":"client"}});
+    for backend_first in [true, false] {
+        let mut bench = holding_backend();
+        bench.read([backend_owner("A", "a")]);
+        let (first, second) = if backend_first {
+            (backend_call(), client())
+        } else {
+            (client(), backend_call())
+        };
+        // The same call named again is no new one.
+        bench.read([first.clone(), first]);
+        let events = bench.told();
+        let announced = |events: &[LiveEvent<GptLiveEvent>]| {
+            let calls = events.iter();
+            calls
+                .filter(|ev| matches!(ev, LiveEvent::ToolCall { call, .. } if call == "x"))
+                .count()
+        };
+        assert_eq!(announced(&events), 1, "backend_first={backend_first}");
+        assert!(call_ends(&events).is_empty(), "{events:?}");
+        let frame = crate::link::Recv::Frame(LiveLane::Control, second.to_string());
+        bench.link.script().inbound.push_back(frame);
+        let turn = bench.turn();
+        assert!(
+            matches!(
+                turn,
+                std::task::Poll::Ready(Err(ProviderError::Response(_)))
+            ),
+            "backend_first={backend_first}: {turn:?}"
+        );
+        let events = bench.told();
+        assert_eq!(
+            announced(&events),
+            0,
+            "backend_first={backend_first}: {events:?}"
+        );
+        let closed = CallEnd::Closed {
+            why: CallClosed::MachineFailed,
+            unsent: false,
+        };
+        assert_eq!(
+            call_ends(&events),
+            [(1, "x".to_owned(), closed)],
+            "backend_first={backend_first}: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn a_settled_id_still_kept_admits_no_call_of_the_other_kind_and_takes_no_late_result() {
+    let mut bench = holding_backend();
+    bench.read([
+        json!({"type":"session.delegation.created","delegation":{"id":"x","target":"client"}}),
+    ]);
+    cut_call(&mut bench, false);
+    bench.read([backend_owner("A", "a"), backend_call()]);
+    let events = bench.told();
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev, LiveEvent::ToolCall { .. })),
+        "{events:?}"
+    );
+    assert!(call_ends(&events).is_empty(), "{events:?}");
+    refused_result(&mut bench);
+}
+
 #[test]
 fn an_update_sets_the_voice_and_its_instructions_and_each_report_names_its_command() {
     let mut bench = ready();
