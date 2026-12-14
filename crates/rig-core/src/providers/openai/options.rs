@@ -22,51 +22,60 @@ use self::Compatible::*;
 use self::Endpoint::{ChatCompletions, Responses};
 use super::wire::Chat;
 
-/// Parsed OpenAI model identifier for catalog-absent fallbacks, parsed once
-/// from the last `/`-separated segment.
+/// The catalog and the name resolve independently per field. In particular,
+/// a listed model without a sampling rule still uses its name for sampling.
 #[derive(Clone, Copy)]
-struct OpenAiName<'a> {
+struct OpenAiModel<'a> {
+    spec: Option<&'a ModelSpec>,
     name: &'a str,
     version: Option<(u32, u32)>,
-    reasons_by_name: bool,
-    o_series: bool,
-    pro: bool,
+    reasons_by_name: Option<bool>,
 }
 
-impl<'a> OpenAiName<'a> {
-    fn parse(model: &'a str) -> Self {
+impl<'a> OpenAiModel<'a> {
+    fn new(facts: &'a ModelFacts, model: &'a str) -> Self {
         let name = model.rsplit('/').next().unwrap_or(model);
-        let (version, single_digit_gpt_5_plus) = parse_gpt(name);
-        let o_series = matches!(
-            name.as_bytes(),
-            [b'o', b'0'..=b'9'] | [b'o', b'0'..=b'9', b'-' | b'0'..=b'9', ..]
-        );
-        let pro = name.ends_with("-pro") || name.contains("-pro-");
+        let gpt = name.strip_prefix("gpt-");
+        let version = gpt.and_then(|rest| {
+            let separator = |c: char| !c.is_ascii_digit();
+            let major = rest.split(separator).next()?;
+            let minor = rest
+                .strip_prefix(major)?
+                .strip_prefix('.')
+                .and_then(|s| s.split(separator).next()?.parse().ok())
+                .unwrap_or(0);
+            Some((major.parse().ok()?, minor))
+        });
+        // Only a single-digit GPT major followed by a separator or end of name reasons.
+        let reasons_by_name = match gpt {
+            Some(rest) => version.map(|_| {
+                matches!(
+                    rest.as_bytes(),
+                    [b'5'..=b'9'] | [b'5'..=b'9', b'.' | b'-', ..]
+                )
+            }),
+            None => matches!(
+                name.as_bytes(),
+                [b'o', b'0'..=b'9'] | [b'o', b'0'..=b'9', b'-' | b'0'..=b'9', ..]
+            )
+            .then_some(true),
+        };
         Self {
+            spec: openai_spec(facts, model),
             name,
             version,
-            reasons_by_name: single_digit_gpt_5_plus || o_series,
-            o_series,
-            pro,
+            reasons_by_name,
         }
     }
 
-    /// Whether `self` reasons by its id alone: `Some(true)` for a single-digit
-    /// GPT major of 5 or more and the o-series, `Some(false)` for any other
-    /// numbered GPT, `None` for an id that names neither.
     fn reasons(self) -> Option<bool> {
-        if self.reasons_by_name {
-            Some(true)
-        } else {
-            self.version.map(|_| false)
-        }
+        self.spec
+            .map(|spec| spec.reasoning.supported())
+            .or(self.reasons_by_name)
     }
 
-    /// Whether an unlisted model can turn reasoning off on Chat or Responses:
-    /// non-reasoning and unknown ids always can; o-series, `-pro`, GPT-5.0,
-    /// GPT-6 Astra, GPT-6.1 Sol, and GPT-6.2 cannot.
-    fn can_disable(self) -> bool {
-        if self.reasons() != Some(true) {
+    fn can_disable_by_name(self) -> bool {
+        if self.reasons_by_name != Some(true) {
             return true;
         }
         let gpt6_always_on = [
@@ -77,41 +86,19 @@ impl<'a> OpenAiName<'a> {
         ]
         .iter()
         .any(|prefix| self.name.starts_with(prefix));
-        !(self.o_series || self.pro || self.version == Some((5, 0)) || gpt6_always_on)
+        !(self.name.starts_with('o')
+            || self.name.ends_with("-pro")
+            || self.name.contains("-pro-")
+            || self.version == Some((5, 0))
+            || gpt6_always_on)
     }
 
     fn caches_by_options(self) -> bool {
-        self.version.is_some_and(|version| version >= (5, 6))
+        self.spec.map_or_else(
+            || self.version.is_some_and(|version| version >= (5, 6)),
+            |spec| spec.compat.prompt_cache_options,
+        )
     }
-}
-
-/// Parses `gpt-<major>[.<minor>]` in one pass, returning `(version, single_digit_gpt_5_plus)`.
-fn parse_gpt(name: &str) -> (Option<(u32, u32)>, bool) {
-    let Some(rest) = name.strip_prefix("gpt-") else {
-        return (None, false);
-    };
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(rest.len());
-    let Some(major) = rest.get(..end).and_then(|s| s.parse::<u32>().ok()) else {
-        return (None, false);
-    };
-    let single_digit_sep = end == 1
-        && rest
-            .as_bytes()
-            .get(1)
-            .is_none_or(|b| matches!(b, b'.' | b'-'));
-    let minor = rest
-        .get(end..)
-        .and_then(|rest| rest.strip_prefix('.'))
-        .and_then(|rest| {
-            let mend = rest
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(rest.len());
-            rest.get(..mend)?.parse().ok()
-        })
-        .unwrap_or(0);
-    (Some((major, minor)), single_digit_sep && major >= 5)
 }
 
 /// The catalog entry of OpenAI's `model`, read past a `vendor/` prefix and
@@ -123,52 +110,33 @@ pub(crate) fn openai_spec<'f>(facts: &'f ModelFacts, model: &str) -> Option<&'f 
 }
 
 /// Whether OpenAI's `model` reasons, as its catalog entry says, else by its
-/// id ([`OpenAiName::reasons`]).
+/// id.
 pub(crate) fn reasons(facts: &ModelFacts, model: &str) -> Option<bool> {
-    openai_reasons(openai_spec(facts, model), OpenAiName::parse(model))
-}
-
-fn openai_reasons(spec: Option<&ModelSpec>, parsed: OpenAiName<'_>) -> Option<bool> {
-    match spec {
-        Some(spec) => Some(spec.reasoning.supported()),
-        None => parsed.reasons(),
-    }
+    OpenAiModel::new(facts, model).reasons()
 }
 
 /// `top_p` on OpenAI's Chat Completions and Responses: the catalog's
 /// sampling rule, or a model id's generation rule when the catalog has no
 /// rule for it.
-fn openai_top_p(
-    spec: Option<&ModelSpec>,
-    parsed: OpenAiName<'_>,
-    top_p: f64,
-    reasoning: Option<&Reasoning>,
-) -> Mapping {
-    let reasoning_off = matches!(reasoning, Some(Reasoning::Off));
-    if let Some(spec) = spec
-        && let Some(sampling) = spec.sampling
-    {
-        return match sampling {
-            Sampling::Any => send("top_p", top_p),
-            Sampling::Never => Mapping::unsupported("this model takes no sampling parameters"),
-            Sampling::ReasoningOff if reasoning_off || !spec.reasons_by_default() => {
-                send("top_p", top_p)
-            }
-            Sampling::ReasoningOff => {
-                Mapping::unsupported("a reasoning model takes `top_p` only at effort `none`")
-            }
-        };
-    }
-    match parsed.reasons() {
-        Some(false) | None => send("top_p", top_p),
-        Some(true) if !parsed.can_disable() => {
-            Mapping::unsupported("this model takes no sampling parameters")
+fn openai_top_p(model: OpenAiModel<'_>, top_p: f64, reasoning: Option<&Reasoning>) -> Mapping {
+    let sampling = match model.spec.and_then(|spec| spec.sampling) {
+        Some(Sampling::ReasoningOff) if !model.spec.is_some_and(ModelSpec::reasons_by_default) => {
+            Sampling::Any
         }
-        Some(true) if parsed.version == Some((5, 5)) => {
-            Mapping::unsupported("GPT-5.5 rejects `top_p`")
+        Some(rule) => rule,
+        None if model.reasons_by_name != Some(true) => Sampling::Any,
+        None if !model.can_disable_by_name() => Sampling::Never,
+        None if model.version == Some((5, 5)) => {
+            return Mapping::unsupported("GPT-5.5 rejects `top_p`");
         }
-        Some(true) if reasoning_off => send("top_p", top_p),
-        Some(true) => Mapping::unsupported("a reasoning model takes `top_p` only at effort `none`"),
+        None => Sampling::ReasoningOff,
+    };
+    match sampling {
+        Sampling::Never => Mapping::unsupported("this model takes no sampling parameters"),
+        Sampling::ReasoningOff if !matches!(reasoning, Some(Reasoning::Off)) => {
+            Mapping::unsupported("a reasoning model takes `top_p` only at effort `none`")
+        }
+        Sampling::Any | Sampling::ReasoningOff => send("top_p", top_p),
     }
 }
 
@@ -196,24 +164,18 @@ fn openai_verbosity(reasons: Option<bool>, verbosity: &Verbosity, endpoint: Endp
 
 /// Why OpenAI's `model` cannot turn reasoning off, or `None` when it can (or
 /// does not reason): its catalog entry's `can_disable`, else its parsed id.
-fn off_refusal(spec: Option<&ModelSpec>, parsed: OpenAiName<'_>) -> Option<Mapping> {
-    let can_disable = spec
+fn off_refusal(model: OpenAiModel<'_>) -> Option<Mapping> {
+    let can_disable = model
+        .spec
         .and_then(|spec| spec.reasoning.can_disable())
-        .unwrap_or_else(|| parsed.can_disable());
+        .unwrap_or_else(|| model.can_disable_by_name());
     (!can_disable).then(|| Mapping::unsupported("this model cannot turn reasoning off"))
 }
 
 /// Whether `model`'s prompt cache takes `prompt_cache_options` (GPT-5.6 and
 /// later).
 pub(crate) fn caches_by_options(facts: &ModelFacts, model: &str) -> bool {
-    openai_caches_by_options(openai_spec(facts, model), OpenAiName::parse(model))
-}
-
-fn openai_caches_by_options(spec: Option<&ModelSpec>, parsed: OpenAiName<'_>) -> bool {
-    match spec {
-        Some(spec) => spec.compat.prompt_cache_options,
-        None => parsed.caches_by_options(),
-    }
+    OpenAiModel::new(facts, model).caches_by_options()
 }
 
 /// Format a positive whole-second duration as an OpenAI `prompt_cache_options.ttl`
@@ -234,19 +196,14 @@ fn format_openai_ttl(duration: std::time::Duration) -> Result<String, &'static s
 
 /// OpenAI's prompt cache retention for `model`, from its catalog entry or
 /// parsed GPT generation.
-fn openai_cache(
-    spec: Option<&ModelSpec>,
-    parsed: OpenAiName<'_>,
-    cache: &CacheRetention,
-    endpoint: Endpoint,
-) -> Mapping {
-    let options = openai_caches_by_options(spec, parsed);
-    let honours = |retention: CacheRetention| match spec.map(|spec| &spec.caching.retention) {
+fn openai_cache(model: OpenAiModel<'_>, cache: &CacheRetention, endpoint: Endpoint) -> Mapping {
+    let options = model.caches_by_options();
+    let honours = |retention: CacheRetention| match model.spec.map(|spec| &spec.caching.retention) {
         Some(listed) if !listed.is_empty() => listed.contains(&retention),
         Some(_) => retention == CacheRetention::Short,
         None => match retention {
-            CacheRetention::Short => parsed.version != Some((5, 5)),
-            CacheRetention::Long => parsed
+            CacheRetention::Short => model.version != Some((5, 5)),
+            CacheRetention::Long => model
                 .version
                 .is_some_and(|version| version == (4, 1) || version.0 == 5),
             CacheRetention::None | CacheRetention::For(_) => false,
@@ -291,13 +248,12 @@ fn openai_cache(
 
 /// OpenAI's prompt cache mode (`prompt_cache_options.mode`) for GPT-5.6+.
 fn openai_cache_mode(
-    spec: Option<&ModelSpec>,
-    parsed: OpenAiName<'_>,
+    model: OpenAiModel<'_>,
     cache: Option<&CacheRetention>,
     mode: CacheMode,
     endpoint: Endpoint,
 ) -> Mapping {
-    if endpoint != Responses || !openai_caches_by_options(spec, parsed) {
+    if endpoint != Responses || !model.caches_by_options() {
         return Mapping::unsupported("prompt cache mode requires GPT-5.6 or later on Responses");
     }
     if matches!(cache, Some(CacheRetention::None)) && mode == CacheMode::Implicit {
@@ -328,17 +284,17 @@ impl Endpoint {
         }
     }
 
-    fn seed(self, seed: Option<u64>, chat: impl FnOnce(u64) -> Mapping) -> Mapping {
+    fn seed(self, seed: u64) -> Mapping {
         match self {
-            Self::ChatCompletions => Mapping::of(seed, chat),
-            Self::Responses => Mapping::refuse(seed, NO_SEED),
+            ChatCompletions => send("seed", seed),
+            Responses => Mapping::unsupported(NO_SEED),
         }
     }
 
-    fn stop(self, stop: &[String], chat: impl FnOnce(&[String]) -> Mapping) -> Mapping {
+    fn stop(self, chat: impl FnOnce() -> Mapping) -> Mapping {
         match self {
-            Self::ChatCompletions => Mapping::of_stop(stop, chat),
-            Self::Responses => Mapping::of_stop(stop, |_| Mapping::unsupported(NO_STOP)),
+            ChatCompletions => chat(),
+            Responses => Mapping::unsupported(NO_STOP),
         }
     }
 }
@@ -346,17 +302,20 @@ impl Endpoint {
 /// OpenAI's own endpoints plus Azure Chat Completions.
 #[derive(Clone, Copy)]
 enum OpenAiRoute {
-    Chat,
+    Native(Endpoint),
     Azure { dated: bool },
-    Responses,
 }
 
 impl OpenAiRoute {
-    fn endpoint(self) -> Endpoint {
-        match self {
-            Self::Chat | Self::Azure { .. } => Endpoint::ChatCompletions,
-            Self::Responses => Endpoint::Responses,
-        }
+    /// Only fields introduced after the default Azure API version need this check.
+    fn modern<T>(self, value: Option<T>, map: impl FnOnce(T) -> Mapping) -> Mapping {
+        Mapping::of(value, |v| match self {
+            Self::Azure { dated: true } => Mapping::unsupported(format!(
+                "unverified on Azure `api-version` {}; set a later one",
+                super::wire::AZURE_DEFAULT_API_VERSION
+            )),
+            Self::Native(_) | Self::Azure { dated: false } => map(v),
+        })
     }
 }
 
@@ -574,8 +533,14 @@ fn model<'a>(chat: &'a Chat, request: &'a CompletionRequest) -> &'a str {
 
 // Each dialect's Chat Completions option policy (section 2.2 of
 // `TYPED_OPTIONS.md`), which its `Quirks::option_policy` names.
-pub(crate) static OPENAI: OptionPolicy<Chat> =
-    OptionPolicy(|c, r, f| openai(&c.facts, model(c, r), f, OpenAiRoute::Chat));
+pub(crate) static OPENAI: OptionPolicy<Chat> = OptionPolicy(|c, r, f| {
+    openai(
+        &c.facts,
+        model(c, r),
+        f,
+        OpenAiRoute::Native(ChatCompletions),
+    )
+});
 pub(crate) static AZURE: OptionPolicy<Chat> = OptionPolicy(|chat, request, fields| {
     let dated = chat
         .provider
@@ -632,79 +597,52 @@ fn openai(
     fields: OptionFields<'_>,
     route: OpenAiRoute,
 ) -> OptionMap {
-    let endpoint = route.endpoint();
-    // rig's default Azure `api-version` predates these fields.
-    let dated = matches!(route, OpenAiRoute::Azure { dated: true });
-    let refuse_dated = || {
-        Mapping::unsupported(format!(
-            "unverified on Azure `api-version` {}; set a later one",
-            super::wire::AZURE_DEFAULT_API_VERSION
-        ))
+    let endpoint = match route {
+        OpenAiRoute::Native(endpoint) => endpoint,
+        OpenAiRoute::Azure { .. } => ChatCompletions,
     };
-    let spec = openai_spec(facts, model);
-    let parsed = OpenAiName::parse(model);
-    let reasons = openai_reasons(spec, parsed);
+    let model = OpenAiModel::new(facts, model);
+    let reasons = model.reasons();
     OptionMap {
-        reasoning: Mapping::of(fields.reasoning, |reasoning| {
-            if dated {
-                return refuse_dated();
+        reasoning: route.modern(fields.reasoning, |reasoning| match reasoning {
+            Reasoning::Budget { .. } => Mapping::unsupported(match endpoint {
+                Responses => "Responses takes an effort level, not a budget",
+                ChatCompletions => "Chat Completions takes an effort level, not a budget",
+            }),
+            Reasoning::Off | Reasoning::Effort(_) if reasons == Some(false) => {
+                Mapping::does_not_reason(reasoning)
             }
-            match reasoning {
-                Reasoning::Budget { .. } => Mapping::unsupported(match route {
-                    OpenAiRoute::Responses => "Responses takes an effort level, not a budget",
-                    OpenAiRoute::Chat | OpenAiRoute::Azure { .. } => {
-                        "Chat Completions takes an effort level, not a budget"
-                    }
-                }),
-                Reasoning::Off | Reasoning::Effort(_) if reasons == Some(false) => {
-                    Mapping::does_not_reason(reasoning)
-                }
-                Reasoning::Off => {
-                    off_refusal(spec, parsed).unwrap_or_else(|| endpoint.effort("none"))
-                }
-                Reasoning::Effort(Effort::Max) if matches!(route, OpenAiRoute::Azure { .. }) => {
-                    Mapping::unsupported("Azure takes `max` effort only on Responses")
-                }
-                Reasoning::Effort(effort) => {
-                    effort_refusal(spec, effort).unwrap_or_else(|| endpoint.effort(effort.as_str()))
-                }
+            Reasoning::Off => off_refusal(model).unwrap_or_else(|| endpoint.effort("none")),
+            Reasoning::Effort(Effort::Max) if matches!(route, OpenAiRoute::Azure { .. }) => {
+                Mapping::unsupported("Azure takes `max` effort only on Responses")
             }
+            Reasoning::Effort(effort) => effort_refusal(model.spec, effort)
+                .unwrap_or_else(|| endpoint.effort(effort.as_str())),
         }),
-        cache: Mapping::of(fields.cache, |cache| {
-            if dated {
-                return refuse_dated();
-            }
-            openai_cache(spec, parsed, cache, endpoint)
-        }),
-        cache_mode: Mapping::of(fields.cache_mode, |mode| {
-            if dated {
-                return refuse_dated();
-            }
-            openai_cache_mode(spec, parsed, fields.cache, mode, endpoint)
+        cache: route.modern(fields.cache, |cache| openai_cache(model, cache, endpoint)),
+        cache_mode: route.modern(fields.cache_mode, |mode| {
+            openai_cache_mode(model, fields.cache, mode, endpoint)
         }),
         service_tier: match route {
             OpenAiRoute::Azure { .. } => {
                 Mapping::refuse(fields.service_tier, "unverified for azure.openai")
             }
-            OpenAiRoute::Chat | OpenAiRoute::Responses => {
-                Mapping::of(fields.service_tier, openai_tier)
-            }
+            OpenAiRoute::Native(_) => Mapping::of(fields.service_tier, openai_tier),
         },
-        verbosity: Mapping::of(fields.verbosity, |verbosity| {
-            if dated {
-                return refuse_dated();
-            }
+        verbosity: route.modern(fields.verbosity, |verbosity| {
             openai_verbosity(reasons, verbosity, endpoint)
         }),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, send_parallel),
         top_p: Mapping::of(fields.top_p, |top_p| {
-            openai_top_p(spec, parsed, top_p, fields.reasoning)
+            openai_top_p(model, top_p, fields.reasoning)
         }),
-        seed: endpoint.seed(fields.seed, |seed| send("seed", seed)),
-        stop: endpoint.stop(fields.stop, |stop| openai_stop(reasons, stop)),
+        seed: Mapping::of(fields.seed, |seed| endpoint.seed(seed)),
+        stop: Mapping::of_stop(fields.stop, |stop| {
+            endpoint.stop(|| openai_stop(reasons, stop))
+        }),
         cache_key: match route {
             OpenAiRoute::Azure { .. } => Mapping::unrouted(fields.cache_key),
-            OpenAiRoute::Chat | OpenAiRoute::Responses => prompt_cache_key(fields.cache_key),
+            OpenAiRoute::Native(_) => prompt_cache_key(fields.cache_key),
         },
     }
 }
@@ -809,8 +747,7 @@ fn xai_reasoning(
 /// xAI's `service_tier` on either route.
 fn xai_tier(tier: &ServiceTier) -> Mapping {
     match tier {
-        ServiceTier::Default => send("service_tier", "default"),
-        ServiceTier::Priority => send("service_tier", "priority"),
+        ServiceTier::Default | ServiceTier::Priority => openai_tier(tier),
         ServiceTier::Auto | ServiceTier::Flex => {
             Mapping::unsupported("xAI takes the default and priority tiers only")
         }
@@ -857,7 +794,7 @@ pub(crate) fn responses_options(
         ResponsesContract::Codex => Codex,
         ResponsesContract::Xai => Xai(Responses, xai_spec(facts, model)),
         ResponsesContract::OpenAi if is(&OPENAI) => {
-            return openai(facts, model, fields, OpenAiRoute::Responses);
+            return openai(facts, model, fields, OpenAiRoute::Native(Responses));
         }
         ResponsesContract::OpenAi if is(&OPENROUTER) => OpenRouter(Responses),
         ResponsesContract::OpenAi if is(&GROQ) => Groq(Responses),
@@ -1024,55 +961,50 @@ impl Compatible<'_> {
                 | Doubleword
                 | Copilot => send("top_p", p),
             }),
-            seed: match self {
-                OpenRouter(endpoint) | Groq(endpoint) => endpoint.seed(seed, |n| send("seed", n)),
-                Mistral => Mapping::of(seed, |n| send("random_seed", n)),
-                Together | Venice | LlamaCpp | Ollama | Cohere => {
-                    Mapping::of(seed, |n| send("seed", n))
-                }
-                DeepSeek => Mapping::refuse(seed, NO_DEEPSEEK),
-                Xai(ChatCompletions, _) => Mapping::refuse(seed, "unverified for xai"),
-                Xai(Responses, _) => Mapping::refuse(seed, NO_XAI),
+            seed: Mapping::of(seed, |seed| match self {
+                OpenRouter(endpoint) | Groq(endpoint) => endpoint.seed(seed),
+                Together | Venice | LlamaCpp | Ollama | Cohere => send("seed", seed),
+                Mistral => send("random_seed", seed),
+                DeepSeek => Mapping::unsupported(NO_DEEPSEEK),
+                Xai(ChatCompletions, _) => Mapping::unsupported("unverified for xai"),
+                Xai(Responses, _) => Mapping::unsupported(NO_XAI),
                 Moonshot(ChatCompletions) => {
-                    Mapping::refuse(seed, ChatCompletions.moonshot_refusal())
+                    Mapping::unsupported(ChatCompletions.moonshot_refusal())
                 }
-                Zai => Mapping::refuse(seed, NO_ZAI),
-                Perplexity => Mapping::refuse(seed, "unverified for perplexity"),
-                MiniMax(ChatCompletions, _) => Mapping::refuse(seed, "unverified for minimax"),
-                MiMo => Mapping::refuse(seed, "MiMo has no `seed` parameter"),
-                Doubleword => Mapping::refuse(seed, NO_DOUBLEWORD),
-                Codex => Mapping::refuse(seed, NO_CODEX),
+                Zai => Mapping::unsupported(NO_ZAI),
+                Perplexity => Mapping::unsupported("unverified for perplexity"),
+                MiniMax(ChatCompletions, _) => Mapping::unsupported("unverified for minimax"),
+                MiMo => Mapping::unsupported("MiMo has no `seed` parameter"),
+                Doubleword => Mapping::unsupported(NO_DOUBLEWORD),
+                Codex => Mapping::unsupported(NO_CODEX),
                 Moonshot(Responses) | MiniMax(Responses, _) | Copilot => {
-                    Mapping::refuse(seed, NO_SEED)
+                    Mapping::unsupported(NO_SEED)
                 }
-            },
-            stop: match self {
-                OpenRouter(endpoint) | Groq(endpoint) => endpoint.stop(stop, |s| stop_list(s, 4)),
-                DeepSeek => Mapping::of_stop(stop, |s| stop_list(s, 16)),
-                Mistral | Together | LlamaCpp | Ollama | Cohere | Perplexity => {
-                    Mapping::of_stop(stop, |s| send("stop", s))
+            }),
+            stop: Mapping::of_stop(stop, |stop| match self {
+                OpenRouter(endpoint) | Groq(endpoint) => endpoint.stop(|| stop_list(stop, 4)),
+                Venice | Zai | MiMo => stop_list(stop, 4),
+                DeepSeek => stop_list(stop, 16),
+                Xai(ChatCompletions, spec) if grok_reasons(spec, model) => {
+                    Mapping::unsupported("a reasoning Grok model takes no stop sequences")
                 }
-                Venice | Zai | MiMo => Mapping::of_stop(stop, |s| stop_list(s, 4)),
-                Xai(ChatCompletions, spec) => Mapping::of_stop(stop, |s| {
-                    if grok_reasons(spec, model) {
-                        Mapping::unsupported("a reasoning Grok model takes no stop sequences")
-                    } else {
-                        send("stop", s)
-                    }
-                }),
-                Xai(Responses, _) => Mapping::of_stop(stop, |_| Mapping::unsupported(NO_XAI)),
-                Moonshot(endpoint) => endpoint.stop(stop, |s| {
-                    if s.iter().any(|sequence| sequence.len() > 32) {
-                        Mapping::unsupported("Moonshot takes stop sequences of at most 32 bytes")
-                    } else {
-                        stop_list(s, 5)
-                    }
-                }),
-                MiniMax(endpoint, _) => endpoint.stop(stop, |s| send("stop", s)),
-                Doubleword => Mapping::of_stop(stop, |_| Mapping::unsupported(NO_DOUBLEWORD)),
-                Codex => Mapping::of_stop(stop, |_| Mapping::unsupported(NO_CODEX)),
-                Copilot => Mapping::of_stop(stop, |_| Mapping::unsupported(NO_STOP)),
-            },
+                Mistral
+                | Together
+                | LlamaCpp
+                | Ollama
+                | Cohere
+                | Perplexity
+                | Xai(ChatCompletions, _) => send("stop", stop),
+                MiniMax(endpoint, _) => endpoint.stop(|| send("stop", stop)),
+                Moonshot(ChatCompletions) if stop.iter().any(|sequence| sequence.len() > 32) => {
+                    Mapping::unsupported("Moonshot takes stop sequences of at most 32 bytes")
+                }
+                Moonshot(endpoint) => endpoint.stop(|| stop_list(stop, 5)),
+                Xai(Responses, _) => Mapping::unsupported(NO_XAI),
+                Doubleword => Mapping::unsupported(NO_DOUBLEWORD),
+                Codex => Mapping::unsupported(NO_CODEX),
+                Copilot => Mapping::unsupported(NO_STOP),
+            }),
             cache_key: match self {
                 Mistral | Xai(..) | Venice | Moonshot(_) | MiniMax(Responses, _) | Codex => {
                     prompt_cache_key(cache_key)
@@ -1169,9 +1101,8 @@ impl Compatible<'_> {
                 }
             },
             Groq(_) => match tier {
-                ServiceTier::Auto => send("service_tier", "auto"),
+                ServiceTier::Auto | ServiceTier::Flex => openai_tier(tier),
                 ServiceTier::Default => send("service_tier", "on_demand"),
-                ServiceTier::Flex => send("service_tier", "flex"),
                 ServiceTier::Priority => send("service_tier", "performance"),
             },
             Xai(..) => xai_tier(tier),

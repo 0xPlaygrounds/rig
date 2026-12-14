@@ -153,8 +153,6 @@ pub struct Model<L> {
     held: Vec<Held<L>>,
     blocked: Vec<L>,
     caps: Caps,
-    /// The lane ends not handed over yet. `ends` is a log, and no count.
-    waiting: usize,
     /// What each call but `clear` returned, in call order.
     pub calls: Vec<Went>,
     /// The frames (`None`) and lane events the machine was stepped with.
@@ -196,7 +194,6 @@ impl<L: Lane> Model<L> {
             held: vec![Held::new(L::MAIN)],
             blocked: Vec::new(),
             caps,
-            waiting: 0,
             calls: Vec::new(),
             seen: Vec::new(),
             ends: Vec::new(),
@@ -219,12 +216,8 @@ impl<L: Lane> Model<L> {
     /// Apply `op`, then hand over what the edge can take.
     pub fn apply(&mut self, op: Op<L>) {
         match op {
-            Op::Send(lane) => {
-                let went = self.send(lane, false);
-                self.calls.push(went);
-            }
-            Op::SendUntil(lane) => {
-                let went = self.send(lane, true);
+            Op::Send(lane) | Op::SendUntil(lane) => {
+                let went = self.send(lane, matches!(op, Op::SendUntil(_)));
                 self.calls.push(went);
             }
             Op::Clear(lane) => {
@@ -244,21 +237,14 @@ impl<L: Lane> Model<L> {
             Op::Unblock(lane) => self.blocked.retain(|blocked| *blocked != lane),
         }
         // The first unblocked lane with a reliable frame at its head; if none, with an expirable one.
-        loop {
-            let blocked = &self.blocked;
-            let ready = |expirable: bool| {
-                let free = self
-                    .held
-                    .iter()
-                    .filter(|held| !blocked.contains(&held.lane));
-                let mut heads = free.filter(|held| held.queue.front() == Some(&expirable));
-                heads.next().map(|held| held.lane)
-            };
-            let Some(lane) = ready(false).or_else(|| ready(true)) else {
-                break;
-            };
-            self.find(lane).and_then(|held| held.queue.pop_front());
-            self.taken.push(lane);
+        while let Some(held) = self
+            .held
+            .iter_mut()
+            .filter(|held| !held.queue.is_empty() && !self.blocked.contains(&held.lane))
+            .min_by_key(|held| held.queue.front().copied())
+        {
+            held.queue.pop_front();
+            self.taken.push(held.lane);
         }
         for held in &mut self.held {
             if held.send == Sending::Finishing && held.queue.is_empty() {
@@ -269,12 +255,6 @@ impl<L: Lane> Model<L> {
         let live =
             |held: &Held<L>| held.hears || !matches!(held.send, Sending::None | Sending::Over(_));
         self.held.retain(|held| held.lane == L::MAIN || live(held));
-        self.waiting = 0;
-    }
-
-    /// Whether the table is under the lane limit: an end not handed over yet counts.
-    fn room(&self) -> bool {
-        self.held.len() + self.waiting < self.caps.lanes
     }
 
     fn find(&mut self, lane: L) -> Option<&mut Held<L>> {
@@ -285,54 +265,34 @@ impl<L: Lane> Model<L> {
         if lane.dir() == Dir::Down {
             return Went::WrongWay;
         }
+        let caps = self.caps;
+        let capacity = |frames: usize, bytes: usize| {
+            frames.min(bytes.checked_div(caps.size).unwrap_or(usize::MAX))
+        };
+        let full =
+            !expirable && self.queued(false) >= capacity(caps.reliable_frames, caps.reliable_bytes);
         match self.find(lane).map(|held| held.send) {
-            None | Some(Sending::Open) => {}
             Some(Sending::Finishing) => return Went::Ended(EndedBy::Finished),
             Some(Sending::Stopped) => return Went::Ended(EndedBy::PeerStopped),
             Some(Sending::Over(by)) => return Went::Ended(by),
             Some(Sending::None) => return Went::WrongWay,
+            Some(Sending::Open) | None if full => return Went::Full,
+            None if self.held.len() >= caps.lanes => return Went::Full,
+            None => self.held.push(Held::new(lane)),
+            Some(Sending::Open) => {}
         }
-        let (caps, reliable) = (self.caps, self.queued(false));
-        if self.find(lane).is_none() && !self.room() {
-            return Went::Full;
-        }
-        // One more frame is over the byte limit when `frames` of them already fill it.
-        let over = |frames: usize, most: usize, bytes: usize| {
-            frames >= most || (caps.size > 0 && frames >= bytes / caps.size)
-        };
-        if !expirable && over(reliable, caps.reliable_frames, caps.reliable_bytes) {
-            return Went::Full;
-        }
-        // Only a call that succeeds makes the entry.
-        if self.find(lane).is_none() {
-            self.held.push(Held::new(lane));
-        }
-        let Some(held) = self.find(lane) else {
+        let Some(held) = self.held.iter_mut().find(|held| held.lane == lane) else {
             return Went::Failed;
         };
-        if !expirable {
-            held.queue.push_back(false);
-            return Went::Ok;
+        // With a fixed size, one eviction always makes room unless the limit is zero.
+        if expirable && held.count(true) >= capacity(caps.expirable_frames, caps.expirable_bytes) {
+            self.evicted = self.evicted.saturating_add(1);
+            let Some(oldest) = held.queue.iter().position(|kind| *kind) else {
+                return Went::Ok;
+            };
+            held.queue.remove(oldest);
         }
-        let mut evicted = 0;
-        if caps.expirable_frames == 0 || caps.size > caps.expirable_bytes {
-            evicted += 1;
-        } else {
-            // Room is made from the lane's oldest expirable frames.
-            while held.count(true) > 0
-                && over(
-                    held.count(true),
-                    caps.expirable_frames,
-                    caps.expirable_bytes,
-                )
-            {
-                let oldest = held.queue.iter().position(|expirable| *expirable);
-                oldest.and_then(|at| held.queue.remove(at));
-                evicted += 1;
-            }
-            held.queue.push_back(true);
-        }
-        self.evicted = self.evicted.saturating_add(evicted);
+        held.queue.push_back(expirable);
         Went::Ok
     }
 
@@ -355,7 +315,6 @@ impl<L: Lane> Model<L> {
         match (how, held.send) {
             (End::Stop(_), _) if held.hears => {
                 held.hears = false;
-                self.waiting += 1;
                 self.ends.push((lane, how));
             }
             (End::Finish, Sending::Open) => held.send = Sending::Finishing,
@@ -363,7 +322,6 @@ impl<L: Lane> Model<L> {
             (End::Reset(_), Sending::Open | Sending::Finishing) => {
                 self.cleared = self.cleared.saturating_add(held.shed());
                 held.send = Sending::Over(EndedBy::Reset);
-                self.waiting += 1;
                 self.ends.push((lane, how));
             }
             (End::Finish | End::Reset(_), Sending::Stopped) => {
@@ -375,7 +333,7 @@ impl<L: Lane> Model<L> {
     }
 
     fn heard(&mut self, lane: L, event: Option<LaneEvent>) {
-        let room = self.room();
+        let room = self.held.len() < self.caps.lanes;
         let stepped = match (self.held.iter_mut().find(|held| held.lane == lane), event) {
             (None, Some(LaneEvent::Opened)) if room && lane.dir() != Dir::Up => {
                 self.held.push(Held::new(lane));
@@ -469,13 +427,8 @@ where
 /// its direction and whoever opened it, legal or not. `pressure` adds what builds and sheds a queue: lanes the edge
 /// stops taking frames from, sends that may be dropped, and `clear`.
 pub fn sequence<L: Lane>(seed: u64, lanes: &[L], len: usize, pressure: bool) -> Vec<Op<L>> {
-    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    let mut next = |below: usize| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state >> 16) as usize % below.max(1)
-    };
+    let mut draw = super::random(seed);
+    let mut next = |below: usize| (draw() >> 16) as usize % below.max(1);
     let mut ops = Vec::new();
     while ops.len() < len {
         let Some(lane) = lanes.get(next(lanes.len())).copied() else {

@@ -68,9 +68,9 @@ use super::session_log::{SessionLog, save_conversation};
 #[cfg(doc)]
 use super::stage::Stage;
 use super::stage::{
-    Admitted, CallCancel, Decision, Effect, ForAgent, HoldOf, Holds, IfStopped, Outcome, Published,
-    Settled, Started, SupersededBy, Supersedes, Waiting, apply_decision, cancel, release,
-    stop_running,
+    Admitted, CallCancel, Decision, Effect, ForAgent, HoldOf, Holds, IfStopped, Outcome,
+    PendingDecision, Published, ReadyToSettle, Settled, Started, SupersededBy, Supersedes, Waiting,
+    apply_decision, cancel, release, stop_running,
 };
 use super::tasks::{Draining, Leaving, Running, Wake, arrived};
 use super::tools::{
@@ -152,7 +152,7 @@ impl Backoff {
 /// summary, brings its own with [`ModelRequest::new`].
 #[derive(Component, Reflect, Clone)]
 #[reflect(opaque, Component, Clone)]
-#[require(Effect)]
+#[require(Effect, Written)]
 pub struct ModelRequest {
     /// The request, shared with the effect from Start on; edit it with
     /// [`Self::request_mut`].
@@ -283,6 +283,7 @@ pub struct RetryVerdict(pub Verdict);
 /// at most [`FEED_ITEMS`]: a frame that falls behind slows the reply's read
 /// rather than growing memory.
 #[derive(Component)]
+#[require(Written)]
 pub(crate) struct Feed(Receiver<Fed>);
 
 /// The most items of a model call's stream that wait for a frame.
@@ -420,11 +421,7 @@ fn turn_end(outcome: &TurnOutcome, conversation: &Conversation) -> TurnEnd {
 pub(crate) fn fail(commands: &mut Commands, turn: Entity, failure: TurnFailure) {
     commands
         .entity(turn)
-        .queue_silenced(move |mut turn: EntityWorldMut| {
-            if !turn.contains::<TurnOutcome>() {
-                turn.insert(TurnOutcome::Failed(failure));
-            }
-        });
+        .try_insert_if_new(TurnOutcome::Failed(failure));
 }
 
 /// The error a turn that failed for `why` shows: the reason as a sentence.
@@ -496,40 +493,34 @@ fn take_unanswered(conversation: &mut Conversation) -> Option<Vec<String>> {
         let is_owed = |item: &UserContent| matches!(item, UserContent::ToolResult(result) if owed.contains(&&result.call));
         // A text is notes only beside a result that stays; any other is asked.
         let holds_owed = content.iter().any(is_owed);
-        let (results, asked): (Vec<&UserContent>, Vec<&UserContent>) =
-            content.iter().partition(|item| match item {
-                UserContent::ToolResult(_) => true,
-                UserContent::Text(text) => holds_owed && is_output_notes(&text.text),
-                _ => false,
-            });
-        let results: Vec<UserContent> = results
-            .into_iter()
-            .filter(|item| is_owed(item) || matches!(item, UserContent::Text(_)))
-            .cloned()
-            .collect();
+        let mut results = Vec::new();
+        let mut text = Vec::new();
+        for item in content {
+            match item {
+                UserContent::ToolResult(_) if is_owed(item) => results.push(item.clone()),
+                UserContent::ToolResult(_) => {}
+                UserContent::Text(t) if holds_owed && is_output_notes(&t.text) => {
+                    results.push(item.clone());
+                }
+                _ => {
+                    taken = true;
+                    if let UserContent::Text(t) = item
+                        && !is_attachment_text(&t.text)
+                    {
+                        text.push(t.text.as_str());
+                    }
+                }
+            }
+        }
         changed |= results.len() < content.len();
-        if let Some(mut entry) = conversation
-            .entry(entry.index)
-            .filter(|_| !results.is_empty())
+        if !results.is_empty()
+            && let Some(mut entry) = conversation.entry(entry.index)
         {
             entry.message = Arc::new(Message::User { content: results });
             kept.push(entry);
         }
-        if asked.is_empty() {
-            continue;
-        }
-        taken = true;
-        if entry.is_users_own() {
-            let text: Vec<&str> = asked
-                .iter()
-                .filter_map(|item| match item {
-                    UserContent::Text(text) if !is_attachment_text(&text.text) => {
-                        Some(text.text.as_str())
-                    }
-                    _ => None,
-                })
-                .collect();
-            texts.extend((!text.is_empty()).then(|| text.join("\n\n")));
+        if !text.is_empty() && entry.is_users_own() {
+            texts.push(text.join("\n\n"));
         }
     }
     if changed {
@@ -678,7 +669,8 @@ pub(crate) struct Stopper<'w, 's> {
         ),
     >,
     turns: Query<'w, 's, (&'static mut Turn, Option<&'static Calls>)>,
-    replies: Query<'w, 's, ReplyCall>,
+    replies: Query<'w, 's, ReplyCall, With<Decision>>,
+    decisions: Query<'w, 's, &'static Decision>,
     partials:
         Query<'w, 's, &'static Partial, (With<TurnCall>, Without<Settled>, Without<SupersededBy>)>,
     commands: Commands<'w, 's>,
@@ -772,7 +764,10 @@ impl Stopper<'_, '_> {
             for ReplySlot { at, asked, call } in reply_slots(reply, calls, &self.replies) {
                 // Neither a gate decision nor a restored result was cut short.
                 if call.outcome.is_none()
-                    && !call.decision.is_decided()
+                    && !self
+                        .decisions
+                        .get(call.entity)
+                        .is_ok_and(Decision::is_decided)
                     && !matches!(call.interrupted, Some(Interrupted::Settled(_)))
                 {
                     cut.push(at.at());
@@ -1082,7 +1077,7 @@ fn stop_for_exit(
 /// far, in call order; the restart answers the rest.
 fn log_answered_results(
     turns: Query<(&TurnOf, &Turn, &Calls)>,
-    replies: Query<ReplyCall>,
+    replies: Query<ReplyCall, With<Decision>>,
     mut agents: Query<&mut Conversation>,
     filter: Option<Res<ResultFilter>>,
 ) {
@@ -1446,12 +1441,29 @@ pub(crate) struct Written {
     parts: u32,
 }
 
-impl Written {
-    /// Counts `event` as written.
-    fn note(&mut self, event: &StreamEvent) {
-        self.text |= matches!(event, StreamEvent::Text { .. });
+/// Both streamed and synthesized events advance the same cursor and partial.
+#[derive(QueryData)]
+#[query_data(mutable)]
+pub(crate) struct DeltaTarget {
+    effect: Entity,
+    agent: Option<&'static ForAgent>,
+    written: &'static mut Written,
+    partial: Option<&'static mut Partial>,
+}
+
+impl DeltaTargetItem<'_, '_> {
+    fn emit(&mut self, event: StreamEvent, deltas: &mut MessageWriter<StreamDelta>) {
+        self.written.text |= matches!(event, StreamEvent::Text { .. });
         let next = u32::try_from(event.part().index()).map_or(u32::MAX, |at| at.saturating_add(1));
-        self.parts = self.parts.max(next);
+        self.written.parts = self.written.parts.max(next);
+        if let Some(partial) = &mut self.partial {
+            partial.follow(&event);
+        }
+        deltas.write(StreamDelta {
+            effect: self.effect,
+            agent: self.agent.map(|agent| agent.0),
+            event,
+        });
     }
 }
 
@@ -1462,20 +1474,17 @@ impl Written {
 /// the deltas carried ([`Written`]).
 pub(crate) fn stream_partials(
     mut calls: Query<(
-        Entity,
+        DeltaTarget,
         &Feed,
-        Option<&Written>,
-        Option<&mut Partial>,
         Option<&mut StreamTiming>,
-        Option<&ForAgent>,
         Option<&CallOf>,
         Has<TurnCall>,
     )>,
     mut deltas: MessageWriter<StreamDelta>,
     mut commands: Commands,
 ) {
-    for (effect, feed, was, mut partial, mut streamed, agent, of, turn_call) in &mut calls {
-        let mut written = was.copied().unwrap_or_default();
+    for (mut target, feed, mut streamed, of, turn_call) in &mut calls {
+        let effect = target.effect;
         // The stamp of a call whose first item came now.
         let mut first: Option<StreamTiming> = None;
         for fed in arrived(&feed.0) {
@@ -1486,33 +1495,25 @@ pub(crate) fn stream_partials(
                     continue;
                 }
             };
-            match streamed.as_deref_mut().or(first.as_mut()) {
-                Some(stamp) => {
-                    stamp.last = at;
-                    stamp.items += 1;
-                }
-                None => {
-                    first = Some(StreamTiming {
-                        first: at,
-                        last: at,
-                        items: 1,
-                    });
-                }
-            }
+            let stamp = streamed.as_deref_mut().unwrap_or_else(|| {
+                first.get_or_insert(StreamTiming {
+                    first: at,
+                    last: at,
+                    items: 0,
+                })
+            });
+            stamp.last = at;
+            stamp.items += 1;
             let Some(event) = event else {
                 continue;
             };
             if let Some(&CallOf(turn)) = of.filter(|_| turn_call) {
                 commands.entity(turn).try_insert_if_new(FirstStreamed(at));
             }
-            let into = (&mut written, partial.as_deref_mut(), &mut deltas);
-            emit_delta((effect, agent), event, into);
+            target.emit(event, &mut deltas);
         }
         if let Some(first) = first {
             commands.entity(effect).try_insert(first);
-        }
-        if was.copied().unwrap_or_default() != written {
-            commands.entity(effect).try_insert(written);
         }
     }
 }
@@ -1532,66 +1533,27 @@ pub(crate) fn stream_partials(
 /// items never follow.
 pub(crate) fn write_unstreamed(
     mut calls: Query<
-        (
-            Entity,
-            &Outcome,
-            Option<&Written>,
-            Option<&mut Partial>,
-            Option<&ForAgent>,
-        ),
-        (
-            With<ModelRequest>,
-            Without<Settled>,
-            Without<SupersededBy>,
-            Without<Holds>,
-        ),
+        (DeltaTarget, &Outcome),
+        (With<ModelRequest>, ReadyToSettle, Without<SupersededBy>),
     >,
     mut deltas: MessageWriter<StreamDelta>,
     mut commands: Commands,
 ) {
-    for (effect, outcome, was, mut partial, agent) in &mut calls {
-        let mut written = was.copied().unwrap_or_default();
-        let Some(reply) = outcome.completion().filter(|_| !written.text) else {
+    for (mut target, outcome) in &mut calls {
+        let Some(reply) = outcome.completion().filter(|_| !target.written.text) else {
             continue;
         };
-        let after = written.parts;
+        let after = target.written.parts;
         let parts = reply.choice.iter().filter(|content| {
             after == 0 || matches!(content, AssistantContent::Text(text) if !text.text.is_empty())
         });
         let parts = (after..).zip(parts);
         for event in parts.flat_map(|(at, content)| StreamEvent::whole(Part::new(at), content)) {
-            let into = (&mut written, partial.as_deref_mut(), &mut deltas);
-            emit_delta((effect, agent), event, into);
+            target.emit(event, &mut deltas);
         }
-        written.text = true;
-        commands
-            .entity(effect)
-            .try_insert(written)
-            .try_remove::<Feed>();
+        target.written.text = true;
+        commands.entity(target.effect).try_remove::<Feed>();
     }
-}
-
-/// Writes `event`, of the model call `effect` for `agent`, as a
-/// [`StreamDelta`], counted as `written` and followed by its `partial`.
-fn emit_delta(
-    (effect, agent): (Entity, Option<&ForAgent>),
-    event: StreamEvent,
-    (written, partial, deltas): (
-        &mut Written,
-        Option<&mut Partial>,
-        &mut MessageWriter<StreamDelta>,
-    ),
-) {
-    written.note(&event);
-    if let Some(partial) = partial {
-        partial.follow(&event);
-    }
-    let agent = agent.map(|agent| agent.0);
-    deltas.write(StreamDelta {
-        effect,
-        agent,
-        event,
-    });
 }
 
 /// Puts the [`RetryPolicy`]'s [`RetryVerdict`] on each model call whose
@@ -1670,22 +1632,17 @@ pub(crate) fn back_off(
         let (Err(report), Verdict::Retry(delay)) = (outcome, verdict) else {
             continue;
         };
-        let Ok((&TurnOf(agent), mut recovery, ending)) = turns.get_mut(turn) else {
+        let Ok((&TurnOf(agent), recovery, ending)) = turns.get_mut(turn) else {
             continue;
         };
         if ending.is_some_and(TurnOutcome::is_stopping) {
             continue;
         }
-        let own = own_count((own, turn_call)).map(|own| Recovery {
-            retries: own.retries + 1,
-        });
-        let attempt = own.map_or_else(
-            || {
-                recovery.retries += 1;
-                recovery.retries
-            },
-            |own| own.retries,
-        );
+        // Only a turn retry marks the turn's Recovery changed.
+        let mut own = own_count((own, turn_call)).copied();
+        let count = own.as_mut().unwrap_or_else(|| recovery.into_inner());
+        count.retries += 1;
+        let attempt = count.retries;
         let backoff = Backoff::after(attempt, *delay);
         notices.write(Notice::info(
             agent,
@@ -1706,24 +1663,23 @@ pub(crate) fn back_off(
             .duration(*delay)
             .queue(move |world: &mut World| {
                 // Interrupting the turn despawned the call and its hold.
-                if world.get_entity(hold).is_err() {
+                if world.try_despawn(hold).is_err() {
                     return;
                 }
-                world.despawn(hold);
                 let of = (CallOf(turn), ForAgent(agent), again);
-                let Some(own) = own else {
-                    let mut retry = world.spawn((TurnCall, Rebuilt, of));
-                    retry.add_related::<SupersededBy>(&[call]);
-                    return;
+                let mut retry = if let Some(own) = own {
+                    let Some(request) = world.get::<ModelRequest>(call).cloned() else {
+                        return;
+                    };
+                    let name = world.get::<Name>(call).cloned();
+                    let mut retry = world.spawn((request, own, of));
+                    if let Some(name) = name {
+                        retry.insert(name);
+                    }
+                    retry
+                } else {
+                    world.spawn((TurnCall, Rebuilt, of))
                 };
-                let Some(request) = world.get::<ModelRequest>(call).cloned() else {
-                    return;
-                };
-                let name = world.get::<Name>(call).cloned();
-                let mut retry = world.spawn((request, own, of));
-                if let Some(name) = name {
-                    retry.insert(name);
-                }
                 retry.add_related::<SupersededBy>(&[call]);
             });
     }
@@ -1973,11 +1929,7 @@ pub(crate) struct ReplyCall {
     kept: Option<&'static KeptFacts>,
     successor: Option<&'static SupersededBy>,
     footprint: Option<&'static Footprint>,
-    decision: &'static Decision,
     interrupted: Option<&'static Interrupted>,
-    admitted: Has<Admitted>,
-    held: Has<Holds>,
-    restored: Has<Restored>,
     settled: Has<Settled>,
     started: Has<Started>,
     waiting: Has<Waiting>,
@@ -2009,16 +1961,15 @@ impl ReplyCallItem<'_, '_> {
 fn reply_slots<'a>(
     reply: EffectId,
     calls: &Calls,
-    replies: &'a Query<ReplyCall>,
+    replies: &'a Query<ReplyCall, With<Decision>>,
 ) -> impl Iterator<Item = ReplySlot<'a>> {
-    let mut seen = Vec::new();
+    let mut seen = HashSet::new();
     calls.iter().filter_map(move |entity| {
         let mut call = replies.get(entity).ok()?;
         let at = *call.in_reply?;
-        if call.effect.parent != Some(reply) || seen.contains(&at) {
+        if call.effect.parent != Some(reply) || !seen.insert(at.at()) {
             return None;
         }
-        seen.push(at);
         let asked = call.request;
         for _ in 0..calls.len() {
             let Some(by) = call.successor else { break };
@@ -2035,16 +1986,12 @@ fn reply_slots<'a>(
 fn active_calls<'a>(
     reply: EffectId,
     calls: &Calls,
-    replies: &'a Query<ReplyCall>,
+    replies: &'a Query<ReplyCall, With<Decision>>,
 ) -> impl Iterator<Item = ReplyCallItem<'a, 'a>> {
-    let mut seen = Vec::new();
-    reply_slots(reply, calls, replies).filter_map(move |slot| {
-        if seen.contains(&slot.call.entity) {
-            return None;
-        }
-        seen.push(slot.call.entity);
-        Some(slot.call)
-    })
+    let mut seen = HashSet::new();
+    reply_slots(reply, calls, replies)
+        .map(|slot| slot.call)
+        .filter(move |call| seen.insert(call.entity))
 }
 
 /// Whether `entity` is an active call of `reply` (following [`SupersededBy`])
@@ -2053,7 +2000,7 @@ pub(crate) fn is_reply_call(
     entity: Entity,
     reply: EffectId,
     calls: &Calls,
-    replies: &Query<ReplyCall>,
+    replies: &Query<ReplyCall, With<Decision>>,
 ) -> bool {
     reply_slots(reply, calls, replies).any(|slot| slot.call.entity == entity)
 }
@@ -2069,7 +2016,7 @@ const STEERED_SKIP: &str = "Skipped because a steering message arrived before th
 /// change anything.
 pub(crate) fn wait_in_order(
     turns: Query<(&Turn, &Calls)>,
-    replies: Query<ReplyCall>,
+    replies: Query<ReplyCall, With<Decision>>,
     mut commands: Commands,
 ) {
     let anything = Touches::default();
@@ -2104,43 +2051,34 @@ pub(crate) fn wait_in_order(
 /// running.
 pub(crate) fn skip_steered(
     turns: Query<(&TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
-    mut calls: ParamSet<(
-        Query<ReplyCall>,
-        Query<&mut Decision, (With<ToolRequest>, Without<Incoming>)>,
-    )>,
+    replies: Query<ReplyCall, With<Decision>>,
+    mut open: Query<
+        &mut Decision,
+        (
+            PendingDecision,
+            With<ToolRequest>,
+            Without<Incoming>,
+            Without<Interrupted>,
+        ),
+    >,
     inboxes: Inboxes,
 ) {
-    let mut to_skip = Vec::new();
-    {
-        let replies = calls.p0();
-        for (&TurnOf(agent), state, of, ending) in &turns {
-            let Some(reply) = state.reply else {
-                continue;
-            };
-            if ending.is_some_and(TurnOutcome::is_stopping) || !inboxes.user_steering(agent) {
-                continue;
-            }
-            for call in active_calls(reply, of, &replies) {
-                let open = call.admitted
-                    && !call.started
-                    && call.outcome.is_none()
-                    && !call.settled
-                    && !call.held
-                    && call.interrupted.is_none()
-                    && !call.decision.is_decided();
-                if open {
-                    to_skip.push(call.entity);
-                }
-            }
+    for (&TurnOf(agent), state, calls, ending) in &turns {
+        let Some(reply) = state.reply else {
+            continue;
+        };
+        if ending.is_some_and(TurnOutcome::is_stopping) || !inboxes.user_steering(agent) {
+            continue;
         }
-    }
-    let mut decisions = calls.p1();
-    for entity in to_skip {
-        if let Ok(mut decision) = decisions.get_mut(entity) {
-            decision.decide(
-                Decider::plugin("rig-ecs"),
-                ToolResult::skipped(STEERED_SKIP),
-            );
+        for call in active_calls(reply, calls, &replies) {
+            if let Ok(mut decision) = open.get_mut(call.entity)
+                && !decision.is_decided()
+            {
+                decision.decide(
+                    Decider::plugin("rig-ecs"),
+                    ToolResult::skipped(STEERED_SKIP),
+                );
+            }
         }
     }
 }
@@ -2152,7 +2090,7 @@ pub(crate) fn skip_steered(
 /// settled says its result, for a restart.
 pub(crate) fn commit_replies(
     mut turns: Query<(Entity, &TurnOf, &mut Turn, &Calls, Option<&TurnOutcome>)>,
-    replies: Query<ReplyCall>,
+    replies: Query<ReplyCall, With<Decision>>,
     mut agents: Query<&mut Conversation>,
     mut commands: Commands,
 ) {
@@ -2291,19 +2229,15 @@ pub(crate) fn keeps_settled(world: &World, entity: Entity) -> bool {
     if world.get::<ToolRequest>(entity).is_none() {
         return false;
     }
-    if is_reply_root(world, entity) {
-        return true;
+    if world.get::<Supersedes>(entity).is_none() {
+        return is_reply_root(world, entity);
     }
-    let Some(supersedes) = world.get::<Supersedes>(entity) else {
-        return false;
-    };
-    let mut stack: Vec<Entity> = supersedes.iter().collect();
-    let mut seen: Vec<Entity> = vec![entity];
+    let mut stack = vec![entity];
+    let mut seen = HashSet::new();
     while let Some(prev) = stack.pop() {
-        if seen.contains(&prev) {
+        if !seen.insert(prev) {
             continue;
         }
-        seen.push(prev);
         if is_reply_root(world, prev) {
             return true;
         }

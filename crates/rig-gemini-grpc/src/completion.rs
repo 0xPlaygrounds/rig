@@ -196,7 +196,7 @@ pub(crate) fn unary(
 ) -> Result<Opened<GenerateContentChunk>, ProviderError> {
     let chunk = rest_chunk(response)?;
     let document = Value::Object(chunk.0.clone());
-    Ok(Opened::new(futures::stream::iter([Ok(chunk)])).with_document(document))
+    Ok(Opened::once(Ok(chunk)).with_document(document))
 }
 
 /// Preserves tonic status display text with the RPC code, which decides

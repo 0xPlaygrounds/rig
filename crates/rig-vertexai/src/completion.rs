@@ -34,6 +34,7 @@ use rig_core::providers::gemini::completion as rest;
 use rig_core::providers::gemini::streaming::document::GenerateContentResponse;
 use rig_core::providers::gemini::streaming::{GenerateContentChunk, GenerateContentDecoder};
 use rig_core::wire::{Descriptor, Mode, Wire};
+use serde_json::Value;
 
 pub use rig_core::providers::gemini::completion::GEMINI_3_8_FLASH;
 
@@ -90,13 +91,8 @@ impl Wire for GenerateContent {
     ) -> Result<vertexai::model::GenerateContentRequest, EncodeError> {
         let model = request.model.as_deref().unwrap_or(&self.model);
         let body = rest::request_body(&request, self, model, None, |body| {
-            let contents = body
-                .get_mut("contents")
-                .and_then(serde_json::Value::as_array_mut);
-            let mut images = 0;
-            for content in contents.into_iter().flatten() {
-                standard_signatures(content);
-                referenced_media(content, &mut images);
+            if let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) {
+                vertex_parts(contents);
             }
             body.insert("model".to_owned(), model.into());
         })?;
@@ -108,38 +104,25 @@ impl Wire for GenerateContent {
     }
 }
 
-/// Respell every thought signature in `content` in standard base64, the
-/// only alphabet the SDK's byte fields read. Google's placeholder signature
-/// is URL-safe base64; Vertex AI reads the bytes either spelling decodes
-/// to, so both name the same signature.
-fn standard_signatures(content: &mut serde_json::Value) {
-    let parts = content
-        .get_mut("parts")
-        .and_then(serde_json::Value::as_array_mut);
-    for part in parts.into_iter().flatten() {
+/// Adapt each Gemini part to the SDK, numbering media across the request.
+fn vertex_parts(contents: &mut [Value]) {
+    let mut images = 0usize;
+    let parts = contents
+        .iter_mut()
+        .filter_map(|content| content.get_mut("parts")?.as_array_mut());
+    for part in parts.flatten() {
+        // Google's placeholder signature uses URL-safe base64. The SDK requires standard base64.
         if let Some(signature) = part.get_mut("thoughtSignature")
             && let Some(text) = signature.as_str()
             && BASE64.decode(text).is_err()
             && let Ok(bytes) = URL_SAFE.decode(text)
         {
-            *signature = serde_json::Value::String(BASE64.encode(bytes));
+            *signature = Value::String(BASE64.encode(bytes));
         }
-    }
-}
-
-/// Give every function response in `content` that states no `response` one
-/// naming its media parts, which Vertex AI requires: each part gets a
-/// `displayName` and the response refers to it by `$ref`, as Google's
-/// multimodal function responses spell it. `images` numbers the names
-/// across the request.
-fn referenced_media(content: &mut serde_json::Value, images: &mut usize) {
-    let parts = content
-        .get_mut("parts")
-        .and_then(serde_json::Value::as_array_mut);
-    for part in parts.into_iter().flatten() {
+        // A media-only function result needs a response referring to each blob by display name.
         let Some(response) = part
             .get_mut("functionResponse")
-            .and_then(serde_json::Value::as_object_mut)
+            .and_then(Value::as_object_mut)
         else {
             continue;
         };
@@ -147,26 +130,24 @@ fn referenced_media(content: &mut serde_json::Value, images: &mut usize) {
             continue;
         }
         let mut refs = Vec::new();
-        let media = response
-            .get_mut("parts")
-            .and_then(serde_json::Value::as_array_mut);
+        let media = response.get_mut("parts").and_then(Value::as_array_mut);
         for media in media.into_iter().flatten() {
             let key = ["inlineData", "fileData"]
                 .into_iter()
                 .find(|key| media.get(*key).is_some());
             let blob = key
                 .and_then(|key| media.get_mut(key))
-                .and_then(serde_json::Value::as_object_mut);
+                .and_then(Value::as_object_mut);
             if let Some(blob) = blob {
                 let name = format!("rig_tool_result_image_{images}");
-                *images += 1;
+                images += 1;
                 blob.insert("displayName".to_owned(), name.clone().into());
                 refs.push(serde_json::json!({ "$ref": name }));
             }
         }
         let output = match refs.len() {
             1 => refs.pop().unwrap_or_default(),
-            _ => serde_json::Value::Array(refs),
+            _ => Value::Array(refs),
         };
         response.insert(
             "response".to_owned(),
@@ -208,18 +189,15 @@ impl Transport<GenerateContent> for VertexAi {
         }
 
         let mode = exchange.mode;
-        let model_id = request.model.clone();
         request.model = format!(
-            "projects/{}/locations/{}/publishers/google/models/{model_id}",
+            "projects/{}/locations/{}/publishers/google/models/{}",
             self.project(),
             self.location(),
+            request.model,
         );
         let client = self.clone();
         Opening::new(async move {
-            let service = match client.inner().await {
-                Ok(service) => service,
-                Err(error) => return Err(ProviderError::request(error)),
-            };
+            let service = client.inner().await.map_err(ProviderError::request)?;
             match mode {
                 Mode::Unary => match service
                     .generate_content()
@@ -229,8 +207,8 @@ impl Transport<GenerateContent> for VertexAi {
                 {
                     Ok(response) => {
                         let chunk = rest_chunk(&response)?;
-                        let document = serde_json::Value::Object(chunk.0.clone());
-                        Ok(Opened::new(futures::stream::iter([Ok(chunk)])).with_document(document))
+                        let document = Value::Object(chunk.0.clone());
+                        Ok(Opened::once(Ok(chunk)).with_document(document))
                     }
                     Err(error) => Ok(Opened::failed(rpc_error(&error))),
                 },

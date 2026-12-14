@@ -289,6 +289,24 @@ impl OpenAIConfig {
     }
 }
 
+const CODESTRAL_WIDTH: ModelWidth = ModelWidth {
+    model: crate::providers::mistral::embedding::CODESTRAL_EMBED,
+    default: Some(1_536),
+    accepted: AcceptedWidths::Range {
+        // Mistral documents only a ceiling. The floor is rig's own
+        // "unknown" sentinel, which never reaches the wire.
+        min: 0,
+        max: 3_072,
+        requirement: "to be at most 3072 for Codestral Embed",
+    },
+};
+
+const MISTRAL_WIDTH: ModelWidth = ModelWidth {
+    model: crate::providers::mistral::embedding::MISTRAL_EMBED,
+    default: Some(1_024),
+    accepted: AcceptedWidths::Fixed,
+};
+
 /// The width contract of Mistral's embedding models.
 ///
 /// `mistral-embed` is fixed at 1024 and reads no width field: Mistral
@@ -301,35 +319,15 @@ impl OpenAIConfig {
 /// pinning `mistral-embed-2312` gets the same model, and a model absent from
 /// this table reports `ndims() == 0`.
 pub(super) const MISTRAL_EMBEDDING_WIDTHS: &[ModelWidth] = &[
-    ModelWidth {
-        model: crate::providers::mistral::embedding::MISTRAL_EMBED,
-        default: Some(1_024),
-        accepted: AcceptedWidths::Fixed,
-    },
+    MISTRAL_WIDTH,
     ModelWidth {
         model: "mistral-embed-2312",
-        default: Some(1_024),
-        accepted: AcceptedWidths::Fixed,
+        ..MISTRAL_WIDTH
     },
-    ModelWidth {
-        model: crate::providers::mistral::embedding::CODESTRAL_EMBED,
-        default: Some(1_536),
-        accepted: AcceptedWidths::Range {
-            // Mistral documents only a ceiling. The floor is rig's own
-            // "unknown" sentinel, which never reaches the wire.
-            min: 0,
-            max: 3_072,
-            requirement: "to be at most 3072 for Codestral Embed",
-        },
-    },
+    CODESTRAL_WIDTH,
     ModelWidth {
         model: "codestral-embed-2505",
-        default: Some(1_536),
-        accepted: AcceptedWidths::Range {
-            min: 0,
-            max: 3_072,
-            requirement: "to be at most 3072 for Codestral Embed",
-        },
+        ..CODESTRAL_WIDTH
     },
 ];
 
@@ -700,7 +698,7 @@ impl Transcriptions {
             form = form.text("temperature", temperature.to_string());
         }
         if let Some(additional_params) = request.additional_params {
-            for (name, value) in additional_params_object(&additional_params)? {
+            for (name, value) in additional_params_object(additional_params)? {
                 match value {
                     // Arrays go as one `name[]` field per item, the form
                     // encoding these endpoints read for lists such as
@@ -710,7 +708,7 @@ impl Transcriptions {
                             form = form.text(format!("{name}[]"), form_text(item));
                         }
                     }
-                    other => form = form.text(name.clone(), form_text(other)),
+                    other => form = form.text(name, form_text(other)),
                 }
             }
         }
@@ -736,51 +734,50 @@ impl Transcriptions {
             .as_deref()
             .and_then(audio_format_from_mime)
             .unwrap_or_else(|| audio_format_of(&request.filename));
-        let mut body = serde_json::Map::new();
-        body.insert("model".to_owned(), serde_json::json!(self.model));
-        body.insert(
-            "input_audio".to_owned(),
-            serde_json::json!({
-                "data": base64::engine::general_purpose::STANDARD.encode(&request.data),
-                "format": format,
-            }),
-        );
-        if let Some(language) = request.language {
-            body.insert("language".to_owned(), serde_json::json!(language));
+        let audio = set_fields([
+            (
+                "data",
+                Some(
+                    base64::engine::general_purpose::STANDARD
+                        .encode(request.data)
+                        .into(),
+                ),
+            ),
+            ("format", Some(format.into())),
+        ]);
+        let mut body = set_fields([
+            ("model", Some(self.model.clone().into())),
+            ("input_audio", Some(audio.into())),
+            ("language", request.language.map(Into::into)),
+            ("temperature", request.temperature.map(Into::into)),
+        ]);
+        if let Some(params) = request.additional_params {
+            body.extend(additional_params_object(params)?);
         }
-        if let Some(temperature) = request.temperature {
-            body.insert("temperature".to_owned(), serde_json::json!(temperature));
-        }
-        if let Some(additional_params) = request.additional_params {
-            for (name, value) in additional_params_object(&additional_params)? {
-                body.insert(name.clone(), value.clone());
-            }
-        }
-        Ok(Body::Bytes(serde_json::to_vec(
-            &serde_json::Value::Object(body),
-        )?))
+        Ok(Body::Bytes(serde_json::to_vec(&body)?))
     }
 }
 
 /// A form field's text: strings as they are, without JSON quotation marks,
 /// and other values as JSON.
-fn form_text(value: &serde_json::Value) -> String {
+fn form_text(value: serde_json::Value) -> String {
     match value {
-        serde_json::Value::String(value) => value.clone(),
+        serde_json::Value::String(value) => value,
         other => other.to_string(),
     }
 }
 
 /// A transcription request's `additional_params`, as an object.
 fn additional_params_object(
-    params: &serde_json::Value,
-) -> Result<&serde_json::Map<String, serde_json::Value>, EncodeError> {
-    params.as_object().ok_or_else(|| {
-        EncodeError::request(std::io::Error::new(
+    params: serde_json::Value,
+) -> Result<serde_json::Map<String, serde_json::Value>, EncodeError> {
+    match params {
+        serde_json::Value::Object(fields) => Ok(fields),
+        _ => Err(EncodeError::request(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "additional transcription parameters must be a JSON object",
-        ))
-    })
+        ))),
+    }
 }
 
 /// Map a container MIME type to the short format name `input_audio.format` expects.
@@ -1196,7 +1193,6 @@ impl Wire for Speech {
         request: crate::audio_generation::AudioGenerationRequest,
         mode: Mode,
     ) -> Result<Encoded, EncodeError> {
-        let mut additional_params = request.additional_params;
         if !matches!(self.provider.dialect.quirks.speech_body, SpeechBody::OpenAi) {
             if request.format.is_some() {
                 return Err(EncodeError::request(format!(
@@ -1212,23 +1208,14 @@ impl Wire for Speech {
             }
         }
         let mut body = match self.provider.dialect.quirks.speech_body {
-            SpeechBody::OpenAi => {
-                let mut obj = serde_json::Map::new();
-                obj.insert("model".to_owned(), serde_json::json!(self.model));
-                obj.insert("input".to_owned(), serde_json::json!(request.text));
-                obj.insert("voice".to_owned(), serde_json::json!(request.voice));
-                obj.insert("speed".to_owned(), serde_json::json!(request.speed));
-                if let Some(format) = request.format {
-                    obj.insert(
-                        "response_format".to_owned(),
-                        serde_json::json!(format.as_str()),
-                    );
-                }
-                if let Some(instructions) = request.instructions {
-                    obj.insert("instructions".to_owned(), serde_json::json!(instructions));
-                }
-                serde_json::Value::Object(obj)
-            }
+            SpeechBody::OpenAi => serde_json::Value::Object(set_fields([
+                ("model", Some(self.model.clone().into())),
+                ("input", Some(request.text.into())),
+                ("voice", Some(request.voice.into())),
+                ("speed", Some(request.speed.into())),
+                ("response_format", request.format.map(|f| f.as_str().into())),
+                ("instructions", request.instructions.map(Into::into)),
+            ])),
             // xAI requires a default voice when the caller leaves it empty.
             SpeechBody::Xai => serde_json::json!({
                 "text": request.text,
@@ -1255,22 +1242,11 @@ impl Wire for Speech {
                 },
             }),
         };
-        // A caller's `voice_setting` adds to the derived one, so setting the
-        // volume keeps the voice.
-        if let Some(derived) = body
-            .get_mut("voice_setting")
-            .and_then(serde_json::Value::as_object_mut)
-            && let Some(params) = additional_params
-                .as_mut()
-                .and_then(serde_json::Value::as_object_mut)
-            && let Some(serde_json::Value::Object(caller)) = params.get("voice_setting")
+        // Only MiniMax has nested defaults. Setting volume must retain the voice.
+        if let Some(serde_json::Value::Object(params)) = request.additional_params
+            && let serde_json::Value::Object(fields) = &mut body
         {
-            derived.extend(caller.clone());
-            crate::json_utils::remove_preserving_order(params, "voice_setting");
-        }
-        // Caller parameters take precedence, including response format and instructions.
-        if let Some(additional_params) = additional_params {
-            body = crate::json_utils::merge(body, additional_params);
+            crate::json_utils::deep_merge(fields, params);
         }
 
         // Azure versions its speech endpoint separately from every other

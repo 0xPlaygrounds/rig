@@ -14,7 +14,6 @@ use super::types::{
 };
 use crate::completion::{Reasoning, ToolDefinition};
 use crate::decision::{DecisionResponse, DecisionSources, Question};
-use crate::json_utils::remove_preserving_order;
 use crate::live::{
     AudioFormat, AudioRoute, ContextFill, HistoryItem, LiveError, LiveSetup, LiveUsage, LiveWire,
     OptObj, OptStr, OptU64, SetupError, VoiceId, contains_token, extra_overrides, merged,
@@ -904,23 +903,28 @@ fn raw_object(raw: &RawValue) -> Option<Map<String, Value>> {
 /// Decode a `session` raw JSON object into a [`SessionSnapshot`], preserving
 /// any unmapped fields in `extra`.
 pub(super) fn decode_session_snapshot(raw: &RawValue) -> Option<SessionSnapshot> {
-    let mut obj = raw_object(raw)?;
-    let take_str = |map: &mut Map<String, Value>, key: &str| match map.get(key) {
-        Some(Value::String(_)) => remove_preserving_order(map, key).and_then(|v| match v {
-            Value::String(s) => Some(s),
-            _ => None,
-        }),
-        _ => None,
+    let obj = raw_object(raw)?;
+    let mut snapshot = SessionSnapshot::default();
+    // The canonical spelling wins. Keep the shadowed or malformed value in extra.
+    let muted = if obj.get("muted").is_some_and(Value::is_boolean) {
+        "muted"
+    } else {
+        "input_audio_muted"
     };
-    let take_bool = |map: &mut Map<String, Value>, key: &str| match map.get(key) {
-        Some(Value::Bool(_)) => remove_preserving_order(map, key).and_then(|v| v.as_bool()),
-        _ => None,
-    };
-
-    let id = take_str(&mut obj, "id");
-    let model = take_str(&mut obj, "model");
-    let instructions = take_str(&mut obj, "instructions");
-    let voice = obj
+    for (key, value) in obj {
+        match (key.as_str(), value) {
+            ("id", Value::String(s)) => snapshot.id = Some(s),
+            ("model", Value::String(s)) => snapshot.model = Some(s),
+            ("instructions", Value::String(s)) => snapshot.instructions = Some(s),
+            ("status", Value::String(s)) => snapshot.status = Some(s),
+            (k, Value::Bool(b)) if k == muted => snapshot.muted = Some(b),
+            (_, other) => {
+                snapshot.extra.insert(key, other);
+            }
+        }
+    }
+    snapshot.voice = snapshot
+        .extra
         .get("audio")
         .and_then(|audio| audio.pointer("/output/voice"))
         .and_then(|voice| match voice {
@@ -932,19 +936,7 @@ pub(super) fn decode_session_snapshot(raw: &RawValue) -> Option<SessionSnapshot>
                 .map(VoiceId::custom),
             _ => None,
         });
-    let status = take_str(&mut obj, "status");
-    let muted = take_bool(&mut obj, "muted").or_else(|| take_bool(&mut obj, "input_audio_muted"));
-    let extra: BTreeMap<String, Value> = obj.into_iter().collect();
-
-    Some(SessionSnapshot {
-        id,
-        model,
-        instructions,
-        voice,
-        status,
-        muted,
-        extra,
-    })
+    Some(snapshot)
 }
 
 /// Decode `session.usage.updated` fields into [`LiveUsage`] and optional
@@ -1320,17 +1312,27 @@ pub(super) fn is_size_refusal(code: Option<&str>, message: &str) -> bool {
     if phrases.into_iter().any(mentions) {
         return true;
     }
-    let words: Vec<_> = lower.split_whitespace().collect();
-    words.windows(4).any(|words| {
-        let ["maximum" | "max" | "limit", "of" | "is", number, unit] = words else {
-            return false;
-        };
-        number.parse::<u32>().is_ok_and(|n| n > 0)
+    let mut words = lower.split_whitespace();
+    while let Some(word) = words.next() {
+        if !matches!(word, "maximum" | "max" | "limit") {
+            continue;
+        }
+        // Look ahead without consuming another possible start of a bound.
+        let mut rest = words.clone();
+        if matches!(rest.next(), Some("of" | "is"))
+            && rest
+                .next()
+                .is_some_and(|n| n.parse::<u32>().is_ok_and(|n| n > 0))
+            && let Some(unit) = rest.next()
             && matches!(
                 unit.trim_end_matches(['.', ',', ';', ':', ')']),
                 "token" | "tokens" | "character" | "characters" | "byte" | "bytes"
             )
-    })
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn clean_alpha(word: &str) -> String {
@@ -1346,62 +1348,40 @@ fn clean_alpha(word: &str) -> String {
 /// distinct bound numbers disagree, so observed input sizes (such as `"got 620
 /// tokens, limit is 500"`) are never mistaken for the limit.
 pub(super) fn parse_size_limit(message: &str) -> Option<u32> {
-    let tokens: Vec<&str> = message.split_whitespace().collect();
-    let mut candidate: Option<u32> = None;
-
-    for (idx, word) in tokens.iter().enumerate() {
-        let cleaned = word.trim_matches(|c: char| !c.is_ascii_digit());
-        if cleaned.is_empty() {
-            continue;
-        }
-        // Require the token itself to represent a number (optional leading `<=`/`<`
-        // and optional trailing punctuation like `,`/`.`/`)`), not an identifier
-        // like `c-1` or `item_2`.
-        let stripped = word
+    let mut candidate = None;
+    let (mut before, mut previous) = ("", "");
+    for word in message.split_whitespace() {
+        let (first, last) = (before, previous);
+        (before, previous) = (previous, word);
+        let digits = word
             .trim_start_matches("<=")
             .trim_start_matches('<')
-            .trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | ')' | '(' | '"' | '\''));
-        if stripped != cleaned {
+            .trim_matches([',', '.', ';', ':', ')', '(', '"', '\'']);
+        // `parse` also accepts a leading '+', which isn't a bound token.
+        if !digits.starts_with(|c: char| c.is_ascii_digit()) {
             continue;
         }
-        let Ok(value) = cleaned.parse::<u32>() else {
+        let Ok(value) = digits.parse::<u32>() else {
             continue;
         };
-        if value == 0 {
-            continue;
-        }
-
-        let has_inline_cmp = word.starts_with("<=") || word.starts_with('<');
-        let prev1 = idx.checked_sub(1).and_then(|i| tokens.get(i));
-        let prev2 = idx.checked_sub(2).and_then(|i| tokens.get(i));
-        let p1 = prev1.map(|w| clean_alpha(w));
-        let p2 = prev2.map(|w| clean_alpha(w));
-
-        let direct_bound = has_inline_cmp
-            || prev1.is_some_and(|w| matches!(*w, "<=" | "<"))
+        let bound = word.starts_with('<')
+            || matches!(last, "<=" | "<")
             || matches!(
-                p1.as_deref(),
-                Some("max" | "maximum" | "limit" | "exceeds" | "exceeded")
+                (clean_alpha(first).as_str(), clean_alpha(last).as_str()),
+                (_, "max" | "maximum" | "limit" | "exceeds" | "exceeded")
+                    | ("max" | "maximum" | "limit", "of" | "is" | "was")
+                    | ("at", "most")
+                    | ("up", "to")
+                    | ("less", "than")
+                    | ("no", "more")
             );
-        let two_word_bound = matches!(
-            (p2.as_deref(), p1.as_deref()),
-            (Some("max" | "maximum" | "limit"), Some("of" | "is" | "was"))
-                | (Some("at"), Some("most"))
-                | (Some("up"), Some("to"))
-                | (Some("less"), Some("than"))
-                | (Some("no"), Some("more"))
-        );
-        if !(direct_bound || two_word_bound) {
-            continue;
-        }
-
-        match candidate {
-            None => candidate = Some(value),
-            Some(existing) if existing == value => {}
-            Some(_) => return None,
+        if value != 0 && bound {
+            if candidate.is_some_and(|old| old != value) {
+                return None;
+            }
+            candidate = Some(value);
         }
     }
-
     candidate
 }
 

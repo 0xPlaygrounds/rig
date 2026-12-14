@@ -47,29 +47,23 @@ impl HttpCredentialSource for AdcCredentials {
 pub(crate) async fn resolve_headers(
     credentials: &Credentials,
 ) -> Result<http::HeaderMap, ProviderError> {
-    match credentials.headers(http::Extensions::new()).await {
-        Ok(CacheableResource::New { mut data, .. }) => {
-            if !data.contains_key(http::header::AUTHORIZATION) {
-                return Err(ProviderError::request(
-                    VertexAiClientError::MissingAuthHeaders,
-                ));
-            }
-            if let http::header::Entry::Occupied(mut entry) =
-                data.entry(http::header::AUTHORIZATION)
-            {
-                for value in entry.iter_mut() {
-                    value.set_sensitive(true);
-                }
-            }
-            Ok(data)
+    let headers = credentials
+        .headers(http::Extensions::new())
+        .await
+        .map_err(|error| {
+            ProviderError::request(VertexAiClientError::Credentials(Arc::new(error)))
+        })?;
+    if let CacheableResource::New { mut data, .. } = headers
+        && let http::header::Entry::Occupied(mut entry) = data.entry(http::header::AUTHORIZATION)
+    {
+        for value in entry.iter_mut() {
+            value.set_sensitive(true);
         }
-        Ok(CacheableResource::NotModified) => Err(ProviderError::request(
-            VertexAiClientError::MissingAuthHeaders,
-        )),
-        Err(error) => Err(ProviderError::request(VertexAiClientError::Credentials(
-            Arc::new(error),
-        ))),
+        return Ok(data);
     }
+    Err(ProviderError::request(
+        VertexAiClientError::MissingAuthHeaders,
+    ))
 }
 
 /// Returns explicit credentials or resolves ADC with optional impersonation.

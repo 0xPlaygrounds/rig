@@ -164,8 +164,7 @@ where
 
     /// The script for the link's own calls, which wake nobody.
     fn own(&self) -> MutexGuard<'_, Script<P>> {
-        let script = self.0.lock();
-        script.unwrap_or_else(|poisoned| poisoned.into_inner())
+        crate::lock(&self.0)
     }
 
     /// This link with real lanes, in the mode `M`.
@@ -180,9 +179,8 @@ where
 
     /// This link folded onto one ordered stream each way: every frame taken is recorded on the main lane.
     pub fn folded(&self) -> Opened<P::Down, P::Up, P::Lane> {
-        let down = self.clone();
-        let down =
-            futures::stream::poll_fn(move |cx| Pin::new(&mut down.clone()).poll_recv(cx).map(Some));
+        let mut down = self.clone();
+        let down = futures::stream::poll_fn(move |cx| Pin::new(&mut down).poll_recv(cx).map(Some));
         Opened::duplex(self.clone(), down)
     }
 
@@ -190,15 +188,12 @@ where
         let mut script = self.own();
         script.sends()?;
         let mut pending = script.blocked.contains(&lane);
-        if let Some(seed) = &mut script.shuffle {
-            // xorshift: a lane is ready on about half its polls.
-            *seed ^= *seed << 13;
-            *seed ^= *seed >> 7;
-            *seed ^= *seed << 17;
-            if *seed & 1 == 1 && !pending {
-                cx.waker().wake_by_ref();
-                pending = true;
-            }
+        if let Some(seed) = &mut script.shuffle
+            && xorshift(seed) & 1 == 1
+            && !pending
+        {
+            cx.waker().wake_by_ref();
+            pending = true;
         }
         match pending {
             true => script.park(cx),
@@ -391,8 +386,7 @@ impl Manual {
     }
 
     fn held(&self) -> MutexGuard<'_, Vec<Arc<Duration>>> {
-        let timers = self.0.timers.lock();
-        timers.unwrap_or_else(|poisoned| poisoned.into_inner())
+        crate::lock(&self.0.timers)
     }
 
     fn read(&self) -> Duration {
@@ -434,10 +428,7 @@ impl Future for Timer {
 
 impl Drop for Timer {
     fn drop(&mut self) {
-        let mut held = self.0.held();
-        if let Some(at) = held.iter().position(|at| Arc::ptr_eq(at, &self.1)) {
-            held.remove(at);
-        }
+        self.0.held().retain(|at| !Arc::ptr_eq(at, &self.1));
     }
 }
 
@@ -474,19 +465,29 @@ pub(crate) fn draws(seed: u64) -> impl FnMut(u64) -> u64 {
     }
 }
 
+fn xorshift(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+fn random(seed: u64) -> impl FnMut() -> u64 {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    move || xorshift(&mut state)
+}
+
 /// One order of every item of `lanes` that keeps each lane's own order, chosen by `seed`.
 pub fn interleave<T>(seed: u64, lanes: Vec<Vec<T>>) -> Vec<T> {
     let mut lanes: Vec<VecDeque<T>> = lanes.into_iter().map(VecDeque::from).collect();
-    let (mut state, mut merged) = (seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1, Vec::new());
+    let mut draw = random(seed);
+    let mut merged = Vec::new();
     loop {
         lanes.retain(|lane| !lane.is_empty());
         if lanes.is_empty() {
             return merged;
         }
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        let at = (state % lanes.len() as u64) as usize;
+        let at = (draw() % lanes.len() as u64) as usize;
         merged.extend(lanes.get_mut(at).and_then(VecDeque::pop_front));
     }
 }

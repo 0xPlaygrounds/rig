@@ -1015,33 +1015,24 @@ impl Add for Usage {
 /// [`Usage::default`]: `empty_call + call` leaves no mark.
 impl AddAssign for Usage {
     fn add_assign(&mut self, other: Self) {
-        let gap = |lhs: Option<u64>, rhs: Option<u64>| lhs.is_some() != rhs.is_some();
-        let incomplete_tokens = self.incomplete_tokens
-            || other.incomplete_tokens
-            || !other.is_reported()
-            || (self.is_reported()
-                && (gap(self.input_tokens, other.input_tokens)
-                    || gap(self.output_tokens, other.output_tokens)
-                    || gap(self.total_tokens, other.total_tokens)));
-        self.add_figures(other);
-        self.incomplete_tokens = incomplete_tokens;
-    }
-}
-
-impl Usage {
-    /// Sums the counters and cost of `other` into this one.
-    fn add_figures(&mut self, other: Self) {
         if !other.is_reported() {
+            self.incomplete_tokens = true;
             return;
         }
         if !self.is_reported() {
-            *self = other;
+            *self = Self {
+                incomplete_tokens: self.incomplete_tokens || other.incomplete_tokens,
+                ..other
+            };
             return;
         }
-        self.cost = match (self.cost, other.cost) {
-            (Some(lhs), Some(rhs)) => Some(lhs + rhs),
-            _ => None,
-        };
+        let gap = |lhs: Option<u64>, rhs: Option<u64>| lhs.is_some() != rhs.is_some();
+        self.incomplete_tokens = self.incomplete_tokens
+            || other.incomplete_tokens
+            || gap(self.input_tokens, other.input_tokens)
+            || gap(self.output_tokens, other.output_tokens)
+            || gap(self.total_tokens, other.total_tokens);
+        self.cost = self.cost.zip(other.cost).map(|(lhs, rhs)| lhs + rhs);
         self.input_tokens = add_counter(self.input_tokens, other.input_tokens);
         self.output_tokens = add_counter(self.output_tokens, other.output_tokens);
         self.total_tokens = add_counter(self.total_tokens, other.total_tokens);
@@ -1919,7 +1910,7 @@ impl CompletionRequest {
     /// keeping its other fields. See
     /// [`Self::options`](method@Self::options) for the order of calls.
     pub fn reasoning(mut self, reasoning: impl Into<Reasoning>) -> Self {
-        self.options = std::mem::take(&mut self.options).reasoning(reasoning);
+        self.options = self.options.reasoning(reasoning);
         self
     }
 
@@ -1928,7 +1919,7 @@ impl CompletionRequest {
     /// keeping its other fields. See
     /// [`Self::options`](method@Self::options) for the order of calls.
     pub fn cache(mut self, cache: CacheRetention) -> Self {
-        self.options = std::mem::take(&mut self.options).cache(cache);
+        self.options = self.options.cache(cache);
         self
     }
 
@@ -1937,7 +1928,7 @@ impl CompletionRequest {
     /// keeping its other fields. See
     /// [`Self::options`](method@Self::options) for the order of calls.
     pub fn cache_mode(mut self, mode: CacheMode) -> Self {
-        self.options = std::mem::take(&mut self.options).cache_mode(mode);
+        self.options = self.options.cache_mode(mode);
         self
     }
 
@@ -1946,7 +1937,7 @@ impl CompletionRequest {
     /// keeping its other fields. See
     /// [`Self::options`](method@Self::options) for the order of calls.
     pub fn service_tier(mut self, tier: ServiceTier) -> Self {
-        self.options = std::mem::take(&mut self.options).service_tier(tier);
+        self.options = self.options.service_tier(tier);
         self
     }
 
@@ -1955,7 +1946,7 @@ impl CompletionRequest {
     /// keeping its other fields. See
     /// [`Self::options`](method@Self::options) for the order of calls.
     pub fn verbosity(mut self, verbosity: Verbosity) -> Self {
-        self.options = std::mem::take(&mut self.options).verbosity(verbosity);
+        self.options = self.options.verbosity(verbosity);
         self
     }
 
@@ -1965,7 +1956,7 @@ impl CompletionRequest {
     /// fields. See
     /// [`Self::options`](method@Self::options) for the order of calls.
     pub fn parallel_tool_calls(mut self, parallel: bool) -> Self {
-        self.options = std::mem::take(&mut self.options).parallel_tool_calls(parallel);
+        self.options = self.options.parallel_tool_calls(parallel);
         self
     }
 
@@ -1974,7 +1965,7 @@ impl CompletionRequest {
     /// keeping its other fields. See
     /// [`Self::options`](method@Self::options) for the order of calls.
     pub fn top_p(mut self, top_p: f64) -> Self {
-        self.options = std::mem::take(&mut self.options).top_p(top_p);
+        self.options = self.options.top_p(top_p);
         self
     }
 
@@ -1983,7 +1974,7 @@ impl CompletionRequest {
     /// keeping its other fields. See
     /// [`Self::options`](method@Self::options) for the order of calls.
     pub fn seed(mut self, seed: u64) -> Self {
-        self.options = std::mem::take(&mut self.options).seed(seed);
+        self.options = self.options.seed(seed);
         self
     }
 
@@ -1992,7 +1983,7 @@ impl CompletionRequest {
     /// keeping its other fields. See
     /// [`Self::options`](method@Self::options) for the order of calls.
     pub fn stop<S: Into<String>>(mut self, stop: impl IntoIterator<Item = S>) -> Self {
-        self.options = std::mem::take(&mut self.options).stop(stop);
+        self.options = self.options.stop(stop);
         self
     }
 
@@ -2001,7 +1992,7 @@ impl CompletionRequest {
     /// [`GenerationOptions::on_unsupported`] does, keeping its other fields. See
     /// [`Self::options`](method@Self::options) for the order of calls.
     pub fn on_unsupported(mut self, policy: OnUnsupported) -> Self {
-        self.options = std::mem::take(&mut self.options).on_unsupported(policy);
+        self.options = self.options.on_unsupported(policy);
         self
     }
 
@@ -2030,7 +2021,7 @@ impl CompletionRequest {
     /// assert!(request.provider_options.contains::<AzureExt>());
     /// ```
     pub fn opt<V>(mut self, key: OptionKey<impl KeyTarget, V>, value: impl IntoOpt<V>) -> Self {
-        self.provider_options = std::mem::take(&mut self.provider_options).set(key, value);
+        self.provider_options = self.provider_options.set(key, value);
         self
     }
 
@@ -2041,7 +2032,7 @@ impl CompletionRequest {
         key: OptionKey<impl KeyTarget, Vec<T>>,
         item: impl IntoOpt<T>,
     ) -> Self {
-        self.provider_options = std::mem::take(&mut self.provider_options).push(key, item);
+        self.provider_options = self.provider_options.push(key, item);
         self
     }
 
@@ -2053,7 +2044,7 @@ impl CompletionRequest {
         name: impl IntoOpt<K>,
         value: impl IntoOpt<V>,
     ) -> Self {
-        self.provider_options = std::mem::take(&mut self.provider_options).insert(key, name, value);
+        self.provider_options = self.provider_options.insert(key, name, value);
         self
     }
 

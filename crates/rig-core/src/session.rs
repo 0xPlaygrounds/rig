@@ -612,14 +612,23 @@ const MAX_HEALTH_EVENTS: usize = 256;
 /// before yielding so commands, timers, and close handling cannot starve.
 const MAX_PONGS_PER_POLL: usize = 64;
 
+#[derive(Default)]
+enum Ping {
+    #[default]
+    Idle,
+    Queued,
+    Sent(Duration),
+}
+
+#[derive(Default)]
 struct HeartbeatState {
     interval: Duration,
     next_at: Option<Duration>,
-    timer: Option<(Duration, WasmBoxedFuture<'static, ()>)>,
+    timer: Option<WasmBoxedFuture<'static, ()>>,
     ping_seq: u64,
-    pending_ping: Option<u64>,
+    ping: Ping,
+    // A pong can arrive before a flush completes.
     ping_unflushed: bool,
-    ping_in_flight: Option<(u64, Duration)>,
     ping_rtt: Option<Duration>,
     window_write_wait: Option<Duration>,
     window_output_gap: Option<Duration>,
@@ -627,26 +636,17 @@ struct HeartbeatState {
 }
 
 impl HeartbeatState {
-    fn new(interval: Duration) -> Self {
-        Self {
-            interval,
-            next_at: None,
-            timer: None,
-            ping_seq: 0,
-            pending_ping: None,
-            ping_unflushed: false,
-            ping_in_flight: None,
-            ping_rtt: None,
-            window_write_wait: None,
-            window_output_gap: None,
-            events: VecDeque::new(),
+    fn outstanding(&self, now: Duration) -> Option<Duration> {
+        match self.ping {
+            Ping::Sent(at) => Some(now.saturating_sub(at)),
+            Ping::Idle | Ping::Queued => None,
         }
     }
 
     fn queue_ping(&mut self) {
-        if self.ping_in_flight.is_none() && self.pending_ping.is_none() {
+        if matches!(self.ping, Ping::Idle) {
             self.ping_seq = self.ping_seq.saturating_add(1);
-            self.pending_ping = Some(self.ping_seq);
+            self.ping = Ping::Queued;
         }
     }
 }
@@ -676,7 +676,6 @@ impl HealthTracker {
         self.last_recv = Some(now);
         if let Some(hb) = self.heartbeat.as_deref_mut() {
             hb.next_at = Some(now.saturating_add(hb.interval));
-            hb.queue_ping();
         }
     }
 
@@ -720,23 +719,12 @@ impl HealthTracker {
     fn on_pong(&mut self, now: Duration, payload: &[u8]) {
         self.last_now = now;
         if let Some(hb) = self.heartbeat.as_deref_mut()
-            && let Some((seq, sent_at)) = hb.ping_in_flight
-            && payload == seq.to_be_bytes()
+            && let Some(elapsed) = hb.outstanding(now)
+            && payload == hb.ping_seq.to_be_bytes()
         {
-            hb.ping_rtt = Some(now.saturating_sub(sent_at));
-            hb.ping_in_flight = None;
+            hb.ping_rtt = Some(elapsed);
+            hb.ping = Ping::Idle;
         }
-    }
-
-    fn ping_rtt(&self) -> Option<Duration> {
-        self.heartbeat.as_deref().and_then(|hb| hb.ping_rtt)
-    }
-
-    fn ping_outstanding(&self) -> Option<Duration> {
-        self.heartbeat.as_deref().and_then(|hb| {
-            hb.ping_in_flight
-                .map(|(_, sent_at)| self.last_now.saturating_sub(sent_at))
-        })
     }
 
     fn try_send_ping<D: 'static, U: 'static, L: Lane>(
@@ -745,14 +733,11 @@ impl HealthTracker {
         cx: &mut Context<'_>,
         now: Duration,
     ) -> Result<(), ProviderError> {
-        if let Some(seq) = hb.pending_ping {
-            let payload = bytes::Bytes::copy_from_slice(&seq.to_be_bytes());
+        if matches!(hb.ping, Ping::Queued) {
+            let payload = bytes::Bytes::copy_from_slice(&hb.ping_seq.to_be_bytes());
             if let Poll::Ready(sent) = link.link().poll_ping(cx, payload)? {
-                hb.pending_ping = None;
-                if sent {
-                    hb.ping_in_flight = Some((seq, now));
-                    hb.ping_unflushed = true;
-                }
+                hb.ping_unflushed |= sent;
+                hb.ping = if sent { Ping::Sent(now) } else { Ping::Idle };
             }
         }
         if hb.ping_unflushed
@@ -777,52 +762,34 @@ impl HealthTracker {
         let Some(hb) = self.heartbeat.as_deref_mut() else {
             return Ok(false);
         };
-        if hb.next_at.is_none() {
-            hb.next_at = Some(now.saturating_add(hb.interval));
-            hb.queue_ping();
-        }
+        let due = *hb
+            .next_at
+            .get_or_insert_with(|| now.saturating_add(hb.interval));
         Self::try_send_ping(hb, link, cx, now)?;
-
-        let Some(due) = hb.next_at else {
-            return Ok(false);
-        };
         if now >= due {
             let live_gap = self.last_recv.map(|prev| now.saturating_sub(prev));
             let output_gap = hb.window_output_gap.take().max(live_gap);
-            if let Some(gap) = output_gap {
-                Self::bump_max(&mut self.max_output_gap, gap);
-            }
-            let write_wait = hb.window_write_wait.take();
-            let ping_outstanding = hb
-                .ping_in_flight
-                .map(|(_, sent_at)| now.saturating_sub(sent_at));
-            let pending_reliable = tx.lanes.pending(true);
-            let pending_expirable = tx.lanes.pending(false);
+            self.max_output_gap = self.max_output_gap.max(output_gap);
             let oldest_wait = tx.lanes.oldest().map(|at| tx.lanes.now.since(at));
-            let backlog_ms = Self::duration_ms(oldest_wait).unwrap_or(0);
 
             let snapshot = LinkHealth {
-                write_wait,
+                write_wait: hb.window_write_wait.take(),
                 ping_rtt: hb.ping_rtt,
-                ping_outstanding,
+                ping_outstanding: hb.outstanding(now),
                 output_gap,
-                pending_reliable,
-                pending_expirable,
-                backlog_ms,
+                pending_reliable: tx.lanes.pending(true),
+                pending_expirable: tx.lanes.pending(false),
+                backlog_ms: Self::duration_ms(oldest_wait).unwrap_or(0),
             };
 
-            let ping_rtt_ms = Self::duration_ms(snapshot.ping_rtt);
-            let ping_outstanding_ms = Self::duration_ms(snapshot.ping_outstanding);
-            let write_wait_ms = Self::duration_ms(snapshot.write_wait);
-            let output_gap_ms = Self::duration_ms(snapshot.output_gap);
             tracing::info!(
                 target: "live_transport",
                 live_transport = true,
-                ping_rtt_ms = ping_rtt_ms,
-                ping_outstanding_ms = ping_outstanding_ms,
+                ping_rtt_ms = Self::duration_ms(snapshot.ping_rtt),
+                ping_outstanding_ms = Self::duration_ms(snapshot.ping_outstanding),
                 backlog_ms = snapshot.backlog_ms,
-                write_wait_ms = write_wait_ms,
-                output_gap_ms = output_gap_ms,
+                write_wait_ms = Self::duration_ms(snapshot.write_wait),
+                output_gap_ms = Self::duration_ms(snapshot.output_gap),
                 pending_reliable = snapshot.pending_reliable,
                 pending_expirable = snapshot.pending_expirable,
                 "live transport health"
@@ -836,8 +803,6 @@ impl HealthTracker {
             }
             hb.events.push_back(snapshot);
 
-            // Send at most one ping in flight; if the previous ping is still
-            // unanswered, report `ping_outstanding` and do not queue another.
             hb.queue_ping();
             Self::try_send_ping(hb, link, cx, now)?;
 
@@ -863,17 +828,10 @@ impl HealthTracker {
             return Ok(true);
         }
 
-        let need_arm = hb
+        let sleep = hb
             .timer
-            .as_ref()
-            .is_none_or(|(armed_at, _)| *armed_at != due);
-        if need_arm {
-            let sleep: WasmBoxedFuture<'static, ()> = Box::pin(clock.wait_until(due));
-            hb.timer = Some((due, sleep));
-        }
-        if let Some((_, sleep)) = hb.timer.as_mut()
-            && sleep.as_mut().poll(cx).is_ready()
-        {
+            .get_or_insert_with(|| Box::pin(clock.wait_until(due)));
+        if sleep.as_mut().poll(cx).is_ready() {
             hb.timer = None;
             cx.waker().wake_by_ref();
         }
@@ -941,16 +899,16 @@ impl<P: Protocol, M: Machine<Link = P>> LinkSession<M> {
     /// heartbeats and sends no pings).
     #[must_use]
     pub fn with_heartbeat(mut self, interval: Option<Duration>) -> Self {
-        match interval.filter(|iv| !iv.is_zero()) {
-            Some(iv) => {
-                let tracker = self.health.get_or_insert_with(Box::default);
-                tracker.heartbeat = Some(Box::new(HeartbeatState::new(iv)));
-            }
-            None => {
-                if let Some(tracker) = self.health.as_deref_mut() {
-                    tracker.heartbeat = None;
-                }
-            }
+        if let Some(interval) = interval.filter(|iv| !iv.is_zero()) {
+            self.health.get_or_insert_with(Box::default).heartbeat =
+                Some(Box::new(HeartbeatState {
+                    interval,
+                    ping: Ping::Queued,
+                    ping_seq: 1,
+                    ..Default::default()
+                }));
+        } else if let Some(tracker) = self.health.as_deref_mut() {
+            tracker.heartbeat = None;
         }
         self
     }
@@ -1409,8 +1367,8 @@ impl<P: Protocol, M: Machine<Link = P>> LinkSession<M> {
             lanes: lanes.count(),
             last_write_wait: health.and_then(|h| h.last_write_wait),
             max_write_wait: health.and_then(|h| h.max_write_wait),
-            ping_rtt: health.and_then(HealthTracker::ping_rtt),
-            ping_outstanding: health.and_then(HealthTracker::ping_outstanding),
+            ping_rtt: health.and_then(|h| h.heartbeat.as_ref()?.ping_rtt),
+            ping_outstanding: health.and_then(|h| h.heartbeat.as_ref()?.outstanding(h.last_now)),
             max_output_gap: health.and_then(|h| h.max_output_gap),
         }
     }

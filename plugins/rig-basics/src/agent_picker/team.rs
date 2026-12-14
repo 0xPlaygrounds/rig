@@ -91,6 +91,7 @@ struct Participant {
     access: &'static ToolAccess,
     usage: &'static LastUsage,
     choice: Option<&'static ModelChoice>,
+    conversation: Option<&'static Conversation>,
 }
 
 #[derive(QueryData)]
@@ -117,56 +118,34 @@ struct Sources<'w, 's> {
     work: Query<'w, 's, Work, Without<Settled>>,
     facts: Query<'w, 's, (Entity, &'static TeamFact)>,
     entities: Query<'w, 's, Option<&'static TeamLabel>>,
-    conversations: Query<'w, 's, (&'static AgentId, &'static Conversation), With<Agent>>,
 }
 
-#[derive(Default)]
-struct Graph {
-    nodes: BTreeMap<Entity, Node>,
-    edges: Vec<Edge>,
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Page {
+    Team,
+    Links,
+    Node(Entity),
+    History(Option<Entity>),
 }
 
-struct Node {
-    label: String,
-    evidence: String,
-    agent: Option<String>,
-    degree: usize,
-}
-
-struct Edge {
-    from: Entity,
-    to: Entity,
-    relation: String,
-    source: String,
-}
-
-impl Graph {
-    fn link(
-        &mut self,
-        from: Entity,
-        to: Entity,
-        relation: impl Into<String>,
-        source: impl Into<String>,
-    ) {
-        self.edges.push(Edge {
-            from,
-            to,
-            relation: relation.into(),
-            source: source.into(),
-        });
-    }
-
-    fn label(&self, entity: Entity) -> String {
-        self.nodes.get(&entity).map_or_else(
-            || format!("unavailable {entity}"),
-            |node| node.label.clone(),
-        )
-    }
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Row {
+    Back,
+    Links,
+    Edge(Entity, Entity, String, String),
+    Open(Entity, String),
+    History(Option<Entity>),
+    Node(Entity),
+    Follow(Entity, String, String),
+    Past(Reverse<u64>, Entity, Reverse<u64>),
 }
 
 impl Sources<'_, '_> {
-    fn graph(&self) -> Graph {
-        let mut graph = Graph::default();
+    fn live(
+        &self,
+        mut link: impl FnMut(Entity, Entity, &str, &str),
+    ) -> HashMap<Entity, (String, String, Option<&str>)> {
+        let mut nodes = HashMap::new();
         let ids: HashMap<_, _> = self
             .agents
             .iter()
@@ -176,7 +155,7 @@ impl Sources<'_, '_> {
             let me = agent.entity;
             let mut state = match agent.lifecycle {
                 Some(Lifecycle::WaitingOn(other)) => {
-                    graph.link(
+                    link(
                         me,
                         *other,
                         "parked on",
@@ -191,7 +170,7 @@ impl Sources<'_, '_> {
             }
             .to_owned();
             if let Some(parent) = agent.parent {
-                graph.link(
+                link(
                     parent.parent(),
                     me,
                     "spawned",
@@ -202,10 +181,10 @@ impl Sources<'_, '_> {
                 state.push_str(&format!(" · {} pending", open.0.len()));
                 for request in &open.0 {
                     if let Some(&other) = ids.get(request.to.0.as_str()) {
-                        graph.link(
+                        link(
                             me,
                             other,
-                            format!("pending {}", request.id.0),
+                            &format!("pending {}", request.id.0),
                             "Awaiting · request outstanding, not proof of waiting",
                         );
                     } else {
@@ -230,14 +209,13 @@ impl Sources<'_, '_> {
                 "AgentId {} · configured {model} · {me} · ToolAccess allows {:?} before gates · Peers {} · last reply tokens {tokens}",
                 agent.id.0, allowed, agent.peers
             );
-            graph.nodes.insert(
+            nodes.insert(
                 me,
-                Node {
-                    label: format!("{} · {state} · {me}", agent.id.short()),
+                (
+                    format!("{} · {state} · {me}", agent.id.short()),
                     evidence,
-                    agent: Some(agent.id.0.clone()),
-                    degree: 0,
-                },
+                    Some(agent.id.0.as_str()),
+                ),
             );
         }
         let active: HashMap<_, _> = self
@@ -259,7 +237,7 @@ impl Sources<'_, '_> {
             };
             let mut label = if let Some(message) = work.message {
                 if let Some(from) = message.author.from.as_deref().and_then(|id| ids.get(id)) {
-                    graph.link(*from, me, "authored", "Incoming.author");
+                    link(*from, me, "authored", "Incoming.author");
                 }
                 let kind = if work.report { "report" } else { "message" };
                 let request = message.author.request.as_ref().map_or("", |r| r.0.as_str());
@@ -278,11 +256,11 @@ impl Sources<'_, '_> {
             if let Some(holds) = work.holds {
                 label.insert_str(0, "held · ");
                 for hold in holds.iter() {
-                    graph.link(me, hold, "held by", "HoldOf · prevents start or settlement");
+                    link(me, hold, "held by", "HoldOf · prevents start or settlement");
                 }
             }
             if let Some(of) = work.agent {
-                graph.link(me, of.0, "for", "ForAgent");
+                link(me, of.0, "for", "ForAgent");
                 if let Some(wait) = work.waits.filter(|_| !work.answered) {
                     let reason = if work
                         .tool
@@ -292,75 +270,32 @@ impl Sources<'_, '_> {
                     } else {
                         "wait call"
                     };
-                    graph.link(of.0, wait.0, reason, format!("Awaits · {id}"));
+                    link(of.0, wait.0, reason, &format!("Awaits · {id}"));
                 }
             }
             if let Some(parent) = work.effect.parent.and_then(|id| active.get(&id)) {
-                graph.link(*parent, me, "started", "Effect.parent · active cause");
+                link(*parent, me, "started", "Effect.parent · active cause");
             }
             let parent = work
                 .effect
                 .parent
                 .map_or_else(|| "none recorded".into(), |id| id.to_string());
-            graph.nodes.insert(
+            nodes.insert(
                 me,
-                Node {
-                    label,
-                    evidence: format!("Effect {id} · parent {parent} · {me}"),
-                    agent: None,
-                    degree: 0,
-                },
+                (label, format!("Effect {id} · parent {parent} · {me}"), None),
             );
         }
         for (entity, fact) in &self.facts {
-            graph.link(
+            link(
                 fact.from,
                 fact.to,
-                format!("plugin {:?} · {}", fact.evidence, fact.relation),
-                format!("TeamFact {entity} · {}", fact.source),
+                &format!("plugin {:?} · {}", fact.evidence, fact.relation),
+                &format!("TeamFact {entity} · {}", fact.source),
             );
         }
-        for edge in &graph.edges {
-            for endpoint in [edge.from, edge.to] {
-                if let Ok(name) = self.entities.get(endpoint) {
-                    let node = graph.nodes.entry(endpoint).or_insert_with(|| Node {
-                        label: name.map_or_else(
-                            || endpoint.to_string(),
-                            |n| format!("{} · {endpoint}", n.0),
-                        ),
-                        evidence: format!("Entity {endpoint}"),
-                        agent: None,
-                        degree: 0,
-                    });
-                    node.degree += 1;
-                }
-            }
-        }
-        graph
+        nodes
     }
-}
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Page {
-    Team,
-    Links,
-    Node(Entity),
-    History(Option<Entity>),
-}
-
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Row {
-    Back,
-    Links,
-    Edge(Entity, Entity, String, String),
-    Open(Entity, String),
-    History(Option<Entity>),
-    Node(Entity),
-    Follow(Entity, String, String),
-    Past(Reverse<u64>, Entity, Reverse<u64>),
-}
-
-impl Sources<'_, '_> {
     fn rows(&self, page: Page) -> (String, BTreeMap<Row, String>) {
         let mut rows = BTreeMap::new();
         if page != Page::Team {
@@ -372,7 +307,8 @@ impl Sources<'_, '_> {
                 if target.is_some_and(|id| id != me) {
                     continue;
                 }
-                let Ok((id, conversation)) = self.conversations.get(me) else {
+                let id = agent.id;
+                let Some(conversation) = agent.conversation else {
                     continue;
                 };
                 for entry in conversation.entries() {
@@ -413,85 +349,90 @@ impl Sources<'_, '_> {
                 rows,
             );
         }
-        let graph = self.graph();
-        if page == Page::Links {
-            for edge in &graph.edges {
-                rows.insert(
-                    Row::Edge(
-                        edge.from,
-                        edge.to,
-                        edge.relation.clone(),
-                        edge.source.clone(),
-                    ),
-                    format!(
-                        "{} → {} → {} · {}",
-                        graph.label(edge.from),
-                        edge.relation,
-                        graph.label(edge.to),
-                        edge.source
-                    ),
-                );
+        // Count every link, including repeats and both ends of a self-link.
+        // Only keep identities for links the operator can follow on this page.
+        let mut degrees = HashMap::<Entity, usize>::new();
+        let mut links = Vec::new();
+        let mut count = 0usize;
+        let link = |from, to, relation: &str, source: &str| {
+            count += 1;
+            *degrees.entry(from).or_default() += 1;
+            *degrees.entry(to).or_default() += 1;
+            match page {
+                Page::Links => links.push(Row::Edge(from, to, relation.into(), source.into())),
+                Page::Node(me) if me == from => {
+                    links.push(Row::Follow(to, format!("→ {relation}"), source.into()))
+                }
+                Page::Node(me) if me == to => {
+                    links.push(Row::Follow(from, format!("← {relation}"), source.into()))
+                }
+                _ => {}
             }
-            return (
-                "Live links · filter by endpoint or relation · Enter follows the arrow".into(),
-                rows,
-            );
+        };
+        let mut nodes = self.live(link);
+        for &endpoint in degrees.keys() {
+            if let Ok(name) = self.entities.get(endpoint) {
+                nodes.entry(endpoint).or_insert_with(|| {
+                    let label = name
+                        .map_or_else(|| endpoint.to_string(), |n| format!("{} · {endpoint}", n.0));
+                    (label, format!("Entity {endpoint}"), None)
+                });
+            }
         }
-        if let Page::Node(me) = page {
-            if let Some(node) = graph.nodes.get(&me) {
-                if let Some(id) = &node.agent {
+        let body = match page {
+            Page::Node(me) => {
+                let Some((label, evidence, agent)) = nodes.get(&me) else {
+                    return (format!("Unavailable · {me}"), rows);
+                };
+                if let Some(id) = agent {
                     rows.insert(
-                        Row::Open(me, id.clone()),
+                        Row::Open(me, (*id).into()),
                         format!("Open live conversation · {id} · {me}"),
                     );
                     rows.insert(Row::History(Some(me)), "History · read only".into());
                 }
-                for edge in &graph.edges {
-                    let (arrow, other) = if edge.from == me {
-                        ("→", edge.to)
-                    } else if edge.to == me {
-                        ("←", edge.from)
-                    } else {
-                        continue;
-                    };
-                    let key = Row::Follow(
-                        other,
-                        format!("{arrow} {}", edge.relation),
-                        edge.source.clone(),
-                    );
+                format!("Live · {label} · {evidence}")
+            }
+            Page::Links => {
+                "Live links · filter by endpoint or relation · Enter follows the arrow".into()
+            }
+            _ => {
+                rows.insert(Row::Links, "Links · all current relations".into());
+                rows.insert(
+                    Row::History(None),
+                    "History · all retained messages · read only".into(),
+                );
+                for (&id, (label, evidence, _)) in &nodes {
+                    let degree = degrees.get(&id).copied().unwrap_or_default();
                     rows.insert(
-                        key,
-                        format!(
-                            "{arrow} {} · {} · {}",
-                            edge.relation,
-                            graph.label(other),
-                            edge.source
-                        ),
+                        Row::Node(id),
+                        format!("{label} · {degree} links · {evidence}"),
                     );
                 }
-                return (format!("Live · {} · {}", node.label, node.evidence), rows);
+                format!(
+                    "Live · {} nodes · {count} links · type to filter · Right for evidence",
+                    nodes.len()
+                )
             }
-            return (format!("Unavailable · {me}"), rows);
+        };
+        let label = |id: &Entity| {
+            nodes
+                .get(id)
+                .map_or_else(|| format!("unavailable {id}"), |node| node.0.clone())
+        };
+        for link in links {
+            let text = match &link {
+                Row::Edge(from, to, relation, source) => {
+                    format!("{} → {relation} → {} · {source}", label(from), label(to))
+                }
+                Row::Follow(other, relation, source) => {
+                    format!("{relation} · {} · {source}", label(other))
+                }
+                _ => continue,
+            };
+            rows.insert(link, text);
         }
-        rows.insert(Row::Links, "Links · all current relations".into());
-        rows.insert(
-            Row::History(None),
-            "History · all retained messages · read only".into(),
-        );
-        for (&id, node) in &graph.nodes {
-            rows.insert(
-                Row::Node(id),
-                format!("{} · {} links · {}", node.label, node.degree, node.evidence),
-            );
-        }
-        (
-            format!(
-                "Live · {} nodes · {} links · type to filter · Right for evidence",
-                graph.nodes.len(),
-                graph.edges.len()
-            ),
-            rows,
-        )
+        (body, rows)
     }
 }
 
@@ -523,23 +464,26 @@ impl View {
     }
 
     fn spawn(
-        mut self,
+        page: Page,
+        back: Vec<(Page, Row)>,
         agent: Entity,
         selected: Option<Row>,
         sources: &Sources,
         commands: &mut Commands,
     ) {
         let mut picker = Picker::new("Team").for_agent(agent);
-        self.slots.clear();
-        self.render(sources, &mut picker);
-        if let Some(index) = self
-            .slots
-            .iter()
-            .position(|row| Some(row) == selected.as_ref())
+        let mut view = Self {
+            page,
+            back,
+            slots: Vec::new(),
+        };
+        view.render(sources, &mut picker);
+        if let Some(selected) = selected
+            && let Some(index) = view.slots.iter().position(|row| *row == selected)
         {
             picker.selected = index;
         }
-        commands.spawn((picker, self));
+        commands.spawn((picker, view));
     }
 }
 
@@ -552,12 +496,9 @@ fn item(mut label: String) -> PickItem {
 }
 
 fn team(In(args): In<NoArgs>, sources: Sources, mut commands: Commands) {
-    View {
-        page: Page::Team,
-        back: Vec::new(),
-        slots: Vec::new(),
-    }
-    .spawn(
+    View::spawn(
+        Page::Team,
+        Vec::new(),
         args.agent,
         Some(Row::Node(args.agent)),
         &sources,
@@ -593,33 +534,25 @@ fn navigate(
         ));
         return;
     }
-    let mut next = view.clone();
-    let mut selected = None;
-    match row {
-        Row::Open(entity, _) => {
-            show(*entity, &mut commands);
-            return;
-        }
+    let mut back = view.back.clone();
+    let mut follow = |page| {
+        back.push((view.page, row.clone()));
+        (page, None)
+    };
+    let (page, selected) = match row {
+        Row::Open(entity, _) => return show(*entity, &mut commands),
         Row::Back => {
-            let Some((page, row)) = next.back.pop() else {
+            let Some((page, row)) = back.pop() else {
                 return;
             };
-            next.page = page;
-            selected = Some(row);
+            (page, Some(row))
         }
-        Row::Past(..) => selected = Some(row.clone()),
-        _ => {
-            next.back.push((view.page, row.clone()));
-            next.page = match row {
-                Row::History(target) => Page::History(*target),
-                Row::Links => Page::Links,
-                Row::Edge(_, to, ..) => Page::Node(*to),
-                Row::Node(target) | Row::Follow(target, ..) => Page::Node(*target),
-                _ => return,
-            };
-        }
-    }
-    next.spawn(agent, selected, &sources, &mut commands);
+        Row::Past(..) => (view.page, Some(row.clone())),
+        Row::History(target) => follow(Page::History(*target)),
+        Row::Links => follow(Page::Links),
+        Row::Edge(_, to, ..) | Row::Node(to) | Row::Follow(to, ..) => follow(Page::Node(*to)),
+    };
+    View::spawn(page, back, agent, selected, &sources, &mut commands);
 }
 
 fn refresh(mut views: Query<(&mut View, &mut Picker)>, sources: Sources) {

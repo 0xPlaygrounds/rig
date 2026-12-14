@@ -48,8 +48,8 @@ use super::transcript::{
     live_call, notice_lines, on_band, plain_lines,
 };
 use super::view::{
-    CallItem, DrawnTranscript, Highlight, MarkIn, Notices, RowWrap, TranscriptItem, TranscriptSlot,
-    TranscriptView, TuiView, message_items,
+    CallItem, DrawnRow, DrawnTranscript, Highlight, MarkIn, Notices, RowWrap, TranscriptItem,
+    TranscriptSlot, TranscriptView, TuiView, message_items, unwrapped_row,
 };
 use super::wrap::wrap_all;
 use rig_core::conversation;
@@ -755,194 +755,142 @@ impl Lights<'_> {
             |highlight: &Highlight| !highlight.text.is_empty() || !highlight.spans.is_empty();
         self.highlights.iter().any(lights)
     }
+
+    /// Count matches on the exported rows. Only the viewport needs to paint them.
+    pub(crate) fn rows<'a>(
+        &self,
+        source: impl Iterator<Item = (&'a Line<'static>, Option<&'a RowWrap>)>,
+        first: usize,
+        mut paint: Option<&mut [Line<'static>]>,
+    ) -> Vec<DrawnRow> {
+        let mut rows: Vec<_> = source
+            .map(|(line, joint)| DrawnRow {
+                text: line.to_string(),
+                continues: joint.cloned(),
+                lit: Vec::new(),
+            })
+            .collect();
+        if !self.any() {
+            return rows;
+        }
+        let mut start = 0;
+        for line in rows.chunk_by_mut(|_, next| next.continues.is_some()) {
+            let mut text = String::new();
+            let mut ends = Vec::with_capacity(line.len());
+            for row in line.iter_mut() {
+                row.lit.resize(self.highlights.len(), 0);
+                let (gap, content) = unwrapped_row(&row.text, row.continues.as_ref());
+                text.push_str(gap);
+                text.push_str(content);
+                ends.push(text.len());
+            }
+            // A match starting in a dropped gap counts on the following row.
+            let owners = self.matches(&text, first + start, |at, index| {
+                let row = ends.partition_point(|&end| end <= at);
+                if let Some(count) = line.get_mut(row).and_then(|r| r.lit.get_mut(index)) {
+                    *count += 1;
+                }
+            });
+            if let Some(paint) = paint.as_deref_mut() {
+                for (at, (row, end)) in line.iter().zip(ends).enumerate() {
+                    let indent = row.continues.as_ref().map_or(0, |joint| joint.indent);
+                    let from = end - row.text.len().saturating_sub(indent);
+                    if let (Some(row), Some(mask)) =
+                        (paint.get_mut(start + at), owners.get(from..end))
+                    {
+                        Self::paint(row, indent, mask);
+                    }
+                }
+            }
+            start += line.len();
+        }
+        rows
+    }
+
+    /// First highlight to claim each byte of one logical line. A match must
+    /// claim its entire range, including any gap dropped by wrapping.
+    fn matches(
+        &self,
+        text: &str,
+        start: usize,
+        mut count: impl FnMut(usize, usize),
+    ) -> Vec<Option<&Style>> {
+        let mut owners = vec![None; text.len()];
+        for (index, highlight) in self.highlights.iter().enumerate() {
+            let mut claim = |bytes: Range<usize>| {
+                if !bytes.is_empty()
+                    && text.get(bytes.clone()).is_some()
+                    && let Some(range) = owners.get_mut(bytes.clone())
+                    && range.iter().all(Option::is_none)
+                {
+                    range.fill(Some(&highlight.style));
+                    count(bytes.start, index);
+                    return true;
+                }
+                false
+            };
+            if !highlight.spans.is_empty() {
+                for bytes in self.placed.get(&(index, start)).into_iter().flatten() {
+                    claim(bytes.clone());
+                }
+            } else if !highlight.text.is_empty() {
+                let mut chars = text.char_indices();
+                while chars.offset() < text.len() {
+                    let mut window = chars.clone();
+                    let found = highlight.text.chars().all(|expected| {
+                        window.next().is_some_and(|(_, c)| {
+                            c == expected
+                                || !highlight.match_case
+                                    && c.to_lowercase().eq(expected.to_lowercase())
+                        })
+                    });
+                    if found && claim(chars.offset()..window.offset()) {
+                        chars = window;
+                    } else {
+                        chars.next();
+                    }
+                }
+            }
+        }
+        owners
+    }
+
+    fn paint(line: &mut Line<'static>, indent: usize, owners: &[Option<&Style>]) {
+        if owners.iter().all(Option::is_none) {
+            return;
+        }
+        let mut offset: usize = 0;
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for span in &line.spans {
+            for character in span.content.chars() {
+                let owner = offset
+                    .checked_sub(indent)
+                    .and_then(|i| owners.get(i))
+                    .copied()
+                    .flatten();
+                let style = owner.map_or(span.style, |style| span.style.patch(*style));
+                match spans.last_mut() {
+                    Some(span) if span.style == style => span.content.to_mut().push(character),
+                    _ => spans.push(Span::styled(character.to_string(), style)),
+                }
+                offset += character.len_utf8();
+            }
+        }
+        line.spans = spans;
+    }
 }
 
-/// `rows`, the first being row `first` of the transcript, each continuing
-/// the one before it as `continues` says, with each match of `lights` in
-/// its style. A match is sought in each line the rows wrap, so one a wrap
-/// splits lights on both rows.
+/// Paint matches over the original styles, leaving unlit rows untouched.
 pub(crate) fn light(
     rows: &[Line<'static>],
     continues: &[Option<RowWrap>],
     first: usize,
     lights: &Lights<'_>,
 ) -> Vec<Line<'static>> {
-    let joints = continues.iter().map(Option::as_ref);
-    let lit_rows = lit(rows.iter().zip(joints), first, lights);
-    rows.iter()
-        .zip(lit_rows)
-        .map(|(line, row)| {
-            if !row.cells.iter().any(|(.., lit)| *lit) {
-                return line.clone();
-            }
-            let mut spans: Vec<Span<'static>> = Vec::new();
-            for (character, style, _) in row.cells {
-                match spans.last_mut() {
-                    Some(span) if span.style == style => span.content.to_mut().push(character),
-                    _ => spans.push(Span::styled(character.to_string(), style)),
-                }
-            }
-            let mut lit = Line::from(spans).style(line.style);
-            lit.alignment = line.alignment;
-            lit
-        })
-        .collect()
-}
-
-/// A row once highlights are lit: its characters, each with its style and
-/// whether a match lit it, and how many matches of each highlight start
-/// in it.
-pub(crate) struct LitRow {
-    pub(crate) cells: Vec<(char, Style, bool)>,
-    pub(crate) matches: Vec<usize>,
-}
-
-/// A character of a line being searched: in which row it is drawn, at
-/// which character of it (`None` for a blank the wrap dropped), and
-/// whether a match lit it.
-struct Slot {
-    row: usize,
-    at: Option<usize>,
-    character: char,
-    lit: bool,
-}
-
-/// `rows`, the first being row `first` of the transcript, each with how it
-/// continues the row before it, with the matches of `lights` lit. A match
-/// is sought in the line the rows wrap, so it may span rows; it counts in
-/// the row it starts in. A match over a character an earlier match lit is
-/// no match.
-pub(crate) fn lit<'a, 'line: 'a>(
-    rows: impl IntoIterator<Item = (&'a Line<'line>, Option<&'a RowWrap>)>,
-    first: usize,
-    lights: &Lights<'_>,
-) -> Vec<LitRow> {
-    let mut lit = Vec::new();
-    // The line being gathered, and its first row in the transcript.
-    let mut line = Vec::new();
-    let mut start = first;
-    for (row, joint) in rows {
-        if joint.is_none() {
-            light_line(&mut lit, &mut line, start, lights);
-            line.clear();
-            start = first + lit.len();
-        }
-        let at = lit.len();
-        let cells: Vec<(char, Style, bool)> = row
-            .spans
-            .iter()
-            .flat_map(|span| span.content.chars().map(move |c| (c, span.style, false)))
-            .collect();
-        let indent = joint.map_or(0, |joint| joint.indent);
-        let gap = joint.map(|joint| joint.gap.chars()).into_iter().flatten();
-        line.extend(gap.map(|character| Slot {
-            row: at,
-            at: None,
-            character,
-            lit: false,
-        }));
-        let drawn = cells.iter().enumerate().skip(indent);
-        line.extend(drawn.map(|(index, (character, ..))| Slot {
-            row: at,
-            at: Some(index),
-            character: *character,
-            lit: false,
-        }));
-        lit.push(LitRow {
-            cells,
-            matches: vec![0; lights.highlights.len()],
-        });
-    }
-    light_line(&mut lit, &mut line, start, lights);
-    lit
-}
-
-/// Lights the matches of `lights` in `line`, which starts at row `start`
-/// of the transcript, in the `rows` it is drawn in.
-fn light_line(rows: &mut [LitRow], line: &mut [Slot], start: usize, lights: &Lights<'_>) {
-    for (index, highlight) in lights.highlights.iter().enumerate() {
-        if !highlight.spans.is_empty() {
-            let spans = lights.placed.get(&(index, start));
-            for bytes in spans.into_iter().flatten() {
-                if let Some(window) = slots_of(line, bytes) {
-                    light_match(rows, line, window, (index, highlight.style));
-                }
-            }
-            continue;
-        }
-        let needle: Vec<char> = highlight.text.chars().collect();
-        let same = |a: char, b: char| {
-            if highlight.match_case {
-                a == b
-            } else {
-                a.to_lowercase().eq(b.to_lowercase())
-            }
-        };
-        let mut at = 0;
-        while !needle.is_empty() && at + needle.len() <= line.len() {
-            let window = at..at + needle.len();
-            let text = line.get(window.clone()).unwrap_or_default();
-            let found = text
-                .iter()
-                .zip(&needle)
-                .all(|(slot, n)| same(slot.character, *n));
-            if found && light_match(rows, line, window, (index, highlight.style)) {
-                at += needle.len();
-            } else {
-                at += 1;
-            }
-        }
-    }
-}
-
-/// The characters of `line` that `bytes` of its text are; `None` for none,
-/// or for bytes that cut a character or reach past the line.
-fn slots_of(line: &[Slot], bytes: &Range<usize>) -> Option<Range<usize>> {
-    let mut at = 0;
-    let (mut from, mut to) = (None, None);
-    for (index, slot) in line.iter().enumerate() {
-        if at == bytes.start {
-            from = Some(index);
-        }
-        if at == bytes.end {
-            to = Some(index);
-        }
-        at += slot.character.len_utf8();
-    }
-    if at == bytes.end {
-        to = Some(line.len());
-    }
-    Some(from?..to?).filter(|window| !window.is_empty())
-}
-
-/// Lights the characters `window` of `line` as a match of highlight
-/// `index` in `style`, counted in the row it starts in, unless an earlier
-/// match lit one of them; says whether it did.
-fn light_match(
-    rows: &mut [LitRow],
-    line: &mut [Slot],
-    window: Range<usize>,
-    (index, style): (usize, Style),
-) -> bool {
-    let window = line.get_mut(window).unwrap_or_default();
-    if window.iter().any(|slot| slot.lit) {
-        return false;
-    }
-    let start = window.first().map(|slot| slot.row);
-    let count = start.and_then(|row| rows.get_mut(row)?.matches.get_mut(index));
-    if let Some(count) = count {
-        *count += 1;
-    }
-    for slot in window {
-        slot.lit = true;
-        let row = rows.get_mut(slot.row);
-        let cell = slot.at.and_then(|at| row?.cells.get_mut(at));
-        if let Some((_, style_there, lit)) = cell {
-            *style_there = style_there.patch(style);
-            *lit = true;
-        }
-    }
-    true
+    let mut painted = rows.to_vec();
+    let source = rows.iter().zip(continues.iter().map(Option::as_ref));
+    lights.rows(source, first, Some(&mut painted));
+    painted
 }
 
 /// Draws the frame [`layout`] laid out: a compositor. It copies every

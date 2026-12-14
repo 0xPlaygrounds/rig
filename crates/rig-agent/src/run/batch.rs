@@ -73,36 +73,25 @@ impl ToolBatch {
             .collect()
     }
 
-    /// The results as one user message in call order, once every call is answered.
-    pub(super) fn complete(self) -> Result<Message, Self> {
-        if self
-            .slots
+    pub(super) fn complete(&self) -> bool {
+        self.slots
             .iter()
             .all(|slot| matches!(slot, ToolSlot::Answered(_)))
-        {
-            Ok(self.interrupt())
-        } else {
-            Err(self)
-        }
     }
 
-    /// The results so far in call order, every unanswered call closed by
+    /// Close in call order. An interrupted slot gets the same error as
     /// [`close_pending`](rig_core::conversation::pairing::close_pending).
-    pub(super) fn interrupt(&self) -> Message {
-        let open = self.slots.iter().filter_map(|slot| match slot {
-            ToolSlot::Execute(tool_call) | ToolSlot::Malformed(tool_call) => Some(tool_call),
-            ToolSlot::Answered(_) => None,
-        });
-        let mut closed = match rig_core::conversation::pairing::close_pending(open) {
-            Message::User { content } => content.into_iter(),
-            _ => Vec::new().into_iter(),
-        };
+    pub(super) fn close(&self) -> Message {
         let content = self
             .slots
             .iter()
-            .filter_map(|slot| match slot {
-                ToolSlot::Answered(content) => Some(content.clone()),
-                _ => closed.next(),
+            .map(|slot| match slot {
+                ToolSlot::Answered(content) => content.clone(),
+                ToolSlot::Execute(call) | ToolSlot::Malformed(call) => tool_result_message(
+                    call.id.clone(),
+                    call.function.name.clone(),
+                    rig_core::conversation::pairing::NO_RESULT_PROVIDED.to_owned(),
+                ),
             })
             .collect();
         Message::User { content }

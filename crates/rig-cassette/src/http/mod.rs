@@ -25,7 +25,7 @@ use crate::traffic::{self, Exchange, RequestBody};
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::{Router, routing::any};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use futures::stream;
@@ -324,15 +324,12 @@ impl DirectRecorder {
         self.keep_exchange(
             number,
             DirectHttpRequest {
-                method: request.method,
-                uri: request.uri,
                 headers: || borrowed(&sent),
-                body: request.body,
+                ..request
             },
             DirectHttpResponse {
-                status: response.status,
                 headers: || borrowed(&received),
-                body: response.body,
+                ..response
             },
         );
     }
@@ -515,16 +512,36 @@ impl DirectRecorder {
         crate::lock(&self.marks).push(format!("exchange {exchange}{entry}: {}", words.join(" ")));
     }
 
-    /// What a failed or refused pass keeps. A session that dialled a link
-    /// keeps its marks and no exchange at all: what one message taught the
-    /// scrubber too late, or never, is in none of them. Any other session
-    /// keeps its [`Self::fixture`].
-    fn attempt(&self, fixture: Option<String>) -> Option<String> {
-        if !self.linked() {
-            return fixture;
-        }
-        let marks = crate::lock(&self.marks).join("\n");
-        (!self.learned_in(&marks)).then_some(marks)
+    /// Keep a failed pass under the ledger's root, using its scenario identity.
+    /// A session that dialled a link keeps only marks: what one message taught
+    /// the scrubber too late, or never, is in none of them.
+    async fn write_attempt(&self, fixture: Option<String>) -> Option<PathBuf> {
+        let redacted = if self.linked() {
+            let marks = crate::lock(&self.marks).join("\n");
+            (!self.learned_in(&marks)).then_some(marks)?
+        } else {
+            fixture?
+        };
+        let root = self.ledger.path.parent()?;
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let scenario = self
+            .ledger
+            .scenario
+            .split('/')
+            .map(sanitize_path_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        let path = root.join(&self.ledger.provider).join(format!(
+            "{scenario}.{seconds}-{}-{counter}.yaml",
+            std::process::id()
+        ));
+        write_cassette_atomically(&path, redacted.as_bytes())
+            .await
+            .ok()?;
+        Some(path)
     }
 
     /// The last check of a session that dialled a link, on each text it
@@ -640,10 +657,7 @@ struct RecordingSession {
     /// The session's [`proxy::raw`] transport under the recorder, which
     /// the proxy forwards through and `direct_http` sends through.
     http: DynHttpClient,
-    provider: &'static str,
-    scenario: &'static str,
     expected_failures: AtomicU8,
-    attempt_root: PathBuf,
     /// Whether a recording that holds a link may be written to the fixture.
     replays_links: bool,
 }
@@ -664,13 +678,10 @@ impl CassetteServer {
         }
     }
 
-    fn base_url(&self) -> String {
+    fn direct(&self) -> Option<&RecordingSession> {
         match self {
-            Self::Recording(RecordingSession {
-                proxy: Some(proxy), ..
-            }) => proxy.base_url.clone(),
-            Self::Recording(session) => session.recorder.ledger.origin.clone(),
-            Self::Replay(server) => server.base_url(),
+            Self::Recording(session) if session.proxy.is_none() => Some(session),
+            _ => None,
         }
     }
 }
@@ -800,17 +811,14 @@ impl ProviderCassette {
         cassette_path: PathBuf,
         attempt_root: PathBuf,
     ) -> Result<Self, CassetteError> {
-        let (snapshots, spec) = if mode.records() {
-            (SnapshotMode::Off, spec)
+        let mut spec = spec;
+        let snapshots = if mode.records() {
+            SnapshotMode::Off
         } else {
-            let spec = match spec.body_matching {
-                Some(_) => spec,
-                None => CassetteSpec {
-                    body_matching: Some(BodyMatching::current(&cassette_path)?),
-                    ..spec
-                },
-            };
-            (SnapshotMode::current(&cassette_path)?, spec)
+            if spec.body_matching.is_none() {
+                spec.body_matching = Some(BodyMatching::current(&cassette_path)?);
+            }
+            SnapshotMode::current(&cassette_path)?
         };
         Self::try_start_session(
             transport,
@@ -904,10 +912,7 @@ impl ProviderCassette {
                 recorder,
                 proxy,
                 http,
-                provider,
-                scenario,
                 expected_failures: AtomicU8::new(spec.expected_failures),
-                attempt_root,
                 replays_links: std::env::var_os(LINK_REPLAY_ENV).is_some(),
             })
         };
@@ -967,29 +972,30 @@ impl ProviderCassette {
     /// redirect, so a 3xx is a provider error here while replay would follow
     /// it: an endpoint that redirects must record with [`RecordVia::Proxy`].
     pub fn direct_http(&self) -> DynHttpClient {
-        match &self.server {
-            CassetteServer::Recording(RecordingSession {
-                proxy: None, http, ..
-            }) => DynHttpClient::new(proxy::ReadWhole(http.clone())),
-            _ => DynHttpClient::new(rig_reqwest::ReqwestClient::default()),
+        match self.server.direct() {
+            Some(session) => DynHttpClient::new(proxy::ReadWhole(session.http.clone())),
+            None => DynHttpClient::new(rig_reqwest::ReqwestClient::default()),
         }
     }
 
     /// Return the direct recorder only for an active direct-recording session.
     pub fn direct_recorder(&self) -> Option<DirectRecorder> {
-        match &self.server {
-            CassetteServer::Recording(RecordingSession {
-                recorder,
-                proxy: None,
-                ..
-            }) => Some(recorder.clone()),
-            _ => None,
-        }
+        Some(self.server.direct()?.recorder.clone())
     }
 
     /// Return the session endpoint, preserving the upstream base path.
     pub fn base_url(&self) -> String {
-        format!("{}{}", self.server.base_url(), self.base_path)
+        let path = &self.base_path;
+        match &self.server {
+            CassetteServer::Recording(session) => {
+                let origin = session
+                    .proxy
+                    .as_ref()
+                    .map_or(&session.recorder.ledger.origin, |proxy| &proxy.base_url);
+                format!("{origin}{path}")
+            }
+            CassetteServer::Replay(server) => format!("http://{}{path}", server.addr),
+        }
     }
 
     /// Return an invalid key for recording auth failures, or the scrubbed dummy
@@ -1050,38 +1056,22 @@ impl ProviderCassette {
     /// and [`CassetteError::RecordingRefused`] says where. The local servers
     /// are shut down on every path, and dropping what remains never panics.
     pub async fn try_finish(self) -> Result<(), CassetteError> {
-        let Self {
-            server,
-            cassette_path,
-            clock,
-            ..
-        } = self;
-
-        let RecordingSession {
-            recorder,
-            proxy,
-            provider,
-            scenario,
-            expected_failures,
-            attempt_root,
-            replays_links,
-            ..
-        } = match server {
-            CassetteServer::Replay(mut server) => {
-                let consumed = server.check_consumed().await;
-                server.shutdown().await;
-                consumed?;
-                return clock.finish(&cassette_path).await;
+        let cassette_path = self.cassette_path;
+        let session = match self.server {
+            CassetteServer::Replay(server) => {
+                server.finish().await?;
+                return self.clock.finish(&cassette_path).await;
             }
             CassetteServer::Recording(session) => session,
         };
 
-        let expected = expected_failures.load(Ordering::Relaxed);
+        let recorder = &session.recorder;
+        let expected = session.expected_failures.load(Ordering::Relaxed);
         // An exchange still under way, such as a proxied stream whose
         // client went away while the provider kept the socket open,
         // must reach the recording before it is read.
         let settled = recorder.settled(IN_FLIGHT_WAIT).await;
-        drop(proxy);
+        drop(session.proxy);
         let mut refusals = Vec::new();
         if !settled {
             refusals.push(format!(
@@ -1093,14 +1083,19 @@ impl ProviderCassette {
         let fixture = recorder.fixture();
         let linked = recorder.linked();
         if let Some(fixture) = &fixture {
-            refusals.extend(recording_refusals(provider, fixture, expected, linked));
-            refusals.extend(link::named(&recorder).map(str::to_owned));
+            refusals.extend(recording_refusals(
+                &recorder.ledger.provider,
+                fixture,
+                expected,
+                linked,
+            ));
+            refusals.extend(link::named(recorder).map(str::to_owned));
             if linked && recorder.learned_in(fixture) {
                 refusals.push(LEARNED.to_owned());
             }
             let recorded = crate::lock(&recorder.interactions);
             let links = recorded.iter().any(|(_, held)| held.then.link.is_some());
-            if !replays_links && links {
+            if !session.replays_links && links {
                 refusals.push(format!(
                     "a link is accepted only after a replay of it with no key: record it \
                      with `cargo xtask cassette record`, which sets {LINK_REPLAY_ENV}"
@@ -1111,8 +1106,7 @@ impl ProviderCassette {
         let refusals = recorder.refusals(refusals);
 
         if !refusals.is_empty() {
-            let attempt = recorder.attempt(fixture);
-            let kept_at = write_attempt(&attempt_root, provider, scenario, attempt).await;
+            let kept_at = recorder.write_attempt(fixture).await;
             return Err(CassetteError::RecordingRefused {
                 path: cassette_path,
                 refusals,
@@ -1125,7 +1119,7 @@ impl ProviderCassette {
             });
         };
         write_fixture(&cassette_path, &fixture).await?;
-        clock.finish(&cassette_path).await
+        self.clock.finish(&cassette_path).await
     }
 
     /// Finalize after a successful test, preserving its original panic otherwise.
@@ -1165,16 +1159,9 @@ impl ProviderCassette {
             // The test's own failure is the report: the drop guard of the replay
             // it left unplayed must not replace it.
             CassetteServer::Replay(mut server) => server.checked = true,
-            CassetteServer::Recording(RecordingSession {
-                recorder,
-                attempt_root,
-                provider,
-                scenario,
-                ..
-            }) => {
-                let attempt = recorder.attempt(recorder.fixture());
-                if let Some(path) = write_attempt(&attempt_root, provider, scenario, attempt).await
-                {
+            CassetteServer::Recording(session) => {
+                let recorder = &session.recorder;
+                if let Some(path) = recorder.write_attempt(recorder.fixture()).await {
                     eprintln!("failed recording kept at {}", path.display());
                 }
             }
@@ -1186,7 +1173,7 @@ struct ReplayServer {
     addr: SocketAddr,
     state: Arc<Mutex<ReplayState>>,
     shutdown: Option<oneshot::Sender<()>>,
-    task: Option<JoinHandle<()>>,
+    task: JoinHandle<()>,
     /// `finish` asserted consumption: the drop guard has nothing to add.
     checked: bool,
     /// The session's links: their tapes, virtual time and failures.
@@ -1236,23 +1223,23 @@ impl ReplayServer {
             addr,
             state,
             shutdown: Some(shutdown_tx),
-            task: Some(task),
+            task,
             checked: false,
             links: Arc::default(),
         })
     }
 
-    fn base_url(&self) -> String {
-        format!("http://{}", self.addr)
-    }
-
-    /// Check that replay played every interaction and refused nothing, then
-    /// check or write the request snapshot. This disarms the drop guard
-    /// whatever the outcome.
-    async fn check_consumed(&mut self) -> Result<(), CassetteError> {
+    /// Disarm the drop guard and shut down even when replay failed.
+    async fn finish(mut self) -> Result<(), CassetteError> {
         self.checked = true;
-        let state = self.state.lock().await;
-        self.verdict(&state)
+        let result = {
+            let state = self.state.lock().await;
+            self.verdict(&state)
+        };
+        // Closing the channel also signals shutdown on an implicit drop.
+        drop(self.shutdown.take());
+        let _ = (&mut self.task).await;
+        result
     }
 
     /// The first failure of the replay `state` holds: a link's, then an
@@ -1267,24 +1254,12 @@ impl ReplayServer {
             .as_ref()
             .map_or(Ok(()), RequestSnapshots::finish)
     }
-
-    async fn shutdown(&mut self) {
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
-        }
-
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
-    }
 }
 
 impl Drop for ReplayServer {
     #[allow(clippy::panic)]
     fn drop(&mut self) {
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
-        }
+        drop(self.shutdown.take());
         if self.checked || std::thread::panicking() {
             return;
         }
@@ -1323,6 +1298,15 @@ struct ReplayShapes {
 struct CassetteInteraction {
     when: CassetteRequest,
     then: CassetteResponse,
+}
+
+impl CassetteInteraction {
+    fn into_bodies(self) -> (String, String) {
+        (
+            self.when.body.unwrap_or_default(),
+            self.then.body.unwrap_or_default(),
+        )
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1582,7 +1566,7 @@ async fn replay_request(
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Response {
-    let mut state = state.lock().await;
+    let state = &mut *state.lock().await;
     let request = IncomingRequest {
         method,
         uri,
@@ -1591,18 +1575,39 @@ async fn replay_request(
         context: std::sync::OnceLock::new(),
     };
     let policy = state.policy;
-    let withheld = unplayed_matching_index(
-        policy,
-        &state.interactions,
-        |_, interaction| {
-            interaction.withheld().is_some()
-                && interaction.link.is_none()
-                && request_line_matches(policy, &request, &interaction.when)
-        },
-        |_| 0,
-    );
+    // An unordered replay prefers any readable match. Only search for
+    // withheld bodies after it fails, or before inspection in ordered mode.
+    let refuse_withheld = |interactions: &mut [ReplayInteraction], misses: &mut Vec<String>| {
+        let index = unplayed_matching_index(
+            policy,
+            interactions,
+            |_, interaction| {
+                interaction.withheld().is_some()
+                    && interaction.link.is_none()
+                    && request_line_matches(policy, &request, &interaction.when)
+            },
+            |_| 0,
+        )?;
+        let interaction = interactions.get_mut(index)?;
+        let (side, body) = interaction.withheld()?;
+        let message = format!(
+            "interaction {index} ({} {}) was recorded without its {side} body, a {body}, so replay \
+             cannot serve it; record it again with a body the recorder can read and scrub",
+            interaction.when.method, interaction.when.path
+        );
+        interaction.reply = None;
+        misses.push(message.clone());
+        Some(
+            (
+                StatusCode::BAD_GATEWAY,
+                [("content-type", "text/plain")],
+                message,
+            )
+                .into_response(),
+        )
+    };
     if matches!(policy.replay_matching, ReplayMatching::Ordered)
-        && let Some(response) = withheld.and_then(|index| refuse_withheld(&mut state, index))
+        && let Some(response) = refuse_withheld(&mut state.interactions, &mut state.misses)
     {
         return response;
     }
@@ -1611,47 +1616,43 @@ async fn replay_request(
         match incoming_body_view(&request) {
             Ok(view) => Some(view),
             Err(error) => {
-                if let Some(response) =
-                    withheld.and_then(|index| refuse_withheld(&mut state, index))
+                if let Some(response) = refuse_withheld(&mut state.interactions, &mut state.misses)
                 {
                     return response;
                 }
                 let diagnostic = format!("request body cannot be inspected: {error}");
                 state.misses.push(diagnostic.clone());
-                return text_response(StatusCode::NOT_FOUND, None, diagnostic);
+                return (StatusCode::NOT_FOUND, Body::from(diagnostic)).into_response();
             }
         }
     } else {
         None
     };
-    let context = request.context();
-    let contextual_shapes = match state.contextual_shapes.as_ref() {
-        Some((previous, shapes)) if previous.same_credentials(context) => Some(Arc::clone(shapes)),
-        _ => {
-            let shapes = state.shapes.as_ref().map(|recorded| {
-                let views: Vec<_> = recorded.iter().map(normalize).collect();
-                let keys = views.iter().map(shape::shape_key).collect();
-                Arc::new(ReplayShapes { keys, views })
-            });
-            state.contextual_shapes = shapes.as_ref().map(|s| (context.clone(), Arc::clone(s)));
-            shapes
-        }
-    };
-    let sent_shape = contextual_shapes
-        .as_ref()
-        .zip(sent.as_ref())
-        .map(|(_, sent)| shape::shape_key(sent));
-    let shapes = contextual_shapes
-        .as_ref()
+    if let Some(recorded) = &state.shapes
+        && state
+            .contextual_shapes
+            .as_ref()
+            .is_none_or(|(previous, _)| !previous.same_credentials(request.context()))
+    {
+        let views: Vec<_> = recorded.iter().map(normalize).collect();
+        let keys = views.iter().map(shape::shape_key).collect();
+        state.contextual_shapes = Some((
+            request.context().clone(),
+            Arc::new(ReplayShapes { keys, views }),
+        ));
+    }
+    let contextual = state.contextual_shapes.as_ref().map(|(_, shapes)| shapes);
+    let sent_shape = contextual.and(sent.as_ref()).map(shape::shape_key);
+    let shapes = contextual
         .zip(sent_shape.as_ref())
-        .map(|(shapes, sent)| ShapeKeys {
-            recorded: &shapes.keys,
+        .map(|(recorded, sent)| ShapeKeys {
+            recorded: &recorded.keys,
             sent,
         });
     // Unordered shape matching serves the interaction the request is
     // closest to: its snapshot's expected body when snapshots check, else
     // the recording.
-    let distance = |index: usize| match (&state.snapshots, &contextual_shapes, &sent) {
+    let distance = |index: usize| match (&state.snapshots, contextual, &sent) {
         (Some(snapshots), _, Some(sent)) => snapshots.distance(index, sent, normalize),
         (None, Some(shapes), Some(sent)) => shapes
             .views
@@ -1663,7 +1664,7 @@ async fn replay_request(
     let Some(index) =
         matching_interaction_index(policy, &state.interactions, &request, shapes, distance)
     else {
-        if let Some(response) = withheld.and_then(|index| refuse_withheld(&mut state, index)) {
+        if let Some(response) = refuse_withheld(&mut state.interactions, &mut state.misses) {
             return response;
         }
         // The interaction the request was most likely meant for, compared
@@ -1690,12 +1691,16 @@ async fn replay_request(
             shapes,
             snapshot_diff.as_deref(),
         );
-        let diagnostic = match &snapshot_diff {
+        state.misses.push(match snapshot_diff {
             Some(difference) => format!("{message}\nsnapshot difference at {difference}"),
             None => message.clone(),
-        };
-        state.misses.push(diagnostic);
-        return text_response(StatusCode::NOT_FOUND, Some("application/json"), message);
+        });
+        return (
+            StatusCode::NOT_FOUND,
+            [("content-type", "application/json")],
+            message,
+        )
+            .into_response();
     };
 
     if let (Some(snapshots), Some(sent)) = (state.snapshots.as_mut(), sent) {
@@ -1708,43 +1713,11 @@ async fn replay_request(
     {
         return reply.response();
     }
-    text_response(
+    (
         StatusCode::INTERNAL_SERVER_ERROR,
-        None,
-        "interaction index out of bounds",
+        Body::from("interaction index out of bounds"),
     )
-}
-
-fn text_response(
-    status: StatusCode,
-    content_type: Option<&'static str>,
-    body: impl Into<Body>,
-) -> Response {
-    let mut response = Response::new(body.into());
-    *response.status_mut() = status;
-    if let Some(content_type) = content_type {
-        response
-            .headers_mut()
-            .insert("content-type", HeaderValue::from_static(content_type));
-    }
-    response
-}
-
-fn refuse_withheld(state: &mut ReplayState, index: usize) -> Option<Response> {
-    let interaction = state.interactions.get_mut(index)?;
-    let (side, body) = interaction.withheld()?;
-    let message = format!(
-        "interaction {index} ({} {}) was recorded without its {side} body, a {body}, so replay \
-         cannot serve it; record it again with a body the recorder can read and scrub",
-        interaction.when.method, interaction.when.path
-    );
-    interaction.reply = None;
-    state.misses.push(message.clone());
-    Some(text_response(
-        StatusCode::BAD_GATEWAY,
-        Some("text/plain"),
-        message,
-    ))
+        .into_response()
 }
 
 /// The unplayed interaction a refused request was most likely meant for:
@@ -1766,7 +1739,10 @@ fn miss_candidate_index(
     })
 }
 
-fn axum_header(headers: &axum::http::HeaderMap, name: HeaderName) -> Option<&str> {
+fn axum_header(
+    headers: &axum::http::HeaderMap,
+    name: impl axum::http::header::AsHeaderName,
+) -> Option<&str> {
     headers
         .get(name)
         .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
@@ -1869,6 +1845,7 @@ fn replay_miss_message(
     shapes: Option<ShapeKeys<'_>>,
     snapshot_diff: Option<&str>,
 ) -> String {
+    let missing = missing_required_headers(policy, &request.headers);
     let mut scrubber = request.context().clone();
     let actual_query = request.uri.query().map(|query| scrubber.scrub_text(query));
     let mut actual_query_params = parsed_query_pairs(request.uri.query());
@@ -1888,7 +1865,7 @@ fn replay_miss_message(
                 "query_matches": query_matches(policy, request, &interaction.when.query_param),
                 "expected_query_params": expected_query_params,
                 "headers_match": headers_match(request, &interaction.when.header),
-                "required_headers_match": missing_required_headers(policy, &request.headers).is_empty(),
+                "required_headers_match": missing.is_empty(),
                 "body_matches": recorded_body_matches(request, interaction),
                 "shape_matches": shapes.map(|keys| body_shape_matches(request, &interaction.when, keys, index)),
                 "expected_method": interaction.when.method,
@@ -1905,7 +1882,7 @@ fn replay_miss_message(
         "actual_query": actual_query,
         "actual_query_params": actual_query_params,
         "required_headers": policy.required_request_headers,
-        "missing_required_headers": missing_required_headers(policy, &request.headers),
+        "missing_required_headers": missing,
         "actual_body_preview": actual_body_preview,
         "candidates": candidates,
     });
@@ -2078,24 +2055,15 @@ fn parsed_query_pairs(query: Option<&str>) -> Vec<NameValue> {
 /// projected identically to recording via [`crate::scrub::recordable_pairs`].
 fn headers_match(request: &IncomingRequest, expected: &[NameValue]) -> bool {
     let mut scrubber = request.context().clone();
-    let mut seen = BTreeMap::<String, usize>::new();
+    let mut live = BTreeMap::new();
     expected.iter().all(|expected| {
-        let Ok(name) = HeaderName::from_bytes(expected.name.as_bytes()) else {
-            return false;
-        };
-        let nth = seen.entry(name.as_str().to_owned()).or_default();
-        let live = recordable_pairs(
-            request
-                .headers
-                .get_all(&name)
-                .iter()
-                .map(|value| (name.as_str(), HeaderText::from(value.as_bytes()))),
-        )
-        .nth(*nth)
-        .map(|(_, value)| value);
-        *nth += 1;
-
-        live.is_some_and(|value| {
+        let name = expected.name.to_ascii_lowercase();
+        let remaining = live
+            .entry(name)
+            .or_insert_with_key(|name| request.headers.get_all(name.as_str()).into_iter());
+        let pairs =
+            remaining.map(|value| (expected.name.as_str(), HeaderText::from(value.as_bytes())));
+        recordable_pairs(pairs).next().is_some_and(|(_, value)| {
             if expected.name.eq_ignore_ascii_case("content-type")
                 && crate::scrub::is_multipart(&expected.value)
             {
@@ -2116,14 +2084,10 @@ fn missing_required_headers(
         .required_request_headers
         .iter()
         .copied()
-        .filter(|required| !has_nonempty_header(actual, required))
+        .filter(|required| {
+            axum_header(actual, *required).is_none_or(|value| value.trim().is_empty())
+        })
         .collect()
-}
-
-fn has_nonempty_header(actual: &axum::http::HeaderMap, name: &str) -> bool {
-    let name = HeaderName::from_bytes(name.as_bytes()).ok();
-    let value = name.and_then(|name| axum_header(actual, name));
-    value.is_some_and(|value| !value.trim().is_empty())
 }
 
 fn body_matches(
@@ -2284,7 +2248,7 @@ fn cassette_interactions(
     cassette_root: &Path,
     provider: &str,
     scenario: &str,
-) -> Vec<CassetteInteraction> {
+) -> impl Iterator<Item = CassetteInteraction> {
     let path = cassette_path(cassette_root, provider, scenario);
     let contents = fs::read_to_string(&path).unwrap_or_else(|error| {
         panic!(
@@ -2293,7 +2257,7 @@ fn cassette_interactions(
         )
     });
 
-    parse_cassette_interactions(&path, &contents)
+    parse_cassette_interactions(&path, &contents).into_iter()
 }
 
 /// Lowercase one recorded header list, keeping duplicates and wire order.
@@ -2313,13 +2277,7 @@ pub fn recorded_interaction_bodies(
     scenario: &str,
 ) -> Vec<(String, String)> {
     cassette_interactions(cassette_root, provider, scenario)
-        .into_iter()
-        .map(|interaction| {
-            (
-                interaction.when.body.unwrap_or_default(),
-                interaction.then.body.unwrap_or_default(),
-            )
-        })
+        .map(CassetteInteraction::into_bodies)
         .collect()
 }
 
@@ -2330,8 +2288,8 @@ pub fn recorded_json_turns(
     provider: &str,
     scenario: &str,
 ) -> Vec<(Value, Value)> {
-    recorded_interaction_bodies(cassette_root, provider, scenario)
-        .into_iter()
+    cassette_interactions(cassette_root, provider, scenario)
+        .map(CassetteInteraction::into_bodies)
         .map(|(request, response)| {
             (
                 json_body(&request, provider, scenario, "request"),
@@ -2345,8 +2303,8 @@ pub fn recorded_json_turns(
 /// [`recorded_interaction_bodies`] reads them.
 #[allow(clippy::panic)]
 fn first_bodies(cassette_root: &Path, provider: &str, scenario: &str) -> (String, String) {
-    recorded_interaction_bodies(cassette_root, provider, scenario)
-        .into_iter()
+    cassette_interactions(cassette_root, provider, scenario)
+        .map(CassetteInteraction::into_bodies)
         .next()
         .unwrap_or_else(|| panic!("cassette {provider}/{scenario} should contain an interaction"))
 }
@@ -2393,7 +2351,6 @@ pub fn recorded_request_header_pairs(
     scenario: &str,
 ) -> Vec<Vec<(String, String)>> {
     cassette_interactions(cassette_root, provider, scenario)
-        .into_iter()
         .map(|interaction| lowercased_header_pairs(interaction.when.header))
         .collect()
 }
@@ -2406,7 +2363,6 @@ pub fn recorded_response_header_pairs(
     scenario: &str,
 ) -> Vec<Vec<(String, String)>> {
     cassette_interactions(cassette_root, provider, scenario)
-        .into_iter()
         .map(|interaction| lowercased_header_pairs(interaction.then.header))
         .collect()
 }
@@ -2419,7 +2375,6 @@ pub fn recorded_request_query_pairs(
     scenario: &str,
 ) -> Vec<Vec<(String, String)>> {
     cassette_interactions(cassette_root, provider, scenario)
-        .into_iter()
         .map(|interaction| {
             interaction
                 .when
@@ -2435,7 +2390,6 @@ pub fn recorded_request_query_pairs(
 /// Panics if the fixture cannot be read or parsed.
 pub fn recorded_request_paths(cassette_root: &Path, provider: &str, scenario: &str) -> Vec<String> {
     cassette_interactions(cassette_root, provider, scenario)
-        .into_iter()
         .map(|interaction| interaction.when.path)
         .collect()
 }
@@ -2448,7 +2402,6 @@ pub fn recorded_statuses_and_bodies(
     scenario: &str,
 ) -> Vec<(u16, String)> {
     cassette_interactions(cassette_root, provider, scenario)
-        .into_iter()
         .map(|interaction| {
             (
                 interaction.then.status,
@@ -2821,35 +2774,6 @@ pub(crate) fn target_dir_of(exe: &Path) -> Option<PathBuf> {
     (name == "deps" || name == "examples")
         .then(|| kind.parent()?.parent().map(Path::to_path_buf))
         .flatten()
-}
-
-/// Write `attempt`, which is [`DirectRecorder::attempt`]'s, to a fresh file
-/// under `root`: `<provider>/<scenario>.<unix seconds>-<pid>-<n>.yaml`.
-/// Returns the path, or `None` with nothing to keep or when the write failed.
-async fn write_attempt(
-    root: &Path,
-    provider: &str,
-    scenario: &str,
-    attempt: Option<String>,
-) -> Option<PathBuf> {
-    let redacted = attempt?;
-    let seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
-    let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = root.join(provider).join(format!(
-        "{}.{seconds}-{}-{counter}.yaml",
-        scenario
-            .split('/')
-            .map(sanitize_path_segment)
-            .collect::<Vec<_>>()
-            .join("/"),
-        std::process::id()
-    ));
-    write_cassette_atomically(&path, redacted.as_bytes())
-        .await
-        .ok()
-        .map(|()| path)
 }
 
 /// Write `fixture`, a [`DirectRecorder::fixture`], to `cassette_path` once it

@@ -22,11 +22,12 @@
 //! assert_eq!(created[0].delete_url, "https://api.openai.com/v1/responses/resp_1");
 //! ```
 
+use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rig_core::http_client::framing::{Framing, NdjsonFramer, SseEvent, SseFramer};
+use rig_core::http_client::framing::{Framing, NdjsonFramer, SseFramer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -118,12 +119,12 @@ pub fn append(path: &Path, entries: &[LedgerEntry]) {
             .create(true)
             .append(true)
             .open(path)?;
-        let mut lines = String::new();
+        let mut lines = Vec::new();
         for entry in entries {
-            lines.push_str(&serde_json::to_string(entry).map_err(std::io::Error::other)?);
-            lines.push('\n');
+            serde_json::to_writer(&mut lines, entry).map_err(std::io::Error::other)?;
+            lines.push(b'\n');
         }
-        file.write_all(lines.as_bytes())?;
+        file.write_all(&lines)?;
         file.sync_data()
     })();
     if let Err(error) = result {
@@ -170,11 +171,8 @@ pub(crate) fn record_created(
 /// ([`finish`](Self::finish)). Each resource is written once.
 pub(crate) struct ReplyLedger {
     target: Arc<LedgerTarget>,
-    kind: ResourceKind,
-    path: String,
-    /// The stream's framer; `None` for a body read whole.
-    frames: Option<Frames>,
-    written: Vec<String>,
+    resources: Creations,
+    frames: Frames,
 }
 
 impl ReplyLedger {
@@ -190,25 +188,41 @@ impl ReplyLedger {
             return None;
         }
         let path = super::uri_path(request.uri);
-        let kind = creates(&target.provider, request.method, &path, request.body)?;
         Some(Self {
+            resources: Creations::for_request(
+                &target.provider,
+                request.method,
+                &path,
+                request.body,
+            )?,
             target,
-            kind,
-            path: request_path(&path).to_owned(),
-            frames: framing.and_then(Frames::of),
-            written: Vec::new(),
+            frames: match framing {
+                Some(Framing::Sse) => Frames::Events(SseFramer::new()),
+                Some(Framing::Ndjson) => Frames::Lines(NdjsonFramer::new()),
+                Some(Framing::Chunks | Framing::Whole) | None => Frames::Whole,
+            },
         })
     }
 
     /// Write what the frames `chunk` completes created.
     pub(crate) fn push(&mut self, chunk: &[u8]) {
-        let documents = match &mut self.frames {
-            // A frame too large for the reader fails the reply itself.
-            Some(Frames::Events(framer)) => event_documents(framer.push(chunk).flatten()),
-            Some(Frames::Lines(framer)) => line_documents(framer.push(chunk).flatten()),
-            None => return,
+        let write = |document| self.resources.entry(&self.target, document);
+        let entries: Vec<_> = match &mut self.frames {
+            Frames::Whole => return,
+            Frames::Events(framer) => framer
+                .push(chunk)
+                .flatten()
+                .filter_map(|event| serde_json::from_str(&event.data).ok())
+                .filter_map(write)
+                .collect(),
+            Frames::Lines(framer) => framer
+                .push(chunk)
+                .flatten()
+                .filter_map(|line| serde_json::from_slice(&line).ok())
+                .filter_map(write)
+                .collect(),
         };
-        self.write(&documents);
+        append(&self.target.path, &entries);
     }
 
     /// The reply ended with `body`: write what a body read whole created, or
@@ -216,74 +230,31 @@ impl ReplyLedger {
     /// frame's end; its other frames were written as they completed.
     pub(crate) fn finish(mut self, body: &[u8]) {
         let documents = match &mut self.frames {
-            Some(Frames::Events(framer)) => event_documents(
-                framer
-                    .finish_recording()
-                    .events
-                    .into_iter()
-                    .map(|(event, _)| event),
-            ),
-            Some(Frames::Lines(framer)) => line_documents(framer.finish()),
-            None => response_documents(body),
+            Frames::Whole => response_documents(body),
+            Frames::Events(framer) => framer
+                .finish_recording()
+                .events
+                .into_iter()
+                .filter_map(|(event, _)| serde_json::from_str(&event.data).ok())
+                .collect(),
+            Frames::Lines(framer) => framer
+                .finish()
+                .and_then(|line| serde_json::from_slice(&line).ok())
+                .into_iter()
+                .collect(),
         };
-        self.write(&documents);
-    }
-
-    fn write(&mut self, documents: &[Value]) {
-        let target = &self.target;
-        let entries: Vec<LedgerEntry> = new_resources(
-            &target.provider,
-            &target.origin,
-            self.kind,
-            &self.path,
-            documents,
-            &mut self.written,
-        )
-        .into_iter()
-        .map(|resource| {
-            LedgerEntry::Created(CreatedResource {
-                scenario: target.scenario.clone(),
-                ..resource
-            })
-        })
-        .collect();
-        append(&target.path, &entries);
+        let entries: Vec<_> = documents
+            .into_iter()
+            .filter_map(|document| self.resources.entry(&self.target, document))
+            .collect();
+        append(&self.target.path, &entries);
     }
 }
 
-/// A framed stream's framer.
 enum Frames {
+    Whole,
     Events(SseFramer),
     Lines(NdjsonFramer),
-}
-
-impl Frames {
-    /// The framer of `framing`; `None` for a body read whole.
-    fn of(framing: Framing) -> Option<Self> {
-        match framing {
-            Framing::Sse => Some(Self::Events(SseFramer::new())),
-            Framing::Ndjson => Some(Self::Lines(NdjsonFramer::new())),
-            Framing::Whole | Framing::Chunks => None,
-        }
-    }
-}
-
-/// The JSON documents `lines` hold, one per line that parses.
-fn line_documents(lines: impl IntoIterator<Item = Vec<u8>>) -> Vec<Value> {
-    lines
-        .into_iter()
-        .filter_map(|line| serde_json::from_slice(&line).ok())
-        .collect()
-}
-
-/// The JSON documents `events` hold; a heartbeat, with only whitespace for
-/// data, holds none.
-fn event_documents(events: impl IntoIterator<Item = SseEvent>) -> Vec<Value> {
-    events
-        .into_iter()
-        .filter(|event| !event.data.trim().is_empty())
-        .filter_map(|event| serde_json::from_str(&event.data).ok())
-        .collect()
 }
 
 /// The resources a successful reply created. `origin` is the provider's
@@ -298,70 +269,63 @@ pub fn created_resources(
     request_body: &[u8],
     response_body: &[u8],
 ) -> Vec<CreatedResource> {
-    let Some(kind) = creates(provider, method, path, request_body) else {
+    let Some(mut resources) = Creations::for_request(provider, method, path, request_body) else {
         return Vec::new();
     };
-    new_resources(
-        provider,
-        origin,
-        kind,
-        request_path(path),
-        &response_documents(response_body),
-        &mut Vec::new(),
-    )
+    response_documents(response_body)
+        .into_iter()
+        .filter_map(|document| resources.take(provider, origin, "", document))
+        .collect()
 }
 
-/// The `kind` resources `documents` name on `provider` at `origin` for a
-/// request to `path`, each once and none whose id `seen` holds; `seen` gains
-/// their ids, so a reader of a stream keeps it across chunks. Their
-/// `scenario` is the caller's to set.
-fn new_resources(
-    provider: &str,
-    origin: &str,
+/// One creating route and the ids already reported for this reply.
+struct Creations {
     kind: ResourceKind,
-    path: &str,
-    documents: &[Value],
-    seen: &mut Vec<String>,
-) -> Vec<CreatedResource> {
-    let mut created = Vec::new();
-    for id in documents
-        .iter()
-        .filter_map(|document| created_id(kind, document))
-    {
-        if seen.contains(&id) {
-            continue;
+    path: String,
+    seen: HashSet<String>,
+}
+
+impl Creations {
+    fn for_request(provider: &str, method: &str, path: &str, body: &[u8]) -> Option<Self> {
+        if !method.eq_ignore_ascii_case("POST") {
+            return None;
         }
-        seen.push(id.clone());
-        created.push(CreatedResource {
-            provider: provider.to_owned(),
-            scenario: String::new(),
+        let path = path.split('?').next()?.trim_end_matches('/');
+        let kind = resource_kind(provider, path)?;
+        if matches!(kind, ResourceKind::Response | ResourceKind::Interaction)
+            && serde_json::from_slice::<Value>(body)
+                .is_ok_and(|request| request.get("store") == Some(&Value::Bool(false)))
+        {
+            return None;
+        }
+        Some(Self {
             kind,
-            delete_url: delete_url(kind, origin, path, &id),
-            id,
-        });
+            path: path.to_owned(),
+            seen: HashSet::new(),
+        })
     }
-    created
-}
 
-/// `path` without its query or a trailing slash.
-fn request_path(path: &str) -> &str {
-    path.split('?').next().unwrap_or(path).trim_end_matches('/')
-}
-
-/// The kind of resource a `method path` request with `request_body` creates
-/// on `provider`: a `POST` to a creating route, unless a Responses or
-/// Interactions request sets `store: false`.
-fn creates(provider: &str, method: &str, path: &str, request_body: &[u8]) -> Option<ResourceKind> {
-    if !method.eq_ignore_ascii_case("POST") {
-        return None;
+    fn entry(&mut self, target: &LedgerTarget, document: Value) -> Option<LedgerEntry> {
+        self.take(&target.provider, &target.origin, &target.scenario, document)
+            .map(LedgerEntry::Created)
     }
-    let kind = resource_kind(provider, request_path(path))?;
-    let stores = serde_json::from_slice::<Value>(request_body)
-        .ok()
-        .and_then(|request| request.get("store").and_then(Value::as_bool))
-        .unwrap_or(true);
-    let opted_out = matches!(kind, ResourceKind::Response | ResourceKind::Interaction) && !stores;
-    (!opted_out).then_some(kind)
+
+    fn take(
+        &mut self,
+        provider: &str,
+        origin: &str,
+        scenario: &str,
+        document: Value,
+    ) -> Option<CreatedResource> {
+        let id = created_id(self.kind, &document)?;
+        self.seen.insert(id.to_owned()).then(|| CreatedResource {
+            provider: provider.to_owned(),
+            scenario: scenario.to_owned(),
+            kind: self.kind,
+            delete_url: delete_url(self.kind, origin, &self.path, id),
+            id: id.to_owned(),
+        })
+    }
 }
 
 fn resource_kind(provider: &str, path: &str) -> Option<ResourceKind> {
@@ -383,7 +347,7 @@ fn resource_kind(provider: &str, path: &str) -> Option<ResourceKind> {
 
 /// The id a creation reply names: the object's `id`, or a Gemini resource
 /// `name`. A stream names it on its creation event.
-fn created_id(kind: ResourceKind, document: &Value) -> Option<String> {
+fn created_id(kind: ResourceKind, document: &Value) -> Option<&str> {
     let owner = match kind {
         ResourceKind::Response => document.get("response").unwrap_or(document),
         ResourceKind::Interaction => document.get("interaction").unwrap_or(document),
@@ -399,7 +363,6 @@ fn created_id(kind: ResourceKind, document: &Value) -> Option<String> {
         .get(field)
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
-        .map(str::to_owned)
 }
 
 fn delete_url(kind: ResourceKind, origin: &str, path: &str, id: &str) -> String {

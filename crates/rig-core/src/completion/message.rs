@@ -567,6 +567,22 @@ impl ToolCall {
         ])
     }
 
+    /// Rename a replayed call. Only a current item with a rewritable id slot
+    /// can remain current under the new id.
+    pub(crate) fn renamed(&self, id: CallId, rewritable: bool) -> Self {
+        let mut call = Self::new(id, self.function.clone());
+        call.native = self.native.clone().map(|mut native| {
+            if rewritable && self.native_is_current(&native) {
+                native.fingerprint = call.fingerprint();
+                native.baseline = call.baseline();
+            } else {
+                native.edited = true;
+            }
+            native
+        });
+        call
+    }
+
     /// A call with `id` and no provider item.
     pub fn new(id: CallId, function: ToolFunction) -> Self {
         Self {

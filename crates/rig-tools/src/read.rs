@@ -91,7 +91,11 @@ impl Seen {
     /// Notes that the file `path` held `text`, all of it: its hash, and the
     /// text itself, which a text seen longer ago may make room for.
     pub fn saw_whole(&self, path: &Path, text: &str) {
-        let hash = content_hash(text.as_bytes());
+        self.remember(path, content_hash(text.as_bytes()), text);
+    }
+
+    /// `hash` must be the verified hash of the whole `text`.
+    fn remember(&self, path: &Path, hash: ContentHash, text: &str) {
         let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         seen.hashes.insert(path.to_path_buf(), hash.clone());
         seen.drop_text(path);
@@ -175,7 +179,7 @@ impl ReadArgs {
     /// ```
     pub fn show(&self, text: &str) -> String {
         let (first, limit) = self.span();
-        lines_from(text, first, limit, MAX_BYTES).0
+        show_lines(text, first, limit, MAX_BYTES)
     }
 
     /// The first line this read shows, from 1, and how many lines at most.
@@ -266,15 +270,13 @@ impl Tool for Read {
             let excerpt = workspace
                 .excerpt(&path, first, limit)
                 .map_err(|error| text_error(&shown, error))?;
-            let asked = excerpt.text.lines().take(limit).collect();
-            let endings = excerpt.endings;
             let (output, lines) = show(
-                asked,
+                excerpt.text.lines().take(limit).collect(),
                 first,
                 excerpt.total,
                 MAX_BYTES,
                 Some(&shown),
-                endings,
+                excerpt.endings,
             );
             let hash = excerpt.hash;
             // A read that got the whole file leaves its text for an edit.
@@ -284,7 +286,7 @@ impl Tool for Read {
                 .or((first == 1 && excerpt.total <= limit).then_some(excerpt.text.as_str()))
                 .filter(|whole| content_hash(whole.as_bytes()) == hash);
             match whole {
-                Some(whole) => seen.saw_whole(&path, whole),
+                Some(whole) => seen.remember(&path, hash.clone(), whole),
                 None => seen.saw(&path, hash.clone()),
             }
             let read = FileRead::new(shown, hash).with_lines(lines);
@@ -321,21 +323,16 @@ fn cut_of(lines: LinesShown) -> Option<OutputCut> {
 /// that lets the asked lines fit `max_bytes`, as in a file of long lines,
 /// but never below 100 characters.
 pub fn show_lines(text: &str, first: usize, limit: usize, max_bytes: usize) -> String {
-    lines_from(text, first, limit, max_bytes).0
+    let first = first.max(1);
+    let asked = text.lines().skip(first - 1).take(limit).collect();
+    let endings = Some(Endings::of(text));
+    show(asked, first, text.lines().count(), max_bytes, None, endings).0
 }
 
 /// The narrowest a line is cut to so that more lines fit.
 const MIN_LINE_CHARS: usize = 100;
 
-/// [`show_lines`], and which lines it shows.
-fn lines_from(text: &str, first: usize, limit: usize, max_bytes: usize) -> (String, LinesShown) {
-    let first = first.max(1);
-    let asked = text.lines().skip(first - 1).take(limit).collect();
-    let endings = Some(Endings::of(text));
-    show(asked, first, text.lines().count(), max_bytes, None, endings)
-}
-
-/// [`lines_from`] given the lines `asked`, from line `first` (from 1) of
+/// [`show_lines`] given the lines `asked`, from line `first` (from 1) of
 /// a file of `total` lines. With the file's `path`, the note on the lines
 /// cut says how to read on in the first of them; with its line `endings`,
 /// a last line says when they are not LF.
@@ -349,58 +346,53 @@ fn show(
 ) -> (String, LinesShown) {
     let width = width(&asked, max_bytes);
     let mut out = String::new();
-    let mut shown = 0;
+    let mut lines = LinesShown {
+        first,
+        count: 0,
+        total,
+    };
     let mut cut = 0;
     // The first line cut, its number, and the bytes shown of it.
     let mut first_cut = None;
-    for (at, line) in asked.iter().enumerate() {
+    for line in &asked {
         let part = excerpt(line, None, width);
         let text = part.shown();
         // The first line always shows, so a read always makes progress.
-        if shown > 0 && out.len() + text.len() + 1 > max_bytes {
+        if lines.count > 0 && out.len() + text.len() + 1 > max_bytes {
             break;
         }
         out.push_str(&text);
         if part.is_cut() {
             cut += 1;
-            first_cut = first_cut.or(Some((first + at, part.kept().len(), line.len())));
+            first_cut.get_or_insert((first + lines.count, part.kept().len(), line.len()));
         }
         out.push('\n');
-        shown += 1;
+        lines.count += 1;
     }
-    let last = first - 1 + shown;
+    let last = first - 1 + lines.count;
+    let kb = max_bytes / 1024;
     if cut > 0 {
-        let _ = write!(
-            out,
-            "[{cut} {} cut at {width} characters{}",
-            if cut == 1 { "line was" } else { "lines were" },
-            if width < MAX_LINE_CHARS {
-                format!(
-                    " to fit {} KB; a smaller limit shows more of each",
-                    max_bytes / 1024
-                )
-            } else {
-                String::new()
-            }
-        );
+        let subject = if cut == 1 { "line was" } else { "lines were" };
+        let _ = write!(out, "[{cut} {subject} cut at {width} characters");
+        if width < MAX_LINE_CHARS {
+            let _ = write!(out, " to fit {kb} KB; a smaller limit shows more of each");
+        }
         if let (Some(path), Some((number, kept, bytes))) = (path.and_then(shell_path), first_cut) {
             out.push_str(&read_on(&path, cut, number, kept, bytes));
         }
         out.push_str("]\n");
     }
     if last < total {
-        let full = shown < asked.len();
-        let _ = writeln!(
+        let _ = write!(
             out,
-            "[{} more lines; read on with offset {}{}]",
+            "[{} more lines; read on with offset {}",
             total - last,
-            last + 1,
-            if full {
-                format!(", as this read reached its {} KB", max_bytes / 1024)
-            } else {
-                String::new()
-            }
+            last + 1
         );
+        if lines.count < asked.len() {
+            let _ = write!(out, ", as this read reached its {kb} KB");
+        }
+        out.push_str("]\n");
     }
     match endings {
         Some(Endings::Crlf) => out.push_str("[CRLF line endings; edit keeps them]\n"),
@@ -412,18 +404,12 @@ fn show(
     if total == 0 {
         out.push_str("[empty file]\n");
     } else if first > total {
-        out.push_str(&format!(
-            "[offset {first} is past the end: the file has {total} lines]\n"
-        ));
+        let _ = writeln!(
+            out,
+            "[offset {first} is past the end: the file has {total} lines]"
+        );
     }
-    (
-        out,
-        LinesShown {
-            first,
-            count: shown,
-            total,
-        },
-    )
+    (out, lines)
 }
 
 /// What an image of `media_type` is called.

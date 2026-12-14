@@ -556,6 +556,46 @@ impl AgentRun {
         self.chat_history.as_deref().unwrap_or_default()
     }
 
+    /// A cut-off call is no answer even if the partial arguments fit the schema.
+    fn output_refusal(
+        &self,
+        call: &ToolCall,
+        cut_off: bool,
+        output: &str,
+    ) -> Option<(String, Vec<Problem>)> {
+        let name = call.function.name.as_str();
+        if cut_off || call.function.invalid_arguments.is_some() {
+            let (feedback, what) = if cut_off {
+                (
+                    output_limit_feedback(name, output),
+                    "cut off at the output limit",
+                )
+            } else {
+                (
+                    invalid_arguments_feedback(name, output),
+                    "not a JSON object",
+                )
+            };
+            return Some((
+                feedback,
+                vec![Problem {
+                    at: String::new(),
+                    what: what.to_owned(),
+                }],
+            ));
+        }
+        let schema = self.output_schema.as_ref()?;
+        let args = call.function.arguments_value();
+        let problems = rig_core::tool::validate::validate(schema, &args).err()?;
+        let missing = structured_output::missing_required_fields(schema, &args);
+        let feedback = if missing.is_empty() {
+            structured_output::reprompt_schema_problems(name, &response::join_problems(&problems))
+        } else {
+            structured_output::reprompt_missing_fields(name, &missing)
+        };
+        Some((feedback, problems))
+    }
+
     /// Spend both budgets together. A refused answer stays out of history
     /// when there is no room for the correction.
     fn reprompt_for_output(
@@ -750,7 +790,7 @@ impl AgentRun {
             .next()
             .map(|(at, _)| at);
         if output.is_none() && has_tool_calls(&turn.items) {
-            return Err(self.fail(
+            return Err(self.cancel_error(
                 "model-turn retry does not support tool-bearing model turns; use tool-call hooks instead",
             ));
         }
@@ -783,7 +823,11 @@ impl AgentRun {
     /// [`close_pending`](rig_core::conversation::pairing::close_pending) (a pre-resolved
     /// result stands), so it resumes as a canonical transcript.
     pub fn full_history(&self) -> Vec<Message> {
-        self.owned_history(self.closure())
+        let closure = match &self.state {
+            RunState::ExecutingTools(batch, _) => Some(batch.close()),
+            _ => None,
+        };
+        self.owned_history(closure)
     }
 
     /// The input history and the run's messages, then `extra`, as owned
@@ -794,16 +838,6 @@ impl AgentRun {
             .map(|message| Message::clone(message))
             .chain(extra)
             .collect()
-    }
-
-    /// The user message closing the batch the host was told to run, while
-    /// it has not answered every call: the results so far, then the rest
-    /// closed.
-    fn closure(&self) -> Option<Message> {
-        let RunState::ExecutingTools(batch, _) = &self.state else {
-            return None;
-        };
-        Some(batch.interrupt())
     }
 
     /// Whether the run reached [`AgentRunStep::Done`].
@@ -823,16 +857,6 @@ impl AgentRun {
     /// hooks terminates the run, carrying [`Self::canonical_history`].
     pub fn cancel_error(&self, reason: impl Into<String>) -> PromptError {
         PromptError::cancelled(self.canonical_history(), reason)
-    }
-
-    /// [`Self::cancel_error`], then fail the run, its history ending as the
-    /// error's does.
-    fn fail(&mut self, reason: impl Into<String>) -> PromptError {
-        let error = self.cancel_error(reason);
-        let closure = self.closure();
-        self.history.commit(closure);
-        self.state = RunState::Failed;
-        error
     }
 
     /// The [`AgentRunStep::CallModel`] for the current turn.
@@ -952,57 +976,12 @@ impl AgentRun {
                     calls.next().map(|(at, call)| (at, call, 1 + calls.count()))
                 };
                 if let Some((position, tool_call, output_tool_calls)) = submission {
-                    let output_tool_name = tool_call.function.name.as_str();
-                    let args = tool_call.function.arguments_value();
-                    let output = args.to_string();
-
-                    // A call the reply was cut off in is no answer, whatever
-                    // its arguments: the model is told to send less while
-                    // the budget lasts. Arguments that are not a JSON object
-                    // are no answer either, and missing fields keep their
-                    // own, more pointed reprompt.
-                    let refusal = if cut_off.contains(&position) {
-                        let raw = tool_call.function.raw_arguments();
-                        Some((
-                            output_limit_feedback(output_tool_name, &raw),
-                            raw,
-                            vec![Problem {
-                                at: String::new(),
-                                what: "cut off at the output limit".to_owned(),
-                            }],
-                        ))
-                    } else if let Some(raw) = &tool_call.function.invalid_arguments {
-                        Some((
-                            invalid_arguments_feedback(output_tool_name, raw),
-                            raw.clone(),
-                            vec![Problem {
-                                at: String::new(),
-                                what: "not a JSON object".to_owned(),
-                            }],
-                        ))
-                    } else {
-                        self.output_schema.as_ref().and_then(|schema| {
-                            let problems =
-                                rig_core::tool::validate::validate(schema, &args).err()?;
-                            let missing = structured_output::missing_required_fields(schema, &args);
-                            let feedback = if missing.is_empty() {
-                                structured_output::reprompt_schema_problems(
-                                    output_tool_name,
-                                    &response::join_problems(&problems),
-                                )
-                            } else {
-                                structured_output::reprompt_missing_fields(
-                                    output_tool_name,
-                                    &missing,
-                                )
-                            };
-                            Some((feedback, output.clone(), problems))
-                        })
-                    };
-                    if let Some((feedback, answer, problems)) = refusal {
-                        // Borrow the name from the policy so the correction can move the items.
+                    let output = tool_call.function.raw_arguments();
+                    if let Some((feedback, problems)) =
+                        self.output_refusal(tool_call, cut_off.contains(&position), &output)
+                    {
                         return self.reprompt_for_output(
-                            answer,
+                            output,
                             policy.output_tool(),
                             problems,
                             |history| {
@@ -1041,7 +1020,9 @@ impl AgentRun {
                     self.history.commit(assistant_turn(head, items));
                     // Output retries are budgeted per finalization attempt, not per run.
                     self.output_retries = 0;
-                    self.accept_batch(ToolBatch { slots }, policy);
+                    self.state = RunState::ExecutingTools(ToolBatch { slots }, policy);
+                    // A whole-turn skip may have answered the entire batch.
+                    self.answer_all([])?;
                     self.next_step()
                 } else {
                     // Tool mode still accepts a valid JSON text answer. Ordinary
@@ -1106,8 +1087,7 @@ impl AgentRun {
             ));
         }
 
-        let call = self.completion_call(turn.usage, turn.identity, turn.finish_reason, turn.raw);
-        self.push_completion_call(call);
+        self.record_completion(turn.usage, turn.identity, turn.finish_reason, turn.raw);
         let turn = TurnState {
             head: turn.head,
             items: turn.choice,
@@ -1118,28 +1098,24 @@ impl AgentRun {
         Ok(self.advance_resolution(turn, 0, None, false))
     }
 
-    /// This run's next completion call, carrying `raw`.
-    fn completion_call(
-        &self,
+    /// Bill the attempt once, returning the same entry for a streamed receipt.
+    fn record_completion(
+        &mut self,
         usage: Usage,
         identity: ResponseIdentity,
         finish_reason: Option<FinishReason>,
         raw: serde_json::Value,
-    ) -> CompletionCall {
-        CompletionCall {
-            call_index: self.completion_call_index,
+    ) -> &CompletionCall {
+        self.usage += usage;
+        let call_index = self.completion_call_index;
+        self.completion_call_index += 1;
+        self.completion_calls.push_mut(CompletionCall {
+            call_index,
             usage,
             identity,
             finish_reason,
             raw,
-        }
-    }
-
-    /// Record `call` and aggregate its usage.
-    fn push_completion_call(&mut self, call: CompletionCall) {
-        self.completion_call_index += 1;
-        self.usage += call.usage;
-        self.completion_calls.push(call);
+        })
     }
 
     /// Build the run's final [`PromptResponse`], park it in
@@ -1377,14 +1353,13 @@ impl AgentRun {
         &mut self,
         answers: impl IntoIterator<Item = ToolAnswer>,
     ) -> Result<(), PromptError> {
-        let RunState::ExecutingTools(batch, policy) = &self.state else {
+        let RunState::ExecutingTools(batch, _) = &mut self.state else {
             return Err(self.protocol_violation("answer called without a pending CallTools step"));
         };
-        // The turn stays put until the batch is answered, so it names the batch.
-        let (mut batch, policy, turn) = (batch.clone(), policy.clone(), self.current_turn);
-        // A run-ending answer leaves its slot open for the closure, so it is
-        // held by call index until every answer has been checked.
-        let mut ends = BTreeMap::new();
+        let turn = self.current_turn;
+        // Stage only this submission. Call order decides which stop wins,
+        // but submission order decides which protocol violation to report.
+        let mut staged = BTreeMap::new();
         let mut any_executed = false;
         for ToolAnswer {
             turn: issued,
@@ -1399,7 +1374,10 @@ impl AgentRun {
                         "answer for tool call id `{call}` of model turn {issued}, but the pending calls are from turn {turn}"
                     )));
                 }
-                _ if ends.contains_key(&index) => {
+                (slot, _)
+                    if matches!(slot, Some(ToolSlot::Answered(_)))
+                        || staged.contains_key(&index) =>
+                {
                     return Err(self.protocol_violation(&format!(
                         "answer for tool call id `{call}` that is already answered"
                     )));
@@ -1407,26 +1385,13 @@ impl AgentRun {
                 (Some(ToolSlot::Execute(tool_call)), AnswerKind::Executed(result))
                     if tool_call.id == call =>
                 {
-                    if !result.is_skipped() {
-                        any_executed = true;
-                    }
-                    UserContent::ToolResult(tool_call.answer(&result))
+                    any_executed |= !result.is_skipped();
+                    Ok(UserContent::ToolResult(tool_call.answer(&result)))
                 }
                 (Some(ToolSlot::Malformed(tool_call)), AnswerKind::Malformed(action))
                     if tool_call.id == call =>
                 {
-                    match malformed_answer(tool_call, action) {
-                        Ok(content) => content,
-                        Err(end) => {
-                            ends.insert(index, end);
-                            continue;
-                        }
-                    }
-                }
-                (Some(ToolSlot::Answered(_)), _) => {
-                    return Err(self.protocol_violation(&format!(
-                        "answer for tool call id `{call}` that is already answered"
-                    )));
+                    malformed_answer(tool_call, action)
                 }
                 _ => {
                     return Err(self.protocol_violation(&format!(
@@ -1434,40 +1399,35 @@ impl AgentRun {
                     )));
                 }
             };
-            if let Some(slot) = batch.slots.get_mut(index) {
-                *slot = ToolSlot::Answered(content);
+            staged.insert(index, content);
+        }
+        self.effect_committed |= any_executed;
+        let mut first_end = None;
+        for (index, answer) in staged {
+            match answer {
+                Ok(content) => {
+                    if let Some(slot) = batch.slots.get_mut(index) {
+                        *slot = ToolSlot::Answered(content);
+                    }
+                }
+                Err(end) => {
+                    first_end.get_or_insert(end);
+                }
             }
         }
-        if any_executed {
-            self.effect_committed = true;
+        if first_end.is_none() && !batch.complete() {
+            return Ok(());
         }
-        if let Some((_, end)) = ends.pop_first() {
-            // The run ends with the other answers kept and the rest of its
-            // batch closed, as the error reports it.
-            self.state = RunState::ExecutingTools(batch, policy);
+        self.history.commit([batch.close()]);
+        if let Some(end) = first_end {
+            self.state = RunState::Failed;
             return Err(match end {
-                Ok(reason) => self.fail(reason),
-                Err(error) => {
-                    let closure = self.closure();
-                    self.history.commit(closure);
-                    self.state = RunState::Failed;
-                    error
-                }
+                Ok(reason) => self.cancel_error(reason),
+                Err(error) => error,
             });
         }
-        self.accept_batch(batch, policy);
+        self.state = RunState::READY;
         Ok(())
-    }
-
-    /// A whole-turn skip may already answer a batch at creation.
-    fn accept_batch(&mut self, batch: ToolBatch, policy: TurnPolicy) {
-        self.state = match batch.complete() {
-            Ok(results) => {
-                self.history.commit([results]);
-                RunState::READY
-            }
-            Err(batch) => RunState::ExecutingTools(batch, policy),
-        };
     }
 
     /// Only a suspended turn needs a second copy for diagnostics and retries.
@@ -1538,9 +1498,9 @@ impl AgentRun {
             ));
         }
 
-        let call = self.completion_call(usage, identity, finish_reason, raw);
-        self.push_completion_call(call.clone());
-        Ok(call)
+        Ok(self
+            .record_completion(usage, identity, finish_reason, raw)
+            .clone())
     }
 
     /// The recovery-hook context for an invalid tool call surfaced

@@ -12,8 +12,8 @@ use serde_json::{Map, Value};
 use super::join::Join;
 use super::tools::{MESSAGE, WAIT};
 use super::{
-    Awaiting, Environment, Helper, Lifecycle, ORIGIN, Peers, SubagentsPlugin, Subtask, answered,
-    refused,
+    Awaiting, Environment, Helper, Lifecycle, ORIGIN, Peers, Request, SubagentsPlugin, Subtask,
+    answered, refused,
 };
 use rig_ecs::session_log::Never;
 use rig_harness::prelude::*;
@@ -318,8 +318,10 @@ fn spawn_requested(
                 commands.entity(call).try_insert((
                     super::Awaits(child.id()),
                     Join {
-                        request: asked.clone(),
-                        worker: id.clone(),
+                        request: Request {
+                            id: asked.clone(),
+                            to: id.clone(),
+                        },
                         spawned: false,
                         result: None,
                     },
@@ -379,6 +381,9 @@ fn answer_task(
     else {
         return;
     };
+    let Ok((mut call, join)) = calls.get_mut(of.parent()) else {
+        return;
+    };
     let child = agent.and_then(|agent| agents.get(agent.0).ok());
     // A model of its own and no effort: its model's default, said, as it is
     // not the effort the parent works at.
@@ -391,6 +396,16 @@ fn answer_task(
         _ => "",
     };
     let output = match (&outcome.0, child.map(|(id, _)| id)) {
+        (Ok(_), Some(_)) if task.join.is_some() => match join {
+            Some(mut join) => {
+                join.spawned = true;
+                let Some(result) = join.result.take() else {
+                    return;
+                };
+                result
+            }
+            None => refused("The joined worker is unavailable.".into()),
+        },
         (Ok(_), Some(id)) => answered(format!(
             "Started subagent `{}` on \"{}\". It works in the background; its report will \
              arrive as a message when it is done. Continue it with `message`; /agents shows \
@@ -410,23 +425,7 @@ fn answer_task(
         )),
         (Ok(_), None) => refused("No subagent was started.".to_owned()),
     };
-    if let Ok((mut call, join)) = calls.get_mut(of.parent()) {
-        if task.join.is_some() && outcome.0.is_ok() && child.is_some() {
-            let Some(mut join) = join else {
-                call.decide(
-                    Decider::plugin(ORIGIN),
-                    refused("The joined worker is unavailable.".into()),
-                );
-                return;
-            };
-            join.spawned = true;
-            if let Some(result) = join.result.take() {
-                call.decide(Decider::plugin(ORIGIN), result);
-            }
-        } else {
-            call.decide(Decider::plugin(ORIGIN), output);
-        }
-    }
+    call.decide(Decider::plugin(ORIGIN), output);
 }
 
 /// Retires a helper that does one job when its turn ends.

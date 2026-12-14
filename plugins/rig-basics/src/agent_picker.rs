@@ -175,17 +175,7 @@ impl Agents<'_, '_> {
             .filter(|agent| !self.parents.contains(agent.entity))
             .collect();
         roots.sort_by(|a, b| a.id.0.cmp(&b.id.0));
-        let mut representatives = std::collections::HashMap::new();
-        for root in &roots {
-            let owner = representatives
-                .entry(family(root.id, root.from))
-                .or_insert(root.entity);
-            if Some(root.entity) == main || (Some(*owner) != main && root.from.is_none()) {
-                *owner = root.entity;
-            }
-        }
         let mut counts = std::collections::HashMap::<Entity, usize>::new();
-        let mut hidden = std::collections::HashSet::new();
         let working = |agent| {
             self.agents.get(agent).is_ok_and(|agent| agent.busy)
                 || self
@@ -194,23 +184,30 @@ impl Agents<'_, '_> {
                     .any(|child| self.agents.get(child).is_ok_and(|child| child.busy))
         };
         if self.grouping.0 {
+            let mut representatives = std::collections::HashMap::new();
             for root in &roots {
+                let owner = representatives
+                    .entry(family(root.id, root.from))
+                    .or_insert(root.entity);
+                if Some(root.entity) == main || (Some(*owner) != main && root.from.is_none()) {
+                    *owner = root.entity;
+                }
+            }
+            roots.retain(|root| {
                 if let Some(&owner) = representatives.get(family(root.id, root.from))
                     && owner != root.entity
                     && !working(root.entity)
                 {
-                    hidden.insert(root.entity);
                     *counts.entry(owner).or_default() += 1;
+                    return false;
                 }
-            }
-        }
-        let listed = roots
-            .iter()
-            .filter(|root| !hidden.contains(&root.entity))
-            .flat_map(|root| {
-                std::iter::once(root.entity)
-                    .chain(self.spawned.iter_descendants_depth_first(root.entity))
+                true
             });
+        }
+        let listed = roots.iter().flat_map(|root| {
+            std::iter::once(root.entity)
+                .chain(self.spawned.iter_descendants_depth_first(root.entity))
+        });
         let (mut items, mut selected) = (Vec::new(), 0);
         for listed in listed.filter_map(|listed| self.agents.get(listed).ok()) {
             if Some(listed.entity) == agent {

@@ -218,18 +218,23 @@ impl Awaiting {
         id
     }
 
-    /// Takes off the requests a message by `author` reports on: when it
-    /// names one of the requests to its agent, that one and those to the
-    /// same agent before it. Returns whether any request was removed.
+    /// The prefix a report names. Only requests to its author are covered.
+    fn through(&self, author: &Author) -> Option<std::ops::RangeToInclusive<usize>> {
+        let from = author.from.as_ref()?;
+        let named = author.request.as_ref()?;
+        self.0
+            .iter()
+            .rposition(|r| &r.to.0 == from && &r.id == named)
+            .map(|last| ..=last)
+    }
+
     fn settle(&mut self, author: &Author) -> bool {
-        let (Some(from), Some(named)) = (&author.from, &author.request) else {
+        let Some(prefix) = self.through(author) else {
             return false;
         };
-        let to = |request: &Request| request.to.0 == *from;
-        let Some(last) = self.0.iter().rposition(|r| to(r) && r.id == *named) else {
-            return false;
-        };
-        self.0.extract_if(..=last, |r| to(r)).for_each(drop);
+        self.0
+            .extract_if(prefix, |r| Some(&r.to.0) == author.from.as_ref())
+            .for_each(drop);
         true
     }
 }

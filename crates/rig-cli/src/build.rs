@@ -10,7 +10,7 @@
 //! Every process it starts comes from the launch ([`Launch`]), so none
 //! inherits a secret.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::fs::File;
@@ -242,9 +242,8 @@ fn compile_logged(
     )?;
     // `/reload` shows the latest of these lines and of cargo's.
     log.say("Compiling the agent…");
-    let mut command = cargo(launch, dir);
+    let mut command = cargo(launch, dir, log);
     command.args(["build", "--package", PACKAGE]);
-    log.show_progress(launch, &mut command);
     let status = log.run(command)?;
     if !status.success() {
         return Err(format!("cargo could not build the agent ({status})").into());
@@ -475,7 +474,7 @@ pub fn artifact(home: &Home) -> PathBuf {
 /// cargo in the agent project in `dir`, with stdout discarded and stderr
 /// piped, for [`BuildLog::run`] to pass on. Without colors, so the log and
 /// the first errors read as plain text.
-fn cargo(launch: &Launch, dir: &Path) -> Command {
+fn cargo(launch: &Launch, dir: &Path, log: &mut BuildLog) -> Command {
     let mut command = launch.build_child(Purpose::Cargo);
     command
         .current_dir(dir)
@@ -485,22 +484,21 @@ fn cargo(launch: &Launch, dir: &Path) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    command
-}
-
-/// Keeps cargo's progress bar on a terminal, which cargo no longer sees
-/// through the pipe; whether it did. A caller's own settings win.
-fn show_progress(launch: &Launch, command: &mut Command) -> bool {
-    if std::io::stderr().is_terminal()
+    // Keep the progress bar through the pipe on Unix terminals only.
+    // Cargo itself does not erase redrawn frames on Windows.
+    log.erase = false;
+    if cfg!(unix)
+        && log.output == BuildOutput::Live
+        && std::io::stderr().is_terminal()
         && std::env::var_os("CARGO_TERM_PROGRESS_WHEN").is_none()
         && let Some(width) = terminal_width(launch)
     {
         command
             .env("CARGO_TERM_PROGRESS_WHEN", "always")
             .env("CARGO_TERM_PROGRESS_WIDTH", width.to_string());
-        return true;
+        log.erase = true;
     }
-    false
+    command
 }
 
 /// The terminal's width in columns: `COLUMNS`, else `stty size`.
@@ -532,7 +530,8 @@ struct BuildLog {
     path: PathBuf,
     /// `None` when the file could not be written; the build goes on.
     file: Option<File>,
-    lines: Vec<String>,
+    /// Only the first error and following lines can affect a failure.
+    errors: Vec<String>,
     output: BuildOutput,
     /// Where it shows what `output` shows: stderr, but in tests.
     shown: Box<dyn Write>,
@@ -550,9 +549,6 @@ struct BuildLog {
     erase: bool,
     /// Whether the last byte shown was a `\r`, which a `\n` may end.
     after_cr: bool,
-    /// The lines the last `cargo tree` said besides its progress, which
-    /// [`Self::end_segment`] keeps back.
-    held: Vec<Vec<u8>>,
 }
 
 impl BuildLog {
@@ -570,7 +566,7 @@ impl BuildLog {
         Self {
             path,
             file,
-            lines: Vec::new(),
+            errors: Vec::new(),
             output,
             shown,
             headers: Vec::new(),
@@ -579,7 +575,6 @@ impl BuildLog {
             blocked_since: None,
             erase: false,
             after_cr: false,
-            held: Vec::new(),
         }
     }
 
@@ -602,15 +597,9 @@ impl BuildLog {
         {
             self.file = None;
         }
-        self.lines.push(line.to_owned());
-    }
-
-    /// Has `command`, cargo, draw its progress bar when the output is live
-    /// on a terminal. A Windows console may not take the erase sequence,
-    /// which cargo itself writes on Unix only.
-    fn show_progress(&mut self, launch: &Launch, command: &mut Command) {
-        self.erase =
-            cfg!(unix) && self.output == BuildOutput::Live && show_progress(launch, command);
+        if !self.errors.is_empty() || !first_errors([line], 1).is_empty() {
+            self.errors.push(line.to_owned());
+        }
     }
 
     /// Runs `command`, cargo, whose stderr is piped, in a process group of
@@ -618,7 +607,7 @@ impl BuildLog {
     /// of its lines.
     fn run(&mut self, command: Command) -> Result<ExitStatus, Box<dyn Error>> {
         let mut build = Build::spawn(command)?;
-        self.pass_on(&mut build.child, false);
+        self.pass_on(&mut build.child, None);
         Ok(build.child.wait()?)
     }
 
@@ -627,9 +616,9 @@ impl BuildLog {
     /// progress after `\r`, so a status line a lone `\r` ends is a frame,
     /// which is not logged. Through a pipe cargo does not erase the bar's
     /// line before a shorter one, which would keep the bar's tail on screen,
-    /// so on a terminal each `\r` but a `\r\n` erases it. With `hold` it takes whole lines, keeping
-    /// back all but progress ([`Self::end_segment`]).
-    fn pass_on(&mut self, child: &mut Child, hold: bool) {
+    /// so on a terminal each `\r` but a `\r\n` erases it. `cargo tree` holds
+    /// back non-progress lines in `held` in case resolution fails.
+    fn pass_on(&mut self, child: &mut Child, mut held: Option<&mut Vec<u8>>) {
         // A wait of an earlier command is over.
         self.blocked_since = None;
         let Some(stderr) = child.stderr.take() else {
@@ -638,10 +627,7 @@ impl BuildLog {
         // Read on a thread, so a wait for cargo's lock is announced once it
         // passes its time even while cargo prints nothing.
         let chunks = chunks(stderr);
-        let mut segment: Vec<u8> = Vec::new();
-        // The line the last `\r` ended, until the next byte says whether
-        // `\r\n` ended it.
-        let mut redrawn: Option<Vec<u8>> = None;
+        let mut line = Vec::new();
         loop {
             let chunk = match self.blocked_since {
                 Some(since) => {
@@ -660,99 +646,79 @@ impl BuildLog {
                     Err(_) => break,
                 },
             };
-            for &byte in &chunk {
-                if let Some(redrawn) = redrawn.take() {
-                    self.end_redrawn(&redrawn, byte == b'\n', hold);
-                    if byte == b'\n' {
+            for part in chunk.split_inclusive(|&byte| matches!(byte, b'\r' | b'\n')) {
+                if line.ends_with(b"\r") {
+                    self.finish_line(&line, part == b"\n", held.as_deref_mut());
+                    line.clear();
+                    if part == b"\n" {
                         continue;
                     }
                 }
-                if byte != b'\r' && byte != b'\n' {
-                    segment.push(byte);
-                    continue;
+                line.extend_from_slice(part);
+                if line.ends_with(b"\r") || line.ends_with(b"\n") {
+                    self.pass_line(&line, held.is_some());
                 }
-                let line = std::mem::take(&mut segment);
-                let passed = self.end_segment(&line, &[byte], hold);
-                if byte == b'\r' {
-                    redrawn = Some(line);
-                } else if passed {
-                    self.record_segment(&line);
+                if line.ends_with(b"\n") {
+                    self.finish_line(&line, false, held.as_deref_mut());
+                    line.clear();
                 }
             }
         }
-        if let Some(redrawn) = redrawn {
-            self.end_redrawn(&redrawn, false, hold);
-        }
-        if !segment.is_empty() && self.end_segment(&segment, &[], hold) {
-            self.record_segment(&segment);
+        if !line.is_empty() {
+            if !line.ends_with(b"\r") {
+                self.pass_line(&line, held.is_some());
+            }
+            self.finish_line(&line, false, held);
         }
     }
 
-    /// Whether `line`, which `end` ended, is passed on to the log. With
-    /// `hold`, only cargo's progress is shown and passed on, so a long first
-    /// resolve does not look stuck. The rest is held line by line, as
-    /// `cargo build` may say a warning again and rig may explain an error.
-    fn end_segment(&mut self, line: &[u8], end: &[u8], hold: bool) -> bool {
-        if hold && !is_progress(line) {
-            self.held.push(line.to_vec());
-            return false;
+    /// Show a frame immediately, before knowing whether a newline follows.
+    fn pass_line(&mut self, line: &[u8], hold: bool) {
+        if !hold || is_progress(line) {
+            self.announce(&String::from_utf8_lossy(line));
+            if self.announced && self.output == BuildOutput::Live {
+                self.show(line);
+            }
         }
-        self.announce(&String::from_utf8_lossy(line));
-        if self.announced && self.output == BuildOutput::Live {
-            self.show(line);
-            self.show(end);
-        }
-        true
     }
 
-    /// Ends `line`, which a `\r` ended, as `\r\n` when `crlf`, its `\n`
-    /// going where the line went, and logs it unless it is a progress frame.
-    fn end_redrawn(&mut self, line: &[u8], crlf: bool, hold: bool) {
-        if hold && !is_progress(line) {
+    fn finish_line(&mut self, line: &[u8], crlf: bool, held: Option<&mut Vec<u8>>) {
+        if let Some(held) = held
+            && !is_progress(line)
+        {
+            held.extend_from_slice(line.strip_suffix(b"\r").unwrap_or(line));
+            if !line.ends_with(b"\n") {
+                held.push(b'\n');
+            }
             return;
         }
         if crlf && self.announced && self.output == BuildOutput::Live {
             self.show(b"\n");
         }
-        if crlf || !is_progress(line) {
+        if crlf || !line.ends_with(b"\r") || !is_progress(line) {
             self.record_segment(line);
         }
-    }
-
-    /// Logs the lines [`Self::end_segment`] held, and returns them.
-    fn log_held(&mut self) -> Vec<Vec<u8>> {
-        let held = std::mem::take(&mut self.held);
-        for line in &held {
-            self.record_segment(line);
-        }
-        held
     }
 
     /// Shows `chunk`, erasing after each `\r` that no `\n` follows when
     /// [`Self::erase`], as soon as the byte after it shows.
     fn show(&mut self, chunk: &[u8]) {
-        let mut start = 0;
-        for (at, &byte) in chunk.iter().enumerate() {
-            if std::mem::replace(&mut self.after_cr, byte == b'\r') && self.erase && byte != b'\n' {
-                let before = chunk.get(start..at).unwrap_or_default();
-                self.shown.write_all(before).ok();
+        for part in chunk.split_inclusive(|&byte| byte == b'\r') {
+            if self.after_cr && self.erase && !part.starts_with(b"\n") {
                 self.shown.write_all(b"\x1b[K").ok();
-                start = at;
             }
+            self.shown.write_all(part).ok();
+            self.after_cr = part.ends_with(b"\r");
         }
-        self.shown
-            .write_all(chunk.get(start..).unwrap_or_default())
-            .ok();
         self.shown.flush().ok();
     }
 
     fn record_segment(&mut self, segment: &[u8]) {
         let line = String::from_utf8_lossy(segment);
         let line = line.trim_end();
-        if line.trim().is_empty() {
-            return;
+        if !line.is_empty() {
+            self.record(line);
         }
-        self.record(line);
     }
 
     /// Announces work when cargo's `line` shows it fetches or compiles, or it has
@@ -793,13 +759,8 @@ impl BuildLog {
     fn fail(mut self, at: FailedAt, failure: &(dyn std::error::Error + 'static)) -> BuildFailure {
         let reason = failure.to_string();
         let explained = failure.is::<Explained>();
-        let errors = match explained {
-            true => Vec::new(),
-            false => first_errors(self.lines.iter().map(String::as_str), ERROR_LINES)
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-        };
+        let mut errors = std::mem::take(&mut self.errors);
+        errors.truncate(if explained { 0 } else { ERROR_LINES });
         self.record(&format!("build failed: {reason}"));
         BuildFailure {
             at,
@@ -880,25 +841,20 @@ pub fn hold(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Removes the reports of builds no file in [`Home::bin`], nor any build a
 /// launcher holds ([`locks::builds`]), is a copy of.
 fn prune_described(home: &Home) {
-    let held = fs::read_dir(home.runs())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|run| locks::builds(&RunDir::at(run.path())));
-    let stamps: BTreeSet<String> = std::iter::once(home.bin())
+    let entries = |dir: PathBuf| fs::read_dir(dir).into_iter().flatten().flatten();
+    let held = entries(home.runs()).map(|run| locks::builds(&RunDir::at(run.path())));
+    let kept: BTreeSet<_> = std::iter::once(home.bin())
         .chain(held)
-        .flat_map(|directory| fs::read_dir(directory).into_iter().flatten().flatten())
+        .flat_map(entries)
         .filter_map(|entry| stamp(&entry.path()).ok())
         .map(|stamp| home.described(&stamp))
-        .filter_map(|report| Some(report.file_name()?.to_owned()))
-        .map(|name| name.to_string_lossy().into_owned())
         .collect();
     let reports = home.described("-");
     let Some(directory) = reports.parent() else {
         return;
     };
-    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
-        if !stamps.contains(&*entry.file_name().to_string_lossy()) {
+    for entry in entries(directory.to_owned()) {
+        if !kept.contains(&entry.path()) {
             fs::remove_file(entry.path()).ok();
         }
     }
@@ -1014,46 +970,43 @@ fn wait_described(
     #[cfg(unix)]
     stop::kill();
     child.wait().ok();
-    // What it said on stderr until `until`, on one line, since `/reload`
-    // shows the first: a panic's message comes on the line after its
-    // location.
-    let said = |until: Instant| {
-        let mut errors = Vec::new();
-        while let Some(left) = until.checked_duration_since(Instant::now())
-            && let Some(Ok(chunk)) = stderr.as_ref().map(|chunks| chunks.recv_timeout(left))
-        {
-            errors.extend(chunk);
+    let until = match status {
+        Some(status) if status.success() => {
+            return Ok(fs::optional(fs::read_to_string(report))?.unwrap_or_default());
         }
-        String::from_utf8_lossy(&errors)
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with("note: run with `RUST_BACKTRACE"))
-            .collect::<Vec<_>>()
-            .join(" ")
+        Some(_) => deadline,
+        // Give the reader time to drain the killed group's last writes.
+        None => Instant::now() + Duration::from_secs(1),
     };
-    let Some(status) = status else {
-        let late = format!(
-            "it did not describe itself within {} s",
-            timeout.as_secs_f32()
-        );
-        // Its group is gone, so what it said is already read or about to be.
-        let said = said(Instant::now() + Duration::from_secs(1));
-        return Err(if said.is_empty() {
-            late
-        } else {
-            format!("{late}: {said}")
-        }
-        .into());
-    };
-    if status.success() {
-        return Ok(fs::optional(fs::read_to_string(report))?.unwrap_or_default());
+    let mut errors = Vec::new();
+    while let Some(left) = until.checked_duration_since(Instant::now())
+        && let Some(Ok(chunk)) = stderr.as_ref().map(|chunks| chunks.recv_timeout(left))
+    {
+        errors.extend(chunk);
     }
-    let said = said(deadline);
-    Err(if said.is_empty() {
-        format!("describing it failed ({status})").into()
-    } else {
-        said.into()
-    })
+    // `/reload` shows one line. A panic's message follows its location.
+    let said = String::from_utf8_lossy(&errors)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("note: run with `RUST_BACKTRACE"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Err(match status {
+        Some(status) if said.is_empty() => format!("describing it failed ({status})"),
+        Some(_) => said,
+        None => {
+            let late = format!(
+                "it did not describe itself within {} s",
+                timeout.as_secs_f32()
+            );
+            if said.is_empty() {
+                late
+            } else {
+                format!("{late}: {said}")
+            }
+        }
+    }
+    .into())
 }
 
 /// Records `trial`, a build that stopped before it was ready, as rejected,
@@ -1122,29 +1075,50 @@ fn check_bevy(
     rig_version: &str,
     log: &mut BuildLog,
 ) -> Result<(), Box<dyn Error>> {
-    let packages = tree(launch, dir, &[], log).map_err(|failure| {
-        let held = log.log_held();
+    let mut held = Vec::new();
+    let packages = tree(launch, dir, &[], log, &mut held).map_err(|failure| {
         let local = plugins.extras_on().filter_map(|extra| match &extra.source {
             config::Source::Path(path) => Some(path.as_path()),
             _ => None,
         });
         let lock = fs::read_to_string(dir.join("Cargo.lock"));
-        let why = unresolved(failure, &log.lines, local, &lock.unwrap_or_default());
+        let why = unresolved(failure, &log.errors, local, &lock.unwrap_or_default());
         if log.output == BuildOutput::Live && !why.is::<Explained>() {
             log.shown_held_errors = true;
-            for line in &held {
-                log.show(line);
-                log.show(b"\n");
-            }
+            log.show(&held);
         }
         why
     })?;
-    check_rig(&packages, rig_crates, rig_version)?;
-    let Some((bevy, version)) = packages.iter().find_map(|line| {
-        let (name, version) = package(line)?;
-        (["bevy_app", "bevy_ecs"].contains(&name) && version != BEVY_VERSION)
-            .then_some((name, version))
-    }) else {
+    let mut copies = BTreeMap::<_, BTreeSet<_>>::new();
+    let mut foreign = None;
+    for line in packages.lines() {
+        let Some((name, version)) = package(line) else {
+            continue;
+        };
+        if rig_crates.contains(name) {
+            copies
+                .entry(name)
+                .or_default()
+                .insert(line.trim_end_matches(" (*)"));
+        }
+        if matches!(name, "bevy_app" | "bevy_ecs") && version != BEVY_VERSION {
+            foreign.get_or_insert((name, version));
+        }
+    }
+    // Diagnose duplicate Rig crates first, in package and source order.
+    for (name, sources) in copies {
+        let mut sources = sources.into_iter();
+        if let (Some(first), Some(second)) = (sources.next(), sources.next()) {
+            return Err(format!(
+                "the agent project has two copies of `{name}`: {first} and {second}. A plugin \
+                 must use the agent's rig crates: depend on `{name} = \"{rig_version}\"` (a \
+                 version, not a path or git source); with RIG_SOURCE the agent project patches \
+                 that version to the checkout. `rig plugin new` writes it so."
+            )
+            .into());
+        }
+    }
+    let Some((bevy, version)) = foreign else {
         return Ok(());
     };
     // Every package that depends on it, directly or not. cargo cannot say
@@ -1154,13 +1128,14 @@ fn check_bevy(
         dir,
         &["--invert", &format!("{bevy}@{version}")],
         log,
+        &mut held,
     )
-    .unwrap_or_else(|_| {
-        log.log_held();
-        Vec::new()
-    });
+    .unwrap_or_default();
     let culprit = plugins.extras_on().find(|extra| {
-        (dependents.iter()).any(|line| package(line).is_some_and(|(name, _)| name == extra.krate))
+        dependents
+            .lines()
+            .filter_map(package)
+            .any(|(name, _)| name == extra.krate)
     });
     Err(Explained(match culprit {
         Some(plugin) => foreign_bevy(&plugin.krate, &plugin.plugin, version),
@@ -1308,29 +1283,24 @@ fn bevy_pins<'a>(
 /// the version it has `bevy_ecs` at, whichever that is, as a home upgraded
 /// from an older rig keeps its old lock until a resolution succeeds.
 fn bevy_crates(lock: &str) -> BTreeSet<String> {
-    let lock = lock.parse::<config::toml_edit::DocumentMut>().ok();
-    let packages: Vec<(&str, &str)> = lock
-        .as_ref()
-        .and_then(|lock| lock.get("package"))
-        .and_then(Item::as_array_of_tables)
-        .into_iter()
-        .flat_map(|packages| packages.iter())
-        .filter_map(|package| {
-            let name = package.get("name").and_then(Item::as_str)?;
-            Some((name, package.get("version").and_then(Item::as_str)?))
-        })
-        .collect();
-    let bevy = packages.iter().find(|(name, _)| *name == "bevy_ecs");
-    let locked = (packages.iter())
-        .filter(|(name, version)| {
-            name.starts_with("bevy_") && bevy.is_some_and(|(_, bevy)| bevy == version)
-        })
-        .map(|(name, _)| *name);
-    NAMED_BEVY
-        .into_iter()
-        .chain(locked)
-        .map(str::to_owned)
-        .collect()
+    let mut names = BTreeSet::from(NAMED_BEVY.map(str::to_owned));
+    if let Ok(lock) = lock.parse::<config::toml_edit::DocumentMut>()
+        && let Some(packages) = lock.get("package").and_then(Item::as_array_of_tables)
+    {
+        let versions = || {
+            packages
+                .iter()
+                .filter_map(|p| Some((p.get("name")?.as_str()?, p.get("version")?.as_str()?)))
+        };
+        if let Some((_, bevy)) = versions().find(|(name, _)| *name == "bevy_ecs") {
+            for (name, version) in versions() {
+                if version == bevy && name.starts_with("bevy_") {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    names
 }
 
 /// The Bevy crates a plugin names: `bevy`, and those `rig plugin new`
@@ -1397,56 +1367,26 @@ fn takes_bevy(wanted: &str) -> Option<bool> {
     })
 }
 
-/// Fails, in plain words, when a plugin pulls in a second copy of one of
-/// the `rig_crates` the agent uses, such as rig-harness from crates.io
-/// beside the checkout's: its types would not be the agent's, which are at
-/// `rig_version`.
-fn check_rig(
-    packages: &[String],
-    rig_crates: &BTreeSet<String>,
-    rig_version: &str,
-) -> Result<(), Box<dyn Error>> {
-    for name in rig_crates {
-        let mut copies: Vec<&str> = packages
-            .iter()
-            .map(|line| line.trim_end_matches(" (*)"))
-            .filter(|line| package(line).is_some_and(|(package, _)| package == name.as_str()))
-            .collect();
-        copies.sort_unstable();
-        copies.dedup();
-        if let [first, second, ..] = copies.as_slice() {
-            return Err(format!(
-                "the agent project has two copies of `{name}`: {first} and {second}. A plugin \
-                 must use the agent's rig crates: depend on `{name} = \"{rig_version}\"` (a \
-                 version, not a path or git source); with RIG_SOURCE the agent project patches \
-                 that version to the checkout. `rig plugin new` writes it so."
-            )
-            .into());
-        }
-    }
-    Ok(())
-}
-
 /// The lines of `cargo tree` over the agent project in `dir` with `args`, one
 /// package per line, as `name vVERSION (source)`. `log` passes on cargo's
-/// progress and holds the rest ([`BuildLog::end_segment`]).
+/// progress and records the remaining output in `held` only on failure.
 fn tree(
     launch: &Launch,
     dir: &Path,
     args: &[&str],
     log: &mut BuildLog,
-) -> Result<Vec<String>, Box<dyn Error>> {
-    let mut command = cargo(launch, dir);
+    held: &mut Vec<u8>,
+) -> Result<String, Box<dyn Error>> {
+    let mut command = cargo(launch, dir, log);
     command
         .args(["tree", "--prefix", "none", "--format", "{p}"])
         .args(args)
         .stdout(Stdio::piped());
-    log.show_progress(launch, &mut command);
     let mut build = Build::spawn(command)?;
     let child = &mut build.child;
     // Read on its own thread, so neither pipe fills while the other is read.
     let out = child.stdout.take().map(chunks);
-    log.pass_on(child, true);
+    log.pass_on(child, Some(held));
     // What is written next would not cover a frame left on the line, nor,
     // through a pipe, start a line of its own.
     if log.announced && log.erase {
@@ -1455,15 +1395,19 @@ fn tree(
         log.show(b"\n");
     }
     let stdout: Vec<u8> = out.into_iter().flatten().flatten().collect();
-    let status = child.wait()?;
-    if !status.success() {
-        return Err("cargo could not resolve the agent project's dependencies".into());
+    match child.wait() {
+        Ok(status) if status.success() => {
+            held.clear();
+            Ok(String::from_utf8_lossy(&stdout).into_owned())
+        }
+        result => {
+            for line in held.split(|&byte| byte == b'\n') {
+                log.record_segment(line);
+            }
+            result?;
+            Err("cargo could not resolve the agent project's dependencies".into())
+        }
     }
-    log.held.clear();
-    Ok(String::from_utf8_lossy(&stdout)
-        .lines()
-        .map(str::to_owned)
-        .collect())
 }
 
 /// Whether `line` is one of cargo's status lines, a capitalized word ending
@@ -1524,19 +1468,14 @@ impl Drop for Build {
 mod stop {
     use std::os::unix::process::CommandExt;
     use std::process::Command;
-    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicI32, Ordering};
 
     use super::Build;
     use crate::run::stop::unix::{listen, restore};
 
-    /// The build's process group; 0 while none runs.
-    static GROUP: AtomicI32 = AtomicI32::new(0);
-
-    /// Whether that group is the launcher's own.
-    static OWN: AtomicBool = AtomicBool::new(false);
-
-    /// cargo's own id, killed outright when the group is the launcher's.
-    static CARGO: AtomicI32 = AtomicI32::new(0);
+    /// The `kill` target: a private group (negative), the child in the
+    /// launcher's own group (positive), or zero while no build runs.
+    static TARGET: AtomicI32 = AtomicI32::new(0);
 
     /// Starts `command` as the leader of a new process group and makes it
     /// the group the ending signals kill. A launcher that leads a session of
@@ -1547,7 +1486,7 @@ mod stop {
     /// are not put back.
     pub(super) fn spawn(command: &mut Command) -> std::io::Result<Build> {
         // SAFETY: plain calls without arguments that can fail.
-        let (leads, own) = unsafe { (libc::getsid(0) == libc::getpid(), libc::getpgrp()) };
+        let leads = unsafe { libc::getsid(0) == libc::getpid() };
         if !leads {
             command.process_group(0);
         }
@@ -1574,14 +1513,8 @@ mod stop {
         }
         let spawned = command.spawn();
         if let Ok(child) = &spawned {
-            let group = if leads {
-                own
-            } else {
-                i32::try_from(child.id()).unwrap_or(0)
-            };
-            OWN.store(leads, Ordering::SeqCst);
-            CARGO.store(i32::try_from(child.id()).unwrap_or(0), Ordering::SeqCst);
-            GROUP.store(group, Ordering::SeqCst);
+            let pid = i32::try_from(child.id()).unwrap_or(0);
+            TARGET.store(if leads { pid } else { -pid }, Ordering::SeqCst);
         }
         // SAFETY: restores the mask saved above.
         unsafe {
@@ -1593,20 +1526,16 @@ mod stop {
     /// The build ended: the ending signals act as they did before it,
     /// `replaced` put back.
     pub(super) fn forget(replaced: &[(libc::c_int, libc::sigaction)]) {
-        GROUP.store(0, Ordering::SeqCst);
-        CARGO.store(0, Ordering::SeqCst);
+        TARGET.store(0, Ordering::SeqCst);
         restore(replaced);
     }
 
     /// Kills the build's group, if one runs and is not the launcher's own.
     pub(super) fn kill() {
-        let group = GROUP.load(Ordering::SeqCst);
-        if group > 0 && !OWN.load(Ordering::SeqCst) {
-            // SAFETY: `kill` takes plain integers; a negative pid names the
-            // build's process group.
-            unsafe {
-                libc::kill(-group, libc::SIGKILL);
-            }
+        let target = TARGET.load(Ordering::SeqCst);
+        if target < 0 {
+            // SAFETY: a negative pid names the build's private group.
+            unsafe { libc::kill(target, libc::SIGKILL) };
         }
     }
 
@@ -1616,20 +1545,19 @@ mod stop {
     /// signal says once this returns, and a cargo that ignores the signal
     /// does not outlive it. Only async-signal-safe calls.
     extern "C" fn on_signal(signal: libc::c_int) {
-        let (group, cargo) = (GROUP.load(Ordering::SeqCst), CARGO.load(Ordering::SeqCst));
+        let target = TARGET.load(Ordering::SeqCst);
         // SAFETY: `signal`, `kill` and `raise` are async-signal-safe and take
         // plain integers.
         unsafe {
             libc::signal(signal, libc::SIG_DFL);
-            if OWN.load(Ordering::SeqCst) && group > 0 {
-                // cargo first: the group's signal may end the launcher at
-                // once, through another of its threads.
-                if cargo > 0 {
-                    libc::kill(cargo, libc::SIGKILL);
-                }
-                libc::kill(-group, signal);
+            // Kill the child first. Signaling our group may end the
+            // launcher at once through another of its threads.
+            if target != 0 {
+                libc::kill(target, libc::SIGKILL);
+            }
+            if target > 0 {
+                libc::kill(0, signal);
             } else {
-                kill();
                 libc::raise(signal);
             }
         }

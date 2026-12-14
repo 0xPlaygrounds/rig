@@ -67,43 +67,33 @@ fn wrap_hanging(
     columns: bool,
 ) -> Vec<(Line<'static>, Option<RowWrap>)> {
     let width = width.max(1);
-    if printable_ascii_len(line).is_some_and(|total| total <= width) {
-        return vec![(merge_ascii_spans(line), None)];
+    let bytes: usize = line.spans.iter().map(|span| span.content.len()).sum();
+    if bytes <= width
+        && line
+            .spans
+            .iter()
+            .all(|span| span.content.bytes().all(|b| (0x20..=0x7e).contains(&b)))
+    {
+        let mut spans = Vec::with_capacity(line.spans.len());
+        for span in &line.spans {
+            if !span.content.is_empty() {
+                append(&mut spans, &span.content, line.style.patch(span.style));
+            }
+        }
+        return vec![(Line::from(spans).style(line.style), None)];
     }
     wrap_unicode(line, width, columns)
 }
 
-/// Total byte length when every span contains only printable ASCII (`0x20..=0x7e`),
-/// so every byte is a single width-1 grapheme with no tabs or control characters.
-fn printable_ascii_len(line: &Line<'_>) -> Option<usize> {
-    let mut total = 0;
-    for span in &line.spans {
-        if !span.content.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
-            return None;
-        }
-        total += span.content.len();
+/// Extend a run of like-styled text without splitting its span.
+pub(crate) fn append(spans: &mut Vec<Span<'static>>, text: &str, style: Style) {
+    if let Some(last) = spans.last_mut()
+        && last.style == style
+    {
+        last.content.to_mut().push_str(text);
+    } else {
+        spans.push(Span::styled(text.to_owned(), style));
     }
-    Some(total)
-}
-
-/// Merges a non-wrapping printable-ASCII line's spans by effective style,
-/// matching `join(&cells).style(line.style)`.
-fn merge_ascii_spans(line: &Line<'_>) -> Line<'static> {
-    let mut out: Vec<Span<'static>> = Vec::with_capacity(line.spans.len());
-    for span in &line.spans {
-        if span.content.is_empty() {
-            continue;
-        }
-        let style = line.style.patch(span.style);
-        if let Some(last) = out.last_mut()
-            && last.style == style
-        {
-            last.content.to_mut().push_str(span.content.as_ref());
-        } else {
-            out.push(Span::styled(span.content.as_ref().to_owned(), style));
-        }
-    }
-    Line::from(out).style(line.style)
 }
 
 fn wrap_unicode(
@@ -129,76 +119,42 @@ fn wrap_unicode(
     let mut rows = Vec::new();
     let mut row: Vec<(&str, Style)> = Vec::with_capacity(width);
     let mut row_width = 0;
-    // How the row being filled continues the one before it.
-    let mut joint: Option<RowWrap> = None;
-    let mut cell_offset = 0;
+    let mut joint = None;
+    let mut remaining = widths.as_slice();
     for word in words(&cells) {
-        let word_widths = widths
-            .get(cell_offset..cell_offset + word.len())
-            .unwrap_or_default();
-        cell_offset += word.len();
+        let (word_widths, rest) = remaining.split_at(word.len());
+        remaining = rest;
         let word_width: usize = word_widths.iter().map(|&w| usize::from(w)).sum();
-        let blank = word.iter().all(|(symbol, _)| symbol.trim().is_empty());
-        if row_width + word_width > width && row_width > indent {
-            // Spaces at a break are dropped rather than carried over, but
-            // not the indent the row starts with.
-            let kept = if joint.is_some() { indent } else { 0 };
-            let mut trim = row.len();
-            while trim > kept
-                && row
-                    .get(trim - 1)
-                    .is_some_and(|(symbol, _)| symbol.trim().is_empty())
-            {
-                trim -= 1;
-            }
-            let gap_from_row = row.get(trim..).unwrap_or_default();
-            let gap_cap: usize = gap_from_row.iter().map(|(s, _)| s.len()).sum::<usize>()
-                + if blank {
-                    word.iter().map(|(s, _)| s.len()).sum::<usize>()
-                } else {
-                    0
-                };
-            let mut gap = String::with_capacity(gap_cap);
-            for (symbol, _) in gap_from_row {
-                gap.push_str(symbol);
-            }
-            row.truncate(trim);
-            rows.push((join(&row).style(line.style), joint.take()));
-            row.clear();
-            row.extend(std::iter::repeat_n((" ", Style::default()), indent));
-            row_width = indent;
-            if blank {
-                for (symbol, _) in word {
-                    gap.push_str(symbol);
-                }
-            }
-            joint = Some(RowWrap { gap, indent });
-            if blank {
-                continue;
-            }
-        }
-        for (&(symbol, style), &w) in word.iter().zip(word_widths) {
-            let cell = usize::from(w);
-            // A row breaks inside a word once it holds more than its indent,
-            // which the first row does not have.
+        // Only the first chunk can be all spaces. Every later chunk
+        // starts with a nonblank, so the gap is entirely on the old row.
+        let break_before = row_width > indent && row_width + word_width > width;
+        for (at, (&cell, &w)) in word.iter().zip(word_widths).enumerate() {
             let start = if joint.is_some() { indent } else { 0 };
-            if row_width + cell > width && row_width > start {
-                rows.push((join(&row).style(line.style), joint.take()));
+            let between_words = at == 0 && break_before;
+            let w = usize::from(w);
+            if between_words || (row_width > start && row_width + w > width) {
+                let gap = if between_words {
+                    let trailing = row
+                        .iter()
+                        .skip(start)
+                        .rev()
+                        .take_while(|(s, _)| s.trim().is_empty())
+                        .count();
+                    row.drain(row.len() - trailing..).map(|(s, _)| s).collect()
+                } else {
+                    String::new()
+                };
+                rows.push((join(&row).style(line.style), joint));
+                joint = Some(RowWrap { gap, indent });
                 row.clear();
                 row.extend(std::iter::repeat_n((" ", Style::default()), indent));
                 row_width = indent;
-                joint = Some(RowWrap {
-                    gap: String::new(),
-                    indent,
-                });
             }
-            row.push((symbol, style));
-            row_width += cell;
+            row.push(cell);
+            row_width += w;
         }
     }
-    if !row.is_empty() || rows.is_empty() {
-        rows.push((join(&row).style(line.style), joint));
-    }
+    rows.push((join(&row).style(line.style), joint));
     rows
 }
 
@@ -254,45 +210,32 @@ fn hanging_indent(cells: &[(&str, Style)], columns: bool) -> usize {
         .take_while(|(symbol, _)| *symbol == " ")
         .count();
     let rest = cells.get(spaces..).unwrap_or_default();
-    let marker: usize = match rest {
-        [(first, _), (" ", _), ..] if HANGING_MARKERS.contains(first) => first.width() + 1,
-        _ => match numbered_marker(rest) {
-            0 if columns => column(rest),
-            marker => marker,
-        },
+    let Some(end) = rest.iter().position(|(symbol, _)| *symbol == " ") else {
+        return spaces;
     };
-    spaces + marker
-}
-
-/// The width of a first word and the two or more spaces after it, when
-/// text follows them, else 0.
-fn column(cells: &[(&str, Style)]) -> usize {
-    let word = cells
-        .iter()
-        .take_while(|(symbol, _)| *symbol != " ")
-        .count();
-    let rest = cells.get(word..).unwrap_or_default();
-    let gap = rest.iter().take_while(|(symbol, _)| *symbol == " ").count();
-    match word > 0 && gap >= 2 && rest.len() > gap {
-        true => cells
-            .get(..word + gap)
-            .unwrap_or_default()
-            .iter()
-            .map(|(symbol, _)| symbol.width())
-            .sum(),
-        false => 0,
-    }
-}
-
-/// The width of a leading `12. ` or `3) `, else 0.
-fn numbered_marker(cells: &[(&str, Style)]) -> usize {
-    let digits = cells
-        .iter()
-        .take_while(|(symbol, _)| symbol.len() == 1 && symbol.bytes().all(|b| b.is_ascii_digit()))
-        .count();
-    match cells.get(digits..digits + 2) {
-        Some([(dot, _), (" ", _)]) if digits > 0 && (*dot == "." || *dot == ")") => digits + 2,
-        _ => 0,
+    let (word, after) = rest.split_at(end);
+    match word {
+        [(marker, _)] if HANGING_MARKERS.contains(marker) => spaces + marker.width() + 1,
+        [digits @ .., ("." | ")", _)]
+            if !digits.is_empty()
+                && digits
+                    .iter()
+                    .all(|(symbol, _)| matches!(symbol.as_bytes(), [b'0'..=b'9'])) =>
+        {
+            spaces + end + 1
+        }
+        _ if columns => {
+            let gap = after
+                .iter()
+                .take_while(|(symbol, _)| *symbol == " ")
+                .count();
+            if gap >= 2 && gap < after.len() {
+                spaces + gap + word.iter().map(|(symbol, _)| symbol.width()).sum::<usize>()
+            } else {
+                spaces
+            }
+        }
+        _ => spaces,
     }
 }
 

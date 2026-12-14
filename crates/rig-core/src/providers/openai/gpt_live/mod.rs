@@ -2338,20 +2338,15 @@ impl<W: LiveWire> GptLive<W> {
 mod tests;
 
 pub(super) fn item_envelope_has_audio(obj: &serde_json::Map<String, Value>) -> bool {
-    obj.get("item")
-        .and_then(|item| item.get("content"))
-        .and_then(Value::as_array)
-        .is_some_and(|parts| {
-            parts.iter().any(|part| {
-                part.as_object().is_some_and(|p| {
-                    p.get("audio")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.is_empty())
-                        || matches!(
-                            p.get("type").and_then(Value::as_str),
-                            Some("input_audio" | "audio" | "output_audio")
-                        )
-                })
-            })
+    use crate::json_utils::Lenient;
+
+    obj.get("item").is_some_and(|item| {
+        item.arr("content").iter().any(|part| {
+            part.str("audio").is_some_and(|s| !s.is_empty())
+                || matches!(
+                    part.str("type"),
+                    Some("input_audio" | "audio" | "output_audio")
+                )
         })
+    })
 }

@@ -59,7 +59,7 @@ use rig_harness::host::launcher::Refused;
 use rig_harness::host::pipes::{self, Stream, TooLarge, Writer};
 use rig_harness::prelude::*;
 use rig_harness::rig_core::tool::feedback::not_finished;
-use rig_harness::run::{RunExitSystems, RunPlugin, RunStartSystems};
+use rig_harness::run::{RunExitSystems, RunPlugin};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -151,29 +151,6 @@ impl Plugin for PrintPlugin {
     }
 
     fn finish(&self, app: &mut App) {
-        let invoked = app.world().get_resource::<Invoked>().cloned();
-        let list = |name| -> Vec<String> {
-            let list = invoked
-                .as_ref()
-                .and_then(|invoked| invoked.flag_value(name));
-            let items = list.unwrap_or_default().split(',').map(str::trim);
-            items
-                .filter(|item| !item.is_empty())
-                .map(str::to_owned)
-                .collect()
-        };
-        let answers = list(ANSWER);
-        app.add_systems(
-            AgentPass,
-            (|calls: Query<Entity, (ReadyToStart, Or<(ModelCalls, ToolCalls)>)>,
-              mut commands: Commands| {
-                for call in &calls {
-                    commands.spawn(HoldOf(call));
-                }
-            })
-            .in_set(Stage::Gate)
-            .run_if(resource_exists::<HoldCalls>),
-        );
         let json = app.runs_front(JSON);
         if !json && !app.runs_front(FRONT) {
             return;
@@ -182,11 +159,8 @@ impl Plugin for PrintPlugin {
         if !json || !app.world().contains_resource::<JsonOut>() {
             app.init_resource::<ExitWhenUnread>();
         }
-        let unread = app
-            .world()
-            .get_resource::<ExitWhenUnread>()
-            .map(|unread| unread.0);
-        let prompt = invoked.and_then(|invoked| invoked.args.print);
+        let invoked = app.world().get_resource::<Invoked>();
+        let prompt = invoked.and_then(|invoked| invoked.args.print.clone());
         if json {
             if !app.world().contains_resource::<JsonOut>() {
                 let writer = front_writer(app.world());
@@ -233,15 +207,16 @@ impl Plugin for PrintPlugin {
                 app.world_mut().resource_mut::<JsonOut>().one_shot = true;
             }
         } else {
-            let command = is_command(prompt.as_deref().unwrap_or_default());
+            let command = prompt
+                .as_ref()
+                .is_some_and(|text| Incoming::new(text, DeliveryMode::Steer).command().is_some());
             if !app.world().contains_resource::<Printed>() {
                 let writer = front_writer(app.world());
                 let out = Terminal::of(&std::io::stdout());
                 let err = Terminal::of(&std::io::stderr());
                 app.insert_resource(Printed::by(writer, out, err));
             }
-            if (app.world().get_resource::<Printed>()).is_some_and(|printed| printed.err.is_some())
-            {
+            if app.world().resource::<Printed>().err.is_some() {
                 app.init_resource::<Narrated>()
                     .add_systems(PostUpdate, |mut narration: Narration| narration.read())
                     .add_observer(print_call)
@@ -307,29 +282,27 @@ impl Plugin for PrintPlugin {
                 .run_headless(None);
             return;
         }
-        let prompt = prompt.unwrap_or_default();
+        let answers: Vec<_> = app
+            .world()
+            .get_resource::<Invoked>()
+            .and_then(|invoked| invoked.flag_value(ANSWER))
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect();
         if !answers.is_empty() {
             app.world_mut().spawn(Answerer::default());
         }
-        // Read before the first frame, so no work starts before the
-        // prompt is known; a signal, the launcher's death or a reader of
-        // stdout gone ends the wait, and the first frame exits.
-        let signalled = signals::interruption(app.world());
-        let interrupted = move || signalled() || unread.is_some_and(|unread| unread());
-        let piped = app.world_mut().remove_resource::<PipedIn>();
-        // Refused input holds the run as an interrupted one is held: the
-        // refusal ends it with code 2 after the first frame. A run refused
-        // already, such as for its settings, reads nothing.
-        let prompt = match app.world().contains_resource::<Refused>() {
-            true => None,
-            false => full_prompt(&prompt, piped, interrupted).unwrap_or_else(|refused| {
-                app.refuse_run(format!("stdin: {refused}"));
-                None
-            }),
-        };
+        // Refusal and interruption both hold calls until the first frame exits.
+        let prompt = full_prompt(app, prompt.unwrap_or_default()).unwrap_or_else(|refused| {
+            app.refuse_run(format!("stdin: {refused}"));
+            None
+        });
         let interrupted = prompt.is_none();
         if interrupted {
-            app.insert_resource(HoldCalls);
+            app.add_systems(AgentPass, hold_calls.in_set(Stage::Gate));
         }
         app.insert_resource(Answers(answers))
             .configure_sets(
@@ -337,33 +310,29 @@ impl Plugin for PrintPlugin {
                 PrintSystems.in_set(Stage::Gate).after(AskSystems),
             )
             .add_systems(AgentPass, answer.in_set(PrintSystems))
-            .run_headless(Some(prompt.unwrap_or_default()));
-        if let Some(mut run) = app.world_mut().get_resource_mut::<Run>() {
-            run.interrupted = interrupted;
-            run.unread = unread;
-            if run.prompt.is_some() {
-                app.insert_resource(InitialPrompt);
-            }
+            .run_headless(prompt);
+        let unread = app
+            .world()
+            .get_resource::<ExitWhenUnread>()
+            .map(|unread| unread.0);
+        let mut run = app.world_mut().resource_mut::<Run>();
+        run.interrupted = interrupted;
+        run.unread = unread;
+        if run.prompt.is_some() {
+            app.insert_resource(InitialPrompt);
         }
     }
 }
 
-/// Takes the end of the start ([`RunStart`]): the agent loop runs from the
-/// frame it is over, and a run whose `--tools` was refused [`drive`] ends,
-/// keeping every agent's tool access as the session has it. A `/command`
-/// waits too: it may start a turn, as a skill's does.
-fn check_start(mut start: ResMut<RunStart>, mut run: ResMut<Run>) {
-    if run.checked || run.refused.is_some() {
-        return;
+/// Hold model and tool calls when interrupted before the first frame.
+fn hold_calls(
+    calls: Query<Entity, (ReadyToStart, Or<(ModelCalls, ToolCalls)>)>,
+    mut commands: Commands,
+) {
+    for call in &calls {
+        commands.spawn(HoldOf(call));
     }
-    run.refused = start.take_refusal();
-    run.checked = run.refused.is_none() && start.is_over();
 }
-
-/// While it exists, model and tool calls are held: for a run interrupted
-/// before its first frame.
-#[derive(Resource)]
-struct HoldCalls;
 
 /// The Gate system that answers each question of a one-shot run, after
 /// [`AskSystems`], so a line the user typed wins.
@@ -451,22 +420,20 @@ impl std::fmt::Display for Unpiped {
     }
 }
 
-/// The prompt with what was piped in after it, on stdin or `piped`, read
-/// to its end; `None` once `interrupted` says the run is, and [`Unpiped`]
-/// when what was piped in is past [`PIPED_LIMIT`], could not be read, or
-/// is not text. A stdin that stays open holds the run until it closes, as
-/// it holds any filter: give `/dev/null` for none.
-fn full_prompt(
-    prompt: &str,
-    piped: Option<PipedIn>,
-    interrupted: impl Fn() -> bool,
-) -> Result<Option<String>, Unpiped> {
+/// Reads the prompt before the first frame. A refused run reads nothing;
+/// interruption ends the wait even if the pipe stays open.
+fn full_prompt(app: &mut App, prompt: String) -> Result<Option<String>, Unpiped> {
+    let piped = app.world_mut().remove_resource::<PipedIn>();
+    if app.world().contains_resource::<Refused>() {
+        return Ok(None);
+    }
     let piped = match piped {
         Some(PipedIn(piped)) => piped,
-        None if std::io::stdin().is_terminal() => return Ok(Some(prompt.to_owned())),
+        None if std::io::stdin().is_terminal() => return Ok(Some(prompt)),
         None => Box::new(std::io::stdin()),
     };
-    with_piped(prompt, piped, PIPED_LIMIT, Builder::new(), interrupted)
+    let cut = interrupted(app.world());
+    with_piped(prompt, piped, PIPED_LIMIT, Builder::new(), cut)
 }
 
 /// How often a wait for what is piped in looks whether the run was
@@ -480,7 +447,7 @@ const INTERRUPT_CHECK: Duration = Duration::from_millis(50);
 /// stopped before it reported.
 /// `None` once `interrupted` says the run is, however long the wait was.
 fn with_piped(
-    prompt: &str,
+    prompt: impl Into<String>,
     piped: impl Read + Send + 'static,
     limit: usize,
     reader: Builder,
@@ -514,11 +481,15 @@ fn with_piped(
             Err(RecvTimeoutError::Timeout) => {}
         }
     };
-    Ok(Some(match piped {
-        piped if piped.trim().is_empty() => prompt.to_owned(),
-        piped if prompt.trim().is_empty() => piped,
-        piped => format!("{prompt}\n\n{piped}"),
-    }))
+    let mut prompt = prompt.into();
+    if !piped.trim().is_empty() {
+        if prompt.trim().is_empty() {
+            return Ok(Some(piped));
+        }
+        prompt.push_str("\n\n");
+        prompt.push_str(&piped);
+    }
+    Ok(Some(prompt))
 }
 
 /// Starts a run nobody sits at on an [`App`].
@@ -540,18 +511,14 @@ impl AppHeadlessExt for App {
         let world = self.world_mut();
         let kept = world.query::<&KeepRunning>().iter(world).next().is_some();
         self.insert_resource(Run {
-            prompt: prompt.filter(|prompt| !prompt.trim().is_empty()),
+            prompt: prompt
+                .filter(|prompt| !prompt.trim().is_empty())
+                .map(|text| Incoming::new(text, DeliveryMode::Steer)),
             model,
             kept,
             ..Run::default()
         })
-        .add_systems(
-            Update,
-            (
-                check_start.after(RunStartSystems).before(AgentLoop),
-                drive.after(AgentLoop),
-            ),
-        )
+        .add_systems(Update, drive.after(AgentLoop))
         // Nothing runs before the start: no restored turn, request or
         // prompt sees the tools still coming, or a refused `--tools`.
         .run_after_start()
@@ -564,7 +531,7 @@ impl AppHeadlessExt for App {
 /// Where the run is.
 #[derive(Resource, Default)]
 struct Run {
-    prompt: Option<String>,
+    prompt: Option<Incoming>,
     /// Whether `--model` named the model, which a models plugin chooses.
     model: bool,
     /// Whether a [`KeepRunning`] ever existed: a run something kept going
@@ -572,11 +539,8 @@ struct Run {
     /// looked.
     kept: bool,
     step: Step,
-    /// What the agent's last turn since the work last settled left to
-    /// report, when it answered or ended without answer text.
+    /// Present once a turn ended, even if it left no answer to print.
     pending: Option<Pending>,
-    /// Whether a turn of the agent ended since the work last settled.
-    turned: bool,
     /// The answer of the last [`HeadlessTurnEnded`].
     last: Option<String>,
     /// The last error notice about the agent since the work last settled,
@@ -588,9 +552,6 @@ struct Run {
     told: bool,
     /// Why `--tools` is refused, which ends the run at once.
     refused: Option<String>,
-    /// Whether the start is over and `--tools` names only registered
-    /// tools: the agent loop runs from then on.
-    checked: bool,
     /// Whether the run was interrupted before its first frame, which then
     /// exits: nothing is sent.
     interrupted: bool,
@@ -607,6 +568,8 @@ struct Run {
 enum Pending {
     Answered(String),
     Unanswered,
+    /// A failed or stopped turn has no answer to check at settlement.
+    Cleared,
 }
 
 /// Why a run fails: its exit code, why, and whether a line already said so.
@@ -631,20 +594,16 @@ impl Run {
     /// answer, as one with no answer text does; a stopped one clears a
     /// pending unanswered turn without taking back an earlier answer.
     fn turn_ended(&mut self, ended: TurnEnd) {
-        self.turned = true;
-        match ended {
-            TurnEnd::Answered(answer) => self.pending = Some(Pending::Answered(answer)),
-            TurnEnd::Unanswered => self.pending = Some(Pending::Unanswered),
+        self.pending = Some(match ended {
+            TurnEnd::Answered(answer) => Pending::Answered(answer),
+            TurnEnd::Unanswered => Pending::Unanswered,
             TurnEnd::Failed(why, _) => {
                 self.fail(1, why, true);
-                self.pending = None;
+                Pending::Cleared
             }
-            TurnEnd::Stopped(_) => {
-                if matches!(self.pending, Some(Pending::Unanswered)) {
-                    self.pending = None;
-                }
-            }
-        }
+            TurnEnd::Stopped(_) if matches!(self.pending, Some(Pending::Answered(_))) => return,
+            TurnEnd::Stopped(_) => Pending::Cleared,
+        });
     }
 
     /// Takes what came since the work last settled: the answer, and the
@@ -658,7 +617,7 @@ impl Run {
                 self.fail(1, NO_ANSWER.to_owned(), false);
                 None
             }
-            None => None,
+            Some(Pending::Cleared) | None => None,
         };
         self.notice_fails(answer.is_some());
         answer
@@ -758,23 +717,21 @@ struct Agents<'w, 's> {
     keep: Query<'w, 's, (), With<KeepRunning>>,
 }
 
-/// Whether `prompt` runs as a slash command rather than going to the model.
-fn is_command(prompt: &str) -> bool {
-    Incoming::new(prompt, DeliveryMode::Steer)
-        .command()
-        .is_some()
-}
-
-/// Once [`check_start`] passed, ends a run whose `--tools` was refused,
-/// chooses the model, sends the prompt, and exits after the turn.
+/// After [`RunStart`], reports a refusal or sends the prompt once its model
+/// connects. A slash command also waits for tools, since it can start a turn.
 fn drive(
     mut run: ResMut<Run>,
+    mut tools: ResMut<RunStart>,
     agents: Agents,
     models: Res<Models>,
     (start, wake): (Option<Res<AppStart>>, Res<Wake>),
     (mut notices, mut recalled): (MessageReader<Notice>, MessageReader<Recalled>),
     mut commands: Commands,
 ) {
+    // Claim the refusal before PostUpdate, even if the first agent is late.
+    if !tools.is_over() && run.refused.is_none() {
+        run.refused = tools.take_refusal();
+    }
     if run.interrupted {
         return;
     }
@@ -797,12 +754,12 @@ fn drive(
         }
         let keep = !agents.keep.is_empty();
         // A fast turn can start and end between two runs of this system.
-        if matches!(run.step, Step::Sent { .. }) || run.turned || !keep {
+        if run.pending.is_some() {
             let answer = run.settled();
-            if std::mem::take(&mut run.turned) {
-                run.last.clone_from(&answer);
-                commands.trigger(HeadlessTurnEnded { agent, answer });
-            }
+            run.last.clone_from(&answer);
+            commands.trigger(HeadlessTurnEnded { agent, answer });
+        } else if matches!(run.step, Step::Sent { .. }) || !keep {
+            run.notice_fails(false);
         }
         if keep {
             run.step = Step::Waiting { agent };
@@ -813,7 +770,7 @@ fn drive(
     }
 
     // A command such as `/login` runs without a model.
-    let command = run.prompt.as_deref().is_some_and(is_command);
+    let command = run.prompt.as_ref().and_then(Incoming::command).is_some();
     let choice = agents.choices.get(agent).ok();
     let connected = choice.is_some_and(|(_, on)| on);
     if run.step == Step::Start {
@@ -826,7 +783,7 @@ fn drive(
                 commands,
             );
         }
-        if !run.checked || choice.is_none() {
+        if !tools.is_over() || choice.is_none() {
             return;
         }
         if !run.model && matches!(choice, Some((None, _))) {
@@ -864,14 +821,19 @@ fn drive(
     }
 
     run.step = match run.prompt.take() {
-        Some(text) => {
+        Some(message) => {
             // A restored turn's failure does not belong to a new prompt.
             run.notice = None;
             run.failed = None;
-            commands.trigger(Deliver::new(agent, text, DeliveryMode::Steer));
+            commands.trigger(Deliver {
+                entity: agent,
+                message,
+            });
             Step::Sent { agent }
         }
-        None if !agents.keep.is_empty() || run.turned || run.kept => Step::Waiting { agent },
+        None if !agents.keep.is_empty() || run.pending.is_some() || run.kept => {
+            Step::Waiting { agent }
+        }
         None if !agents.work.idle() => Step::Sent { agent },
         None if start.is_some_and(|start| {
             matches!(start.0, StartReason::Reloaded | StartReason::Restarted)
@@ -973,12 +935,16 @@ fn end(
 /// interrupted, as by a signal, its last lines get [`pipes::DRAIN`].
 fn front_writer(world: &World) -> Writer {
     let wake = world.get_resource::<Wake>().cloned().unwrap_or_default();
-    let interrupted = signals::interruption(world);
+    let cut = interrupted(world);
+    Writer::spawn(std::io::stdout(), std::io::stderr(), wake, cut)
+}
+
+fn interrupted(world: &World) -> impl Fn() -> bool + Send + 'static {
+    let signalled = signals::interruption(world);
     let unread = world
         .get_resource::<ExitWhenUnread>()
         .map(|unread| unread.0);
-    let cut = move || interrupted() || unread.is_some_and(|unread| unread());
-    Writer::spawn(std::io::stdout(), std::io::stderr(), wake, cut)
+    move || signalled() || unread.is_some_and(|unread| unread())
 }
 
 /// The front's writer: `--json`'s, else plain `-p`'s.

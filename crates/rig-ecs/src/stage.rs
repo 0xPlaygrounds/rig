@@ -667,17 +667,24 @@ pub struct EffectRecorded(pub EffectRecord);
 #[reflect(Component, Default)]
 pub struct Waiting;
 
+/// Calls eligible for a gate decision, including the kernel's fallbacks
+/// for interrupted and waiting calls.
+#[derive(QueryFilter)]
+pub(crate) struct PendingDecision {
+    _admitted: With<Admitted>,
+    _started: Without<Started>,
+    _outcome: Without<Outcome>,
+    _holds: Without<Holds>,
+    _settled: Without<Settled>,
+}
+
 /// A gate's filter. Matches [`Admitted`] effects without [`Waiting`],
 /// [`Started`], [`Outcome`], [`Holds`], [`Settled`], [`SupersededBy`] or
 /// [`Interrupted`].
 #[derive(QueryFilter)]
 pub struct ReadyToStart {
-    _admitted: With<Admitted>,
+    _pending: PendingDecision,
     _waiting: Without<Waiting>,
-    _started: Without<Started>,
-    _outcome: Without<Outcome>,
-    _holds: Without<Holds>,
-    _settled: Without<Settled>,
     _superseded_by: Without<SupersededBy>,
     _interrupted: Without<Interrupted>,
 }
@@ -804,6 +811,29 @@ pub(crate) fn build(app: &mut App) {
         .configure_sets(
             AgentPass,
             (
+                Enter(Stage::Arrive),
+                Stage::Arrive,
+                Enter(Stage::Review),
+                Stage::Review,
+                Enter(Stage::Commit),
+                Stage::Commit,
+                Enter(Stage::Admit),
+                Stage::Admit,
+                Enter(Stage::Prepare),
+                Stage::Prepare,
+                Enter(Stage::Gate),
+                GateSystems::FromRecord,
+                Stage::Gate,
+                GateSystems::After,
+                GateSystems::Fallback,
+                Enter(Stage::Start),
+                Stage::Start,
+            )
+                .chain(),
+        )
+        .configure_sets(
+            AgentPass,
+            (
                 (
                     PrepareSystems::Input,
                     PrepareSystems::Compose,
@@ -830,6 +860,21 @@ pub(crate) fn build(app: &mut App) {
                 .run_if(any_with_component::<Forking>)
                 .after(Enter(Stage::Arrive))
                 .before(Stage::Arrive),
+        )
+        .configure_sets(
+            AgentPass,
+            (
+                Stage::Review,
+                Stage::Commit,
+                Stage::Admit,
+                Stage::Prepare,
+                GateSystems::FromRecord,
+                Stage::Gate,
+                GateSystems::After,
+                GateSystems::Fallback,
+                Stage::Start,
+            )
+                .distributive_run_if(moved_since_quiet),
         )
         .add_systems(
             AgentPass,
@@ -889,33 +934,24 @@ pub(crate) fn build(app: &mut App) {
                 .chain()
                 .in_set(AgentLoop),
         );
-    // Each save publishes ConversationChanged before the next stage enters.
-    let mut after: Option<InternedSystemSet> = None;
     for stage in Stage::ALL {
         app.add_systems(AgentPass, entering(stage).in_set(Enter(stage)));
+    }
+    // The conversations changed are saved between the stages, so a
+    // `ConversationChanged` reader in a later stage of the pass sees the change, and
+    // at the end of the pass; each save keeps followed components with
+    // their lines (`SaveConversations`).
+    let mut after: Option<InternedSystemSet> = None;
+    for stage in Stage::ALL {
         let save = save_in_pass.before(Enter(stage));
         match after {
             Some(after) => app.add_systems(AgentPass, save.after(after)),
             None => app.add_systems(AgentPass, save),
         };
-        if stage != Stage::Arrive {
-            app.configure_sets(AgentPass, stage.run_if(moved_since_quiet));
-        }
-        if stage == Stage::Gate {
-            use GateSystems::{After, Fallback, FromRecord};
-            app.configure_sets(
-                AgentPass,
-                (Enter(stage), FromRecord, stage, After, Fallback).chain(),
-            )
-            .configure_sets(
-                AgentPass,
-                (FromRecord, After, Fallback).distributive_run_if(moved_since_quiet),
-            );
-            after = Some(Fallback.intern());
-        } else {
-            app.configure_sets(AgentPass, stage.after(Enter(stage)));
-            after = Some(stage.intern());
-        }
+        after = Some(match stage {
+            Stage::Gate => GateSystems::Fallback.intern(),
+            stage => stage.intern(),
+        });
     }
     app.add_systems(AgentPass, save_in_pass.after(Stage::Start));
 }
@@ -1200,11 +1236,7 @@ fn apply_decisions(
         .collect();
     decided.sort_unstable();
     for (_, entity) in decided {
-        commands.queue(move |world: &mut World| {
-            if let Ok(effect) = world.get_entity_mut(entity) {
-                apply_decision(effect);
-            }
-        });
+        commands.entity(entity).queue_silenced(apply_decision);
     }
 }
 
@@ -1267,7 +1299,7 @@ fn start(
     agents: Query<&AgentId>,
     (turns, replies, inboxes): (
         Query<(&TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
-        Query<ReplyCall>,
+        Query<ReplyCall, With<Decision>>,
         Inboxes,
     ),
     tools: ToolStarts,
@@ -1588,15 +1620,13 @@ pub(crate) fn release(commands: &mut Commands, holds: Option<&Holds>) {
 /// it is answered with its [`IfStopped`], else `why`, unless it has an
 /// answer, its work is cancelled for `reason`, and its record is written.
 pub(crate) fn cancel(world: &mut World, entity: Entity, why: &str, reason: CancelReason) {
-    let unsettled = world
-        .get_entity(entity)
-        .is_ok_and(|effect| effect.contains::<Effect>() && !effect.contains::<Settled>());
-    if !unsettled {
+    let Ok(mut effect) = world.get_entity_mut(entity) else {
+        return;
+    };
+    if !effect.contains::<Effect>() || effect.contains::<Settled>() {
         return;
     }
-    if let Ok(mut effect) = world.get_entity_mut(entity) {
-        effect.despawn_related::<Holds>();
-    }
+    effect.despawn_related::<Holds>();
     let Ok(mut effect) = world.get_entity_mut(entity) else {
         return;
     };

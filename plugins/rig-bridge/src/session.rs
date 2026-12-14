@@ -141,9 +141,8 @@ pub(crate) struct Bridge {
     /// Where each session's directory is, and stays once its conversation
     /// can go on from it.
     kept_root: PathBuf,
-    /// The requests being answered, each under a number: what a session
-    /// for it is set up with, its history, and where its reply is written.
-    flights: Mutex<(u64, Vec<Flown>)>,
+    /// Requests being answered, each identified by its reply channel.
+    flights: Mutex<Vec<Flown>>,
     /// Told when one of them is answered or given up.
     landed: Notify,
     /// Per-vendor usage and diagnostic state.
@@ -155,21 +154,21 @@ pub(crate) struct Bridge {
 }
 
 struct Flown {
-    number: u64,
     setup: Setup,
     history: Vec<Arc<Message>>,
     written: mpsc::UnboundedSender<Wrote>,
 }
 
 /// A request being answered, until it is dropped.
-struct Flight<'a>(&'a Bridge, u64);
+struct Flight<'a> {
+    bridge: &'a Bridge,
+    out: &'a mpsc::UnboundedSender<Wrote>,
+}
 
 impl Drop for Flight<'_> {
     fn drop(&mut self) {
-        lock(&self.0.flights)
-            .1
-            .retain(|flight| flight.number != self.1);
-        self.0.landed.notify_waiters();
+        lock(&self.bridge.flights).retain(|flight| !flight.written.same_channel(self.out));
+        self.bridge.landed.notify_waiters();
     }
 }
 
@@ -233,12 +232,12 @@ impl Bridge {
     /// being answered, once the requests it goes on from whose replies were
     /// dropped are given up: the turn of one is being stopped, and its
     /// session is the one to go on in once it waits.
-    async fn fly(
-        &self,
+    async fn fly<'a>(
+        &'a self,
         setup: &Setup,
         history: &[Arc<Message>],
-        out: &mpsc::UnboundedSender<Wrote>,
-    ) -> Flight<'_> {
+        out: &'a mpsc::UnboundedSender<Wrote>,
+    ) -> Flight<'a> {
         let earlier = |flight: &Flown| {
             flight.written.is_closed()
                 && flight.setup.fits(setup, true)
@@ -250,23 +249,19 @@ impl Bridge {
                 let landed = self.landed.notified();
                 tokio::pin!(landed);
                 landed.as_mut().enable();
-                if !lock(&self.flights).1.iter().any(earlier) {
+                if !lock(&self.flights).iter().any(earlier) {
                     return;
                 }
                 landed.await;
             }
         };
         let _ = tokio::time::timeout(STOP.saturating_mul(2), landed).await;
-        let mut flights = lock(&self.flights);
-        flights.0 = flights.0.wrapping_add(1);
-        let number = flights.0;
-        flights.1.push(Flown {
-            number,
+        lock(&self.flights).push(Flown {
             setup: setup.clone(),
             history: history.to_vec(),
             written: out.clone(),
         });
-        Flight(self, number)
+        Flight { bridge: self, out }
     }
 
     /// The kept directory of a saved session that `history` goes on from,
@@ -414,7 +409,11 @@ impl Bridge {
     }
 
     /// Keeps `session` for its next request, ending those past the limit.
-    fn keep(&self, session: Session) {
+    fn keep(&self, mut session: Session) {
+        // An open tool call leaves the saved conversation mid-turn.
+        if session.open.is_empty() {
+            session.record(true);
+        }
         let ended: Vec<Session> = {
             let mut waiting = lock(&self.waiting);
             waiting.push_back(session);
@@ -578,9 +577,9 @@ impl Model {
 
     async fn run(self, request: Arc<CompletionRequest>, out: mpsc::UnboundedSender<Wrote>) {
         let _ = out.send(match self.answer(&request, &out).await {
-            Some(Ok(finish)) => Wrote::Finish(Box::new(finish)),
-            Some(Err(why)) => Wrote::Failed(why),
-            None => return,
+            Ok(Some(finish)) => Wrote::Finish(Box::new(finish)),
+            Err(why) => Wrote::Failed(why),
+            Ok(None) => return,
         });
     }
 
@@ -591,7 +590,7 @@ impl Model {
         &self,
         request: &CompletionRequest,
         out: &mpsc::UnboundedSender<Wrote>,
-    ) -> Option<Result<Finish, ErrorReport>> {
+    ) -> Result<Option<Finish>, ErrorReport> {
         let (mut system, history) = split(&request.chat_history);
         // Grok retains its discovery tools with an empty Rig tool set. Include
         // that distinction in the session key so a later grant gets a fresh note.
@@ -612,10 +611,7 @@ impl Model {
         let _flight = self.bridge.fly(&setup, &history, out).await;
         // A reply dropped meanwhile is seen below, with a session to stop:
         // one dropped here would be ended in the middle of its turn.
-        let (mut session, mut warm) = match self.open(&setup, &history).await {
-            Ok(opened) => opened,
-            Err(why) => return Some(Err(why)),
-        };
+        let (mut session, mut warm) = self.open(&setup, &history).await?;
         // Collect what this reply says separately so a refused prompt leaves
         // `session.last_reply` untouched.
         let mut said = Said::default();
@@ -638,10 +634,9 @@ impl Model {
                     if stopped {
                         session.seen = history;
                         session.last_reply = Replied::Cut(said.text);
-                        session.stand();
                         self.bridge.keep(session);
                     }
-                    return None;
+                    return Ok(None);
                 }
                 Some(Ok(finish)) => break finish,
                 // The harness is as it was before the prompt: its session
@@ -651,10 +646,9 @@ impl Model {
                     if !session.seen.is_empty() {
                         session.queued = std::mem::take(&mut session.unread);
                         session.prompts = session.prompts.saturating_sub(1);
-                        session.stand();
                         self.bridge.keep(session);
                     }
-                    return Some(Err(why));
+                    return Err(why);
                 }
                 // Transparently recover once if a session that was gone on
                 // in fails before streaming any output (e.g. corrupt session
@@ -667,12 +661,9 @@ impl Model {
                     drop(session);
                     warm = false;
                     said = Said::default();
-                    session = match self.start(setup.clone(), &history).await {
-                        Ok(session) => session,
-                        Err(why) => return Some(Err(why)),
-                    };
+                    session = self.start(setup.clone(), &history).await?;
                 }
-                Some(Err(Failed::Ended(why))) => return Some(Err(why)),
+                Some(Err(Failed::Ended(why))) => return Err(why),
             }
         };
         session.turns = session.turns.saturating_add(1);
@@ -698,13 +689,8 @@ impl Model {
         }
         session.seen = history;
         session.last_reply = Replied::Whole(said);
-        // With a call open the harness is in a turn: nothing goes on from
-        // what it saved until the turn ends.
-        if session.open.is_empty() {
-            session.stand();
-        }
         self.bridge.keep(session);
-        Some(Ok(finish))
+        Ok(Some(finish))
     }
 
     /// A session sent what `history` goes on with, and whether it went on
@@ -731,9 +717,6 @@ impl Model {
                 } else if session.send(next).await.is_err() {
                     "warm session could not accept the continuation"
                 } else {
-                    if is_prompt {
-                        session.prompts = session.prompts.saturating_add(1);
-                    }
                     return Ok((session, is_prompt));
                 }
             }
@@ -811,7 +794,7 @@ impl Model {
             setup,
             changes_effort: self.harness.changes_effort(),
             turns: 0,
-            prompts: 1,
+            prompts: 0,
             sent: 0,
             cache_health: CacheHealth::Healthy,
             last_context_tokens: None,
@@ -1100,16 +1083,18 @@ impl Session {
         continuation(after, self.open.len(), &self.last_reply, Said::eq).map(|(next, _)| next)
     }
 
-    /// Offers the harness `said` as a message for its running turn: what
-    /// tells whether it took it, if it takes such messages at all.
-    fn steer(&self, said: &[Part]) -> Option<oneshot::Receiver<Result<(), String>>> {
+    /// Whether the harness acknowledged `said` in time for this turn.
+    async fn steer(&mut self, said: &[Part]) -> bool {
+        let Some(steers) = &self.running.steers else {
+            return false;
+        };
         let (taken, held) = oneshot::channel();
         let steer = Steer {
             parts: said.to_vec(),
             taken,
         };
-        self.running.steers.as_ref()?.send(steer).ok()?;
-        Some(held)
+        steers.send(steer).is_ok()
+            && matches!(tokio::time::timeout(STEER, held).await, Ok(Ok(Ok(()))))
     }
 
     /// Offers `tools` in place of the session's, if they differ: whether
@@ -1166,12 +1151,6 @@ impl Session {
         })
     }
 
-    /// Records that the conversation stands where this session last saw
-    /// it, its turn ended.
-    fn stand(&mut self) {
-        self.record(true);
-    }
-
     /// Has the harness end the turn it answers, the reply to which was
     /// dropped: whether the harness can go on from there. It can when the
     /// turn was stopped in time, or was over before it could be; not when
@@ -1220,6 +1199,7 @@ impl Session {
                 self.unread.clone_from(&asked);
                 asked.extend(parts);
                 self.sent += 1;
+                self.prompts = self.prompts.saturating_add(1);
                 // A call that comes before the prompt is of a turn that is
                 // over: nothing waits for its answer.
                 self.running.tools.drain_buffered();
@@ -1232,14 +1212,8 @@ impl Session {
                     .map_err(|_| "the harness is gone".to_owned())
             }
             Next::Results { outcomes, said } => {
-                if !said.is_empty() {
-                    let taken = match self.steer(&said) {
-                        Some(held) => tokio::time::timeout(STEER, held).await,
-                        None => Ok(Ok(Err(String::new()))),
-                    };
-                    if !matches!(taken, Ok(Ok(Ok(())))) {
-                        self.queued.extend(said);
-                    }
+                if !said.is_empty() && !self.steer(&said).await {
+                    self.queued.extend(said);
                 }
                 let mut given_up = false;
                 for (answer, outcome) in self.open.drain(..).zip(outcomes) {
@@ -1315,7 +1289,6 @@ impl Session {
                     }
                     Some(Event::Done(Ok(_))) if !self.queued.is_empty() => {
                         self.send(Next::Prompt(Vec::new())).await.map_err(|why| Failed::ended(&why))?;
-                        self.prompts = self.prompts.saturating_add(1);
                         apart = !said.text.is_empty();
                         went_on = true;
                         // An inference of the turn that ended is not one

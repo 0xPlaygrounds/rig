@@ -64,7 +64,7 @@ use super::inbox::{Unsent, kept};
 use super::session_log::{
     Opened, ReflectSaved, SessionLog, SessionRestored, SessionStore, open_session,
 };
-use super::stage::{Admitted, Decision, ForAgent, Holds, Outcome, Settled, Started};
+use super::stage::{Admitted, Decision, ForAgent, PendingDecision, Started};
 use super::tools::{Footprint, ToolRequest};
 use super::turn::{Stopper, not_finished, turn_call};
 
@@ -281,16 +281,7 @@ pub(crate) fn stop_restored(
 /// Answers each restored call still [`Interrupted`], undecided and unheld,
 /// once every gate ran, as `rig-ecs`.
 pub(crate) fn answer_interrupted(
-    mut calls: Query<
-        (&Interrupted, Option<&Footprint>, &mut Decision),
-        (
-            With<Admitted>,
-            Without<Outcome>,
-            Without<Started>,
-            Without<Settled>,
-            Without<Holds>,
-        ),
-    >,
+    mut calls: Query<(&Interrupted, Option<&Footprint>, &mut Decision), PendingDecision>,
 ) {
     for (interrupted, footprint, mut decision) in &mut calls {
         if decision.is_decided() {

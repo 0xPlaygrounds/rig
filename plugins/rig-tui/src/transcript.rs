@@ -19,7 +19,7 @@ use rig_core::conversation;
 use rig_core::error::ErrorReport;
 use rig_core::message::{AssistantMessage, ToolFunction, ToolName, ToolResult, UserContent};
 
-use super::render::{Lights, light, lit};
+use super::render::{Lights, light};
 use super::renderers::{
     CallState, ChildCall, ContentRender, EntryRender, LookLine, Pass, RenderContent, RenderInput,
     RenderKey, Renderers, ToolRender, plugin_name, reasoning_lines, reply_lines, result_style,
@@ -27,8 +27,8 @@ use super::renderers::{
 };
 use super::theme::Theme;
 use super::view::{
-    CallItem, DrawnRow, DrawnTranscript, Highlight, ItemRow, MarkIn, RowWrap, ShownNotice,
-    TextMark, TranscriptItem,
+    CallItem, DrawnTranscript, Highlight, ItemRow, MarkIn, RowWrap, ShownNotice, TextMark,
+    TranscriptItem,
 };
 use super::wrap::wrap;
 use rig_core::conversation::pairing::answered_by;
@@ -75,13 +75,6 @@ impl CallFacts {
         known.find_map(|settled| settled.ran.get(&key).copied().flatten())
     }
 
-    /// Notes the effect `record` settled in this run.
-    fn note(&mut self, record: &EffectRecord) {
-        if self.run.note(record) {
-            self.changed();
-        }
-    }
-
     /// Notes that the agent with the id `agent` is called `name`; whether
     /// that is new.
     pub(crate) fn name(&mut self, agent: &str, name: &str) -> bool {
@@ -116,13 +109,6 @@ impl CallFacts {
         agent: &str,
         forked_from: Option<&ForkedFrom>,
     ) -> ChildCalls {
-        let settled = self.settled_children(agent);
-        let inherited = forked_from.into_iter().flat_map(ForkedFrom::agents);
-        let inherited = inherited.map(|from| {
-            let children = self.settled_children(from);
-            (from.to_owned(), children)
-        });
-        let inherited = inherited.collect();
         let trees = [&self.past.calls, &self.run.calls, live];
         // Every live effect, and every effect it is under.
         let mut above = HashSet::new();
@@ -134,93 +120,82 @@ impl CallFacts {
                     .find_map(|tree| tree.parents.get(&effect).copied());
             }
         }
-        let mut live = BTreeMap::new();
-        for parent in above {
-            let starts_any = trees.iter().any(|tree| tree.children.contains_key(&parent));
-            match tool_call(&trees, parent) {
-                Some((of, call)) if **of == *agent && starts_any && !live.contains_key(call) => {
-                    live.insert(*call, self.below(&trees, parent));
-                }
-                _ => {}
-            }
-        }
+        let inherited = forked_from.into_iter().flat_map(ForkedFrom::agents);
         ChildCalls {
-            settled,
-            live,
-            inherited,
+            live: self.descendants(agent, &trees, above),
+            settled: self.settled_children(agent),
+            inherited: inherited
+                .map(|from| (from.to_owned(), self.settled_children(from)))
+                .collect(),
         }
     }
 
-    /// What [`Self::children`] works out from the settled effects alone.
     fn settled_children(&self, agent: &str) -> Arc<BTreeMap<CallRef, Vec<ChildCall>>> {
         let mut known = self.children.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(found) = known.get(agent) {
             return Arc::clone(found);
         }
         let trees = [&self.past.calls, &self.run.calls];
-        let mut found = BTreeMap::new();
-        for parent in trees.iter().flat_map(|tree| tree.children.keys()) {
-            match tool_call(&trees, *parent) {
-                Some((of, call)) if **of == *agent && !found.contains_key(call) => {
-                    found.insert(*call, self.below(&trees, *parent));
-                }
-                _ => {}
-            }
-        }
-        let found = Arc::new(found);
+        let parents = trees.iter().flat_map(|tree| tree.children.keys().copied());
+        let found = Arc::new(self.descendants(agent, &trees, parents));
         known.insert(agent.to_owned(), Arc::clone(&found));
         found
     }
 
-    /// The calls under `parent`, as `trees` say.
-    fn below(&self, trees: &[&CallTree], parent: EffectId) -> Vec<ChildCall> {
-        let mut out = Vec::new();
-        self.add_below(trees, parent, 0, &mut HashSet::from([parent]), &mut out);
-        out
+    /// Project either all settled parents or just the ancestors of live effects.
+    /// The first tree naming a tool and the first parent for a call win.
+    fn descendants(
+        &self,
+        agent: &str,
+        trees: &[&CallTree],
+        parents: impl IntoIterator<Item = EffectId>,
+    ) -> BTreeMap<CallRef, Vec<ChildCall>> {
+        let mut calls = BTreeMap::new();
+        for parent in parents {
+            if let Some((of, call)) = trees.iter().find_map(|tree| tree.tool_calls.get(&parent))
+                && of.as_ref() == agent
+                && trees.iter().any(|tree| tree.children.contains_key(&parent))
+            {
+                calls
+                    .entry(*call)
+                    .or_insert_with(|| self.below(trees, parent));
+            }
+        }
+        calls
     }
 
-    /// Adds the calls under `parent`, `depth` below the tool call, to
-    /// `out`, each followed by those under it; an effect that is no call
-    /// adds those under it at its own depth. `seen` guards against an
-    /// effect named as its own ancestor, and an effect two trees hold
-    /// counts once.
-    fn add_below(
-        &self,
-        trees: &[&CallTree],
-        parent: EffectId,
-        depth: usize,
-        seen: &mut HashSet<EffectId>,
-        out: &mut Vec<ChildCall>,
-    ) {
-        let children = trees.iter().filter_map(|tree| tree.children.get(&parent));
-        let mut children: Vec<&Child> = children.flatten().collect();
-        children.sort_by_key(|child| child.id);
-        for child in children {
+    /// Preorder by effect id, counting only calls toward depth. Deduplicate
+    /// on visit so cycles end and the earliest tree wins ties.
+    fn below(&self, trees: &[&CallTree], parent: EffectId) -> Vec<ChildCall> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::from([parent]);
+        let children = |parent| {
+            let lists = trees.iter().filter_map(|tree| tree.children.get(&parent));
+            let mut children: Vec<&Child> = lists.flatten().collect();
+            children.sort_by_key(|child| child.id);
+            children.into_iter().rev()
+        };
+        let mut pending: Vec<_> = children(parent).map(|child| (child, 0)).collect();
+        while let Some((child, mut depth)) = pending.pop() {
             if !seen.insert(child.id) {
                 continue;
             }
-            let Some(call) = &child.call else {
-                self.add_below(trees, child.id, depth, seen, out);
-                continue;
-            };
-            let name = child
-                .agent
-                .as_deref()
-                .and_then(|agent| self.names.get(agent));
-            out.push(ChildCall {
-                depth,
-                agent: name.cloned().or_else(|| call.agent.clone()),
-                ..call.clone()
-            });
-            self.add_below(trees, child.id, depth + 1, seen, out);
+            if let Some(call) = &child.call {
+                let name = child
+                    .agent
+                    .as_deref()
+                    .and_then(|agent| self.names.get(agent));
+                out.push(ChildCall {
+                    depth,
+                    agent: name.cloned().or_else(|| call.agent.clone()),
+                    ..call.clone()
+                });
+                depth += 1;
+            }
+            pending.extend(children(child.id).map(|child| (child, depth)));
         }
+        out
     }
-}
-
-/// The agent (by id) and the call of the tool call effect `id` is, as the
-/// first of `trees` that knows says.
-fn tool_call<'a>(trees: &[&'a CallTree], id: EffectId) -> Option<&'a (Arc<str>, CallRef)> {
-    trees.iter().find_map(|tree| tree.tool_calls.get(&id))
 }
 
 /// The calls under each tool call of an agent that started any, as
@@ -232,7 +207,7 @@ pub(crate) struct ChildCalls {
     live: BTreeMap<CallRef, Vec<ChildCall>>,
     /// What the settled effects say of each agent the drawn one was
     /// forked from, by its id.
-    inherited: Vec<(String, Arc<BTreeMap<CallRef, Vec<ChildCall>>>)>,
+    inherited: HashMap<String, Arc<BTreeMap<CallRef, Vec<ChildCall>>>>,
 }
 
 impl ChildCalls {
@@ -244,8 +219,7 @@ impl ChildCalls {
         let Some(from) = from else {
             return self.live.get(&at).or_else(|| self.settled.get(&at));
         };
-        let inherited = self.inherited.iter().find(|(of, _)| of == from);
-        inherited.and_then(|(_, children)| children.get(&at))
+        self.inherited.get(from)?.get(&at)
     }
 }
 
@@ -253,7 +227,8 @@ impl ChildCalls {
 /// reply, by its agent's id and the call, with how long it ran when
 /// known; and which calls each effect started.
 #[derive(Clone, Default)]
-pub(crate) struct Settled {
+struct Settled {
+    known: HashSet<EffectId>,
     ran: HashMap<(Arc<str>, CallRef), Option<Duration>>,
     calls: CallTree,
 }
@@ -264,7 +239,7 @@ impl Settled {
     /// call of a reply, how long it ran. A record read twice counts once:
     /// whether it is new.
     fn note(&mut self, record: &EffectRecord) -> bool {
-        if !self.calls.known.insert(record.id) {
+        if !self.known.insert(record.id) {
             return false;
         }
         let outcome = record.reviewed.as_ref().unwrap_or(&record.outcome);
@@ -317,8 +292,6 @@ pub(crate) struct CallTree {
     children: HashMap<EffectId, Vec<Child>>,
     parents: HashMap<EffectId, EffectId>,
     tool_calls: HashMap<EffectId, (Arc<str>, CallRef)>,
-    /// Every effect noted, so none is noted twice.
-    known: HashSet<EffectId>,
 }
 
 /// An effect under the one that started it.
@@ -360,7 +333,7 @@ impl CallTree {
 /// Whether an answer is a failure, and its text: a tool's result
 /// (`tool`), else a model's reply, or why it failed; neither before it
 /// has one.
-pub(crate) fn answer(
+fn answer(
     outcome: Option<&Result<effect::Answered, ErrorReport>>,
     tool: bool,
 ) -> (bool, Option<String>) {
@@ -428,13 +401,13 @@ impl PastEffects {
     /// How many effects it holds.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.0.calls.known.len()
+        self.0.known.len()
     }
 
     /// Whether it holds no effect.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.calls.known.is_empty()
+        self.0.known.is_empty()
     }
 }
 
@@ -453,7 +426,9 @@ pub(crate) fn note_effects(
         facts.changed();
     }
     for EffectRecorded(record) in recorded.read() {
-        facts.note(record);
+        if facts.run.note(record) {
+            facts.changed();
+        }
     }
 }
 
@@ -857,31 +832,6 @@ struct Cached {
     wrapped: Wrapped,
 }
 
-impl Cached {
-    /// Entry `index` of `entries` laid out in `look` at `usable` columns;
-    /// `None` past their end.
-    fn new(
-        entries: &ShownEntries<'_>,
-        index: usize,
-        look_hash: u64,
-        (look, usable): (&Look<'_>, usize),
-    ) -> Option<Self> {
-        let entry = entries.get(index)?;
-        let message = entry.message;
-        let previous = index.checked_sub(1).and_then(|at| entries.get(at));
-        let previous = previous.map(|previous| &**previous.message);
-        let next = entries.get(index + 1);
-        let (lines, line_marks) = message_lines((entry, index), (previous, next), (look, usable));
-        let wrapped = wrap_marked(&lines, &line_marks, usable);
-        Some(Self {
-            message: message.clone(),
-            facts: entry.facts.clone(),
-            look: look_hash,
-            wrapped,
-        })
-    }
-}
-
 /// Lines wrapped to a width: the rows, whether each continues the row
 /// before it (a line wrapped), and where the items are in the rows. Code
 /// is plain in the rows, and colored when they are drawn
@@ -931,9 +881,23 @@ impl Wrapped {
             })
     }
 
-    /// Rows `range` as drawn: those of a line with code wrapped again from
+    /// Rows `visible` as drawn: those of a line with code wrapped again from
     /// the line colored, which wraps to the same rows, their text the same.
-    fn drawn(&self, range: Range<usize>) -> Vec<Line<'static>> {
+    fn drawn(
+        &self,
+        visible: Range<usize>,
+        start: usize,
+        lights: &Lights<'_>,
+    ) -> Vec<Line<'static>> {
+        if visible.is_empty() {
+            return Vec::new();
+        }
+        // A match can start or end beyond the screen. Search whole logical lines.
+        let range = if lights.any() {
+            self.logical_rows(visible.start).start..self.logical_rows(visible.end - 1).end
+        } else {
+            visible.clone()
+        };
         let mut rows = self.rows.get(range.clone()).unwrap_or_default().to_vec();
         let first = self
             .code
@@ -950,7 +914,15 @@ impl Wrapped {
                 }
             }
         }
-        rows
+        if !lights.any() {
+            return rows;
+        }
+        let joints = self.continues.get(range.clone()).unwrap_or_default();
+        let lit = light(&rows, joints, start + range.start, lights);
+        lit.into_iter()
+            .skip(visible.start - range.start)
+            .take(visible.len())
+            .collect()
     }
 }
 
@@ -1010,8 +982,26 @@ impl Transcript {
         width: u16,
     ) {
         let usable = usize::from(width.max(1));
+        let draw = |index: usize, entry: &ShownEntry<'_>, hash| {
+            let previous = index
+                .checked_sub(1)
+                .and_then(|at| entries.get(at))
+                .map(|entry| &**entry.message);
+            let neighbors = (previous, entries.get(index + 1));
+            let (lines, marks) = message_lines((entry, index), neighbors, (look, usable));
+            Cached {
+                message: entry.message.clone(),
+                facts: entry.facts.clone(),
+                look: hash,
+                wrapped: wrap_marked(&lines, &marks, usable),
+            }
+        };
         if look.renderers.pass == Pass::Finish {
-            self.finish(entries, look, usable);
+            for &index in &look.renderers.messages {
+                if let Some((slot, entry)) = self.messages.get_mut(index).zip(entries.get(index)) {
+                    *slot = draw(index, entry, slot.look);
+                }
+            }
             return;
         }
         let digest = look.digest();
@@ -1041,27 +1031,10 @@ impl Transcript {
             {
                 continue;
             }
-            let Some(cached) = Cached::new(entries, index, look_hash, (look, usable)) else {
-                continue;
-            };
+            let cached = draw(index, entry, look_hash);
             match self.messages.get_mut(index) {
                 Some(slot) => *slot = cached,
                 None => self.messages.push(cached),
-            }
-        }
-    }
-
-    /// Lays out again the messages whose presentation the render systems
-    /// changed, from their outputs; the rest stand as the collecting pass
-    /// left them.
-    fn finish(&mut self, entries: &ShownEntries<'_>, look: &Look<'_>, usable: usize) {
-        for &index in &look.renderers.messages {
-            let Some(slot) = self.messages.get_mut(index) else {
-                continue;
-            };
-            let look_hash = slot.look;
-            if let Some(cached) = Cached::new(entries, index, look_hash, (look, usable)) {
-                *slot = cached;
             }
         }
     }
@@ -1080,14 +1053,20 @@ impl Transcript {
         }
     }
 
-    /// A part's rows.
-    fn rows<'a>(&'a self, part: &'a Part) -> &'a [Line<'static>] {
-        self.wrapped(part).map_or(&[], |w| w.rows.as_slice())
-    }
-
-    /// Where a part's items are in its rows.
-    fn marks<'a>(&'a self, part: &'a Part) -> &'a [(TranscriptItem, Range<usize>)] {
-        self.wrapped(part).map_or(&[], |w| w.marks.as_slice())
+    /// Cached and transient parts in transcript coordinates.
+    fn positioned<'a>(
+        &'a self,
+        parts: &'a [Part],
+    ) -> impl Iterator<Item = (Range<usize>, &'a Wrapped)> + 'a {
+        let mut start = 0;
+        parts
+            .iter()
+            .filter_map(|part| self.wrapped(part))
+            .map(move |part| {
+                let rows = start..start + part.rows.len();
+                start = rows.end;
+                (rows, part)
+            })
     }
 
     /// Every item's rows in the whole transcript `parts` make, top to
@@ -1096,11 +1075,9 @@ impl Transcript {
         &'a self,
         parts: &'a [Part],
     ) -> impl Iterator<Item = (&'a TranscriptItem, Range<usize>)> + 'a {
-        let mut start = 0;
-        parts.iter().flat_map(move |part| {
-            let at = start;
-            start += self.rows(part).len();
-            self.marks(part)
+        self.positioned(parts).flat_map(|(range, part)| {
+            let at = range.start;
+            part.marks
                 .iter()
                 .map(move |(item, rows)| (item, rows.start + at..rows.end + at))
         })
@@ -1124,7 +1101,10 @@ impl Transcript {
         scroll: &mut Scroll,
         highlights: &[Highlight],
     ) -> Visible {
-        let counts: Vec<usize> = parts.iter().map(|part| self.rows(part).len()).collect();
+        let counts: Vec<usize> = parts
+            .iter()
+            .map(|part| self.wrapped(part).map_or(0, |w| w.rows.len()))
+            .collect();
         let lights = self.lights(parts, highlights);
         let jump = scroll.jump.take();
         let top_at = match &jump {
@@ -1164,30 +1144,24 @@ impl Transcript {
         }
         let rows = below.text_rows(height);
         let mut shown = Vec::with_capacity(rows);
-        let mut start = 0;
-        for (part, count) in parts.iter().zip(&counts) {
-            let end = start + count;
-            if end > top && start < top + rows {
-                let from = top.saturating_sub(start);
-                let to = (top + rows - start).min(*count);
-                shown.extend(self.lit_rows(part, start, from..to, &lights));
-            }
-            start = end;
-            if start >= top + rows {
+        for (range, part) in self.positioned(parts) {
+            if range.start >= top + rows {
                 break;
             }
+            if range.end > top {
+                let from = top.saturating_sub(range.start);
+                let to = (top + rows).min(range.end) - range.start;
+                shown.extend(part.drawn(from..to, range.start, &lights));
+            }
         }
-        let at_top = scroll.held.is_some().then(|| {
+        let at_top = scroll.held.as_mut().and_then(|held| {
             // The innermost item there: the one that starts last.
             let holding = self.marks_in(parts).filter(|(_, rows)| rows.contains(&top));
-            let item = holding.max_by_key(|(_, rows)| rows.start);
-            item.map(|(item, rows)| (item.clone(), top - rows.start, rows.len()))
+            let (item, rows) = holding.max_by_key(|(_, rows)| rows.start)?;
+            let row = top - rows.start;
+            held.item = Some((item.clone(), row, rows.len()));
+            Some((item.clone(), row))
         });
-        let at_top = at_top.flatten();
-        if let Some(held) = &mut scroll.held {
-            held.item = at_top.clone();
-        }
-        let at_top = at_top.map(|(item, row, _)| (item, row));
         Visible {
             rows: shown,
             below,
@@ -1211,20 +1185,7 @@ impl Transcript {
             .map(|(item, rows)| (item.clone(), rows))
             .collect();
         let lights = self.lights(parts, highlights);
-        let counts = if lights.any() {
-            lit(self.joined(parts), 0, &lights)
-        } else {
-            Vec::new()
-        };
-        let mut counts = counts.into_iter().map(|row| row.matches);
-        let rows = self
-            .joined(parts)
-            .map(|(row, continues)| DrawnRow {
-                text: row.to_string(),
-                continues: continues.cloned(),
-                lit: counts.next().unwrap_or_default(),
-            })
-            .collect();
+        let rows = lights.rows(self.joined(parts), 0, None);
         DrawnTranscript::new(agent, rows, items, on_screen)
     }
 
@@ -1276,28 +1237,23 @@ impl Transcript {
         n: usize,
     ) -> Option<usize> {
         // An item's rows are whole lines, so its matches are all in them.
-        let drawn = self.joined(parts).skip(rows.start).take(rows.len());
+        let drawn = lights.rows(self.rows_in(parts, rows.clone()), rows.start, None);
         let mut before = 0;
-        for (at, row) in rows.clone().zip(lit(drawn, rows.start, lights)) {
-            before += row.matches.iter().sum::<usize>();
-            if before > n {
-                return Some(at);
-            }
-        }
-        None
+        drawn
+            .iter()
+            .position(|row| {
+                before += row.lit_total();
+                before > n
+            })
+            .map(|at| rows.start + at)
     }
 
     /// The wrapped part containing a row, its offset, and the local row.
     fn part_at<'a>(&'a self, parts: &'a [Part], row: usize) -> Option<(&'a Wrapped, usize, usize)> {
-        let mut start = 0;
-        for wrapped in parts.iter().filter_map(|part| self.wrapped(part)) {
-            let local = row - start;
-            if local < wrapped.rows.len() {
-                return Some((wrapped, start, local));
-            }
-            start += wrapped.rows.len();
-        }
-        None
+        let (range, part) = self
+            .positioned(parts)
+            .find(|(range, _)| range.contains(&row))?;
+        Some((part, range.start, row - range.start))
     }
 
     pub(crate) fn logical_rows(&self, parts: &[Part], row: usize) -> Option<Range<usize>> {
@@ -1359,34 +1315,6 @@ impl Transcript {
             .filter_map(|part| self.wrapped(part))
             .flat_map(|w| w.rows.iter().zip(&w.continues))
             .map(|(row, continues)| (row, continues.as_ref()))
-    }
-
-    /// Rows `range` of `part`, which starts at row `start` of the
-    /// transcript, with the matches of `lights` lit; each is sought in the
-    /// whole line it is in, even where the line goes on past `range`.
-    fn lit_rows(
-        &self,
-        part: &Part,
-        start: usize,
-        range: Range<usize>,
-        lights: &Lights<'_>,
-    ) -> Vec<Line<'static>> {
-        let Some(wrapped) = self.wrapped(part) else {
-            return Vec::new();
-        };
-        if !lights.any() {
-            return wrapped.drawn(range);
-        }
-        if range.is_empty() {
-            return Vec::new();
-        }
-        let first = wrapped.logical_rows(range.start).start;
-        let end = wrapped.logical_rows(range.end - 1).end;
-        let rows = wrapped.drawn(first..end);
-        let joints = wrapped.continues.get(first..end).unwrap_or_default();
-        let lit = light(&rows, joints, start + first, lights);
-        let shown = lit.into_iter().skip(range.start - first);
-        shown.take(range.len()).collect()
     }
 }
 

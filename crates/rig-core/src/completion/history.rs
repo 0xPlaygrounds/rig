@@ -67,11 +67,12 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::prelude::{BASE64_STANDARD, BASE64_STANDARD_NO_PAD};
+use indexmap::IndexSet;
 
 use crate::message::{
     Api, AssistantContent, AssistantMessage, Audio, CallId, DocumentContent, DocumentData,
-    DocumentSourceKind, ImageMediaType, Message, Origin, StopReason, Text, ToolResult,
-    ToolResultContent, UserContent, Video,
+    DocumentSourceKind, ImageMediaType, Message, Origin, StopReason, ToolResult, ToolResultContent,
+    UserContent, Video,
 };
 use crate::tool::feedback;
 use crate::wasm_compat::WasmCompatSync;
@@ -710,11 +711,9 @@ pub(crate) fn adapt_for(
     let mut ids = Renamed {
         to: Vec::new(),
         before: &memo.taken,
-        taken: HashSet::new(),
-        in_last_turn: false,
-        last_turn_taken: Vec::new(),
+        taken: IndexSet::new(),
     };
-    let mut kept = 0;
+    let mut checkpoint = None;
     let form = Form {
         target,
         model,
@@ -725,9 +724,8 @@ pub(crate) fn adapt_for(
     shaped.extend(memo.shaped.iter().cloned());
     let mut assistant_buf: Vec<Option<Cow<'_, AssistantContent>>> = Vec::new();
     for (at, message) in history.iter().enumerate().skip(from) {
-        if Some(at) == last_turn {
-            ids.in_last_turn = true;
-            kept = shaped.len();
+        if Some(at) == last_turn && !open {
+            checkpoint = Some((at, shaped.len(), ids.taken.len()));
         }
         match &**message {
             Message::System { content } => {
@@ -751,10 +749,7 @@ pub(crate) fn adapt_for(
                 // A use can still be running only in the last turn, and only
                 // while nothing new follows it or the turn awaits a client call.
                 let last = Some(at) == last_turn
-                    && (turn
-                        .content
-                        .iter()
-                        .any(|block| matches!(block, AssistantContent::ToolCall(_)))
+                    && (turn.tool_calls().next().is_some()
                         || history
                             .get(at + 1..)
                             .into_iter()
@@ -778,24 +773,17 @@ pub(crate) fn adapt_for(
     let (before, tail) = shaped.split_at(memo.shaped.len().min(shaped.len()));
     let last = before.last().and_then(Option::as_deref);
     if settled(tail, last, starts_with_user, accepts.tools) {
-        let Renamed {
-            mut taken,
-            last_turn_taken,
-            ..
-        } = ids;
+        let taken = ids.taken;
         // The next history adapts from the last turn on unless a hosted use
         // before it may yet pair.
-        match last_turn.filter(|_| !open) {
-            Some(upto) => {
+        match checkpoint {
+            Some((upto, kept, claimed)) => {
                 let given = history.get(memo.given.len()..=upto).unwrap_or_default();
                 memo.given.extend(given.iter().cloned());
                 let kept_shaped = shaped.get(memo.shaped.len()..kept).unwrap_or_default();
                 memo.shaped.extend(kept_shaped.iter().cloned());
-                for id in last_turn_taken {
-                    taken.remove(&id);
-                }
-                memo.taken.reserve(taken.len());
-                memo.taken.extend(taken.into_iter().map(Cow::into_owned));
+                memo.taken
+                    .extend(taken.into_iter().take(claimed).map(Cow::into_owned));
                 if memo.shape.is_none() {
                     memo.shape = Some(same.into_owned());
                 }
@@ -1176,11 +1164,8 @@ struct Renamed<'a, 'b> {
     to: Vec<(&'a CallId, Cow<'a, CallId>)>,
     /// The ids an earlier adaption of the same messages claimed ([`Memo`]).
     before: &'b HashSet<String>,
-    taken: HashSet<Cow<'a, str>>,
-    /// Whether the adapter has reached `last_turn` (whose ids are excluded
-    /// from the persisted memo so the last turn can be re-adapted next call).
-    in_last_turn: bool,
-    last_turn_taken: Vec<Cow<'a, str>>,
+    /// In claim order so the memo can stop just before the last turn.
+    taken: IndexSet<Cow<'a, str>>,
 }
 
 impl<'a> Renamed<'a, '_> {
@@ -1205,9 +1190,6 @@ impl<'a> Renamed<'a, '_> {
                 while self.before.contains(id.as_ref()) || self.taken.contains(&id) {
                     id = Cow::Owned(with_counter(&wanted, attempt));
                     attempt += 1;
-                }
-                if self.in_last_turn {
-                    self.last_turn_taken.push(id.clone());
                 }
                 self.taken.insert(id.clone());
                 if id == source.wire() {
@@ -1275,92 +1257,62 @@ fn assistant<'a>(
         .is_some_and(|origin| same_model.is(origin));
     ids.turn();
 
-    // Plain foreign text and accepted reasoning need no scratch buffer.
-    if !same
-        && turn.content.iter().all(|block| match block {
-            AssistantContent::Text(text) => text.native.is_none() && !text.text.trim().is_empty(),
-            AssistantContent::Reasoning(reasoning) => {
-                accepts.foreign_reasoning
-                    && !reasoning.redacted
-                    && reasoning.native.is_none()
-                    && !reasoning.text.trim().is_empty()
-            }
-            _ => false,
-        })
-    {
-        if !turn.content.is_empty() && !turn.content.iter().any(|b| target.sends_alone(b)) {
-            return None;
-        }
-        return Some(message.clone());
-    }
-
-    content.clear();
-    content.reserve(turn.content.len());
-    for block in &turn.content {
-        let adapted = if same {
+    // Only native turns need a backwards pass over the original item slots.
+    if same {
+        content.extend(turn.content.iter().map(|block| {
             match block {
                 AssistantContent::ToolCall(call) => {
                     let id = ids.claim(&call.id, call.id.wire());
-                    if *id == call.id {
-                        Cow::Borrowed(block)
-                    } else {
-                        // A rename is rig's, not an edit: replay spells
-                        // the new id into the item's slot, so the item
-                        // stays.
-                        let keep = block.native_item().is_some() && target.call_id_slot().is_some();
-                        let id = id.into_owned();
-                        let renamed = crate::message::ToolCall { id, ..call.clone() };
-                        let mut renamed = AssistantContent::ToolCall(renamed);
-                        if keep && let Some(native) = renamed.native_slot().and_then(Option::take) {
-                            let blob_slot = native.blob_slot;
-                            renamed = renamed.with_native(native.item);
-                            if let Some(Some(native)) = renamed.native_slot() {
-                                native.blob_slot = blob_slot;
-                            }
-                        } else if let Some(Some(native)) = renamed.native_slot() {
-                            native.edited = true;
-                        }
-                        Cow::Owned(renamed)
+                    if *id != call.id {
+                        return Some(Cow::Owned(AssistantContent::ToolCall(
+                            call.renamed(id.into_owned(), target.call_id_slot().is_some()),
+                        )));
                     }
                 }
-                // The capability holds for the model's own turns too: an
-                // image it made but does not read back is left out.
-                AssistantContent::Image(_) if !accepts.assistant_images => {
-                    content.push(None);
-                    continue;
+                AssistantContent::Image(_) if !accepts.assistant_images => return None,
+                AssistantContent::Opaque(opaque)
+                    if !accepts.tools
+                        && target.hosted_needs_tools()
+                        && target.hosted_pair(&opaque.item).is_some() =>
+                {
+                    return None;
                 }
-                block => Cow::Borrowed(block),
+                _ => {}
             }
+            (!block.is_blank()).then_some(Cow::Borrowed(block))
+        }));
+        filter_paired(content, target, accepts.tools, hosted, at, last);
+    }
+
+    let mut slots = content.drain(..);
+    let content = rewrite(&turn.content, |block, _| {
+        let mut adapted = if same {
+            slots.next().flatten()?
         } else {
             // Even stale items carry provider identity, so strip them too.
-            let canonical = |has_native: bool| {
-                if has_native {
-                    Cow::Owned(block.canonical())
-                } else {
-                    Cow::Borrowed(block)
+            let native = match block {
+                AssistantContent::Opaque(_) => return None,
+                AssistantContent::Text(text) => {
+                    if text.text.trim().is_empty() {
+                        return None;
+                    }
+                    text.native.is_some()
                 }
-            };
-            match block {
                 AssistantContent::Reasoning(reasoning) => {
                     if reasoning.redacted || reasoning.text.trim().is_empty() {
-                        content.push(None);
-                        continue;
+                        return None;
                     }
-                    if accepts.foreign_reasoning {
-                        canonical(reasoning.native.is_some())
-                    } else {
-                        Cow::Owned(AssistantContent::Text(Text::new(reasoning.text.clone())))
+                    if !accepts.foreign_reasoning {
+                        return Some(Cow::Owned(AssistantContent::text(reasoning.text.clone())));
                     }
+                    reasoning.native.is_some()
                 }
-                AssistantContent::Opaque(_) => {
-                    content.push(None);
-                    continue;
+                AssistantContent::Image(image) => {
+                    if !accepts.assistant_images {
+                        return Some(Cow::Owned(AssistantContent::text(IMAGE_OMITTED)));
+                    }
+                    image.native.is_some()
                 }
-                AssistantContent::Image(_) if !accepts.assistant_images => {
-                    Cow::Owned(AssistantContent::Text(Text::new(IMAGE_OMITTED)))
-                }
-                AssistantContent::Image(image) => canonical(image.native.is_some()),
-                AssistantContent::Text(text) => canonical(text.native.is_some()),
                 AssistantContent::ToolCall(call) => {
                     let wire = call.id.wire();
                     let normalized =
@@ -1371,69 +1323,43 @@ fn assistant<'a>(
                         Cow::Owned(normalized)
                     };
                     let id = ids.claim(&call.id, wanted);
-                    if *id == call.id {
-                        canonical(call.native.is_some())
-                    } else {
-                        Cow::Owned(AssistantContent::ToolCall(crate::message::ToolCall::new(
-                            id.into_owned(),
-                            call.function.clone(),
-                        )))
+                    if *id != call.id {
+                        return Some(Cow::Owned(AssistantContent::ToolCall(
+                            crate::message::ToolCall::new(id.into_owned(), call.function.clone()),
+                        )));
                     }
+                    call.native.is_some()
                 }
+            };
+            if native {
+                Cow::Owned(block.canonical())
+            } else {
+                Cow::Borrowed(block)
             }
         };
-        if let AssistantContent::Opaque(opaque) = &*adapted
-            && !accepts.tools
-            && target.hosted_needs_tools()
-            && target.hosted_pair(&opaque.item).is_some()
-        {
-            content.push(None);
-            continue;
-        }
-        content.push((!adapted.is_blank()).then_some(adapted));
-    }
-
-    if same {
-        filter_paired(content, target, accepts.tools, hosted, at, last);
-    }
-
-    let mut kept_count = 0usize;
-    let mut all_borrowed = true;
-    let mut any_sends_alone = false;
-    for slot in content.iter_mut() {
-        let Some(block) = slot.as_mut() else {
-            continue;
-        };
-        if let AssistantContent::Image(image) = &**block
+        if let AssistantContent::Image(image) = &*adapted
             && image.native.is_none()
         {
             let image = normalized_image(image);
             if !form.sends(&image, Place::Assistant) {
-                *block = Cow::Owned(AssistantContent::text(IMAGE_UNSENDABLE));
+                adapted = Cow::Owned(AssistantContent::text(IMAGE_UNSENDABLE));
             } else if let Cow::Owned(image) = image {
-                *block = Cow::Owned(AssistantContent::Image(image));
+                adapted = Cow::Owned(AssistantContent::Image(image));
             }
         }
-        kept_count += 1;
-        all_borrowed &= matches!(block, Cow::Borrowed(_));
-        any_sends_alone |= target.sends_alone(block);
-    }
-
-    if !turn.content.is_empty() && !any_sends_alone {
+        Some(adapted)
+    });
+    if !turn.content.is_empty() && !content.iter().any(|block| target.sends_alone(block)) {
         return None;
     }
-    if kept_count == turn.content.len() && all_borrowed {
-        return Some(message.clone());
-    }
-    let mut out = Vec::with_capacity(kept_count);
-    for block in content.drain(..).flatten() {
-        out.push(block.into_owned());
-    }
-    Some(Arc::new(Message::Assistant(AssistantMessage {
-        content: out,
-        origin: turn.origin.clone(),
-        stop: turn.stop.clone(),
-    })))
+    Some(match content {
+        Cow::Borrowed(_) => message.clone(),
+        Cow::Owned(content) => Arc::new(Message::Assistant(AssistantMessage {
+            content,
+            origin: turn.origin.clone(),
+            stop: turn.stop.clone(),
+        })),
+    })
 }
 
 /// The stopped turn `turn` as the text it had sent, shaped as a reply from

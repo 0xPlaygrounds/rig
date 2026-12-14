@@ -510,23 +510,16 @@ impl<F: WasmCompatSend + 'static> Opened<F> {
         G: WasmCompatSend + 'static,
         S: futures::Stream<Item = Result<G, ProviderError>> + WasmCompatSend + 'static,
     {
-        let boxed = match self.frames {
-            Frames::Stream(frames) => frames,
+        let mut mapped = match self.frames {
+            Frames::Stream(stream) => Opened::new(frames(stream)),
+            Frames::Once(frame) => Opened::new(frames(Box::pin(futures::stream::iter(frame)))),
             Frames::Link(_) => {
                 let refused = LinkError::unsupported("map_frames on a link with lane calls");
-                return Opened {
-                    frames: Frames::Once(Some(Err(refused.into()))),
-                    meta: self.meta,
-                    mode: PhantomData,
-                };
+                Opened::failed(refused.into())
             }
-            Frames::Once(frame) => Box::pin(futures::stream::iter(frame)),
         };
-        Opened {
-            frames: Frames::Stream(Box::pin(frames(boxed))),
-            meta: self.meta,
-            mode: PhantomData,
-        }
+        mapped.meta = self.meta;
+        mapped
     }
 }
 
