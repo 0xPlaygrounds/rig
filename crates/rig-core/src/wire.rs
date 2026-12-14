@@ -466,6 +466,18 @@ pub(crate) mod reply {
             })
         }
 
+        /// Absorb queued items in order, stopping at the first failure.
+        pub(crate) fn drain(
+            &mut self,
+            items: &mut Items<Op>,
+            mut record: impl FnMut(Item<Op::Event>),
+        ) -> Result<(), ProviderError> {
+            while let Some(item) = self.take(items) {
+                record(item?);
+            }
+            Ok(())
+        }
+
         /// What the driver learned about the reply so far, from `provider`.
         pub(crate) fn reply(&self, provider: &str) -> Reply {
             reply(

@@ -24,7 +24,7 @@ use crate::error::{FailureClass, ProviderError};
 use crate::observer::{AttemptMeta, CallId};
 use crate::session::{Clock as SessionClock, LinkSession, Turn};
 use crate::streaming::{Reading, Streamed};
-use crate::telemetry::{ProviderRequestSpan, RequestTelemetry};
+use crate::telemetry::{ProviderRequestSpan, RequestTelemetry, ResponseTelemetry};
 use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync};
 use crate::wire::reply::Items;
 use crate::wire::{Call, Mode, Operation, Request, State, Wire};
@@ -752,15 +752,30 @@ struct AttemptSpanGuard {
     clock: SharedClock,
 }
 
-impl Drop for AttemptSpanGuard {
-    fn drop(&mut self) {
-        let now = self.clock.0.now();
-        let empty = crate::telemetry::ResponseTelemetry::default();
+impl AttemptSpanGuard {
+    fn finish(
+        &mut self,
+        now: Duration,
+        status: Option<u16>,
+        response: &ResponseTelemetry,
+        outcome: Result<&str, &ProviderError>,
+    ) {
         self.telemetry.finish(
             now.saturating_sub(self.started_at),
+            status.or_else(|| outcome.err()?.provider_response_status().map(|s| s.as_u16())),
+            response,
+            outcome.unwrap_or_else(|error| error.failure_class().as_str()),
+        );
+    }
+}
+
+impl Drop for AttemptSpanGuard {
+    fn drop(&mut self) {
+        self.finish(
+            self.clock.0.now(),
             None,
-            &empty,
-            FailureClass::Cancelled.as_str(),
+            &ResponseTelemetry::default(),
+            Ok(FailureClass::Cancelled.as_str()),
         );
     }
 }
@@ -793,9 +808,7 @@ impl<W: Wire> ActiveAttempt<W> {
             let items = &mut self.session.tx.events;
             if mode == Mode::Unary {
                 // Unary events are private to this fold, not published output.
-                while let Some(item) = self.session.machine.state.take(items) {
-                    item?;
-                }
+                self.session.machine.state.drain(items, drop)?;
             }
             if !items.is_empty() || !matches!(turn, Ok(ControlFlow::Continue(()))) {
                 return Poll::Ready(turn);
@@ -805,46 +818,40 @@ impl<W: Wire> ActiveAttempt<W> {
         Poll::Pending
     }
 
-    fn finish(&mut self, now: Duration, outcome: &str, error: Option<&ProviderError>) {
+    fn finish(&mut self, now: Duration, outcome: Result<&str, &ProviderError>) {
         let state = &self.session.machine.state;
-        self.guard.telemetry.finish(
-            now.saturating_sub(self.guard.started_at),
-            state
-                .status
-                .or_else(|| error?.provider_response_status().map(|s| s.as_u16())),
+        self.guard.finish(
+            now,
+            state.status,
             &<W::Op as Operation>::response_telemetry(state),
             outcome,
         );
     }
 
-    fn finish_err(&mut self, now: Duration, error: &ProviderError) {
-        self.finish(now, error.failure_class().as_str(), Some(error));
-    }
-
     fn finish_cancelled(&mut self, now: Duration) {
-        self.finish(now, FailureClass::Cancelled.as_str(), None);
+        self.finish(now, Ok(FailureClass::Cancelled.as_str()));
     }
 
     fn finish_stream_turn(&mut self, now: Duration, turn: &Turn) -> bool {
         let state = &self.session.machine.state;
-        if let Err(error) = turn {
-            self.finish_err(now, error);
-        } else if let Some(error) = self
-            .session
-            .tx
-            .events
-            .iter()
-            .find_map(|item| item.as_ref().err())
-            .cloned()
-        {
-            self.finish_err(now, &error);
+        let truncated = ProviderError::Truncated;
+        let events = &self.session.tx.events;
+        let queued = || events.iter().find_map(|item| item.as_ref().err());
+        let outcome = if let Some(error) = turn.as_ref().err().or_else(queued) {
+            Err(error)
         } else if matches!(turn, Ok(ControlFlow::Continue(()))) {
             return false;
         } else if state.end.is_none() && state.response.is_none() {
-            self.finish_err(now, &ProviderError::Truncated);
+            Err(&truncated)
         } else {
-            self.finish(now, "ok", None);
-        }
+            Ok("ok")
+        };
+        self.guard.finish(
+            now,
+            state.status,
+            &<W::Op as Operation>::response_telemetry(state),
+            outcome,
+        );
         true
     }
 }
@@ -1177,7 +1184,7 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         };
         let (winner, turn) = match turn {
             Err(error) if !visible => {
-                attempt.finish_err(now, &error);
+                attempt.finish(now, Err(&error));
                 let state = attempt.session.into_machine().state;
                 if sibling.is_some() {
                     if error
@@ -1206,15 +1213,14 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
                     output.route = route;
                     output.request_id = request_id;
                 };
-                let document = state.document.clone();
-                let raw = state.raw.clone();
+                // The fold consumes the documents. Only the response and routing
+                // metadata escape a private unary attempt.
                 let result = state.conclude(&self.provider);
-                let error = result.as_ref().err();
-                guard.telemetry.finish(
-                    self.model.clock.now().saturating_sub(guard.started_at),
-                    status.or_else(|| error?.provider_response_status().map(|s| s.as_u16())),
+                guard.finish(
+                    self.model.clock.now(),
+                    status,
                     &response,
-                    error.map_or("ok", |err| err.failure_class().as_str()),
+                    result.as_ref().map(|_| "ok"),
                 );
                 let response = match result {
                     Ok(response) => response,
@@ -1223,8 +1229,6 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
                 };
                 metadata(&mut self.placeholder_state);
                 self.placeholder_state.response = Some(response);
-                self.placeholder_state.document = document;
-                self.placeholder_state.raw = raw;
                 (Stage::Done, Ok(flow))
             }
             turn => (Stage::Committed(attempt), turn),
@@ -1271,11 +1275,11 @@ impl<W: Wire, T: Transport<W>> PlannedReading<W, T> {
         match std::mem::replace(&mut self.stage, Stage::Done) {
             Stage::Racing { primary, hedge, .. } => {
                 for mut attempt in primary.into_iter().chain(hedge) {
-                    attempt.finish_err(now, &error);
+                    attempt.finish(now, Err(&error));
                 }
             }
             Stage::Committed(mut attempt) => {
-                attempt.finish_err(now, &error);
+                attempt.finish(now, Err(&error));
                 // Preserve already-delivered items, request_id, status, and
                 // route so `Streamed::partial()` and metadata remain intact
                 // after a post-commit deadline timeout.
@@ -1472,7 +1476,7 @@ impl<W: Wire, T: Transport<W>> Reading<W::Op> for PlannedReading<W, T> {
         match stage {
             Stage::Committed(mut attempt) => {
                 let now = attempt.guard.clock.0.now();
-                attempt.finish(now, "ok", None);
+                attempt.finish(now, Ok("ok"));
                 attempt.session.into_machine().state
             }
             _ => placeholder_state,

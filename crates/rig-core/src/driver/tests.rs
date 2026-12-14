@@ -590,6 +590,39 @@ async fn a_middleware_refusal_keeps_its_request_id() {
     assert_eq!(error.provider_request_id(), Some("req_mw"));
 }
 
+#[test]
+fn fed_replies_keep_unknown_items_and_only_the_first_failure() {
+    use crate::operation::ReplyFold;
+    use crate::streaming::Item;
+    use crate::wire::{State, reply::Items};
+
+    for queued in [false, true] {
+        let state = State::<Completion>::new(ReplyFold::relayed("echo"));
+        let mut items = Items::<Completion>::new();
+        items.push_back(Ok(Item::Unknown(json!("first").into())));
+        if queued {
+            items.push_back(Err(ProviderError::Provider("first failure".into())));
+            items.push_back(Ok(Item::Unknown(json!("late").into())));
+        }
+        let fed = if queued {
+            Err(ProviderError::Provider("later".into()))
+        } else {
+            Ok(()) // Without a provider end, conclusion itself fails.
+        };
+        let decoded = super::settle(state, items, fed, "echo", serde_json::Value::Null);
+        let expected = |error: &ProviderError| match error {
+            ProviderError::Provider(message) => queued && message == "first failure",
+            ProviderError::Truncated => !queued,
+            _ => false,
+        };
+        assert!(matches!(decoded.outcome, Err(ref error) if expected(error)));
+        assert!(matches!(
+            decoded.items.as_slice(),
+            [Ok(Item::Unknown(value)), Err(error)] if value.value() == "first" && expected(error)
+        ));
+    }
+}
+
 #[tokio::test]
 async fn an_item_and_error_in_one_turn_commit_only_a_stream() {
     use super::{Backoff, Exchange, Opened, Opening, RetryPolicy};
@@ -649,6 +682,7 @@ async fn an_item_and_error_in_one_turn_commit_only_a_stream() {
     let unary = model.call(prompt()).await.expect("retry succeeds");
     assert_eq!(unary.text(), "hi there");
     assert_eq!(unary.provider_request_id.as_deref(), Some("req-2"));
+    assert_eq!(unary.raw.get("text"), Some(&json!("hi there")));
 }
 
 /// A transport whose reply sends `frames`, then fails.

@@ -903,20 +903,18 @@ pub(crate) fn settle<Op: Operation>(
 ) -> Decoded<Op> {
     emitted.extend(fed.err().map(Err));
     state.document = Some(raw).filter(|raw| !raw.is_null());
-    let mut items = Vec::new();
-    while !matches!(items.last(), Some(Err(_)))
-        && let Some(item) = state.take(&mut emitted)
-    {
-        items.push(item);
-    }
-    let outcome = match items.last() {
-        Some(Err(error)) => Err(error.clone()),
-        _ => state.conclude(provider),
-    };
     #[cfg(any(test, feature = "test-utils"))]
-    if let Err(error) = &outcome
-        && !matches!(items.last(), Some(Err(_)))
-    {
+    let mut items = Vec::new();
+    let outcome = state
+        .drain(&mut emitted, |item| {
+            #[cfg(any(test, feature = "test-utils"))]
+            items.push(Ok(item));
+            #[cfg(not(any(test, feature = "test-utils")))]
+            drop(item);
+        })
+        .and_then(|()| state.conclude(provider));
+    #[cfg(any(test, feature = "test-utils"))]
+    if let Err(error) = &outcome {
         items.push(Err(error.clone()));
     }
     Decoded {
