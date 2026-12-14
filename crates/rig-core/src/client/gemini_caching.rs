@@ -369,12 +369,20 @@ where
                 let sent = Encoded { request, ..payload };
                 let start = async {
                     let mut opened = this.inner.send(sent, exchange.clone()).await?;
+                    // A refusal other than 403 cannot trigger recovery. Publish its
+                    // head even if the body never finishes.
+                    if opened.meta.status.is_some_and(|status| {
+                        !status.is_success() && status != http::StatusCode::FORBIDDEN
+                    }) {
+                        return Ok((None, opened));
+                    }
                     let frame = opened.frames.next_frame().await;
                     Ok::<_, ProviderError>((frame, opened))
                 };
                 match start.await {
                     Err(error) | Ok((Some(Err(error)), _))
-                        if error.provider_response_status() == Some(http::StatusCode::FORBIDDEN) =>
+                        if error.provider_response_status()
+                            == Some(http::StatusCode::FORBIDDEN) =>
                     {
                         this.book.lost(&lease);
                         let request = http::Request::from_parts(parts, original);

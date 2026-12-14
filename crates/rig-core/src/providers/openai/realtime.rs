@@ -958,10 +958,7 @@ impl<W: LiveWire> Realtime<W> {
                 return closed(close, out);
             }
             Input::Failed(error) => {
-                let fail_err = LiveError::Closed {
-                    code: 1006,
-                    reason: "link failed".to_owned(),
-                };
+                let fail_err = LiveError::abnormal("link failed");
                 self.replies
                     .close_calls(CallClosed::Session(fail_err), out)?;
                 return Err(error);
@@ -1174,9 +1171,8 @@ impl<W: LiveWire> Realtime<W> {
                     .or(parsed.event_id.as_deref())
                     .and_then(|wire| self.ids.parse_wire_id(wire))
                     .and_then(|id| {
-                        self.pending_language_updates.take(|cmd, (_, frame)| {
-                            cmd == id && out.handed_over(*frame)
-                        })
+                        self.pending_language_updates
+                            .take(|cmd, (_, frame)| cmd == id && out.handed_over(*frame))
                     })
                     .map(|(command, _)| command);
                 let class = self.options.error_policy.classify(
@@ -1382,10 +1378,7 @@ impl<W: LiveWire> Realtime<W> {
                 };
                 register((tag, frame));
             }
-            LiveInput::Control(_, LiveControl::Close) => {
-                self.replies.close_calls(CallClosed::LocalClose, out)?;
-                out.close(None);
-            }
+            LiveInput::Control(_, LiveControl::Close) => self.replies.local_close(out)?,
         }
         Ok(ControlFlow::Continue(()))
     }

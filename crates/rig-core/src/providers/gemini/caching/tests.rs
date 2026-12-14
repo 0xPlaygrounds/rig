@@ -549,10 +549,13 @@ async fn cached_refusals_respect_the_limit_before_inline_recovery() {
                     model = model.layer(stall.with_resend_before_output(1));
                 }
                 let reply = match mode {
-                    Mode::Unary => model.call(ask(1)).await,
-                    Mode::Streaming => model.stream(ask(1)).expect("encodes").finish().await,
+                    Mode::Unary => model.call_routed(ask(1)).await,
+                    Mode::Streaming => model.stream(ask(1)).expect("encodes").finish_routed().await,
                 };
-                let error = reply.expect_err("all sends are refused");
+                let (error, route) = reply.expect_err("all sends are refused");
+                if status == StatusCode::UNAUTHORIZED {
+                    assert!(!route.is_empty(), "lost the refused request's route");
+                }
                 let recovered = status == StatusCode::FORBIDDEN && tail == Some(b"d".as_slice());
                 assert_eq!(*crate::lock(&sends), 1 + usize::from(recovered));
                 assert_eq!(book.leases().is_empty(), recovered);

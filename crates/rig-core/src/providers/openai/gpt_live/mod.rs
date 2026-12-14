@@ -278,7 +278,7 @@ pub struct GptLive<W = LiveSocket> {
     retired_responses: VecDeque<String>,
     /// Responses a receipted `RunBackend` began outside every delegation.
     standalone_responses: VecDeque<String>,
-    standalone_backend_calls: VecDeque<BackendCall>,
+    standalone_backend_calls: Vec<BackendCall>,
     settled_backend_calls: VecDeque<BackendCall>,
     ready: bool,
     replies: Replies,
@@ -514,7 +514,7 @@ impl<W: LiveWire> GptLive<W> {
             pending_backend_delegations: VecDeque::new(),
             standalone_responses: VecDeque::new(),
             retired_responses: VecDeque::new(),
-            standalone_backend_calls: VecDeque::new(),
+            standalone_backend_calls: Vec::new(),
             settled_backend_calls: VecDeque::new(),
             ready: false,
             replies: Replies::new(output_format),
@@ -849,10 +849,7 @@ impl<W: LiveWire> GptLive<W> {
                 return closed(close, out);
             }
             Input::Failed(error) => {
-                let fail_err = LiveError::Closed {
-                    code: 1006,
-                    reason: "link failed".to_owned(),
-                };
+                let fail_err = LiveError::abnormal("link failed");
                 self.shutdown(&fail_err, None, out)?;
                 return Err(error);
             }
@@ -876,10 +873,7 @@ impl<W: LiveWire> GptLive<W> {
                     out.emit(LiveEvent::PersonSaid { text, why })?;
                 }
                 if self.closing.is_some_and(|due| now >= due) {
-                    let timeout_err = LiveError::Closed {
-                        code: 1006,
-                        reason: "close timed out".to_owned(),
-                    };
+                    let timeout_err = LiveError::abnormal("close timed out");
                     self.shutdown(&timeout_err, None, out)?;
                     return Err(LinkError::CloseTimedOut(self.options.close_wait).into());
                 }
@@ -1105,6 +1099,7 @@ impl<W: LiveWire> GptLive<W> {
                         response_id.as_deref(),
                         terminal,
                     );
+                    let anonymous = decoded.delegation.is_none();
                     out.emit(LiveEvent::Native(GptLiveEvent::Backend {
                         delegation: decoded.delegation,
                         response: decoded.response,
@@ -1119,15 +1114,32 @@ impl<W: LiveWire> GptLive<W> {
                         return Ok(ControlFlow::Continue(()));
                     }
                     let target_idx = match target {
-                        BackendTarget::Retired => return Ok(ControlFlow::Continue(())),
-                        BackendTarget::Standalone => None,
-                        BackendTarget::Delegation(idx) => Some(idx),
+                        Some(BackendTarget::Delegation(idx)) => Some(idx),
+                        Some(BackendTarget::Retired) => {
+                            return Ok(ControlFlow::Continue(()));
+                        }
+                        // A resumed turn can acquire a fresh id. Never infer a withdrawal.
+                        None if anonymous
+                            && self.pending_backend_delegations.len() == 1
+                            && terminal != BackendTerminal::Failed =>
+                        {
+                            Some(0)
+                        }
+                        _ => None,
                     };
                     if let Some(idx) = target_idx
-                        && let Some(id) = &response_id
-                        && let Some(entry) = self.pending_backend_delegations.get_mut(idx)
+                        && let Some(owner) = self.pending_backend_delegations.get_mut(idx)
                     {
-                        entry.bind_response(id, backend_call.is_some())?;
+                        if let Some(id) = &response_id {
+                            owner.bind_response(id, backend_call.is_some())?;
+                        }
+                        let issued_tools = |id: &String| owner.response_ids.get(id) == Some(&true);
+                        let complete = terminal == BackendTerminal::Completed
+                            && owner.waiting_calls.is_empty()
+                            && !response_id.as_ref().is_some_and(issued_tools);
+                        if terminal == BackendTerminal::Failed || complete {
+                            self.retire_backend(idx, CallClosed::Withdrawn, out)?;
+                        }
                     }
                     if let Some((call, name, arguments)) = backend_call {
                         let reply = self.speaking(true, out)?;
@@ -1135,53 +1147,28 @@ impl<W: LiveWire> GptLive<W> {
                             self.replies
                                 .backend_call(reply, (&call, &name), arguments)?
                         {
-                            self.record_backend_call(
-                                target_idx,
-                                response_id.as_deref(),
-                                call,
-                                out,
-                            )?;
+                            self.record_backend_call(target_idx, response_id, call, out)?;
                             out.emit(called)?;
                         }
-                    }
-                    if terminal == BackendTerminal::None {
-                        return Ok(ControlFlow::Continue(()));
-                    }
-                    if let Some(idx) = target_idx {
-                        let complete = |owner: &BackendDelegation| {
-                            let tools = response_id.as_ref().and_then(|id| owner.response_ids.get(id));
-                            owner.waiting_calls.is_empty() && tools != Some(&true)
-                        };
-                        if terminal == BackendTerminal::Failed
-                            || self.pending_backend_delegations.get(idx).is_some_and(complete)
-                        {
-                            self.retire_backend(idx, CallClosed::Withdrawn, out)?;
+                    } else if terminal != BackendTerminal::None
+                        && target_idx.is_none()
+                        && let Some(id) = response_id
+                    {
+                        self.standalone_responses.retain(|r| r != &id);
+                        if terminal == BackendTerminal::Failed {
+                            let owned = |c: &mut BackendCall| c.response.as_ref() == Some(&id);
+                            for call in self.standalone_backend_calls.extract_if(.., owned) {
+                                self.replies.cancel(&call.id, CallClosed::Withdrawn, out)?;
+                                remember(&mut self.settled_backend_calls, call);
+                            }
                         }
-                    } else if let Some(id) = response_id {
-                        let owned = self.standalone_responses.iter().position(|r| *r == id);
-                        if let Some(pos) = owned {
-                            self.standalone_responses.remove(pos);
-                        }
-                        while terminal == BackendTerminal::Failed
-                            && let Some(pos) = self
-                                .standalone_backend_calls
-                                .iter()
-                                .position(|c| c.response.as_ref() == Some(&id))
-                            && let Some(call) = self.standalone_backend_calls.remove(pos)
-                        {
-                            self.replies.cancel(&call.id, CallClosed::Withdrawn, out)?;
-                            remember(&mut self.settled_backend_calls, call);
-                        }
-                        // A finished standalone response is retired, so its replay
-                        // cannot fall back to the sole pending delegation.
-                        if terminal == BackendTerminal::Failed
-                            || owned.is_some()
-                            || self.has_standalone_call(&id)
-                        {
+                        if terminal == BackendTerminal::Failed || target.is_some() {
                             self.retire_response(id);
                         }
                     }
-                    self.maybe_release_held_reply(out)?;
+                    if terminal != BackendTerminal::None {
+                        self.maybe_release_held_reply(out)?;
+                    }
                 }
             }
             "response.created" => {
@@ -1394,56 +1381,39 @@ impl<W: LiveWire> GptLive<W> {
         Ok(Some((command, kind)))
     }
 
-    fn has_standalone_call(&self, response: &str) -> bool {
-        self.standalone_backend_calls
-            .iter()
-            .chain(&self.settled_backend_calls)
-            .any(|call| call.response.as_deref() == Some(response))
-    }
-
+    /// Resolve known ownership before inferring whether an anonymous turn resumes.
     fn backend_target(
         &self,
         delegation: Option<&str>,
         response: Option<&str>,
         terminal: BackendTerminal,
-    ) -> BackendTarget {
+    ) -> Option<BackendTarget> {
         if let Some(id) = response {
-            if self.retired_responses.iter().any(|r| r == id) {
-                // Completion blocks replays but leaves unanswered calls open to withdrawal.
-                if terminal == BackendTerminal::Failed
-                    && self
-                        .standalone_backend_calls
-                        .iter()
-                        .any(|call| call.response.as_deref() == Some(id))
-                {
-                    return BackendTarget::Standalone;
-                }
-                return BackendTarget::Retired;
+            let owned = |c: &BackendCall| c.response.as_deref() == Some(id);
+            let unanswered = self.standalone_backend_calls.iter().any(owned);
+            // Completion blocks replays but leaves unanswered calls withdrawable.
+            if self.retired_responses.iter().any(|r| r == id)
+                && !(terminal == BackendTerminal::Failed && unanswered)
+            {
+                return Some(BackendTarget::Retired);
             }
-            if self.has_standalone_call(id) {
-                return BackendTarget::Standalone;
+            if unanswered || self.settled_backend_calls.iter().any(owned) {
+                return Some(BackendTarget::Standalone);
             }
         }
         let pending = &self.pending_backend_delegations;
         let owner = match delegation {
             Some(id) => pending.iter().position(|d| d.id == id),
             None => response.and_then(|id| {
-                pending
-                    .iter()
-                    .position(|d| d.response_ids.contains_key(id))
+                pending.iter().position(|d| d.response_ids.contains_key(id))
             }),
         };
         if let Some(idx) = owner {
-            BackendTarget::Delegation(idx)
-        } else if response.is_some_and(|id| self.standalone_responses.iter().any(|r| r == id)) {
-            BackendTarget::Standalone
-        } else if delegation.is_none() && pending.len() == 1 && terminal != BackendTerminal::Failed
-        {
-            // A resumed turn can complete under a fresh id. Never infer a withdrawal.
-            BackendTarget::Delegation(0)
-        } else {
-            BackendTarget::Standalone
+            return Some(BackendTarget::Delegation(idx));
         }
+        response
+            .filter(|id| self.standalone_responses.iter().any(|r| r == *id))
+            .map(|_| BackendTarget::Standalone)
     }
 
     /// Bind a receipted `RunBackend` at creation. Only a sole delegation with
@@ -1462,15 +1432,10 @@ impl<W: LiveWire> GptLive<W> {
         if accepted.is_none() || delegation.is_some_and(|id| !id.is_empty()) {
             return Ok(());
         }
-        let known = self
-            .pending_backend_delegations
-            .iter()
-            .any(|d| d.response_ids.contains_key(id));
-        let mut seen = self
-            .retired_responses
-            .iter()
-            .chain(&self.standalone_responses);
-        if known || seen.any(|r| r == id) || self.has_standalone_call(id) {
+        if self
+            .backend_target(None, Some(id), BackendTerminal::None)
+            .is_some()
+        {
             return Ok(());
         }
         let pending = &mut self.pending_backend_delegations;
@@ -1529,7 +1494,7 @@ impl<W: LiveWire> GptLive<W> {
     fn record_backend_call(
         &mut self,
         target_idx: Option<usize>,
-        response_id: Option<&str>,
+        response_id: Option<String>,
         call: String,
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
@@ -1539,15 +1504,14 @@ impl<W: LiveWire> GptLive<W> {
             entry.waiting_calls.push(call);
             return Ok(());
         }
-        if self.standalone_backend_calls.len() >= MAX_PENDING_DECISIONS
-            && let Some(evicted) = self.standalone_backend_calls.pop_front()
-        {
+        if self.standalone_backend_calls.len() >= MAX_PENDING_DECISIONS {
+            let evicted = self.standalone_backend_calls.remove(0);
             self.replies.cancel(&evicted.id, CallClosed::Evicted, out)?;
             remember(&mut self.settled_backend_calls, evicted);
         }
-        self.standalone_backend_calls.push_back(BackendCall {
+        self.standalone_backend_calls.push(BackendCall {
             id: call,
-            response: response_id.map(str::to_owned),
+            response: response_id,
         });
         Ok(())
     }
@@ -1560,12 +1524,8 @@ impl<W: LiveWire> GptLive<W> {
                 return;
             }
         }
-        if let Some(pos) = self
-            .standalone_backend_calls
-            .iter()
-            .position(|c| c.id == call)
-            && let Some(removed) = self.standalone_backend_calls.remove(pos)
-        {
+        if let Some(pos) = self.standalone_backend_calls.iter().position(|c| c.id == call) {
+            let removed = self.standalone_backend_calls.remove(pos);
             remember(&mut self.settled_backend_calls, removed);
         }
     }
@@ -1982,8 +1942,7 @@ impl<W: LiveWire> GptLive<W> {
             }
             Close => {
                 if !self.ready {
-                    self.replies.close_calls(CallClosed::LocalClose, out)?;
-                    out.close(None);
+                    self.replies.local_close(out)?;
                 } else if self.closing.is_none() {
                     out.send(LiveLane::Control, r#"{"type":"session.close"}"#.to_owned())?;
                     self.closing = Some(now.saturating_add(self.options.close_wait));

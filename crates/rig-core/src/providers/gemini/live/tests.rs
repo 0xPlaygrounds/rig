@@ -478,3 +478,21 @@ fn setup_recovery_close_promotion_validation_and_fatal_call_draining() {
         "fatal error must drain pending tool calls as ToolCallEnded: {told:?}"
     );
 }
+
+#[test]
+fn a_silent_timeout_ends_an_outstanding_call_with_the_session_verdict() {
+    let limit = Duration::from_secs(2);
+    let mut bench = Bench::open(GeminiLive::new(setup()).with_silent_timeout(limit));
+    bench.read([
+        json!({"setupComplete": {}}),
+        json!({"toolCall": {"functionCalls": [{"id": "a", "name": "get_weather", "args": {}}]}}),
+    ]);
+    assert!(bench.told().iter().any(|event| matches!(event, LiveEvent::ToolCall { .. })));
+    bench.clock.advance(limit);
+    assert!(matches!(bench.turn(), std::task::Poll::Ready(Err(ProviderError::Stalled(wait))) if wait == limit));
+    assert!(matches!(bench.told().as_slice(), [LiveEvent::ToolCallEnded {
+        call, end: CallEnd::Closed {
+            why: CallClosed::Session(LiveError::Closed { code: 1006, reason }), unsent: false,
+        }, ..
+    }] if call == "a" && reason == "silent timeout"));
+}

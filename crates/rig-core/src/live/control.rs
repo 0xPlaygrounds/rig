@@ -180,7 +180,10 @@ impl<M> Receipts<M> {
         now: Duration,
         out: &mut Tx<W, LiveEvent<E>>,
     ) -> Result<(), ProviderError> {
-        for entry in self.0.extract_if(.., |e| e.due.is_some_and(|due| due <= now)) {
+        for entry in self
+            .0
+            .extract_if(.., |e| e.due.is_some_and(|due| due <= now))
+        {
             out.emit(LiveEvent::Refused {
                 command: entry.command,
                 error: LiveError::ReceiptTimedOut,

@@ -861,6 +861,13 @@ pub enum LiveError {
 }
 
 impl LiveError {
+    pub(crate) fn abnormal(reason: &str) -> Self {
+        Self::Closed {
+            code: 1006,
+            reason: reason.to_owned(),
+        }
+    }
+
     /// The error a link's close is to work it leaves unsettled: the close's
     /// code and reason, or `1006` and `"connection closed"` where the link
     /// ended with no close frame.
@@ -871,10 +878,7 @@ impl LiveError {
                 code: *code,
                 reason: reason.clone(),
             },
-            None => Self::Closed {
-                code: 1006,
-                reason: "connection closed".to_owned(),
-            },
+            None => Self::abnormal("connection closed"),
         }
     }
 }

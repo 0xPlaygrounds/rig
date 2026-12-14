@@ -1051,6 +1051,28 @@ impl Machine for GeminiLive {
 }
 
 impl GeminiLive {
+    // In-band refusals retry immediately. On a refusal close, promote the same
+    // one-shot fallback for reconnect without writing to the closed link.
+    fn recover(
+        &mut self,
+        out: Option<&mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>>,
+    ) -> Result<bool, ProviderError> {
+        let SetupPhase::AwaitingInitial { recovery: Some(fallback), .. } = &self.phase else {
+            return Ok(false);
+        };
+        if self.ready {
+            return Ok(false);
+        }
+        let fallback = fallback.clone();
+        self.resume = None;
+        self.last_resumption_handle = None;
+        if let Some(out) = out {
+            self.send_setup(&fallback, out)?;
+        }
+        self.phase = SetupPhase::AwaitingRecovered { sent: fallback };
+        Ok(true)
+    }
+
     fn advance(
         &mut self,
         now: Duration,
@@ -1083,21 +1105,8 @@ impl GeminiLive {
             }
             Input::Command(command) => return self.ask(now, command, out),
             Input::Closed(close) => {
-                // If the peer closed with a setup-refusal close code before
-                // `setupComplete` while a one-shot SetupRecovery fallback is
-                // configured, promote the fallback and clear any stale handle
-                // so `for_reconnect()` sends the replacement setup.
-                if is_setup_refusal_close(close.as_ref())
-                    && !self.ready
-                    && let SetupPhase::AwaitingInitial {
-                        recovery: Some(fallback),
-                        ..
-                    } = &self.phase
-                {
-                    let fallback = fallback.clone();
-                    self.resume = None;
-                    self.last_resumption_handle = None;
-                    self.phase = SetupPhase::AwaitingRecovered { sent: fallback };
+                if is_setup_refusal_close(close.as_ref()) {
+                    self.recover(None)?;
                 }
                 let close_err = LiveError::from_close(close.as_ref());
                 self.replies
@@ -1105,10 +1114,7 @@ impl GeminiLive {
                 return closed(close, out);
             }
             Input::Failed(error) => {
-                let fail_err = LiveError::Closed {
-                    code: 1006,
-                    reason: "link failed".to_owned(),
-                };
+                let fail_err = LiveError::abnormal("link failed");
                 self.replies
                     .close_calls(CallClosed::Session(fail_err), out)?;
                 return Err(error);
@@ -1118,10 +1124,7 @@ impl GeminiLive {
                     && let Some(last) = self.last_activity
                     && now.saturating_sub(last) >= limit
                 {
-                    let timeout_err = LiveError::Closed {
-                        code: 1006,
-                        reason: "silent timeout".to_owned(),
-                    };
+                    let timeout_err = LiveError::abnormal("silent timeout");
                     self.replies
                         .close_calls(CallClosed::Session(timeout_err), out)?;
                     return Err(ProviderError::Stalled(limit));
@@ -1138,21 +1141,7 @@ impl GeminiLive {
         let mut recognized = false;
 
         if let Some(err) = event.error.0 {
-            // One-shot SetupRecovery: if the initial setup was refused before
-            // `setupComplete` with a setup-refusal error, send the replacement
-            // setup once, clear any stale handle, and retain the replacement.
-            if !self.ready
-                && is_setup_refusal_error(&err)
-                && let SetupPhase::AwaitingInitial {
-                    recovery: Some(fallback),
-                    ..
-                } = &self.phase
-            {
-                let fallback = fallback.clone();
-                self.resume = None;
-                self.last_resumption_handle = None;
-                self.send_setup(&fallback, out)?;
-                self.phase = SetupPhase::AwaitingRecovered { sent: fallback };
+            if is_setup_refusal_error(&err) && self.recover(Some(out))? {
                 return Ok(ControlFlow::Continue(()));
             }
             let code = err
@@ -1485,10 +1474,7 @@ impl GeminiLive {
                 }
             }
             LiveInput::Control(_, LiveControl::Native(never)) => match never {},
-            LiveInput::Control(_, LiveControl::Close) => {
-                self.replies.close_calls(CallClosed::LocalClose, out)?;
-                out.close(None);
-            }
+            LiveInput::Control(_, LiveControl::Close) => self.replies.local_close(out)?,
         }
         Ok(ControlFlow::Continue(()))
     }

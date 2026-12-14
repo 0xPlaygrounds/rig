@@ -1122,8 +1122,14 @@ fn decode_decision_source(
     outer: &Envelope<'_>,
     inner: Option<&Envelope<'_>>,
 ) -> Option<DecisionSource> {
-    let lookup = |key: &str| outer.get(key).or_else(|| inner.and_then(|m| m.get(key))).copied();
-    if let Some(src) = lookup("source").and_then(|s| serde_json::from_str::<Envelope>(s.get()).ok()) {
+    let lookup = |key: &str| {
+        outer
+            .get(key)
+            .or_else(|| inner.and_then(|m| m.get(key)))
+            .copied()
+    };
+    if let Some(src) = lookup("source").and_then(|s| serde_json::from_str::<Envelope>(s.get()).ok())
+    {
         let kind = non_empty_str(&src, "type").unwrap_or_default();
         let event = non_empty_str(&src, "event")
             .or_else(|| non_empty_str(&src, "event_id"))
@@ -1158,9 +1164,12 @@ fn classify_decision_source(kind: &str, event: String) -> Option<DecisionSource>
 }
 
 fn decode_decision_failure(id: DecisionId, obj: &Envelope<'_>) -> DecodedDecision {
-    let error = obj.get("error").and_then(|e| serde_json::from_str::<Envelope>(e.get()).ok());
+    let error = obj
+        .get("error")
+        .and_then(|e| serde_json::from_str::<Envelope>(e.get()).ok());
     let field = |key| {
-        error.as_ref()
+        error
+            .as_ref()
             .and_then(|e| non_empty_str(e, key))
             .or_else(|| non_empty_str(obj, key))
     };
@@ -1185,13 +1194,17 @@ impl DecodedDecision {
         }
     }
 
-    pub(super) fn checked<'a>(self, questions: impl FnOnce(&str) -> Option<&'a [Question]>) -> Self {
+    pub(super) fn checked<'a>(
+        self,
+        questions: impl FnOnce(&str) -> Option<&'a [Question]>,
+    ) -> Self {
         let Self::Completed {
             id,
             trigger,
             source,
             decision,
-        } = self else {
+        } = self
+        else {
             return self;
         };
         match decision.checked(id.delegation.as_deref().and_then(questions)) {
@@ -1244,7 +1257,10 @@ pub(super) fn decode_decision_frame(kind: &str, frame: &str) -> DecodedDecision 
     }
 
     let (body, raw, completed) = if let Some((event, inner)) = nested_event.as_ref() {
-        let kind = inner.get("type").copied().map_or(Some(String::new()), raw_string);
+        let kind = inner
+            .get("type")
+            .copied()
+            .map_or(Some(String::new()), raw_string);
         match kind.as_deref() {
             Some("decision.failed" | "error") => return decode_decision_failure(id, inner),
             Some("decision.completed") => (inner, *event, true),
@@ -1260,7 +1276,10 @@ pub(super) fn decode_decision_frame(kind: &str, frame: &str) -> DecodedDecision 
     } else {
         "response"
     };
-    let nested = body.get(wrapper).map(|v| v.get()).filter(|v| v.starts_with('{'));
+    let nested = body
+        .get(wrapper)
+        .map(|v| v.get())
+        .filter(|v| v.starts_with('{'));
     if nested.is_none() && !body.contains_key("answers") && !completed {
         return DecodedDecision::Ignore;
     }

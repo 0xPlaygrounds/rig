@@ -674,6 +674,15 @@ impl Replies {
         turn
     }
 
+    pub(crate) fn local_close<W: LiveWire, E>(
+        &mut self,
+        out: &mut Tx<W, LiveEvent<E>>,
+    ) -> Result<(), ProviderError> {
+        self.close_calls(CallClosed::LocalClose, out)?;
+        out.close(None);
+        Ok(())
+    }
+
     pub(crate) fn close_calls<W: LiveWire, E>(
         &mut self,
         why: CallClosed,
