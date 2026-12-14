@@ -1,0 +1,172 @@
+use bench_port::handoff::{Detail, Input, Output, Row, Status};
+use candidate::{Action, Cycle, Limit, Run};
+use futures::FutureExt;
+use std::{collections::BTreeMap, ops::ControlFlow};
+
+struct Proposal {
+    prompt: u64,
+    to: String,
+    body: String,
+}
+
+#[derive(Default)]
+struct Chat {
+    preference: Option<String>,
+    active: Option<u64>,
+    proposal: Option<Proposal>,
+    latest: Option<(u64, Status)>,
+    history: Vec<Row>,
+}
+
+impl Chat {
+    fn record(&mut self, tick: u64, chat: String, detail: Detail, next: Work) -> Option<(Output, Work)> {
+        let row = Row { tick, chat, detail };
+        self.history.push(row.clone());
+        Some((Output::Show(row), next))
+    }
+}
+
+// A continuation runs only after the sink has accepted the preceding output.
+enum Work {
+    Input(Input, u64),
+    Attempt(String, u64, Proposal),
+    Started(String, u64, u64, u64),
+    Unresolved(String, u64),
+    Done,
+}
+
+#[derive(Default)]
+pub struct Plugin {
+    chats: BTreeMap<String, Chat>,
+    awaiting: BTreeMap<u64, (String, u64)>,
+}
+
+impl Plugin {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn replay(&self, chat: &str, through_tick: u64, show: &mut dyn FnMut(Row)) {
+        if let Some(state) = self.chats.get(chat) {
+            for row in state.history.iter().take_while(|r| r.tick <= through_tick) {
+                show(row.clone());
+            }
+        }
+    }
+
+    pub fn is_active(&self, reply: u64) -> bool {
+        self.chats.values().any(|c| c.active == Some(reply))
+    }
+
+    pub fn step(&mut self, tick: u64, input: Input, emit: &mut dyn FnMut(Output)) {
+        self.drive(tick, Work::Input(input, 0), emit);
+    }
+
+    /// Use instead of step for Stop when the client knows playback progress.
+    pub fn stop_with_heard(&mut self, tick: u64, reply: u64, heard: u64, emit: &mut dyn FnMut(Output)) {
+        self.drive(tick, Work::Input(Input::Stop(reply), heard), emit);
+    }
+
+    fn drive(&mut self, tick: u64, initial: Work, emit: &mut dyn FnMut(Output)) {
+        // The longest path has three effects and a terminal decision.
+        let mut driver = Cycle(
+            4,
+            Action("decide", async |work: Work| {
+                Ok::<_, Limit>(match self.decide(tick, work) {
+                    Some(effect) => ControlFlow::Continue(effect),
+                    None => ControlFlow::Break(()),
+                })
+            }),
+            Action("publish", async |effect: (Output, Work)| {
+                let (output, next) = effect;
+                emit(output);
+                Ok::<_, Limit>(next)
+            }),
+        );
+        assert!(matches!(driver.run(initial).now_or_never(), Some(Ok(()))));
+    }
+
+    fn active(&mut self, reply: u64) -> Option<(&String, &mut Chat)> {
+        self.chats.iter_mut().find(|(_, c)| c.active == Some(reply))
+    }
+
+    fn decide(&mut self, tick: u64, work: Work) -> Option<(Output, Work)> {
+        let (input, heard) = match work {
+            Work::Done => return None,
+            Work::Input(input, heard) => (input, heard),
+            Work::Attempt(chat, reply, p) => {
+                let send = tick;
+                return Some((Output::Attempt(send, p.prompt, p.to, p.body),
+                             Work::Started(chat, reply, send, p.prompt)));
+            }
+            Work::Started(chat, reply, send, prompt) => {
+                let state = self.chats.get_mut(&chat)?;
+                self.awaiting.insert(send, (chat.clone(), reply));
+                state.latest = Some((send, Status::Unresolved));
+                return state.record(tick, chat, Detail::Started(send, prompt), Work::Done);
+            }
+            Work::Unresolved(chat, send) => {
+                return self.chats.get_mut(&chat)?.record(tick, chat, Detail::Unresolved(send), Work::Done);
+            }
+        };
+        // One input per distinct tick gives a fresh handle within each kind.
+        match input {
+            Input::Save(chat, pref) => {
+                self.chats.entry(chat).or_default().preference = Some(pref.clone());
+                Some((Output::Saved(pref), Work::Done))
+            }
+            Input::Ask(chat, text) => {
+                let state = self.chats.entry(chat.clone()).or_default();
+                state.active = Some(tick);
+                state.proposal = None;
+                let status = state.latest.as_ref().map_or(Status::None, |(_, s)| s.clone());
+                Some((Output::Request(chat, tick, text, state.preference.clone(), status), Work::Done))
+            }
+            Input::Words(reply, text) => {
+                let (chat, state) = self.active(reply)?;
+                state.record(tick, chat.clone(), Detail::Text(reply, text), Work::Done)
+            }
+            Input::Propose(reply, to, body) => {
+                let (chat, state) = self.active(reply)?;
+                if state.proposal.is_some() {
+                    return None;
+                }
+                state.proposal = Some(Proposal { prompt: tick, to: to.clone(), body: body.clone() });
+                state.record(tick, chat.clone(), Detail::Prompt(tick, reply, to, body), Work::Done)
+            }
+            Input::Approve(prompt) => {
+                let (chat, state) = self.chats.iter_mut().find(|(_, c)| {
+                    c.proposal.as_ref().is_some_and(|p| p.prompt == prompt)
+                })?;
+                let proposal = state.proposal.take()?;
+                let next = Work::Attempt(chat.clone(), state.active?, proposal);
+                state.record(tick, chat.clone(), Detail::Approved(prompt), next)
+            }
+            Input::Stop(reply) => {
+                let (chat, state) = self.active(reply)?;
+                state.active = None;
+                state.proposal = None;
+                let chat = chat.clone();
+                let latest = state.latest.as_ref().map(|(send, _)| *send);
+                let next = match latest {
+                    Some(send) if self.awaiting.get(&send).is_some_and(|(_, r)| *r == reply) => {
+                        Work::Unresolved(chat.clone(), send)
+                    }
+                    _ => Work::Done,
+                };
+                self.chats.get_mut(&chat)?.record(tick, chat, Detail::Stopped(reply, heard), next)
+            }
+            Input::Receipt(send, id) => {
+                let (chat, _) = self.awaiting.remove(&send)?;
+                let state = self.chats.get_mut(&chat)?;
+                if let Some((latest, status)) = &mut state.latest {
+                    if *latest == send {
+                        *status = Status::Confirmed(id.clone());
+                    }
+                }
+                state.record(tick, chat, Detail::Confirmed(send, id), Work::Done)
+            }
+            Input::Sound(..) | Input::Played(..) | Input::Detach(_) | Input::Attach(_) => None,
+        }
+    }
+}

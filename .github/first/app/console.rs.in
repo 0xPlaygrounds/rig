@@ -1,0 +1,115 @@
+use bench_port::handoff::{Detail, Input, Output, Row};
+use dispatch::Plugin;
+use std::collections::HashMap;
+
+#[derive(Default)]
+struct Playback {
+    queued: u64,
+    heard: u64,
+}
+
+pub struct Console {
+    dispatch: Plugin,
+    active: HashMap<u64, Playback>,
+    // Dispatch replays text-only stops. Keep just the nonzero corrections.
+    heard_at_stop: HashMap<u64, u64>,
+}
+
+impl Console {
+    pub fn new() -> Self {
+        Self {
+            dispatch: Plugin::new(),
+            active: HashMap::new(),
+            heard_at_stop: HashMap::new(),
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        tick: u64,
+        input: Input,
+        emit: &mut dyn FnMut(Output),
+        supervise: &mut dyn FnMut(Row),
+    ) {
+        let Self {
+            dispatch,
+            active,
+            heard_at_stop,
+        } = self;
+        match input {
+            Input::Sound(reply, duration) => {
+                if let Some(playback) = active.get_mut(&reply) {
+                    playback.queued = playback.queued.saturating_add(duration);
+                    emit(Output::Queue(reply, duration));
+                }
+            }
+            Input::Played(reply, progress) => {
+                if let Some(playback) = active.get_mut(&reply) {
+                    playback.heard = playback.heard.max(progress.min(playback.queued));
+                }
+            }
+            _ => {}
+        }
+
+        // Only an accepted stop closes playback, not the incoming command.
+        dispatch.step(tick, input, &mut |output| {
+            match &output {
+                Output::Request(_, reply, ..) => {
+                    active.insert(*reply, Playback::default());
+                }
+                Output::Show(row) => {
+                    if let Detail::Stopped(reply, _) = &row.detail
+                        && let Some(playback) = active.remove(reply)
+                    {
+                        if playback.queued != 0 {
+                            emit(Output::Cut(*reply, playback.heard));
+                        }
+                        if playback.heard != 0 {
+                            heard_at_stop.insert(*reply, playback.heard);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            match output {
+                Output::Show(row) => project(
+                    row,
+                    heard_at_stop,
+                    &mut |row| emit(Output::Show(row)),
+                    supervise,
+                ),
+                other => emit(other),
+            }
+        });
+    }
+
+    pub fn replay(
+        &self,
+        chat: &str,
+        through_tick: u64,
+        show: &mut dyn FnMut(Row),
+        supervise: &mut dyn FnMut(Row),
+    ) {
+        self.dispatch.replay(chat, through_tick, &mut |row| {
+            project(row, &self.heard_at_stop, show, supervise);
+        });
+    }
+}
+
+fn project(
+    mut row: Row,
+    heard_at_stop: &HashMap<u64, u64>,
+    show: &mut dyn FnMut(Row),
+    supervise: &mut dyn FnMut(Row),
+) {
+    match &mut row.detail {
+        Detail::Stopped(reply, heard) => {
+            *heard = heard_at_stop.get(reply).copied().unwrap_or_default();
+        }
+        Detail::Started(..) | Detail::Unresolved(_) | Detail::Confirmed(..) => {
+            supervise(row.clone());
+        }
+        _ => {}
+    }
+    show(row);
+}

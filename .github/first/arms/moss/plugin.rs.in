@@ -1,0 +1,147 @@
+use bench_port::handoff::{Detail, Input, Output, Row, Status};
+use candidate::Feed;
+use std::collections::HashMap;
+
+struct Proposal {
+    prompt: u64,
+    to: String,
+    body: String,
+}
+
+struct Reply {
+    id: u64,
+    proposal: Option<Proposal>,
+    send: Option<u64>,
+}
+
+struct Chat {
+    pref: Option<String>,
+    active: Option<Reply>,
+    latest: Option<u64>,
+    status: Status,
+    rows: Feed<Row, fn(&[Row]) -> Result<(), Row>>,
+}
+
+impl Default for Chat {
+    fn default() -> Self {
+        Self {
+            pref: None,
+            active: None,
+            latest: None,
+            status: Status::None,
+            rows: Feed::new(|_| Ok(())),
+        }
+    }
+}
+
+impl Chat {
+    fn show(&mut self, chat: &str, tick: u64, detail: Detail, emit: &mut dyn FnMut(Output)) {
+        self.rows.submit(Row { tick, chat: chat.to_owned(), detail });
+        self.rows.journal().project(|rows| {
+            if let Some(row) = rows.last() {
+                emit(Output::Show(row.clone()));
+            }
+        });
+    }
+}
+
+#[derive(Default)]
+pub struct Plugin {
+    chats: HashMap<String, Chat>,
+    pending: HashMap<u64, String>,
+}
+
+impl Plugin {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn owner(&self, id: u64) -> Option<&str> {
+        self.chats.iter().find_map(|(name, chat)| {
+            chat.active.as_ref().filter(|reply| reply.id == id).map(|_| name.as_str())
+        })
+    }
+
+    pub fn is_active(&self, reply: u64) -> bool {
+        self.owner(reply).is_some()
+    }
+
+    pub fn step(&mut self, tick: u64, input: Input, emit: &mut dyn FnMut(Output)) {
+        self.step_with_heard(tick, input, 0, emit);
+    }
+
+    /// Supply cumulative playback progress for Stop. Other inputs ignore heard_ms.
+    /// As with step, each call requires a fresh, increasing tick starting at 1.
+    pub fn step_with_heard(&mut self, tick: u64, input: Input, heard_ms: u64, emit: &mut dyn FnMut(Output)) {
+        match input {
+            Input::Save(name, pref) => {
+                self.chats.entry(name).or_default().pref = Some(pref.clone());
+                emit(Output::Saved(pref));
+            }
+            Input::Ask(name, text) => {
+                let chat = self.chats.entry(name.clone()).or_default();
+                chat.active = Some(Reply { id: tick, proposal: None, send: None });
+                emit(Output::Request(name, tick, text, chat.pref.clone(), chat.status.clone()));
+            }
+            Input::Propose(id, to, body) => {
+                let Some(name) = self.owner(id).map(str::to_owned) else { return };
+                let Some(chat) = self.chats.get_mut(&name) else { return };
+                let Some(reply) = &mut chat.active else { return };
+                if reply.proposal.is_some() || reply.send.is_some() {
+                    return;
+                }
+                reply.proposal = Some(Proposal { prompt: tick, to: to.clone(), body: body.clone() });
+                chat.show(&name, tick, Detail::Prompt(tick, id, to, body), emit);
+            }
+            Input::Approve(prompt) => {
+                let Some((name, chat)) = self.chats.iter_mut().find(|(_, chat)| {
+                    chat.active.as_ref().and_then(|reply| reply.proposal.as_ref())
+                        .is_some_and(|p| p.prompt == prompt)
+                }) else { return };
+                let Some(reply) = &mut chat.active else { return };
+                let Some(proposal) = reply.proposal.take() else { return };
+                reply.send = Some(tick);
+                chat.latest = Some(tick);
+                chat.status = Status::Unresolved;
+                self.pending.insert(tick, name.clone());
+                chat.show(name, tick, Detail::Approved(prompt), emit);
+                emit(Output::Attempt(tick, prompt, proposal.to, proposal.body));
+                chat.show(name, tick, Detail::Started(tick, prompt), emit);
+            }
+            Input::Words(id, text) => {
+                let Some(name) = self.owner(id).map(str::to_owned) else { return };
+                if let Some(chat) = self.chats.get_mut(&name) {
+                    chat.show(&name, tick, Detail::Text(id, text), emit);
+                }
+            }
+            Input::Stop(id) => {
+                let Some(name) = self.owner(id).map(str::to_owned) else { return };
+                let Some(chat) = self.chats.get_mut(&name) else { return };
+                let Some(reply) = chat.active.take() else { return };
+                chat.show(&name, tick, Detail::Stopped(id, heard_ms), emit);
+                if let Some(send) = reply.send.filter(|s| self.pending.contains_key(s)) {
+                    chat.show(&name, tick, Detail::Unresolved(send), emit);
+                }
+            }
+            Input::Receipt(send, id) => {
+                let Some(name) = self.pending.remove(&send) else { return };
+                let Some(chat) = self.chats.get_mut(&name) else { return };
+                if chat.latest == Some(send) {
+                    chat.status = Status::Confirmed(id.clone());
+                }
+                chat.show(&name, tick, Detail::Confirmed(send, id), emit);
+            }
+            Input::Detach(_) | Input::Attach(_) | Input::Sound(..) | Input::Played(..) => {}
+        }
+    }
+
+    pub fn replay(&self, chat: &str, through_tick: u64, show: &mut dyn FnMut(Row)) {
+        if let Some(state) = self.chats.get(chat) {
+            state.rows.journal().project(|rows| {
+                for row in rows.iter().take_while(|row| row.tick <= through_tick) {
+                    show(row.clone());
+                }
+            });
+        }
+    }
+}

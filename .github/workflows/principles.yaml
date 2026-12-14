@@ -15,16 +15,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: simple
-            arms: 'salt flint birch'
-          - group: data
-            arms: 'rain quartz moss'
-          - group: isolate
-            arms: 'ashborrow raininitial rainown ash'
-          - group: repair
-            arms: 'fir reedstrict'
-          - group: provider
-            arms: 'pine'
+          - group: text
+            arms: 'salt moss'
+          - group: voice
+            arms: 'birch rain'
           - group: incumbent
             arms: 'oak'
     runs-on: ubuntu-latest
@@ -70,24 +64,31 @@ jobs:
             cp "$study/cases.json" app/
             cp "$study/arms/$arm/lib.rs.in" candidate/lib.rs
             cp "$study/arms/$arm/app.rs.in" app/lib.rs
-            if [[ $arm == oak ]]; then
-              mkdir -p "$out/public"
-              for file in wire wire/document driver operation/completion completion/options/mapping completion/history completion/request completion/message tool/contextual tool/context error; do
-                "$RUNNER_TEMP/meter/target/debug/surface" "$GITHUB_WORKSPACE/crates/rig-core/src/$file.rs" > "$out/public/${file//\//-}.txt" || echo "unavailable $file"
-              done
-            fi
+            mkdir -p dispatch console
+            cp "$study/port/handoff.rs.in" port/handoff.rs
+            printf '\npub mod handoff;\n' >> port/lib.rs
+            cp "$study/arms/$arm/plugin.rs.in" dispatch/lib.rs
+            cp "$study/app/console.rs.in" console/lib.rs
+            cp "$study/app/recovery_trial.rs.in" app/recovery_trial.rs
+            sed -i 's/members = \[/members = ["dispatch", "console", /' Cargo.toml
+            sed 's/name = "candidate"/name = "dispatch"/' candidate/Cargo.toml > dispatch/Cargo.toml
+            sed 's/name = "candidate"/name = "voice_console"/' candidate/Cargo.toml > console/Cargo.toml
+            printf 'candidate = { path = "../candidate" }\nbench_port = { path = "../port" }\n' >> dispatch/Cargo.toml
+            printf 'dispatch = { path = "../dispatch" }\nbench_port = { path = "../port" }\n' >> console/Cargo.toml
+            printf 'dispatch = { path = "../dispatch" }\nvoice_console = { path = "../console", optional = true }\n' >> app/Cargo.toml
+            rustfmt --edition 2024 console/lib.rs dispatch/lib.rs || failed=1
+            printf '%s\0' dispatch/lib.rs console/lib.rs | "$measure" --top=0 > "$out/recovery.tsv" || failed=1
             if [[ $arm == oak || $arm == pine ]]; then
               sed -i '/^\[dependencies\]$/a wasm-bindgen = "=0.2.129"' app/Cargo.toml
               sed -i 's/#\[unsafe(no_mangle)\]/#[wasm_bindgen::prelude::wasm_bindgen]/' app/labwasm.rs
-              for f in candidate/Cargo.toml app/Cargo.toml; do
+              for f in candidate/Cargo.toml app/Cargo.toml dispatch/Cargo.toml; do
                 echo "rig-core = { path = \"$GITHUB_WORKSPACE/crates/rig-core\", default-features = false, features = [\"kit\",\"test-utils\",\"derive\"] }" >> "$f"
                 echo "rig-agent = { path = \"$GITHUB_WORKSPACE/crates/rig-agent\", default-features = false, features = [\"derive\",\"test-utils\"] }" >> "$f"
                 echo 'async-stream = "=0.3.6"' >> "$f"
                 echo 'thiserror = "=2.0.21"' >> "$f"
               done
             fi
-            cp "$study/app/challenge.rs.in" app/challenge.rs
-            printf '\n[[bin]]\nname="challenge"\npath="challenge.rs"\n' >> app/Cargo.toml
+            printf '\n[features]\nvoiced = ["dep:voice_console"]\n[[bin]]\nname="recovery_trial"\npath="recovery_trial.rs"\n' >> app/Cargo.toml
             if [[ -f "$study/arms/$arm/desk.rs.in" ]]; then
               cp "$study/app/desk_main.rs.in" app/desk_main.rs
               cp "$study/arms/$arm/desk.rs.in" app/desk.rs
@@ -96,21 +97,9 @@ jobs:
               printf '%s\0' app/desk.rs | "$measure" --top=0 > "$out/desk.tsv" || failed=1
             fi
             if [[ -f "$study/arms/$arm/vectors.rs.in" ]]; then
-              mkdir -p "$dir/history"
-              for stage in 7 8 9; do
-                for f in "$study/arms/$arm/$stage/"*.rs.in; do
-                  [[ -f $f ]] || continue
-                  cp "$f" "$dir/history/$(basename "$f" .in)"
-                done
-                (cd history && rustfmt --edition 2024 --config skip_children=true *.rs && printf '%s\0' *.rs | "$measure" --top=0 > "$out/stage-$stage.tsv") || failed=1
-              done
               for f in vectors decisions governed; do
                 cp "$study/arms/$arm/$f.rs.in" "app/$f.rs"
                 printf '\npub mod %s;\n' "$f" >> app/lib.rs
-              done
-              for f in batch policy; do
-                cp "$study/app/$f.rs.in" "app/$f.rs"
-                printf '\n[[bin]]\nname="%s"\npath="%s.rs"\n' "$f" "$f" >> app/Cargo.toml
               done
             fi
             rustfmt --edition 2024 candidate/lib.rs app/lib.rs || failed=1
@@ -123,30 +112,13 @@ jobs:
             printf '\n#[cfg(target_arch="wasm32")] mod labwasm;\n' >> app/lib.rs
             if ! cargo tree --edges normal --prefix none > "$out/deps.txt"; then failed=1; echo "::endgroup::"; continue; fi
             cp Cargo.lock "$out/"
-            if /usr/bin/time -f 'cold %e %M' -o "$out/time.txt" cargo build --locked --release -p application --bin trial > "$out/native.txt" 2>&1; then
-              stat -c %s target/release/trial > "$out/binary.txt"
-              if timeout 40s target/release/trial > "$out/run.txt" 2>&1; then echo "$arm native OK"; else echo "$arm native FAILED"; failed=1; fi
-              grep -E '^(MISS|SCORE|MEASURE)' "$out/run.txt" | cut -c1-160 | head -30 || true
-            else
-              echo "$arm failed to build"; tail -60 "$out/native.txt"; failed=1
-            fi
-            if ! timeout 100s cargo run --locked --release -p application --bin challenge > "$out/challenge.txt" 2>&1; then failed=1; tail -25 "$out/challenge.txt"; fi
+            if timeout 280s cargo run --locked --release -p application --bin recovery_trial > "$out/text.txt" 2>&1; then
+              echo "$arm text OK"
+            else tail -30 "$out/text.txt"; failed=1; fi
+            if timeout 140s cargo run --locked --release -p application --features voiced --bin recovery_trial > "$out/voiced.txt" 2>&1; then
+              echo "$arm voiced OK"
+            else tail -30 "$out/voiced.txt"; failed=1; fi
             if [[ -f app/desk.rs ]] && ! timeout 100s cargo run --locked --release -p application --bin desk > "$out/desk.txt" 2>&1; then failed=1; tail -35 "$out/desk.txt"; fi
-            if [[ -f app/vectors.rs ]]; then
-              for f in batch policy; do
-                if ! timeout 120s cargo run --locked --release -p application --bin "$f" >"$out/$f.txt" 2>&1; then failed=1; tail -25 "$out/$f.txt"; fi
-              done
-            fi
-            if cargo build --locked -p application --lib --release --target wasm32-unknown-unknown > "$out/wasm.txt" 2>&1; then
-              file=target/wasm32-unknown-unknown/release/application.wasm
-              stat -c %s "$file" >> "$out/binary.txt"
-              if [[ $arm == oak || $arm == pine ]]; then
-                wasm="$RUNNER_TEMP/glue/bin/wasm-bindgen"
-                cargo install --locked --debug --root "$RUNNER_TEMP/glue" wasm-bindgen-cli --version 0.2.129 --bin wasm-bindgen > "$out/glue.txt" 2>&1
-                "$wasm" --target nodejs --out-dir target/js "$file"
-                if timeout 15s node -e 'if(require("./target/js/application.js").concierge_check()!==1)throw Error("smoke");console.log("wasm OK")' >> "$out/wasm.txt" 2>&1; then echo "$arm wasm OK"; else tail -15 "$out/wasm.txt"; failed=1; fi
-              elif timeout 15s node -e 'const mod=new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));const inst=new WebAssembly.Instance(mod,{});if(inst.exports.concierge_check()!==1)throw Error("smoke");console.log("wasm OK")' "$file" >> "$out/wasm.txt" 2>&1; then echo "$arm wasm OK"; else tail -15 "$out/wasm.txt"; failed=1; fi
-            else tail -40 "$out/wasm.txt"; failed=1; fi
             echo '::endgroup::'
           done
           exit "$failed"
