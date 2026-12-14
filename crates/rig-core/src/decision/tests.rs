@@ -250,8 +250,8 @@ fn runtime_rubrics_and_choices_stop_at_the_first_excess_item() -> anyhow::Result
     Ok(())
 }
 
-#[test]
-fn live_uses_the_http_contract_only_for_the_matching_delegation() -> anyhow::Result<()> {
+#[tokio::test]
+async fn live_uses_the_http_contract_only_for_the_matching_delegation() -> anyhow::Result<()> {
     use crate::live::tests::Bench;
     use crate::live::{LiveEvent::Native, LiveSetup};
     use crate::providers::openai::gpt_live::GptLiveEvent::{Decided, DecisionFailed, Delegated};
@@ -341,8 +341,17 @@ fn live_uses_the_http_contract_only_for_the_matching_delegation() -> anyhow::Res
             }
             let body = json!({"answers":answers});
             let frame = WireFrame::Bytes(serde_json::to_vec(&body)?);
-            let http = decode_reply(&wire, &request, Mode::Unary, [frame]);
-            ensure!(http.is_ok() == valid);
+            let offline = decode_reply(&wire, &request, Mode::Unary, [frame]);
+            let transport = crate::test_utils::RecordingHttpClient::new(body.to_string());
+            let http = OpenAIConfig::new("offline")
+                .connect(transport)
+                .decisions("gpt-6-luna")
+                .call(request.clone())
+                .await;
+            ensure!(offline.is_ok() == valid && http.is_ok() == valid);
+            if let (Ok(recorded), Ok(sent)) = (&offline, &http) {
+                ensure!(recorded.answers == sent.answers);
+            }
             bench.read([json!({"type":"decision.event", "delegation_id":id,
                 "event":{"type":"decision.completed", "decision":body}})]);
             match (http, bench.told().as_slice()) {
