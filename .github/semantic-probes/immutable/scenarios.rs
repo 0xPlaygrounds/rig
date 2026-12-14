@@ -36,7 +36,7 @@ async fn decisions() -> (Input, Input) {
     let Ok(reply) = model.call(DecisionRequest::new("state", questions.clone())).await else {
         panic!("Decisions HTTP failed");
     };
-    assert!(matches!(reply.answers.as_slice(),
+    assert!(matches!(&*reply.answers,
         [Answer::Predicate { .. }, Answer::Choice { choice, .. }] if choice == &ChoiceValue::from(true)));
 
     assert!(reply.answers.get(1).is_some_and(|a| a.extra().get("vendor/~")

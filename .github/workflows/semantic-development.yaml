@@ -33,73 +33,17 @@ jobs:
           cargo test --locked -p rig --no-default-features \
             --features rig-core/kit,typesafeai,test-utils,reqwest,rustls \
             --test immutable -- --nocapture --test-threads=1
-      - name: Measure Decisions replay without additional retention
+      - name: Measure indexed replay and run source tests
         if: ${{ !cancelled() }}
         shell: bash
         run: |
           probe=.github/semantic-probes
           cp "$probe/cost.rs" "$RUNNER_TEMP/cost.rs"
           sed -n '/^#\[derive(Clone, Copy, Default)\]/,/^fn jev()/ { /^fn jev()/!p; }' "$probe/immutable/main.rs" >> "$RUNNER_TEMP/cost.rs"
-          cp "$RUNNER_TEMP/cost.rs" crates/rig-core/tests/immutable_cost.rs
-          STUDY=control cargo test --locked -p rig-core --test immutable_cost -- --nocapture --test-threads=1
-
-      - name: Test the bounded source candidate at the HTTP and offline decode boundary
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          probe=.github/semantic-probes/prefix
-          core=crates/rig-core
-          test ! -e "$core/src/wire/prefix.rs"
-          cp "$probe/prefix.rs" "$core/src/wire/prefix.rs"
-          printf '\nmod prefix;\npub use prefix::FramePrefix;\n' >> "$core/src/wire.rs"
-          cat "$probe/anthropic.rs" >> "$core/src/providers/anthropic/streaming/tests.rs"
-          cat "$probe/decisions.rs" >> "$core/tests/integration/decisions_http.rs"
-          cargo test --locked -p rig-core --lib --test integration -- \
-            rejected_probability_leaves_evidence_only_with_the_caller \
-            evidence_of_an_interrupted_tool_is_only_the_frames_read \
-            --test-threads=1 | tee "$RUNNER_TEMP/prefix.log"
-          test "$(grep -c '^test result: ok. 1 passed;' "$RUNNER_TEMP/prefix.log")" = 2
-
-      - name: Check validated document ownership on a separate checkout
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          tree="$RUNNER_TEMP/proof"
-          git worktree add --detach "$tree" b214124b64edd7d1f7335023503a27510a3760a9
-          trap 'git worktree remove --force "$tree"' EXIT
-          cd "$tree"
-          git apply --unidiff-zero --index "$GITHUB_WORKSPACE/.github/semantic-probes/proof.patch"
-          sed 's@None; // READ@reply.original(i);@;s@// EXPECT@assert!(token.is_some());@' "$RUNNER_TEMP/cost.rs" > crates/rig-core/tests/immutable_cost.rs
-          STUDY=proof cargo test --locked -p rig-core --test immutable_cost -- --nocapture --test-threads=1
-          cargo test --locked -p rig-core --lib --test integration -- \
-            live_uses_the_http_contract_only_for_the_matching_delegation \
-            decisions_http:: --test-threads=1 | tee "$RUNNER_TEMP/proof.log"
-          grep -q 'live_uses_the_http_contract_only_for_the_matching_delegation .* ok' "$RUNNER_TEMP/proof.log"
-          grep -q 'mapped_answers_keep_the_original_aligned_json .* ok' "$RUNNER_TEMP/proof.log"
-          cargo test --locked -p rig-typesafeai --lib -- --test-threads=1
-
-      - name: Check opt-in indexed evidence on a separate checkout
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          tree="$RUNNER_TEMP/indexed"
-          git worktree add --detach "$tree" b214124b64edd7d1f7335023503a27510a3760a9
-          trap 'git worktree remove --force "$tree"' EXIT
-          cd "$tree"
-          git apply --unidiff-zero --index "$GITHUB_WORKSPACE/.github/semantic-probes/indexed.patch"
-          cargo fmt -p rig-core -p rig-typesafeai
-          git diff HEAD -- '*.rs' > "$RUNNER_TEMP/indexed-formatted.patch"
           sed 's@// CONFIGURE@request.source_limit = if enabled { input.len() } else { 0 };@;s@None; // READ@reply.answers.sources().and_then(|s| s.answer(i));@;s@// EXPECT@assert_eq!(token.is_some(), enabled);@' "$RUNNER_TEMP/cost.rs" > crates/rig-core/tests/immutable_cost.rs
-          STUDY=indexed cargo test --locked -p rig-core --test immutable_cost -- --nocapture --test-threads=1
+          STUDY=integrated cargo test --locked -p rig-core --test immutable_cost -- --nocapture --test-threads=1
           cargo test --locked -p rig-core --lib --test integration -- decision gpt_live --test-threads=1
           cargo test --locked -p rig-typesafeai --lib -- --test-threads=1
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: indexed-formatted
-          path: ${{ runner.temp }}/indexed-formatted.patch
-          if-no-files-found: error
-          retention-days: 1
 
   compare:
     if: >-
@@ -196,6 +140,12 @@ jobs:
             sed -n '/^fn distinct_choice_labels_must_remain_distinct_probability_keys(/,/^}/ { /extra: Default::default(),/d; p; }' "$file"
           } >> "$RUNNER_TEMP/baseline/$file"
 
+          file=crates/rig-core/src/completion/options/tests.rs
+          {
+            printf '\n#[test]\n'
+            sed -n '/^fn merged_body_pointers_preserve_empty_keys(/,/^}/p' "$file"
+          } >> "$RUNNER_TEMP/baseline/$file"
+
       - name: Generate shared short transcripts
         if: github.event.pull_request.draft
         shell: bash
@@ -288,19 +238,23 @@ jobs:
         shell: bash
         run: |
           test_name=decision::tests::distinct_choice_labels_must_remain_distinct_probability_keys
+          pointer=completion::options::tests::merged_body_pointers_preserve_empty_keys
           for revision in baseline head; do
             if [[ $revision == baseline ]]; then cd "$RUNNER_TEMP/baseline"; else cd "$GITHUB_WORKSPACE"; fi
             export CARGO_TARGET_DIR="$RUNNER_TEMP/target-$revision"
             log="$RUNNER_TEMP/choice-$revision.log"
             status=0
-            cargo test --locked -p rig-core --lib -- --exact "$test_name" --format=pretty 2>&1 | tee "$log" || status=$?
+            cargo test --locked -p rig-core --lib -- --exact "$test_name" "$pointer" --format=pretty 2>&1 | tee "$log" || status=$?
             if [[ $revision == baseline ]]; then
               [[ $status == 101 ]]
               grep -Fxq "test $test_name ... FAILED" "$log"
+              grep -Fxq "test $pointer ... FAILED" "$log"
+              grep -Fxq 'Error: mismatch at /a~1b/' "$log"
               grep -Fxq 'Error: accepted two labels for one probability key' "$log"
             else
               [[ $status == 0 ]]
               grep -Fxq "test $test_name ... ok" "$log"
+              grep -Fxq "test $pointer ... ok" "$log"
             fi
           done
 
