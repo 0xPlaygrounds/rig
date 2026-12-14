@@ -316,7 +316,7 @@ impl Process {
 /// process writes again or exits; its next write then finds the receiver
 /// gone, the read end is dropped, and the process gets `EPIPE` or
 /// `SIGPIPE`, as after any closed pipe.
-fn forward(mut pipe: impl Read, tag: Tag, lines: &Sender<OutputLine>) {
+fn forward(mut pipe: impl Read, tag: fn(Vec<u8>) -> OutputLine, lines: &Sender<OutputLine>) {
     let mut pending = Vec::new();
     let mut buffer = [0; 8192];
     loop {
@@ -411,7 +411,11 @@ fn forward_both(
 
 /// Sends each whole piece at the start of `pending` ([`piece_end`]) on,
 /// tagged, and keeps the rest; whether the receiver is still there.
-fn drain_pieces(pending: &mut Vec<u8>, tag: Tag, lines: &Sender<OutputLine>) -> bool {
+fn drain_pieces(
+    pending: &mut Vec<u8>,
+    tag: fn(Vec<u8>) -> OutputLine,
+    lines: &Sender<OutputLine>,
+) -> bool {
     let mut start = 0;
     while let Some(end) = pending.get(start..).and_then(piece_end) {
         let piece = pending.get(start..start + end).unwrap_or_default();
