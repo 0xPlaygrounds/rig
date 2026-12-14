@@ -1,0 +1,99 @@
+name: Semantic development (PR 3721)
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: >-
+      github.event.pull_request.number == 3721 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'feat/decision-and-live-outcomes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      BASE_SHA: bb47539f91fc032c06b7ef05dbb34021d68b129a
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare both revisions with probes from PR head
+        shell: bash
+        run: |
+          probes="$GITHUB_WORKSPACE/.github/semantic-probes"
+          missing=0
+          for name in decisions lifecycle distribution refusal clock; do
+            if ! grep -q 'semantic_' "$probes/$name.rs"; then
+              echo "::error::Missing or empty probe, or no semantic_ marker: $name.rs"
+              missing=1
+            fi
+          done
+          (( missing == 0 ))
+
+          git worktree add --detach "$RUNNER_TEMP/baseline" "$BASE_SHA"
+          append() {
+            if [[ ! -f "$2" ]]; then
+              echo "::error::Missing append target for $1: $2"
+              exit 1
+            fi
+            printf '\n' >> "$2"
+            cat "$probes/$1.rs" >> "$2"
+          }
+          for root in "$RUNNER_TEMP/baseline" "$GITHUB_WORKSPACE"; do
+            core="$root/crates/rig-core"
+            live="$core/src/providers/openai/gpt_live/tests.rs"
+            append decisions "$live"
+            append lifecycle "$live"
+            append distribution "$core/tests/integration/decisions_http.rs"
+            append refusal "$core/tests/integration/stall_resend.rs"
+            append clock "$core/tests/integration/layers.rs"
+          done
+          rustup show active-toolchain
+
+      - name: Compare pinned main and PR head
+        shell: bash
+        run: |
+          failed=0
+          require_output() {
+            if ! grep -Eq "SEMANTIC $2" "$log"; then
+              echo "::error::$revision $sha: missing SEMANTIC output for $1"
+              failed=1
+            fi
+          }
+          for revision in baseline head; do
+            if [[ "$revision" == baseline ]]; then
+              cd "$RUNNER_TEMP/baseline"
+              sha="$BASE_SHA"
+            else
+              cd "$GITHUB_WORKSPACE"
+              sha="$HEAD_SHA"
+            fi
+            echo "::group::$revision $sha"
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/target-$revision"
+            log="$RUNNER_TEMP/$revision.log"
+            if cargo test --locked -p rig-core --lib --test integration semantic_ -- --nocapture --test-threads=1 2>&1 | tee "$log"; then
+              if [[ $(grep -cE '^test result: ok\. [1-9][0-9]* passed;' "$log") != 2 ]]; then
+                echo "::error::$revision $sha: expected semantic tests in both lib and integration"
+                failed=1
+              fi
+            else
+              echo "::error::$revision $sha: cargo test failed"
+              failed=1
+            fi
+            require_output clock 'clock([^[:alnum:]_]|$)'
+            require_output distribution 'distribution[.]'
+            require_output lifecycle 'lifecycle[.]'
+            require_output refusal '[{].*"probe"[[:space:]]*:[[:space:]]*"semantic_refusal".*[}]'
+            require_output decisions '[{].*"probe"[[:space:]]*:[[:space:]]*"(semantic_)?decisions".*[}]'
+            echo '::endgroup::'
+          done
+          exit "$failed"
