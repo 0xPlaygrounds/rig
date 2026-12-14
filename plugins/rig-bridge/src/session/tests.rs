@@ -2129,3 +2129,31 @@ fn cache_health_warns_once_after_two_consecutive_warm_zero_cache_prompts() {
         (CacheHealth::Warned, None)
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_free_grok_worker_is_not_directed_to_search_for_tools() {
+    let (mut model, seen, _) = model(2);
+    model.vendor = Vendor::GrokBuild;
+    let request =
+        CompletionRequest::new(Message::system("Review.")).messages([Message::user("one")]);
+    let first = answer(&model, request).await;
+    let history = [
+        Message::user("one"),
+        turn(first.as_ref()),
+        Message::user("two"),
+    ];
+    let _ = answer(&model, asks("Review.", &history)).await;
+    let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+    assert!(
+        seen.started
+            .first()
+            .is_some_and(|(system, _)| system.contains("Review.") && !system.contains("x__read")),
+        "{:?}",
+        seen.started
+    );
+    assert!(
+        seen.started
+            .last()
+            .is_some_and(|(system, _)| system.contains("x__read"))
+    );
+}

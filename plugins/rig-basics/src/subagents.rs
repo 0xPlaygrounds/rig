@@ -6,7 +6,9 @@
 //! it, and there are no subagents.
 //!
 //! - `task` spawns a child with its own model, reasoning setting, tools,
-//!   [`WorkDir`] (`cwd`) and [`Environment`], and answers with its id;
+//!   [`WorkDir`] (`cwd`) and [`Environment`]. It answers with the id or,
+//!   with `join: true`, waits for the final report. A `[subagent_fallback]`
+//!   route may explicitly authorize another bridge model on spent quota;
 //!   a call that names no model or tools gets the [`SubagentDefaults`] of
 //!   the `[subagents]` settings table, as `task`'s description says;
 //!   `message` sends a child or a peer a request, or any agent it can reach
@@ -29,6 +31,7 @@
 //! - A subagent's [`Lifecycle`] says whether it works, waits on an agent
 //!   that owes it a report, or finished.
 //! - `/agents` ([`AgentPickerPlugin`]) lists the agents and shows one.
+//!   `/team` follows live dependencies and retained message metadata.
 //!   With the default `tui` feature, each agent's status line says its
 //!   name and the agents at work.
 //! - Subagents are told their role in prompt sections of their own
@@ -97,6 +100,8 @@ use crate::approval::ApprovalPlugin;
 
 #[cfg(feature = "tui")]
 mod agents;
+mod fallback;
+mod join;
 mod lifecycle;
 #[cfg(feature = "tui")]
 mod looks;
@@ -137,6 +142,8 @@ impl Plugin for SubagentsPlugin {
         spawn::add(app);
         tools::add(app);
         lifecycle::add(app);
+        join::add(app);
+        fallback::add(app);
         #[cfg(feature = "tui")]
         looks::add(app);
         #[cfg(feature = "tui")]
@@ -263,13 +270,13 @@ pub enum Lifecycle {
     Finished(String),
 }
 
-/// On an open `wait` call: the agent whose message it waits for.
+/// On an open `wait` or joined `task` call: the agent it waits for.
 #[derive(Component, Reflect, Debug)]
 #[reflect(Component)]
 #[relationship(relationship_target = AwaitedBy)]
 pub struct Awaits(pub Entity);
 
-/// On an agent: the open `wait` calls waiting for a message from it.
+/// On an agent: the calls waiting for a message or final report from it.
 #[derive(Component, Reflect, Debug)]
 #[reflect(Component)]
 #[relationship_target(relationship = Awaits)]

@@ -59,6 +59,10 @@ rig-harness's public API. Each plugin is its own name in `[plugins]` of
   Give `task` an existing local directory by absolute path in `cwd` to
   set the worker's `WorkDir`. Nested tasks inherit it. `/agents` shows
   assigned directories and live activity, including open tool names.
+  `/team` follows dependencies, open calls and retained message metadata.
+  `join: true` waits for a final report. Each worker can use a different
+  model. See [quota fallback](../../docs/agent/tools.md#choosing-models-and-handling-exhausted-quota)
+  for explicit opt-in routes.
 
 In TUI, print and JSON runs, `--tools=read,write` limits that run to those
 tools, and `--tools=` leaves it none. Each agent keeps its own access within

@@ -51,7 +51,14 @@ const DESCRIPTION: &str = "Build and run a Rust program natively with cargo, in 
      `{\"regex\": \"1\", \"tokio\": {\"version\": \"1\", \"features\": [\"full\"]}}`; builds \
      are cached, so a crate builds once. Call a Rig tool with \
      `rig_host::call_tool(name, rig_host::json!({...}))`, which blocks and returns its text or a \
-     `rig_host::ToolError`. In a body, return early with `return Ok(())`. Returns the build errors, or the program's interleaved stdout and \
+     `rig_host::ToolError`. With task access, `rig_host::delegate(description, prompt)` blocks \
+     for a new subagent's final report. Use `rig_host::delegate_on(model, description, prompt)` \
+     for a specific vendor/model. `let [a, b] = rig_host::delegate_all([(title1, prompt1), \
+     (title2, prompt2)]);` runs tasks in parallel. Each result is a `Result<String, rig_host::ToolError>`. \
+     Give full instructions in each prompt, not the title. The body returns Result<(), Box<dyn \
+     std::error::Error>>: use `?` directly (e.g. `let x: i64 = a?.trim().parse()?;`). Omit the \
+     trailing `Ok(())`. Return early with `return Ok(())`. Returns build errors or the program's \
+     interleaved stdout and \
      stderr and its exit code.";
 
 /// How long a run waits before it looks for a free slot again.

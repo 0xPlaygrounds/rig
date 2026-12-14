@@ -251,3 +251,5 @@ fn stop_turn_ends_the_program_and_its_waiting_tool_call() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+mod teams;

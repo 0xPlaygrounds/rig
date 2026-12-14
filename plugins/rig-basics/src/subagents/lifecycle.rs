@@ -80,7 +80,12 @@ pub(super) struct Agents<'w, 's> {
         ),
         Without<Outcome>,
     >,
-    waits: Query<'w, 's, (&'static Awaits, &'static ForAgent), Without<Outcome>>,
+    waits: Query<
+        'w,
+        's,
+        (&'static Awaits, &'static ForAgent, Has<super::join::Join>),
+        Without<Outcome>,
+    >,
     awaited_by: Query<'w, 's, &'static AwaitedBy>,
     /// The open tool calls' answers.
     calls: Query<'w, 's, &'static mut Decision, ToolCalls>,
@@ -108,7 +113,11 @@ impl Agents<'_, '_> {
     pub(super) fn waits_for(&self, waiter: Entity, awaited: Entity) -> bool {
         self.awaited_by
             .relationship_sources::<AwaitedBy>(awaited)
-            .any(|call| self.waits.get(call).is_ok_and(|(_, of)| of.0 == waiter))
+            .any(|call| {
+                self.waits
+                    .get(call)
+                    .is_ok_and(|(_, of, joined)| !joined && of.0 == waiter)
+            })
     }
 
     /// The last obligation survives every earlier report. Only a report
@@ -151,8 +160,10 @@ impl Agents<'_, '_> {
                 }
             }
             let work = self.work.relationship_sources::<AgentWork>(agent);
-            for (wait, _) in self.waits.iter_many(work).flatten() {
-                if !(wakes_direct && agent == from && wait.0 == to) {
+            for (wait, _, joined) in self.waits.iter_many(work).flatten() {
+                if joined {
+                    stack.push((wait.0, true));
+                } else if !(wakes_direct && agent == from && wait.0 == to) {
                     stack.push((wait.0, needs_report(agent, wait.0)));
                 }
             }
@@ -169,10 +180,13 @@ impl Agents<'_, '_> {
         request: Option<&RequestId>,
     ) -> bool {
         let work = self.work.relationship_sources::<AgentWork>(to);
-        self.inboxes.iter_many(work).flatten().any(|(sent, ..)| {
-            sent.author.from.as_ref() == Some(&from.0)
-                && request.is_none_or(|id| sent.author.request.as_ref() == Some(id))
-        })
+        self.inboxes
+            .iter_many(work)
+            .flatten()
+            .any(|(sent, _, _, report)| {
+                sent.author.from.as_ref() == Some(&from.0)
+                    && request.is_none_or(|id| report && sent.author.request.as_ref() == Some(id))
+            })
     }
 
     /// Whether a message has arrived. A wait takes queued messages with
@@ -204,7 +218,7 @@ impl Agents<'_, '_> {
         let short = agent.id.short();
         let mut released = false;
         for call in by.iter() {
-            let Ok((_, of)) = self.waits.get(call) else {
+            let Ok((_, of, false)) = self.waits.get(call) else {
                 continue;
             };
             let output = match end {
@@ -329,6 +343,7 @@ fn step_on_turn_end(
 fn report_when_finished(
     inserted: On<Insert<Lifecycle>>,
     early: Query<(), With<StoppedEarly>>,
+    pending: Query<&super::join::Tracked, (Without<Started>, Without<Outcome>)>,
     mut agents: Agents,
 ) {
     let agent = inserted.entity;
@@ -352,6 +367,11 @@ fn report_when_finished(
         let Some(last) = agents.last(asker.entity, sender.id) else {
             continue;
         };
+        // A plugin can hold a non-waking brief while an unrelated turn ends.
+        if mode != DeliveryMode::Inform && pending.iter().any(|m| m.brief_for(agent, asker.entity))
+        {
+            continue;
+        }
         from.request = Some(last.clone());
         agents.commands.spawn((
             Incoming::new(text.as_str(), mode).with_author(from.clone()),
@@ -404,6 +424,8 @@ impl Agents<'_, '_> {
 /// accept a stop note, so propagate it as soon as it appears.
 fn settle_report(
     arrived: On<Add<(Report, Started, Outcome)>>,
+    tracked: Query<&super::join::Tracked>,
+    restored: Query<(), With<Restored>>,
     done: Query<(&Incoming, &ForAgent, Has<Report>), (With<Outcome>, Without<Started>)>,
     mut agents: Agents,
 ) {
@@ -419,16 +441,29 @@ fn settle_report(
             (m, of, report, Some(WaitEnd::Taken(of.0)))
         }
     };
-    let Some(from) = &message.author.from else {
+    // Use one silent settlement path even when the joining call has ended.
+    let lost = end.as_ref().and_then(|end| {
+        tracked
+            .get(event)
+            .ok()?
+            .lost(message, to, report, matches!(end, WaitEnd::Delivered(_)))
+    });
+    let (author, to, report, end) = match &lost {
+        Some((parent, author)) => (author, *parent, true, Some(WaitEnd::Taken(*parent))),
+        None => (&message.author, to, report, end),
+    };
+    let Some(from) = &author.from else {
         return;
     };
     let taken = matches!(end, Some(WaitEnd::Taken(_)));
     let silent = message.mode == DeliveryMode::Inform || taken;
+    // Restored inbox messages carry their author but no transient Report marker.
     let settled = end.is_some()
+        && (report || restored.contains(event))
         && agents
             .ledgers
             .get_mut(to)
-            .is_ok_and(|mut open| open.settle(&message.author));
+            .is_ok_and(|mut open| open.settle(author));
     let reconsider = report && silent && (settled || end.is_none());
     // A wait can depend on a held message even after a newer report
     // settled the whole prefix. Recheck the recipient on every takeover.
@@ -484,6 +519,13 @@ fn report_after_restore(
     }
 }
 
+pub(super) fn final_answer(log: &Conversation) -> Option<String> {
+    let TurnEnd::Answered { answer } = log.turns().next_back()?.1.end? else {
+        return None;
+    };
+    log.messages().get(log.index_of(answer?)?)?.final_answer()
+}
+
 /// What a subagent whose last turn ended as `conversation` reports: its
 /// answer, or why there is none and what it said last, and whether a stop
 /// ended the turn, worded as rig-core's [`not_finished`].
@@ -496,9 +538,8 @@ fn finished(conversation: &Conversation) -> (String, bool) {
         .next_back()
         .and_then(|(_, turn)| turn.end);
     let by = match end {
-        Some(TurnEnd::Answered { answer }) => {
-            let at = answer.and_then(|id| conversation.index_of(id));
-            let answer = at.and_then(|at| conversation.messages().get(at)?.final_answer());
+        Some(TurnEnd::Answered { .. }) => {
+            let answer = final_answer(conversation);
             let none = "Failed: the subagent ended without a final message.";
             return (answer.unwrap_or_else(|| failed(none)), false);
         }

@@ -35,9 +35,8 @@ impl std::error::Error for ToolError {}
 /// code, call it from `spawn_blocking`); calls from several threads run at
 /// once.
 pub fn call_tool(name: &str, args: impl serde::Serialize) -> Result<String, ToolError> {
-    let unreachable = |what: &str, error: &dyn fmt::Display| {
-        ToolError::Unreachable(format!("{what}: {error}"))
-    };
+    let unreachable =
+        |what: &str, error: &dyn fmt::Display| ToolError::Unreachable(format!("{what}: {error}"));
     let args = serde_json::to_value(args).map_err(|error| unreachable("bad arguments", &error))?;
     if !args.is_object() {
         return Err(ToolError::Unreachable(
@@ -68,6 +67,72 @@ pub fn call_tool(name: &str, args: impl serde::Serialize) -> Result<String, Tool
     match (reply["ok"].as_bool(), reply["text"].as_str()) {
         (Some(true), Some(text)) => Ok(text.to_owned()),
         (Some(false), Some(text)) => Err(ToolError::Failed(text.to_owned())),
-        _ => Err(ToolError::Unreachable(format!("a bad answer from Rig: {reply}"))),
+        _ => Err(ToolError::Unreachable(format!(
+            "a bad answer from Rig: {reply}"
+        ))),
     }
+}
+
+/// Start a native subagent and block for its final report, not its first turn.
+/// Requires `task`. The parent also receives the normal report. A failed or
+/// intercepted report returns an error. Dropping the guest does not undo work.
+pub fn delegate(description: &str, prompt: &str) -> Result<String, ToolError> {
+    call_tool(
+        "task",
+        json!({"description": description, "prompt": prompt, "join": true}),
+    )
+}
+
+/// Like [`delegate`], requesting a `vendor/model` for this worker. Host
+/// plugins can change the request, and configured quota routes apply.
+pub fn delegate_on(model: &str, description: &str, prompt: &str) -> Result<String, ToolError> {
+    call_tool(
+        "task",
+        json!({"description": description, "prompt": prompt, "model": model, "join": true}),
+    )
+}
+
+/// Delegate a small fixed set of independent tasks concurrently, one thread
+/// per (description, prompt). Wait for every result in input order. A failed
+/// worker does not discard another worker's answer. For large inputs, submit
+/// bounded batches rather than launching a thread for every item.
+pub fn delegate_all<const N: usize>(tasks: [(&str, &str); N]) -> [Result<String, ToolError>; N] {
+    std::thread::scope(|scope| {
+        let handles = tasks.map(|(description, prompt)| {
+            std::thread::Builder::new()
+                .spawn_scoped(scope, move || delegate(description, prompt))
+                .map_err(|error| ToolError::Unreachable(error.to_string()))
+        });
+        handles.map(|handle| {
+            handle?
+                .join()
+                .unwrap_or_else(|_| Err(ToolError::Unreachable("delegation thread stopped".into())))
+        })
+    })
+}
+
+/// A final report with a handle local to this run.
+pub struct Report {
+    handle: String,
+    pub text: String,
+}
+
+/// Like `delegate`, declaring public inputs for `/team`. Only the relation
+/// is published. You still decide what to send in the prompt.
+pub fn delegate_with_inputs(
+    description: &str,
+    prompt: &str,
+    inputs: &[&Report],
+) -> Result<Report, ToolError> {
+    let handles: Vec<_> = inputs.iter().map(|report| &report.handle).collect();
+    let answer = call_tool(
+        "task",
+        json!({"description":description,"prompt":prompt,"join":true,"public_inputs":handles}),
+    )?;
+    let invalid = || ToolError::Unreachable("missing report handle".into());
+    let reply: serde_json::Value = serde_json::from_str(&answer).map_err(|_| invalid())?;
+    Ok(Report {
+        handle: reply["handle"].as_str().ok_or_else(invalid)?.to_owned(),
+        text: reply["text"].as_str().ok_or_else(invalid)?.to_owned(),
+    })
 }

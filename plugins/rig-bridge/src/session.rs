@@ -589,7 +589,16 @@ impl Model {
         request: &CompletionRequest,
         out: &mpsc::UnboundedSender<Wrote>,
     ) -> Option<Result<Finish, ErrorReport>> {
-        let (system, history) = split(&request.chat_history);
+        let (mut system, history) = split(&request.chat_history);
+        // Grok retains its discovery tools with an empty Rig tool set. Include
+        // that distinction in the session key so a later grant gets a fresh note.
+        if self.vendor == Vendor::GrokBuild && request.tools.is_empty() {
+            if !system.is_empty() {
+                system.push_str("\n\n");
+            }
+            system
+                .push_str("Rig offers no tools here. Answer directly without searching for tools.");
+        }
         let setup = Setup {
             program: self.program.clone(),
             model: self.model.clone(),
@@ -820,6 +829,9 @@ impl Model {
     /// The system prompt a session of `setup` starts with: Rig's, then the
     /// harness's note.
     fn system(&self, setup: &Setup) -> String {
+        if self.vendor == Vendor::GrokBuild && setup.tools.is_empty() {
+            return setup.system.clone();
+        }
         let note = self.harness.note(self.bridge.project.as_deref());
         match (setup.system.as_str(), note.as_str()) {
             (system, "") => system.to_owned(),

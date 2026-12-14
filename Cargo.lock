@@ -14961,6 +14961,7 @@ dependencies = [
  "futures",
  "futures-timer",
  "proc-macro2",
+ "rig-basics",
  "rig-core",
  "rig-ecs",
  "rig-harness",

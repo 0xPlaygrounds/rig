@@ -1,5 +1,6 @@
 mod diamond;
 mod fanin;
+mod join;
 mod protocol;
 
 use std::cell::Cell;

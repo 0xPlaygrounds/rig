@@ -399,6 +399,20 @@ fn an_error_result_in_claude_codes_words_is_classified_by_what_it_says() {
             FailureClass::Final,
             Some("quota_exceeded"),
         ),
+        (
+            "You've hit your limit of 60 requests per minute",
+            FailureClass::Final,
+            None,
+        ),
+        (
+            "Quota exceeded for requests per minute",
+            FailureClass::Final,
+            None,
+        ),
+        ("Unable to check quota", FailureClass::Final, None),
+        ("Could not read credit balance", FailureClass::Final, None),
+        ("Usage limit service unavailable", FailureClass::Final, None),
+        ("You've hit your rate limit", FailureClass::Final, None),
         ("Something else went wrong", FailureClass::Final, None),
     ];
     for (why, class, code) in cases {

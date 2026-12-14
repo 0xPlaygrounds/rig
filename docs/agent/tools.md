@@ -88,7 +88,12 @@ new agent in the same process with its own conversation.
   sandboxed. Without `cwd` the worker inherits its parent's directory.
   Once assigned, a directory also applies to nested tasks. They cannot
   replace it.
-- `task` returns the subagent's id at once.
+- By default `task` returns the subagent's id at once. For self-contained
+  work, `join: true` keeps the tool call open until the final report reaches
+  the caller and returns its text. The caller still receives the ordinary
+  report. A question or the end of an intermediate turn does not complete
+  a join. The caller cannot answer questions meanwhile. Failure, stop or
+  intercepted delivery fails the call.
 - `message` sends one of the model's own subagents a follow-up, which it
   reads with its conversation kept.
 - A subagent can start subagents of its own, as deep as they go.
@@ -123,12 +128,54 @@ Subagents started with `peers` can also send each other requests with
 `message` and `wait` for each other. A request or `wait` that would make
 agents wait on each other is refused.
 
+### Choosing models and handling exhausted quota
+
+Give each `task` its own `model` as `vendor/model`. For example, a reviewer
+can use Claude Code and a second reviewer can use Codex. They need not
+use the parent's provider. Use `/model` to check the available names.
+
+The optional `[subagent_fallback]` table in `settings.toml` authorizes
+**sharing the worker's conversation and tools with other providers** when
+a model exhausts its quota. It is empty by default. Check the destination
+accounts, included credits and overage settings first. Rig cannot verify
+that a CLI will not bill you. These are example catalog names, not a
+promise of availability:
+
+```toml
+[subagent_fallback]
+"claude-code/claude-fable-5" = ["claude-code/claude-opus-5-5", "grok-build/grok-4.7"]
+"claude-code/claude-opus-5-5" = ["grok-build/grok-4.7"]
+```
+
+Each key is a worker's configured primary. Its list is the whole route,
+not a chain of lookups. Only registered bridge models that support tools
+are eligible. Unavailable destinations are skipped. On a final, classified
+quota failure the next model continues the **same turn** with the results
+of completed tools. Rig does not rewind those tools. A replacement model
+can still request more work, so check effects before trying anything again.
+The parent and worker receive notices. The next turn uses the configured
+model again. A generic rate limit, sign-in problem, refusal or unclassified
+error does not trigger this switch. Without an eligible replacement the
+failure stands. This policy does not switch the main agent or helpers.
+
 ### Watching and stopping them
 
 `/agents` lists each agent's model, state, assigned directory and what it
 and the agents below it spent. With the Activity plugin it shows open tool
 calls by name. Pick an agent to see its transcript and send it a correction
 or follow-up. Subagents and forks add the Agent picker in `/plugins`.
+
+`/team` opens the live dependency view. Filter by typing, press Enter to
+inspect a participant or follow a link and Right to see its evidence.
+Select **Links** to filter all current edges by endpoint or relation.
+A pending request is not necessarily blocking the caller. A wait for a
+message and a join for a final report are different links. A parked agent
+may have more than one outstanding request. Follow the links to see held
+work, then choose **Open live conversation** to steer the right worker.
+**History** shows metadata for retained messages, not when they were read.
+It cannot recover a discarded event or prove who saw an answer. A stale
+selection cannot open a replacement worker. Reopen `/team` to discard
+stale rows. Plugin facts are public annotations, not permissions.
 
 Esc stops the shown agent's turn and the turns of every subagent below it,
 even when the shown agent is idle. Stopping follows who started whom.

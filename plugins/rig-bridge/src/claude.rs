@@ -468,14 +468,22 @@ pub(crate) fn result_failure(why: String) -> ErrorReport {
         report
     } else if says(&["invalid api key", "not logged in", "/login"]) {
         report.with_code("authentication_error")
-    } else if says(&[
-        "hit your",
-        "weekly limit",
-        "usage limit",
-        "out of usage",
-        "quota",
-        "credit",
-    ]) {
+    } else if [
+        "you've hit your weekly limit",
+        "you've hit your session limit",
+        "you've hit your usage limit",
+        "you've reached your usage limit",
+        "you are out of usage",
+        "you're out of usage",
+        "credit balance is too low",
+        "insufficient credits",
+    ]
+    .iter()
+    .any(|prefix| {
+        said.trim()
+            .strip_prefix(prefix)
+            .is_some_and(|tail| matches!(tail, "" | ".") || tail.starts_with(" · resets "))
+    }) {
         report.with_code("quota_exceeded")
     } else {
         report

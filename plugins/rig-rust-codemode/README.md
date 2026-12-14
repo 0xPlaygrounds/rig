@@ -49,3 +49,49 @@ directory; each then runs from a copy of its own, so any number run at once. The
 `serde` and `serde_json` for `rig_host`, and needs crates.io. A launcher
 wrapper set for every process (a sandbox with a private `/tmp`, say) also
 wraps cargo and the program, which then may not reach the tool socket.
+
+## Collecting native reports
+
+Enable `rig_basics::subagents::SubagentsPlugin` as well, and allow `task`
+for the calling agent. A program can hand out work through the ordinary
+`task` gates. `delegate` uses the worker defaults; `delegate_on` chooses a
+`vendor/model` from the catalog. Both wait for the accepted final report,
+not just a turn ending. For example, in the body of a `run_rust` program:
+
+```rust,ignore
+let review = rig_host::delegate("Review reasoning", "Check whether 91 is prime. Explain.")?;
+println!("{review}");
+```
+
+For a small batch, use one `(description, prompt)` per worker. The array
+of results has the same length and order as the input, regardless of
+completion order. One worker failing does not cancel its peers.
+
+```rust,ignore
+let [a, b] = rig_host::delegate_all([
+    ("Find factors", "Find the prime factors of 91."),
+    ("Check arithmetic", "Compute 7 times 13."),
+]);
+println!("{}; {}", a?, b?);
+```
+
+These calls use `task` with `join: true`. The worker has its own conversation.
+Use self-contained briefs: the calling agent cannot answer a question while
+blocked. A stopped worker, failed turn or intercepted report gives an error.
+The normal report still goes to the parent on delivery. If the program ends,
+its pending tool calls end with it. Workers already started still belong to
+the parent and remain visible in `/agents`. Stopping the parent's turn also
+stops its subtree. Restart does not resume a native stack or prove an
+external action never happened. Inspect the session before repeating work.
+
+[Two reviews, one baseline](examples/teams) demonstrates parallel collection
+with plain Rust or inline Bevy Scene Notation. The program decides which
+worker gets which evidence. Only host effects are visible automatically in
+`/team`, not arbitrary guest memory. `delegate_with_inputs(title, prompt,
+&[])` returns a report with a `text` field. Pass `&[&report]` on a later
+call to declare a public input link. You supply the prompt yourself.
+An input link neither forwards text nor grants access. The optional
+`task.public_inputs` wire argument accepts up to 64 handles from successful
+joined tasks in the same program call and selects the JSON result format
+(`handle` and `text`). Ordinary calls omit it. [Model routes](../../docs/agent/tools.md#choosing-models-and-handling-exhausted-quota)
+are an operator decision, not a guest setting.
