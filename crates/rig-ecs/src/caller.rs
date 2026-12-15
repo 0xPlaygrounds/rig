@@ -31,30 +31,46 @@
 //! }
 //! ```
 
-use async_channel::{Receiver, Sender};
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
-use futures::channel::oneshot;
+use futures::channel::{mpsc, oneshot};
 use rig_core::conversation::{Author, RequestId};
+use rig_core::effect::EffectId;
 use rig_core::message::{ToolCall, ToolFunction, ToolName};
 use rig_core::tool::ToolResult;
 
 use crate::agent::{Agent, AgentId, TurnOutcome};
 use crate::inbox::{Deliver, DeliveryMode};
 use crate::requests::RequestOf;
-use crate::spawn::{AgentSpec, Origin, SpawnRefused, spawn};
+use crate::spawn::{AgentSpec, Origin, SpawnRefused, Spawner};
 use crate::stage::{
     AgentLoop, AgentWork, Effect, ForAgent, Outcome, Settled, despawn_open_children,
     follow_successor,
 };
 use crate::tasks::{PollTasks, Wake};
-use crate::tools::{NoProgramTools, ToolRequest};
+use crate::tools::ToolRequest;
 
 /// Adds the [`AgentCaller`] resource and the jobs, replies and tool calls
 /// behind it. [`AgentPlugin`](crate::AgentPlugin) calls this.
 pub(crate) fn build(app: &mut App) {
-    app.init_resource::<Jobs>()
-        .add_systems(PreStartup, insert_caller)
+    let (jobs, mut pending) = mpsc::unbounded();
+    let insert_caller = move |wake: Res<Wake>, mut commands: Commands| {
+        commands.insert_resource(AgentCaller {
+            jobs: jobs.clone(),
+            wake: wake.clone(),
+            call: None,
+        });
+    };
+    // Apply each job's commands before the next job looks up an agent or receipt.
+    let run_jobs = move |world: &mut World| {
+        while let Ok((within, job)) = pending.try_recv() {
+            let scope = within.map(|call| Owner::open(world, call)).transpose();
+            if let Err(error) = world.run_system_cached_with(dispatch, (scope, job)) {
+                bevy_log::warn!("could not dispatch an agent caller request: {error}");
+            }
+        }
+    };
+    app.add_systems(PreStartup, insert_caller)
         .add_systems(Update, run_jobs.before(PollTasks).before(AgentLoop))
         .add_observer(end_replies)
         .add_observer(answer_call)
@@ -97,7 +113,7 @@ pub enum CallerError {
 /// blocks the app's loop. Available from `PreStartup` on.
 #[derive(Resource, Clone)]
 pub struct AgentCaller {
-    jobs: Sender<Box<dyn FnOnce(&mut World) + Send>>,
+    jobs: mpsc::UnboundedSender<(Option<Entity>, Job)>,
     wake: Wake,
     call: Option<Entity>,
 }
@@ -124,10 +140,7 @@ impl AgentCaller {
         spec: AgentSpec,
         parent: Option<AgentId>,
     ) -> Result<AgentId, CallerError> {
-        self.ask(move |world, call, answer| {
-            answer.send(spawn_agent(world, spec, parent, call)).ok();
-        })
-        .await
+        self.ask(|answer| Job::Spawn(spec, parent, answer)).await
     }
 
     /// Delivers `text` to the agent `to` as a request from `author`, queued
@@ -141,10 +154,7 @@ impl AgentCaller {
         text: String,
         author: Author,
     ) -> Result<RequestId, CallerError> {
-        self.ask(move |world, call, answer| {
-            answer.send(send(world, &to, text, author, call)).ok();
-        })
-        .await
+        self.ask(|answer| Job::Send(to, text, author, answer)).await
     }
 
     /// How the turn that answered `request` ended: the first turn of its
@@ -152,8 +162,7 @@ impl AgentCaller {
     /// ends. Resolves at once when that turn already ended. The outcome is
     /// kept for one `reply`; another for the same request fails.
     pub async fn reply(&self, request: RequestId) -> Result<TurnOutcome, CallerError> {
-        self.ask(move |world, _, answer| await_reply(world, request, answer))
-            .await
+        self.ask(|answer| Job::Reply(request, answer)).await
     }
 
     /// Calls the tool `name` with `args` as the agent `agent`, which must be
@@ -166,122 +175,175 @@ impl AgentCaller {
         name: &str,
         args: serde_json::Value,
     ) -> Result<ToolResult, CallerError> {
-        let name = name.to_owned();
-        self.ask(move |world, call, answer| {
-            call_tool(world, &agent, name, args, call, answer);
-        })
-        .await
+        self.ask(|answer| Job::Tool(agent, name.to_owned(), args, answer))
+            .await
     }
 
-    /// Sends `job` into the world and wakes its loop; the job answers on
-    /// the channel it is given. It does not run once the call this handle
-    /// works for ended.
-    async fn ask<T: Send + 'static>(
+    async fn ask<T>(
         &self,
-        job: impl FnOnce(&mut World, Option<Entity>, oneshot::Sender<Result<T, CallerError>>)
-        + Send
-        + 'static,
+        job: impl FnOnce(oneshot::Sender<Result<T, CallerError>>) -> Job,
     ) -> Result<T, CallerError> {
         let (answer, answered) = oneshot::channel();
-        let call = self.call;
-        let job = move |world: &mut World| match call {
-            Some(call) if !open(world, call) => {
-                answer.send(Err(CallerError::CallEnded)).ok();
-            }
-            _ => job(world, call, answer),
-        };
-        // A closed queue drops the job and its answer just like shutdown.
-        self.jobs.try_send(Box::new(job)).ok();
+        // Dropping the receiving system drops queued answers even if handles live on.
+        self.jobs.unbounded_send((self.call, job(answer))).ok();
         self.wake.wake();
         answered.await.unwrap_or(Err(CallerError::Closed))
     }
 }
 
-/// The channel [`AgentCaller`] calls come in on.
-#[derive(Resource)]
-struct Jobs {
-    sender: Sender<Box<dyn FnOnce(&mut World) + Send>>,
-    receiver: Receiver<Box<dyn FnOnce(&mut World) + Send>>,
+/// The four requests async code can make. Each carries its own typed return address.
+enum Job {
+    Spawn(
+        AgentSpec,
+        Option<AgentId>,
+        oneshot::Sender<Result<AgentId, CallerError>>,
+    ),
+    Send(
+        AgentId,
+        String,
+        Author,
+        oneshot::Sender<Result<RequestId, CallerError>>,
+    ),
+    Reply(RequestId, oneshot::Sender<Result<TurnOutcome, CallerError>>),
+    Tool(
+        AgentId,
+        String,
+        serde_json::Value,
+        oneshot::Sender<Result<ToolResult, CallerError>>,
+    ),
 }
 
-impl Default for Jobs {
-    fn default() -> Self {
-        let (sender, receiver) = async_channel::unbounded();
-        Self { sender, receiver }
+/// A live owner, which need not be an effect.
+struct Owner {
+    call: Entity,
+    effect: Option<EffectId>,
+}
+
+impl Owner {
+    fn open(world: &World, call: Entity) -> Result<Self, CallerError> {
+        // A plugin's default query filter can hide a still-open owner.
+        let entity = world.get_entity(call).map_err(|_| CallerError::CallEnded)?;
+        if entity.contains::<Settled>() {
+            return Err(CallerError::CallEnded);
+        }
+        Ok(Self {
+            call,
+            effect: entity.get::<Effect>().map(Effect::id),
+        })
     }
 }
 
-impl Drop for Jobs {
-    /// Drops the jobs still queued, and with them their answers, so every
-    /// caller is told [`CallerError::Closed`] while [`AgentCaller`] clones live on.
-    fn drop(&mut self) {
-        self.receiver.close();
-        while self.receiver.try_recv().is_ok() {}
+fn dispatch(
+    In((scope, job)): In<(Result<Option<Owner>, CallerError>, Job)>,
+    agents: Query<(Entity, &AgentId), With<Agent>>,
+    mut receipts: Query<(Entity, &mut Receipt)>,
+    // Apply spawns before the acknowledgements queued below.
+    mut spawner: Spawner,
+    mut commands: Commands,
+) {
+    let find = |id: AgentId| id.find_in(&agents).ok_or(CallerError::AgentNotFound(id));
+    match job {
+        Job::Spawn(mut spec, parent, answer) => {
+            let result = scope.and_then(|scope| {
+                let origin = parent
+                    .map(find)
+                    .transpose()?
+                    .map_or(Origin::Root, Origin::ChildOf);
+                let id = spec.id.get_or_insert_default().clone();
+                spec.under = scope.as_ref().and_then(|owner| owner.effect).or(spec.under);
+                spawner.spawn_scoped(origin, spec, scope.is_some())?;
+                Ok(id)
+            });
+            commands.queue(move |_: &mut World| {
+                answer.send(result).ok();
+            });
+        }
+        Job::Send(to, text, mut author, answer) => {
+            let result = scope.and_then(|owner| {
+                let agent = find(to)?;
+                if text.trim().is_empty() {
+                    return Err(CallerError::EmptyMessage);
+                }
+                let request = author
+                    .request
+                    .get_or_insert_with(|| RequestId(uuid::Uuid::new_v4().to_string()))
+                    .clone();
+                if !receipts
+                    .iter()
+                    .any(|(_, receipt)| receipt.request == request)
+                {
+                    let receipt = Receipt {
+                        request: request.clone(),
+                        state: ReplyState::Waiting(Vec::new()),
+                    };
+                    let mut receipt = commands.spawn((receipt, ForAgent(agent)));
+                    if let Some(owner) = owner {
+                        receipt.insert(RequestOf(owner.call));
+                    }
+                    commands.trigger(
+                        Deliver::new(agent, text, DeliveryMode::Queue).with_author(author),
+                    );
+                }
+                Ok(request)
+            });
+            commands.queue(move |_: &mut World| {
+                answer.send(result).ok();
+            });
+        }
+        Job::Reply(request, answer) => {
+            let found = scope.and_then(|_| {
+                receipts
+                    .iter_mut()
+                    .find(|(_, receipt)| receipt.request == request)
+                    .ok_or(CallerError::RequestNotFound(request))
+            });
+            match found {
+                Err(error) => {
+                    answer.send(Err(error)).ok();
+                }
+                Ok((entity, mut receipt)) => {
+                    let empty = ReplyState::Waiting(Vec::new());
+                    match std::mem::replace(&mut receipt.state, empty) {
+                        ReplyState::Waiting(mut waiting) => {
+                            waiting.push(answer);
+                            receipt.state = ReplyState::Waiting(waiting);
+                        }
+                        ReplyState::Ended(outcome) => {
+                            answer.send(Ok(outcome)).ok();
+                            commands.entity(entity).despawn();
+                        }
+                    }
+                }
+            }
+        }
+        Job::Tool(agent, name, args, answer) => {
+            let found = scope.and_then(|owner| {
+                let agent = find(agent)?;
+                let name = ToolName::new(name)
+                    .map_err(|error| CallerError::InvalidToolName(error.to_string()))?;
+                Ok((agent, name, owner))
+            });
+            match found {
+                Err(error) => {
+                    answer.send(Err(error)).ok();
+                }
+                Ok((agent, name, owner)) => {
+                    let call = ToolCall::from_wire("", ToolFunction::new(name, args));
+                    let call = (
+                        ToolRequest { call },
+                        ForAgent(agent),
+                        CallerCall(Some(answer)),
+                    );
+                    // Spawn with the parent so the effect inherits its id.
+                    if let Some(owner) = owner {
+                        commands.spawn((call, ChildOf(owner.call)));
+                    } else {
+                        commands.spawn(call);
+                    }
+                }
+            }
+        }
     }
-}
-
-/// Inserts the [`AgentCaller`], once the loop's [`Wake`] is set.
-fn insert_caller(jobs: Res<Jobs>, wake: Res<Wake>, mut commands: Commands) {
-    commands.insert_resource(AgentCaller {
-        jobs: jobs.sender.clone(),
-        wake: wake.clone(),
-        call: None,
-    });
-}
-
-/// Runs the jobs [`AgentCaller`] calls sent since the last frame.
-fn run_jobs(world: &mut World) {
-    let Some(jobs) = world
-        .get_resource::<Jobs>()
-        .map(|jobs| jobs.receiver.clone())
-    else {
-        return;
-    };
-    while let Ok(job) = jobs.try_recv() {
-        job(world);
-    }
-}
-
-/// Whether `call` is there and not settled.
-fn open(world: &World, call: Entity) -> bool {
-    world
-        .get_entity(call)
-        .is_ok_and(|call| !call.contains::<Settled>())
-}
-
-/// The agent with the id `id`.
-fn find(world: &mut World, id: &AgentId) -> Result<Entity, CallerError> {
-    let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
-    id.find_in(agents.iter(world))
-        .ok_or_else(|| CallerError::AgentNotFound(id.clone()))
-}
-
-fn spawn_agent(
-    world: &mut World,
-    spec: AgentSpec,
-    parent: Option<AgentId>,
-    call: Option<Entity>,
-) -> Result<AgentId, CallerError> {
-    let under = call
-        .and_then(|call| world.get::<Effect>(call))
-        .map(Effect::id);
-    let origin = match parent {
-        Some(parent) => Origin::ChildOf(find(world, &parent)?),
-        None => Origin::Root,
-    };
-    let id = spec.id.clone().unwrap_or_default();
-    let spec = AgentSpec {
-        id: Some(id.clone()),
-        under: under.or(spec.under),
-        ..spec
-    };
-    let entity = spawn(world, origin, spec)?;
-    if call.is_some()
-        && let Ok(mut spawned) = world.get_entity_mut(entity)
-    {
-        spawned.insert_if_new(NoProgramTools);
-    }
-    Ok(id)
 }
 
 /// A request sent through an [`AgentCaller`], [`ForAgent`] the agent it went to:
@@ -296,75 +358,6 @@ struct Receipt {
 enum ReplyState {
     Waiting(Vec<oneshot::Sender<Result<TurnOutcome, CallerError>>>),
     Ended(TurnOutcome),
-}
-
-fn send(
-    world: &mut World,
-    to: &AgentId,
-    text: String,
-    author: Author,
-    call: Option<Entity>,
-) -> Result<RequestId, CallerError> {
-    let agent = find(world, to)?;
-    if text.trim().is_empty() {
-        return Err(CallerError::EmptyMessage);
-    }
-    let request = author
-        .request
-        .clone()
-        .unwrap_or_else(|| RequestId(uuid::Uuid::new_v4().to_string()));
-    let mut receipts = world.query::<&Receipt>();
-    if receipts
-        .iter(world)
-        .any(|receipt| receipt.request == request)
-    {
-        return Ok(request);
-    }
-    let receipt = Receipt {
-        request: request.clone(),
-        state: ReplyState::Waiting(Vec::new()),
-    };
-    let mut receipt = world.spawn((receipt, ForAgent(agent)));
-    if let Some(call) = call {
-        receipt.insert(RequestOf(call));
-    }
-    let author = Author {
-        request: Some(request.clone()),
-        ..author
-    };
-    world.trigger(Deliver::new(agent, text, DeliveryMode::Queue).with_author(author));
-    Ok(request)
-}
-
-fn await_reply(
-    world: &mut World,
-    request: RequestId,
-    answer: oneshot::Sender<Result<TurnOutcome, CallerError>>,
-) {
-    let mut receipts = world.query::<(Entity, &mut Receipt)>();
-    let found = receipts
-        .iter_mut(world)
-        .find(|(_, receipt)| receipt.request == request);
-    let Some((entity, mut receipt)) = found else {
-        answer.send(Err(CallerError::RequestNotFound(request))).ok();
-        return;
-    };
-    if let ReplyState::Waiting(waiting) = &mut receipt.state {
-        waiting.push(answer);
-        return;
-    }
-    // Read once: the receipt goes with its reply.
-    let Ok(mut entity) = world.get_entity_mut(entity) else {
-        return;
-    };
-    if let Some(Receipt {
-        state: ReplyState::Ended(outcome),
-        ..
-    }) = entity.take::<Receipt>()
-    {
-        answer.send(Ok(outcome)).ok();
-    }
-    entity.despawn();
 }
 
 /// Ends every request waiting on the agent whose turn ended with that
@@ -399,39 +392,6 @@ fn end_replies(
 /// On a tool call made through an [`AgentCaller`]: where its result goes.
 #[derive(Component)]
 pub(crate) struct CallerCall(Option<oneshot::Sender<Result<ToolResult, CallerError>>>);
-
-fn call_tool(
-    world: &mut World,
-    agent: &AgentId,
-    name: String,
-    args: serde_json::Value,
-    within: Option<Entity>,
-    answer: oneshot::Sender<Result<ToolResult, CallerError>>,
-) {
-    let found = find(world, agent).and_then(|agent| {
-        let name =
-            ToolName::new(name).map_err(|error| CallerError::InvalidToolName(error.to_string()))?;
-        Ok((agent, name))
-    });
-    let (agent, name) = match found {
-        Ok(found) => found,
-        Err(error) => {
-            answer.send(Err(error)).ok();
-            return;
-        }
-    };
-    let call = ToolCall::from_wire("", ToolFunction::new(name, args));
-    let call = (
-        ToolRequest { call },
-        ForAgent(agent),
-        CallerCall(Some(answer)),
-    );
-    // Spawned with its parent, which its effect takes its parent from.
-    match within {
-        Some(within) => world.spawn((call, ChildOf(within))),
-        None => world.spawn(call),
-    };
-}
 
 /// Answers an [`AgentCaller`] tool call with its result once it settled.
 fn answer_call(settled: On<Add<Settled>>, mut calls: Query<(&Outcome, &mut CallerCall)>) {

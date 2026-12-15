@@ -6,8 +6,13 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::AgentPlugin;
-use crate::spawn::spawn_root;
-use crate::tools::{AppToolsExt, ToolCalled, ToolOptions};
+use crate::spawn::{spawn, spawn_root};
+use crate::tools::{AppToolsExt, NoProgramTools, ToolCalled, ToolOptions};
+
+fn find(world: &mut World, id: &AgentId) -> Option<Entity> {
+    let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
+    id.find_in(agents.iter(world))
+}
 
 /// Answers an `echo` call at once with its arguments.
 fn echo(called: On<ToolCalled<Value>>, mut commands: Commands) {
@@ -87,6 +92,39 @@ fn each_refusal_is_its_own_typed_error() {
 }
 
 #[test]
+fn a_child_error_is_a_result_but_parent_cancellation_closes_the_held_call() {
+    use crate::stage::{AgentPass, HoldOf, ReadyToStart, Stage};
+
+    let started = app();
+    assert!(started.is_some(), "the kernel inserts the caller");
+    let Some((mut app, caller, agent)) = started else {
+        return;
+    };
+    let hold = |calls: Query<Entity, (ReadyToStart, With<CallerCall>)>, mut commands: Commands| {
+        for call in &calls {
+            commands.spawn(HoldOf(call));
+        }
+    };
+    app.add_systems(AgentPass, hold.in_set(Stage::Gate));
+    let owner = app.world_mut().spawn_empty().id();
+    let caller = caller.within(owner);
+    let mut held = pin!(caller.call_tool(agent.clone(), "echo", json!({})));
+    assert!(held.as_mut().now_or_never().is_none());
+    let failed = answered(&mut app, caller.call_tool(agent, "missing", json!({})));
+    assert!(matches!(failed, Some(Ok(result)) if !result.is_success()));
+    let mut holds = app.world_mut().query::<&HoldOf>();
+    assert_eq!(holds.iter(app.world()).count(), 1);
+    assert!(held.as_mut().now_or_never().is_none());
+    app.world_mut().entity_mut(owner).insert(Settled);
+    app.world_mut().flush();
+    assert!(matches!(
+        held.now_or_never(),
+        Some(Err(CallerError::Closed))
+    ));
+    assert_eq!(holds.iter(app.world()).count(), 0);
+}
+
+#[test]
 fn a_handle_within_an_ended_call_does_nothing_and_one_of_a_gone_app_is_closed() {
     let started = app();
     assert!(started.is_some(), "the kernel inserts the caller");
@@ -135,6 +173,43 @@ fn a_call_still_queued_when_the_app_goes_is_closed() {
 }
 
 #[test]
+fn jobs_in_one_frame_see_earlier_spawns_and_receipts() {
+    #[derive(Resource, Default)]
+    struct Deliveries(Vec<String>);
+
+    let started = app();
+    assert!(started.is_some(), "the kernel inserts the caller");
+    let Some((mut app, caller, parent)) = started else {
+        return;
+    };
+    app.init_resource::<Deliveries>().add_observer(
+        |delivery: On<Deliver>, mut seen: ResMut<Deliveries>| {
+            seen.0.push(delivery.message.text().to_owned());
+        },
+    );
+    let id = AgentId("queued-worker".into());
+    let spec = AgentSpec {
+        id: Some(id.clone()),
+        ..AgentSpec::default()
+    };
+    let request = RequestId("same".into());
+    let author = Author::agent(parent.clone(), Some(request.clone()));
+    let mut spawn = pin!(caller.spawn_agent(spec, Some(parent)));
+    let mut first = pin!(caller.send(id.clone(), "First".into(), author.clone()));
+    let mut duplicate = pin!(caller.send(id.clone(), "Duplicate".into(), author));
+    assert!(spawn.as_mut().now_or_never().is_none());
+    assert!(first.as_mut().now_or_never().is_none());
+    assert!(duplicate.as_mut().now_or_never().is_none());
+    app.update();
+    assert_eq!(spawn.now_or_never(), Some(Ok(id)));
+    assert_eq!(first.now_or_never(), Some(Ok(request.clone())));
+    assert_eq!(duplicate.now_or_never(), Some(Ok(request)));
+    let mut receipts = app.world_mut().query::<&Receipt>();
+    assert_eq!(receipts.iter(app.world()).count(), 1);
+    assert_eq!(app.world().resource::<Deliveries>().0, ["First"]);
+}
+
+#[test]
 fn hosts_program_tools_cannot_be_called_directly_or_inherited_by_subagents() {
     let started = app();
     assert!(started.is_some(), "the kernel inserts the caller");
@@ -143,7 +218,7 @@ fn hosts_program_tools_cannot_be_called_directly_or_inherited_by_subagents() {
     };
     // Restrict the parent's current run to `echo` while keeping `ToolAccess::all()`
     // so we verify a scoped spawn does not turn a run-only filter into a saved loss.
-    let parent_entity = find(app.world_mut(), &agent).ok();
+    let parent_entity = find(app.world_mut(), &agent);
     assert!(parent_entity.is_some(), "parent agent exists");
     let Some(parent_entity) = parent_entity else {
         return;
@@ -180,7 +255,7 @@ fn hosts_program_tools_cannot_be_called_directly_or_inherited_by_subagents() {
     let Some(Ok(child_id)) = child_id else {
         return;
     };
-    let child_entity = find(app.world_mut(), &child_id).ok();
+    let child_entity = find(app.world_mut(), &child_id);
     assert!(child_entity.is_some(), "child exists");
     let Some(child_entity) = child_entity else {
         return;
@@ -300,7 +375,7 @@ fn a_spawn_deep_under_a_program_call_still_gets_no_program_tools() {
     let Some((mut app, _caller, agent)) = started else {
         return;
     };
-    let parent = find(app.world_mut(), &agent).ok();
+    let parent = find(app.world_mut(), &agent);
     assert!(parent.is_some(), "parent agent exists");
     let Some(parent) = parent else { return };
     // A program call with a nested effect tree far deeper than any fixed
