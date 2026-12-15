@@ -72,6 +72,63 @@ fn blocks_keep_the_order_their_items_opened_in() {
 }
 
 #[test]
+fn wire_order_keeps_reused_indices_stable_and_replay_cuts_in_open_order() {
+    let decoded = write(|out| {
+        out.order_by_index();
+        out.whole(8, Block::Text, json!({"first": true}), "first")?;
+        out.content(AssistantContent::text("unindexed").with_native(json!({"extra": true})))?;
+        out.whole(9, Block::Text, Value::Null, "")?;
+        out.whole(8, Block::Text, json!({"second": true}), "second")?;
+        out.open(2, Block::Text, Value::Null)?;
+        out.push(2, "cut")?;
+        out.close(2)?;
+        out.open(10, Block::Text, json!({"late": true}))?;
+        out.lead(10)?;
+        out.push(10, "lead")?;
+        out.finish_open()
+    });
+    let choice = response(decoded).choice;
+    let order: Vec<_> = choice
+        .iter()
+        .filter_map(AssistantContent::as_text)
+        .collect();
+    assert_eq!(order, ["lead", "cut", "first", "second", "unindexed"]);
+    let replay: Vec<_> = choice
+        .iter()
+        .map(|block| block.native_item().is_some())
+        .collect();
+    assert_eq!(replay, [false, false, true, true, true]);
+}
+
+#[test]
+fn recorded_prefixes_borrow_ends_without_replaying_native_items() {
+    let decoded = write(|out| {
+        out.open(0, Block::Text, json!({"signed": true}))?;
+        out.push(0, "draft")?;
+        out.whole(1, Block::Opaque { replay: true }, json!({"kept": true}), "")?;
+        out.restate(0, "final")?;
+        out.finish(0)
+    });
+    let mut prefix = Vec::new();
+    let mut turn = ReplyFold::relayed("test");
+    for event in events(&decoded) {
+        assert!(crate::wire::Fold::<Completion>::absorb(&mut turn, &event).is_ok());
+        prefix.push(Item::Event(event));
+        let projected = crate::streaming::delivered(&prefix);
+        assert_eq!(projected, turn.partial(None, reply(), None).choice);
+    }
+    let delivered = crate::streaming::delivered(&prefix);
+    assert!(
+        matches!(delivered.as_slice(), [AssistantContent::Text(text), AssistantContent::Opaque(opaque)]
+        if text.text == "final" && text.native.is_none() && !opaque.replay && opaque.item == json!({"kept": true}))
+    );
+    assert!(
+        matches!(response(decoded).choice.as_slice(), [AssistantContent::Text(text), AssistantContent::Opaque(opaque)]
+        if text.native.is_some() && opaque.replay)
+    );
+}
+
+#[test]
 fn deltas_merge_into_the_item_signatures_concatenate_and_unknown_fields_survive() {
     let decoded = write(|out| {
         out.open(
