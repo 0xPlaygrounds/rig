@@ -3,8 +3,8 @@ use futures::TryStreamExt;
 use serde_json::{Value, json};
 
 use crate::agent::{
-    AgentBuilder, AgentHook, AgentRunner, CompletionCallEvent, DispatchAction, DispatchEvent,
-    HookAction, HookContext, RequestPatch,
+    AgentBuilder, AgentHook, CompletionCallEvent, DispatchAction, DispatchEvent, HookAction,
+    HookContext, RequestPatch, Running,
 };
 use crate::completion::{CompletionRequest, Usage};
 use crate::test_utils::{
@@ -120,7 +120,7 @@ async fn capture(
     Ok((spans, requests))
 }
 
-async fn drive(runner: AgentRunner, streaming: bool) -> Result<()> {
+async fn drive(runner: AgentBuilder<Running>, streaming: bool) -> Result<()> {
     if streaming {
         let mut stream = runner.stream();
         while stream.try_next().await?.is_some() {}

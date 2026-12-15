@@ -26,9 +26,9 @@ let answer = agent.prompt("Explain ownership briefly.").await?;
 Use the same function for a builder and an individual prompt. The type of the input keeps the operations available at that stage. A run changes only its own copy.
 
 ```rust
-use rig_agent::agent::AgentSettings;
+use rig_agent::agent::AgentBuilder;
 
-fn brief<S>(settings: AgentSettings<S>) -> AgentSettings<S> {
+fn brief<S>(settings: AgentBuilder<S>) -> AgentBuilder<S> {
     settings.max_turns(1).max_tokens(128).without_temperature()
 }
 ```
@@ -153,7 +153,7 @@ cancels before request preparation and provider execution, and dropping an
 in-flight attempt still cancels it by dropping its retained future or stream.
 
 Extractors support the same run-local choice: `extract(...)` returns a
-`AgentRunner<TypedOutput<T>>`, so `extractor.extract(text).using_model(label)` or
+`AgentBuilder<Running<TypedOutput<T>>>`, so `extractor.extract(text).using_model(label)` or
 `.using_model_value(model)` sets that run's default candidate. That model is
 the default candidate for each extraction retry, routing hooks may replace it,
 and the extractor's default is unchanged for later calls.

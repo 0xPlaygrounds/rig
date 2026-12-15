@@ -32,7 +32,7 @@ use crate::{
 };
 
 use super::{
-    Agent, AgentSettings, OutputMode,
+    Agent, AgentBuilder, OutputMode,
     completion::{AgentConfig, default_owner, register_generated},
 };
 
@@ -90,18 +90,13 @@ enum Binding {
     Context(Arc<OnceLock<Key<RetrieveQuery>>>),
 }
 
-/// Builds an [`Agent`]: [`AgentSettings`] at the [`Building`] stage.
+/// The pending registrations of an [`AgentBuilder`]. Building consumes them once.
 ///
 /// Every handler the builder registers (the default model, model routes,
 /// dynamic-context indexes) is minted a key under the agent's owner label at
 /// build: `<owner>/model:<label>` and `<owner>/retrieve:context#<n>`. Hosts sharing a table must choose distinct
 /// owners to avoid replacing each other's bindings. The explicit owner takes
 /// precedence over the agent name, then a generated `agent#<n>` label.
-pub type AgentBuilder = AgentSettings<Building>;
-
-/// What only an [`AgentBuilder`] holds: what [`build`](AgentBuilder::build)
-/// registers, under the owner it settles. Not `Clone`: the tools and
-/// pending handlers are registered once.
 pub struct Building {
     /// The tools added through the builder.
     tools: ToolServer,
@@ -193,7 +188,7 @@ impl AgentBuilder {
     }
 
     /// Set the portable generation options every request of this agent
-    /// carries. A run's [`AgentRunner::options`](crate::agent::AgentRunner::options)
+    /// carries. A run's `options`
     /// overlays them field by field. Calls apply in order: this replaces
     /// every field, so a shortcut such as [`Self::seed`] called before it is
     /// lost, and one called after it sets its one field on top.
@@ -214,7 +209,7 @@ impl AgentBuilder {
 
     /// Set the typed per-provider options every request of this agent
     /// carries. A run's
-    /// [`AgentRunner::provider_options`](crate::agent::AgentRunner::provider_options)
+    /// `provider_options`
     /// replaces each value it sets and keeps the others.
     ///
     /// Calls apply in order: this replaces every entry, so a value set by

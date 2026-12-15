@@ -34,7 +34,7 @@ pub(crate) use merge::{BodyRefusal, CatalogRefusal, catalog_refusals, collect_re
 /// This is the reusable value: build it once and hand it to an agent
 /// (`AgentBuilder::options`), overlay a run's on an agent's
 /// ([`Self::overlay`]), or store it serialized with a request. For a single
-/// request, `CompletionRequest`, `AgentBuilder` and `AgentRunner` also have
+/// request, `CompletionRequest`, `AgentBuilder` and `AgentBuilder<Running>` also have
 /// a shortcut per field (`.seed(7)`) that writes that one field into their
 /// options.
 #[non_exhaustive]

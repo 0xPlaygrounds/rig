@@ -67,7 +67,7 @@ pub mod http_client {
 
 #[cfg(feature = "agent")]
 #[cfg_attr(docsrs, doc(cfg(feature = "agent")))]
-pub use rig_agent::{Agent, AgentBuilder, AgentRun, AgentRunner, TypedPromptResponse};
+pub use rig_agent::{Agent, AgentBuilder, AgentRun, TypedPromptResponse};
 
 #[doc(hidden)]
 pub use rig_core as __core;

@@ -4,7 +4,7 @@ use rig_core::Model;
 
 #[tokio::test]
 async fn one_policy_applies_to_defaults_or_just_one_run() {
-    fn budget<S>(settings: AgentSettings<S>, tokens: u64) -> AgentSettings<S> {
+    fn budget<S>(settings: AgentBuilder<S>, tokens: u64) -> AgentBuilder<S> {
         settings
             .max_turns(1)
             .max_tokens(tokens)

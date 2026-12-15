@@ -12,8 +12,8 @@ use futures::{StreamExt, stream};
 use rig_agent::{
     Agent, AgentBuilder, ModelRef,
     agent::{
-        AgentHook, AgentRunner, HookAction, HookContext, InvalidToolCallAction, ModelSelection,
-        ModelTurnFinished, MultiTurnStreamItem, RequestPatch, RetryRequest,
+        AgentHook, HookAction, HookContext, InvalidToolCallAction, ModelSelection,
+        ModelTurnFinished, MultiTurnStreamItem, RequestPatch, RetryRequest, Running,
     },
     completion::{
         CompletionRequest, CompletionResponse, Message, PromptError, ProviderCapabilities, Usage,
@@ -308,7 +308,7 @@ struct ExtractedValue {
 
 fn assert_agent(_: Agent) {}
 fn assert_builder(_: AgentBuilder) {}
-fn assert_prompt_request(_: AgentRunner) {}
+fn assert_prompt_request(_: AgentBuilder<Running>) {}
 fn assert_extractor(_: Extractor<ExtractedValue>) {}
 fn assert_agent_stream(_: WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>) {}
 

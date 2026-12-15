@@ -19,7 +19,7 @@ use rig_core::structured_output;
 use rig_core::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
 use tracing_futures::Instrument;
 
-use super::{Agent, runner::AgentRunner};
+use super::{Agent, AgentBuilder, Running};
 use crate::{
     completion::{Message, StructuredOutputError, Usage},
     run::response::{CompletionCall, PromptResponse},
@@ -75,7 +75,7 @@ enum OutputSource {
     OutputTool,
 }
 
-/// The typed-output state of an [`AgentRunner`]: how `T` is recovered from the
+/// The typed-output state of an `AgentBuilder<Running>`: how `T` is recovered from the
 /// accepted response and how many failed attempts are retried.
 #[derive(Debug)]
 pub struct TypedOutput<T> {
@@ -86,18 +86,18 @@ pub struct TypedOutput<T> {
 
 /// A run that deserializes its accepted output as `T`.
 ///
-/// Configure it with the same setters as [`AgentRunner`], then `.await` it for
-/// a [`TypedPromptResponse<T>`]. With a [`retries`](AgentRunner::retries) budget, a
+/// Configure it with the same setters as `AgentBuilder<Running>`, then `.await` it for
+/// a [`TypedPromptResponse<T>`]. With a [`retries`](AgentBuilder::retries) budget, a
 /// failed attempt (run error, empty output, unparseable output) is retried
 /// from scratch; usage accumulates across attempts.
-impl<T> AgentRunner<TypedOutput<T>>
+impl<T> AgentBuilder<Running<TypedOutput<T>>>
 where
     T: JsonSchema + DeserializeOwned + WasmCompatSend,
 {
     /// A native-mode typed run: the schema for `T` is the run's structured
     /// output schema and the model's final text is parsed as `T`.
     pub(crate) fn native(agent: &Agent, prompt: impl Into<Message>) -> Self {
-        let mut runner = AgentRunner::from_agent(agent, prompt);
+        let mut runner = AgentBuilder::from_agent(agent, prompt);
         runner.config.spec_mut().output_schema =
             Some(rig_core::completion::OutputSchema::new(schema_for!(T)));
         // Native typed prompting parses final text rather than requiring an output call.
@@ -108,14 +108,14 @@ where
     /// An output-tool typed run over an already configured runner: the value
     /// is the arguments of the run's output tool call. Unhandled invalid tool
     /// calls are ignored rather than failing the run.
-    pub(crate) fn output_tool(runner: AgentRunner) -> Self {
+    pub(crate) fn output_tool(runner: AgentBuilder<Running>) -> Self {
         Self::from_runner(
             runner.unhandled_invalid_tool_call(UnhandledInvalidToolCall::Ignore),
             OutputSource::OutputTool,
         )
     }
 
-    fn from_runner(runner: AgentRunner, source: OutputSource) -> Self {
+    fn from_runner(runner: AgentBuilder<Running>, source: OutputSource) -> Self {
         let output = TypedOutput {
             source,
             retries: 0,
@@ -233,7 +233,7 @@ fn deserialization_error(output: &str, error: serde_json::Error) -> StructuredOu
     }
 }
 
-impl<T> IntoFuture for AgentRunner<TypedOutput<T>>
+impl<T> IntoFuture for AgentBuilder<Running<TypedOutput<T>>>
 where
     T: JsonSchema + DeserializeOwned + WasmCompatSend + 'static,
 {

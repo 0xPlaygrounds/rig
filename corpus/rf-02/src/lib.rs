@@ -1,7 +1,7 @@
 //! `app-chat`: rig agents over conversations kept in the app's own
 //! repository. The repository is the only copy: every turn reads the
 //! conversation from it as the agent's history
-//! ([`AgentRunner::history`](rig_agent::AgentRunner::history)) and appends
+//! ([`AgentBuilder::history`](rig_agent::AgentBuilder::history)) and appends
 //! the messages the run committed
 //! ([`PromptResponse::messages`](rig_agent::agent::PromptResponse::messages))
 //! back to it. rig keeps nothing between turns.

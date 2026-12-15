@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use tracing_futures::Instrument;
 
-use super::{AgentSettings, completion::Agent, hook::HookContext, telemetry::acquire_agent_span};
+use super::{AgentBuilder, completion::Agent, hook::HookContext, telemetry::acquire_agent_span};
 use crate::run::{AgentRun, response::PromptResponse, spec::UnhandledInvalidToolCall};
 use rig_core::completion::{ModelRef, ProviderOptions};
 use rig_core::error::ProviderError;
@@ -30,24 +30,9 @@ use crate::{
 
 use super::UNKNOWN_AGENT_NAME;
 
-/// A hook-aware driver over [`AgentRun`]: [`AgentSettings`] at the
-/// [`Running`] stage, on a copy of the agent's settings.
-///
-/// Construct one with [`Agent::prompt`] (a fresh run) or [`Agent::resume`]
-/// (a persisted one), attach hooks with [`add_hook`](Self::add_hook), then
-/// call [`run`](Self::run) (blocking), [`stream`](Self::stream)
-/// (incremental) or [`run_channel`](Self::run_channel) (a future plus an
-/// event feed). Hooks are held in a [`HookStack`](super::hook::HookStack), an ordered,
-/// runtime-composable list; `run()` and `stream()` share the same loop and fire
-/// the same events, so they behave identically apart from the streamed delta
-/// events the medium adds.
-///
-/// `O` is what `.await` recovers: `()` for the raw [`PromptResponse`], or a
-/// [`TypedOutput`](super::TypedOutput) for a typed run.
-pub type AgentRunner<O = ()> = AgentSettings<Running<O>>;
-
-/// What only an [`AgentRunner`] holds: where its run starts, how it
-/// dispatches tools, and the output `O` that `.await` recovers.
+/// The execution stage of an [`AgentBuilder`], created by [`Agent::prompt`]
+/// or [`Agent::resume`]. `O` selects the raw [`PromptResponse`] or a
+/// [`TypedOutput`](super::TypedOutput). Only raw runs expose streaming.
 #[derive(Clone)]
 pub struct Running<O = ()> {
     /// Where the run starts: a prompt ([`Agent::prompt`]) or a persisted
@@ -59,7 +44,7 @@ pub struct Running<O = ()> {
     pub(crate) tool_context: ToolContext,
     pub(crate) concurrency: usize,
     /// Whether a tool call waits for the earlier calls of its reply it
-    /// conflicts with ([`ordered_by_footprint`](AgentRunner::ordered_by_footprint)).
+    /// conflicts with ([`ordered_by_footprint`](AgentBuilder::ordered_by_footprint)).
     pub(crate) ordered: bool,
     pub(crate) output: O,
 }
@@ -72,20 +57,20 @@ pub(crate) enum RunOrigin {
     Resume(AgentRun),
 }
 
-impl AgentRunner {
+impl AgentBuilder<Running> {
     /// Build a runner from an agent, seeding it with the agent's default hook
     /// stack. The one construction site behind [`Agent::prompt`] and the
     /// typed and extractor runs.
     pub(crate) fn from_agent(agent: &Agent, prompt: impl Into<Message>) -> Self {
-        Self::new(agent, RunOrigin::Prompt(prompt.into()))
+        Self::start_run(agent, RunOrigin::Prompt(prompt.into()))
     }
 
     /// Build a runner that continues `run` ([`Agent::resume`]).
     pub(crate) fn resuming(agent: &Agent, run: AgentRun) -> Self {
-        Self::new(agent, RunOrigin::Resume(run))
+        Self::start_run(agent, RunOrigin::Resume(run))
     }
 
-    fn new(agent: &Agent, origin: RunOrigin) -> Self {
+    fn start_run(agent: &Agent, origin: RunOrigin) -> Self {
         Self {
             config: agent.config.clone(),
             stage: Running {
@@ -122,9 +107,9 @@ impl AgentRunner {
     }
 }
 
-impl<O> AgentRunner<O> {
+impl<O> AgentBuilder<Running<O>> {
     /// The store and log this run keeps its conversation in: none without a
-    /// store, or with an explicit [`history`](AgentRunner::history).
+    /// store, or with an explicit [`history`](AgentBuilder::history).
     pub(crate) fn memory_log(&self) -> Option<(Arc<dyn super::memory::Persist>, String)> {
         let memory = self
             .config
@@ -294,7 +279,7 @@ impl<O> AgentRunner<O> {
     }
 
     /// This runner recovering `output` instead, and the output it replaced.
-    pub(crate) fn replace_output<P>(self, output: P) -> (AgentRunner<P>, O) {
+    pub(crate) fn replace_output<P>(self, output: P) -> (AgentBuilder<Running<P>>, O) {
         let stage = Running {
             origin: self.stage.origin,
             chat_history: self.stage.chat_history,
@@ -305,7 +290,7 @@ impl<O> AgentRunner<O> {
             output,
         };
         (
-            AgentSettings {
+            AgentBuilder {
                 config: self.config,
                 stage,
             },
@@ -329,7 +314,7 @@ impl<O> AgentRunner<O> {
     }
 }
 
-impl AgentRunner {
+impl AgentBuilder<Running> {
     /// Open the per-run agent span, recording the prompt when content
     /// telemetry is enabled. Shared by the blocking and streaming surfaces.
     pub(crate) fn open_agent_span(&self, ambient: tracing::Span) -> (tracing::Span, bool) {
@@ -373,8 +358,8 @@ impl AgentRunner {
     }
 }
 
-/// `.await`ing a runner is [`run`](AgentRunner::run).
-impl std::future::IntoFuture for AgentRunner {
+/// `.await`ing a runner is [`run`](AgentBuilder::run).
+impl std::future::IntoFuture for AgentBuilder<Running> {
     type Output = Result<PromptResponse, PromptError>;
     type IntoFuture = rig_core::wasm_compat::WasmBoxedFuture<'static, Self::Output>;
 

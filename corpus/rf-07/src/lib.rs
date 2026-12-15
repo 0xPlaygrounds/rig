@@ -248,7 +248,7 @@ struct Driven {
     transcript: Vec<String>,
 }
 
-async fn drive(runner: rig_agent::agent::AgentRunner, streaming: bool) -> Driven {
+async fn drive(runner: AgentBuilder<rig_agent::agent::Running>, streaming: bool) -> Driven {
     if !streaming {
         let ending = match runner.run().await {
             Ok(response) => answer(&response),

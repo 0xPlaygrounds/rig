@@ -128,7 +128,7 @@ async fn ask(prompt: &str) -> Option<String> {
 async fn main() -> Result<()> {
     // A serializable `AgentRun` is a sans-IO protocol primitive. This example
     // intentionally supplies raw model transport and tool dispatch explicitly;
-    // configured `Agent` execution instead always goes through `AgentRunner`.
+    // configured `Agent` execution instead always goes through `AgentBuilder<Running>`.
     let model = OpenAI::from_env()?.completion(openai::GPT_4O);
     let preamble = "You are a banking assistant. Use the tools to carry out the user's request. \
                     Call one tool at a time.";

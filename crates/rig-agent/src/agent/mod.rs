@@ -1,6 +1,6 @@
 //! Configurable agents, builders, hooks, and blocking or streaming run interfaces.
 //!
-//! [`AgentRunner`] owns execution and lifecycle policies. Tools and context can
+//! `AgentBuilder<Running>` owns execution and lifecycle policies. Tools and context can
 //! be static or retrieved per turn; hooks can inject context through [`RequestPatch`].
 //!
 //! ```no_run
@@ -34,7 +34,7 @@ pub use crate::run::spec::RunSpec;
 pub use crate::run::{
     AgentRun, AgentRunStep, ModelTurn, ModelTurnOutcome, OutputMode, PendingToolCall, TurnTools,
 };
-pub use builder::{AgentBuilder, Building};
+pub use builder::Building;
 pub use completion::Agent;
 pub(crate) use completion::register_generated;
 pub use hook::{
@@ -49,8 +49,8 @@ pub use rig_core::completion::ModelRef;
 /// completion calls, and hook events.
 pub use rig_core::completion::ResponseIdentity;
 pub use rig_core::message::Text;
-pub use runner::{AgentRunner, Running};
-pub use settings::AgentSettings;
+pub use runner::Running;
+pub use settings::AgentBuilder;
 pub use streaming::{
     MultiTurnStreamItem, RUN_EVENTS_CAPACITY, RunEvents, StreamToStdoutError, stream_to_stdout,
 };

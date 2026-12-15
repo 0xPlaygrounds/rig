@@ -1,6 +1,6 @@
 //! The settings an agent's builder and its runs share: one owner of the
 //! agent's configuration and the data of its stage, [`Building`] an agent
-//! or [`Running`] one run of it.
+//! or `Running` one run of it.
 //!
 //! ```
 //! use rig_core::{DynModel, operation::Completion};
@@ -16,27 +16,23 @@ use rig_core::completion::{IntoOpt, KeyTarget, MapOptionKey, OptionKey};
 use rig_core::message::ToolChoice;
 use rig_core::wasm_compat::{WasmCompatSend, WasmCompatSync};
 
-use super::{completion::AgentConfig, hook::AgentHook};
+use super::{Building, completion::AgentConfig, hook::AgentHook};
 
-#[cfg(doc)]
-use super::{AgentBuilder, AgentRunner, builder::Building, runner::Running};
-
-/// An agent's settings at stage `S`: an [`AgentBuilder`] builds an agent,
-/// an [`AgentRunner`] drives one run of it on a copy of the agent's
-/// settings. The setters on every stage mean the same at each; a runner's
-/// never change the agent.
+/// Configure an agent before registration or a single prompt after registration.
+/// The default stage, [`Building`], owns the pending handlers. A prompt has
+/// stage [`Running`](super::Running) and edits a copy of the agent's settings.
 ///
-/// Apply shortcuts after [`AgentBuilder::options`], which replaces all
-/// options. [`AgentRunner::options`] overlays only the fields it sets.
+/// Apply shortcuts after `options` when building: it replaces all fields.
+/// On a prompt, `options` overlays only the fields it sets.
 #[derive(Clone)]
 #[must_use = "settings do nothing until built or run"]
-pub struct AgentSettings<S> {
+pub struct AgentBuilder<S = Building> {
     pub(crate) config: AgentConfig,
     /// What only this stage holds.
     pub(crate) stage: S,
 }
 
-impl<S> AgentSettings<S> {
+impl<S> AgentBuilder<S> {
     /// Set the system prompt.
     pub fn preamble(mut self, preamble: impl Into<String>) -> Self {
         self.config.spec_mut().preamble = Some(preamble.into());
@@ -230,7 +226,7 @@ impl<S> AgentSettings<S> {
     /// two runs that loaded the same log, even at once, the second to save
     /// fails with [`SessionError::Changed`](rig_memory::SessionError::Changed)
     /// and adds nothing to it. A run with an explicit
-    /// [`history`](AgentRunner::history) neither loads nor saves. Any
+    /// [`history`](AgentBuilder::history) neither loads nor saves. Any
     /// rig-memory store will do, a host's `Arc<dyn Store>` among them.
     ///
     /// ```
