@@ -377,6 +377,29 @@ impl SseFramer {
         false
     }
 
+    /// Visit one block of a UTF-8 recording at a time, including blocks with
+    /// no dispatch and an unterminated tail. Ranges refer to `text`. Like
+    /// [`Self::push_recording`], this does not enforce the live frame limit.
+    pub fn visit_recording(text: &str, mut visit: impl FnMut(&[SseLine], Option<&SseEvent>)) {
+        let mut framer = Self::new();
+        let mut rest = framer.strip_bom(text.as_bytes());
+        let mut batch = SseBatch::default();
+        while !rest.is_empty() {
+            let (line, tail) = terminated_line(rest, 0).unwrap_or((rest, &[]));
+            let mut mode = SseMode::Recording(&mut batch);
+            framer.consume_line(line, rest.len() - tail.len(), &mut mode);
+            rest = tail;
+            if line.is_empty() || rest.is_empty() {
+                if !line.is_empty() {
+                    framer.dispatch(&mut mode);
+                }
+                visit(&batch.lines, batch.events.first().map(|(event, _)| event));
+                batch.lines.clear();
+                batch.events.clear();
+            }
+        }
+    }
+
     /// Feed a chunk and retain parsed events with source ranges for recording.
     pub fn push_recording(&mut self, chunk: &[u8]) -> SseBatch {
         if self.refused {

@@ -383,28 +383,66 @@ fn query_credentials_are_explicit_and_cursors_remain_distinct() {
 }
 
 #[test]
+fn untyped_sse_requires_an_explicit_data_value_in_the_recording_grammar() {
+    for prefix in [
+        "",
+        "\u{feff}",
+        "\u{feff}\u{feff}",
+        ": keep\r",
+        "id: 7\r\n",
+        "x\n\u{feff}",
+    ] {
+        for field in [
+            "data",
+            "data:",
+            "data: {}\r\n\r\n",
+            "data : x",
+            ": data:",
+            " Data:",
+        ] {
+            let text = format!("{prefix}{field}");
+            let mut framer = SseFramer::new();
+            let mut lines = framer.push_recording(text.as_bytes()).lines;
+            lines.extend(framer.finish_recording().lines);
+            let recognized = lines
+                .iter()
+                .any(|line| line.field == SseField::Data && line.value.is_some());
+            assert_eq!(has_data_field(&text), recognized, "{text:?}");
+        }
+    }
+}
+
+#[test]
 fn one_sse_parser_handles_crlf_multiline_fields_offsets_and_partial_events() {
     let first = ": comment\r\nevent: auth\r\nid: 7\r\ndata: {\"client_secret\":\r\ndata: {\"value\":\"abc12345\",\"description\":\"temporary\"}}\r\n\r\n";
     let tail = "event: delta\ndata: {\"echo\":\"abc12345\"}";
     let body = format!("{first}{tail}");
-    let events = parse_sse(&body, false).unwrap_or_default();
-    assert_eq!(events.len(), 2);
-    assert_eq!(events.first().map(|event| event.end), Some(first.len()));
-    assert_eq!(events.last().map(|event| event.end), Some(body.len()));
-    assert_eq!(
-        events.first().and_then(|event| event.event.as_deref()),
-        Some("auth")
-    );
-    assert_eq!(
-        events.first().and_then(|event| event.id.as_deref()),
-        Some("7")
-    );
-    assert_eq!(
-        events.first().and_then(|event| event.data.as_deref()),
-        Some("{\"client_secret\":\n{\"value\":\"abc12345\",\"description\":\"temporary\"}}")
-    );
-    assert!(parse_sse("data", false).is_none());
-    assert!(parse_sse("data", true).is_some());
+    assert!(has_data_field(&body));
+    let mut count = 0;
+    SseFramer::visit_recording(&body, |lines, dispatch| {
+        let block = SseBlock { text: &body, lines };
+        let event = dispatch.expect("data");
+        if count == 0 {
+            assert_eq!(lines.last().map(|line| line.span.end), Some(first.len()));
+            assert_eq!(block.dispatch_end(), first.len() - 1);
+            assert_eq!(event.event, "auth");
+            assert_eq!(
+                event.data,
+                "{\"client_secret\":\n{\"value\":\"abc12345\",\"description\":\"temporary\"}}"
+            );
+        } else {
+            assert_eq!(block.dispatch_end(), body.len());
+        }
+        assert_eq!(event.id, "7");
+        count += 1;
+    });
+    assert_eq!(count, 2);
+    assert!(!has_data_field("data"));
+    let mut empty = false;
+    SseFramer::visit_recording("data", |_, event| {
+        empty = event.is_some_and(|e| e.data.is_empty())
+    });
+    assert!(empty);
     for purpose in [Purpose::Cassette, Purpose::Traffic] {
         let mut scrubber = Scrubber::new(purpose);
         let scrubbed = scrubber.scrub_body(&body);
@@ -556,11 +594,9 @@ fn wire_credentials_mask_object_keys_and_collisions_keep_values() {
         let sse = scrubber.scrub_body("\u{feff}id: 7\rdata: {\"opaque-header-credential\":1}\r\rdata: {\"echo\":\"opaque-header-credential\"}");
         assert!(sse.starts_with('\u{feff}'));
         assert!(!sse.contains("opaque-header-credential"), "{sse}");
-        let parsed = parse_sse(&sse, true).expect("SSE");
-        assert_eq!(
-            parsed.last().and_then(|event| event.id.as_deref()),
-            Some("7")
-        );
+        let mut last = None;
+        SseFramer::visit_recording(&sse, |_, event| last = event.map(|e| e.id.clone()));
+        assert_eq!(last.as_deref(), Some("7"));
     }
 }
 
@@ -1376,6 +1412,42 @@ fn loose_parameter_scrubbing_preserves_cassette_application_tokens_and_quoted_ma
 }
 
 #[test]
+fn sse_source_keeps_metadata_only_blocks_and_learns_before_rendering() {
+    let prefix = "\u{feff}: comment\r\nid: 7\r\n\r\nevent: note\r\n\r\n";
+    let source =
+        format!("{prefix}data: {{\"echo\":\"abc\"}}\r\n\r\ndata: {{\"api_key\":\"abc\"}}\n\n");
+    for purpose in [Purpose::Cassette, Purpose::Traffic] {
+        let mut scrubber = Scrubber::new(purpose);
+        let prepared = scrubber.prepare_exchange(
+            "",
+            [],
+            RequestBodyRef::Bytes(br#"{"echo":"abc"}"#),
+            [],
+            Some(source.as_bytes()),
+        );
+        let request = scrubber.scrub_prepared(prepared.request_body.expect("request"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&request).expect("JSON"),
+            json!({"echo":REDACTED})
+        );
+        let response = prepared.response_body.expect("response");
+        if purpose == Purpose::Traffic {
+            let events = scrubber.scrub_stream(response);
+            assert_eq!(events.len(), 2);
+            let first = events.first().expect("first event");
+            assert_eq!(first.id.as_deref(), Some("7"));
+            assert_eq!(first.event, None);
+            assert_eq!(first.data, json!({"echo":REDACTED}));
+        } else {
+            let body = scrubber.scrub_prepared(response);
+            let text = std::str::from_utf8(&body).expect("text");
+            assert!(text.starts_with(prefix));
+            assert!(!text.contains("abc"));
+        }
+    }
+}
+
+#[test]
 fn retained_sse_comments_and_unknown_fields_teach_both_renderers_about_echoes() {
     use rig_core::http_client::framing::Framing;
     let comment = "opaque-comment-credential-1234";
@@ -1394,7 +1466,7 @@ fn retained_sse_comments_and_unknown_fields_teach_both_renderers_about_echoes() 
         );
         let response = prepared.response_body.expect("response");
         let (serialized, payload) = if purpose == Purpose::Traffic {
-            let events = scrubber.scrub_stream(response, [source.len()]);
+            let events = scrubber.scrub_stream(response);
             let data: Vec<_> = events.into_iter().map(|event| event.data).collect();
             (
                 serde_json::to_string(&data).expect("events"),
@@ -1823,8 +1895,7 @@ fn uninspectable_captures_retain_only_metadata_for_both_purposes() {
                     .chain(encoding.map(|value| ("content-encoding", value))),
                 Some(source),
             );
-            let events =
-                scrubber.scrub_stream(prepared.response_body.expect("body"), [source.len()]);
+            let events = scrubber.scrub_stream(prepared.response_body.expect("body"));
             assert_eq!(events.len(), 1);
             assert_eq!(events.first().map(|event| &event.data), Some(&expected));
             assert!(!expected.to_string().contains(secret));
@@ -1924,7 +1995,7 @@ fn binary_media_keep_exact_cassette_bytes_and_traffic_metadata() {
             );
             assert_eq!(
                 scrubber
-                    .scrub_stream(prepared.response_body.expect("body"), [bytes.len()])
+                    .scrub_stream(prepared.response_body.expect("body"))
                     .first()
                     .map(|event| &event.data),
                 Some(&json!({"bytes":bytes.len(),"content_type":content_type}))
@@ -1996,8 +2067,7 @@ fn json_lines_learn_short_credentials_before_rendering_any_line() {
             [("content-type", "application/x-ndjson")],
             Some(source),
         );
-        let events =
-            scrubber.scrub_stream(prepared.response_body.expect("response"), [source.len()]);
+        let events = scrubber.scrub_stream(prepared.response_body.expect("response"));
         assert_eq!(
             events.get(1).map(|event| &event.data),
             Some(&json!({"echo":REDACTED,"longer":"abcd"}))
@@ -2672,16 +2742,49 @@ fn a_large_id_before_many_events_still_ends_at_a_frame_boundary() {
     ));
 }
 
-/// Scrubbing a recording keeps every event, however often a large id is
-/// copied into them: the recording is in memory already.
 #[test]
-fn scrubbing_keeps_every_event_after_a_large_id() {
+fn recording_visits_every_event_after_a_large_id() {
     let mut text = format!("id: {}\n", "x".repeat(1024 * 1024));
     for _ in 0..80 {
         text.push_str("data: {}\n\n");
     }
-    let events = super::parse_sse(&text, true).map(|events| events.len());
-    assert_eq!(events, Some(80));
+    let mut count = 0;
+    SseFramer::visit_recording(&text, |_, event| {
+        let event = event.expect("dispatch");
+        assert_eq!(event.id.len(), 1024 * 1024);
+        count += 1;
+    });
+    assert_eq!(count, 80);
+}
+
+#[test]
+fn both_renderers_keep_each_event_after_an_inherited_id() {
+    let source = format!("id: 7\n{}", "data: {}\n\n".repeat(80));
+    for purpose in [Purpose::Cassette, Purpose::Traffic] {
+        let mut scrubber = Scrubber::new(purpose);
+        let prepared = scrubber.prepare_exchange(
+            "",
+            [],
+            RequestBodyRef::Bytes(b"{}"),
+            [],
+            Some(source.as_bytes()),
+        );
+        let response = prepared.response_body.expect("response");
+        if purpose == Purpose::Traffic {
+            let events = scrubber.scrub_stream(response);
+            assert_eq!(events.len(), 80);
+            assert!(events.iter().all(|event| event.id.as_deref() == Some("7")));
+        } else {
+            let bytes = scrubber.scrub_prepared(response);
+            let text = std::str::from_utf8(&bytes).expect("SSE");
+            let mut count = 0;
+            SseFramer::visit_recording(text, |_, event| {
+                assert_eq!(event.expect("dispatch").id, "7");
+                count += 1;
+            });
+            assert_eq!(count, 80);
+        }
+    }
 }
 
 #[test]

@@ -205,6 +205,44 @@ fn a_retry_beyond_u64_saturates() {
 }
 
 #[test]
+fn recording_blocks_agree_with_one_chunk_recording() {
+    for text in [
+        "",
+        "\u{feff}",
+        "\u{feff}: note\r\ndata\ndata: é\r\n\r\n\rretry: 5\n",
+        "id: x\0\rid\r\nevent:  test\nunknown: é\r\ndata: tail",
+        "id: 7\n\ndata: first\r\rdata: tail\n",
+    ] {
+        let mut framer = SseFramer::new();
+        let mut expected = framer.push_recording(text.as_bytes());
+        let tail = framer.finish_recording();
+        expected.lines.extend(tail.lines);
+        expected.events.extend(tail.events);
+        let mut actual = super::SseBatch::default();
+        SseFramer::visit_recording(text, |lines, event| {
+            actual.lines.extend_from_slice(lines);
+            if let Some(event) = event {
+                let end = lines.last().map_or(0, |line| line.span.end);
+                actual.events.push((event.clone(), end));
+            }
+        });
+        assert_eq!(actual.lines, expected.lines);
+        assert_eq!(actual.events, expected.events);
+    }
+}
+
+#[test]
+fn blank_recording_blocks_do_not_accumulate_lines() {
+    let mut count = 0;
+    SseFramer::visit_recording(&"\n".repeat(4096), |lines, event| {
+        assert_eq!(lines.len(), 1);
+        assert!(event.is_none());
+        count += 1;
+    });
+    assert_eq!(count, 4096);
+}
+
+#[test]
 fn recording_ranges_and_tail_use_the_normal_grammar_at_every_chunk_boundary() {
     let body = "\u{feff}id: 7\rdata: one\r\rdata: two\r\n\r\nevent: last\ndata: tail";
     for split in 0..=body.len() {
