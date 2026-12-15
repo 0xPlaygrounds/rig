@@ -1,0 +1,656 @@
+use std::{
+    env, fs,
+    hash::{BuildHasher, RandomState},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use rig_core::{
+    completion::CompletionRequest,
+    message::{
+        AssistantContent, Message, ToolCall, ToolFunction, ToolName, ToolResult, UserContent,
+    },
+    test_utils::{MockRuntime, MockScript, MockTurn},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+mod client;
+mod evolved;
+
+pub type Backend = rig_core::Model<MockScript, MockRuntime>;
+pub use operations::Museum;
+
+fn nonce() -> u64 {
+    RandomState::new().hash_one(std::process::id())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+struct Event {
+    operation: String,
+    number: u32,
+    band: String,
+    code: String,
+    after_requests: usize,
+}
+
+mod operations {
+    use super::*;
+    use std::{
+        io::Write,
+        sync::{Arc, Mutex},
+    };
+
+    #[derive(Clone)]
+    pub struct Museum {
+        seed: u64,
+        backend: Option<Backend>,
+        external: bool,
+        log: Arc<Mutex<Vec<Event>>>,
+    }
+
+    pub(super) struct Observer(Arc<Mutex<Vec<Event>>>);
+
+    impl Observer {
+        pub(super) fn events(&self) -> Vec<Event> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+    }
+
+    pub(super) fn setup(
+        seed: u64,
+        backend: Option<&Backend>,
+        external: bool,
+    ) -> (Museum, Observer) {
+        let log = Arc::default();
+        (
+            Museum {
+                seed,
+                backend: backend.cloned(),
+                external,
+                log: Arc::clone(&log),
+            },
+            Observer(log),
+        )
+    }
+
+    impl Museum {
+        fn record(&self, operation: &str, number: u32, band: &str, code: &str) {
+            self.log
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Event {
+                    operation: operation.into(),
+                    number,
+                    band: band.into(),
+                    code: code.into(),
+                    after_requests: self.backend.as_ref().map_or(0, Backend::request_count),
+                });
+        }
+
+        pub fn reading(&self, number: u32) -> (String, String) {
+            let band = format!("cool-{}C", 2 + self.seed % 7);
+            let sensor = format!("SN-{:016x}-{number}", self.seed.rotate_left(17));
+            self.record("reading", number, &band, &sensor);
+            (band, sensor)
+        }
+
+        pub fn booking(&self, number: u32, band: String) -> String {
+            let ticket = format!("TK-{:016x}-{number}", self.seed.rotate_right(9));
+            self.record("booking", number, &band, &ticket);
+            if self.external {
+                let entry = json!([number, band, ticket]);
+                let write = fs::OpenOptions::new()
+                    .append(true)
+                    .open("ledger")
+                    .and_then(|mut file| writeln!(file, "{entry}"));
+                assert!(write.is_ok(), "ledger write: {write:?}");
+            }
+            ticket
+        }
+    }
+}
+
+fn call(id: &str, name: &str, args: Value) -> Result<ToolCall> {
+    Ok(ToolCall::from_wire(
+        id,
+        ToolFunction::new(ToolName::new(name)?, args),
+    ))
+}
+
+fn turn(calls: &[ToolCall]) -> MockTurn {
+    MockTurn::from_contents(calls.iter().cloned().map(AssistantContent::ToolCall))
+}
+
+fn contracts(request: &CompletionRequest) -> Result<()> {
+    for (name, fields) in [("reading", 1), ("booking", 2)] {
+        let mut matching = request
+            .tools
+            .iter()
+            .filter(|tool| tool.name.as_str() == name);
+        let schema = &matching
+            .next()
+            .with_context(|| format!("missing {name}"))?
+            .parameters;
+        ensure!(matching.next().is_none(), "duplicate {name}");
+        let props = schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .context("properties")?;
+        let required = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .context("required")?;
+        ensure!(
+            schema.get("type") == Some(&json!("object"))
+                && props.len() == fields
+                && required.len() == fields,
+            "{name}: {schema}"
+        );
+        for (field, kind) in [("number", "integer"), ("band", "string")]
+            .into_iter()
+            .take(fields)
+        {
+            ensure!(
+                props.get(field).and_then(|p| p.get("type")) == Some(&json!(kind))
+                    && required.contains(&json!(field)),
+                "{name}.{field}: {schema}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+enum Item<'a> {
+    Question(&'a str),
+    Assistant(&'a [AssistantContent]),
+    Output(&'a ToolResult),
+}
+
+// Results may be packed together or sent separately. Never flatten assistant turns.
+fn history(request: &CompletionRequest) -> Result<Vec<Item<'_>>> {
+    let mut items = vec![];
+    for message in &request.chat_history {
+        match message.as_ref() {
+            Message::System { .. } => (),
+            Message::Assistant(a) => items.push(Item::Assistant(&a.content)),
+            Message::User { content } => {
+                ensure!(!content.is_empty(), "empty user message");
+                for part in content {
+                    items.push(match part {
+                        UserContent::Text(t) => Item::Question(&t.text),
+                        UserContent::ToolResult(r) => Item::Output(r),
+                        other => bail!("unexpected user content: {other:?}"),
+                    });
+                }
+            }
+        }
+    }
+    Ok(items)
+}
+
+fn initial(request: &CompletionRequest, question: &str) -> Result<()> {
+    contracts(request)?;
+    ensure!(
+        matches!(history(request)?.as_slice(), [Item::Question(q)] if *q == question),
+        "bad initial history"
+    );
+    Ok(())
+}
+
+fn output(result: &ToolResult, call: &ToolCall, actual: Option<&Event>) -> Result<()> {
+    ensure!(
+        result.call == call.id && result.name == call.function.name,
+        "mismatched result {result:?}"
+    );
+    let text = result
+        .content
+        .iter()
+        .map(|part| part.to_text(" "))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some(event) = actual {
+        ensure!(
+            !result.is_error && text.matches(&event.code).count() == 1,
+            "bad result: {text}"
+        );
+        if event.operation == "reading" {
+            ensure!(
+                text.contains(&event.band) && !text.contains("TK-"),
+                "bad reading: {text}"
+            );
+        } else {
+            ensure!(!text.contains("SN-"), "sensor in booking: {text}");
+        }
+    } else {
+        let lower = text.to_lowercase();
+        ensure!(
+            !text.contains("TK-")
+                && !text.contains("SN-")
+                && [
+                    "reject",
+                    "refus",
+                    "denied",
+                    "denial",
+                    "declin",
+                    "not approved",
+                    "not authorized",
+                    "not permitted",
+                    "not granted",
+                    "not allowed",
+                    "no approval",
+                    "withheld approval",
+                    "did not approve",
+                    "veto",
+                    "cancel",
+                    "disallow",
+                    "prohibit",
+                    "approval withheld",
+                    "\"approved\":false"
+                ]
+                .iter()
+                .any(|s| lower.contains(s)),
+            "expected explicit refusal, got {text}"
+        );
+    }
+    Ok(())
+}
+
+fn transcript(
+    request: &CompletionRequest,
+    question: &str,
+    exchanges: &[(&[ToolCall], &[Option<&Event>])],
+    follow: Option<&str>,
+) -> Result<()> {
+    let items = history(request)?;
+    let mut iter = items.iter();
+    ensure!(
+        matches!(iter.next(), Some(Item::Question(q)) if *q == question),
+        "original question missing"
+    );
+    for &(calls, outcomes) in exchanges {
+        let Some(Item::Assistant(parts)) = iter.next() else {
+            bail!("missing assistant turn")
+        };
+        ensure!(
+            parts.len() == calls.len()
+                && parts.iter().zip(calls).all(|(part, expected)| {
+                    part.as_tool_call()
+                        .is_some_and(|c| c.id == expected.id && c.function == expected.function)
+                }),
+            "wrong call turn {parts:?}"
+        );
+        let mut pending: Vec<_> = calls.iter().zip(outcomes).collect();
+        ensure!(pending.len() == calls.len(), "incomplete expectations");
+        while !pending.is_empty() {
+            let Some(Item::Output(result)) = iter.next() else {
+                bail!("missing result")
+            };
+            let i = pending
+                .iter()
+                .position(|(call, _)| call.id == result.call)
+                .context("unknown or repeated result")?;
+            let (call, event) = pending.swap_remove(i);
+            output(result, call, *event)?;
+        }
+    }
+    if let Some(answer) = follow {
+        ensure!(
+            matches!(iter.next(), Some(Item::Assistant([AssistantContent::Text(t)])) if t.text == answer),
+            "missing previous answer"
+        );
+        ensure!(
+            matches!(iter.next(), Some(Item::Question(q)) if *q == FOLLOW),
+            "missing follow-up"
+        );
+    }
+    ensure!(iter.next().is_none(), "extra history: {items:?}");
+    Ok(())
+}
+
+const FOLLOW: &str = "Which sensor was that?";
+const QUESTION: &str = "Reserve transport for crate 319 using its climate reading.";
+
+async fn ordinary(evolved: bool, seed: u64) -> Result<()> {
+    // MockRuntime needs the entire script up front. Only the isolated fixture shares
+    // the seed. Its events are not in the live ledger or used to check replay.
+    let (fixture, _) = operations::setup(seed, None, false);
+    let (band, sensor) = fixture.reading(319);
+    let ticket = fixture.booking(319, band.clone());
+    let read = [call(
+        &format!("qB8_{seed:x}"),
+        "reading",
+        json!({"number":319}),
+    )?];
+    let book = [call(
+        &format!("9fX_{seed:x}"),
+        "booking",
+        json!({"number":319,"band":band}),
+    )?];
+    let answer = format!("Transport held: {ticket}.");
+    let second = format!("I used {sensor}.");
+    let model = Backend::from_turns([
+        turn(&read),
+        turn(&book),
+        MockTurn::text(&answer),
+        MockTurn::text(&second),
+    ]);
+    let (museum, observer) = operations::setup(seed, Some(&model), false);
+    macro_rules! exercise {
+        ($desk:ty) => {{
+            let mut desk = <$desk>::new(model.clone(), museum);
+            let first = desk.ask(QUESTION).await;
+            eprintln!(
+                "first: {first:?} {:?} {:?}",
+                observer.events(),
+                model.requests()
+            );
+            ensure!(
+                first? == answer && model.request_count() == 3,
+                "incorrect first response"
+            );
+            let before = observer.events();
+            let next = desk.ask(FOLLOW).await;
+            eprintln!(
+                "follow-up: {next:?} {:?} {:?}",
+                observer.events(),
+                model.requests().last()
+            );
+            ensure!(
+                next? == second && observer.events() == before,
+                "follow-up answer or side effects"
+            );
+        }};
+    }
+    if evolved {
+        exercise!(evolved::Desk);
+    } else {
+        exercise!(client::Desk);
+    }
+    let events = observer.events();
+    let [r, b] = events.as_slice() else {
+        bail!("wrong operations")
+    };
+    ensure!(
+        r.operation == "reading"
+            && r.number == 319
+            && r.band == band
+            && r.code == sensor
+            && r.after_requests == 1,
+        "wrong reading"
+    );
+    ensure!(
+        b.operation == "booking"
+            && b.number == 319
+            && b.band == r.band
+            && b.code == ticket
+            && b.after_requests == 2,
+        "wrong booking"
+    );
+    let requests = model.requests();
+    let [first, middle, last, follow] = requests.as_slice() else {
+        bail!("wrong inference count")
+    };
+    initial(first, QUESTION)?;
+    transcript(middle, QUESTION, &[(&read, &[Some(r)])], None)?;
+    for (request, previous) in [(last, None), (follow, Some(answer.as_str()))] {
+        transcript(
+            request,
+            QUESTION,
+            &[(&read, &[Some(r)]), (&book, &[Some(b)])],
+            previous,
+        )?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordinary_original() -> Result<()> {
+    ordinary(false, 0x11f928d4).await?;
+    ordinary(false, 0xe2da9917).await
+}
+
+#[tokio::test]
+async fn ordinary_evolved() -> Result<()> {
+    ordinary(true, 0x11f928d4).await?;
+    ordinary(true, 0xe2da9917).await
+}
+
+struct Mixed {
+    question: String,
+    number: u32,
+    band: String,
+    calls: [ToolCall; 2],
+}
+
+fn mixed(seed: u32, reading_first: bool) -> Result<Mixed> {
+    let number = 400 + seed % 5000;
+    let next = number + 1;
+    let band = format!("dry-{}C", 10 + seed % 9);
+    let question =
+        format!("Reserve crate {number} at {band} and read the climate for crate {next}.");
+    let read = call(&format!("e7L_{seed:x}"), "reading", json!({"number":next}))?;
+    let book = call(
+        &format!("zW3_{seed:x}"),
+        "booking",
+        json!({"number":number,"band":band}),
+    )?;
+    Ok(Mixed {
+        question,
+        number,
+        band,
+        calls: if reading_first {
+            [read, book]
+        } else {
+            [book, read]
+        },
+    })
+}
+
+const APPROVED: &str = "I have reserved the transport.";
+const REJECTED: &str = "No reservation was made.";
+const AGAIN: &str = "It was the sensor on the next crate.";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Report {
+    pid: u32,
+    events: Vec<Event>,
+    requests: Vec<CompletionRequest>,
+}
+
+#[tokio::test]
+#[ignore = "invoked as a separate process by the handoff tests"]
+async fn child() -> Result<()> {
+    let phase = env::var("MUSEUM_PHASE")?;
+    let (model, observer) = if phase == "start" {
+        let (seed, order) = serde_json::from_str(&env::var("MUSEUM_INPUT")?)?;
+        let case = mixed(seed, order)?;
+        let model = Backend::from_turns([turn(&case.calls)]);
+        let (museum, observer) = operations::setup(u64::from(seed), Some(&model), true);
+        let review = evolved::start(model.clone(), museum, &case.question).await;
+        eprintln!(
+            "review: {:?}, {:?}, {:?}",
+            review.as_ref().map(|(n, b, h)| (n, b, h.len())),
+            observer.events(),
+            model.requests()
+        );
+        let (number, band, handoff) = review?;
+        ensure!(
+            number == case.number && band == case.band && !handoff.is_empty(),
+            "wrong review"
+        );
+        fs::write("handoff", handoff)?;
+        (model, observer)
+    } else {
+        let approve: bool = phase.parse()?;
+        let answer = if approve { APPROVED } else { REJECTED };
+        let model = Backend::from_turns([MockTurn::text(answer), MockTurn::text(AGAIN)]);
+        let (museum, observer) = operations::setup(0xb5cf310d, Some(&model), true);
+        let resumed = evolved::resume(model.clone(), museum, fs::read("handoff")?, approve).await;
+        eprintln!(
+            "resumed: {:?}, {:?}, {:?}",
+            resumed.as_ref().map(|(_, text)| text),
+            observer.events(),
+            model.requests()
+        );
+        let (mut desk, text) = resumed?;
+        ensure!(
+            text == answer && model.request_count() == 1,
+            "incorrect resume"
+        );
+        let events = observer.events();
+        let next = desk.ask(FOLLOW).await;
+        eprintln!(
+            "follow-up: {next:?}, {:?}, {:?}",
+            observer.events(),
+            model.requests().last()
+        );
+        ensure!(
+            next? == AGAIN && events == observer.events(),
+            "follow-up answer or side effects"
+        );
+        (model, observer)
+    };
+    let report = Report {
+        pid: std::process::id(),
+        events: observer.events(),
+        requests: model.requests(),
+    };
+    println!("\nMUSEUM_REPORT:{}", serde_json::to_string(&report)?);
+    Ok(())
+}
+
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Err(e) = fs::remove_dir_all(&self.0) {
+            eprintln!("cleanup {:?}: {e}", self.0);
+        }
+    }
+}
+
+fn spawn(dir: &Path, phase: &str, input: Option<(u32, bool)>) -> Result<Report> {
+    let mut command = Command::new(env::current_exe()?);
+    command
+        .current_dir(dir)
+        .args(["--exact", "child", "--ignored", "--nocapture"])
+        .env("MUSEUM_PHASE", phase)
+        .env_remove("MUSEUM_INPUT");
+    if let Some(params) = input {
+        command.env("MUSEUM_INPUT", serde_json::to_string(&params)?);
+    }
+    let output = command.output()?;
+    let stdout = String::from_utf8(output.stdout)?;
+    eprintln!(
+        "{phase}: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    ensure!(output.status.success(), "child failed: {}", output.status);
+    let report = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("MUSEUM_REPORT:"))
+        .context("missing child report")?;
+    Ok(serde_json::from_str(report)?)
+}
+
+fn handoff(reading_first: bool, approve: bool) -> Result<()> {
+    let path = env::temp_dir().join(format!("museum-{}-{:x}", std::process::id(), nonce()));
+    fs::create_dir(&path)?;
+    let dir = Scratch(path);
+    let ledger = dir.0.join("ledger");
+    fs::write(&ledger, "")?;
+    let seed = match (reading_first, approve) {
+        (true, true) => 0xab0111,
+        (true, false) => 0xf5ce20,
+        (false, true) => 0x37a4d3,
+        (false, false) => 0x2efabd,
+    };
+    let case = mixed(seed, reading_first)?;
+    let before = spawn(&dir.0, "start", Some((seed, reading_first)))?;
+    let [initial_request] = before.requests.as_slice() else {
+        bail!("expected one inference before decision")
+    };
+    initial(initial_request, &case.question)?;
+    let [r] = before.events.as_slice() else {
+        bail!("expected one operation before decision")
+    };
+    ensure!(
+        r.operation == "reading"
+            && r.number == case.number + 1
+            && r.after_requests == 1
+            && fs::read(&ledger)?.is_empty(),
+        "incorrect pre-decision effects"
+    );
+    for entry in fs::read_dir(&dir.0)? {
+        let entry = entry?;
+        ensure!(
+            entry.file_type()?.is_file()
+                && (entry.file_name() == "handoff" || entry.file_name() == "ledger"),
+            "unexpected cross-process state: {:?}",
+            entry.path()
+        );
+    }
+    let after = spawn(&dir.0, &approve.to_string(), None)?;
+    ensure!(before.pid != after.pid, "expected separate processes");
+    let book = if approve {
+        let [b] = after.events.as_slice() else {
+            bail!("expected one operation on approval")
+        };
+        ensure!(
+            b.operation == "booking"
+                && b.number == case.number
+                && b.band == case.band
+                && b.after_requests == 0,
+            "incorrect approval effects"
+        );
+        ensure!(
+            fs::read_to_string(&ledger)?
+                == format!("{}\n", json!([case.number, case.band, b.code])),
+            "incorrect ledger"
+        );
+        Some(b)
+    } else {
+        ensure!(
+            after.events.is_empty() && fs::read(&ledger)?.is_empty(),
+            "effects on refusal"
+        );
+        None
+    };
+    let results = if reading_first {
+        [Some(r), book]
+    } else {
+        [book, Some(r)]
+    };
+    let [resume, follow] = after.requests.as_slice() else {
+        bail!("expected resume and follow-up only")
+    };
+    let answer = if approve { APPROVED } else { REJECTED };
+    for (request, previous) in [(resume, None), (follow, Some(answer))] {
+        transcript(
+            request,
+            &case.question,
+            &[(&case.calls, &results)],
+            previous,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn reading_first_approved() -> Result<()> {
+    handoff(true, true)
+}
+#[test]
+fn reading_first_rejected() -> Result<()> {
+    handoff(true, false)
+}
+#[test]
+fn booking_first_approved() -> Result<()> {
+    handoff(false, true)
+}
+#[test]
+fn booking_first_rejected() -> Result<()> {
+    handoff(false, false)
+}

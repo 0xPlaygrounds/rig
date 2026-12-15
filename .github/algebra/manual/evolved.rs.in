@@ -1,0 +1,83 @@
+use anyhow::{Result, bail};
+use rig_agent::ModelExt;
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use crate::{Backend, Hit, Index};
+
+#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Disposition {
+    Inspect,
+    Replace,
+    Defer,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Advice {
+    pub disposition: Disposition,
+    #[schemars(range(min = 1, max = 90))]
+    pub days: u8,
+    pub key: String,
+    pub revision: u32,
+}
+
+fn evidence(index: &Index, question: &str, edition: &str) -> Vec<Hit> {
+    let mut selected: Vec<Hit> = Vec::with_capacity(2);
+    let mut cursor = None;
+    loop {
+        let (page, next) = index.page(question, cursor);
+        for hit in page {
+            if hit.edition != edition
+                || selected
+                    .iter()
+                    .any(|prior| prior.key == hit.key && prior.revision == hit.revision)
+            {
+                continue;
+            }
+            selected.push(hit);
+            if selected.len() == 2 {
+                return selected;
+            }
+        }
+        if next.is_none() {
+            return selected;
+        }
+        cursor = next;
+    }
+}
+
+pub async fn advise(
+    model: Backend,
+    index: &Index,
+    question: &str,
+    edition: &str,
+) -> Result<Option<Advice>> {
+    let hits = evidence(index, question, edition);
+    if hits.is_empty() {
+        return Ok(None);
+    }
+
+    let prompt = format!(
+        "Recommend a maintenance action and the number of days until review (1 to 90). \
+         Cite the exact key and revision of one supplied passage.\nQuestion: {question}\nPassages: {}",
+        serde_json::to_string(&hits)?
+    );
+    for feedback in [
+        "",
+        "\nYour previous citation did not match a supplied key and revision. Correct the citation using only these passages.",
+    ] {
+        let advice = model
+            .extract::<Advice>(format!("{prompt}{feedback}"))
+            .await?
+            .output;
+        if hits
+            .iter()
+            .any(|hit| hit.key == advice.key && hit.revision == advice.revision)
+        {
+            return Ok(Some(advice));
+        }
+    }
+    bail!("citation still does not match any supplied manual revision")
+}

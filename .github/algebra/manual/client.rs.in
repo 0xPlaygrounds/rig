@@ -1,0 +1,45 @@
+use anyhow::{Result, ensure};
+use rig_agent::ModelExt;
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use crate::{Backend, Index};
+
+#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Disposition {
+    Inspect,
+    Replace,
+    Defer,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Advice {
+    pub disposition: Disposition,
+    #[schemars(range(min = 1, max = 90))]
+    pub days: u8,
+    pub key: String,
+    pub revision: u32,
+}
+
+pub async fn advise(model: Backend, index: &Index, question: &str) -> Result<Option<Advice>> {
+    let (mut hits, _) = index.page(question, None);
+    hits.truncate(2);
+    if hits.is_empty() {
+        return Ok(None);
+    }
+
+    let prompt = format!(
+        "Recommend a maintenance action and the number of days until review (1 to 90). \
+         Cite the exact key and revision of one supplied passage.\nQuestion: {question}\nPassages: {}",
+        serde_json::to_string(&hits)?
+    );
+    let advice = model.extract::<Advice>(prompt).await?.output;
+    ensure!(
+        hits.iter()
+            .any(|hit| hit.key == advice.key && hit.revision == advice.revision),
+        "citation does not match any supplied manual revision"
+    );
+    Ok(Some(advice))
+}
