@@ -54,7 +54,6 @@
 //! }
 //! ```
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use bevy_app::prelude::*;
@@ -103,7 +102,7 @@ impl Flag {
             Some(value) => format!("--{} {value}", self.name),
             None => format!("--{}", self.name),
         };
-        format!("  {option:<23}{}", self.help)
+        format!("  {option:<23}{}\n", self.help)
     }
 }
 
@@ -282,42 +281,42 @@ impl Declared {
 
 /// Every declaration of a `T` not turned off, in the order made, with its
 /// entity.
-pub(crate) fn declared<T: Component + Clone>(world: &mut World) -> Vec<(Declared, Entity, T)> {
-    let mut declared: Vec<_> = world
-        .query::<(&Declared, Entity, &T)>()
-        .iter(world)
-        .map(|(&order, entity, it)| (order, entity, it.clone()))
-        .collect();
+pub(crate) fn declared<T: Component>(world: &World) -> Vec<(&Declared, Entity, &T)> {
+    let Some(mut query) = world.try_query::<(&Declared, Entity, &T)>() else {
+        return Vec::new();
+    };
+    let mut declared: Vec<_> = query.iter(world).collect();
     // Spawned ahead, the entity orders declarations of the same place.
-    declared.sort_unstable_by_key(|&(order, entity, _)| (order, entity));
+    declared.sort_unstable_by_key(|&(order, entity, _)| (*order, entity));
     declared
 }
 
-/// The declared options, the fronts' included, in order.
-pub(crate) fn flags(
-    world: &mut World,
-    fronts: Vec<(Declared, Entity, Front)>,
-) -> impl Iterator<Item = Flag> + use<> {
+/// Standalone options first, then front options, each in declaration order.
+pub(crate) fn flags<'w>(
+    world: &'w World,
+    fronts: Vec<(&Declared, Entity, &'w Front)>,
+) -> impl Iterator<Item = &'w Flag> {
     declared::<Flag>(world)
         .into_iter()
         .map(|(_, _, flag)| flag)
-        .chain(fronts.into_iter().filter_map(|(_, _, front)| front.flag))
+        .chain(
+            fronts
+                .into_iter()
+                .filter_map(|(_, _, front)| front.flag.as_ref()),
+        )
 }
 
 /// Checks plugin flags against the declarations still enabled at startup.
-fn flag_refusal(world: &mut World) -> Option<String> {
-    if world.get_resource::<Invoked>()?.args.flags.is_empty() {
+fn flag_refusal(world: &World) -> Option<String> {
+    let invoked = world.get_resource::<Invoked>()?;
+    if invoked.args.flags.is_empty() {
         return None;
     }
     let fronts = declared::<Front>(world);
     let flags: Vec<_> = flags(world, fronts).collect();
-    let invoked = world.resource::<Invoked>();
     for (name, value) in &invoked.args.flags {
         let Some(flag) = flags.iter().find(|flag| flag.name == name) else {
-            let known: String = flags.iter().fold(String::new(), |mut text, flag| {
-                let _ = writeln!(text, "{}", flag.usage());
-                text
-            });
+            let known: String = flags.iter().map(|flag| flag.usage()).collect();
             return Some(if known.is_empty() {
                 format!("unknown option `--{name}`: no plugin of this build takes options")
             } else {
@@ -349,7 +348,7 @@ pub(crate) fn choose(world: &mut World) -> Option<&Front> {
     world.resource::<Cli>().chosen()
 }
 
-fn front_of(world: &mut World) -> Result<Option<Front>, String> {
+fn front_of(world: &World) -> Result<Option<Front>, String> {
     let fronts = declared::<Front>(world);
     let invoked = world.get_resource::<Invoked>();
     let command = invoked.and_then(Invoked::command).map(|(name, _)| name);
@@ -370,8 +369,8 @@ fn front_of(world: &mut World) -> Result<Option<Front>, String> {
             (_, Some(flag)) if invoked.is_some_and(|args| args.flag(flag.name)) => {
                 names.push(format!("--{}", flag.name))
             }
-            (None, None) if suitable && fallback.is_none() => {
-                fallback = Some(front);
+            (None, None) if suitable => {
+                fallback.get_or_insert(front);
                 continue;
             }
             _ => continue,
@@ -383,9 +382,9 @@ fn front_of(world: &mut World) -> Result<Option<Front>, String> {
             Some(command) => Err(format!(
                 "unknown command `{command}`: no plugin of this build adds it"
             )),
-            None => Ok(fallback),
+            None => Ok(fallback.cloned()),
         },
-        1 => Ok(chosen),
+        1 => Ok(chosen.cloned()),
         _ => Err(format!(
             "{} each choose the front; give one",
             names.join(" and ")
