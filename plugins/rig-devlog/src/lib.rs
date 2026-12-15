@@ -132,7 +132,7 @@ pub(crate) struct DevlogRuntime {
     pub(crate) loaded: bool,
     pub(crate) prompt_attached: bool,
     pub(crate) saved_on_exit: bool,
-    saved_wait: Option<Entity>,
+    checkpoint: Option<WaitCheckpoint>,
     pub(crate) settings: DevlogSettings,
     pub(crate) store: Option<GitStore>,
     pub(crate) repo_root: Option<PathBuf>,
@@ -143,6 +143,11 @@ pub(crate) struct DevlogRuntime {
     pub(crate) files_modified: Vec<String>,
     pub(crate) commands: Vec<CommandRecord>,
     pub(crate) last_assistant_reply: Option<String>,
+}
+
+struct WaitCheckpoint {
+    wait: Entity,
+    saved: bool,
 }
 
 /// Marker component identifying the spawned `<devlog>` [`PromptSection`] entity.
@@ -685,19 +690,24 @@ fn save_handoff(
         .as_ref()
         .is_some_and(|outcome| outcome.status == OutcomeKind::NeedsInput)
     {
-        runtime.saved_wait = None;
+        runtime.checkpoint = None;
     }
-    let already_saved =
-        runtime.saved_wait.is_some() && (wait.is_none() || wait == runtime.saved_wait);
-    if already_saved || (last_exit.is_none() && wait.is_none()) {
+    let previous = runtime
+        .checkpoint
+        .as_ref()
+        .filter(|checkpoint| wait.is_none_or(|wait| wait == checkpoint.wait));
+    let exiting = last_exit.is_some();
+    if previous.is_some_and(|checkpoint| checkpoint.saved)
+        || (!exiting && (wait.is_none() || previous.is_some()))
+    {
         return;
     }
 
-    let Some(store) = runtime.store.clone() else {
+    let Some(mut store) = runtime.store.clone() else {
         return;
     };
-    runtime.saved_on_exit = last_exit.is_some();
-    runtime.saved_wait = wait;
+    runtime.saved_on_exit = exiting;
+    runtime.checkpoint = wait.map(|wait| WaitCheckpoint { wait, saved: false });
 
     let launcher = processes
         .as_deref()
@@ -709,6 +719,13 @@ fn save_handoff(
         .or_else(|| last_exit.as_ref().map(ExitReason::of))
         .unwrap_or(ExitReason::Quit);
     let secrets = secrets.as_deref();
+    let save_failure = |message: String| {
+        if exiting {
+            handoff_failure(&message, secrets);
+        } else {
+            warn!("devlog: {}", scrub_text(&message, secrets));
+        }
+    };
 
     let (outcome, summary, options) =
         resolve_run_outcome(reported.as_deref(), &exit_reason, &runtime);
@@ -743,10 +760,10 @@ fn save_handoff(
             }
             Ok(None) => None,
             Err(err) => {
-                handoff_failure(
-                    &format!("unable to capture WIP for {}: {err}", store.ref_name),
-                    secrets,
-                );
+                save_failure(format!(
+                    "unable to capture WIP for {}: {err}",
+                    store.ref_name
+                ));
                 return;
             }
         }
@@ -780,10 +797,13 @@ fn save_handoff(
     runtime.state.runs.push(entry);
     runtime.state.scrub_secrets(secrets);
 
-    match store.save_to_ref(&launcher, &runtime.state, wip.as_deref()) {
+    let saved = store.checkpoint(&launcher, &runtime.state, wip.as_deref());
+    let ref_name = store.ref_name.clone();
+    runtime.store = Some(store);
+    match saved {
         Ok(saved) => {
-            if let Some(store) = runtime.store.as_mut() {
-                store.observe_save(&saved, wip);
+            if let Some(checkpoint) = runtime.checkpoint.as_mut() {
+                checkpoint.saved = true;
             }
             runtime.current_run_summary = None;
             runtime.last_assistant_reply = None;
@@ -796,10 +816,12 @@ fn save_handoff(
             }
         }
         Err(err) => {
-            handoff_failure(
-                &format!("could not publish {}: {err}", store.ref_name),
-                secrets,
-            );
+            if let Some(entry) = runtime.state.runs.pop() {
+                runtime.files_read = entry.files_read;
+                runtime.files_modified = entry.files_modified;
+                runtime.commands = entry.commands;
+            }
+            save_failure(format!("could not publish {ref_name}: {err}"));
         }
     }
 }

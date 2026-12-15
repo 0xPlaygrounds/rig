@@ -23,7 +23,7 @@ use std::time::Duration;
 use async_channel::{Receiver, Sender};
 use bevy_log::warn;
 use rig_basics::models::ModelLabel;
-use rig_basics::print::InitialPrompt;
+use rig_basics::print::{HeadlessTurnEnded, InitialPrompt};
 use rig_basics::redact::{RecordRedactSystems, RedactPlugin};
 use rig_core::effect::{Answered, EffectKind, EffectRecord};
 use rig_core::tool::{ToolExecutionError, ToolOutput};
@@ -571,6 +571,7 @@ impl Plugin for LinearPlugin {
             )
             .add_observer(publish_link)
             .add_observer(turn_started)
+            .add_observer(checkpoint_input_wait)
             .configure_sets(Last, SessionCloseSystems.after(RecordRedactSystems))
             .add_systems(Startup, start)
             .add_systems(
@@ -1179,6 +1180,7 @@ fn take_told(
                 let ack = match main_agent(&agents) {
                     Some(agent) => {
                         if linear.clear_input_wait(&mut commands) {
+                            linear.reported = false;
                             commands.remove_resource::<ReportedOutcome>();
                         }
                         let title = format!("{} on Linear", by.as_deref().unwrap_or("a person"));
@@ -1203,6 +1205,19 @@ fn expire_input_wait(
 ) {
     if linear.input_wait.is_some_and(|wait| due.contains(wait)) {
         linear.clear_input_wait(&mut commands);
+    }
+}
+
+fn checkpoint_input_wait(
+    ended: On<HeadlessTurnEnded>,
+    agents: MainAgentQuery,
+    linear: Res<Linear>,
+    mut commands: Commands,
+) {
+    if main_agent(&agents) == Some(ended.agent)
+        && let Some(wait) = linear.input_wait
+    {
+        commands.entity(wait).try_insert(SessionInputWait);
     }
 }
 
@@ -1395,11 +1410,7 @@ fn report_outcome(
         {
             linear.input_wait = Some(
                 commands
-                    .spawn((
-                        SessionInputWait,
-                        KeepRunning,
-                        WakeAt::after(linear.wait_for_input),
-                    ))
+                    .spawn((KeepRunning, WakeAt::after(linear.wait_for_input)))
                     .id(),
             );
         }

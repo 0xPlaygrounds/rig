@@ -848,11 +848,14 @@ fn waiting_for_input_keeps_the_run_open_until_a_reply_or_the_deadline() {
     assert!(first.is_some(), "the run should wait for the reply");
     let Some(first) = first else { return };
     assert!(app.world().get::<KeepRunning>(first).is_some());
+    assert!(app.world().get::<SessionInputWait>(first).is_none());
+    assert!(app.world().resource::<Linear>().reported);
     ana_says(&addr, "warm-reply", Some("Use SQLite."));
     update_until(&mut app, |app| {
         app.world().get::<KeepRunning>(first).is_none()
     });
     assert!(!app.world().contains_resource::<ReportedOutcome>());
+    assert!(!app.world().resource::<Linear>().reported);
 
     call_outcome(&mut app, main, ask());
     let second = app.world().resource::<Linear>().input_wait;
@@ -861,6 +864,12 @@ fn waiting_for_input_keeps_the_run_open_until_a_reply_or_the_deadline() {
         "the next question should have its own wait"
     );
     let Some(second) = second else { return };
+    app.world_mut().trigger(HeadlessTurnEnded {
+        agent: main,
+        answer: None,
+    });
+    app.update();
+    assert!(app.world().get::<SessionInputWait>(second).is_some());
     app.world_mut().entity_mut(second).insert(Due);
     app.update();
     assert!(app.world().get::<KeepRunning>(second).is_none());

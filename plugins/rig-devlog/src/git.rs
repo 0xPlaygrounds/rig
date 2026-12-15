@@ -507,6 +507,15 @@ impl GitStore {
         state: &DevlogState,
         wip: Option<&str>,
     ) -> Result<SavedDevlog, GitError> {
+        self.clone().checkpoint(launcher, state, wip)
+    }
+
+    pub(crate) fn checkpoint(
+        &mut self,
+        launcher: &Launcher,
+        state: &DevlogState,
+        wip: Option<&str>,
+    ) -> Result<SavedDevlog, GitError> {
         let state_json = serde_json::to_vec_pretty(state).map_err(|source| GitError::Json {
             context: "encode state.json".to_owned(),
             source,
@@ -540,9 +549,12 @@ impl GitStore {
         if let Err(err) = self.update_local(launcher, &self.observed, &next) {
             return Err(self.retain_failed(launcher, &next, remote.as_deref(), err)?);
         }
+        self.observed = next;
         let pushed = if self.remote.is_some() {
             let delivery = match (remote.as_deref(), self.remote_at_load.as_ref()) {
-                (Some(name), Some(expected)) => self.push_pair(launcher, name, expected, &next),
+                (Some(name), Some(expected)) => {
+                    self.push_pair(launcher, name, expected, &self.observed)
+                }
                 _ => Err(GitError::CommandFailed {
                     args: "push".into(),
                     stderr: "the configured remote or its startup ref versions are unavailable"
@@ -550,8 +562,14 @@ impl GitStore {
                 }),
             };
             if let Err(err) = delivery {
-                return Err(self.retain_failed(launcher, &next, remote.as_deref(), err)?);
+                return Err(self.retain_failed(
+                    launcher,
+                    &self.observed,
+                    remote.as_deref(),
+                    err,
+                )?);
             }
+            self.remote_at_load = Some(self.observed.clone());
             true
         } else {
             false
@@ -562,16 +580,6 @@ impl GitStore {
             url,
             pushed,
         })
-    }
-
-    pub(crate) fn observe_save(&mut self, saved: &SavedDevlog, wip: Option<String>) {
-        self.observed = RefPair {
-            devlog: Some(saved.commit.clone()),
-            wip,
-        };
-        if saved.pushed {
-            self.remote_at_load = Some(self.observed.clone());
-        }
     }
 
     fn local_refs(&self, launcher: &Launcher) -> Result<RefPair, GitError> {

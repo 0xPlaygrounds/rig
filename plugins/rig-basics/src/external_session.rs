@@ -115,7 +115,7 @@ pub struct ReportedOutcome {
     pub options: Vec<String>,
 }
 
-/// Marks an external session that is waiting for input.
+/// Marks an external session whose current work has settled and which is waiting for input.
 #[derive(Component, Debug)]
 pub struct SessionInputWait;
 

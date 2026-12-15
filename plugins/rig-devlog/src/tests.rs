@@ -2096,6 +2096,83 @@ fn warm_pauses_checkpoint_wip_and_exit_does_not_repeat_the_last_pause() {
 }
 
 #[test]
+fn a_failed_warm_push_can_recover_on_exit_or_the_next_pause() {
+    for resume_first in [false, true] {
+        let root = TempRepoDir::new("warm-push-retry");
+        let (bare, work, _) = setup_origin_and_clone(root.path(), "work");
+        let log_ref = ref_for_issue(None, "ENG-41");
+        let wip_ref = wip_ref_for(&log_ref);
+        let (mut app, _) = build_app(
+            DevlogSettings {
+                enabled: Some(true),
+                repo: Some(work.clone()),
+                ref_name: Some(log_ref.clone()),
+                ..Default::default()
+            },
+            None,
+        );
+        git(
+            &work,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                root.path()
+                    .join("missing-remote")
+                    .to_string_lossy()
+                    .as_ref(),
+            ],
+        );
+        write_file(&work.join("work.rs"), "first edit\n");
+        let ask = |summary: &str| ReportedOutcome {
+            status: OutcomeKind::NeedsInput,
+            summary: summary.to_owned(),
+            options: Vec::new(),
+        };
+        app.insert_resource(ask("First question"));
+        let wait = app.world_mut().spawn(SessionInputWait).id();
+        app.update();
+        let local = git(&work, &["rev-parse", &log_ref]);
+        assert!(!local.trim().is_empty());
+        assert!(
+            !run_git_raw(&bare, &["show-ref", "--verify", &log_ref])
+                .is_ok_and(|output| output.status.success())
+        );
+
+        git(
+            &work,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                bare.to_string_lossy().as_ref(),
+            ],
+        );
+        app.world_mut().despawn(wait);
+        let expected = if resume_first {
+            app.world_mut().remove_resource::<ReportedOutcome>();
+            app.update();
+            write_file(&work.join("work.rs"), "second edit\n");
+            app.insert_resource(ask("Second question"));
+            app.world_mut().spawn(SessionInputWait);
+            "second edit\n"
+        } else {
+            app.world_mut().write_message(AppExit::Success);
+            "first edit\n"
+        };
+        app.update();
+        assert_eq!(
+            git(&bare, &["show", &format!("{wip_ref}:work.rs")]),
+            expected
+        );
+        let state = &app.world().resource::<DevlogRuntime>().state;
+        assert_eq!(state.runs.len(), 1);
+    }
+}
+
+#[test]
 fn dynamic_default_branch_and_custom_remote_restore() {
     let root = TempRepoDir::new("custom-remote-trunk");
     let (_, clone1, trunk_sha) = setup_remote_and_clone(root.path(), "upstream", "trunk", "run1");
