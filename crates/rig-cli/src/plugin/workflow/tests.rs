@@ -3,7 +3,7 @@ use super::*;
 const MANIFEST: &str = "[package]\nname = \"rig-workflow-example\"\nedition = \"2024\"\n";
 
 fn scratch() -> io::Result<Scratch> {
-    Scratch::new(&Home::at(std::env::temp_dir()))
+    Scratch::new(&std::env::temp_dir())
 }
 
 #[test]
@@ -141,4 +141,20 @@ fn a_trial_without_the_startup_gate_is_refused() {
         .on
         .push("rig_basics::workflow_writer::WorkflowWriterPlugin".into());
     assert!(require_writer(&plugins).is_ok());
+}
+
+#[test]
+fn ending_the_run_removes_an_interrupted_probe_even_when_the_log_is_kept() {
+    let result = (|| -> Result<_, Box<dyn Error>> {
+        let root = scratch()?;
+        let home = Home::at(&root.0);
+        let run = crate::locks::hold_run(&home)?;
+        let log = run.dir().log();
+        fs::write(&log, "kept")?;
+        let probe = Scratch::for_probe(&home, Some(run.dir()))?;
+        fs::write(probe.0.join("fixtures.json"), "[]")?;
+        drop(run);
+        Ok((log.is_file(), probe.0.exists()))
+    })();
+    assert!(matches!(result, Ok((true, false))), "{result:?}");
 }

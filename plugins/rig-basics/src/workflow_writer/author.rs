@@ -27,8 +27,8 @@ const INSTRUCTIONS: &str = "Draft and test a reusable native Rust workflow for t
     specify the content of that text, not the envelope. Blockers need a reason. Do not assume \
     files are bare tokens when a reader needs to extract a fact. Test assumptions against actual \
     input formats where permitted. At most six read-only joins, two concurrent. Preserve partial failures. \
-    End with Ok(json!({\"decision\": ...})). Each example gives input, answers in completion order \
-    [{\"role\":\"unique role\",\"text\":\"example\"}] and expect equal to the entire returned JSON, not just its decision field. \
+    Return Ok(value) for any JSON value. No particular field is required. Each example gives input, \
+    answers in completion order [{\"role\":\"unique role\",\"text\":\"example\"}] and expect equal to the entire returned JSON. \
     Set incomplete:true for blocked or failed joins, even if handled. For a policy Err, use \
     incomplete:true, expect:null and expect_error equal to its exact error string. \
     Include a negative case. Check the actual prompts and decisions before proposing activation.";

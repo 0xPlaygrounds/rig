@@ -24,7 +24,7 @@ pub(super) fn probe(launch: &Launch, name: &str, revision: &str) -> Result<(), B
     let manifest = manifest(&input.manifest, name)?;
     let source = RigSource::detect(launch.source.as_deref())?;
     source.check(crate::COMMIT)?;
-    let scratch = Scratch::new(&home)?;
+    let scratch = Scratch::for_probe(&home, RunDir::from_env().as_ref())?;
     let global = cargo_home();
     no_project_config(&scratch.0, global.as_deref())?;
     let project = scratch.0.join("probe");
@@ -68,7 +68,7 @@ pub(super) fn stage(
         return Err("Missing private workflow attempt directory".into());
     }
     let (input, [settings]) = Sources::decode(io::stdin().lock())?;
-    let scratch = Scratch::new(&home)?;
+    let scratch = Scratch::new(&attempt)?;
     let source = scratch.0.join("workflow");
     input.write(&source)?;
     fs::write(source.join("Cargo.toml"), manifest(&input.manifest, name)?)?;
@@ -242,11 +242,16 @@ fn probe_command(launch: &Launch, dir: &Path, target: &Path) -> Command {
 struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new(home: &Home) -> io::Result<Self> {
-        fs::create_dir_all(home.root())?;
-        let path = home
-            .root()
-            .join(format!(".workflow-{}", SessionId::generate()));
+    // A stopped build may not run destructors. Keep the copy inside the
+    // launcher's cleanup boundary, even for a run that retains its log.
+    fn for_probe(home: &Home, run: Option<&RunDir>) -> io::Result<Self> {
+        let builds = run.map(crate::locks::builds);
+        Self::new(builds.as_deref().unwrap_or_else(|| home.root()))
+    }
+
+    fn new(parent: &Path) -> io::Result<Self> {
+        fs::create_dir_all(parent)?;
+        let path = parent.join(format!(".workflow-{}", SessionId::generate()));
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {

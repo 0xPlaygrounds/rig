@@ -133,16 +133,18 @@ impl Work {
             &package.name,
             package.revision.as_str(),
         ]);
-        command.current_dir(home.root()).env(env::HOME, home.root());
+        let run = RunDir::from_env().ok_or_else(|| io::Error::other("No launcher run"))?;
+        command
+            .current_dir(home.root())
+            .env(env::HOME, home.root())
+            .env(env::RUN, run.path());
         let (bytes, staged) = if let Some(examples) = input {
             let examples = std::str::from_utf8(&examples).map_err(io::Error::other)?;
             (sources.encode(&[examples]), None)
         } else {
-            let run = RunDir::from_env().ok_or_else(|| io::Error::other("No launcher run"))?;
             let staged = Arc::new(Staged::new(&run)?);
             command
                 .arg(staged.id.as_str())
-                .env(env::RUN, run.path())
                 .env(env::SESSION, session.as_str());
             (sources.encode(&[&settings_text]), Some(staged))
         };

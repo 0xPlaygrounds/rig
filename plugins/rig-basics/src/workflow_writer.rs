@@ -101,14 +101,16 @@ struct Run {
     input: Value,
 }
 
-type PolicyResult = WasmBoxedFuture<'static, Result<Value, ToolExecutionError>>;
-
 #[derive(Component, Clone)]
 struct Installed {
     name: &'static str,
     revision: &'static str,
     description: &'static str,
-    invoke: Arc<dyn Fn(Workflow, Value) -> PolicyResult + Send + Sync>,
+    invoke: Arc<
+        dyn Fn(Workflow, Value) -> WasmBoxedFuture<'static, Result<Value, ToolExecutionError>>
+            + Send
+            + Sync,
+    >,
 }
 
 // A restored trial and the live dispatcher must agree on exactly one policy.
