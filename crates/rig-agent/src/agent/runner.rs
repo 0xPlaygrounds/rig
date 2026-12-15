@@ -40,6 +40,15 @@ pub struct Running<O = ()> {
     /// run to continue ([`Agent::resume`]).
     pub(crate) origin: RunOrigin,
     pub(crate) chat_history: Option<Vec<Arc<Message>>>,
+    tools: RunTools,
+    pub(crate) output: O,
+}
+
+/// What remains with the driver after the input moves into the run.
+pub(crate) type Driver = AgentBuilder<RunTools>;
+
+#[derive(Clone)]
+pub(crate) struct RunTools {
     pub(crate) tool_server_handle: ToolServerHandle,
     /// Typed context cloned freshly for every tool dispatch.
     pub(crate) tool_context: ToolContext,
@@ -47,7 +56,6 @@ pub struct Running<O = ()> {
     /// Whether a tool call waits for the earlier calls of its reply it
     /// conflicts with ([`ordered_by_footprint`](AgentBuilder::ordered_by_footprint)).
     pub(crate) ordered: bool,
-    pub(crate) output: O,
 }
 
 /// Where a run starts. A prompt builds a fresh [`AgentRun`]; a persisted run
@@ -77,10 +85,12 @@ impl AgentBuilder<Running> {
             stage: Running {
                 origin,
                 chat_history: None,
-                tool_server_handle: agent.tool_server_handle.clone(),
-                tool_context: ToolContext::new(),
-                concurrency: 1,
-                ordered: false,
+                tools: RunTools {
+                    tool_server_handle: agent.tool_server_handle.clone(),
+                    tool_context: ToolContext::new(),
+                    concurrency: 1,
+                    ordered: false,
+                },
                 output: (),
             },
         }
@@ -135,7 +145,7 @@ impl<O> AgentBuilder<Running<O>> {
 
     /// Set the typed context cloned for every tool dispatch in this run.
     pub fn tool_context(mut self, context: ToolContext) -> Self {
-        self.stage.tool_context = context;
+        self.stage.tools.tool_context = context;
         self
     }
 
@@ -225,7 +235,7 @@ impl<O> AgentBuilder<Running<O>> {
     /// and results appear in call order only after the whole batch succeeds;
     /// execution confirmations exclude calls whose bodies did not run.
     pub fn tool_concurrency(mut self, concurrency: usize) -> Self {
-        self.stage.concurrency = concurrency.max(1);
+        self.stage.tools.concurrency = concurrency.max(1);
         self
     }
 
@@ -244,7 +254,7 @@ impl<O> AgentBuilder<Running<O>> {
     /// [`Touches::must_wait`]: rig_core::tool::Touches::must_wait
     /// [`Touches::default`]: rig_core::tool::Touches::default
     pub fn ordered_by_footprint(mut self, ordered: bool) -> Self {
-        self.stage.ordered = ordered;
+        self.stage.tools.ordered = ordered;
         self
     }
 
@@ -270,10 +280,7 @@ impl<O> AgentBuilder<Running<O>> {
         let stage = Running {
             origin: self.stage.origin,
             chat_history: self.stage.chat_history,
-            tool_server_handle: self.stage.tool_server_handle,
-            tool_context: self.stage.tool_context,
-            concurrency: self.stage.concurrency,
-            ordered: self.stage.ordered,
+            tools: self.stage.tools,
             output,
         };
         (
@@ -284,24 +291,33 @@ impl<O> AgentBuilder<Running<O>> {
             self.stage.output,
         )
     }
+}
 
+impl<S> AgentBuilder<S> {
     pub(crate) fn agent_name_or_default(&self) -> &str {
         self.config.name.as_deref().unwrap_or(UNKNOWN_AGENT_NAME)
-    }
-
-    /// The [`AgentRun`] this runner drives: the persisted run it continues,
-    /// or a fresh one from its prompt and configuration. The one construction
-    /// site, so the blocking and streaming drivers configure runs identically.
-    pub(crate) fn build_run(&self) -> AgentRun {
-        let prompt = match &self.stage.origin {
-            RunOrigin::Resume(run) => return run.clone(),
-            RunOrigin::Prompt(prompt) => prompt.clone(),
-        };
-        AgentRun::from_spec(&self.config.spec, prompt, self.stage.chat_history.clone())
     }
 }
 
 impl AgentBuilder<Running> {
+    /// Move the durable state into the run, keeping only configuration and
+    /// live tool bindings on the driver.
+    pub(crate) fn into_driver(self) -> (Driver, AgentRun) {
+        let run = match self.stage.origin {
+            RunOrigin::Resume(run) => run,
+            RunOrigin::Prompt(prompt) => {
+                AgentRun::from_spec(&self.config.spec, prompt, self.stage.chat_history)
+            }
+        };
+        (
+            AgentBuilder {
+                config: self.config,
+                stage: self.stage.tools,
+            },
+            run,
+        )
+    }
+
     /// Open the per-run agent span, recording the prompt when content
     /// telemetry is enabled. Shared by the blocking and streaming surfaces.
     pub(crate) fn open_agent_span(&self, ambient: tracing::Span) -> (tracing::Span, bool) {

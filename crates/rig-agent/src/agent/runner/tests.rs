@@ -74,6 +74,19 @@ impl AgentHook for Results {
 }
 
 #[test]
+fn resuming_transfers_the_saved_history_allocation_to_the_driver() {
+    use crate::completion::Message;
+    use crate::run::AgentRun;
+
+    let saved = AgentRun::new("continue").with_history([Message::user("saved")]);
+    let allocation = saved.input_chat_history().as_ptr();
+    let agent = AgentBuilder::new(Model::text("unused")).build();
+    let (_, resumed) = agent.resume(saved).history(["ignored"]).into_driver();
+    assert_eq!(resumed.input_chat_history().as_ptr(), allocation);
+    assert_eq!(resumed.input_chat_history().len(), 1);
+}
+
+#[test]
 fn agent_exposes_read_only_name_and_description() {
     let named = AgentBuilder::new(Model::text("done"))
         .name("researcher")

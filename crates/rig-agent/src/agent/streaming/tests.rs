@@ -373,12 +373,12 @@ fn usage(input_tokens: u64, output_tokens: u64) -> Usage {
 
 #[tokio::test]
 async fn execution_commit_items_are_not_emitted_when_run_commit_fails() {
-    let runner = AgentBuilder::new(Model::from_turns([]))
+    let (runner, mut run) = AgentBuilder::new(Model::from_turns([]))
         .build()
-        .prompt("go");
+        .prompt("go")
+        .max_turns(2)
+        .into_driver();
     let tool_snapshot = Arc::new(runner.stage.tool_server_handle.snapshot_with_dynamic(&[]));
-
-    let mut run = AgentRun::new("go").max_turns(2);
     assert!(matches!(
         run.next_step().expect("initial model step"),
         AgentRunStep::CallModel { .. }

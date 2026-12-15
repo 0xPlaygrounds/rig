@@ -41,7 +41,7 @@ pub(crate) fn retrieval_query(prompt: &Message, history: &[Arc<Message>]) -> Opt
 /// Pins executable registrations and the selected model for this attempt.
 /// Returns retrieval, preparation, and message-validation failures.
 pub(crate) async fn build_prepared_completion_request(
-    runner: &AgentBuilder<Running>,
+    runner: &super::runner::Driver,
     ctx: &crate::agent::HookContext,
     model: &Handle<CompletionRequest>,
     prompt: Arc<Message>,

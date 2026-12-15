@@ -36,6 +36,7 @@ use super::{
         ModelTurnFinished, OutcomeAction, ReasoningDelta, RunSettled, RunStart, SettledOutcome,
         StepEventKind, TextDelta, ToolCallDelta,
     },
+    runner::{Driver, RunOrigin},
     telemetry::{build_chat_span, new_execute_tool_span},
 };
 use crate::run::{
@@ -97,7 +98,9 @@ pub(super) fn drive_agent(
     };
     let (agent_span, created_agent_span) = runner.open_agent_span(ambient);
     let hook_ctx = runner.hook_context(streams);
-    let mut run = runner.build_run();
+    let memory_log = runner.memory_log();
+    let fresh = matches!(runner.stage.origin, RunOrigin::Prompt(_));
+    let (runner, mut run) = runner.into_driver();
     let driver_span = agent_span.clone();
     let driver = async_stream::stream! {
         // Unary chat and tool spans form a linear follows_from chain. The
@@ -165,10 +168,10 @@ pub(super) fn drive_agent(
         // The conversation a memory store keeps: a fresh run goes on from it,
         // a resumed one carries its own history; both are saved to it once done.
         let mut memory = None;
-        if let Some((store, log)) = runner.memory_log() {
+        if let Some((store, log)) = memory_log {
             match store.load(&log).await {
                 Ok(conversation) => {
-                    if matches!(runner.stage.origin, super::runner::RunOrigin::Prompt(_)) {
+                    if fresh {
                         run = run.with_history(conversation.messages().iter().cloned());
                     }
                     memory = Some((store, log, conversation));
@@ -576,7 +579,7 @@ pub(super) fn drive_agent(
 /// Call `on_run_settled` with `outcome` and the messages `run` committed,
 /// when a hook observes it.
 async fn settle_run(
-    runner: &AgentBuilder<Running>,
+    runner: &Driver,
     hook_ctx: &HookContext,
     run: &AgentRun,
     outcome: SettledOutcome<'_>,
@@ -620,7 +623,7 @@ async fn settle_run(
 /// its hooks and body run, then its accepted output items once its outcome
 /// hooks ran, and waits until each report is taken.
 pub(crate) fn drive_tool_calls<'a, F>(
-    runner: &'a AgentBuilder<Running>,
+    runner: &'a Driver,
     hook_ctx: &'a HookContext,
     run: &'a mut AgentRun,
     calls: Vec<PendingToolCall>,
@@ -894,7 +897,7 @@ impl DeltaBuffers {
 }
 
 fn finish_streaming(
-    runner: &AgentBuilder<Running>,
+    runner: &Driver,
     mut response: PromptResponse,
     choice: Vec<AssistantContent>,
     response_id: Option<String>,
@@ -931,7 +934,7 @@ enum ModelTurnDecision {
 /// Record content on advance or termination, never on retry. Unary telemetry
 /// uses the parked choice and streaming telemetry the scope's choice.
 async fn settle_model_turn(
-    runner: &AgentBuilder<Running>,
+    runner: &Driver,
     hook_ctx: &HookContext,
     run: &mut AgentRun,
     scope: &mut CompletionScope,
@@ -1006,7 +1009,7 @@ async fn settle_model_turn(
 /// through here; completions and tool calls have their own
 /// entry points because their denials have run-level meaning.
 pub(crate) async fn dispatch_effect(
-    runner: &AgentBuilder<Running>,
+    runner: &Driver,
     ctx: &HookContext,
     key: &rig_core::effect::HandlerKey,
     kind: EffectKind,
@@ -1085,7 +1088,7 @@ mod tests;
 /// divergence ends the run with its report; other failures are tool results.
 /// Records `gen_ai.tool.*` on the current span.
 pub(crate) async fn run_single_tool(
-    runner: &AgentBuilder<Running>,
+    runner: &Driver,
     ctx: &HookContext,
     tool_snapshot: &ToolCatalog,
     tool_call: &ToolCall,
