@@ -145,13 +145,12 @@ so its sensitivity and size grow with the run. Hosts must apply their persistenc
 and redaction policy before storing it. Constructing a run directly does not
 execute an agent's configured hooks, tools, or retrieval.
 
-Everything an agent loop *is* sits beside it in `rig_agent::run`: the
-`RunSpec` it is configured by, `prepare_request` (the pure `(RunSpec,
-capabilities, prompt, history, tools, patch) → PreparedRequest` step whose
-`CompletionRequest` every driver sends unchanged, so all drivers send the same
-bytes), the output policy, the per-turn `RequestPatch`, the run's response and
-error types, the invalid-call decisions, the streamed-turn assembler and the
-loop-side transcript helpers. All of it is sans-IO and serializable.
+`rig_agent::run` provides request preparation, output policy, `RequestPatch`,
+invalid-call decisions and streamed-turn assembly. `ModelExt::drive` uses
+`prepare_request`, which keeps the host's forced tool choices. A configured
+agent can instead relax a forced output-tool choice for a model that rejects
+it. Dispatch hooks can also change what is sent.
+
 rig-core keeps only the message-model invariants (`conversation::pairing`, the
 `tool::feedback` constructors). A host that drives runs itself (an ECS schedule, a
 job system) depends on this crate with default features off: that graph
@@ -160,10 +159,13 @@ and `tests/fixtures/agent_run_stepper` is that host in miniature.
 
 A hand-written streaming driver passes owned items to `StreamedTurnAssembler::ingest`.
 On `ControlFlow::Continue(items)`, iterate the `(item, tool_name)` pairs before
-the next input. On `Break(invalid)`, resolve the pending call on the same assembler
-with `AgentRun::resolve_streamed_invalid_tool_call`. A repair returns the held
-items with their corrected name. Forward those through the same observer path.
-A checkpoint can now contain held argument fragments. Protect it like the transcript.
+the next input. On `Break(invalid)`, check whether the provider ended the reply
+with this call in `cut_off_calls()`. In that case use `keep_pending_cut_off()`
+and never execute the incomplete call. Otherwise resolve it on the same
+assembler with `AgentRun::resolve_streamed_invalid_tool_call`. Forward items
+from a repair or cut-off through the same observer path. `Forwarded` and
+`StreamedResolution` borrow the assembler. Persist the assembler, not those
+transient values. Its checkpoint can include held argument fragments.
 
 ## Runtime model routing
 

@@ -88,8 +88,9 @@ pub trait ModelExt: Into<DynModel<Completion>> {
     /// The preceding model label records the model id, or the provider name if absent.
     ///
     /// # Errors
-    /// Returns preparation, provider and run errors. A non-object argument
-    /// rejects the batch. Use the stepper for individual malformed calls.
+    /// Returns preparation, provider and run errors. If any pending call
+    /// is malformed after argument normalization, the batch remains available
+    /// through [`AgentRun::next_step`] for individual recovery.
     fn drive<'a>(
         &self,
         run: &'a mut AgentRun,
