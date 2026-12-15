@@ -39,6 +39,7 @@ async fn a_stream_resumes_the_tool_exchange_and_accepted_typed_answer() {
         MockStreamEvent::final_response(Usage::default()),
     ]]);
     let reader = AgentBuilder::new(streaming.clone())
+        .tool(MockAddTool)
         .memory(store.clone())
         .build();
     let mut stream = reader.prompt("Parity?").conversation("math").stream();
@@ -77,6 +78,28 @@ async fn a_stream_resumes_the_tool_exchange_and_accepted_typed_answer() {
     let (last, previous) = saved.messages().split_last().expect("streamed turn");
     assert_eq!(previous, history.as_slice());
     assert!(matches!(last.as_ref(), Message::Assistant(turn) if turn.text() == "Odd"));
+
+    // Without tools, only the outgoing request flattens the pair to text.
+    let plain = Model::text("Yes");
+    rig::Agent::new(plain.clone())
+        .prompt("Still odd?")
+        .memory(store.clone())
+        .conversation("math")
+        .await
+        .expect("tool-free continuation");
+    let requests = plain.requests();
+    let sent = &requests.first().expect("tool-free request").chat_history;
+    assert!(
+        matches!(sent.get(1).map(AsRef::as_ref), Some(Message::Assistant(turn))
+        if turn.tool_calls().next().is_none() && turn.text().contains("add"))
+    );
+    let result = sent
+        .get(2)
+        .and_then(|message| message.rag_text())
+        .expect("text result");
+    assert!(result.contains("add") && result.contains('7'));
+    let after = load(&store, "math").expect("original tool history");
+    assert!(after.messages().starts_with(saved.messages()));
 }
 
 #[tokio::test]
