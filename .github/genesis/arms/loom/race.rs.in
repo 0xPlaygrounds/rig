@@ -1,0 +1,47 @@
+//! Two ordered attempts using the same conversation as the single-route desk.
+use serde::{Deserialize, Serialize};
+use venue::{Frame, Page, Route};
+use writer::Desk;
+pub use writer::End;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Side {
+    Usual,
+    Backup,
+}
+
+pub struct Race(Desk<Side>);
+
+impl Race {
+    pub fn new(usual: Route, backup: Route, instruction: String) -> Self {
+        Self(Desk::ordered(
+            vec![(Side::Usual, usual), (Side::Backup, backup)],
+            instruction,
+            Some(Frame::Failed("both failed".into())),
+        ))
+    }
+
+    /// Hand off the configured engine, including its priority and failure policy.
+    pub fn into_desk(self) -> Desk<Side> {
+        self.0
+    }
+
+    pub fn start(&mut self, input: String) {
+        self.0.start(input)
+    }
+    pub async fn next(&mut self) -> Option<Frame> {
+        self.0.next().await
+    }
+    pub fn stop(&mut self) {
+        self.0.stop()
+    }
+    pub fn pages(&self) -> Vec<Page> {
+        self.0.pages()
+    }
+    pub fn ends(&self) -> Vec<(Side, End)> {
+        self.0.ends()
+    }
+    pub fn winner(&self) -> Option<Side> {
+        self.0.winner()
+    }
+}

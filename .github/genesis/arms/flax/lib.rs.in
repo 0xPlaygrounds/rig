@@ -1,0 +1,99 @@
+//! Demand-driven selection among ordered, independently cancellable sources.
+//!
+//! ```
+//! use kernel::Contest;
+//! use std::{ops::ControlFlow::Continue, task::Poll};
+//! # async fn example() {
+//! let mut reads = Contest::new([('a', 3), ('b', 4)], "cancelled");
+//! let first = reads.next(|n, _| Poll::Ready(Continue(*n))).await;
+//! assert_eq!(first, Some(Continue(3)));
+//! assert_eq!(reads.ends(), &[('b', "cancelled")]);
+//! # }
+//! ```
+
+use std::{
+    future::poll_fn,
+    ops::ControlFlow::{self, Break, Continue},
+    task::{Context, Poll},
+};
+
+/// First item wins. Each source stays owned here across pending or abandoned reads.
+/// Removing a source drops it, so cancellation must require no further polling.
+pub struct Contest<K, S, E> {
+    live: Vec<(K, S)>,
+    cancelled: E,
+    winner: Option<K>,
+    ends: Vec<(K, E)>,
+}
+
+impl<K: Copy, S, E: Clone> Contest<K, S, E> {
+    /// Give each source a distinct key. Iteration order breaks readiness ties.
+    pub fn new(sources: impl IntoIterator<Item = (K, S)>, cancelled: E) -> Self {
+        Self {
+            live: sources.into_iter().collect(),
+            cancelled,
+            winner: None,
+            ends: Vec::new(),
+        }
+    }
+
+    /// The first key to produce an item, retained even after its source ends.
+    pub fn winner(&self) -> Option<K> {
+        self.winner
+    }
+
+    /// Terminal values and cancellations in observation order.
+    pub fn ends(&self) -> &[(K, E)] {
+        &self.ends
+    }
+
+    /// Release every remaining source. Returns whether any were live.
+    pub fn cancel(&mut self) -> bool {
+        let active = !self.live.is_empty();
+        for (key, _) in self.live.drain(..) {
+            self.ends.push((key, self.cancelled.clone()));
+        }
+        active
+    }
+
+    /// Poll in priority order until one item (`Continue`) or final end (`Break`).
+    /// Ends before selection remain private while alternatives are live.
+    /// A selected source has no fallback. Later calls return `None` after settlement.
+    /// The adapter must register the caller's waker on pending and keep read state in S.
+    pub async fn next<T>(
+        &mut self,
+        mut read: impl FnMut(&mut S, &mut Context<'_>) -> Poll<ControlFlow<E, T>>,
+    ) -> Option<ControlFlow<E, T>> {
+        poll_fn(|cx| {
+            let mut i = 0;
+            while let Some((_, source)) = self.live.get_mut(i) {
+                match read(source, cx) {
+                    Poll::Pending => i += 1,
+                    Poll::Ready(Continue(item)) => {
+                        if self.winner.is_none() {
+                            let chosen = self.live.swap_remove(i);
+                            self.winner = Some(chosen.0);
+                            self.cancel();
+                            self.live.push(chosen);
+                        }
+                        return Poll::Ready(Some(Continue(item)));
+                    }
+                    Poll::Ready(Break(end)) => {
+                        let (key, _) = self.live.remove(i);
+                        if self.live.is_empty() {
+                            self.ends.push((key, end.clone()));
+                            return Poll::Ready(Some(Break(end)));
+                        }
+                        self.ends.push((key, end));
+                    }
+                }
+            }
+            if self.live.is_empty() {
+                Poll::Ready(None)
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}

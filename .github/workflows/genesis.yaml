@@ -72,6 +72,10 @@ jobs:
               timeout 180s cargo test --locked -p "$ext" --test contract -- --nocapture 2>&1 | tee "$out/$ext.log" || fail=1
               grep -Fq "test result: ok. $expected passed; 0 failed; 0 ignored" "$out/$ext.log" || fail=1
               cargo check --locked --target wasm32-unknown-unknown -p "$ext" --lib 2>&1 | tee "$out/$ext-wasm.log" || fail=1
+              if [[ $stage == combined ]]; then
+                timeout 90s cargo test --locked -p "$ext" --test traffic -- --nocapture 2>&1 | tee "$out/$ext-traffic.log" || fail=1
+                test "$(grep -c '^traffic ' "$out/$ext-traffic.log")" -eq 12 || fail=1
+              fi
             done
           done
           # Cancellation runs Drop. Abandonment must expose a delayed checkpoint.

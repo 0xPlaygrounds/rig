@@ -4,8 +4,7 @@ use futures::{future, stream};
 use office::{Decision, Label, Record, Service};
 use race::{End, Race, Side};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, OnceLock};
-use venue::{Frame, Line, Route};
+use venue::{Frame, Route};
 
 // On a successful proposal the loser settled before the winner's first text.
 #[derive(Serialize, Deserialize)]
@@ -38,38 +37,31 @@ pub async fn propose(
         return Err("job already exists".into());
     }
 
-    let ends = Arc::new(OnceLock::new());
-    let sink = ends.clone();
-    let route = Route::new(move |mut lines| {
-        let Some(Line::User(input)) = lines.pop() else {
-            return Box::pin(stream::iter([Frame::Failed("missing ticket".into())]));
-        };
-        let instruction = match lines.pop() {
-            None => String::new(),
-            Some(Line::System(text)) if lines.is_empty() => text,
-            _ => return Box::pin(stream::iter([Frame::Failed("unexpected history".into())])),
-        };
-        let mut race = Race::new(usual.clone(), backup.clone(), instruction);
-        race.start(input);
-        Box::pin(stream::unfold(
-            (race, sink.clone()),
-            |(mut race, sink)| async move {
-                let frame = race.next().await?;
-                if matches!(frame, Frame::Done(_)) {
-                    let _ = sink.set(race.ends());
-                }
-                Some((frame, (race, sink)))
-            },
-        ))
-    });
-    let mut action = Vec::new();
-    let label = action::propose(route, instruction, ticket, &mut action).await?;
-    let Some([(loser, end), (winner, End::Success(units))]) = ends.get().map(Vec::as_slice) else {
+    // Route requires a Send stream even on WASM, where Race is local to this future.
+    let mut race = Race::new(usual, backup, instruction.clone());
+    race.start(ticket.clone());
+    let mut raw = String::new();
+    loop {
+        match race.next().await {
+            Some(Frame::Text(text)) => raw.push_str(&text),
+            Some(Frame::Done(_)) => break,
+            Some(Frame::Failed(error)) => return Err(error),
+            None => return Err("truncated".into()),
+        }
+    }
+    let ends = race.ends();
+    drop(race);
+    let [(loser, end), (winner, End::Success(units))] = ends.as_slice() else {
         return Err("missing race settlement".into());
     };
     if winner == loser {
         return Err("duplicate race side".into());
     }
+    let units = *units;
+    let replay =
+        Route::new(move |_| Box::pin(stream::iter([Frame::Text(raw.clone()), Frame::Done(units)])));
+    let mut action = Vec::new();
+    let label = action::propose(replay, instruction, ticket, &mut action).await?;
     Job {
         usual_won: *winner == Side::Usual,
         loser_failure: match end {
@@ -77,7 +69,7 @@ pub async fn propose(
             End::Failed(error) => Some(error.clone()),
             End::Success(_) => return Err("two successful attempts".into()),
         },
-        units: *units,
+        units,
         action,
     }
     .save(saved)?;

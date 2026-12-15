@@ -45,12 +45,12 @@ package('venue', 'venue', ['futures'], fixture / 'venue.rs.in')
 for arm, deps in json.loads((source / 'arms.json').read_text()).items():
     code = source / 'arms' / arm
     extra = 'venue = { path = "../venue" }\n'
-    if arm in ('oak', 'ash'):
+    if 'rig' in deps:
         for name in deps['rig']:
             path = root / 'crates' / name
-            features = ', features = ["test-utils"]' if arm == 'oak' else ''
+            features = ', features = ["test-utils"]' if arm in ('oak', 'main') else ''
             extra += f'{name} = {{ path = "{path}", default-features = false{features} }}\n'
-    elif arm != 'bare':
+    elif 'kernel' in deps:
         package('kernel-' + arm, 'kernel', deps['kernel'], code / 'lib.rs.in')
         extra += f'kernel = {{ package = "kernel-{arm}", path = "../kernel-{arm}" }}\n'
     folder = 'writer-' + arm
@@ -60,6 +60,7 @@ for arm, deps in json.loads((source / 'arms.json').read_text()).items():
             f.write('[dev-dependencies]\nfutures = "=0.3.34"\n')
     install(folder, 'tests/pilot.rs', fixture / 'pilot.rs.in')
     install(folder, 'tests/cost.rs', fixture / 'cost.rs.in')
+    install(folder, 'tests/counter/mod.rs', fixture / 'counter.rs.in')
     if (code / 'minimize.rs.in').exists():
         install(folder, 'tests/minimize.rs', code / 'minimize.rs.in')
 package('office', 'office', ['futures', 'serde'], fixture / 'office.rs.in')
@@ -84,4 +85,7 @@ for arm, parts in json.loads((source / 'extensions.json').read_text()).items():
                 links += f'{name} = {versions[name]}\n'
         package(folder, stage, [], source / 'arms' / arm / f'{stage}.rs.in', links)
         install(folder, 'tests/contract.rs', fixture / f'{stage}.rs.in')
+        if stage == 'combined':
+            install(folder, 'tests/traffic.rs', fixture / 'traffic.rs.in')
+            install(folder, 'tests/counter/mod.rs', fixture / 'counter.rs.in')
 (study / 'Cargo.toml').write_text('[workspace]\nresolver = "3"\nmembers = ' + json.dumps(packages) + '\n')

@@ -6,10 +6,10 @@ use race::{End, Race, Side};
 use serde::{Deserialize, Serialize};
 use std::future::{Future, pending, poll_fn};
 use std::pin::pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::task::Poll;
-use venue::{Frame, Line, Route};
+use venue::{Frame, Route};
 
 // On success the loser always settled before the winner's first public text.
 #[derive(Serialize, Deserialize)]
@@ -75,37 +75,27 @@ pub async fn propose(
     if !saved.is_empty() {
         return Err("job already exists".into());
     }
-    let settlement = Arc::new(OnceLock::new());
-    let sink = settlement.clone();
-    let route = Route::new(move |request| {
-        let (instruction, ticket) = match request.as_slice() {
-            [Line::User(ticket)] => (String::new(), ticket),
-            [Line::System(instruction), Line::User(ticket)] => (instruction.clone(), ticket),
-            _ => {
-                return Box::pin(stream::iter([Frame::Failed(
-                    "invalid proposal request".into(),
-                )]));
-            }
-        };
-        let mut race = Race::new(usual.clone(), backup.clone(), instruction);
-        race.start(ticket.clone());
-        let state = (race, sink.clone());
-        Box::pin(stream::unfold(state, |(mut race, sink)| async move {
-            let frame = race.next().await?;
-            if matches!(frame, Frame::Done(_)) {
-                let _ = sink.set(Settlement::capture(&race));
-            }
-            Some((frame, (race, sink)))
-        }))
-    });
+    let mut race = Race::new(usual, backup, instruction.clone());
+    race.start(ticket.clone());
+    let mut raw = String::new();
+    let units = loop {
+        match race.next().await {
+            Some(Frame::Text(text)) => raw.push_str(&text),
+            Some(Frame::Done(units)) => break units,
+            Some(Frame::Failed(reason)) => return Err(reason),
+            None => return Err("truncated".into()),
+        }
+    };
+    let settlement = Settlement::capture(&race)?;
+    drop(race);
+
+    // Route requires a Send stream even on WASM. Only the completed
+    // document crosses this boundary, never the live race.
+    let route =
+        Route::new(move |_| Box::pin(stream::iter([Frame::Text(raw.clone()), Frame::Done(units)])));
     let mut body = Vec::new();
     let label = action::propose(route, instruction, ticket, &mut body).await?;
-    let result = settlement
-        .get()
-        .ok_or("missing settlement")?
-        .as_ref()
-        .map_err(Clone::clone)?;
-    *saved = result.pack(&body)?;
+    *saved = settlement.pack(&body)?;
     Ok(label)
 }
 

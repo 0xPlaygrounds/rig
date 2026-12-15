@@ -1,0 +1,136 @@
+//! Two private attempts, one public stream and one shared draft history.
+
+use serde::{Deserialize, Serialize};
+use std::task::{Context, Poll};
+use venue::{Frame, Line, Page, Route};
+use writer::{Attempt, Desk, Source};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Side {
+    Usual,
+    Backup,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum End {
+    Success(u64),
+    Failed(String),
+    Cancelled,
+}
+
+/// A venue source that commits on first text. Attempts are in tie-break order.
+pub struct Contest {
+    attempts: [(Side, Attempt); 2],
+    winner: Option<Side>,
+    ends: Vec<(Side, End)>,
+}
+
+impl Contest {
+    pub fn new(usual: Route, backup: Route) -> Self {
+        Self {
+            attempts: [
+                (Side::Usual, Attempt::new(usual)),
+                (Side::Backup, Attempt::new(backup)),
+            ],
+            winner: None,
+            ends: Vec::new(),
+        }
+    }
+
+    /// Consume a completed contest for its routing and accounting information.
+    pub fn report(self) -> Result<(Side, Vec<(Side, End)>), String> {
+        let winner = self.winner.ok_or("no winner")?;
+        Ok((winner, self.ends))
+    }
+
+    fn cancel_except(&mut self, keep: Option<Side>) -> bool {
+        let mut stopped = false;
+        for (side, attempt) in &mut self.attempts {
+            let side = *side;
+            if Some(side) != keep && attempt.stop() {
+                self.ends.push((side, End::Cancelled));
+                stopped = true;
+            }
+        }
+        stopped
+    }
+}
+
+impl Source for Contest {
+    fn open(&mut self, request: Vec<Line>) {
+        self.ends.clear();
+        self.winner = None;
+        let [(_, usual), (_, backup)] = &mut self.attempts;
+        usual.open(request.clone());
+        backup.open(request);
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Option<Frame>> {
+        let mut status = Poll::Ready(None);
+        for (side, attempt) in &mut self.attempts {
+            let side = *side;
+            let frame = match attempt.poll(cx) {
+                Poll::Ready(Some(frame)) => frame,
+                Poll::Ready(None) => continue,
+                Poll::Pending => {
+                    status = Poll::Pending;
+                    continue;
+                }
+            };
+            match frame {
+                Frame::Text(_) if self.winner.is_none() => {
+                    self.winner = Some(side);
+                    self.cancel_except(Some(side));
+                }
+                Frame::Text(_) => (),
+                Frame::Done(units) => self.ends.push((side, End::Success(units))),
+                Frame::Failed(cause) if self.winner.is_none() => {
+                    self.ends.push((side, End::Failed(cause)));
+                    if self.ends.len() == 2 {
+                        return Poll::Ready(Some(Frame::Failed("both failed".into())));
+                    }
+                    continue;
+                }
+                Frame::Failed(ref cause) => self.ends.push((side, End::Failed(cause.clone()))),
+            }
+            return Poll::Ready(Some(frame));
+        }
+        status
+    }
+
+    fn stop(&mut self) -> bool {
+        self.cancel_except(None)
+    }
+}
+
+pub struct Race(Desk<Contest>);
+
+impl Race {
+    pub fn new(usual: Route, backup: Route, instruction: String) -> Self {
+        Self(Desk::with_source(Contest::new(usual, backup), instruction))
+    }
+
+    pub fn start(&mut self, input: String) {
+        self.0.start(input);
+    }
+
+    pub async fn next(&mut self) -> Option<Frame> {
+        self.0.next().await
+    }
+
+    pub fn stop(&mut self) {
+        self.0.stop();
+    }
+
+    pub fn pages(&self) -> Vec<Page> {
+        self.0.pages()
+    }
+
+    pub fn ends(&self) -> Vec<(Side, End)> {
+        self.0.source().ends.clone()
+    }
+
+    pub fn winner(&self) -> Option<Side> {
+        self.0.source().winner
+    }
+}

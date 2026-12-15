@@ -7,5 +7,12 @@
     "elm": {"writer": ["futures"], "kernel": ["futures"]},
     "fog": {"writer": ["futures"], "kernel": ["futures"]},
     "oak": {"writer": ["futures"], "rig": ["rig-core"]},
-    "ash": {"writer": ["futures"], "rig": ["rig-core"]}
+    "ash": {"writer": ["futures"], "rig": ["rig-core"]},
+    "vine": {"writer": ["futures"]},
+    "main": {"writer": ["futures", "serde"], "rig": ["rig-core"]},
+    "flax": {"writer": ["futures", "serde"], "kernel": []},
+    "glass": {"writer": ["serde"], "kernel": ["futures"]},
+    "reed": {"writer": ["serde"], "kernel": ["futures", "serde", "serde_json"]},
+    "loom": {"writer": ["serde"], "kernel": ["futures", "serde", "serde_json"]},
+    "tide": {"writer": ["futures"], "kernel": ["futures", "serde"]}
 }

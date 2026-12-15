@@ -1,0 +1,105 @@
+//! Demand-driven selection among ordered text streams. A stream offers fragments
+//! until it settles. Only the first stream to offer nonempty text survives.
+//! Source indices are stable identities, not positions in the shrinking live set.
+
+use futures::{future::poll_fn, stream::BoxStream};
+use std::task::Poll;
+
+/// A live set and its accumulated evidence. `F` is a source frame, `E` the
+/// caller's disposition, including cancellation. Dropping this releases all work.
+pub struct Election<F, E> {
+    live: Vec<(usize, BoxStream<'static, F>)>,
+    ends: Vec<(usize, E)>,
+    text: String,
+}
+
+impl<F, E: Clone> Election<F, E> {
+    /// Consume already opened streams in decreasing order of priority.
+    pub fn new(sources: impl IntoIterator<Item = BoxStream<'static, F>>) -> Self {
+        Self {
+            live: sources.into_iter().enumerate().collect(),
+            ends: Vec::new(),
+            text: String::new(),
+        }
+    }
+
+    /// Whether another demand can advance the election.
+    pub fn active(&self) -> bool {
+        !self.live.is_empty()
+    }
+
+    /// Exact concatenation so far, even on interruption or failure.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// One entry per released source, in release order.
+    pub fn ends(&self) -> &[(usize, E)] {
+        &self.ends
+    }
+
+    /// Commitment survives settlement. The selected source is released last.
+    pub fn winner(&self) -> Option<usize> {
+        if self.text.is_empty() {
+            return None;
+        }
+        self.live
+            .first()
+            .map(|s| s.0)
+            .or_else(|| self.ends.last().map(|s| s.0))
+    }
+
+    /// Move out the observations. Stop first to record any cancellations.
+    pub fn into_parts(self) -> (String, Vec<(usize, E)>) {
+        (self.text, self.ends)
+    }
+
+    /// Release all outstanding streams without polling or revising past ends.
+    pub fn stop(&mut self, cancelled: E) {
+        for (id, _) in self.live.drain(..) {
+            self.ends.push((id, cancelled.clone()));
+        }
+    }
+
+    /// Return the next nonempty fragment or `None` on exhaustion. Decode a
+    /// frame as `Ok(fragment)` or `Err(disposition)`, including explicit success.
+    /// Decode EOF (`None`) as a terminal disposition. No source may succeed
+    /// without first producing text. Use the same decoder across demands.
+    pub async fn read(
+        &mut self,
+        decode: fn(Option<F>) -> Result<String, E>,
+        cancelled: E,
+    ) -> Option<String> {
+        poll_fn(|cx| {
+            let mut i = 0;
+            while let Some((_, stream)) = self.live.get_mut(i) {
+                let Poll::Ready(frame) = stream.as_mut().poll_next(cx) else {
+                    i += 1;
+                    continue;
+                };
+                match decode(frame) {
+                    Ok(part) if part.is_empty() => continue,
+                    Ok(part) => {
+                        if self.live.len() > 1 {
+                            let survivor = self.live.remove(i);
+                            self.stop(cancelled.clone());
+                            self.live.push(survivor);
+                        }
+                        self.text.push_str(&part);
+                        return Poll::Ready(Some(part));
+                    }
+                    Err(end) => {
+                        let (id, _) = self.live.remove(i);
+                        self.ends.push((id, end));
+                    }
+                }
+            }
+            if self.active() {
+                Poll::Pending
+            } else {
+                Poll::Ready(None)
+            }
+        })
+        .await
+    }
+}

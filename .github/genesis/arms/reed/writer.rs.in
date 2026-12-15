@@ -1,0 +1,167 @@
+use kernel::{Selection, Step};
+use serde::{Deserialize, Serialize};
+use venue::{Frame, Line, Page, Route, State};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum End {
+    Success(u64),
+    Failed(String),
+    Cancelled,
+}
+
+pub struct Desk<K = ()> {
+    routes: Vec<(K, Route)>,
+    instruction: String,
+    pages: Vec<Page>,
+    turn: Selection<K, Frame, End>,
+}
+
+impl Desk {
+    pub fn new(route: Route, instruction: String) -> Self {
+        Self::ordered(vec![((), route)], instruction)
+    }
+}
+
+impl<K: Copy> Desk<K> {
+    /// Supply one route or an ordered pair with distinct keys.
+    pub fn ordered(routes: Vec<(K, Route)>, instruction: String) -> Self {
+        Self {
+            routes,
+            instruction,
+            pages: Vec::new(),
+            turn: Selection::new(Vec::new()),
+        }
+    }
+
+    pub fn start(&mut self, input: String) {
+        self.open(input, None);
+    }
+
+    fn open(&mut self, input: String, restored: Option<(&str, &str)>) {
+        let history = self
+            .pages
+            .iter()
+            .map(|p| (p.input.as_str(), p.text.as_str()));
+        let mut lines = Vec::new();
+        if !self.instruction.is_empty() {
+            lines.push(Line::System(self.instruction.clone()));
+        }
+        for (user, answer) in restored.into_iter().chain(history) {
+            lines.push(Line::User(user.to_owned()));
+            lines.push(Line::Assistant(answer.to_owned()));
+        }
+        lines.push(Line::User(input.clone()));
+        let mut live = Vec::new();
+        if let Some(((key, last), others)) = self.routes.split_last() {
+            for (id, route) in others {
+                live.push((*id, route.open(lines.clone())));
+            }
+            live.push((*key, last.open(lines)));
+        }
+        self.turn = Selection::new(live);
+        self.pages.push(Page {
+            input,
+            text: String::new(),
+            state: State::Writing,
+        });
+    }
+
+    pub async fn next(&mut self) -> Option<Frame> {
+        let event = self
+            .turn
+            .next(End::Cancelled, |frame| match frame {
+                Some(Frame::Text(text)) if text.is_empty() => Step::Skip,
+                Some(Frame::Text(text)) => Step::Item(text),
+                Some(Frame::Done(n)) => Step::End(End::Success(n)),
+                Some(Frame::Failed(cause)) => Step::End(End::Failed(cause)),
+                None => Step::End(End::Failed("truncated".into())),
+            })
+            .await?;
+        let page = self.pages.last_mut()?;
+        Some(match event {
+            Ok(text) => {
+                page.text.push_str(&text);
+                Frame::Text(text)
+            }
+            Err(End::Success(n)) => {
+                page.state = State::Complete(n);
+                Frame::Done(n)
+            }
+            Err(End::Failed(mut cause)) => {
+                if self.turn.winner.is_none() && self.turn.ends.len() > 1 {
+                    cause = "both failed".into();
+                }
+                page.state = State::Failed(cause.clone());
+                Frame::Failed(cause)
+            }
+            Err(End::Cancelled) => return None,
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.turn.cancel(End::Cancelled);
+        if let Some(page) = self.pages.last_mut()
+            && page.state == State::Writing
+        {
+            page.state = State::Interrupted;
+        }
+    }
+
+    pub fn pages(&self) -> Vec<Page> {
+        self.pages.clone()
+    }
+
+    pub fn winner(&self) -> Option<K> {
+        self.turn.winner
+    }
+
+    pub fn ends(&self) -> Vec<(K, End)> {
+        self.turn.ends.clone()
+    }
+
+    /// Consume the active turn through explicit success. Only the current
+    /// exchange is exported, not any earlier turns.
+    pub async fn finish(mut self, display: &mut impl FnMut(&str)) -> Result<Exchange<K>, String> {
+        while let Some(frame) = self.next().await {
+            match frame {
+                Frame::Text(text) => display(&text),
+                Frame::Failed(cause) => return Err(cause),
+                Frame::Done(_) => {
+                    let page = self.pages.pop().ok_or("no page")?;
+                    return Ok(Exchange {
+                        instruction: self.instruction,
+                        input: page.input,
+                        text: page.text,
+                        winner: self.turn.winner.ok_or("empty answer")?,
+                        ends: self.turn.ends,
+                    });
+                }
+            }
+        }
+        Err("no active turn".into())
+    }
+}
+
+/// A completed exchange with its exact transcript and source evidence.
+#[derive(Serialize, Deserialize)]
+pub struct Exchange<K> {
+    instruction: String,
+    pub input: String,
+    pub text: String,
+    pub winner: K,
+    pub ends: Vec<(K, End)>,
+}
+
+impl<K> Exchange<K> {
+    /// Use this exchange as the sole previous turn for one new request.
+    pub async fn follow(
+        &self,
+        route: Route,
+        input: String,
+        display: &mut impl FnMut(&str),
+    ) -> Result<String, String> {
+        let mut desk = Desk::new(route, self.instruction.clone());
+        desk.open(input, Some((&self.input, &self.text)));
+        Ok(desk.finish(display).await?.text)
+    }
+}

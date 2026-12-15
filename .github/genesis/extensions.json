@@ -170,5 +170,114 @@
       "serde_json",
       "rig-core"
     ]
+  },
+  "vine": {
+    "race": [
+      "writer",
+      "serde"
+    ],
+    "action": [
+      "writer",
+      "serde",
+      "serde_json"
+    ],
+    "combined": [
+      "race",
+      "action"
+    ]
+  },
+  "main": {
+    "race": [
+      "writer",
+      "serde"
+    ],
+    "action": [
+      "writer",
+      "serde",
+      "serde_json"
+    ],
+    "combined": [
+      "race",
+      "action",
+      "serde"
+    ]
+  },
+  "flax": {
+    "race": [
+      "writer",
+      "serde"
+    ],
+    "action": [
+      "writer",
+      "serde",
+      "serde_json"
+    ],
+    "combined": [
+      "race",
+      "action"
+    ]
+  },
+  "glass": {
+    "race": [
+      "writer"
+    ],
+    "action": [
+      "writer",
+      "serde",
+      "serde_json"
+    ],
+    "combined": [
+      "race",
+      "action"
+    ]
+  },
+  "reed": {
+    "race": [
+      "writer",
+      "serde"
+    ],
+    "action": [
+      "kernel",
+      "writer",
+      "serde",
+      "serde_json"
+    ],
+    "combined": [
+      "race",
+      "action"
+    ]
+  },
+  "loom": {
+    "race": [
+      "writer",
+      "serde"
+    ],
+    "action": [
+      "kernel",
+      "writer",
+      "serde",
+      "serde_json"
+    ],
+    "combined": [
+      "race",
+      "action"
+    ]
+  },
+  "tide": {
+    "race": [
+      "kernel",
+      "writer",
+      "serde"
+    ],
+    "action": [
+      "kernel",
+      "writer",
+      "serde",
+      "serde_json"
+    ],
+    "combined": [
+      "race",
+      "action"
+    ]
   }
 }

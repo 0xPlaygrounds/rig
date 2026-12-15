@@ -1,0 +1,56 @@
+//! Race only the proposal. Keep the winning route key in the review itself.
+
+use office::{Decision, Label, Record, Service};
+use race::{End, Race, Side};
+use serde::{Deserialize, Serialize};
+use venue::Route;
+
+#[derive(Serialize, Deserialize)]
+struct Evidence {
+    winner: Side,
+    ends: Vec<(Side, End)>,
+}
+
+pub async fn propose(
+    usual: Route,
+    backup: Route,
+    instruction: String,
+    ticket: String,
+    saved: &mut Vec<u8>,
+) -> Result<Label, String> {
+    action::propose_with(&instruction, &ticket, saved, async {
+        let mut race = Race::new(usual, backup, instruction.clone());
+        race.start(ticket.clone());
+        let (raw, winner, ends) = race.finish().await?;
+        Ok((raw, Evidence { winner, ends }))
+    })
+    .await
+}
+
+pub fn inspect(saved: &[u8]) -> Result<(Record, Side, Vec<(Side, End)>), String> {
+    let (record, evidence) = action::inspect_with::<Evidence>(saved)?;
+    Ok((record, evidence.winner, evidence.ends))
+}
+
+pub async fn decide(
+    usual: Route,
+    backup: Route,
+    service: Service,
+    saved: &mut Vec<u8>,
+    id: &str,
+    decision: Decision,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<Option<String>, String> {
+    action::decide_with(
+        |evidence: &Evidence| match evidence.winner {
+            Side::Usual => usual,
+            Side::Backup => backup,
+        },
+        service,
+        saved,
+        id,
+        decision,
+        display,
+    )
+    .await
+}

@@ -1,0 +1,174 @@
+//! A job is the facts known at one durable cut, not a saved call stack.
+
+use office::{Decision, Label, Outcome, Record, Service};
+use serde::{Deserialize, Serialize};
+use venue::Route;
+use writer::{End, Reply, Sources};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Job {
+    instruction: String,
+    ticket: String,
+    raw: String,
+    ends: Vec<(usize, End)>,
+    decision: Option<Decision>,
+    receipt: Option<Outcome>,
+    summary: Option<String>,
+}
+
+fn json_error(error: serde_json::Error) -> String {
+    error.to_string()
+}
+
+impl Job {
+    fn save(&self, saved: &mut Vec<u8>) -> Result<(), String> {
+        *saved = serde_json::to_vec(self).map_err(json_error)?;
+        Ok(())
+    }
+
+    fn load(saved: &[u8]) -> Result<(Self, Label, usize), String> {
+        let job: Self = serde_json::from_slice(saved).map_err(json_error)?;
+        let label = serde_json::from_str(&job.raw).map_err(json_error)?;
+        let winner = match job.ends.as_slice() {
+            [(0, End::Success(_))] => 0,
+            [
+                (other, End::Cancelled | End::Failed(_)),
+                (id, End::Success(_)),
+            ] if matches!((*other, *id), (0, 1) | (1, 0)) => *id,
+            _ => return Err("missing proposal evidence".into()),
+        };
+        if (job.receipt.is_some() && job.decision != Some(Decision::Approve))
+            || (job.summary.is_some() && job.outcome().is_none())
+        {
+            return Err("inconsistent job".into());
+        }
+        Ok((job, label, winner))
+    }
+
+    // A denial is itself a definitive result. Only an approval needs a receipt.
+    fn outcome(&self) -> Option<Outcome> {
+        match &self.decision {
+            Some(Decision::Deny(reason)) => Some(Outcome::Declined(reason.clone())),
+            _ => self.receipt.clone(),
+        }
+    }
+}
+
+pub async fn propose(
+    route: Route,
+    instruction: String,
+    ticket: String,
+    saved: &mut Vec<u8>,
+) -> Result<Label, String> {
+    propose_with(Sources::Single(route), instruction, ticket, saved).await
+}
+
+/// Review only the selected, explicitly completed document.
+pub async fn propose_with(
+    sources: Sources,
+    instruction: String,
+    ticket: String,
+    saved: &mut Vec<u8>,
+) -> Result<Label, String> {
+    if !saved.is_empty() {
+        return Err("occupied job".into());
+    }
+    let reply = Reply::open(&sources, &instruction, [], &ticket);
+    let (raw, ends) = reply.finish(&mut |_| {}).await?;
+    let label = serde_json::from_str(&raw).map_err(json_error)?;
+    Job {
+        instruction,
+        ticket,
+        raw,
+        ends,
+        decision: None,
+        receipt: None,
+        summary: None,
+    }
+    .save(saved)?;
+    Ok(label)
+}
+
+pub fn inspect(saved: &[u8]) -> Result<Record, String> {
+    Ok(evidence(saved)?.0)
+}
+
+/// Return the public record, selected source and proposal settlements.
+pub fn evidence(saved: &[u8]) -> Result<(Record, usize, Vec<(usize, End)>), String> {
+    let (job, label, winner) = Job::load(saved)?;
+    let record = Record {
+        outcome: job.outcome(),
+        ticket: job.ticket,
+        label,
+        decision: job.decision,
+        summary: job.summary,
+    };
+    Ok((record, winner, job.ends))
+}
+
+pub async fn decide(
+    route: Route,
+    service: Service,
+    saved: &mut Vec<u8>,
+    id: &str,
+    decision: Decision,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<Option<String>, String> {
+    decide_with(
+        Sources::Single(route),
+        service,
+        saved,
+        id,
+        decision,
+        display,
+    )
+    .await
+}
+
+/// Supply fresh handles in the original order. Each pass discharges one
+/// obligation and commits its evidence before another can become eligible.
+pub async fn decide_with(
+    sources: Sources,
+    service: Service,
+    saved: &mut Vec<u8>,
+    id: &str,
+    decision: Decision,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<Option<String>, String> {
+    let (mut job, label, winner) = Job::load(saved)?;
+    if id != label.id {
+        return Err("unknown operation".into());
+    }
+    if job.summary.is_some() {
+        return Ok(None);
+    }
+    if job
+        .decision
+        .as_ref()
+        .is_some_and(|prior| prior != &decision)
+    {
+        return Err("conflicting decision".into());
+    }
+    let route = sources.get(winner).ok_or("missing route")?;
+    while job.summary.is_none() {
+        match (&job.decision, job.outcome()) {
+            (None, _) => job.decision = Some(decision.clone()),
+            (Some(Decision::Approve), None) => job.receipt = Some(service.print(&label).await),
+            (_, Some(outcome)) => {
+                let followup = serde_json::to_string(&outcome).map_err(json_error)?;
+                let history = [(job.ticket.as_str(), job.raw.as_str())];
+                let reply = Reply::open(
+                    &Sources::Single(route.clone()),
+                    &job.instruction,
+                    history,
+                    &followup,
+                );
+                job.summary = Some(reply.finish(display).await?.0);
+            }
+            _ => return Err("missing denial".into()),
+        }
+        job.save(saved)?;
+    }
+    Ok(job.summary)
+}

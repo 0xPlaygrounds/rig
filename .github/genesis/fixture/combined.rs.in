@@ -684,12 +684,11 @@ fn approval_survives_acceptance_without_running_future_destructors() {
             assert!(ledger.returned.is_empty());
         }
 
-        let Drive { task, .. } = drive;
         if abandon {
-            // Consume the owning Pin<Box<_>>, not a temporary pinned reborrow.
-            std::mem::forget(task);
+            // Consume the entire owner, including its Pin<Box<_>>.
+            std::mem::forget(drive);
         } else {
-            drop(task);
+            drop(drive);
         }
         assert_eq!(printer.0.lock().unwrap().active, abandon);
         job.check(&saved, Some(&Decision::Approve), None, None);

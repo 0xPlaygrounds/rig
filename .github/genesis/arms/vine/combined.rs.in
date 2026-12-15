@@ -1,0 +1,50 @@
+//! Race only the proposal. Keep its dispositions with the recoverable job.
+
+use office::{Decision, Label, Record, Service};
+use race::{Contest, End, Side};
+use venue::Route;
+
+pub async fn propose(
+    usual: Route,
+    backup: Route,
+    instruction: String,
+    ticket: String,
+    saved: &mut Vec<u8>,
+) -> Result<Label, String> {
+    action::propose_with(
+        Contest::new(usual, backup),
+        Contest::report,
+        instruction,
+        ticket,
+        saved,
+    )
+    .await
+}
+
+pub fn inspect(saved: &[u8]) -> Result<(Record, Side, Vec<(Side, End)>), String> {
+    let (record, (winner, ends)) = action::inspect_with(saved)?;
+    Ok((record, winner, ends))
+}
+
+pub async fn decide(
+    usual: Route,
+    backup: Route,
+    service: Service,
+    saved: &mut Vec<u8>,
+    id: &str,
+    decision: Decision,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<Option<String>, String> {
+    action::decide_with(
+        |(winner, _): &(Side, Vec<(Side, End)>)| match winner {
+            Side::Usual => usual,
+            Side::Backup => backup,
+        },
+        service,
+        saved,
+        id,
+        decision,
+        display,
+    )
+    .await
+}

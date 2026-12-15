@@ -1,0 +1,87 @@
+use futures::stream::BoxStream;
+use kernel::{End, Fault, Protocol, Session, Signal};
+use venue::{Frame, Line, Page, Route, State};
+
+/// Static binding of venue's vocabulary. No wrapping of native streams.
+pub struct Venue;
+
+impl Protocol for Venue {
+    type Source = Route;
+    type Message = Line;
+    type Frame = Frame;
+    type Receipt = u64;
+
+    fn system(text: String) -> Line {
+        Line::System(text)
+    }
+    fn user(text: String) -> Line {
+        Line::User(text)
+    }
+    fn assistant(text: String) -> Line {
+        Line::Assistant(text)
+    }
+
+    fn open(source: &Route, request: Vec<Line>) -> BoxStream<'static, Frame> {
+        source.open(request)
+    }
+
+    fn observe(frame: &Frame) -> Signal<'_, u64> {
+        match frame {
+            Frame::Text(text) => Signal::Append(text),
+            Frame::Done(units) => Signal::Success(*units),
+            Frame::Failed(reason) => Signal::Failure(reason),
+        }
+    }
+
+    fn failure(fault: Fault) -> Frame {
+        Frame::Failed(
+            match fault {
+                Fault::UnexpectedEof => "truncated",
+                Fault::Exhausted => "both failed",
+            }
+            .into(),
+        )
+    }
+}
+
+/// The screen projects a single conversation, even with multiple sources.
+pub struct Desk<K = ()> {
+    pub session: Session<Venue, K>,
+}
+
+impl Desk {
+    pub fn new(route: Route, instruction: String) -> Self {
+        Self {
+            session: Session::new(instruction, vec![((), route)]),
+        }
+    }
+}
+
+impl<K: Copy + Eq> Desk<K> {
+    pub fn start(&mut self, input: String) {
+        self.session.start(input)
+    }
+    pub async fn next(&mut self) -> Option<Frame> {
+        self.session.next().await
+    }
+    pub fn stop(&mut self) {
+        self.session.stop()
+    }
+
+    pub fn pages(&self) -> Vec<Page> {
+        self.session
+            .turns()
+            .iter()
+            .map(|turn| Page {
+                input: turn.input.clone(),
+                text: turn.text.clone(),
+                state: match turn.result() {
+                    None => State::Writing,
+                    Some(End::Success(units)) => State::Complete(*units),
+                    Some(End::Failed(reason)) => State::Failed(reason.clone()),
+                    Some(End::Cancelled) => State::Interrupted,
+                },
+            })
+            .collect()
+    }
+}

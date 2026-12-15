@@ -1,0 +1,234 @@
+//! A reviewable operation. Only the program is saved. Each delivery supplies
+//! a fresh interpreter for the service and the selected conversation.
+use kernel::{Advanced, Interpreter, Program, Reply};
+use office::{Decision, Label, Outcome, Record, Service};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use venue::Route;
+use writer::{Desk, End, Exchange};
+
+#[derive(Serialize, Deserialize)]
+struct Job<K> {
+    proposal: Exchange<K>,
+    label: Label,
+    phase: Phase,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Phase {
+    Review,
+    Print,
+    Report {
+        decision: Decision,
+        outcome: Outcome,
+        summary: Option<String>,
+    },
+}
+
+impl Phase {
+    fn approved(outcome: Outcome) -> Self {
+        Self::Report {
+            decision: Decision::Approve,
+            outcome,
+            summary: None,
+        }
+    }
+
+    /// False means a completed delivery. Replays may resume but not redirect work.
+    fn admit(&mut self, decision: Decision) -> Result<bool, String> {
+        match self {
+            Self::Review => {
+                *self = match decision {
+                    Decision::Approve => Self::Print,
+                    Decision::Deny(reason) => Self::Report {
+                        decision: Decision::Deny(reason.clone()),
+                        outcome: Outcome::Declined(reason),
+                        summary: None,
+                    },
+                }
+            }
+            Self::Report {
+                summary: Some(_), ..
+            } => return Ok(false),
+            Self::Report {
+                decision: prior, ..
+            } if *prior == decision => (),
+            Self::Print if decision == Decision::Approve => (),
+            _ => return Err("conflicting decision".into()),
+        }
+        Ok(true)
+    }
+}
+
+enum Command<'a, K> {
+    Print(&'a Label, Reply<'a, Outcome, Phase>),
+    Confirm(
+        &'a Exchange<K>,
+        &'a Outcome,
+        Reply<'a, String, Option<String>>,
+    ),
+}
+
+impl<K: Serialize + 'static> Program for Job<K> {
+    type Command<'a>
+        = Command<'a, K>
+    where
+        Self: 'a;
+
+    fn command(&mut self) -> Option<Command<'_, K>> {
+        match &mut self.phase {
+            phase @ Phase::Print => Some(Command::Print(
+                &self.label,
+                Reply::new(phase, Phase::approved),
+            )),
+            Phase::Report {
+                outcome, summary, ..
+            } if summary.is_none() => Some(Command::Confirm(
+                &self.proposal,
+                outcome,
+                Reply::new(summary, Some),
+            )),
+            _ => None,
+        }
+    }
+}
+
+struct Host<'a, F, D> {
+    route: F,
+    service: Service,
+    display: &'a mut D,
+}
+
+impl<K, F, D> Interpreter<Job<K>> for Host<'_, F, D>
+where
+    K: Serialize + Copy + Send + Sync + 'static,
+    F: Fn(K) -> Route + Send,
+    D: FnMut(&str) + Send,
+{
+    async fn perform(&mut self, command: Command<'_, K>) -> Result<Advanced, String> {
+        match command {
+            Command::Print(label, reply) => Ok(reply.resume(self.service.print(label).await)),
+            Command::Confirm(proposal, outcome, reply) => {
+                let input = serde_json::to_string(outcome).map_err(|e| e.to_string())?;
+                let desk = proposal.reopen((self.route)(proposal.winner));
+                let answer = desk.answer(input, self.display).await?;
+                Ok(reply.resume(answer.text))
+            }
+        }
+    }
+}
+
+/// Propose through a configured fresh desk. Its source evidence stays inside
+/// the same checkpoint as the approval, even when the interpreter is abandoned.
+pub async fn propose_with<K: Copy + Eq + Serialize>(
+    desk: Desk<K>,
+    ticket: String,
+    saved: &mut Vec<u8>,
+) -> Result<Label, String> {
+    if !saved.is_empty() {
+        return Err("occupied slot".into());
+    }
+    let proposal = desk.answer(ticket, &mut |_| {}).await?;
+    let label: Label = serde_json::from_str(&proposal.text).map_err(|e| e.to_string())?;
+    if label.id.is_empty() {
+        return Err("empty id".into());
+    }
+    let job = Job {
+        proposal,
+        label,
+        phase: Phase::Review,
+    };
+    kernel::publish(saved, &job)?;
+    Ok(job.label)
+}
+
+fn load<K: DeserializeOwned>(saved: &[u8]) -> Result<Job<K>, String> {
+    serde_json::from_slice(saved).map_err(|e| e.to_string())
+}
+
+/// Read the review and its source evidence without rebinding any handles.
+pub fn inspect_with<K: DeserializeOwned>(
+    saved: &[u8],
+) -> Result<(Record, K, Vec<(K, End)>), String> {
+    let job = load::<K>(saved)?;
+    let (decision, outcome, summary) = match job.phase {
+        Phase::Review => (None, None, None),
+        Phase::Print => (Some(Decision::Approve), None, None),
+        Phase::Report {
+            decision,
+            outcome,
+            summary,
+        } => (Some(decision), Some(outcome), summary),
+    };
+    let record = Record {
+        ticket: job.proposal.input,
+        label: job.label,
+        decision,
+        outcome,
+        summary,
+    };
+    Ok((record, job.proposal.winner, job.proposal.ends))
+}
+
+/// Resolve only the committed key when confirmation is requested.
+pub async fn decide_with<K: Serialize + DeserializeOwned + Send + Sync + Copy + 'static>(
+    route: impl Fn(K) -> Route + Send,
+    service: Service,
+    saved: &mut Vec<u8>,
+    id: &str,
+    decision: Decision,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<Option<String>, String> {
+    let mut job = load::<K>(saved)?;
+    if job.label.id != id {
+        return Err("unknown id".into());
+    }
+    if !job.phase.admit(decision)? {
+        return Ok(None);
+    }
+    kernel::run(
+        saved,
+        &mut job,
+        &mut Host {
+            route,
+            service,
+            display,
+        },
+    )
+    .await?;
+    match job.phase {
+        Phase::Report { summary, .. } => Ok(summary),
+        _ => Err("unfinished decision".into()),
+    }
+}
+
+pub async fn propose(
+    route: Route,
+    instruction: String,
+    ticket: String,
+    saved: &mut Vec<u8>,
+) -> Result<Label, String> {
+    propose_with(Desk::new(route, instruction), ticket, saved).await
+}
+
+pub fn inspect(saved: &[u8]) -> Result<Record, String> {
+    Ok(inspect_with::<()>(saved)?.0)
+}
+
+pub async fn decide(
+    route: Route,
+    service: Service,
+    saved: &mut Vec<u8>,
+    id: &str,
+    decision: Decision,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<Option<String>, String> {
+    decide_with(
+        move |()| route.clone(),
+        service,
+        saved,
+        id,
+        decision,
+        display,
+    )
+    .await
+}

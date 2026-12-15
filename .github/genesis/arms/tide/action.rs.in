@@ -1,0 +1,161 @@
+use kernel::{End, Session, Transcript, Turn};
+use office::{Decision, Label, Outcome, Record, Service};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use venue::Route;
+use writer::{Desk, Venue};
+
+#[derive(Serialize, Deserialize)]
+enum Stage {
+    Review,
+    Approved,
+    Resolved(Decision, Outcome),
+}
+
+#[derive(Serialize, Deserialize)]
+struct Job<K> {
+    history: Transcript<K, u64>,
+    stage: Stage,
+}
+
+fn invalid(error: serde_json::Error) -> String {
+    error.to_string()
+}
+
+impl<K> Job<K> {
+    fn proposal(&self) -> Result<&Turn<K, u64>, String> {
+        self.history
+            .turns()
+            .first()
+            .ok_or_else(|| "missing proposal".into())
+    }
+
+    fn label(&self) -> Result<Label, String> {
+        serde_json::from_str(&self.proposal()?.text).map_err(invalid)
+    }
+
+    fn save(&self, saved: &mut Vec<u8>) -> Result<(), String>
+    where
+        K: Serialize,
+    {
+        *saved = serde_json::to_vec(self).map_err(invalid)?;
+        Ok(())
+    }
+}
+
+fn load<K: Copy + DeserializeOwned>(saved: &[u8]) -> Result<(Job<K>, Label, K), String> {
+    let job: Job<K> = serde_json::from_slice(saved).map_err(invalid)?;
+    let turns = job.history.turns();
+    if !turns
+        .iter()
+        .all(|t| matches!(t.result(), Some(End::Success(_))))
+        || !(turns.len() == 1 || turns.len() == 2 && matches!(job.stage, Stage::Resolved(..)))
+    {
+        return Err("invalid history".into());
+    }
+    let winner = job.proposal()?.winner().ok_or("missing selection")?;
+    let label = job.label()?;
+    Ok((job, label, winner))
+}
+
+pub async fn propose(
+    route: Route,
+    instruction: String,
+    ticket: String,
+    saved: &mut Vec<u8>,
+) -> Result<Label, String> {
+    propose_on(Desk::new(route, instruction), ticket, saved).await
+}
+
+/// Start one review on a fresh desk, retaining its durable source identities.
+pub async fn propose_on<K: Copy + Eq + Serialize>(
+    mut desk: Desk<K>,
+    ticket: String,
+    saved: &mut Vec<u8>,
+) -> Result<Label, String> {
+    if !saved.is_empty() || !desk.session.turns().is_empty() {
+        return Err("not fresh".into());
+    }
+    desk.start(ticket);
+    let job = Job {
+        history: desk.session.finish(|_| {}).await?,
+        stage: Stage::Review,
+    };
+    let label = job.label()?;
+    job.save(saved)?;
+    Ok(label)
+}
+
+pub fn inspect(saved: &[u8]) -> Result<Record, String> {
+    inspect_with(saved, |record, (), _| record)
+}
+
+/// Project the original selection together with the current review state.
+pub fn inspect_with<K: Copy + DeserializeOwned, T>(
+    saved: &[u8],
+    project: impl FnOnce(Record, K, &[(K, End<u64>)]) -> T,
+) -> Result<T, String> {
+    let (job, label, winner) = load(saved)?;
+    let proposal = job.proposal()?;
+    let (decision, outcome) = match &job.stage {
+        Stage::Review => (None, None),
+        Stage::Approved => (Some(Decision::Approve), None),
+        Stage::Resolved(d, o) => (Some(d.clone()), Some(o.clone())),
+    };
+    let record = Record {
+        ticket: proposal.input.clone(),
+        label,
+        decision,
+        outcome,
+        summary: job.history.turns().get(1).map(|turn| turn.text.clone()),
+    };
+    Ok(project(record, winner, &proposal.ends))
+}
+
+pub async fn decide(
+    route: Route,
+    service: Service,
+    saved: &mut Vec<u8>,
+    id: &str,
+    decision: Decision,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<Option<String>, String> {
+    decide_on(|()| route, service, saved, id, decision, display).await
+}
+
+/// Resolve only the selected source, after recording a definitive outcome.
+pub async fn decide_on<K: Copy + Eq + Serialize + DeserializeOwned>(
+    resolve: impl FnOnce(K) -> Route,
+    service: Service,
+    saved: &mut Vec<u8>,
+    id: &str,
+    decision: Decision,
+    display: &mut (impl FnMut(&str) + Send),
+) -> Result<Option<String>, String> {
+    let (mut job, label, winner) = load::<K>(saved)?;
+    if label.id != id {
+        return Err("wrong id".into());
+    }
+    if job.history.turns().len() == 2 {
+        return Ok(None);
+    }
+
+    if matches!(job.stage, Stage::Review) && decision == Decision::Approve {
+        job.stage = Stage::Approved;
+        job.save(saved)?;
+    }
+    let outcome = match (&job.stage, &decision) {
+        (Stage::Approved, Decision::Approve) => service.print(&label).await,
+        (Stage::Review, Decision::Deny(reason)) => Outcome::Declined(reason.clone()),
+        (Stage::Resolved(d, o), _) if *d == decision => o.clone(),
+        _ => return Err("decision conflict".into()),
+    };
+    let input = serde_json::to_string(&outcome).map_err(invalid)?;
+    job.stage = Stage::Resolved(decision, outcome);
+    job.save(saved)?;
+
+    let mut chat = Session::<Venue, K>::resume(job.history, vec![(winner, resolve(winner))]);
+    chat.start(input);
+    job.history = chat.finish(display).await?;
+    job.save(saved)?;
+    Ok(job.history.turns().get(1).map(|turn| turn.text.clone()))
+}
