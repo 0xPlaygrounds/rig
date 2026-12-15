@@ -240,7 +240,7 @@ pub(super) fn encode_question(question: Question) -> Result<Value, EncodeError> 
         } => {
             let choices = choices
                 .into_iter()
-                .map(|c| alternative(c.value.to_json_value(), c.description))
+                .map(|c| alternative(c.value.into_json_value(), c.description))
                 .collect();
             ("choice", name, instructions, Some(("choices", choices)))
         }
@@ -256,16 +256,15 @@ pub(super) fn encode_question(question: Question) -> Result<Value, EncodeError> 
             ("score", name, instructions, Some(("levels", levels)))
         }
     };
-    let mut obj = Map::new();
-    obj.insert("type".into(), kind.into());
-    if let Some(name) = name {
-        obj.insert("name".into(), Value::String(name));
-    }
     let instructions = match instructions {
         Value::String(text) => text,
         other => serde_json::to_string(&other)?,
     };
-    obj.insert("instructions".into(), Value::String(instructions));
+    let mut obj = set_fields([
+        ("type", Some(kind.into())),
+        ("name", name.map(Value::String)),
+        ("instructions", Some(Value::String(instructions))),
+    ]);
     if let Some((key, options)) = options {
         obj.insert(key.into(), Value::Array(options));
     }
@@ -459,9 +458,9 @@ impl Members<&RawValue> {
             None | Some(Value::Null) => Ok(None),
             Some(_) => required("confidence").map(Some),
         };
-        let choices = |normalize: fn(ChoiceValue) -> ChoiceValue| {
+        let choices = |distribution, normalize: fn(ChoiceValue) -> ChoiceValue| {
             decode_distribution(
-                distribution.as_ref(),
+                distribution,
                 index,
                 ["choice", "value"],
                 |s| Some(normalize(s.into())),
@@ -472,7 +471,7 @@ impl Members<&RawValue> {
             Some("predicate") => Ok(Answer::Predicate {
                 name,
                 probability: required("probability")?,
-                distribution: choices(|key| match key {
+                distribution: choices(distribution, |key| match key {
                     ChoiceValue::String(s) if s == "true" => true.into(),
                     ChoiceValue::String(s) if s == "false" => false.into(),
                     other => other,
@@ -486,7 +485,7 @@ impl Members<&RawValue> {
                     .and_then(|v| ChoiceValue::deserialize(v).ok())
                     .ok_or_else(|| error("choice", "expected_boolean_or_string"))?,
                 confidence: confidence()?,
-                distribution: choices(std::convert::identity)?,
+                distribution: choices(distribution, std::convert::identity)?,
                 extra: answer_extra(fields, &["choice", "confidence"]),
             }),
             Some("score") => Ok(Answer::Score {
@@ -494,11 +493,11 @@ impl Members<&RawValue> {
                 score: required("score")?,
                 confidence: confidence()?,
                 distribution: decode_distribution(
-                    distribution.as_ref(),
+                    distribution,
                     index,
                     ["level", "score", "value"],
                     |s| s.parse().ok(),
-                    Value::as_i64,
+                    |v| v.as_i64(),
                 )?,
                 legend: None,
                 extra: answer_extra(fields, &["score", "confidence"]),

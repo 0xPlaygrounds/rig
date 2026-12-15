@@ -19,7 +19,7 @@ use crate::wire::Wire;
 
 use super::types::{
     Answer, ChoiceOption, ChoiceValue, Decide, DecisionInput, DecisionRequest, DecisionSources,
-    MAX_CHOICES, MAX_LEVELS, Question, ScoreLevel, valid_content, validate_answer,
+    MAX_CHOICES, MAX_LEVELS, Question, ScoreLevel, validate_answer, validate_content,
     validate_level_count, validate_question, validate_questions,
 };
 
@@ -238,11 +238,7 @@ pub struct PredicateAnswer {
 
 fn content(value: impl Serialize) -> Result<Value, ProviderError> {
     let value = serde_json::to_value(value)?;
-    if !valid_content(&value) {
-        return Err(ProviderError::request(
-            "question content must be a string, object, array, or null",
-        ));
-    }
+    validate_content(Some(&value), "question content")?;
     Ok(value)
 }
 

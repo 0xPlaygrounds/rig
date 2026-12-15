@@ -6,7 +6,7 @@
 //! signature is available.
 
 use syn::{
-    Expr, ExprLit, Ident, Lit, Meta, Token,
+    Expr, Ident, Meta, Token,
     parse::{Parse, ParseStream},
     punctuated::Punctuated,
 };
@@ -22,7 +22,7 @@ pub(crate) struct MacroArgs {
 }
 
 impl MacroArgs {
-    pub(crate) fn description_for(&self, param: &str) -> Option<&str> {
+    pub(crate) fn description_for(&self, param: &Ident) -> Option<&str> {
         self.param_descriptions
             .iter()
             .find(|(ident, _)| ident == param)
@@ -39,17 +39,10 @@ fn unsupported_argument(path: &syn::Path) -> syn::Error {
     syn::Error::new_spanned(path, message)
 }
 
-fn parse_string_literal(expr: &Expr, field_name: &str) -> syn::Result<String> {
-    match expr {
-        Expr::Lit(ExprLit {
-            lit: Lit::Str(lit_str),
-            ..
-        }) => Ok(lit_str.value()),
-        _ => Err(syn::Error::new_spanned(
-            expr,
-            format!("`{field_name}` must be a string literal"),
-        )),
-    }
+fn parse_string_literal(expr: &Expr, field: impl std::fmt::Display) -> syn::Result<String> {
+    crate::string_literal(expr)
+        .map(syn::LitStr::value)
+        .ok_or_else(|| syn::Error::new_spanned(expr, format!("`{field}` must be a string literal")))
 }
 
 fn validate_explicit_tool_name(name: &str, expr: &Expr) -> syn::Result<()> {
@@ -131,7 +124,7 @@ impl Parse for MacroArgs {
                                 "parameter descriptions must use identifier keys",
                             ));
                         };
-                        let value = parse_string_literal(&nv.value, &param_ident.to_string())?;
+                        let value = parse_string_literal(&nv.value, &param_ident)?;
                         if descriptions
                             .iter()
                             .any(|(existing, _)| *existing == param_ident)

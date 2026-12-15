@@ -232,6 +232,36 @@ fn dynamic_questions_validate_the_effective_name_and_both_criteria() -> anyhow::
 }
 
 #[test]
+fn invalid_descriptions_precede_later_duplicate_labels() {
+    for (question, field) in [
+        (
+            Question::choice(
+                None,
+                "Pick",
+                vec![
+                    ChoiceOption::with_description("x", json!(false)),
+                    ChoiceOption::new("x"),
+                ],
+            ),
+            "choice description",
+        ),
+        (
+            Question::score(
+                None,
+                "Rate",
+                vec![
+                    ScoreLevel::with_description(1, json!(1)),
+                    ScoreLevel::new(1),
+                ],
+            ),
+            "score description",
+        ),
+    ] {
+        assert!(validate_question(&question).is_err_and(|e| e.to_string().contains(field)));
+    }
+}
+
+#[test]
 fn runtime_rubrics_and_choices_stop_at_the_first_excess_item() -> anyhow::Result<()> {
     for count in [0_usize, 1, 2, 10, 11, 255, 256, 1000] {
         let mut labels = (0..count).map(|i| (i.to_string(), ()));
