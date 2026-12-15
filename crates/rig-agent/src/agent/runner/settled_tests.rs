@@ -24,7 +24,8 @@ impl AgentHook for Settled {
             SettledOutcome::Response(response) => format!("response:{}", response.output()),
             SettledOutcome::Error(reason) => format!("error:{reason}"),
         };
-        *self.0.lock().expect("settled") = Some(seen);
+        let previous = self.0.lock().expect("settled").replace(seen);
+        assert!(previous.is_none(), "only one settlement");
     }
 }
 
@@ -47,6 +48,54 @@ async fn a_blocking_run_a_hook_stops_settles_with_the_error() {
         seen.as_deref()
             .is_some_and(|seen| seen.starts_with("error:") && seen.ends_with("stopped at start")),
         "{seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_submission_settles_as_an_error_without_saving_the_answer() {
+    #[derive(Debug, schemars::JsonSchema)]
+    struct Address {
+        #[schemars(rename = "value")]
+        _value: String,
+    }
+    impl<'de> serde::Deserialize<'de> for Address {
+        fn deserialize<D: serde::Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
+            let value = serde_json::Value::deserialize(reader)?;
+            Err(serde::de::Error::custom(value))
+        }
+    }
+    let store = rig_memory::MemoryStore::default();
+    let settled = Settled::default();
+    let model = Model::from_turns([crate::test_utils::MockTurn::tool_call(
+        "id",
+        "submit",
+        serde_json::json!({"value":"rejected-address"}),
+    )]);
+    let result = AgentBuilder::new(model)
+        .memory(store.clone())
+        .add_hook(settled.clone())
+        .extractor::<Address>()
+        .extract("address")
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(crate::completion::StructuredOutputError::Deserialization { ref error, .. }) if error.to_string().contains("rejected-address")
+        ),
+        "{result:?}"
+    );
+    let reason = settled
+        .0
+        .lock()
+        .expect("settled")
+        .clone()
+        .expect("one settlement");
+    assert!(reason.starts_with("error:") && !reason.contains("rejected-address"));
+    assert!(
+        rig_memory::load(&store, "agent")
+            .expect("memory")
+            .messages()
+            .is_empty()
     );
 }
 

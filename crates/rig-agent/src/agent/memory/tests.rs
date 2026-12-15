@@ -320,6 +320,26 @@ async fn a_typed_deserialization_failure_leaves_existing_memory_unchanged() {
 }
 
 #[tokio::test]
+async fn typed_acceptance_does_not_hide_a_failed_save() {
+    let store = Remote::default();
+    store.failing.store(true, Ordering::SeqCst);
+    let answer = r#"{"value":"127.0.0.1"}"#;
+    let result = agent(store.clone(), &[answer])
+        .prompt("address")
+        .typed::<Address>()
+        .await;
+    let Err(StructuredOutputError::Prompt(PromptError::Memory {
+        error: SessionError::Io(_),
+        response: Some(response),
+    })) = result
+    else {
+        panic!("expected a failed save: {result:?}");
+    };
+    assert_eq!(response.output(), answer);
+    assert!(kept(&store.store, "agent").is_empty());
+}
+
+#[tokio::test]
 async fn typed_output_cannot_replace_a_saved_runs_policy() {
     let store = MemoryStore::default();
     let model = Model::text("unused");

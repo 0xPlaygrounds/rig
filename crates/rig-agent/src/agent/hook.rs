@@ -411,8 +411,8 @@ pub struct RunStart<'a> {
     pub history: &'a [Arc<Message>],
 }
 
-/// Terminal run event carrying a final response or error. No retry, model call,
-/// or tool execution follows automatically.
+/// Terminal event for one run. A typed prompt with a retry budget may
+/// start a new run after this event.
 #[derive(Clone, Copy)]
 pub struct RunSettled<'a> {
     /// How the run ended.
@@ -429,7 +429,8 @@ pub struct RunSettled<'a> {
 pub enum SettledOutcome<'a> {
     /// The run completed with this final response.
     Response(&'a crate::run::response::PromptResponse),
-    /// The run terminated with an error, rendered via its `Display` form.
+    /// The run failed. Typed decoding failures use a generic reason so the
+    /// deserializer cannot put the rejected value in this string.
     Error(&'a str),
 }
 
