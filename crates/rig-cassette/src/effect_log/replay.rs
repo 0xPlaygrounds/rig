@@ -618,35 +618,43 @@ impl Serve for EffectLogReplayer {
             .get(&record.id)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        // A reply that ended well ended before any error it went on to carry:
-        // an earlier error would have been its outcome.
-        let (mut done, ending) = match record.outcome {
-            Ok(rig_core::effect::Answered::Completion(response)) => (Some(response), None),
-            Err(error) if errors.is_empty() && error != rig_core::serve::stream_truncated() => {
-                (None, Some(Err(error)))
+        let mut ending = match record.outcome {
+            Ok(rig_core::effect::Answered::Completion(response)) => {
+                Some(Ok(Relayed::Done(response)))
             }
-            Ok(_) | Err(_) => (None, None),
+            Err(error) if errors.is_empty() && error != rig_core::serve::stream_truncated() => {
+                Some(Err(error))
+            }
+            Ok(_) | Err(_) => None,
         };
-        let events = events.into_items();
-        let event_count = events.len();
+        let origin = record
+            .stream_origin
+            .map(|origin| Ok(Relayed::Origin(origin)));
+        let mut items = events
+            .into_items()
+            .into_iter()
+            .map(|item| Ok(Relayed::Item(item)));
+        if errors.is_empty() {
+            // No merge buffer. All three iterators retain the exact size hint.
+            let replayed = origin.into_iter().chain(items).chain(ending);
+            return Reply::Stream(Box::pin(futures::stream::iter(replayed)));
+        }
+        let event_count = items.len();
         let total = event_count + errors.len();
         let mut replayed = Vec::with_capacity(total + 2);
-        if let Some(origin) = record.stream_origin {
-            replayed.push(Ok(Relayed::Origin(origin)));
-        }
-        let mut items = events.into_iter().map(|item| Ok(Relayed::Item(item)));
+        replayed.extend(origin);
         let mut position = 0;
         for error in errors.iter().take_while(|error| error.item < total) {
             // Header validation guarantees strictly increasing error positions.
             replayed.extend(items.by_ref().take(error.item - position));
+            // A successful completion precedes any errors it went on to carry.
             if error.item >= event_count {
-                replayed.extend(done.take().map(|response| Ok(Relayed::Done(response))));
+                replayed.extend(ending.take());
             }
             replayed.push(Err(error.error.clone()));
             position = error.item + 1;
         }
         replayed.extend(items);
-        replayed.extend(done.map(|response| Ok(Relayed::Done(response))));
         replayed.extend(ending);
         Reply::Stream(Box::pin(futures::stream::iter(replayed)))
     }

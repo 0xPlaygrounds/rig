@@ -106,6 +106,44 @@ fn stream_error_metadata_is_validated_and_released_with_its_records() {
     }
 }
 
+#[tokio::test]
+async fn replay_retains_exact_size_through_the_terminal_item() {
+    use futures::{Stream, StreamExt};
+    use rig_core::{
+        serve::{Dispatch, Reply, Serve},
+        streaming::{Item, Relayed, StreamRecord},
+    };
+    let id = EffectId::from_raw(1);
+    let kind = EffectKind::Completion {
+        request: request().into(),
+        stream: true,
+    };
+    let origin = rig_core::message::Origin::new("test.api", "test", "");
+    let item = Item::Unknown(serde_json::json!({"part": 1}).into());
+    let failure = ErrorReport::new(ErrorKind::Response, "failure");
+    let mut record = EffectRecord::new(id, "model".into(), kind.clone(), Err(failure.clone()));
+    record.stream_origin = Some(origin.clone());
+    record.events = Some(StreamRecord::from_items(vec![item.clone()]).expect("valid sequence"));
+    let log = EffectLog::from_records(vec![record]);
+    let replay = EffectLogReplayer::for_key(&log, &"model".into()).expect("valid log");
+    let Reply::Stream(mut stream) = replay.serve(kind, Dispatch::new(id, true)).await else {
+        panic!("expected a kept stream");
+    };
+    let mut expected = [
+        Ok(Relayed::Origin(origin)),
+        Ok(Relayed::Item(item)),
+        Err(failure),
+    ]
+    .into_iter();
+    while let Some(next) = expected.next() {
+        let remaining = expected.len() + 1;
+        assert_eq!(stream.size_hint(), (remaining, Some(remaining)));
+        assert_eq!(stream.next().await, Some(next));
+    }
+    assert_eq!(stream.size_hint(), (0, Some(0)));
+    assert!(stream.next().await.is_none());
+}
+
 #[test]
 fn effect_record_and_log_round_trip() {
     let log: EffectLog = EffectLog::from_records(vec![

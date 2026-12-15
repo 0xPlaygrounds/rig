@@ -81,6 +81,7 @@ fn incoming_request(path: &str, body: impl Into<Bytes>) -> IncomingRequest {
         headers: axum::http::HeaderMap::new(),
         body: body.into(),
         context: std::sync::OnceLock::new(),
+        normalized: Default::default(),
     }
 }
 
@@ -172,16 +173,16 @@ fn body_matches_for_request(
     expected: Option<&str>,
     expected_encoding: BodyEncoding,
 ) -> bool {
-    let expected =
-        expected.map(|body| decode_body(body, expected_encoding).expect("test body should decode"));
-    super::body_matches(
-        &Scrubber::for_request(uri, actual_headers),
-        actual_headers,
-        expected_headers,
-        actual,
-        expected.as_deref(),
-        expected_encoding,
-    )
+    let mut request = incoming_request("/", Bytes::copy_from_slice(actual));
+    request.headers = actual_headers.clone();
+    request.context = Scrubber::for_request(uri, actual_headers).into();
+    let expected = replay(CassetteRequest {
+        header: expected_headers.to_vec(),
+        body: expected.map(str::to_owned),
+        body_encoding: expected_encoding,
+        ..cassette_request("/")
+    });
+    recorded_body_matches(&request, &expected)
 }
 
 #[test]
@@ -218,6 +219,21 @@ fn bodyless_cassette_request_only_matches_empty_actual_body() {
         None,
         BodyEncoding::Utf8
     ));
+}
+
+#[test]
+fn replay_compares_json_as_data_without_reordering_arrays() {
+    let request = incoming_request("/", r#"{"nested":{"a":1,"b":[1,2]}}"#);
+    let matches = |body: &str| {
+        let recorded = replay(CassetteRequest {
+            body: Some(body.to_owned()),
+            ..cassette_request("/")
+        });
+        recorded_body_matches(&request, &recorded)
+    };
+    assert!(matches(r#"{"nested":{"b":[1,2],"a":1}}"#));
+    assert!(!matches(r#"{"nested":{"b":[2,1],"a":1}}"#));
+    assert!(!matches(r#"{"nested":{"b":[1,2],"a":0,"a":1}}"#));
 }
 
 #[test]
@@ -1514,14 +1530,12 @@ fn recorded_header_values_each_match_their_own_live_utf8_value() {
     );
     let expected_headers = vec![query_pair("content-type", content_type)];
     assert!(headers_match(&multipart, &expected_headers));
-    assert!(body_matches(
-        multipart.context(),
-        &multipart.headers,
-        &expected_headers,
-        &multipart.body,
-        Some(body),
-        BodyEncoding::Utf8,
-    ));
+    let expected = replay(CassetteRequest {
+        header: expected_headers,
+        body: Some(std::str::from_utf8(body).expect("valid text").to_owned()),
+        ..cassette_request("/")
+    });
+    assert!(recorded_body_matches(&multipart, &expected));
     assert_eq!(
         incoming_body_view(&multipart).expect("snapshot view"),
         snapshot::body_view(Some(content_type), body)

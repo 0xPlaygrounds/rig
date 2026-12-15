@@ -88,7 +88,7 @@ fn an_inserted_item_is_one_splice() {
         serde_json::to_value(&changes).expect("changes serialize"),
         json!([{ "path": "/messages", "splice": 2, "recorded": [], "sent": ["c"] }])
     );
-    assert_eq!(apply(&recorded, &changes).ok(), Some(sent));
+    assert_eq!(apply(recorded, &changes).ok(), Some(sent));
 }
 
 #[test]
@@ -106,12 +106,12 @@ fn a_null_value_survives_the_file() {
 #[test]
 fn a_change_that_no_longer_fits_the_recording_is_refused() {
     let changes = diff(&json!({ "a": 1 }), &json!({ "a": 2 }));
-    let error = apply(&json!({ "a": 3 }), &changes).expect_err("stale change");
+    let error = apply(json!({ "a": 3 }), &changes).expect_err("stale change");
     assert!(error.starts_with("/a: "), "{error}");
     let added = diff(&json!({}), &json!({ "a": 2 }));
-    assert!(apply(&json!({ "a": 2 }), &added).is_err());
+    assert!(apply(json!({ "a": 2 }), &added).is_err());
     let spliced = diff(&json!(["a", "b"]), &json!(["a"]));
-    assert!(apply(&json!(["a", "c"]), &spliced).is_err());
+    assert!(apply(json!(["a", "c"]), &spliced).is_err());
 }
 
 #[test]
@@ -156,8 +156,11 @@ proptest! {
     #[test]
     fn applying_the_diff_gives_what_was_sent(recorded in json_value(), sent in json_value()) {
         let changes = diff(&recorded, &sent);
-        prop_assert_eq!(apply(&recorded, &changes).ok(), Some(sent.clone()));
+        prop_assert_eq!(apply(recorded.clone(), &changes).ok(), Some(sent.clone()));
         prop_assert_eq!(changes.is_empty(), recorded == sent);
+        let (count, ranked) = compare(&recorded, &sent, 0);
+        prop_assert_eq!(count, changes.len());
+        prop_assert!(ranked.is_empty());
     }
 }
 
