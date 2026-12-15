@@ -11,6 +11,9 @@
 //! ```
 
 use aws_config::{BehaviorVersion, Region};
+use aws_sdk_bedrockruntime::operation::invoke_model::InvokeModelOutput;
+use aws_smithy_types::Blob;
+use rig_core::error::ProviderError;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 
@@ -114,6 +117,23 @@ impl BedrockRuntime {
             })
             .await
     }
+}
+
+/// Send one JSON request to a model outside the Converse API.
+pub(crate) async fn invoke(
+    client: &aws_sdk_bedrockruntime::Client,
+    model: &str,
+    body: String,
+) -> Result<InvokeModelOutput, ProviderError> {
+    client
+        .invoke_model()
+        .model_id(model)
+        .content_type("application/json")
+        .accept("application/json")
+        .body(Blob::new(body))
+        .send()
+        .await
+        .map_err(crate::types::errors::sdk_error)
 }
 
 #[cfg(test)]

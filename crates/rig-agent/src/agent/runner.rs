@@ -86,20 +86,6 @@ impl AgentBuilder<Running> {
         }
     }
 
-    /// Configure the synthetic tool used by an internal Tool-output flow.
-    pub(crate) fn output_tool(
-        mut self,
-        name: impl Into<String>,
-        description: impl Into<String>,
-        augment_preamble: bool,
-    ) -> Self {
-        let spec = self.config.spec_mut();
-        spec.output_tool_name = Some(name.into());
-        spec.output_tool_description = Some(description.into());
-        spec.augment_output_preamble = augment_preamble;
-        self
-    }
-
     /// Set the policy for invalid tool calls that no hook resolves. A resumed
     /// run keeps the policy it persisted.
     pub fn unhandled_invalid_tool_call(mut self, policy: UnhandledInvalidToolCall) -> Self {

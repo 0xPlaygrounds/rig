@@ -60,18 +60,26 @@ impl ToolSet {
 
     /// Register a typed tool, dynamic tool or existing registration; returns its name.
     pub fn add_tool(&mut self, tool: impl Into<RegisteredTool>) -> String {
-        let tool = tool.into();
+        self.register(tool.into(), true, None)
+    }
+
+    pub(super) fn register(
+        &mut self,
+        tool: RegisteredTool,
+        always_exposed: bool,
+        generation: Option<rig_core::tool::ManagedToolToken>,
+    ) -> String {
         let name = tool.name();
         let registration = ToolRegistration {
             tool,
-            always_exposed: true,
-            generation: None,
+            always_exposed,
+            generation,
         };
         self.insert_registration(name.clone(), registration);
         name
     }
 
-    pub(super) fn insert_registration(&mut self, name: String, mut registration: ToolRegistration) {
+    fn insert_registration(&mut self, name: String, mut registration: ToolRegistration) {
         match self.tools.entry(name) {
             indexmap::map::Entry::Occupied(mut entry) => {
                 registration.always_exposed |= entry.get().always_exposed;

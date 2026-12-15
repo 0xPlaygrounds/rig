@@ -90,40 +90,28 @@ impl LanceDbVectorIndex {
     /// Applies the configured search parameters. Probe and refinement settings
     /// apply only when approximate search is requested explicitly.
     fn build_query(&self, mut query: VectorQuery) -> VectorQuery {
-        let SearchParams {
-            distance_type,
-            search_type,
-            nprobes,
-            refine_factor,
-            post_filter,
-            column,
-        } = self.search_params.clone();
-
-        if let Some(distance_type) = distance_type {
-            query = query.distance_type(distance_type);
+        let params = &self.search_params;
+        if let Some(distance_type) = &params.distance_type {
+            query = query.distance_type(distance_type.to_owned());
         }
-
-        if let Some(SearchType::Flat) = search_type {
-            query = query.bypass_vector_index();
-        }
-
-        if let Some(SearchType::Approximate) = search_type {
-            if let Some(nprobes) = nprobes {
-                query = query.nprobes(nprobes);
+        match params.search_type {
+            Some(SearchType::Flat) => query = query.bypass_vector_index(),
+            Some(SearchType::Approximate) => {
+                if let Some(n) = params.nprobes {
+                    query = query.nprobes(n);
+                }
+                if let Some(factor) = params.refine_factor {
+                    query = query.refine_factor(factor);
+                }
             }
-            if let Some(refine_factor) = refine_factor {
-                query = query.refine_factor(refine_factor);
-            }
+            None => {}
         }
-
-        if let Some(true) = post_filter {
+        if params.post_filter == Some(true) {
             query = query.postfilter();
         }
-
-        if let Some(column) = column {
-            query = query.column(column.as_str());
+        if let Some(column) = params.column.as_deref() {
+            query = query.column(column);
         }
-
         query
     }
 }
@@ -400,17 +388,16 @@ impl InsertDocuments for LanceDbVectorIndex {
                     "document is not a JSON object: {document}"
                 )));
             };
-            if row.get(&self.id_field).is_none_or(Value::is_null) {
+            let Some(id) = row.get(&self.id_field).filter(|id| !id.is_null()) else {
                 return Err(VectorStoreError::MissingIdError(format!(
                     "document has no `{}` field: {document}",
                     self.id_field
                 )));
-            }
+            };
             let name = column.name();
             if let Some(value) = unscorable_value(column, &embedding.vec) {
                 return Err(invalid_input(format!(
-                    "embedding of document {} cannot be scored: with value {value:e} it or its squared length is not finite in column `{name}`",
-                    row.get(&self.id_field).unwrap_or(&Value::Null)
+                    "embedding of document {id} cannot be scored: with value {value:e} it or its squared length is not finite in column `{name}`"
                 )));
             }
             if row.insert(name.clone(), embedding.vec.into()).is_some() {
@@ -484,8 +471,8 @@ impl ProjectedIndex for LanceDbVectorIndex {
             .limit(req.samples() as usize)
             .distance_range(None, req.threshold().map(|x| x as f32))
             .select(lancedb::query::Select::Columns(columns));
-        if let Some(filter) = req.filter() {
-            query = query.only_if(filter.clone().into_inner()?);
+        if let Some(filter) = req.into_filter() {
+            query = query.only_if(filter.into_inner()?);
         }
         execute_query(&self.build_query(query))
             .await?

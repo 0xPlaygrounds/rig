@@ -1888,50 +1888,34 @@ impl DecodedColumn {
             affinity,
         }
     }
-}
 
-#[cfg(test)]
-fn sqlite_column_value_to_json(
-    index: usize,
-    column: &Column,
-    value: ValueRef<'_>,
-) -> rusqlite::Result<serde_json::Value> {
-    let is_json = sqlite_column_declares_json(column.col_type);
-    let affinity = if is_json {
-        SqliteColumnAffinity::Text
-    } else {
-        SqliteColumnAffinity::from_column_type(column.col_type)
-    };
-    sqlite_column_value_to_json_precomputed(index, column, is_json, affinity, value)
-}
-
-fn sqlite_column_value_to_json_precomputed(
-    index: usize,
-    column: &Column,
-    is_json: bool,
-    column_affinity: SqliteColumnAffinity,
-    value: ValueRef<'_>,
-) -> rusqlite::Result<serde_json::Value> {
-    let invalid = |message| sqlite_column_value_error(index, value.data_type(), column, message);
-    match value {
-        ValueRef::Null => Ok(serde_json::Value::Null),
-        ValueRef::Integer(n @ (0 | 1)) if column_affinity == SqliteColumnAffinity::Boolean => {
-            Ok(serde_json::Value::Bool(n == 1))
+    fn decode(&self, index: usize, value: ValueRef<'_>) -> rusqlite::Result<serde_json::Value> {
+        let invalid =
+            |message| sqlite_column_value_error(index, value.data_type(), &self.column, message);
+        match value {
+            ValueRef::Null => Ok(serde_json::Value::Null),
+            ValueRef::Integer(n @ (0 | 1)) if self.affinity == SqliteColumnAffinity::Boolean => {
+                Ok(serde_json::Value::Bool(n == 1))
+            }
+            _ if self.affinity == SqliteColumnAffinity::Boolean => Err(invalid(
+                "stored SQLite boolean value must be 0 or 1".to_string(),
+            )),
+            ValueRef::Integer(n) => Ok(serde_json::Value::Number(n.into())),
+            ValueRef::Real(n) => serde_json::Number::from_f64(n)
+                .map(serde_json::Value::Number)
+                .ok_or_else(|| invalid("non-finite float value".to_string())),
+            ValueRef::Text(bytes) | ValueRef::Blob(bytes) if self.is_json => {
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|e| invalid(format!("invalid UTF-8 JSON text: {e}")))?;
+                serde_json::from_str(text).map_err(|e| invalid(format!("invalid JSON text: {e}")))
+            }
+            ValueRef::Text(bytes) => {
+                sqlite_text(index, &self.column, bytes).map(serde_json::Value::String)
+            }
+            ValueRef::Blob(bytes) => {
+                serde_json::to_value(bytes).map_err(|e| invalid(e.to_string()))
+            }
         }
-        _ if column_affinity == SqliteColumnAffinity::Boolean => Err(invalid(
-            "stored SQLite boolean value must be 0 or 1".to_string(),
-        )),
-        ValueRef::Integer(n) => Ok(serde_json::Value::Number(n.into())),
-        ValueRef::Real(n) => serde_json::Number::from_f64(n)
-            .map(serde_json::Value::Number)
-            .ok_or_else(|| invalid("non-finite float value".to_string())),
-        ValueRef::Text(bytes) | ValueRef::Blob(bytes) if is_json => {
-            let text = std::str::from_utf8(bytes)
-                .map_err(|e| invalid(format!("invalid UTF-8 JSON text: {e}")))?;
-            serde_json::from_str(text).map_err(|e| invalid(format!("invalid JSON text: {e}")))
-        }
-        ValueRef::Text(bytes) => sqlite_text(index, column, bytes).map(serde_json::Value::String),
-        ValueRef::Blob(bytes) => serde_json::to_value(bytes).map_err(|e| invalid(e.to_string())),
     }
 }
 
@@ -2012,13 +1996,7 @@ impl<T: SqliteVectorStoreTable> ProjectedIndex for SqliteVectorIndex<T> {
             .search_rows(&req, outer_select_cols, move |row| {
                 let mut map = serde_json::Map::with_capacity(columns.len());
                 for (i, decoded) in columns.iter().enumerate() {
-                    let value = sqlite_column_value_to_json_precomputed(
-                        i,
-                        &decoded.column,
-                        decoded.is_json,
-                        decoded.affinity,
-                        row.get_ref(i)?,
-                    )?;
+                    let value = decoded.decode(i, row.get_ref(i)?)?;
                     map.insert(decoded.column.name.to_string(), value);
                 }
                 let score: f64 = row.get(columns.len())?;

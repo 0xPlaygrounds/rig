@@ -22,8 +22,8 @@ use tracing_futures::Instrument;
 use super::{Agent, AgentBuilder, Running, engine::Accept};
 use crate::{
     completion::{Message, StructuredOutputError, Usage},
+    run::OutputMode,
     run::response::{CompletionCall, PromptResponse},
-    run::{OutputMode, spec::UnhandledInvalidToolCall},
 };
 
 /// A typed run's response: the deserialized value plus the accepted attempt's
@@ -48,6 +48,17 @@ pub struct TypedPromptResponse<T> {
     /// Append it to caller-owned history to continue the conversation.
     #[serde(default)]
     pub messages: Vec<Message>,
+}
+
+impl PromptResponse {
+    pub(super) fn with_output<T>(self, output: T) -> TypedPromptResponse<T> {
+        TypedPromptResponse {
+            output,
+            usage: self.usage,
+            completion_calls: self.completion_calls,
+            messages: self.messages,
+        }
+    }
 }
 
 impl<T> TypedPromptResponse<T> {
@@ -118,14 +129,8 @@ where
         Self::from_runner(runner, OutputSource::Native)
     }
 
-    /// An output-tool typed run over an already configured runner: the value
-    /// is the arguments of the run's output tool call. Unhandled invalid tool
-    /// calls are ignored rather than failing the run.
     pub(crate) fn output_tool(runner: AgentBuilder<Running>) -> Self {
-        Self::from_runner(
-            runner.unhandled_invalid_tool_call(UnhandledInvalidToolCall::Ignore),
-            OutputSource::OutputTool,
-        )
+        Self::from_runner(runner, OutputSource::OutputTool)
     }
 
     fn from_runner(runner: AgentBuilder<Running>, source: OutputSource) -> Self {
@@ -151,12 +156,8 @@ where
         self,
         ambient: tracing::Span,
     ) -> Result<TypedPromptResponse<T>, StructuredOutputError> {
-        let (
-            mut runner,
-            TypedOutput {
-                source, retries, ..
-            },
-        ) = self.replace_output(());
+        let (mut runner, output) = self.replace_output(());
+        let retries = output.retries;
         let mut usage = Usage::default();
         let mut attempt = 0;
 
@@ -169,7 +170,7 @@ where
             }
             let next = (attempt < retries).then(|| runner.clone());
             let mut reader = Reader {
-                source,
+                source: output.source,
                 output: None,
             };
             let result = runner.run_under(ambient.clone(), Some(&mut reader)).await;
@@ -181,25 +182,19 @@ where
             if attempt_usage != Usage::default() {
                 usage += attempt_usage;
             }
-            let outcome = match (reader.output, result) {
-                (Some(Err(error)), _) => Err(error),
-                (_, Err((err, _))) => Err(err.into()),
-                (None, Ok(_)) => Err(StructuredOutputError::EmptyResponse),
-                (Some(Ok(output)), Ok(response)) => Ok(TypedPromptResponse {
-                    output,
-                    usage,
-                    completion_calls: response.completion_calls,
-                    messages: response.messages,
-                }),
-            };
-            match (outcome, next) {
-                (Err(_), Some(next)) => {
-                    tracing::warn!(attempt, "Retrying failed structured output attempt");
-                    runner = next;
-                    attempt += 1;
+            let error = match (reader.output, result) {
+                (Some(Err(error)), _) => error,
+                (_, Err((err, _))) => err.into(),
+                (None, Ok(_)) => StructuredOutputError::EmptyResponse,
+                (Some(Ok(output)), Ok(mut response)) => {
+                    response.usage = usage;
+                    return Ok(response.with_output(output));
                 }
-                (outcome, _) => return outcome,
-            }
+            };
+            let Some(next) = next else { return Err(error) };
+            tracing::warn!(attempt, "Retrying failed structured output attempt");
+            runner = next;
+            attempt += 1;
         }
     }
 }
@@ -210,37 +205,32 @@ fn recover_output<T: DeserializeOwned>(
     source: OutputSource,
 ) -> Result<T, StructuredOutputError> {
     let output = response.output();
-    match source {
-        OutputSource::Native => {
-            if output.is_empty() {
-                return Err(StructuredOutputError::EmptyResponse);
-            }
-            structured_output::json_in_text(&output)
-                .map_err(|error| StructuredOutputError::Deserialization { output, error })
-        }
-        OutputSource::OutputTool => {
-            // A whole JSON answer is the run's output too: the protocol accepts
-            // schema-valid text, and a model that rejects forced tool choice
-            // answers in native structured output instead of calling the tool.
-            match response.output_tool_calls() {
-                0 => serde_json::from_str(output.trim()).map_err(|_| {
-                    tracing::warn!(
-                        "The submit tool was not called. If this happens more than once, please ensure the model you are using is powerful enough to reliably call tools."
-                    );
-                    StructuredOutputError::EmptyResponse
-                }),
-                submissions => {
-                    if submissions > 1 {
-                        tracing::warn!(
-                            "Multiple submit calls detected, using the first one. Providers / agents should only ensure one submit call."
-                        );
-                    }
-                    serde_json::from_str(&output)
-                        .map_err(|error| StructuredOutputError::Deserialization { output, error })
-                }
-            }
-        }
+    match (source, response.output_tool_calls()) {
+        (OutputSource::Native, _) => return decode_native(output),
+        // A provider that rejects forced tool choice may answer with whole JSON instead.
+        (OutputSource::OutputTool, 0) => return serde_json::from_str(output.trim()).map_err(|_| {
+            tracing::warn!(
+                "The submit tool was not called. If this happens more than once, please ensure the model you are using is powerful enough to reliably call tools."
+            );
+            StructuredOutputError::EmptyResponse
+        }),
+        (OutputSource::OutputTool, 1) => {}
+        (OutputSource::OutputTool, _) => tracing::warn!(
+            "Multiple submit calls detected, using the first one. Providers / agents should only ensure one submit call."
+        ),
     }
+    serde_json::from_str(&output)
+        .map_err(|error| StructuredOutputError::Deserialization { output, error })
+}
+
+pub(super) fn decode_native<T: DeserializeOwned>(
+    output: String,
+) -> Result<T, StructuredOutputError> {
+    if output.is_empty() {
+        return Err(StructuredOutputError::EmptyResponse);
+    }
+    structured_output::json_in_text(&output)
+        .map_err(|error| StructuredOutputError::Deserialization { output, error })
 }
 
 impl<T> IntoFuture for AgentBuilder<Running<TypedOutput<T>>>
@@ -255,7 +245,6 @@ where
         // typed run belongs to the span it was started in, not to the task
         // that first polls it.
         let ambient = tracing::Span::current();
-        let run_under = ambient.clone();
-        Box::pin(self.send(run_under).instrument(ambient))
+        Box::pin(self.send(ambient.clone()).instrument(ambient))
     }
 }

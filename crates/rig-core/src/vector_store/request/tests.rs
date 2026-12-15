@@ -2,6 +2,18 @@ use super::{Filter, SearchFilter, SqlCondition, VectorSearchRequest};
 use serde_json::json;
 
 #[test]
+fn a_backend_can_take_a_non_clone_filter() {
+    struct Owned(Filter<serde_json::Value>);
+    let request = || VectorSearchRequest::<Filter<serde_json::Value>>::new("fruit", 2);
+    assert!(request().map_filter(Owned).into_filter().is_none());
+    let filter = request()
+        .with_filter(Filter::eq("kind", json!("pear")))
+        .map_filter(Owned)
+        .into_filter();
+    assert!(filter.is_some_and(|owned| owned.0.satisfies(&json!({"kind": "pear"}))));
+}
+
+#[test]
 fn gt_and_lt_compare_the_named_field() {
     let doc = json!({ "price": 10, "text": "banana" });
     assert!(Filter::gt("price", json!(5)).satisfies(&doc));

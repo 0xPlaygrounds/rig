@@ -203,12 +203,13 @@ impl ProjectedIndex for MilvusVectorStore {
         req: VectorSearchRequest<Self::Filter>,
     ) -> Result<Vec<P>, VectorStoreError> {
         let embedding = self.model.embed_text(req.query()).await?;
+        let limit = req.samples();
         let threshold = req
             .threshold()
             .map(|score| Filter::gte("distance", score.into()));
         let filter = threshold
             .into_iter()
-            .chain(req.filter().cloned())
+            .chain(req.into_filter())
             .reduce(Filter::and)
             .map(Filter::into_inner)
             .unwrap_or_default();
@@ -218,7 +219,7 @@ impl ProjectedIndex for MilvusVectorStore {
             data: embedding.vec,
             filter,
             anns_field: "embedding",
-            limit: req.samples(),
+            limit,
             output_fields: if P::WITH_DOCUMENT {
                 &["id", "distance", "document", "embeddedText"]
             } else {

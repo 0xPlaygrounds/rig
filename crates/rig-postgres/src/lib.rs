@@ -271,19 +271,17 @@ impl PostgresVectorStore {
     /// Errors when the requested sample count exceeds `i64::MAX`.
     async fn run_search<R>(
         &self,
-        req: &VectorSearchRequest<PgSearchFilter>,
+        req: VectorSearchRequest<PgSearchFilter>,
         with_document: bool,
     ) -> Result<Vec<R>, VectorStoreError>
     where
         R: for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin,
     {
-        if req.samples() > i64::MAX as u64 {
-            return Err(VectorStoreError::SamplesOutOfRange {
+        let limit =
+            i64::try_from(req.samples()).map_err(|_| VectorStoreError::SamplesOutOfRange {
                 requested: req.samples(),
                 max: i64::MAX as u64,
-            });
-        }
-
+            })?;
         let embedded_query = pgvector::Vector::from(req.embed_f32(&self.model).await?);
 
         let (search_query, params) = render_search_query(
@@ -294,7 +292,7 @@ impl PostgresVectorStore {
         );
         let builder = sqlx::query_as(sqlx::AssertSqlSafe(search_query))
             .bind(embedded_query)
-            .bind(req.samples() as i64);
+            .bind(limit);
 
         let builder = params.into_iter().fold(builder, bind_value);
 
@@ -315,7 +313,7 @@ fn render_search_query(
     distance_function: &PgVectorDistanceFunction,
     documents_table: &str,
     with_document: bool,
-    req: &VectorSearchRequest<PgSearchFilter>,
+    req: VectorSearchRequest<PgSearchFilter>,
 ) -> (String, Vec<serde_json::Value>) {
     let document = if with_document { ", document" } else { "" };
 
@@ -329,11 +327,11 @@ fn render_search_query(
         params.push(serde_json::Value::from(threshold));
     }
 
-    if let Some(filter) = req.filter() {
+    if let Some(filter) = req.into_filter() {
         let first = 3 + params.len();
         let expr = filter.0.render_placeholders(|i| format!("${}", first + i));
         conditions.push(format!("({expr})"));
-        params.extend_from_slice(filter.0.params());
+        params.extend(filter.0.into_parts().1);
     }
 
     let where_clause = if conditions.is_empty() {
@@ -399,14 +397,14 @@ impl ProjectedIndex for PostgresVectorStore {
     ) -> Result<Vec<P>, VectorStoreError> {
         Ok(match P::COLUMNS {
             Columns::Ids(ids) => {
-                let rows: Vec<SearchResultOnlyId> = self.run_search(&req, false).await?;
+                let rows: Vec<SearchResultOnlyId> = self.run_search(req, false).await?;
                 ids(rows
                     .into_iter()
                     .map(|row| VectorSearchIdResult::new(row.distance, row.id.to_string()))
                     .collect())
             }
             Columns::Documents(documents) => {
-                let rows: Vec<SearchResult> = self.run_search(&req, true).await?;
+                let rows: Vec<SearchResult> = self.run_search(req, true).await?;
                 documents(
                     rows.into_iter()
                         .map(SearchResult::into_result)

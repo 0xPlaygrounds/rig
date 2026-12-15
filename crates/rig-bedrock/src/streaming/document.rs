@@ -130,10 +130,7 @@ impl Reassemble<ConverseFrame> for ConverseOutput {
         }
         let mut document = Map::new();
         if !message.is_empty() {
-            document.insert(
-                "output".to_owned(),
-                field("message", Value::Object(message)),
-            );
+            document.insert("output".to_owned(), field("message", message));
         }
         document.extend(self.top);
         if document.is_empty() {

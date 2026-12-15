@@ -144,10 +144,7 @@ pub fn find(input: &str) -> impl Iterator<Item = SecretMatch> + '_ {
                 continue;
             }
             let rest = bytes.get(at..).unwrap_or_default();
-            let len = rest
-                .iter()
-                .position(|&byte| !is_token_byte(byte))
-                .unwrap_or(rest.len());
+            let len = token_len(rest);
             if len >= 5 {
                 let token = rest.get(..len).unwrap_or_default();
                 let next = bytes.get(at + len).copied();
@@ -235,16 +232,9 @@ impl Streamed {
     /// Takes `piece` and returns what no later piece can change.
     pub fn push(&mut self, piece: &str) -> String {
         if self.held.is_empty() {
-            let cut = settled(piece);
-            if cut == 0 {
-                self.held.push_str(piece);
-                return String::new();
-            }
-            if cut == piece.len() {
-                return piece.to_owned();
-            }
-            self.held.push_str(piece.get(cut..).unwrap_or_default());
-            return piece.get(..cut).unwrap_or_default().to_owned();
+            let (ready, held) = piece.split_at(settled(piece));
+            self.held.push_str(held);
+            return ready.to_owned();
         }
         self.held.push_str(piece);
         let cut = settled(&self.held);
@@ -442,9 +432,8 @@ impl Written {
     /// that `moved` renames to its new key.
     fn rename(&mut self, moved: &HashMap<String, String>) {
         let depth = self.at.len();
-        let at = self.at.clone();
         let to = |mut path: Vec<Step>| {
-            if path.starts_with(&at)
+            if path.starts_with(&self.at)
                 && let Some(Step::Key(key)) = path.get_mut(depth)
                 && let Some(name) = moved.get(key.as_str())
             {
@@ -808,7 +797,7 @@ impl<'de> Field<'de> for Unique {
 
 /// The secret `rest` starts with, and its length in bytes.
 fn secret_at(rest: &str) -> Option<(Kind, usize)> {
-    secret_at_with_len(rest, token_len(rest))
+    secret_at_with_len(rest, token_len(rest.as_bytes()))
 }
 
 fn secret_at_with_len(rest: &str, len: usize) -> Option<(Kind, usize)> {
@@ -959,35 +948,33 @@ fn json_web_token(rest: &str) -> Option<usize> {
     let mut len = 0;
     for _ in 0..2 {
         let part = rest.get(len..)?;
-        let segment = token_len(part);
+        let segment = token_len(part.as_bytes());
         if !part.starts_with("eyJ") || segment < 10 || !part.get(segment..)?.starts_with('.') {
             return None;
         }
         len += segment + 1;
     }
-    Some(len + token_len(rest.get(len..)?))
+    Some(len + token_len(rest.as_bytes().get(len..)?))
 }
 
 /// Whether `token` starts like a known key shape, private key header, or JWT.
 fn may_be_shaped(token: &[u8]) -> bool {
-    let first = token.first().copied().unwrap_or_default();
-    let second = token.get(1).copied().unwrap_or_default();
     matches!(
-        (first, second),
-        (b's' | b'r', b'k')
-            | (b'A', b'I' | b'K' | b'S')
-            | (b'g', b'h' | b'i' | b'l')
-            | (b'x', b'o')
-            | (b'h', b'f')
-            | (b'e', b'y' | b'k')
-            | (b'-', b'-')
+        token,
+        [b's' | b'r', b'k', ..]
+            | [b'A', b'I' | b'K' | b'S', ..]
+            | [b'g', b'h' | b'i' | b'l', ..]
+            | [b'x', b'o', ..]
+            | [b'h', b'f', ..]
+            | [b'e', b'y' | b'k', ..]
+            | [b'-', b'-', ..]
     )
 }
 
 /// Whether `token` is uppercase and ends like a secret variable name.
 fn may_be_named(token: &[u8]) -> bool {
-    let first = token.first().copied().unwrap_or_default();
-    first.is_ascii_uppercase() && matches!(token.last(), Some(b'T' | b'N' | b'D' | b'Y'))
+    token.first().is_some_and(u8::is_ascii_uppercase)
+        && matches!(token.last(), Some(b'T' | b'N' | b'D' | b'Y'))
 }
 
 /// Whether a secret may start at `token`, a run of token characters: it
@@ -1023,8 +1010,10 @@ fn private_key(rest: &str) -> Option<usize> {
 }
 
 /// The length of the run of token characters `rest` starts with.
-fn token_len(rest: &str) -> usize {
-    rest.find(|ch| !is_token_char(ch)).unwrap_or(rest.len())
+fn token_len(rest: &[u8]) -> usize {
+    rest.iter()
+        .position(|&byte| !is_token_byte(byte))
+        .unwrap_or(rest.len())
 }
 
 /// Whether `ch` may be part of a key.

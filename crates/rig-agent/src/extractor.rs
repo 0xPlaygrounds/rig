@@ -24,6 +24,7 @@ use rig_core::{
 };
 
 use crate::agent::{Agent, AgentBuilder, OutputMode, Running, TypedOutput};
+use crate::run::UnhandledInvalidToolCall;
 
 const SUBMIT_TOOL_NAME: &str = "submit";
 
@@ -54,12 +55,14 @@ where
     /// billed response but failed extraction; attempts whose completion call
     /// itself errored contribute no usage.
     pub fn extract(&self, text: impl Into<Message>) -> AgentBuilder<Running<TypedOutput<T>>> {
-        let runner = self.agent.prompt(text).max_turns(1).output_tool(
-            SUBMIT_TOOL_NAME,
-            "Submit the structured data you extracted from the provided text.",
-            false,
-        );
-        AgentBuilder::<Running<TypedOutput<T>>>::output_tool(runner).retries(self.retries)
+        let mut runner = self.agent.prompt(text).max_turns(1);
+        let spec = runner.config.spec_mut();
+        spec.output_tool_name = Some(SUBMIT_TOOL_NAME.into());
+        spec.output_tool_description =
+            Some("Submit the structured data you extracted from the provided text.".into());
+        spec.augment_output_preamble = false;
+        spec.unhandled_invalid_tool_call = UnhandledInvalidToolCall::Ignore;
+        AgentBuilder::output_tool(runner).retries(self.retries)
     }
 
     /// Append instructions to the extractor's preamble. The extraction

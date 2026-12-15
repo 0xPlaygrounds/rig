@@ -17,7 +17,10 @@ use rig_core::{
 use schemars::{JsonSchema, schema_for};
 use serde::de::DeserializeOwned;
 
-use super::{Agent, AgentBuilder, CompletionCall, PromptResponse, Running};
+use super::{
+    Agent, AgentBuilder, CompletionCall, PromptResponse, Running, TypedPromptResponse,
+    typed::decode_native,
+};
 use crate::completion::{PromptError, StructuredOutputError};
 
 /// Direct prompts and explicit tool grants for concrete and erased completion models.
@@ -208,13 +211,7 @@ async fn typed<T: JsonSchema + DeserializeOwned>(
         }
         .into());
     }
-    let output = structured_output::json_in_text(&text).map_err(|error| {
-        StructuredOutputError::Deserialization {
-            output: text,
-            error,
-        }
-    })?;
-    Ok((response, output))
+    Ok((response, decode_native(text)?))
 }
 
 impl Chat<DynModel<Completion>> {
@@ -295,26 +292,17 @@ impl Chat<Agent> {
     }
 
     fn text(&mut self, reply: PromptResponse) -> ChatReply<String> {
-        self.commit(
-            reply.output(),
-            reply.usage,
-            reply.completion_calls,
-            reply.messages,
-        )
+        let output = reply.output();
+        self.commit(reply.with_output(output))
     }
 
-    fn commit<T>(
-        &mut self,
-        output: T,
-        usage: Usage,
-        completion_calls: Vec<CompletionCall>,
-        messages: Vec<Message>,
-    ) -> ChatReply<T> {
-        self.history.extend(messages.into_iter().map(Arc::new));
+    fn commit<T>(&mut self, reply: TypedPromptResponse<T>) -> ChatReply<T> {
+        self.history
+            .extend(reply.messages.into_iter().map(Arc::new));
         ChatReply {
-            output,
-            usage,
-            completion_calls,
+            output: reply.output,
+            usage: reply.usage,
+            completion_calls: reply.completion_calls,
         }
     }
 
@@ -338,12 +326,7 @@ impl Chat<Agent> {
         let reply = self
             .start(self.destination.prompt_typed::<T>(input))
             .await?;
-        Ok(self.commit(
-            reply.output,
-            reply.usage,
-            reply.completion_calls,
-            reply.messages,
-        ))
+        Ok(self.commit(reply))
     }
 
     /// Display provisional text, including fragments preceding tools or failures.

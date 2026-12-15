@@ -138,19 +138,17 @@ impl SessionEntry {
 /// that is shorter.
 fn compact(path: &Path) -> String {
     let shown = tilde(path);
-    let parts = Path::new(&shown)
+    let mut parts = Path::new(&shown)
         .components()
         .filter_map(|part| match part {
             path::Component::Normal(part) => Some(part.to_string_lossy()),
             _ => None,
         });
-    let compact = match parts.collect::<Vec<_>>().as_slice() {
-        [.., parent, last] => {
-            let separator = path::MAIN_SEPARATOR;
-            format!("…{separator}{parent}{separator}{last}")
-        }
-        _ => return shown,
+    let (Some(last), Some(parent)) = (parts.next_back(), parts.next_back()) else {
+        return shown;
     };
+    let separator = path::MAIN_SEPARATOR;
+    let compact = format!("…{separator}{parent}{separator}{last}");
     // `~/rig/work` says more than `…/rig/work`, in as many columns.
     match compact.chars().count() < shown.chars().count() {
         true => compact,
@@ -160,7 +158,7 @@ fn compact(path: &Path) -> String {
 
 /// `path` with the home directory shown as `~`.
 pub(crate) fn tilde(path: &Path) -> String {
-    match std::env::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_owned)) {
+    match std::env::home_dir().and_then(|home| path.strip_prefix(home).ok()) {
         Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
         Some(rest) => format!("~{}{}", path::MAIN_SEPARATOR, rest.display()),
         None => path.display().to_string(),
@@ -282,14 +280,13 @@ struct SessionView {
     /// The source it read, to start again when the picker's changes.
     source: Option<SessionSource>,
     read: Read,
-    /// Whether the entries are from this session.
-    current: bool,
+    /// The running session if listed, which may live outside `home`.
+    current: Option<SessionDir>,
     /// Only saved sessions need a row map. Entries retain conversation order.
-    shown: Vec<(SessionPicked, SessionDir)>,
-    /// The previews read, by what they preview.
-    previews: Vec<(SessionPicked, PickPreview)>,
-    /// What is being previewed, and the task reading it.
-    previewing: Option<(SessionPicked, Entity)>,
+    shown: Vec<Option<SessionId>>,
+    /// Only session previews need a task. `None` names the running session.
+    previews: Vec<(Option<SessionId>, PickPreview)>,
+    previewing: Option<(Option<SessionId>, Entity)>,
 }
 
 /// What one task read for a [`SessionPicker`].
@@ -312,9 +309,12 @@ impl SessionView {
     fn picked(&self, at: usize) -> Option<SessionPicked> {
         match &self.read {
             Read::Failed(_) => None,
-            Read::Sessions(_) => Some(self.shown.get(at)?.0.clone()),
+            Read::Sessions(_) => Some(SessionPicked {
+                session: self.shown.get(at)?.clone(),
+                ..Default::default()
+            }),
             Read::Entries(id, agent, conversation) => Some(SessionPicked {
-                session: (!self.current).then(|| id.clone()),
+                session: self.current.is_none().then(|| id.clone()),
                 agent: Some(agent.clone()),
                 entry: Some(conversation.id(at)?),
             }),
@@ -335,7 +335,7 @@ struct Reading(Vec<Entity>);
 /// What a preview task of [`Reading`] read: what it previews, and the
 /// preview.
 #[derive(Component)]
-struct PreviewDone(SessionPicked, PickPreview);
+struct PreviewDone(Option<SessionId>, PickPreview);
 
 /// Opens session stores off the main thread: the running session's as it
 /// runs, any other as [`StoreOpener`] opens it.
@@ -520,6 +520,7 @@ fn fill_one(
 ) {
     let current = paths.and_then(|paths| paths.id());
     view.shown.clear();
+    view.current = None;
     let mut new = Vec::new();
     match &view.read {
         Read::Failed(why) => {
@@ -529,7 +530,9 @@ fn fill_one(
             }
         }
         Read::Entries(id, agent, conversation) => {
-            view.current = current.as_ref() == Some(id);
+            view.current = paths
+                .filter(|_| current.as_ref() == Some(id))
+                .map(|paths| paths.0.clone());
             for entry in conversation.entries() {
                 let detail = entry.id.to_string();
                 let command = picker.command(id, agent, &detail);
@@ -537,21 +540,17 @@ fn fill_one(
             }
         }
         Read::Sessions(sessions) => {
-            let Some(home) = &view.home else { return };
             for session in sessions {
-                let current = paths.filter(|_| current.as_ref() == Some(&session.id));
-                let Some(mut item) = picker.filter.item(session, current.is_some()) else {
+                let current = current.as_ref() == Some(&session.id);
+                let Some(mut item) = picker.filter.item(session, current) else {
                     continue;
                 };
-                let picked = SessionPicked {
-                    session: current.is_none().then(|| session.id.clone()),
-                    ..Default::default()
-                };
+                if current {
+                    view.current = paths.map(|paths| paths.0.clone());
+                }
                 item.command = picker.command(&session.id, "", "");
-                let dir =
-                    current.map_or_else(|| home.session(&session.id), |paths| paths.0.clone());
                 new.push(item);
-                view.shown.push((picked, dir));
+                view.shown.push((!current).then(|| session.id.clone()));
             }
         }
     }
@@ -593,50 +592,53 @@ fn preview(
         if !picker.preview {
             continue;
         }
-        let Some(picked) = view.picked(highlighted.0) else {
+        if let Read::Entries(_, _, conversation) = &view.read {
+            if let Some(id) = conversation.id(highlighted.0) {
+                let ready = PickPreview::Conversation {
+                    conversation: conversation.clone(),
+                    at: Some(id),
+                };
+                if shown != Some(&ready) {
+                    commands.entity(entity).insert(ready);
+                }
+            }
+            continue;
+        }
+        let Some(picked) = view.shown.get(highlighted.0) else {
             continue;
         };
-        let ready = match &view.read {
-            Read::Entries(_, _, conversation) => Some(PickPreview::Conversation {
-                conversation: conversation.clone(),
-                at: picked.entry,
-            }),
-            _ => view
-                .previews
-                .iter()
-                .find(|(previewed, _)| *previewed == picked)
-                .map(|(_, preview)| preview.clone()),
-        };
-        if let Some(ready) = ready {
-            if shown != Some(&ready) {
-                commands.entity(entity).insert(ready);
+        if let Some((_, ready)) = view.previews.iter().find(|(id, _)| id == picked) {
+            if shown != Some(ready) {
+                commands.entity(entity).insert(ready.clone());
             }
             continue;
         }
         if view
             .previewing
             .as_ref()
-            .is_some_and(|(previewing, _)| *previewing == picked)
+            .is_some_and(|(previewing, _)| previewing == picked)
         {
             continue;
         }
+        let dir = match (picked, &view.home, &view.current) {
+            (Some(id), Some(home), _) => home.session(id),
+            (None, _, Some(dir)) => dir.clone(),
+            _ => continue,
+        };
+        let picked = picked.clone();
         if let Some((_, task)) = view.previewing.take() {
             commands.entity(task).try_despawn();
         }
-        let Some((_, dir)) = view.shown.get(highlighted.0) else {
-            continue;
-        };
-        let dir = dir.clone();
         let opener = sessions.opener();
         let asked = picked.clone();
         let task = sessions.spawn(entity, &mut commands, move || {
-            let read = opener.open(&dir).and_then(|store| {
-                read_conversation(&*store, asked.agent.as_deref()).map_err(|why| why.to_string())
-            });
+            let read = opener
+                .open(&dir)
+                .and_then(|store| read_conversation(&*store, None).map_err(|why| why.to_string()));
             let preview = match read {
                 Ok((_, conversation)) => PickPreview::Conversation {
                     conversation,
-                    at: asked.entry,
+                    at: None,
                 },
                 Err(why) => PickPreview::Text(format!("Cannot preview it: {why}")),
             };
@@ -669,11 +671,7 @@ fn preview_done(
         view.previewing = None;
     }
     view.previews.push((picked.clone(), preview.clone()));
-    if view
-        .shown
-        .get(highlighted.0)
-        .is_some_and(|(shown, _)| shown == picked)
-    {
+    if view.shown.get(highlighted.0) == Some(picked) {
         commands.entity(*picker).insert(preview.clone());
     }
 }

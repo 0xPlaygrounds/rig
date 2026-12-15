@@ -276,31 +276,29 @@ impl ScyllaDbVectorStore {
             .into_rows_result()
             .map_err(VectorStoreError::datastore)?;
 
-        if let Some(first_row) = rows_result
+        rows_result
             .rows::<(Uuid, Vec<f32>, String, i64)>()
             .map_err(VectorStoreError::datastore)?
             .next()
-        {
-            let (_, _, metadata, _) = first_row.map_err(VectorStoreError::datastore)?;
-
-            let payload: T = serde_json::from_str(&metadata)?;
-            return Ok(Some(payload));
-        }
-
-        Ok(None)
+            .transpose()
+            .map_err(VectorStoreError::datastore)?
+            .map(|(_, _, metadata, _)| serde_json::from_str(&metadata))
+            .transpose()
+            .map_err(VectorStoreError::JsonError)
     }
 
-    /// Cosine similarity, returning zero when either vector has zero norm.
-    /// Extra components of the longer vector are ignored.
-    fn cosine_similarity(vec1: &[f32], vec2: &[f32]) -> f32 {
-        let dot_product: f32 = vec1.iter().zip(vec2.iter()).map(|(a, b)| a * b).sum();
-        let norm1: f32 = vec1.iter().map(|x| x * x).sum::<f32>().sqrt();
-        let norm2: f32 = vec2.iter().map(|x| x * x).sum::<f32>().sqrt();
-
-        if norm1 == 0.0 || norm2 == 0.0 {
-            0.0
-        } else {
-            dot_product / (norm1 * norm2)
+    /// Scores candidates against one query, returning zero for a zero norm.
+    /// The dot product uses the shared prefix, the norms the full vectors.
+    fn cosine_similarity(query: &[f32]) -> impl Fn(&[f32]) -> f32 {
+        let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let query_norm = norm(query);
+        move |vector| {
+            let vector_norm = norm(vector);
+            if query_norm == 0.0 || vector_norm == 0.0 {
+                return 0.0;
+            }
+            let dot: f32 = query.iter().zip(vector).map(|(a, b)| a * b).sum();
+            dot / (query_norm * vector_norm)
         }
     }
 
@@ -405,12 +403,12 @@ impl ProjectedIndex for ScyllaDbVectorStore {
             .into_rows_result()
             .map_err(VectorStoreError::datastore)?;
 
+        let score_vector = Self::cosine_similarity(&query_vector);
         let mut candidates = Vec::new();
-
         let mut consider = |id: Uuid, vector: Vec<f32>, metadata: String| {
-            let score = Self::cosine_similarity(&query_vector, &vector) as f64;
+            let score = score_vector(&vector) as f64;
             if !req.threshold().is_some_and(|threshold| score < threshold) {
-                candidates.push((score, id.to_string(), metadata));
+                candidates.push((score, id, metadata));
             }
         };
         if P::WITH_DOCUMENT {
@@ -437,7 +435,9 @@ impl ProjectedIndex for ScyllaDbVectorStore {
         candidates
             .into_iter()
             .map(|(score, id, metadata)| {
-                P::project(score, id, || Ok(serde_json::from_str(&metadata)?))
+                P::project(score, id.to_string(), || {
+                    Ok(serde_json::from_str(&metadata)?)
+                })
             })
             .collect()
     }

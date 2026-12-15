@@ -74,13 +74,6 @@ pub fn to_texts(item: impl Embed) -> Result<Vec<String>, EmbedError> {
     Ok(embedder.texts)
 }
 
-impl Embed for String {
-    fn embed(&self, embedder: &mut TextEmbedder) -> Result<(), EmbedError> {
-        embedder.embed(self.clone());
-        Ok(())
-    }
-}
-
 /// Embeds each type as its `Display` text.
 macro_rules! embed_as_text {
     ($($type:ty),*) => {$(
@@ -93,7 +86,7 @@ macro_rules! embed_as_text {
     )*};
 }
 
-embed_as_text!(&str, i8, i16, i32, i64, i128, f32, f64, bool, char);
+embed_as_text!(String, &str, i8, i16, i32, i64, i128, f32, f64, bool, char);
 
 impl Embed for serde_json::Value {
     fn embed(&self, embedder: &mut TextEmbedder) -> Result<(), EmbedError> {

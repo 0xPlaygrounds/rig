@@ -6,27 +6,30 @@
 //! let wire = OpenAI::new("key").embedding(TEXT_EMBEDDING_3_SMALL, None);
 //! ```
 
-use crate::wire::Flow;
+use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::audio_generation::{AudioGenerationRequest, AudioGenerationResponse};
 use crate::embeddings;
-use crate::error::EncodeError;
-use crate::error::ProviderError;
+use crate::error::{EncodeError, ProviderError};
+use crate::image_generation::{ImageGenerationRequest, ImageGenerationResponse};
 use crate::model::{ModelInfo, ModelList};
 use crate::operation::{
-    Embedding, ModelListing, Rerank as RerankOp, Transcription, Verify as VerifyOp,
+    AudioGeneration, Embedding, ImageGeneration, ModelListing, Rerank as RerankOp, Transcription,
+    Verify as VerifyOp,
 };
 use crate::providers::internal::wire::{classify_untyped_line, decode_known};
 use crate::providers::internal::{object, set_fields};
+use crate::providers::minimax;
 use crate::providers::openai::embedding::{
     CompatibleEmbeddingResponse, model_dimensions_from_identifier,
 };
 use crate::providers::openai::transcription::TranscriptionResponse;
-use crate::transcription::TranscriptionRequest;
+use crate::transcription::{AUDIO_CONTAINERS, TranscriptionRequest};
 use crate::wire::{
-    Body, Capabilities, Decoder, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Out, Wire,
-    WireEvent, WireFrame,
+    Body, Capabilities, Decoder, Descriptor, DocumentDecoder, Encoded, Flow, Framing, Mode, Out,
+    Wire, WireEvent, WireFrame,
 };
 
 use super::OpenAIConfig;
@@ -265,13 +268,6 @@ impl OpenAIConfig {
     /// The speech wire for `model`.
     pub(crate) fn audio_generation(&self, model: impl Into<String>) -> Speech {
         Speech::new(self.clone(), model)
-    }
-
-    /// The `api-version` a speech request carries.
-    pub(crate) fn speech_api_version(&self) -> Option<&str> {
-        self.audio_api_version
-            .as_deref()
-            .or(self.api_version.as_deref())
     }
 
     /// Resolve a fixed or model-addressed modality URL.
@@ -693,8 +689,6 @@ impl Transcriptions {
     /// Encode base64 audio under `input_audio`, inferring format from the filename.
     /// Reject top-level prompts and non-object additional parameters.
     fn input_audio_body(&self, request: TranscriptionRequest) -> Result<Value, EncodeError> {
-        use base64::Engine;
-
         if request.prompt.is_some() {
             return Err(EncodeError::request(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -704,13 +698,9 @@ impl Transcriptions {
             )));
         }
 
-        let format = request
-            .content_type
-            .as_deref()
-            .and_then(audio_format_from_mime)
-            .unwrap_or_else(|| audio_format_of(&request.filename));
+        let format = audio_format(request.content_type.as_deref(), &request.filename);
         let audio = object! {
-            "data": base64::engine::general_purpose::STANDARD.encode(request.data),
+            "data": BASE64_STANDARD.encode(request.data),
             "format": format,
         };
         let mut body = set_fields([
@@ -746,42 +736,26 @@ fn additional_params_object(params: Value) -> Result<Map<String, Value>, EncodeE
     }
 }
 
-/// Map a container MIME type to the short format name `input_audio.format` expects.
-fn audio_format_from_mime(content_type: &str) -> Option<&'static str> {
-    let base = content_type
-        .split(';')
-        .next()
-        .unwrap_or(content_type)
-        .trim()
-        .to_ascii_lowercase();
-    match base.as_str() {
-        "audio/wav" | "audio/wave" | "audio/x-wav" => Some("wav"),
-        "audio/webm" => Some("webm"),
-        "audio/mpeg" | "audio/mp3" => Some("mp3"),
-        "audio/flac" | "audio/x-flac" => Some("flac"),
-        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => Some("m4a"),
-        "audio/ogg" | "audio/opus" => Some("ogg"),
-        "audio/aac" => Some("aac"),
-        _ => None,
+/// Prefer a recognized MIME type. The filename fallback accepts only canonical extensions.
+fn audio_format(content_type: Option<&str>, filename: &str) -> &'static str {
+    if let Some(mime) = content_type {
+        let base = mime.split_once(';').map_or(mime, |(base, _)| base).trim();
+        for (format, mime, aliases) in AUDIO_CONTAINERS {
+            if base.eq_ignore_ascii_case(mime)
+                || aliases.iter().any(|alias| base.eq_ignore_ascii_case(alias))
+            {
+                return format;
+            }
+        }
     }
-}
-
-/// Infer the audio container from a case-insensitive filename extension.
-/// Unknown or absent extensions default to `wav`.
-fn audio_format_of(filename: &str) -> &'static str {
-    let extension = std::path::Path::new(filename)
+    let ext = std::path::Path::new(filename)
         .extension()
         .and_then(std::ffi::OsStr::to_str)
-        .map(str::to_ascii_lowercase);
-    match extension.as_deref() {
-        Some("mp3") => "mp3",
-        Some("flac") => "flac",
-        Some("m4a") => "m4a",
-        Some("ogg") => "ogg",
-        Some("webm") => "webm",
-        Some("aac") => "aac",
-        _ => "wav",
-    }
+        .unwrap_or_default();
+    AUDIO_CONTAINERS
+        .into_iter()
+        .find_map(|(format, ..)| format.eq_ignore_ascii_case(ext).then_some(format))
+        .unwrap_or("wav")
 }
 
 impl Wire for Transcriptions {
@@ -817,10 +791,7 @@ impl Wire for Transcriptions {
     }
 
     fn decoder(&self) -> Self::Decoder {
-        DocumentDecoder::new(
-            |body| classify_untyped_line(body.as_bytes()),
-            |event| event.normalize(),
-        )
+        DocumentDecoder::json(TranscriptionResponse::normalize)
     }
 }
 
@@ -922,7 +893,7 @@ pub enum ImagesEvent {
     MiniMax(Vec<u8>),
 }
 
-impl Decoder<crate::operation::ImageGeneration> for ImagesDecoder {
+impl Decoder<ImageGeneration> for ImagesDecoder {
     type Event = ImagesEvent;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
@@ -939,11 +910,8 @@ impl Decoder<crate::operation::ImageGeneration> for ImagesDecoder {
     fn decode(
         &mut self,
         event: Self::Event,
-        out: Out<'_, crate::operation::ImageGeneration>,
+        out: Out<'_, ImageGeneration>,
     ) -> Result<Flow, ProviderError> {
-        use crate::image_generation::ImageGenerationResponse;
-        use base64::Engine;
-
         let reply = match event {
             // The image is already the payload, and the reply is not a
             // document, so `raw` stays null rather than restating the bytes.
@@ -951,9 +919,8 @@ impl Decoder<crate::operation::ImageGeneration> for ImagesDecoder {
                 return Ok(out.end(ImageGenerationResponse::new(image)));
             }
             ImagesEvent::MiniMax(body) => {
-                let reply = crate::providers::minimax::decode_reply::<
-                    crate::providers::minimax::image_generation::ImageGenerationReply,
-                >(&body)?;
+                let reply: minimax::image_generation::ImageGenerationReply =
+                    minimax::decode_reply(&body)?;
                 return Ok(out.end(reply.into_response()?));
             }
             ImagesEvent::Json(reply) => reply,
@@ -961,7 +928,7 @@ impl Decoder<crate::operation::ImageGeneration> for ImagesDecoder {
         let Some(encoded) = reply.first_base64() else {
             return Err(ProviderError::Response("missing image data".to_owned()));
         };
-        let image = base64::prelude::BASE64_STANDARD
+        let image = BASE64_STANDARD
             .decode(encoded)
             .map_err(|error| ProviderError::Response(error.to_string()))?;
         Ok(out.end(ImageGenerationResponse::new(image)))
@@ -969,7 +936,7 @@ impl Decoder<crate::operation::ImageGeneration> for ImagesDecoder {
 }
 
 impl Wire for Images {
-    type Op = crate::operation::ImageGeneration;
+    type Op = ImageGeneration;
     type Payload = Encoded;
     type Frame = WireFrame;
     type Decoder = ImagesDecoder;
@@ -979,11 +946,7 @@ impl Wire for Images {
         Descriptor::new(self.provider.dialect.name).model(self.model.as_str())
     }
 
-    fn encode(
-        &self,
-        request: crate::image_generation::ImageGenerationRequest,
-        _mode: Mode,
-    ) -> Result<Encoded, EncodeError> {
+    fn encode(&self, request: ImageGenerationRequest, _mode: Mode) -> Result<Encoded, EncodeError> {
         if !request.images.is_empty() {
             return Err(EncodeError::request(
                 "this image generation endpoint takes no reference images",
@@ -1019,9 +982,7 @@ impl Wire for Images {
                 "width": request.width,
                 "height": request.height,
             },
-            ImageBody::MiniMax => {
-                crate::providers::minimax::image_generation::request_body(&self.model, &request)?
-            }
+            ImageBody::MiniMax => minimax::image_generation::request_body(&self.model, &request)?,
             // The model is addressed through the URL, not the body.
             ImageBody::HuggingFace => object! {
                 "inputs": request.prompt,
@@ -1089,7 +1050,7 @@ pub struct SpeechReply {
     pub audio: String,
 }
 
-impl Decoder<crate::operation::AudioGeneration> for SpeechDecoder {
+impl Decoder<AudioGeneration> for SpeechDecoder {
     type Event = Vec<u8>;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
@@ -1100,10 +1061,8 @@ impl Decoder<crate::operation::AudioGeneration> for SpeechDecoder {
     fn decode(
         &mut self,
         event: Self::Event,
-        mut out: Out<'_, crate::operation::AudioGeneration>,
+        mut out: Out<'_, AudioGeneration>,
     ) -> Result<Flow, ProviderError> {
-        use base64::Engine;
-
         match self.body {
             // OpenAI and xAI answer with raw audio bytes; emit incrementally so
             // streaming calls yield chunks before EOF and unary calls fold them.
@@ -1114,29 +1073,24 @@ impl Decoder<crate::operation::AudioGeneration> for SpeechDecoder {
                 Ok(Flow::More)
             }
             SpeechBody::MiniMax => {
-                let reply = crate::providers::minimax::decode_reply::<
-                    crate::providers::minimax::audio_generation::SpeechReply,
-                >(&event)?;
+                let reply: minimax::audio_generation::SpeechReply = minimax::decode_reply(&event)?;
                 Ok(out.end(reply.into_response()?))
             }
             // Hyperbolic wraps it, base64-encoded, in a JSON envelope.
             SpeechBody::Hyperbolic => {
                 let reply = serde_json::from_slice::<SpeechReply>(&event)
                     .map_err(|error| ProviderError::Response(error.to_string()))?;
-                let audio = base64::prelude::BASE64_STANDARD
+                let audio = BASE64_STANDARD
                     .decode(&reply.audio)
                     .map_err(|error| ProviderError::Response(error.to_string()))?;
-                Ok(out.end(crate::audio_generation::AudioGenerationResponse::new(audio)))
+                Ok(out.end(AudioGenerationResponse::new(audio)))
             }
         }
     }
 
-    fn eof(
-        &mut self,
-        out: Out<'_, crate::operation::AudioGeneration>,
-    ) -> Result<Flow, ProviderError> {
+    fn eof(&mut self, out: Out<'_, AudioGeneration>) -> Result<Flow, ProviderError> {
         Ok(if self.body.raw() {
-            out.end(crate::audio_generation::AudioGenerationResponse::default())
+            out.end(AudioGenerationResponse::default())
         } else {
             Flow::More
         })
@@ -1144,7 +1098,7 @@ impl Decoder<crate::operation::AudioGeneration> for SpeechDecoder {
 }
 
 impl Wire for Speech {
-    type Op = crate::operation::AudioGeneration;
+    type Op = AudioGeneration;
     type Payload = Encoded;
     type Frame = WireFrame;
     type Decoder = SpeechDecoder;
@@ -1154,11 +1108,7 @@ impl Wire for Speech {
         Descriptor::new(self.provider.dialect.name).model(self.model.as_str())
     }
 
-    fn encode(
-        &self,
-        request: crate::audio_generation::AudioGenerationRequest,
-        mode: Mode,
-    ) -> Result<Encoded, EncodeError> {
+    fn encode(&self, request: AudioGenerationRequest, mode: Mode) -> Result<Encoded, EncodeError> {
         let speech = self.provider.dialect.quirks.speech_body;
         if speech != SpeechBody::OpenAi {
             if request.format.is_some() {
@@ -1221,7 +1171,10 @@ impl Wire for Speech {
         let uri = self.provider.uri_versioned(
             self.provider.dialect.quirks.audio_generation_path,
             self.provider.deployment(&self.model),
-            self.provider.speech_api_version(),
+            self.provider
+                .audio_api_version
+                .as_deref()
+                .or(self.provider.api_version.as_deref()),
         );
         let mut encoded = json_post_to(&self.provider, uri, &body)?;
         if mode == Mode::Streaming && speech.raw() {
@@ -1484,33 +1437,28 @@ impl Wire for Rerank {
     }
 
     fn decoder(&self) -> Self::Decoder {
-        DocumentDecoder::new(
-            |body| classify_untyped_line(body.as_bytes()),
-            |event| {
-                let usage = event
-                    .usage
-                    .map(|usage| crate::completion::Usage {
-                        input_tokens: Some(usage.prompt_tokens),
-                        total_tokens: Some(usage.total_tokens),
-                        ..Default::default()
-                    })
-                    .unwrap_or_default();
-                let results = event
-                    .results
-                    .into_iter()
-                    .map(|result| crate::rerank::RerankResult {
-                        index: result.index,
-                        document: result.document,
-                        relevance_score: result.relevance_score,
-                    })
-                    .collect();
-                Ok(crate::rerank::RerankResponse {
-                    model: event.model,
-                    usage,
-                    ..crate::rerank::RerankResponse::new(results)
+        DocumentDecoder::json(|event| {
+            let mut usage = crate::completion::Usage::new();
+            if let Some(counts) = event.usage {
+                usage = usage
+                    .input_tokens(counts.prompt_tokens)
+                    .total_tokens(counts.total_tokens);
+            }
+            let results = event
+                .results
+                .into_iter()
+                .map(|result| crate::rerank::RerankResult {
+                    index: result.index,
+                    document: result.document,
+                    relevance_score: result.relevance_score,
                 })
-            },
-        )
+                .collect();
+            Ok(crate::rerank::RerankResponse {
+                model: event.model,
+                usage,
+                ..crate::rerank::RerankResponse::new(results)
+            })
+        })
     }
 }
 

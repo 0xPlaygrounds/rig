@@ -146,16 +146,11 @@ impl std::fmt::Debug for Answer {
     }
 }
 
-enum Offered {
-    Form(Request<MultipartForm>),
-    Json(Request<Bytes>),
-}
-
 /// A session description offered to a provider, as the request that
 /// carries it: a provider's configuration builds one, and [`Offer::post`]
 /// sends it.
 pub struct Offer {
-    request: Offered,
+    request: Request<RequestBody>,
     read: fn(&http::HeaderMap, &[u8]) -> Result<Answer, ProviderError>,
 }
 
@@ -165,7 +160,7 @@ impl Offer {
         request: Request<MultipartForm>,
         read: fn(&http::HeaderMap, &[u8]) -> Result<Answer, ProviderError>,
     ) -> Self {
-        let request = Offered::Form(request);
+        let request = request.map(RequestBody::Multipart);
         Self { request, read }
     }
 
@@ -174,7 +169,7 @@ impl Offer {
         request: Request<Bytes>,
         read: fn(&http::HeaderMap, &[u8]) -> Result<Answer, ProviderError>,
     ) -> Self {
-        let request = Offered::Json(request);
+        let request = request.map(RequestBody::Bytes);
         Self { request, read }
     }
 
@@ -185,12 +180,8 @@ impl Offer {
     /// The provider's refusal, with its status and body, the transport's
     /// error, or a reply that holds no answer.
     pub async fn post<H: HttpClientExt>(self, http: &H) -> Result<Answer, ProviderError> {
-        let request = match self.request {
-            Offered::Form(request) => request.map(RequestBody::Multipart),
-            Offered::Json(request) => request.map(RequestBody::Bytes),
-        };
         let sent = async {
-            let response = http_client::reject_non_success(http.send(request).await?).await?;
+            let response = http_client::reject_non_success(http.send(self.request).await?).await?;
             let (reply, body) = response.into_parts();
             Ok::<_, http_client::Error>((reply, body.read_all().await?))
         };
@@ -368,17 +359,11 @@ impl std::fmt::Display for LiveApiError {
 impl std::error::Error for LiveApiError {}
 
 fn map_live_http_error(err: http_client::Error) -> LiveApiError {
-    match err {
-        http_client::Error::InvalidStatusCodeWithDetails { status, .. } => {
-            LiveApiError::Http { status }
-        }
-        http_client::Error::Transient(_) | http_client::Error::StreamEnded => {
-            LiveApiError::Transport { retryable: true }
-        }
-        http_client::Error::Protocol(_)
-        | http_client::Error::InvalidContentType(_)
-        | http_client::Error::Permanent(_)
-        | _ => LiveApiError::Transport { retryable: false },
+    match err.non_success_status() {
+        Some(status) => LiveApiError::from_status(status),
+        None => LiveApiError::Transport {
+            retryable: err.is_transient(),
+        },
     }
 }
 

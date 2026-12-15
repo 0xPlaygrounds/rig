@@ -179,11 +179,7 @@ impl Wire for GoogleTts {
     type Reassembler = rig_core::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
-        let desc = Descriptor::new(PROVIDER_NAME);
-        match &self.model {
-            Some(model) => desc.model(model.as_str()),
-            None => desc,
-        }
+        Descriptor::new(PROVIDER_NAME).model(self.model.as_deref())
     }
 
     fn encode(&self, request: AudioGenerationRequest, _mode: Mode) -> Result<Encoded, EncodeError> {

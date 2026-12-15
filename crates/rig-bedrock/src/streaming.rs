@@ -159,25 +159,22 @@ impl Open {
         };
         Some(match self {
             Self::Text { text, citations } if citations.is_empty() => {
-                return raw.then(|| field("text", Value::String(text)));
+                return raw.then(|| field("text", text));
             }
             Self::Text { text, citations } => whole.cloned().unwrap_or_else(|| {
-                let content = vec![field("text", Value::String(text))];
-                let fields = Map::from_iter([
-                    ("content".to_owned(), Value::Array(content)),
-                    ("citations".to_owned(), Value::Array(citations)),
+                let content = vec![field("text", text)];
+                let fields = crate::request::object([
+                    ("content", Value::Array(content)),
+                    ("citations", Value::Array(citations)),
                 ]);
-                field("citationsContent", Value::Object(fields))
+                field("citationsContent", fields)
             }),
             Self::Reasoning {
                 redacted: Some(chunks),
                 ..
             } if !raw || !chunks.is_empty() => whole.cloned().unwrap_or_else(|| {
                 let redacted = joined(&chunks, projection);
-                field(
-                    "reasoningContent",
-                    field("redactedContent", Value::String(redacted)),
-                )
+                field("reasoningContent", field("redactedContent", redacted))
             }),
             Self::Reasoning {
                 text, signature, ..
@@ -188,15 +185,11 @@ impl Open {
                 if let Some(block) = whole {
                     return Some(block.clone());
                 }
-                let mut reasoning = Map::new();
-                reasoning.insert("text".to_owned(), Value::String(text));
-                if let Some(signature) = signature {
-                    reasoning.insert("signature".to_owned(), Value::String(signature));
-                }
-                field(
-                    "reasoningContent",
-                    field("reasoningText", Value::Object(reasoning)),
-                )
+                let reasoning = crate::request::object([
+                    ("text", text.into()),
+                    ("signature", signature.into()),
+                ]);
+                field("reasoningContent", field("reasoningText", reasoning))
             }
             Self::Call {
                 hosted,
@@ -213,25 +206,25 @@ impl Open {
                     return None;
                 };
                 fields.insert("input".to_owned(), input);
-                field("toolUse", Value::Object(fields))
+                field("toolUse", fields)
             }
             Self::RawResult {
                 mut fields,
                 content,
             } => {
                 fields.insert("content".to_owned(), Value::Array(content));
-                field("toolResult", Value::Object(fields))
+                field("toolResult", fields)
             }
             Self::RawImage { mut fields, chunks } => {
                 if !chunks.is_empty() {
                     fields.insert(
                         "source".to_owned(),
-                        field("bytes", Value::String(joined(&chunks, projection))),
+                        field("bytes", joined(&chunks, projection)),
                     );
                 }
-                field("image", Value::Object(fields))
+                field("image", fields)
             }
-            Self::Other { kind, fields } => field(&kind, Value::Object(fields)),
+            Self::Other { kind, fields } => field(kind, fields),
             Self::Image | Self::Opaque => return None,
         })
     }
@@ -245,8 +238,8 @@ pub struct StreamState {
 }
 
 /// Wrap an assembled field without serializing its subtree again.
-fn field(key: &str, value: Value) -> Value {
-    Value::Object(Map::from_iter([(key.to_owned(), value)]))
+fn field(key: impl Into<String>, value: impl Into<Value>) -> Value {
+    Value::Object(Map::from_iter([(key.into(), value.into())]))
 }
 
 /// The one key of a Converse union and its value.
@@ -379,9 +372,7 @@ impl StreamState {
             ("toolResult", Open::Opaque) => {
                 return out.edit(index, |item| {
                     if let Some(at) = item.get_mut("toolResult") {
-                        let mut merged = Map::with_capacity(1);
-                        merged.insert("content".to_owned(), body.clone());
-                        merge(at, &merged);
+                        merge(at, &Map::from_iter([("content".to_owned(), body.clone())]));
                     }
                 });
             }
@@ -450,7 +441,7 @@ impl StreamState {
                         .and_then(|fields| remove_preserving_order(fields, "input"));
                     self.start(&mut out, index, &field("toolUse", start))?;
                     let input = input.as_ref().map(Value::to_string);
-                    self.delta(&mut out, index, kind, &field("input", input.into()))?;
+                    self.delta(&mut out, index, kind, &field("input", input))?;
                 }
                 _ => {
                     // Opaque blocks already have their complete item.

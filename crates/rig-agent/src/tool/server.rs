@@ -82,18 +82,18 @@ impl ToolServerState {
         });
     }
 
+    fn published(&self, name: &str, key: &HandlerKey) -> bool {
+        self.bindings.get(key).is_some_and(|owner| owner == name)
+    }
+
     /// Take the key of `name`'s registration off the tables, unless a later
     /// registration was published under it.
     fn unpublish(&mut self, name: &str, replacement: Option<&HandlerKey>) {
         if let Some(tool) = self.toolset.get(name)
             && Some(tool.key().raw()) != replacement
-            && self
-                .bindings
-                .get(tool.key().raw())
-                .is_some_and(|owner| owner == name)
+            && self.published(name, tool.key().raw())
+            && let Some((key, _)) = self.bindings.remove_entry(tool.key().raw())
         {
-            let key = tool.key().raw().clone();
-            self.bindings.remove(&key);
             self.for_each_table(|table| {
                 table.deregister(&key);
             });
@@ -103,34 +103,20 @@ impl ToolServerState {
     /// Insert a registration under a fresh generation, publishing it.
     fn register(
         &mut self,
-        tool: RegisteredTool,
+        mut tool: RegisteredTool,
         always_exposed: bool,
         generation: Option<ManagedToolToken>,
     ) -> String {
-        let name = tool.name();
-        // A registration under the default `tool:<name>` key gets a fresh
-        // generation; an explicit key (a replayer's recorded key, a host's
-        // own) is served as given.
-        let tool = if *tool.key().raw() == rig_core::effect::tool_key(&tool.definition().name) {
-            let key = self.generation_key(&name);
-            tool.with_key(key)
-        } else {
-            tool
-        };
+        let name = tool.definition().name.as_str().to_owned();
+        if tool.key().as_str().strip_prefix("tool:") == Some(name.as_str()) {
+            tool = tool.with_key(self.generation_key(&name));
+        }
         // An explicit key that is the live key replaces the handler in place.
         let key = tool.key().raw();
         self.unpublish(&name, Some(key));
         self.publish(key, tool.handler());
-        self.bindings.insert(key.clone(), name.clone());
-        self.toolset.insert_registration(
-            name.clone(),
-            super::registry::ToolRegistration {
-                tool,
-                always_exposed,
-                generation,
-            },
-        );
-        name
+        self.bindings.insert(key.clone(), name);
+        self.toolset.register(tool, always_exposed, generation)
     }
 
     fn register_managed(&mut self, tool: DynamicTool) -> (String, ManagedToolToken) {
@@ -167,11 +153,7 @@ impl ToolServerState {
 
     fn attach(&mut self, table: &Handlers) {
         for (name, tool) in self.toolset.iter() {
-            if self
-                .bindings
-                .get(tool.key().raw())
-                .is_some_and(|owner| owner == name)
-            {
+            if self.published(name, tool.key().raw()) {
                 register_generated(
                     table.register_erased(tool.key().raw().clone(), tool.handler().clone()),
                 );

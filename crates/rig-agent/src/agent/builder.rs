@@ -85,7 +85,7 @@ impl AgentHook for DynamicContext {
 
 /// Each pending handler owns the destination for its owner-qualified key.
 enum Binding {
-    Default(ModelRef),
+    Default,
     Route(ModelRef),
     Context(Arc<OnceLock<Key<RetrieveQuery>>>),
 }
@@ -202,8 +202,8 @@ impl AgentBuilder {
     /// keeping its other fields. See
     /// [`Self::options`] for the order of calls.
     pub fn stop<S: Into<String>>(mut self, stop: impl IntoIterator<Item = S>) -> Self {
-        self.config.spec_mut().options =
-            std::mem::take(&mut self.config.spec_mut().options).stop(stop);
+        let options = &mut self.config.spec_mut().options;
+        *options = std::mem::take(options).stop(stop);
         self
     }
 
@@ -301,8 +301,8 @@ impl AgentBuilder {
         );
         for (binding, handler) in stage.pending {
             let key = match binding {
-                Binding::Default(label) => {
-                    config.model_key = config.model_key_for(label.as_str());
+                Binding::Default => {
+                    config.model_key = config.key(handler.key().as_str());
                     config.model_key.raw().clone()
                 }
                 Binding::Route(label) => {
@@ -351,14 +351,10 @@ impl AgentBuilder {
         label: impl Into<ModelRef>,
         model: impl Into<rig_core::DynModel<rig_core::operation::Completion>>,
     ) -> Self {
-        let label = label.into();
-        let handler = ErasedHandler::new(ModelAdapter::new(label.clone(), model.into()));
+        let handler = ErasedHandler::new(ModelAdapter::new(label, model));
         // Register first so an explicit route of the same name still wins.
-        let mut builder = Self::start(Handlers::default(), HandlerKey::from(label.as_str()));
-        builder
-            .stage
-            .pending
-            .push((Binding::Default(label), handler));
+        let mut builder = Self::start(Handlers::default(), handler.key().clone());
+        builder.stage.pending.push((Binding::Default, handler));
         builder
     }
 
@@ -389,28 +385,26 @@ impl AgentBuilder {
         self
     }
 
-    fn map_tools(mut self, add: impl FnOnce(ToolServer) -> ToolServer) -> Self {
-        self.stage.tools = add(std::mem::take(&mut self.stage.tools));
+    /// Add a typed tool, dynamic tool or existing registration.
+    pub fn tool(mut self, tool: impl Into<RegisteredTool>) -> Self {
+        self.stage.tools = self.stage.tools.tool(tool);
         self
     }
 
-    /// Add a typed tool, dynamic tool or existing registration.
-    pub fn tool(self, tool: impl Into<RegisteredTool>) -> Self {
-        self.map_tools(|tools| tools.tool(tool))
-    }
-
     /// Add tools in iteration order.
-    pub fn tools<T: Into<RegisteredTool>>(self, tools: impl IntoIterator<Item = T>) -> Self {
-        self.map_tools(|server| server.tools(tools))
+    pub fn tools<T: Into<RegisteredTool>>(mut self, tools: impl IntoIterator<Item = T>) -> Self {
+        self.stage.tools = self.stage.tools.tools(tools);
+        self
     }
 
     /// Add retrievable tools chosen per request by `index`.
-    pub fn retrieved_tools<I, F>(self, sample: usize, index: I, toolset: ToolSet) -> Self
+    pub fn retrieved_tools<I, F>(mut self, sample: usize, index: I, toolset: ToolSet) -> Self
     where
         I: VectorStoreIndex<Filter = F> + 'static,
         F: DynamicSearchFilter + WasmCompatSend + WasmCompatSync + 'static,
     {
-        self.map_tools(|tools| tools.retrieved_tools(sample, index, toolset))
+        self.stage.tools = self.stage.tools.retrieved_tools(sample, index, toolset);
+        self
     }
 }
 

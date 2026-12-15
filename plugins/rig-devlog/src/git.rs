@@ -458,39 +458,35 @@ impl GitStore {
             format!("100644 blob {devlog_blob}\tdevlog.md\n100644 blob {state_blob}\tstate.json\n");
         let tree = git.input(&["mktree"], tree_spec.into_bytes())?;
 
-        let mut parents = Vec::new();
-        parents.extend(self.observed.devlog.as_deref());
+        let last = state.runs.last();
+        let issue = state.issue.as_deref().unwrap_or("session");
+        let (run, outcome) = last.map_or((0, "update"), |r| (r.run, r.outcome.label()));
+        let message = format!("devlog({issue}): run {run} ({outcome})");
         // The saved code must remain fetchable even if the issue branch was never pushed.
-        if state
-            .runs
-            .last()
-            .is_some_and(|run| run.outcome.should_capture_wip())
-        {
-            parents.extend(state.head.as_deref());
-        }
-        let commit = git.create_commit(&tree, parents, &commit_message(state))?;
+        let capture = last.is_some_and(|run| run.outcome.should_capture_wip());
+        let head = state.head.as_deref().filter(|_| capture);
+        let parents = [self.observed.devlog.as_deref(), head]
+            .into_iter()
+            .flatten();
+        let commit = git.create_commit(&tree, parents, &message)?;
         let next = RefPair {
             devlog: Some(commit.clone()),
             wip: wip.map(str::to_owned),
         };
         let remote = self.active_remote(git);
-        let pushed = self.remote.is_some();
-        let result = self
-            .update_local(git, &self.observed, &next)
-            .and_then(|()| {
-                if !pushed {
-                    return Ok(());
-                }
-                match (remote, &self.remote_at_load) {
-                    (Some(name), Some(expected)) => self.push_pair(git, name, expected, &next),
-                    _ => Err(GitError::CommandFailed {
-                        args: "push".into(),
-                        stderr: "the configured remote or its startup ref versions are unavailable"
-                            .into(),
-                    }),
-                }
-            });
-        if let Err(err) = result {
+        let publish = || {
+            self.update_local(git, &self.observed, &next)?;
+            match (remote, &self.remote_at_load) {
+                (Some(name), Some(expected)) => self.push_pair(git, name, expected, &next),
+                _ if self.remote.is_none() => Ok(()),
+                _ => Err(GitError::CommandFailed {
+                    args: "push".into(),
+                    stderr: "the configured remote or its startup ref versions are unavailable"
+                        .into(),
+                }),
+            }
+        };
+        if let Err(err) = publish() {
             let refs = git.retain(&next)?;
             let location = remote
                 .filter(|name| git.publish_recovery(name, &refs).is_ok())
@@ -500,11 +496,10 @@ impl GitStore {
                 detail: err.to_string(),
             });
         }
-        let url = pushed.then(|| self.blob_url(git, &commit)).flatten();
         Ok(SavedDevlog {
+            url: self.blob_url(git, &commit),
             commit,
-            url,
-            pushed,
+            pushed: remote.is_some(),
         })
     }
 
@@ -536,24 +531,31 @@ impl GitStore {
         Ok(fetched)
     }
 
+    fn ref_updates<T>(
+        &self,
+        old: &RefPair,
+        new: &RefPair,
+        render: impl Fn(&str, Option<&str>, Option<&str>) -> T,
+    ) -> [T; 2] {
+        [
+            render(&self.ref_name, old.devlog.as_deref(), new.devlog.as_deref()),
+            render(
+                &wip_ref_for(&self.ref_name),
+                old.wip.as_deref(),
+                new.wip.as_deref(),
+            ),
+        ]
+    }
+
     fn update_local(&self, git: Git<'_>, old: &RefPair, new: &RefPair) -> Result<(), GitError> {
-        let wip_ref = wip_ref_for(&self.ref_name);
-        let mut commands = String::new();
-        for (name, before, after) in [
-            (&self.ref_name, &old.devlog, &new.devlog),
-            (&wip_ref, &old.wip, &new.wip),
-        ] {
-            let line = match (before, after) {
-                (Some(old), Some(new)) if old == new => format!("verify {name} {old}"),
-                (Some(old), Some(new)) => format!("update {name} {new} {old}"),
-                (None, Some(new)) => format!("create {name} {new}"),
-                (Some(old), None) => format!("delete {name} {old}"),
-                (None, None) => format!("verify {name}"),
-            };
-            commands.push_str(&line);
-            commands.push('\n');
-        }
-        git.input(&["update-ref", "--stdin"], commands.into_bytes())
+        let commands = self.ref_updates(old, new, |name, before, after| match (before, after) {
+            (Some(old), Some(new)) if old == new => format!("verify {name} {old}\n"),
+            (Some(old), Some(new)) => format!("update {name} {new} {old}\n"),
+            (None, Some(new)) => format!("create {name} {new}\n"),
+            (Some(old), None) => format!("delete {name} {old}\n"),
+            (None, None) => format!("verify {name}\n"),
+        });
+        git.input(&["update-ref", "--stdin"], commands.concat().into_bytes())
             .map(|_| ())
     }
 
@@ -564,18 +566,11 @@ impl GitStore {
         old: &RefPair,
         new: &RefPair,
     ) -> Result<(), GitError> {
-        let wip_ref = wip_ref_for(&self.ref_name);
-        let lease = format!(
-            "--force-with-lease={}:{}",
-            self.ref_name,
-            old.devlog.as_deref().unwrap_or("")
-        );
-        let wip_lease = format!(
-            "--force-with-lease={wip_ref}:{}",
-            old.wip.as_deref().unwrap_or("")
-        );
-        let devlog = format!("{}:{}", new.devlog.as_deref().unwrap_or(""), self.ref_name);
-        let wip = format!("{}:{wip_ref}", new.wip.as_deref().unwrap_or(""));
+        let [(lease, devlog), (wip_lease, wip)] =
+            self.ref_updates(old, new, |name, before, after| {
+                let lease = format!("--force-with-lease={name}:{}", before.unwrap_or(""));
+                (lease, format!("{}:{name}", after.unwrap_or("")))
+            });
         git.remote().checked(&[
             "push", "--atomic", "--quiet", &lease, &wip_lease, remote, &devlog, &wip,
         ])?;
@@ -787,7 +782,7 @@ impl<'a> Git<'a> {
                 let recovery = recover(local)?;
                 warn!("devlog: divergent local handoff retained at {}", recovery);
             }
-        } else if local.devlog == remote.devlog && local.wip.is_some() && local.wip != remote.wip {
+        } else if local.devlog == remote.devlog && local.wip.is_some() {
             // Legacy WIP commits can be siblings even when created by consecutive local runs.
             if remote.wip.is_some() {
                 let recovery = recover(remote)?;
@@ -864,36 +859,32 @@ impl<'a> Git<'a> {
             args: "restore workspace".to_owned(),
             stderr,
         };
-        let local_ref = branch.map(|name| format!("refs/heads/{name}"));
-        if let Some(name) = &local_ref {
+        let local = branch.map(|name| (name, format!("refs/heads/{name}")));
+        let tracking = if let Some((branch, name)) = &local {
             self.checked(&["check-ref-format", name])?;
-        }
-        let tracking =
-            if let (Some(branch), Some(name), Some(remote)) = (branch, &local_ref, remote) {
+            if let Some(remote) = remote {
                 fetch(remote, name);
-                self.commit_oid(&format!("refs/remotes/{remote}/{branch}"))?
+                let upstream = format!("refs/remotes/{remote}/{branch}");
+                self.commit_oid(&upstream)?.map(|oid| (upstream, oid))
             } else {
                 None
-            };
-        let saved = if let Some(oid) = saved_head {
-            let mut commit = None;
-            if matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
-                commit = self.commit_oid(oid)?;
-                if commit.is_none()
-                    && let Some(remote) = remote
-                {
-                    fetch(remote, oid);
-                    commit = self.commit_oid(oid)?;
-                }
             }
-            if commit.is_none() {
-                return Err(failure("saved workspace commit is unavailable".to_owned()));
-            }
-            commit
         } else {
             None
         };
-        let (Some(branch), Some(local_ref)) = (branch, local_ref) else {
+        let resolve = |oid: &str| {
+            let unavailable = || failure("saved workspace commit is unavailable".to_owned());
+            if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(unavailable());
+            }
+            if let Some(commit) = self.commit_oid(oid)? {
+                return Ok(commit);
+            }
+            fetch(remote.ok_or_else(unavailable)?, oid);
+            self.commit_oid(oid)?.ok_or_else(unavailable)
+        };
+        let saved = saved_head.map(resolve).transpose()?;
+        let Some((branch, local_ref)) = local else {
             if let Some(saved) = saved.as_deref()
                 && !self.is_ancestor(saved, "HEAD")
             {
@@ -902,20 +893,19 @@ impl<'a> Git<'a> {
             return Ok(());
         };
         let local = self.commit_oid(&local_ref)?;
+        let local = local.as_deref();
+        let tracked = tracking.as_ref().map(|(_, oid)| oid.as_str());
         let mut target = saved
             .as_deref()
-            .or(local.as_deref())
-            .or(tracking.as_deref())
+            .or(local)
+            .or(tracked)
             .ok_or_else(|| failure(format!("saved branch `{branch}` is unavailable")))?;
-        for candidate in [tracking.as_deref(), local.as_deref()]
-            .into_iter()
-            .flatten()
-        {
+        for candidate in [tracked, local].into_iter().flatten() {
             if self.is_ancestor(target, candidate) {
                 target = candidate;
             }
         }
-        if let Some(local) = local.as_deref() {
+        if let Some(local) = local {
             if !self.is_ancestor(local, target) {
                 return Err(failure(format!(
                     "local branch `{branch}` diverges from the saved workspace"
@@ -927,11 +917,10 @@ impl<'a> Git<'a> {
             if local != target {
                 self.checked(&["merge", "--ff-only", target])?;
             }
-        } else if let Some(remote) = remote
-            && tracking.as_deref() == Some(target)
+        } else if let Some((upstream, oid)) = &tracking
+            && oid == target
         {
-            let upstream = format!("refs/remotes/{remote}/{branch}");
-            self.checked(&["switch", "-c", branch, "--track", &upstream])?;
+            self.checked(&["switch", "-c", branch, "--track", upstream])?;
         } else {
             self.checked(&["switch", "-c", branch, target])?;
         }
@@ -1066,13 +1055,6 @@ fn porcelain_paths(status: &[u8]) -> impl Iterator<Item = &str> {
             old_path = xy.starts_with(['R', 'C']) || xy.ends_with(['R', 'C']);
             Some(path)
         })
-}
-
-fn commit_message(state: &DevlogState) -> String {
-    let issue = state.issue.as_deref().unwrap_or("session");
-    let run = state.runs.last().map_or(0, |r| r.run);
-    let outcome = state.runs.last().map_or("update", |r| r.outcome.label());
-    format!("devlog({issue}): run {run} ({outcome})")
 }
 
 struct TempFileGuard(PathBuf);

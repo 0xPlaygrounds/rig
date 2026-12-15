@@ -43,10 +43,9 @@ fn typed_metadata_columns() -> Vec<SqliteMetadataColumn> {
 
 #[test]
 fn json_column_text_decodes_to_json_object() -> anyhow::Result<()> {
-    let column = Column::new("metadata", "JSON");
-    let value = sqlite_column_value_to_json(
+    let column = DecodedColumn::from_column(Column::new("metadata", "JSON"));
+    let value = column.decode(
         0,
-        &column,
         ValueRef::Text(br#"{"knowledge_doc_id":361,"knowledge_id":1,"user_id":1}"#),
     )?;
 
@@ -65,10 +64,9 @@ fn json_column_text_decodes_to_json_object() -> anyhow::Result<()> {
 
 #[test]
 fn text_column_json_looking_text_stays_string() -> anyhow::Result<()> {
-    let column = Column::new("metadata", "TEXT");
-    let value = sqlite_column_value_to_json(
+    let column = DecodedColumn::from_column(Column::new("metadata", "TEXT"));
+    let value = column.decode(
         0,
-        &column,
         ValueRef::Text(br#"{"knowledge_doc_id":361,"knowledge_id":1,"user_id":1}"#),
     )?;
 
@@ -83,8 +81,8 @@ fn text_column_json_looking_text_stays_string() -> anyhow::Result<()> {
 
 #[test]
 fn json_column_invalid_text_returns_conversion_error() -> anyhow::Result<()> {
-    let column = Column::new("metadata", "JSON");
-    let err = match sqlite_column_value_to_json(0, &column, ValueRef::Text(b"not json")) {
+    let column = DecodedColumn::from_column(Column::new("metadata", "JSON"));
+    let err = match column.decode(0, ValueRef::Text(b"not json")) {
         Ok(value) => anyhow::bail!("invalid JSON column text should fail, got {value:?}"),
         Err(err) => err,
     };
@@ -119,8 +117,8 @@ fn serde_json_value_column_value_round_trips_json_column() -> anyhow::Result<()>
         }
     };
 
-    let column = Column::new("metadata", "JSON");
-    let round_trip = sqlite_column_value_to_json(0, &column, ValueRef::Text(text.as_bytes()))?;
+    let column = DecodedColumn::from_column(Column::new("metadata", "JSON"));
+    let round_trip = column.decode(0, ValueRef::Text(text.as_bytes()))?;
     anyhow::ensure!(
         round_trip == value,
         "serde_json::Value should round-trip through a JSON column, got {round_trip:?}"
