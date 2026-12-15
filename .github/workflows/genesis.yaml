@@ -111,3 +111,41 @@ jobs:
           path: ${{ runner.temp }}/out
           retention-days: 3
           if-no-files-found: error
+  receipt:
+    if: >-
+      github.event.repository.visibility == 'public' &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'research/genesis'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      RIG_PROVIDER_TEST_MODE: replay
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Discriminate an accepted reply from another model call
+        shell: bash
+        run: |
+          path=crates/rig-agent/tests/accepted_receipt.rs
+          test ! -e "$path"
+          cp .github/genesis/fixture/resume.rs.in "$path"
+          log="$RUNNER_TEMP/receipt.log"
+          if cargo test --locked -p rig-agent --test accepted_receipt -- --nocapture 2>&1 | tee "$log"; then
+            echo 'The predicted loss did not reproduce.'
+            exit 1
+          fi
+          grep -Fq 'resumed stream returned "", unary returned "done"' "$log"
+          grep -Fq 'test result: FAILED. 0 passed; 1 failed; 0 ignored' "$log"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: receipt
+          path: ${{ runner.temp }}/receipt.log
+          retention-days: 3
+          if-no-files-found: error
