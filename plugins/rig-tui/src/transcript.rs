@@ -788,12 +788,6 @@ impl<'a> ShownEntries<'a> {
     pub(crate) fn of_id(&self, id: MessageId) -> Option<usize> {
         self.ids.get(&id).copied()
     }
-
-    /// Where the archived entry `id` is among them.
-    pub(crate) fn of_archived(&self, id: MessageId) -> Option<usize> {
-        let at = self.of_id(id)?;
-        self.ordered.get(at)?.archived.then_some(at)
-    }
 }
 
 /// One message's look: its lines and where its items are in them, and

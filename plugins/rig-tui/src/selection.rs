@@ -9,6 +9,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::Modifier;
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::editor::word_grapheme;
 use super::pane::PaneState;
 use super::view::{DrawnLine, join_rows, unwrapped_row};
 
@@ -554,22 +555,17 @@ fn token_at(text: &str, at: usize) -> Option<Range<usize>> {
         return Some(path_range);
     }
 
-    fn word(g: &str) -> bool {
-        g.starts_with(|c: char| c.is_alphanumeric() || c == '_')
-    }
-    let identifier = |g: &str| word(g) || g == "-";
+    let identifier = |g: &str| word_grapheme(g) || g == "-";
     let run = |part: fn(&str) -> bool| {
         let start = before
-            .grapheme_indices(true)
+            .graphemes(true)
             .rev()
-            .take_while(|(_, g)| part(g))
-            .last()
-            .map_or(hit, |(i, _)| i);
+            .take_while(|g| part(g))
+            .fold(hit, |at, g| at - g.len());
         let end = after
-            .grapheme_indices(true)
-            .take_while(|(_, g)| part(g))
-            .last()
-            .map_or(hit, |(i, g)| hit + i + g.len());
+            .graphemes(true)
+            .take_while(|g| part(g))
+            .fold(hit, |at, g| at + g.len());
         start..end
     };
     if identifier(glyph) {
@@ -582,7 +578,7 @@ fn token_at(text: &str, at: usize) -> Option<Range<usize>> {
             return Some(range);
         }
     }
-    Some(run(|g| !word(g) && !g.trim().is_empty()))
+    Some(run(|g| !word_grapheme(g) && !g.trim().is_empty()))
 }
 
 fn path_delimiter(c: char) -> bool {

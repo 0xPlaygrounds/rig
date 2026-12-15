@@ -238,13 +238,14 @@ impl CompletionKind {
 pub(crate) enum CompletionState {
     #[default]
     Idle,
-    Open(Completion),
+    /// Shared with the filter snapshot until navigation changes the selection.
+    Open(Arc<Completion>),
     DismissedAt(usize),
     AfterPaste(String),
 }
 
 impl CompletionState {
-    pub(crate) fn open(&self) -> Option<&Completion> {
+    pub(crate) fn open(&self) -> Option<&Arc<Completion>> {
         match self {
             Self::Open(c) => Some(c),
             Self::Idle | Self::DismissedAt(_) | Self::AfterPaste(_) => None,
@@ -254,7 +255,7 @@ impl CompletionState {
     /// The open list, while `input` is still as it was listed for: text
     /// typed or a cursor moved since leaves it for another input, which no
     /// key acts on.
-    pub(crate) fn open_for(&self, input: &Editor) -> Option<&Completion> {
+    pub(crate) fn open_for(&self, input: &Editor) -> Option<&Arc<Completion>> {
         self.open().filter(|open| open.applies(input))
     }
 
@@ -271,7 +272,10 @@ impl CompletionState {
             InputAction::Up | InputAction::Down => {
                 let step = if action == InputAction::Up { -1 } else { 1 };
                 let last = list.items.len().saturating_sub(1);
-                list.selected = list.selected.saturating_add_signed(step).min(last);
+                let selected = list.selected.saturating_add_signed(step).min(last);
+                if selected != list.selected {
+                    Arc::make_mut(list).selected = selected;
+                }
             }
             InputAction::Stop => *self = Self::DismissedAt(list.start),
             InputAction::Send if list.is_exact() => return false,
@@ -308,12 +312,6 @@ struct IndexedRoot {
 /// The paths a walk found, or `None` when it failed, on the walk's entity.
 #[derive(Component)]
 pub(crate) struct WalkedPaths(Option<Arc<Vec<String>>>);
-
-impl From<Option<Vec<String>>> for WalkedPaths {
-    fn from(paths: Option<Vec<String>>) -> Self {
-        Self(paths.map(Arc::new))
-    }
-}
 
 impl FileIndex {
     pub(crate) fn paths(&self) -> &[String] {
@@ -357,13 +355,10 @@ impl FileIndex {
                 .map_err(|failure| rig_core::tool::ToolExecutionError::other(failure.to_string()))
         });
         let walk = async move {
-            match walk.await {
-                Ok(paths) => Some(paths),
-                Err(failure) => {
-                    warn!("could not list the project's files: {failure}");
-                    None
-                }
-            }
+            let paths = walk.await.inspect_err(|failure| {
+                warn!("could not list the project's files: {failure}");
+            });
+            WalkedPaths(paths.ok().map(Arc::new))
         };
         let pool = IoTaskPool::get_or_init(TaskPool::default);
         let walking = Running::spawn_into::<WalkedPaths, _>(pool, wake, walk);
@@ -627,7 +622,7 @@ pub(crate) fn update(
         }
         completion.map_or(CompletionState::Idle, |mut list| {
             list.listed_for = (input.text().to_owned(), input.cursor());
-            CompletionState::Open(list)
+            CompletionState::Open(Arc::new(list))
         })
     })();
 }
