@@ -139,11 +139,17 @@ fn scene_references_control_which_workers_see_the_baseline() {
 
 #[test]
 fn guest_delegates_to_different_providers_and_only_the_exhausted_worker_switches() {
+    let root = scratch_dir("rust-codemode-routes");
+    check_routes(&root, None, &["echo"]);
+    check_routes(&root, Some(RunTools::new([RUN_RUST, "task"])), &[]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn check_routes(root: &Path, run: Option<RunTools>, sibling_tools: &[&str]) {
     use rig_core::test_utils::{MockError, MockStreamEvent};
     use rig_harness::prelude::Settings;
     use rig_harness_test_support::scripted_models;
 
-    let root = scratch_dir("rust-codemode-routes");
     let code = r#"fn main() -> Result<(), Box<dyn std::error::Error>> {
         use rig_host::Worker;
         let blind = Worker { model: Some("claude-code/primary"), tools: Some(&[]), ..Worker::default() };
@@ -172,7 +178,10 @@ fn guest_delegates_to_different_providers_and_only_the_exhausted_worker_switches
     let fallback = Model::from_stream_turns([reply("replacement")]);
     let other = Model::from_stream_turns([reply("original")]);
     let (mut app, wake) = app_on(&MemoryStore::default());
-    app.insert_resource(RigHome(Home::at(&root)))
+    if let Some(run) = run {
+        app.insert_resource(run);
+    }
+    app.insert_resource(RigHome(Home::at(root)))
         .insert_resource(scripted_models([
             ("codex/parent", &parent),
             ("claude-code/primary", &primary),
@@ -180,7 +189,7 @@ fn guest_delegates_to_different_providers_and_only_the_exhausted_worker_switches
             ("muse/other", &other),
         ]))
         .insert_resource(Settings::from_toml(
-            "[subagents]\ntools = [\"echo\"]\n[subagent_fallback]\n\"claude-code/primary\" = [\"grok-build/next\"]",
+            "[subagents]\ntools = [\"echo\", \"run_rust\"]\n[subagent_fallback]\n\"claude-code/primary\" = [\"grok-build/next\"]",
         ))
         .add_plugins((AgentPlugin, SessionLogPlugin, RustCodeModePlugin))
         .add_open_tool("echo", "Echo text.", ToolOptions::default(), echo)
@@ -206,17 +215,28 @@ fn guest_delegates_to_different_providers_and_only_the_exhausted_worker_switches
         text.is_some_and(|t| t.contains("replacement / original") && t.contains("exit code 0")),
         "{text:?}"
     );
-    // Check the requests each provider actually received. The exhausted worker
-    // keeps its empty grant after fallback; its sibling inherits the default.
-    for (worker, has_echo) in [(&primary, false), (&fallback, false), (&other, true)] {
-        let requests = worker.requests();
-        assert_eq!(requests.len(), 1);
-        let tools: Vec<_> = requests
-            .iter()
-            .flat_map(|request| &request.tools)
-            .map(|tool| tool.name.as_str())
-            .collect();
-        assert_eq!(tools, if has_echo { vec!["echo"] } else { vec![] });
+    let mut parent_tools = vec![RUN_RUST, "task"];
+    parent_tools.extend_from_slice(sibling_tools);
+    parent_tools.sort_unstable();
+    assert_eq!(first_tools(&parent), parent_tools);
+    // No worker can inherit run_rust from the program. Explicit empty tools
+    // survive fallback. The sibling's default echo is subject to the run grant.
+    for worker in [&primary, &fallback, &other] {
+        assert_eq!(worker.request_count(), 1);
     }
-    let _ = std::fs::remove_dir_all(root);
+    assert!(first_tools(&primary).is_empty());
+    assert!(first_tools(&fallback).is_empty());
+    assert_eq!(first_tools(&other), sibling_tools);
+}
+
+fn first_tools(model: &Model<MockScript, MockRuntime>) -> Vec<String> {
+    let mut tools: Vec<_> = model
+        .requests()
+        .first()
+        .into_iter()
+        .flat_map(|request| &request.tools)
+        .map(|tool| tool.name.to_string())
+        .collect();
+    tools.sort_unstable();
+    tools
 }

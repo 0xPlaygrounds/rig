@@ -54,7 +54,8 @@ const DESCRIPTION: &str = "Run native Rust or Cargo without a shell. Unsandboxed
      For mixed tools or models, `rig_host::parallel(array, |item| ...)` preserves each result in input order. \
      `rig_host::Worker { model: Some(model), tools: Some(&[]), ..Default::default() }` can \
      `.delegate(title, prompt)` or `.report(title, prompt, &[&prior])` for declared links. \
-     Supply evidence in the prompt. Empty tools retain implicit communication tools. \
+     Workers started here cannot run code mode. Supply evidence in the prompt. \
+     Empty tools retain only available messaging tools. \
      Give full instructions in each prompt, not the title. Returns build errors or the program's \
      interleaved stdout and stderr and its exit code. When a preview names a full output file, \
      inspect it with `std::fs` instead of repeating the command.";

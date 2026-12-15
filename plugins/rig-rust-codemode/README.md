@@ -163,17 +163,27 @@ answer (`delegate`) or a linkable `Report` (`report`). Omitting `tools` uses
 host defaults. `Some(&[])` requests no tools beyond the implicit `message`
 and `wait` when available. Requests cannot widen the parent grant.
 
+With `rig --tools=run_rust,task`, workers started by the program can reason
+about evidence in their prompts. They cannot invoke `run_rust` recursively,
+and `read` is outside this run's grants. Have the parent select the evidence:
+
 ```rust,ignore
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let reviewer = rig_host::Worker { tools: Some(&["read"]), ..Default::default() };
-    let evidence = reviewer.report("Read contract", "What does README.md promise?", &[])?;
-    let judge = rig_host::Worker { tools: Some(&[]), ..Default::default() };
+    let reviewer = rig_host::Worker { tools: Some(&[]), ..Default::default() };
+    let readme = std::fs::read_to_string("README.md")?;
+    let excerpt = readme.lines().take(20).collect::<Vec<_>>().join("\n");
+    let question = format!("What does this excerpt promise?\n{excerpt}");
+    let evidence = reviewer.report("Read contract", &question, &[])?;
     let question = format!("Which promise is ambiguous?\n{}", evidence.text);
-    let decision = judge.report("Check wording", &question, &[&evidence])?;
+    let decision = reviewer.report("Check wording", &question, &[&evidence])?;
     println!("{}", decision.text);
     Ok(())
 }
 ```
+
+To let workers inspect files themselves, include `read` in the run and
+request `tools: Some(&["read"])`. Removing the tool does not restrict what
+native Rust can do on the parent machine.
 
 The input slice declares links. The prompt determines which text is sent.
 Set `model: Some("vendor/model")` to request a catalog model. When comparing
