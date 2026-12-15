@@ -306,12 +306,18 @@ fn inline_diagnostics_and_execution_output_spill_separately() {
     app.insert_resource(Scratch(Some(root.clone())));
     app.finish();
     app.update();
+    // The fixture needs a successful build with a warning even under CI's -D warnings.
+    let processes = app.world().resource::<Processes>().clone();
+    processes.set(
+        processes
+            .launcher()
+            .with_env("CARGO_ENCODED_RUSTFLAGS", "--force-warn=deprecated"),
+    );
     let (ok, text) = ran(
         &mut app,
         &wake,
         agent,
         json!({"code": r#"
-            #![warn(deprecated)]
             #[deprecated(note = "use the new function")]
             fn old() {}
             fn main() {
