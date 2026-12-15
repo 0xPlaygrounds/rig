@@ -10,11 +10,11 @@ mod vkbd_proto;
 
 use std::ffi::CStr;
 use std::fs::File;
-use std::io::{ErrorKind, Read, Seek, Write};
+use std::io::{ErrorKind, PipeReader, PipeWriter, Read, Seek, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 use rig_harness::rig_core::tool::CancelToken;
 use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{
-    wl_buffer, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_buffer, wl_callback, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
+    wl_shm_pool,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols_wlr::data_control::v1::client::{
@@ -54,9 +55,7 @@ const CANCEL_POLL: Duration = Duration::from_millis(50);
 const MAX_CLIPBOARD_SENDERS: usize = 4;
 /// Most MIME types kept for one external clipboard offer.
 const MAX_OFFER_MIMES: usize = 64;
-const MIME_UTF8: &str = "text/plain;charset=utf-8";
-const MIME_UTF8_STRING: &str = "UTF8_STRING";
-const MIME_PLAIN: &str = "text/plain";
+const TEXT_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 
 /// Explicit private Wayland socket path; prevents accidental connection to the host desktop.
 #[derive(Debug, Clone)]
@@ -79,7 +78,7 @@ struct Job(Box<dyn FnOnce(&mut Engine) + Send>);
 /// waits, so a slow command never holds up another caller or [`shutdown`](Self::shutdown).
 pub struct EngineHandle {
     tx: Mutex<Option<Sender<Job>>>,
-    wake: File,
+    wake: PipeWriter,
     done_rx: Mutex<Receiver<()>>,
     join: Mutex<Option<JoinHandle<()>>>,
     /// Verified output width in pixels.
@@ -104,7 +103,7 @@ impl EngineHandle {
                 match Engine::connect(&socket, expected_size) {
                     Ok(engine) => {
                         let _ = ready_tx.send(Ok([engine.width, engine.height]));
-                        engine.serve(&rx, &File::from(wake_rx));
+                        engine.serve(&rx, wake_rx);
                     }
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
@@ -117,7 +116,7 @@ impl EngineHandle {
         match ready_rx.recv_timeout(READY_TIMEOUT) {
             Ok(Ok([width, height])) => Ok(Self {
                 tx: Mutex::new(Some(tx)),
-                wake: File::from(wake_tx),
+                wake: wake_tx,
                 done_rx: Mutex::new(done_rx),
                 join: Mutex::new(Some(join)),
                 width,
@@ -222,7 +221,7 @@ struct FrameCapture {
 /// transfers stop when the selection is replaced, cancelled or the engine exits.
 struct Selection {
     source: zwlr_data_control_source_v1::ZwlrDataControlSourceV1,
-    bytes: Arc<[u8]>,
+    text: Arc<str>,
     secret: bool,
     gone: Arc<AtomicBool>,
 }
@@ -237,10 +236,10 @@ impl Drop for Selection {
 #[derive(Default)]
 struct WlState {
     globals: Globals,
-    capture: Option<FrameCapture>,
+    capture: FrameCapture,
     current_offer: Option<zwlr_data_control_offer_v1::ZwlrDataControlOfferV1>,
     selection: Option<Selection>,
-    senders: Arc<AtomicUsize>,
+    senders: Arc<()>,
 }
 
 delegate_noop!(WlState: ignore wl_shm::WlShm);
@@ -335,32 +334,20 @@ impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for WlState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let Some(cap) = state.capture.as_mut() else {
-            return;
-        };
+        let cap = &mut state.capture;
         match event {
             zwlr_screencopy_frame_v1::Event::Buffer {
                 format: WEnum::Value(format),
                 width,
                 height,
                 stride,
-            } => {
-                cap.buffer = Some((format, width, height, stride));
-            }
-            zwlr_screencopy_frame_v1::Event::BufferDone => {
-                cap.buffer_done = true;
-            }
+            } => cap.buffer = Some((format, width, height, stride)),
+            zwlr_screencopy_frame_v1::Event::BufferDone => cap.buffer_done = true,
             zwlr_screencopy_frame_v1::Event::Flags {
                 flags: WEnum::Value(f),
-            } => {
-                cap.y_invert = f.contains(zwlr_screencopy_frame_v1::Flags::YInvert);
-            }
-            zwlr_screencopy_frame_v1::Event::Ready { .. } => {
-                cap.ready = true;
-            }
-            zwlr_screencopy_frame_v1::Event::Failed => {
-                cap.failed = true;
-            }
+            } => cap.y_invert = f.contains(zwlr_screencopy_frame_v1::Flags::YInvert),
+            zwlr_screencopy_frame_v1::Event::Ready { .. } => cap.ready = true,
+            zwlr_screencopy_frame_v1::Event::Failed => cap.failed = true,
             _ => {}
         }
     }
@@ -375,21 +362,16 @@ impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for WlSt
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        match event {
-            zwlr_data_control_device_v1::Event::Selection { id } => {
-                if let Some(old) = std::mem::replace(&mut state.current_offer, id) {
-                    old.destroy();
-                }
-            }
+        let next = match event {
+            zwlr_data_control_device_v1::Event::Selection { id } => id,
+            zwlr_data_control_device_v1::Event::Finished => None,
             zwlr_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
-                offer.destroy()
+                return offer.destroy();
             }
-            zwlr_data_control_device_v1::Event::Finished => {
-                if let Some(old) = state.current_offer.take() {
-                    old.destroy();
-                }
-            }
-            _ => {}
+            _ => return,
+        };
+        if let Some(old) = std::mem::replace(&mut state.current_offer, next) {
+            old.destroy();
         }
     }
 
@@ -435,25 +417,20 @@ impl Dispatch<zwlr_data_control_source_v1::ZwlrDataControlSourceV1, ()> for WlSt
         };
         match event {
             zwlr_data_control_source_v1::Event::Send { fd, .. } => {
-                let senders = state.senders.clone();
-                if senders.fetch_add(1, Ordering::AcqRel) >= MAX_CLIPBOARD_SENDERS {
-                    senders.fetch_sub(1, Ordering::AcqRel);
+                // Only this serial dispatcher creates permits. Writers can only drop them.
+                // One strong reference belongs to the dispatcher itself.
+                if Arc::strong_count(&state.senders) > MAX_CLIPBOARD_SENDERS {
                     return;
                 }
-                let bytes = selection.bytes.clone();
+                let permit = state.senders.clone();
+                let text = selection.text.clone();
                 let gone = selection.gone.clone();
-                let spawned = thread::Builder::new()
+                let _ = thread::Builder::new()
                     .name("hd-clip-send".to_owned())
-                    .spawn({
-                        let senders = senders.clone();
-                        move || {
-                            write_bounded(fd, &bytes, CLIPBOARD_SEND_TIMEOUT, &gone);
-                            senders.fetch_sub(1, Ordering::AcqRel);
-                        }
+                    .spawn(move || {
+                        write_bounded(fd, text.as_bytes(), CLIPBOARD_SEND_TIMEOUT, &gone);
+                        drop(permit);
                     });
-                if spawned.is_err() {
-                    senders.fetch_sub(1, Ordering::AcqRel);
-                }
             }
             zwlr_data_control_source_v1::Event::Cancelled => state.selection = None,
             _ => {}
@@ -549,7 +526,7 @@ impl Engine {
     }
 
     /// Runs queued jobs and dispatches Wayland events until the handle drops its sender.
-    fn serve(mut self, rx: &Receiver<Job>, wake: &File) {
+    fn serve(mut self, rx: &Receiver<Job>, mut wake: PipeReader) {
         loop {
             let _ = self.conn.flush();
             let _ = self.queue.dispatch_pending(&mut self.state);
@@ -581,9 +558,11 @@ impl Engine {
             ];
             // SAFETY: `fds` is a valid stack array of 2 `pollfd` structs.
             let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, 500) };
-            let wl_revents = fds.first().map_or(0, |f| f.revents);
-            let wake_revents = fds.get(1).map_or(0, |f| f.revents);
-            if rc > 0 && (wl_revents & libc::POLLIN) != 0 {
+            if rc <= 0 {
+                continue;
+            }
+            let [wl, signal] = fds;
+            if (wl.revents & libc::POLLIN) != 0 {
                 match guard.read() {
                     Ok(_) => {
                         let _ = self.queue.dispatch_pending(&mut self.state);
@@ -593,12 +572,13 @@ impl Engine {
                 }
             } else {
                 drop(guard);
-                if rc > 0 && (wl_revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
+                if (wl.revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
                     return;
                 }
             }
-            if rc > 0 && (wake_revents & libc::POLLIN) != 0 {
-                drain(wake);
+            if (signal.revents & libc::POLLIN) != 0 {
+                let mut buf = [0u8; 64];
+                while matches!(wake.read(&mut buf), Ok(n) if n > 0) {}
             }
         }
     }
@@ -642,11 +622,7 @@ impl Engine {
                 deadline,
                 event,
             )?;
-            let cap = self
-                .state
-                .capture
-                .as_ref()
-                .ok_or_else(|| failed("internal capture state missing"))?;
+            let cap = &self.state.capture;
             if cap.failed {
                 return Err(failed(failure));
             }
@@ -792,19 +768,16 @@ impl Engine {
         self.button(code, wl_pointer::ButtonState::Pressed)?;
         let ([fx, fy], [tx, ty]) = (from, to);
         let steps = 10;
-        for step in 1..=steps {
+        let moved = (1..=steps).try_for_each(|step| {
             thread::sleep(Duration::from_millis(16));
-            if cancel.is_cancelled() {
-                let _ = self.button(code, wl_pointer::ButtonState::Released);
-                return Err(DesktopError::Cancelled);
-            }
-            if let Err(e) = self.move_to([lerp(fx, tx, step, steps), lerp(fy, ty, step, steps)]) {
-                let _ = self.button(code, wl_pointer::ButtonState::Released);
-                return Err(e);
-            }
+            cancelled(cancel)?;
+            self.move_to([lerp(fx, tx, step, steps), lerp(fy, ty, step, steps)])
+        });
+        if moved.is_ok() {
+            thread::sleep(Duration::from_millis(40));
         }
-        thread::sleep(Duration::from_millis(40));
-        self.button(code, wl_pointer::ButtonState::Released)
+        // Release even on cancellation, preserving the first error.
+        moved.and(self.button(code, wl_pointer::ButtonState::Released))
     }
 
     /// Moves to `at` and emits `amount` discrete wheel steps, stopping early if `cancel` fires.
@@ -865,10 +838,10 @@ impl Engine {
                 )
             }
         };
-        self.state.capture = Some(FrameCapture::default());
+        // Jobs run serially. Reset any state written while idle before the next dispatch.
+        self.state.capture = FrameCapture::default();
         let res = self.finish_capture(&frame);
         frame.destroy();
-        self.state.capture = None;
         res
     }
 
@@ -934,13 +907,13 @@ impl Engine {
         }
         self.state.selection = None;
         let source = self.data_ctrl_mgr.create_data_source(&self.qh, ());
-        for mime in [MIME_UTF8, MIME_UTF8_STRING, MIME_PLAIN] {
+        for mime in TEXT_MIMES {
             source.offer(mime.to_owned());
         }
         self.data_device.set_selection(Some(&source));
         self.state.selection = Some(Selection {
             source,
-            bytes: Arc::from(text.into_bytes()),
+            text: Arc::from(text),
             secret,
             gone: Arc::default(),
         });
@@ -951,17 +924,13 @@ impl Engine {
     pub fn clipboard_get(&mut self) -> Result<String, DesktopError> {
         let deadline = Instant::now() + CLIPBOARD_READ_TIMEOUT;
         self.roundtrip(deadline, "clipboard read")?;
-        let utf8 = |bytes: Vec<u8>| {
-            String::from_utf8(bytes)
-                .map_err(|e| failed(format!("clipboard did not contain valid UTF-8: {e}")))
-        };
         if let Some(selection) = &self.state.selection {
             if selection.secret {
                 return Err(failed(
                     "clipboard currently holds an injected secret; refusing to echo it back",
                 ));
             }
-            return utf8(selection.bytes.to_vec());
+            return Ok(selection.text.as_ref().to_owned());
         }
 
         let Some(offer) = &self.state.current_offer else {
@@ -969,7 +938,7 @@ impl Engine {
         };
         let chosen = offer.data::<Mutex<Vec<String>>>().and_then(|mimes| {
             let mimes = lock(mimes);
-            [MIME_UTF8, MIME_UTF8_STRING, MIME_PLAIN]
+            TEXT_MIMES
                 .into_iter()
                 .find(|wanted| mimes.iter().any(|m| m == wanted))
                 .map(str::to_owned)
@@ -979,14 +948,13 @@ impl Engine {
             return Ok(String::new());
         };
 
-        let (read_fd, write_fd) = make_pipe()?;
+        let (mut reader, write_fd) = make_pipe()?;
         offer.receive(mime, write_fd.as_fd());
         self.flush("clipboard receive")?;
         drop(write_fd);
-        set_nonblocking(read_fd.as_fd())?;
+        set_nonblocking(reader.as_fd())?;
         let mut out = Vec::new();
         let mut buf = [0u8; 4096];
-        let mut reader = File::from(read_fd);
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() || !poll_one(reader.as_fd(), libc::POLLIN, remaining)? {
@@ -995,7 +963,11 @@ impl Engine {
                 ));
             }
             match reader.read(&mut buf) {
-                Ok(0) => return utf8(out),
+                Ok(0) => {
+                    return String::from_utf8(out).map_err(|e| {
+                        failed(format!("clipboard did not contain valid UTF-8: {e}"))
+                    });
+                }
                 Ok(n) => {
                     if out.len().saturating_add(n) > MAX_CLIPBOARD_BYTES {
                         return Err(failed(format!(
@@ -1043,6 +1015,21 @@ fn dispatch_until_event(
     }
 }
 
+impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for WlState {
+    fn event(
+        _: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        done: &Arc<AtomicBool>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. }) {
+            done.store(true, Ordering::Release);
+        }
+    }
+}
+
 fn bounded_roundtrip(
     conn: &Connection,
     queue: &mut EventQueue<WlState>,
@@ -1050,28 +1037,8 @@ fn bounded_roundtrip(
     deadline: Instant,
     what: &str,
 ) -> Result<(), DesktopError> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use wayland_client::protocol::wl_callback;
-
-    struct SyncFlag(Arc<AtomicBool>);
-    impl Dispatch<wl_callback::WlCallback, SyncFlag> for WlState {
-        fn event(
-            _: &mut Self,
-            _: &wl_callback::WlCallback,
-            event: wl_callback::Event,
-            flag: &SyncFlag,
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-            if matches!(event, wl_callback::Event::Done { .. }) {
-                flag.0.store(true, Ordering::Release);
-            }
-        }
-    }
-
     let done = Arc::new(AtomicBool::new(false));
-    let qh = queue.handle();
-    let _cb = conn.display().sync(&qh, SyncFlag(done.clone()));
+    let _cb = conn.display().sync(&queue.handle(), done.clone());
     conn.flush()
         .map_err(|e| failed(format!("{what}: Wayland flush failed: {e}")))?;
     while !done.load(Ordering::Acquire) {
@@ -1161,10 +1128,8 @@ fn create_memfd(name: &CStr, size: usize) -> Result<File, DesktopError> {
     Ok(file)
 }
 
-fn make_pipe() -> Result<(OwnedFd, OwnedFd), DesktopError> {
-    let (reader, writer) =
-        std::io::pipe().map_err(|e| failed(format!("pipe creation failed: {e}")))?;
-    Ok((reader.into(), writer.into()))
+fn make_pipe() -> Result<(PipeReader, PipeWriter), DesktopError> {
+    std::io::pipe().map_err(|e| failed(format!("pipe creation failed: {e}")))
 }
 
 fn set_nonblocking(fd: BorrowedFd<'_>) -> Result<(), DesktopError> {
@@ -1187,13 +1152,8 @@ fn set_nonblocking(fd: BorrowedFd<'_>) -> Result<(), DesktopError> {
 }
 
 /// Wakes the engine thread; a full pipe means it is already woken.
-fn signal(wake: &File) {
-    let _ = (&*wake).write(&[1]);
-}
-
-fn drain(wake: &File) {
-    let mut buf = [0u8; 64];
-    while matches!((&*wake).read(&mut buf), Ok(n) if n > 0) {}
+fn signal(mut wake: &PipeWriter) {
+    let _ = wake.write(&[1]);
 }
 
 /// Polls `fd` for `events`; `true` when ready, hung up, or in error before `timeout`. A signal

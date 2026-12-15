@@ -18,7 +18,7 @@ use serde::Deserialize;
 use crate::error::{DesktopError, cancelled, failed};
 use crate::lock;
 use crate::schema::{
-    DesktopArgs, DesktopCmd, MAX_CLIPBOARD_BYTES, MAX_TYPE_CHARS, Program, ScreenArgs, ScreenInput,
+    DesktopArgs, DesktopCmd, MAX_CLIPBOARD_BYTES, MAX_TYPE_CHARS, ScreenArgs, ScreenInput,
     ScreenOp, validate_size,
 };
 use crate::supervise::DesktopSession;
@@ -98,6 +98,7 @@ fn not_running() -> DesktopError {
 /// One agent's desktop: running at most once and closed at most once, without holding a lock
 /// that status or input would wait on across slow compositor startup. A failed start leaves
 /// it reusable: the next `launch` or `browser` retries.
+#[derive(Default)]
 pub(crate) struct DesktopSlot {
     session: OnceLock<DesktopSession>,
     closed: AtomicBool,
@@ -106,15 +107,6 @@ pub(crate) struct DesktopSlot {
 }
 
 impl DesktopSlot {
-    pub(crate) fn new() -> Self {
-        Self {
-            session: OnceLock::new(),
-            closed: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-            start: Mutex::new(()),
-        }
-    }
-
     /// Whether it holds or is starting a desktop, and so counts toward `max_desktops`.
     pub(crate) fn is_active(&self) -> bool {
         !self.is_closed() && !self.failed.load(Ordering::Acquire)
@@ -127,13 +119,13 @@ impl DesktopSlot {
 
     /// Synchronously reserves a previously failed slot for retry at admission so concurrent
     /// agents observe the updated `max_desktops` count before the worker thread starts.
-    pub(crate) fn claim_retry(&self) -> bool {
+    fn claim_retry(&self) -> bool {
         !self.is_closed() && self.failed.swap(false, Ordering::AcqRel)
     }
 
     /// Marks an unstarted, non-closed slot failed if its launching task is dropped before
     /// storing a running session (e.g. cancelled before `IoTaskPool` polls it).
-    pub(crate) fn mark_failed_if_unstarted(&self) {
+    fn mark_failed_if_unstarted(&self) {
         let _start = match self.start.try_lock() {
             Ok(guard) => guard,
             Err(TryLockError::Poisoned(error)) => error.into_inner(),
@@ -318,31 +310,33 @@ fn gate_privileged_desktop_calls(
 ) {
     for (call, request) in &calls {
         let name = request.call.function.name.as_str();
+        if !matches!(name, DESKTOP_TOOL | SCREEN_TOOL) {
+            continue;
+        }
         let args = &request.call.function.arguments;
+        let arg = |key: &str| args.get(key).and_then(|v| v.as_str());
+        let mut require = |reason: String| {
+            commands
+                .entity(call)
+                .queue(NeedsApproval::add(PLUGIN_NAME, reason));
+        };
         if name == DESKTOP_TOOL
-            && let Some(profile) = args.get("copy_profile").and_then(|v| v.as_str())
+            && let Some(profile) = arg("copy_profile")
         {
-            commands.entity(call).queue(NeedsApproval::add(
-                PLUGIN_NAME,
-                format!(
-                    "Copies Firefox profile `{profile}` (which may contain saved logins/cookies) \
-                     into a disposable hidden desktop profile."
-                ),
+            require(format!(
+                "Copies Firefox profile `{profile}` (which may contain saved logins/cookies) \
+                 into a disposable hidden desktop profile."
             ));
         }
-        if matches!(name, DESKTOP_TOOL | SCREEN_TOOL) {
-            if let Some(path) = args.get("secret_file").and_then(|v| v.as_str()) {
-                commands.entity(call).queue(NeedsApproval::add(
-                    PLUGIN_NAME,
-                    format!("Injects secret contents of `{path}` into the hidden desktop."),
-                ));
-            }
-            if let Some(var) = args.get("secret_env").and_then(|v| v.as_str()) {
-                commands.entity(call).queue(NeedsApproval::add(
-                    PLUGIN_NAME,
-                    format!("Injects secret environment variable `{var}` into the hidden desktop."),
-                ));
-            }
+        if let Some(path) = arg("secret_file") {
+            require(format!(
+                "Injects secret contents of `{path}` into the hidden desktop."
+            ));
+        }
+        if let Some(var) = arg("secret_env") {
+            require(format!(
+                "Injects secret environment variable `{var}` into the hidden desktop."
+            ));
         }
     }
 }
@@ -463,9 +457,9 @@ fn answer(
 
 /// Releases a reserved `DesktopSlot` back to `failed` if the launching task is dropped before
 /// storing a live session (for example, cancelled before `IoTaskPool` polls it).
-struct StartGuard {
+pub(crate) struct StartGuard {
     slot: Option<Arc<DesktopSlot>>,
-    reserved: bool,
+    pub(crate) reserved: bool,
 }
 
 impl Drop for StartGuard {
@@ -479,21 +473,21 @@ impl Drop for StartGuard {
 }
 
 /// The agent's desktop slot for `cmd`: a new or synchronously reclaimed one for a start within
-/// `max_desktops`, and the one `close` removes from the agent. The bool indicates whether this
-/// call reserved capacity and should release it if dropped before starting.
+/// `max_desktops`, and the one `close` removes from the agent. The guard owns any reservation.
 pub(crate) fn slot_for(
     cmd: &DesktopCmd,
     agent: Entity,
     max_desktops: usize,
     desktops: &Query<&LiveDesktop>,
     commands: &mut Commands,
-) -> Result<(Option<Arc<DesktopSlot>>, bool), DesktopError> {
-    let existing = desktops.get(agent).ok().map(|live| live.0.clone());
-    match cmd {
-        DesktopCmd::Close if existing.is_some() => {
+) -> Result<StartGuard, DesktopError> {
+    let mut slot = desktops.get(agent).ok().map(|live| live.0.clone());
+    let reserved = match cmd {
+        DesktopCmd::Close if slot.is_some() => {
             commands.entity(agent).remove::<LiveDesktop>();
+            false
         }
-        DesktopCmd::Launch { .. } if existing.as_ref().is_none_or(|slot| !slot.is_active()) => {
+        DesktopCmd::Launch { .. } if slot.as_ref().is_none_or(|s| !s.is_active()) => {
             if max_desktops == 0 {
                 return Err(DesktopError::InvalidArgs(
                     "`[desktop] max_desktops` is 0; desktop starts are disabled".to_owned(),
@@ -504,16 +498,16 @@ pub(crate) fn slot_for(
                     "maximum concurrent hidden desktops ({max_desktops}) reached; close one first"
                 )));
             }
-            if let Some(slot) = existing.filter(|slot| slot.claim_retry()) {
-                return Ok((Some(slot), true));
+            if !slot.as_ref().is_some_and(|s| s.claim_retry()) {
+                let fresh = Arc::new(DesktopSlot::default());
+                commands.entity(agent).insert(LiveDesktop(fresh.clone()));
+                slot = Some(fresh);
             }
-            let slot = Arc::new(DesktopSlot::new());
-            commands.entity(agent).insert(LiveDesktop(slot.clone()));
-            return Ok((Some(slot), true));
+            true
         }
-        _ => {}
-    }
-    Ok((existing, false))
+        _ => false,
+    };
+    Ok(StartGuard { slot, reserved })
 }
 
 fn on_desktop(
@@ -525,14 +519,14 @@ fn on_desktop(
     mut commands: Commands,
 ) {
     let prepared = DesktopCmd::try_from(called.args.clone()).and_then(|cmd| {
-        let (slot, reserved) = slot_for(
+        let guard = slot_for(
             &cmd,
             called.agent,
             settings.max_desktops,
             &desktops,
             &mut commands,
         )?;
-        Ok((cmd, StartGuard { slot, reserved }))
+        Ok((cmd, guard))
     });
     let default_size = [settings.width, settings.height];
     answer(&mut commands, &wake, &cancels, called.call, move |cancel| {
@@ -577,12 +571,7 @@ fn run_desktop(
             let (session, fresh) = slot.get_or_start(size, default_size, |size| {
                 DesktopSession::start(size, cancel)
             })?;
-            let mut note = match program {
-                Program::Argv(argv) => session.launch_argv(&argv, cancel)?,
-                Program::Browser { url, copy_profile } => {
-                    session.launch_browser(&url, copy_profile.as_deref(), cancel)?
-                }
-            };
+            let mut note = session.launch(program, cancel)?;
             if fresh {
                 note = format!(
                     "started {}x{} hidden desktop; {note}",
@@ -602,11 +591,8 @@ fn run_desktop(
             } else {
                 format!("{}x{}", session.width, session.height)
             };
-            let windows = sway_ipc::get_windows(session.swaysock())?;
-            Ok(ToolOutput::text(format!(
-                "{prefix}; {}",
-                sway_ipc::format_windows(&windows)
-            )))
+            let windows = sway_ipc::format_windows(session.swaysock())?;
+            Ok(ToolOutput::text(format!("{prefix}; {windows}")))
         }
         DesktopCmd::ClipboardGet => {
             let text = slot.session()?.engine(cancel, |e, _| e.clipboard_get())?;
@@ -672,8 +658,8 @@ fn run_screen(
             (format!("key `{keys}`"), None)
         }
         ScreenInput::Type(source) => {
-            let text = source.resolve(MAX_TYPE_CHARS * 4)?;
             let secret = source.is_secret();
+            let text = source.resolve(MAX_TYPE_CHARS * 4)?;
             let per_char = Duration::from_millis(15).saturating_mul(text.chars().count() as u32);
             let deadline = DesktopSession::deadline(per_char);
             let typed = session.engine_until(deadline, cancel, move |e, token| {
@@ -717,8 +703,7 @@ pub(crate) fn pause(ms: u32, cancel: &CancelToken) -> Result<(), DesktopError> {
 }
 
 fn windows(session: &DesktopSession) -> String {
-    sway_ipc::get_windows(session.swaysock())
-        .map(|w| sway_ipc::format_windows(&w))
+    sway_ipc::format_windows(session.swaysock())
         .unwrap_or_else(|_| "windows: unavailable".to_owned())
 }
 

@@ -191,11 +191,11 @@ impl TextSource {
 
     /// Resolves the text at execution time without logging or echoing it. Refuses text over
     /// `max_bytes` and a `secret_file` that is not a regular file.
-    pub fn resolve(&self, max_bytes: usize) -> Result<String, DesktopError> {
+    pub fn resolve(self, max_bytes: usize) -> Result<String, DesktopError> {
         let resolved = match self {
-            Self::Literal(s) => s.clone(),
+            Self::Literal(s) => s,
             Self::SecretFile(path) => {
-                let raw = read_bounded(path, max_bytes).map_err(|e| {
+                let raw = read_bounded(&path, max_bytes).map_err(|e| {
                     DesktopError::InvalidArgs(format!(
                         "cannot read secret_file `{}`: {e}",
                         path.display()
@@ -204,7 +204,7 @@ impl TextSource {
                 let trimmed = raw.strip_suffix('\n').unwrap_or(&raw);
                 trimmed.strip_suffix('\r').unwrap_or(trimmed).to_owned()
             }
-            Self::SecretEnv(name) => std::env::var(name).map_err(|_| {
+            Self::SecretEnv(name) => std::env::var(&name).map_err(|_| {
                 DesktopError::InvalidArgs(format!(
                     "secret_env `{name}` is not set in the process environment"
                 ))
@@ -313,7 +313,7 @@ pub fn validate_size(size: [u32; 2]) -> Result<[u32; 2], DesktopError> {
 }
 
 /// Validates a browser URL so it cannot be parsed as a Firefox command-line option.
-pub fn validate_browser_url(url: &str) -> Result<String, DesktopError> {
+pub fn validate_browser_url(url: &str) -> Result<(), DesktopError> {
     if url.is_empty() || url.starts_with('-') {
         return Err(DesktopError::InvalidArgs(format!(
             "invalid browser `url` `{url}`: must be a URL, not an option"
@@ -324,14 +324,16 @@ pub fn validate_browser_url(url: &str) -> Result<String, DesktopError> {
             "browser `url` must not contain whitespace or control characters".to_owned(),
         ));
     }
-    let lower = url.to_ascii_lowercase();
     let allowed = ["http://", "https://", "about:", "file://", "data:"];
-    if !allowed.iter().any(|prefix| lower.starts_with(prefix)) {
+    if !allowed.iter().any(|prefix| {
+        url.get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+    }) {
         return Err(DesktopError::InvalidArgs(format!(
             "browser `url` `{url}` must start with one of http://, https://, about:, file://, or data:"
         )));
     }
-    Ok(url.to_owned())
+    Ok(())
 }
 
 fn check_allowed_fields(
@@ -434,7 +436,8 @@ impl TryFrom<DesktopArgs> for DesktopCmd {
                     .copy_profile
                     .map(|path| absolute_path("copy_profile", path))
                     .transpose()?;
-                let url = validate_browser_url(args.url.as_deref().unwrap_or("about:blank"))?;
+                let url = args.url.unwrap_or_else(|| "about:blank".to_owned());
+                validate_browser_url(&url)?;
                 Ok(Self::Launch {
                     program: Program::Browser { url, copy_profile },
                     size,
@@ -502,11 +505,10 @@ impl TryFrom<ScreenArgs> for ScreenOp {
                 "`wait_ms` {wait_ms} exceeds maximum {MAX_WAIT_MS}"
             )));
         }
-        let at = || {
-            args.at.ok_or_else(|| {
-                DesktopError::InvalidArgs(format!("action `{action}` requires `at: [x, y]`"))
-            })
+        let missing = |field: &str| {
+            DesktopError::InvalidArgs(format!("action `{action}` requires `{field}`"))
         };
+        let at = || args.at.ok_or_else(|| missing("at: [x, y]"));
         let button = args.button.unwrap_or_default();
         let input = match args.action {
             ScreenAction::Screenshot => {
@@ -530,15 +532,11 @@ impl TryFrom<ScreenArgs> for ScreenOp {
             }
             ScreenAction::Move => ScreenInput::Move(at()?),
             ScreenAction::Drag => {
-                let to = args.to.ok_or_else(|| {
-                    DesktopError::InvalidArgs("action `drag` requires `to: [x, y]`".to_owned())
-                })?;
+                let to = args.to.ok_or_else(|| missing("to: [x, y]"))?;
                 ScreenInput::Drag(at()?, to, button)
             }
             ScreenAction::Scroll => {
-                let direction = args.direction.ok_or_else(|| {
-                    DesktopError::InvalidArgs("action `scroll` requires `direction`".to_owned())
-                })?;
+                let direction = args.direction.ok_or_else(|| missing("direction"))?;
                 let amount = args.amount.unwrap_or(3);
                 if amount == 0 || amount > MAX_SCROLL_AMOUNT {
                     return Err(DesktopError::InvalidArgs(format!(
@@ -548,9 +546,7 @@ impl TryFrom<ScreenArgs> for ScreenOp {
                 ScreenInput::Scroll(at()?, direction, amount)
             }
             ScreenAction::Key => {
-                let keys = args.keys.ok_or_else(|| {
-                    DesktopError::InvalidArgs("action `key` requires `keys`".to_owned())
-                })?;
+                let keys = args.keys.ok_or_else(|| missing("keys"))?;
                 let stroke = parse_chord(&keys)?;
                 ScreenInput::Key(keys, stroke)
             }
