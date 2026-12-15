@@ -56,7 +56,8 @@ const DESCRIPTION: &str = "Run native Rust or Cargo without a shell. Unsandboxed
      `.delegate(title, prompt)` or `.report(title, prompt, &[&prior])` for declared links. \
      Supply evidence in the prompt. Empty tools retain implicit communication tools. \
      Give full instructions in each prompt, not the title. Returns build errors or the program's \
-     interleaved stdout and stderr and its exit code.";
+     interleaved stdout and stderr and its exit code. When a preview names a full output file, \
+     inspect it with `std::fs` instead of repeating the command.";
 
 /// The plugin that adds the `run_rust` tool.
 #[derive(Default)]

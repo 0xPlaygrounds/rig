@@ -17,8 +17,10 @@ compilation. Arguments are literal strings, without shell expansion.
 Use `max_output_bytes` to request a smaller preview. The byte budget applies
 separately to inline build diagnostics and program output. It leaves the
 session limits in force. Status lines and truncation notices are extra.
-When a session spill directory is available, the notice gives the path to
-the full text. Inspect it with `std::fs` instead of repeating the operation.
+When a session spill directory is available, the `full output:` notice gives
+the path to the full text. Pass it to a second program as an argument and
+inspect it with `std::fs`. This works with only `run_rust` enabled and avoids
+repeating a command that may already have changed files or started workers.
 
 ## Cargo projects
 

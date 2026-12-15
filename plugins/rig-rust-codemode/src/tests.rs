@@ -301,6 +301,7 @@ fn real_cargo_builds_and_runs_programs_that_call_rig_tools() {
         json!({"code": "fn main() { std::thread::sleep(std::time::Duration::from_secs(60)); }", "timeout_secs": 1}),
     );
     assert!(!ok && text.contains("timed out after 1s"), "{text}");
+    assert!(!text.contains("python3"), "{text}");
 
     // A build target named in cargo's environment puts the program
     // elsewhere, and the user's own flags reach the build.
@@ -333,6 +334,9 @@ fn inline_diagnostics_and_execution_output_spill_separately() {
     let root = scratch_dir("rust-codemode-spill");
     let (mut app, wake, agent) = app(&root, &no_model());
     app.insert_resource(Scratch(Some(root.clone())));
+    app.world_mut()
+        .entity_mut(agent)
+        .insert(ToolAccess::only([RUN_RUST]));
     app.finish();
     app.update();
     // The fixture needs a successful build with a warning even under CI's -D warnings.
@@ -357,23 +361,39 @@ fn inline_diagnostics_and_execution_output_spill_separately() {
     );
     assert!(ok && text.contains("[exit code 0]"), "{text}");
     assert!(!text.contains("row 250"), "{text}");
-    let logs: Vec<_> = std::fs::read_dir(root.join("spill"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|file| text.contains(file.path().to_string_lossy().as_ref()))
-        .filter_map(|file| std::fs::read_to_string(file.path()).ok())
+    assert!(
+        !text.contains("`read`") && !text.contains("`shell`"),
+        "{text}"
+    );
+    let paths: Vec<_> = text
+        .lines()
+        .filter_map(|line| {
+            line.strip_suffix(']')?
+                .split_once("; full output: ")
+                .map(|(_, path)| path)
+        })
         .collect();
-    assert!(
-        logs.iter()
-            .any(|log| log.contains("use the new function") && log.contains("main.rs:")),
-        "{text}"
+    assert_eq!(paths.len(), 2, "{text}");
+    let [build, execution] = paths.as_slice() else {
+        return;
+    };
+    assert_ne!(build, execution);
+    // Use only what the guest sees. No read tool, directory scan or replay.
+    let (ok, recovered) = ran(
+        &mut app,
+        &wake,
+        agent,
+        json!({"code": r#"fn main() -> std::io::Result<()> {
+            let mut paths = std::env::args_os().skip(1);
+            let diagnostics = std::fs::read_to_string(paths.next().unwrap())?;
+            assert!(diagnostics.contains("use the new function") && diagnostics.contains("main.rs:"));
+            let output = std::fs::read_to_string(paths.next().unwrap())?;
+            assert_eq!(output.lines().count(), 500);
+            println!("{} / {}", output.lines().nth(250).unwrap(), output.lines().last().unwrap());
+            Ok(())
+        }"#, "args": [build, execution]}),
     );
-    assert!(
-        logs.iter()
-            .any(|log| log.contains("row 250\n") && log.contains("row 499\n")),
-        "{text}"
-    );
+    assert!(ok && recovered.contains("row 250 / row 499"), "{recovered}");
     let _ = std::fs::remove_dir_all(root);
 }
 
