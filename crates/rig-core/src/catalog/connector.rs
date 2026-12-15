@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use super::{Catalog, ModelSpec};
 use crate::http_client::DynHttpClient;
+use crate::operation::Completion;
 use crate::providers::registry::{ConnectError, ConnectOptions, ProviderId};
 use crate::serve::ErasedHandler;
 use crate::serve::adapters::ModelAdapter;
@@ -94,12 +95,16 @@ impl Provide for ConnectOptions {
             Some(own) => Some(transport.wrap(own)),
             None => transport.shared(),
         };
-        let model = catalog.connect_with(spec, options)?;
-        Ok(ErasedHandler::new(ModelAdapter::new(
-            spec.reference(),
-            model,
-        )))
+        catalog
+            .connect_with(spec, options)
+            .map(|model| adapted(spec, model))
     }
+}
+
+/// `model`, which serves `spec`, as an effect handler labelled with the
+/// spec's reference.
+fn adapted(spec: &ModelSpec, model: crate::driver::DynModel<Completion>) -> ErasedHandler {
+    ErasedHandler::new(ModelAdapter::<Completion>::new(spec.reference(), model))
 }
 
 /// The wrappers a [`Connector`] applies to every HTTP client its models are
