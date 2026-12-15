@@ -1511,7 +1511,14 @@ fn a_foreign_bevy_is_refused_before_cargo_compiles_and_the_advice_leads() {
         let shown = Shown::default();
         let mut log =
             BuildLog::create(home.build_log(), BuildOutput::Live, Box::new(shown.clone()));
-        let built = compile_logged(&launch, &home.project(), &plugins, &source, &mut log);
+        let built = compile_logged(
+            &launch,
+            &home.project(),
+            &plugins,
+            &source,
+            PACKAGE,
+            &mut log,
+        );
         let failure = built.err().map(|why| log.fail(FailedAt::Build, &*why));
         let calls = fs::read_to_string(bin.join("cargo.calls")).unwrap_or_default();
         let calls: Vec<String> = calls.lines().map(str::to_owned).collect();

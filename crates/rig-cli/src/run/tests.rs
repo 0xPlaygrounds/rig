@@ -3186,3 +3186,211 @@ fn a_refused_resume_after_a_newer_build_leaves_the_staged_build() {
         (vec![id.clone()], vec![id.clone()], vec![id])
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn workflow_trial_needs_the_approving_child_reload_and_an_explicit_vote() {
+    use rig_harness_protocol::workflow::{Sources, trial};
+    use std::os::unix::fs::PermissionsExt;
+
+    for (name, end, correct_nonce, vote, spawnable, expected_installed, expected_runs) in [
+        (
+            "accepted",
+            AgentEnd::Reload,
+            true,
+            true,
+            true,
+            true,
+            "good\nworkflow\n",
+        ),
+        (
+            "unvoted",
+            AgentEnd::Reload,
+            true,
+            false,
+            true,
+            false,
+            "good\nworkflow\ngood\n",
+        ),
+        (
+            "stale",
+            AgentEnd::Reload,
+            false,
+            true,
+            true,
+            false,
+            "good\ngood\n",
+        ),
+        (
+            "wrong-session",
+            AgentEnd::Reload,
+            true,
+            true,
+            true,
+            false,
+            "good\ngood\n",
+        ),
+        (
+            "stale-vote",
+            AgentEnd::Reload,
+            true,
+            true,
+            true,
+            false,
+            "good\ngood\n",
+        ),
+        (
+            "switched",
+            AgentEnd::Switch(None),
+            true,
+            true,
+            true,
+            false,
+            "good\ngood\n",
+        ),
+        (
+            "unspawnable",
+            AgentEnd::Reload,
+            true,
+            true,
+            false,
+            false,
+            "good\ngood\n",
+        ),
+        (
+            "ack-denied",
+            AgentEnd::Reload,
+            true,
+            true,
+            true,
+            true,
+            "good\nworkflow\n",
+        ),
+        (
+            "source-edited",
+            AgentEnd::Reload,
+            true,
+            true,
+            true,
+            false,
+            "good\nworkflow\ngood\n",
+        ),
+    ] {
+        let nonce = if correct_nonce {
+            "$RIG_WORKFLOW_RELOAD"
+        } else {
+            "1-99"
+        };
+        let first = fake_agent::commands(&[
+            Step::Ready,
+            sh(&format!(
+                "printf 1-77 > \"$RIG_RUN/workflow-reload-{nonce}\""
+            )),
+            Step::End(end),
+        ]);
+        let body = format!(
+            "[ -n \"$RIG_DESCRIBE\" ] && exit 0\n[ -e \"$RIG_HOME/departed\" ] && exit 0\n: > \"$RIG_HOME/departed\"\n{first}"
+        );
+        let home = builds(&format!("workflow-{name}"), "", &body);
+        let outcome = (|| -> Result<_, Box<dyn Error>> {
+            fs::remove_file(home.staged())?;
+            let launch = &mut at(&home, Path::new(NO_LAUNCHER))?;
+            let run = locks::hold_run(&home)?;
+            let (claimed, _) = claim(&home, Start::New, None)?;
+            let staged_for = home.staged_for(&claimed.id);
+            let good_before = fs::read(home.good())?;
+            let attempt = workflow::attempt_dir(run.dir(), &"1-77".parse()?);
+            fs::create_dir_all(&attempt)?;
+            let revision = "1-42".parse()?;
+            let src = Sources {
+                manifest: "manifest".into(),
+                library: "lib".into(),
+                main: "main".into(),
+            };
+            let source = workflow::directory(&home, "example", &revision)?;
+            src.write(&source)?;
+            fs::write(
+                attempt.join(trial::INPUT),
+                src.encode(&[
+                    if name == "wrong-session" {
+                        "1-100"
+                    } else {
+                        claimed.id.as_str()
+                    },
+                    "example",
+                    revision.as_str(),
+                    &workflow_trial::settings_stamp(""),
+                ]),
+            )?;
+            if name == "stale-vote" {
+                fs::write(attempt.join(trial::VOTE), "accept")?;
+            }
+            if name == "source-edited" {
+                fs::write(source.join("src/lib.rs"), "edited")?;
+            }
+            let binary = attempt.join(trial::BINARY);
+            let vote_script = if name == "ack-denied" {
+                "dir=\"$RIG_RUN/workflow-attempt-$RIG_WORKFLOW_TRIAL\"\n\
+                 mkdir \"$dir/result\"\n\
+                 printf accept > \"$dir/pending\" && mv \"$dir/pending\" \"$dir/vote\"\n\
+                 n=0; while [ ! -f \"$RIG_HOME/settings.toml\" ] && [ \"$n\" -lt 750 ]; do n=$((n+1)); sleep 0.02; done\n\
+                 exit 1"
+            } else if vote {
+                "dir=\"$RIG_RUN/workflow-attempt-$RIG_WORKFLOW_TRIAL\"\n\
+                 printf accept > \"$dir/pending\" && mv \"$dir/pending\" \"$dir/vote\"\n\
+                 n=0; while [ ! -f \"$dir/result\" ] && [ \"$n\" -lt 750 ]; do n=$((n+1)); sleep 0.02; done\n\
+                 [ -f \"$dir/result\" ] || { echo missing-ack >&2; exit 1; }\n\
+                 [ ! -s \"$dir/result\" ] || { cat \"$dir/result\" >&2; exit 1; }"
+            } else {
+                "exit 1"
+            };
+            let body = fake_agent::commands(&[
+                sh("echo workflow >> \"$RIG_HOME/ran\""),
+                Step::Ready,
+                sh(vote_script),
+                Step::End(AgentEnd::Quit),
+            ]);
+            fs::write(
+                &binary,
+                format!("#!/bin/sh\n[ -n \"$RIG_DESCRIBE\" ] && exit 0\n{body}"),
+            )?;
+            fs::set_permissions(
+                &binary,
+                std::fs::Permissions::from_mode(if spawnable { 0o755 } else { 0o644 }),
+            )?;
+            let running = select(launch, &claimed.id, run.dir(), None)?;
+            let ended = run_agent(
+                launch,
+                run.dir(),
+                &Invocation::default(),
+                false,
+                claimed,
+                running,
+            )?;
+            Ok((
+                ended.code,
+                fs::read_to_string(home.root().join("ran"))?,
+                home.settings().exists(),
+                staged_for.exists() || home.staged().exists(),
+                fs::read(home.good())? == good_before,
+            ))
+        })();
+        fs::remove_dir_all(home.root()).ok();
+        let code = if name == "ack-denied" {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        };
+        assert_eq!(
+            outcome.map_err(|error| error.to_string()),
+            Ok((
+                code,
+                expected_runs.to_owned(),
+                expected_installed,
+                false,
+                true
+            )),
+            "{name}"
+        );
+    }
+}

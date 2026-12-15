@@ -1,6 +1,7 @@
 //! Keep successful review reports in the transcript without repeating their JSON in chat.
 
-use super::{Report, policy};
+use super::policy;
+use crate::workflow::Report;
 use rig_core::message::{Message, ToolResultContent};
 use rig_harness::prelude::*;
 use rig_tui::{RenderBatch, RenderSystems, TranscriptRender, ratatui::text::Line};

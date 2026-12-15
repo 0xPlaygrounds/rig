@@ -194,9 +194,53 @@ pub fn compile(
         Ok(wanted) => wanted,
         Err(failure) => return Err(log.fail(FailedAt::Settings, &*failure)),
     };
-    let built = compile_logged(launch, &home.project(), &plugins, &source, &mut log)
-        .and_then(|()| stage(launch, staged, staging));
+    let built = compile_logged(
+        launch,
+        &home.project(),
+        &plugins,
+        &source,
+        PACKAGE,
+        &mut log,
+    )
+    .and_then(|()| stage(launch, staged, staging));
     recorded(log, built)
+}
+
+/// Builds an agent without changing the normal artifact or staging. The
+/// caller holds the build lock and supplies a private project directory.
+pub(super) fn stage_workflow(
+    launch: &Launch,
+    dir: &Path,
+    plugins: &config::Plugins,
+    staged: &Path,
+) -> Result<(), Box<dyn Error>> {
+    const TRIAL: &str = "rig-workflow-trial-agent";
+    let home = launch.home();
+    let mut log = BuildLog::create(
+        dir.join("build.log"),
+        BuildOutput::Live,
+        Box::new(std::io::stderr()),
+    );
+    let built = (|| -> Result<(), Box<dyn Error>> {
+        local_crates(&home, plugins)?;
+        let source = RigSource::detect(launch.source.as_deref())?;
+        compile_logged(launch, dir, plugins, &source, TRIAL, &mut log)?;
+        let artifact = named_artifact(&home, TRIAL);
+        described(launch, &artifact)
+            .map_err(|why| format!("the trial build does not start: {why}"))?;
+        copy(&artifact, staged)?;
+        Ok(())
+    })();
+    recorded(log, built).map_err(|failure| failure.details().into())
+}
+
+/// Runs cargo with inherited streams and the launcher's build cancellation.
+pub(super) fn run_inherited(command: Command) -> std::io::Result<ExitStatus> {
+    let mut build = Build::spawn(command)?;
+    let status = build.child.wait();
+    #[cfg(unix)]
+    stop::kill();
+    status
 }
 
 /// Records a build that succeeded, or fails `built` at [`FailedAt::Build`].
@@ -220,6 +264,7 @@ fn compile_logged(
     dir: &Path,
     plugins: &config::Plugins,
     source: &RigSource,
+    package: &str,
     log: &mut BuildLog,
 ) -> Result<(), Box<dyn Error>> {
     // A build that cannot be made, not a settings mistake: the previous
@@ -227,8 +272,10 @@ fn compile_logged(
     source.check(COMMIT)?;
     let home = &launch.home();
     check_distinct_projects(home)?;
-    let rig_crates = project::generate(home, dir, plugins, source, || {
-        if let Some(warning) = super::plugin::skill::write_if_new(home) {
+    let rig_crates = project::generate_named(home, dir, plugins, source, package, || {
+        if package == PACKAGE
+            && let Some(warning) = super::plugin::skill::write_if_new(home)
+        {
             log.say(&warning);
         }
     })?;
@@ -243,7 +290,7 @@ fn compile_logged(
     // `/reload` shows the latest of these lines and of cargo's.
     log.say("Compiling the agent…");
     let mut command = cargo(launch, dir, log);
-    command.args(["build", "--package", PACKAGE]);
+    command.args(["build", "--package", package]);
     let status = log.run(command)?;
     if !status.success() {
         return Err(format!("cargo could not build the agent ({status})").into());
@@ -317,6 +364,7 @@ pub fn compile_safe(launch: &Launch, output: BuildOutput) -> std::result::Result
             &project::safe_project(home),
             &project::defaults(),
             &source,
+            PACKAGE,
             &mut log,
         )?;
         let artifact = artifact(home);
@@ -466,9 +514,13 @@ pub fn check(launch: &Launch) -> Result<AgentDescription, Box<dyn Error>> {
 
 /// The binary cargo builds the agent into.
 pub fn artifact(home: &Home) -> PathBuf {
+    named_artifact(home, PACKAGE)
+}
+
+fn named_artifact(home: &Home, package: &str) -> PathBuf {
     home.target()
         .join("debug")
-        .join(format!("{PACKAGE}{}", std::env::consts::EXE_SUFFIX))
+        .join(format!("{package}{}", std::env::consts::EXE_SUFFIX))
 }
 
 /// cargo in the agent project in `dir`, with stdout discarded and stderr
