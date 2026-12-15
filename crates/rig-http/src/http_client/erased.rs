@@ -42,8 +42,8 @@ where
 
 /// A type-erased, cheaply cloneable HTTP transport.
 ///
-/// Clones share the transport and middleware instances but copy the middleware
-/// list. Erasing an already erased transport clones it without another layer.
+/// Clones share the transport and middleware stack until a clone adds a hook.
+/// Erasing an already erased transport clones it without another layer.
 /// `Debug` prints only the type name to avoid exposing transport credentials.
 /// The transport is not serializable.
 ///
@@ -56,7 +56,7 @@ pub struct DynHttpClient {
     inner: Arc<dyn ErasedHttpClient>,
     /// Transport-boundary middleware, applied in attachment order around
     /// every request this handle sends. Cloned handles share the same stack.
-    middleware: Vec<Arc<dyn HttpMiddleware>>,
+    middleware: Option<Arc<Vec<Arc<dyn HttpMiddleware>>>>,
 }
 
 impl DynHttpClient {
@@ -71,7 +71,7 @@ impl DynHttpClient {
         }
         Self {
             inner: Arc::new(http),
-            middleware: Vec::new(),
+            middleware: None,
         }
     }
 
@@ -84,7 +84,7 @@ impl DynHttpClient {
     where
         M: HttpMiddleware + 'static,
     {
-        self.middleware.push(Arc::new(middleware));
+        Arc::make_mut(self.middleware.get_or_insert_default()).push(Arc::new(middleware));
         self
     }
 
@@ -109,10 +109,10 @@ impl HttpClientExt for DynHttpClient {
         req: Request<RequestBody>,
     ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
-        if self.middleware.is_empty() {
+        let Some(middleware) = self.middleware.clone() else {
             return futures::future::Either::Left(self.inner.send_boxed(req));
-        }
-        let this = self.clone();
+        };
+        let inner = self.inner.clone();
         let (mut parts, mut body) = req.into_parts();
         futures::future::Either::Right(async move {
             let exchange = Exchange {
@@ -120,12 +120,12 @@ impl HttpClientExt for DynHttpClient {
                 uri: &parts.uri,
                 extensions: &parts.extensions,
             };
-            for mw in &this.middleware {
+            for mw in middleware.iter() {
                 mw.before_request_headers(exchange, &mut parts.headers)
                     .await?;
             }
             if let RequestBody::Bytes(mut bytes) = body {
-                for mw in &this.middleware {
+                for mw in middleware.iter() {
                     bytes = mw
                         .before_request_body(exchange, &parts.headers, bytes)
                         .await?;
@@ -137,16 +137,13 @@ impl HttpClientExt for DynHttpClient {
                 parts.uri.clone(),
                 parts.extensions.clone(),
             );
-            let response = this
-                .inner
-                .send_boxed(Request::from_parts(parts, body))
-                .await?;
+            let response = inner.send_boxed(Request::from_parts(parts, body)).await?;
             let exchange = Exchange {
                 method: &method,
                 uri: &uri,
                 extensions: &extensions,
             };
-            for mw in &this.middleware {
+            for mw in middleware.iter() {
                 mw.after_response(exchange, response.status(), response.headers())
                     .await?;
             }

@@ -354,6 +354,28 @@ fn an_ndjson_line_past_the_limit_is_refused_and_reading_goes_on() {
     assert_eq!(lines, [Ok(b"next".to_vec())]);
 }
 
+#[test]
+fn ndjson_split_lines_keep_their_limits_and_the_next_line() {
+    let input = b"abcd\r\nab\rxy\n\r\nz\nq\r";
+    for split in 0..=input.len() {
+        let mut framer = NdjsonFramer::with_limit(4);
+        let (first, last) = input.split_at(split);
+        let mut lines: Vec<_> = framer.push(first).collect();
+        lines.extend(framer.push(last));
+        assert_eq!(
+            lines,
+            [
+                Ok(b"abcd".to_vec()),
+                Err(TooLarge { limit: 4, asked: 5 }),
+                Ok(b"z".to_vec())
+            ],
+            "split at {split}"
+        );
+        assert_eq!(framer.pending(), 2);
+        assert_eq!(framer.finish(), Some(b"q".to_vec()));
+    }
+}
+
 /// A line of exactly the limit passes with a CRLF end, its CR in a chunk of
 /// its own; a CR inside a line counts.
 #[test]

@@ -13,9 +13,9 @@
 //! ```
 
 use serde_json::{Map, Value, json};
-use std::borrow::Cow;
+use std::fmt::Write as _;
 
-use crate::completion::options::{BaseInput, FinalBody, RawAt, request_params};
+use crate::completion::options::{BaseInput, RawAt, request_params};
 use crate::completion::{
     Accepts, CompletionRequest, Media, Place, ProviderCapabilities, Replay, ReplayTarget,
 };
@@ -26,7 +26,7 @@ use crate::message::{
 };
 use crate::operation::Completion;
 use crate::providers::internal::wire_ids::WireIds;
-use crate::providers::internal::{chat, set_fields};
+use crate::providers::internal::{chat, object, set_fields};
 use crate::wire::{Capabilities, Descriptor, Encoded, Framing, Mode, Wire};
 
 use super::streaming::ChatDecoder;
@@ -73,26 +73,6 @@ impl Chat {
     pub fn with_facts(mut self, facts: crate::catalog::ModelFacts) -> Self {
         self.facts = facts;
         self
-    }
-
-    /// The `/api/chat` body `request` sends in `mode`: the wire's encoding,
-    /// then the mapped options, then `additional_params`, split by where the
-    /// daemon reads each key. `think` and the keys in [`TOP_LEVEL`] go at the
-    /// top level, `tools` join the request's tools, an `options` object
-    /// merges into `options`, and every other key is an `options` entry.
-    /// `temperature` and `max_tokens` (as `num_predict`) go in `options`,
-    /// where a caller's own entries win.
-    fn body(&self, request: &CompletionRequest, mode: Mode) -> Result<FinalBody, EncodeError> {
-        request_params(
-            self,
-            request,
-            |input| self.base(request, mode, input),
-            RawAt::Split {
-                top: TOP_LEVEL,
-                rest: "options",
-            },
-            &[],
-        )
     }
 
     /// The wire's own encoding of `request`.
@@ -246,24 +226,25 @@ fn unsendable(what: &str) -> EncodeError {
 /// A result as the `tool` message answering its call: its text joined into
 /// one string, with the tool's name and the call's id.
 fn tool_message(result: &ToolResult, ids: &WireIds) -> Result<Value, EncodeError> {
-    let texts = result
-        .content
-        .iter()
-        .map(|part| match part {
-            ToolResultContent::Text(text) => Ok(Cow::Borrowed(text.text.as_str())),
-            ToolResultContent::Json { value } => Ok(Cow::Owned(value.to_string())),
-            ToolResultContent::Image(_) => Err(unsendable("an image in a tool result")),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Value::Object(Map::from_iter([
-        ("role".to_owned(), Value::from("tool")),
-        ("content".to_owned(), Value::String(texts.join("\n"))),
-        ("tool_name".to_owned(), Value::from(result.name.as_str())),
-        (
-            "tool_call_id".to_owned(),
-            Value::String(ids.spell(&result.call)),
-        ),
-    ])))
+    let mut content = String::new();
+    for (index, part) in result.content.iter().enumerate() {
+        if index != 0 {
+            content.push('\n');
+        }
+        match part {
+            ToolResultContent::Text(text) => content.push_str(&text.text),
+            ToolResultContent::Json { value } => {
+                write!(content, "{value}").map_err(EncodeError::request)?
+            }
+            ToolResultContent::Image(_) => return Err(unsendable("an image in a tool result")),
+        }
+    }
+    Ok(object! {
+        "role": "tool",
+        "content": content,
+        "tool_name": result.name.as_str(),
+        "tool_call_id": ids.spell(&result.call),
+    })
 }
 
 impl Wire for Chat {
@@ -285,8 +266,25 @@ impl Wire for Chat {
             .replay(self)
     }
 
+    /// The `/api/chat` body `request` sends in `mode`: the wire's encoding,
+    /// then the mapped options, then `additional_params`, split by where the
+    /// daemon reads each key. `think` and the keys in `TOP_LEVEL` go at the
+    /// top level, `tools` join the request's tools, an `options` object
+    /// merges into `options`, and every other key is an `options` entry.
+    /// `temperature` and `max_tokens` (as `num_predict`) go in `options`,
+    /// where a caller's own entries win.
     fn encode(&self, request: CompletionRequest, mode: Mode) -> Result<Encoded, EncodeError> {
-        let body = self.body(&request, mode)?;
+        let body = request_params(
+            self,
+            &request,
+            |input| self.base(&request, mode, input),
+            RawAt::Split {
+                top: TOP_LEVEL,
+                rest: "options",
+            },
+            &[],
+        )?;
+        drop(request);
         let request = self
             .provider
             .request(http::Method::POST, CHAT_PATH)
@@ -342,11 +340,9 @@ impl ReplayTarget for Chat {
                 }
             }),
             cache_mode: Mapping::no_cache_mode(fields.cache_mode),
-            service_tier: Mapping::of(fields.service_tier, |_| Mapping::unsupported(NO_FIELD)),
-            verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(NO_FIELD)),
-            parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |_| {
-                Mapping::unsupported(NO_FIELD)
-            }),
+            service_tier: Mapping::refuse(fields.service_tier, NO_FIELD),
+            verbosity: Mapping::refuse(fields.verbosity, NO_FIELD),
+            parallel_tool_calls: Mapping::refuse(fields.parallel_tool_calls, NO_FIELD),
             top_p: Mapping::of(fields.top_p, |top_p| {
                 Mapping::Send(json!({"options": {"top_p": top_p}}))
             }),

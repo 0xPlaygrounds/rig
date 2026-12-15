@@ -13,12 +13,14 @@
 //! # let _ = decoder;
 //! ```
 
+use std::borrow::Cow;
+
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::completion::{FinishReason, Usage};
 use crate::error::ProviderError;
-use crate::json_utils::{Lenient, value_to_json_cow};
+use crate::json_utils::{Lenient, value_to_json_string};
 use crate::message::ToolName;
 use crate::operation::{Block, Completion, Finish};
 use crate::providers::internal::{chat, wire};
@@ -111,7 +113,7 @@ impl Decoder<Completion> for ChatDecoder {
     ) -> Result<Flow, ProviderError> {
         let mut record = Value::Object(fields);
         if let Some(error) = record.get("error").filter(|error| !error.is_null()) {
-            let body = serde_json::json!({ "error": error }).to_string();
+            let body = format!("{{\"error\":{error}}}");
             return Err(ProviderError::from_provider_body(body));
         }
         if let Some(model) = record.str("model").filter(|model| !model.is_empty())
@@ -130,7 +132,7 @@ impl Decoder<Completion> for ChatDecoder {
         {
             // A reply with native thinking splits nothing out of its content.
             self.release(&mut out)?;
-            reason(thinking, &mut out)?;
+            write_reasoning(thinking, true, &mut out)?;
         }
         if let Some(content) = message.str("content").filter(|content| !content.is_empty()) {
             self.content(content, &mut out)?;
@@ -171,6 +173,14 @@ impl ChatDecoder {
         content: &str,
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
+        let joined = |mut held: String| {
+            if held.is_empty() {
+                Cow::Borrowed(content)
+            } else {
+                held.push_str(content);
+                Cow::Owned(held)
+            }
+        };
         match std::mem::replace(&mut self.split, Split::Text { trim: false }) {
             Split::Text { trim } => {
                 let text = if trim { content.trim_start() } else { content };
@@ -182,8 +192,8 @@ impl ChatDecoder {
                 }
                 Ok(())
             }
-            Split::Opening(mut held) => {
-                held.push_str(content);
+            Split::Opening(held) => {
+                let held = joined(held);
                 let trimmed = held.trim_start();
                 if let Some(rest) = trimmed.strip_prefix(THINK_OPEN) {
                     self.split = Split::Inside {
@@ -192,18 +202,15 @@ impl ChatDecoder {
                     };
                     self.content(rest, out)
                 } else if THINK_OPEN.starts_with(trimmed) {
-                    self.split = Split::Opening(held);
+                    self.split = Split::Opening(held.into_owned());
                     Ok(())
                 } else {
                     out.run(Block::Text, &held)?;
                     Ok(())
                 }
             }
-            Split::Inside {
-                mut held,
-                mut started,
-            } => {
-                held.push_str(content);
+            Split::Inside { held, mut started } => {
+                let held = joined(held);
                 if let Some((reasoning, rest)) = held.split_once(THINK_CLOSE) {
                     write_reasoning(reasoning.trim_end(), started, out)?;
                     self.split = Split::Text { trim: true };
@@ -211,9 +218,14 @@ impl ChatDecoder {
                 }
                 let cut = held.len() - partial_suffix(&held, THINK_CLOSE);
                 let cut = held[..cut].trim_end().len();
-                started |= write_reasoning(&held[..cut], started, out)?;
+                let (reasoning, tail) = held.split_at(cut);
+                started |= write_reasoning(reasoning, started, out)?;
                 self.split = Split::Inside {
-                    held: held.split_off(cut),
+                    held: if cut == 0 {
+                        held.into_owned()
+                    } else {
+                        tail.to_owned()
+                    },
                     started,
                 };
                 Ok(())
@@ -249,9 +261,7 @@ impl ChatDecoder {
             ));
             return Ok(());
         };
-        let arguments = call
-            .at("/function/arguments")
-            .map(|value| value_to_json_cow(value).into_owned());
+        let arguments = call.at("/function/arguments").map(value_to_json_string);
         self.release(out)?;
         out.end_run()?;
         self.called = true;
@@ -277,13 +287,7 @@ fn write_reasoning(
     if text.is_empty() {
         return Ok(false);
     }
-    reason(text, out)?;
-    Ok(true)
-}
-
-/// Write a fragment of reasoning. Its block's item is the `thinking` it
-/// joins, so a same-model replay sends it back.
-fn reason(text: &str, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
+    // Keep `thinking` on the block for same-model replay.
     let index = out.run(Block::Reasoning { redacted: false }, text)?;
     out.edit(index, |item| match item {
         Value::Object(fields) => {
@@ -292,7 +296,8 @@ fn reason(text: &str, out: &mut Out<'_, Completion>) -> Result<(), ProviderError
             }
         }
         _ => *item = serde_json::json!({ "thinking": text }),
-    })
+    })?;
+    Ok(true)
 }
 
 pub(crate) mod document;

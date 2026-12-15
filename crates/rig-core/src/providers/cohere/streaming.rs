@@ -91,16 +91,9 @@ impl ChatEvent {
         self.fields.at("/delta/message").unwrap_or(&Value::Null)
     }
 
-    fn take_start(&mut self, key: &str) -> Map<String, Value> {
-        match self
-            .fields
-            .get_mut("delta")
-            .and_then(|delta| delta.get_mut("message"))
-            .and_then(|message| message.get_mut(key))
-        {
-            Some(Value::Object(start)) => std::mem::take(start),
-            _ => Map::new(),
-        }
+    fn take_start(&mut self, key: &str) -> Option<Map<String, Value>> {
+        let message = self.fields.get_mut("delta")?.get_mut("message")?;
+        Some(std::mem::take(message.get_mut(key)?.as_object_mut()?))
     }
 }
 
@@ -125,16 +118,32 @@ pub struct ChatDecoder {
 }
 
 impl ChatDecoder {
-    /// Open the content part at `index` as Cohere states it.
-    fn content(
+    /// Open a content part or call and return its checked wire index.
+    fn start(
         &mut self,
-        index: usize,
-        part: Map<String, Value>,
+        base: usize,
+        offset: usize,
+        fields: Map<String, Value>,
         out: &mut Out<'_, Completion>,
-    ) -> Result<(), ProviderError> {
-        let index = checked(index)?;
-        let part = Value::Object(part);
-        let (kind, block, key) = match part.str("type") {
+    ) -> Result<usize, ProviderError> {
+        // The plan is whole once the calls it plans begin.
+        if base == CALLS && matches!(self.blocks.get(&PLAN_INDEX), Some(Kind::Plan)) {
+            self.stop(PLAN_INDEX, out)?;
+        }
+        let index = base + checked(offset)?;
+        let item = Value::Object(fields);
+        if base == CALLS {
+            let arguments = item
+                .at("/function/arguments")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            chat::open_call(out, index, item, |item| item.get("function")?.str("name"))?;
+            out.push(index, &arguments)?;
+            self.blocks.insert(index, Kind::Call(arguments));
+            return Ok(index);
+        }
+        let (kind, block, key) = match item.str("type") {
             Some("text") | None => (Kind::Text, Block::Text, "text"),
             Some("thinking") => (
                 Kind::Thinking,
@@ -143,10 +152,11 @@ impl ChatDecoder {
             ),
             Some(_) => (Kind::Opaque, Block::Opaque { replay: true }, ""),
         };
-        let text = part.str(key).unwrap_or_default().to_owned();
+        let text = item.str(key).unwrap_or_default().to_owned();
         self.blocks.insert(index, kind);
-        out.open(index, block, part)?;
-        out.push(index, &text)
+        out.open(index, block, item)?;
+        out.push(index, &text)?;
+        Ok(index)
     }
 
     /// A delta extends both the live block and its replay item. A plan has
@@ -213,39 +223,15 @@ impl ChatDecoder {
         })
     }
 
-    /// Open the tool call at `index` from its stated id, name and the
-    /// arguments it opens with.
-    fn call(
-        &mut self,
-        index: usize,
-        call: Map<String, Value>,
-        out: &mut Out<'_, Completion>,
-    ) -> Result<(), ProviderError> {
-        // The plan is whole once the calls it plans begin.
-        if matches!(self.blocks.get(&PLAN_INDEX), Some(Kind::Plan)) {
-            self.stop(PLAN_INDEX, out)?;
-        }
-        let index = CALLS + checked(index)?;
-        let item = Value::Object(call);
-        let arguments = item
-            .at("/function/arguments")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        chat::open_call(out, index, item, |item| item.get("function")?.str("name"))?;
-        out.push(index, &arguments)?;
-        self.blocks.insert(index, Kind::Call(arguments));
-        Ok(())
-    }
-
     /// A stream appends one citation. A whole reply can replace a block's
     /// citations together, editing the closed item only once.
     fn cite(
         &self,
-        citations: &[Value],
+        citations: impl ExactSizeIterator<Item = Value>,
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
         let mut batched: BTreeMap<usize, (Vec<WireCitation>, Vec<Value>)> = BTreeMap::new();
+        let single = citations.len() == 1;
         for citation in citations {
             let index = if citation.str("type") == Some("PLAN") {
                 PLAN_INDEX
@@ -259,22 +245,22 @@ impl ChatDecoder {
                 continue;
             };
             let cited = match kind {
-                Kind::Text | Kind::Closed { text: true } => citation_of(citation),
+                Kind::Text | Kind::Closed { text: true } => citation_of(&citation),
                 _ => None,
             };
-            if citations.len() == 1 {
+            if single {
                 if let Some(cited) = cited {
                     out.cite(index, cited);
                 }
                 return out.edit(index, |item| {
                     if let Some(raw) = list(item, "citations") {
-                        raw.push(citation.clone());
+                        raw.push(citation);
                     }
                 });
             }
             let (wired, raw) = batched.entry(index).or_default();
             wired.extend(cited);
-            raw.push(citation.clone());
+            raw.push(citation);
         }
         for (index, (wired, raw)) in batched {
             if !wired.is_empty() {
@@ -372,7 +358,7 @@ impl ChatDecoder {
         Ok(out.end(Finish {
             usage,
             reason: reason.map(finish_of),
-            response_id: self.message_id.clone(),
+            response_id: self.message_id.take(),
             model: None,
             error,
         }))
@@ -400,19 +386,15 @@ impl ChatDecoder {
             self.stop(PLAN_INDEX, &mut out)?;
         }
         // A part or call that is not an object states nothing to keep.
-        for (index, part) in chat::take_array(&mut message, "content").enumerate() {
-            if let Value::Object(part) = part {
-                self.content(index, part, &mut out)?;
-                self.stop(index, &mut out)?;
+        for (key, base) in [("content", 0), ("tool_calls", CALLS)] {
+            for (index, item) in chat::take_array(&mut message, key).enumerate() {
+                if let Value::Object(fields) = item {
+                    let index = self.start(base, index, fields, &mut out)?;
+                    self.stop(index, &mut out)?;
+                }
             }
         }
-        for (index, call) in chat::take_array(&mut message, "tool_calls").enumerate() {
-            if let Value::Object(call) = call {
-                self.call(index, call, &mut out)?;
-                self.stop(CALLS + index, &mut out)?;
-            }
-        }
-        self.cite(message.arr("citations"), &mut out)?;
+        self.cite(chat::take_array(&mut message, "citations"), &mut out)?;
         self.end(&reply, None, out)
     }
 }
@@ -535,22 +517,23 @@ impl Decoder<Completion> for ChatDecoder {
             "" => return self.whole(event.fields, out),
             "message-start" => self.message_id = event.fields.str("id").map(str::to_owned),
             "content-start" => {
-                self.content(event.index()?, event.take_start("content"), &mut out)?
+                let part = event.take_start("content").unwrap_or_default();
+                self.start(0, event.index()?, part, &mut out)?;
             }
             "content-delta" => self.grow(event.index()?, field("content"), &mut out)?,
             "content-end" => self.stop(event.index()?, &mut out)?,
             "tool-plan-delta" => self.grow(PLAN_INDEX, event.message(), &mut out)?,
             "tool-call-start" => {
-                self.call(event.index()?, event.take_start("tool_calls"), &mut out)?;
+                let call = event.take_start("tool_calls").unwrap_or_default();
+                self.start(CALLS, event.index()?, call, &mut out)?;
             }
             "tool-call-delta" => {
                 self.grow(CALLS + event.index()?, field("tool_calls"), &mut out)?
             }
             "tool-call-end" => self.stop(CALLS + event.index()?, &mut out)?,
             "citation-start" => {
-                let citation = field("citations");
-                if citation.is_object() {
-                    self.cite(std::slice::from_ref(citation), &mut out)?;
+                if let Some(citation) = event.take_start("citations") {
+                    self.cite(std::iter::once(Value::Object(citation)), &mut out)?;
                 }
             }
             "message-end" => {
