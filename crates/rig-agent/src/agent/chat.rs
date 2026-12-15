@@ -87,6 +87,30 @@ pub trait ModelExt: Into<DynModel<Completion>> {
     /// An interrupted request may be reissued as in [`AgentRun::next_step`].
     /// The preceding model label records the model id, or the provider name if absent.
     ///
+    /// ```no_run
+    /// use rig_agent::{AgentRun, ModelExt, run::{ExecCall, RunSpec}, tool::ToolResult};
+    /// use std::ops::ControlFlow::{Break, Continue};
+    /// # async fn example(
+    /// #     model: impl ModelExt + Clone,
+    /// #     tools: &[std::sync::Arc<rig_core::completion::ToolDefinition>],
+    /// #     mut review: impl FnMut(&ExecCall) -> ToolResult,
+    /// # ) -> Result<String, rig_agent::completion::PromptError> {
+    /// let spec = RunSpec { max_turns: Some(4), ..RunSpec::new() };
+    /// let mut run = AgentRun::from_spec(&spec, "Schedule a meeting", None);
+    /// loop {
+    ///     match model.drive(&mut run, &spec, tools).await? {
+    ///         Break(reply) => return Ok(reply.output()),
+    ///         Continue(calls) => {
+    ///             for call in calls {
+    ///                 let result = review(&call);
+    ///                 run.answer(call.answer(result))?;
+    ///             }
+    ///         }
+    ///     }
+    /// }
+    /// # }
+    /// ```
+    ///
     /// # Errors
     /// Returns preparation, provider and run errors. If any pending call
     /// is malformed after argument normalization, the batch remains available
