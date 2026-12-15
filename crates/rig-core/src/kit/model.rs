@@ -153,6 +153,8 @@ pub struct Model<L> {
     held: Vec<Held<L>>,
     blocked: Vec<L>,
     caps: Caps,
+    /// Lane ends consume capacity until hand-over. `ends` retains the full log.
+    waiting: usize,
     /// What each call but `clear` returned, in call order.
     pub calls: Vec<Went>,
     /// The frames (`None`) and lane events the machine was stepped with.
@@ -194,6 +196,7 @@ impl<L: Lane> Model<L> {
             held: vec![Held::new(L::MAIN)],
             blocked: Vec::new(),
             caps,
+            waiting: 0,
             calls: Vec::new(),
             seen: Vec::new(),
             ends: Vec::new(),
@@ -255,6 +258,11 @@ impl<L: Lane> Model<L> {
         let live =
             |held: &Held<L>| held.hears || !matches!(held.send, Sending::None | Sending::Over(_));
         self.held.retain(|held| held.lane == L::MAIN || live(held));
+        self.waiting = 0;
+    }
+
+    fn room(&self) -> bool {
+        self.held.len().saturating_add(self.waiting) < self.caps.lanes
     }
 
     fn find(&mut self, lane: L) -> Option<&mut Held<L>> {
@@ -277,7 +285,7 @@ impl<L: Lane> Model<L> {
             Some(Sending::Over(by)) => return Went::Ended(by),
             Some(Sending::None) => return Went::WrongWay,
             Some(Sending::Open) | None if full => return Went::Full,
-            None if self.held.len() >= caps.lanes => return Went::Full,
+            None if !self.room() => return Went::Full,
             None => self.held.push(Held::new(lane)),
             Some(Sending::Open) => {}
         }
@@ -315,6 +323,7 @@ impl<L: Lane> Model<L> {
         match (how, held.send) {
             (End::Stop(_), _) if held.hears => {
                 held.hears = false;
+                self.waiting += 1;
                 self.ends.push((lane, how));
             }
             (End::Finish, Sending::Open) => held.send = Sending::Finishing,
@@ -322,6 +331,7 @@ impl<L: Lane> Model<L> {
             (End::Reset(_), Sending::Open | Sending::Finishing) => {
                 self.cleared = self.cleared.saturating_add(held.shed());
                 held.send = Sending::Over(EndedBy::Reset);
+                self.waiting += 1;
                 self.ends.push((lane, how));
             }
             (End::Finish | End::Reset(_), Sending::Stopped) => {
@@ -333,7 +343,7 @@ impl<L: Lane> Model<L> {
     }
 
     fn heard(&mut self, lane: L, event: Option<LaneEvent>) {
-        let room = self.held.len() < self.caps.lanes;
+        let room = self.room();
         let stepped = match (self.held.iter_mut().find(|held| held.lane == lane), event) {
             (None, Some(LaneEvent::Opened)) if room && lane.dir() != Dir::Up => {
                 self.held.push(Held::new(lane));
