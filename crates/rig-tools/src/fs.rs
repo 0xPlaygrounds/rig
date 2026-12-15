@@ -3,6 +3,7 @@
 //! machine's ([`Local`](crate::workspace::Local)); a tool reads through its
 //! [`Workspace`].
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::{self, ErrorKind, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -318,10 +319,10 @@ pub(crate) fn unread(
 /// `path`, relative to where a tool looked, as the tool shows it: with `./`
 /// in front when its first component is `~`, so that a tool given the
 /// shown path back reaches this file and not one in the home directory.
-pub(crate) fn shown(path: &Path) -> PathBuf {
+pub(crate) fn shown(path: &Path) -> Cow<'_, Path> {
     match path.starts_with("~") {
-        true => Path::new(".").join(path),
-        false => path.to_path_buf(),
+        true => Cow::Owned(Path::new(".").join(path)),
+        false => Cow::Borrowed(path),
     }
 }
 
@@ -416,7 +417,7 @@ fn trim_unchanged_lines<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str, usize)
 /// that has them.
 pub(crate) fn diff(path: &str, before: Option<&str>, after: Option<&str>) -> FileChange {
     let (a, b) = (before.unwrap_or_default(), after.unwrap_or_default());
-    let mut change = match (before, after) {
+    let change = match (before, after) {
         (_, None) => FileChange::deleted(path, 0),
         (None, Some(_)) => FileChange::created(path, 0),
         (Some(_), Some(_)) => FileChange::modified(path, 0, 0),
@@ -432,112 +433,90 @@ pub(crate) fn diff(path: &str, before: Option<&str>, after: Option<&str>) -> Fil
     let diff = similar::TextDiff::configure()
         .timeout(Duration::from_millis(100))
         .diff_lines(a_mid, b_mid);
-    let groups = diff.grouped_ops(3);
-    change.hunks.reserve(groups.len());
-    for ops in &groups {
-        if let Some((built, added, removed)) = hunk(&diff, ops, line_offset) {
-            change.added += added;
-            change.removed += removed;
-            change.hunks.push(built);
-        }
-    }
-    change
+    hunks(change, &diff, line_offset)
 }
 
-/// The hunk `ops`, a group of [`similar::TextDiff::grouped_ops`], spans,
-/// together with its added and removed line counts.
-fn hunk(
+/// Add each hunk and count its lines directly in the file change.
+fn hunks(
+    mut change: FileChange,
     diff: &similar::TextDiff<'_, '_, str>,
-    ops: &[similar::DiffOp],
     line_offset: usize,
-) -> Option<(Hunk, usize, usize)> {
-    let (first, last) = (ops.first()?, ops.last()?);
+) -> FileChange {
+    let groups = diff.grouped_ops(3);
+    change.hunks.reserve(groups.len());
     let span = |start: usize, end: usize| Lines {
         start: start + line_offset + 1,
         count: end.saturating_sub(start),
     };
-    let old = span(first.old_range().start, last.old_range().end);
-    let new = span(first.new_range().start, last.new_range().end);
-    // Context appears in both spans, but only once in the hunk.
-    let context: usize = ops
-        .iter()
-        .filter(|op| matches!(op, similar::DiffOp::Equal { .. }))
-        .map(|op| op.old_range().len())
-        .sum();
-    let added = new.count - context;
-    let removed = old.count - context;
-    let mut lines = Vec::with_capacity(old.count + added);
-    for change in ops.iter().flat_map(|op| diff.iter_changes(op)) {
-        let text = change.value().to_owned();
-        lines.push(match change.tag() {
-            similar::ChangeTag::Equal => HunkLine::Same(text),
-            similar::ChangeTag::Delete => HunkLine::Removed(text),
-            similar::ChangeTag::Insert => HunkLine::Added(text),
-        });
+    for ops in &groups {
+        let (Some(first), Some(last)) = (ops.first(), ops.last()) else {
+            continue;
+        };
+        let old = span(first.old_range().start, last.old_range().end);
+        let new = span(first.new_range().start, last.new_range().end);
+        // Context appears in both spans, but only once in the hunk.
+        let context: usize = ops
+            .iter()
+            .filter(|op| matches!(op, similar::DiffOp::Equal { .. }))
+            .map(|op| op.old_range().len())
+            .sum();
+        change.added += new.count - context;
+        change.removed += old.count - context;
+        let mut lines = Vec::with_capacity(old.count + new.count - context);
+        for line in ops.iter().flat_map(|op| diff.iter_changes(op)) {
+            let text = line.value().to_owned();
+            lines.push(match line.tag() {
+                similar::ChangeTag::Equal => HunkLine::Same(text),
+                similar::ChangeTag::Delete => HunkLine::Removed(text),
+                similar::ChangeTag::Insert => HunkLine::Added(text),
+            });
+        }
+        change.hunks.push(Hunk { old, new, lines });
     }
-    Some((Hunk { old, new, lines }, added, removed))
+    change
 }
 
-/// What a file held before a tool changed it.
+/// What a file held before a tool changed it. Keep raw bytes until the
+/// change is known, so an overlay can compare them without hashing.
 #[derive(Default)]
-pub(crate) struct Previous {
-    /// Its text, any bytes that are not UTF-8 replaced, to diff; empty when
-    /// it was not read.
-    pub(crate) text: String,
-    /// Whether [`text`](Self::text) is the file exactly: it was read and is
-    /// UTF-8.
-    pub(crate) exact: bool,
-    /// The file, when it is a regular file.
-    pub(crate) state: Option<FileState>,
+pub(crate) enum Previous {
+    Read(Vec<u8>),
+    Large(u64),
+    #[default]
+    Unknown,
 }
 
 impl Previous {
-    /// A file that held `bytes`.
-    pub(crate) fn of(bytes: Vec<u8>) -> Self {
-        let state = Some(FileState::of(&bytes));
-        let (text, exact) = match String::from_utf8(bytes) {
-            Ok(text) => (text, true),
-            Err(error) => (String::from_utf8_lossy(error.as_bytes()).into(), false),
-        };
-        Self { text, exact, state }
-    }
-
-    /// What a [`read`](Workspace::read) of a file with a limit of
-    /// [`MAX_FILE_BYTES`](crate::MAX_FILE_BYTES) found: `None` when there
-    /// is no file; one with only its size when it is larger; one with no
-    /// state when it is no regular file or could not be read.
-    pub(crate) fn read(read: io::Result<Contents>) -> Option<Self> {
-        match read {
-            Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Ok(contents) if contents.size > crate::MAX_FILE_BYTES => {
-                Some(Self::unread(contents.size))
-            }
-            Ok(contents) => Some(Self::of(contents.bytes)),
-            Err(_) => Some(Self::default()),
-        }
-    }
-
-    /// A file of `size` bytes that was not read.
-    pub(crate) fn unread(size: u64) -> Self {
-        Self {
-            text: String::new(),
-            exact: false,
-            state: Some(FileState::unread(size)),
+    /// A read capped at [`MAX_FILE_BYTES`](crate::MAX_FILE_BYTES).
+    pub(crate) fn read(contents: Contents) -> Self {
+        if contents.size > crate::MAX_FILE_BYTES {
+            Self::Large(contents.size)
+        } else {
+            Self::Read(contents.bytes)
         }
     }
 
     /// The change from this file (`None`: none) to `after` (`None`: removed):
-    /// a [`file_change`] with this file's own state and text (none unless
-    /// [`exact`](Self::exact)), and the state of the bytes `after` holds.
+    /// diff lossy text but publish only exact UTF-8 as the previous text.
     pub(crate) fn change(this: Option<Self>, path: &str, after: Option<&[u8]>) -> FileChange {
-        let text = after.map(String::from_utf8_lossy);
-        let before = this.as_ref().map(|it| it.text.as_str());
-        let mut change = diff(path, before, text.as_deref());
+        let new = after.map(String::from_utf8_lossy);
+        let compare = |old: Option<&str>| diff(path, old, new.as_deref());
+        let mut change = match this {
+            None => compare(None),
+            Some(Self::Large(size)) => compare(Some("")).with_before(FileState::unread(size)),
+            Some(Self::Unknown) => compare(Some("")),
+            Some(Self::Read(bytes)) => {
+                let state = FileState::of(&bytes);
+                let text = String::from_utf8(bytes);
+                let exact = text.is_ok();
+                let text = text
+                    .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+                let mut change = compare(Some(&text)).with_before(state);
+                change.before_text = exact.then_some(text);
+                change
+            }
+        };
         change.after = after.map(FileState::of);
-        if let Some(this) = this {
-            change.before = this.state;
-            change.before_text = this.exact.then_some(this.text);
-        }
         change
     }
 }

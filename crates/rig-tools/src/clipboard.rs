@@ -127,9 +127,8 @@ fn output_of(
     }
     let mut missing = Vec::new();
     for Program(program, args) in programs {
-        let mut command = launcher.command(program);
-        command.args(args);
-        match Process::start(command, Spawn::default()).and_then(|it| it.output(Some(limit))) {
+        let started = launcher.spawn(program, args, Spawn::default());
+        match started.and_then(|it| it.output(Some(limit))) {
             Ok(output) if output.status.success() => return Ok(Some(output.stdout)),
             Ok(_) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => missing.push(*program),
@@ -177,10 +176,9 @@ pub fn read_image(launcher: &Launcher, into: &Path) -> io::Result<Option<PathBuf
             continue;
         }
         asked = true;
-        let printed = output_of(launcher, &programs, READ_LIMIT)?;
-        let sniffed =
-            printed.and_then(|bytes| ImageMediaType::sniff(&bytes).map(|kind| (bytes, kind)));
-        if let Some((bytes, kind)) = sniffed {
+        if let Some(bytes) = output_of(launcher, &programs, READ_LIMIT)?
+            && let Some(kind) = ImageMediaType::sniff(&bytes)
+        {
             std::fs::create_dir_all(into)?;
             let stamp = rig_core::now_ms();
             let path = into.join(format!("pasted-{stamp}.{}", kind.extension()));
