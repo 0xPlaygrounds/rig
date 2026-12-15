@@ -1042,7 +1042,7 @@ pub(crate) use setup::{
     extra_overrides, validate_extra_object, validate_named_voice, validate_tool_object_schema,
 };
 pub(crate) use track::InputTrackState;
-pub(crate) use transcript::filter_fragment;
+pub(crate) use transcript::{FilteredFragment, filter_fragment};
 pub(crate) use utterance::UtteranceTracker;
 
 /// `built` with the setup's extra fields merged over it, object by object.

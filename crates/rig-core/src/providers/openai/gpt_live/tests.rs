@@ -3097,6 +3097,47 @@ fn contradictory_backend_ids_cannot_open_a_call_or_withdraw_one() {
 }
 
 #[test]
+fn late_binding_changes_withdrawal_order_but_not_session_drain_order() {
+    let bound = || {
+        let mut bench = holding_backend();
+        bench.read([
+            standalone_call("early", "p"),
+            backend_owner("A", "a"),
+            delegated_call("direct", "a"),
+            backend_owner("A", "p"),
+        ]);
+        assert!(call_ends(&bench.told()).is_empty());
+        bench
+    };
+    let mut failed = bound();
+    failed.read([backend_failure("a")]);
+    assert_eq!(
+        call_ends(&failed.told()),
+        [withdrawn("direct"), withdrawn("early")]
+    );
+
+    let mut closed = bound();
+    closed.read([json!({"type":"session.closed"})]);
+    let session = |id: &str| {
+        (
+            1,
+            id.to_owned(),
+            CallEnd::Closed {
+                why: CallClosed::Session(LiveError::Closed {
+                    code: 1000,
+                    reason: String::new(),
+                }),
+                unsent: false,
+            },
+        )
+    };
+    assert_eq!(
+        call_ends(&closed.told()),
+        [session("early"), session("direct")]
+    );
+}
+
+#[test]
 fn failure_withdraws_tools_in_either_order_of_ownership_and_call() {
     for early in [true, false] {
         let mut bench = holding_backend();
