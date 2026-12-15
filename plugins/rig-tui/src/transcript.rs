@@ -1003,7 +1003,7 @@ impl Transcript {
                 labels: id.and_then(|id| labels.get(&id)).map_or(&[], Vec::as_slice),
             };
             let draw = || message_rows((entry, index), adjacent, look, &inputs);
-            let slot = self.messages.get_mut(index);
+            let mut slot = self.messages.get_mut(index);
             if finish.is_some() {
                 if let Some(slot) = slot {
                     slot.wrapped = draw();
@@ -1014,21 +1014,24 @@ impl Transcript {
             (id, entry.author, entry.stop, entry.archived).hash(&mut h);
             inputs.hash(&mut h);
             let hash = h.finish();
-            if let Some(cached) = &slot
-                && cached.look == hash
-                && Arc::ptr_eq(&cached.message, entry.message)
+            let adjacent = if let Some(cached) = slot.as_deref_mut()
                 && match (&cached.adjacent, adjacent) {
                     (Some((message, facts)), Some(other)) => {
                         Arc::ptr_eq(message, other.message) && facts == other.facts
                     }
                     (cached, other) => cached.is_none() && other.is_none(),
+                } {
+                if cached.look == hash && Arc::ptr_eq(&cached.message, entry.message) {
+                    return;
                 }
-            {
-                return;
-            }
+                // A change to this row need not copy the other entry's facts.
+                cached.adjacent.take()
+            } else {
+                adjacent.map(|other| (other.message.clone(), other.facts.clone()))
+            };
             let cached = Cached {
                 message: entry.message.clone(),
-                adjacent: adjacent.map(|other| (other.message.clone(), other.facts.clone())),
+                adjacent,
                 look: hash,
                 wrapped: draw(),
             };
