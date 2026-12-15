@@ -1,6 +1,6 @@
 ---
 name: writing-rig-plugins
-description: Write, change or debug a plugin for the rig agent, a Bevy plugin crate built into it. Use when asked to add a slash command, tool, panel or other behaviour to rig, or when working on a crate in RIG_HOME/plugins.
+description: Write or debug the Rust crate of a Rig plugin by hand, such as adding a slash command, panel or tool. Not for using the built-in workflow writer to save an async policy.
 ---
 
 # Writing rig plugins

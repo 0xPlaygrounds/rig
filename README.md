@@ -65,7 +65,10 @@ reports from [workers on different models](docs/agent/tools.md#subagents).
 Native Rust is not sandboxed.
 
 For recurring checks, the optional [Review desk](docs/agent/tools.md#review-workflows)
-adds two read-only review workflows without requiring code mode. Use `/team`
+adds two read-only review workflows without requiring code mode. The optional
+[workflow writer](docs/agent/tools.md#saved-rust-workflows) lets the main agent
+write and test reusable Rust policies and propose them as native plugins.
+Both testing and installing a draft execute unsandboxed code. Use `/team`
 to watch the work without leaving the main conversation. Esc closes the overview.
 
 Already paying for another coding agent? The optional

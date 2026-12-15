@@ -3,7 +3,8 @@ use rig_harness::prelude::{ToolExecutionError, ToolResult};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{Desk, blank_question, finish};
+use super::{blank_question, finish, review};
+use crate::workflow::Workflow;
 
 pub(super) const EVIDENCE_REVIEW: &str = "evidence_review";
 pub(super) const EVIDENCE_DESCRIPTION: &str = "Main agent only. Collect source evidence, then check a claim with two reviewers. \
@@ -51,7 +52,7 @@ struct Review<'a> {
     comparison: Option<&'a str>,
 }
 
-pub(super) async fn evidence_review(desk: Desk, args: EvidenceArgs) -> ToolResult {
+pub(super) async fn evidence_review(workflow: Workflow, args: EvidenceArgs) -> ToolResult {
     if args.question.trim().is_empty() {
         return blank_question();
     }
@@ -62,9 +63,9 @@ pub(super) async fn evidence_review(desk: Desk, args: EvidenceArgs) -> ToolResul
     let original = Question {
         question: &args.question,
     };
-    let baseline = desk.join(BASELINE, ESTABLISH, original, &[]);
+    let baseline = review(&workflow, BASELINE, ESTABLISH, original, &[]);
     let mut steps = if let Some(question) = comparison {
-        let compared = desk.join(COMPARISON, ESTABLISH, Question { question }, &[]);
+        let compared = review(&workflow, COMPARISON, ESTABLISH, Question { question }, &[]);
         let (baseline, compared) = zip(baseline, compared).await;
         vec![baseline, compared]
     } else {
@@ -78,22 +79,24 @@ pub(super) async fn evidence_review(desk: Desk, args: EvidenceArgs) -> ToolResul
     else {
         return finish(steps, &[CONTRACT, CHALLENGE], REVIEW_GUIDANCE);
     };
-    let review = Review {
+    let brief = Review {
         claim,
         question: &args.question,
         comparison,
     };
-    let contract = desk.join(
+    let contract = review(
+        &workflow,
         CONTRACT,
         "Check the claim against the contracts. Verify the supplied evidence against the sources.",
-        review,
+        brief,
         &evidence,
     );
-    let challenge = desk.join(
+    let challenge = review(
+        &workflow,
         CHALLENGE,
         "Try to falsify the claim. Give the smallest separating example and its preconditions, \
          or explain exactly why the evidence does not distinguish the alternatives.",
-        review,
+        brief,
         if args.share_baseline { &evidence } else { &[] },
     );
     let (contract, challenge) = zip(contract, challenge).await;
@@ -113,34 +116,34 @@ pub(super) struct TraceArgs {
     question: String,
 }
 
-pub(super) async fn trace_claim(desk: Desk, args: TraceArgs) -> ToolResult {
+pub(super) async fn trace_claim(workflow: Workflow, args: TraceArgs) -> ToolResult {
     if args.question.trim().is_empty() {
         return blank_question();
     }
     let question = Question {
         question: &args.question,
     };
-    let witness = desk
-        .join(
-            FIND,
-            "Identify the smallest concrete trace supporting or refuting the claim. Make clear \
-             whether it is a prediction from source or backed by evidence of an actual run.",
-            question,
-            &[],
-        )
-        .await;
+    let witness = review(
+        &workflow,
+        FIND,
+        "Identify the smallest concrete trace supporting or refuting the claim. Make clear \
+         whether it is a prediction from source or backed by evidence of an actual run.",
+        question,
+        &[],
+    )
+    .await;
     let Some(report) = witness.accepted() else {
         return finish(vec![witness], &[CHECK], TRACE_GUIDANCE);
     };
-    let check = desk
-        .join(
-            CHECK,
-            "Check the supplied trace for a missing precondition or hidden assumption. Identify \
-             anything that would change what the trace establishes about the claim.",
-            question,
-            &[report],
-        )
-        .await;
+    let check = review(
+        &workflow,
+        CHECK,
+        "Check the supplied trace for a missing precondition or hidden assumption. Identify \
+         anything that would change what the trace establishes about the claim.",
+        question,
+        &[report],
+    )
+    .await;
     finish(vec![witness, check], &[], TRACE_GUIDANCE)
 }
 

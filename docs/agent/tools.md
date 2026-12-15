@@ -184,6 +184,65 @@ A blocked or invalid report fails the action without dropping successful
 siblings. There is no automatic retry. The terminal summarizes successful
 reviews. Use `/agents` to see individual reports.
 
+### Saved Rust workflows
+
+Enable `rig_basics::workflow_writer::WorkflowWriterPlugin` with `rig plugin enable`
+and restart Rig. Keep Reload enabled. The writer adds Subagents. It does not
+require Review desk or Rust code mode. For a restricted run, include
+`write_workflow,activate_workflow,run_workflow,read,task` in `--tools`.
+The stable `run_workflow` grant covers all selected workflows in this home,
+including future installations. For a separate grant per action, write a
+plugin with `rig_basics::workflow::register_read_only` instead.
+
+Try asking the main agent: “We compare two release notes against the same
+change every Friday. Get independent readings. Only if they disagree, have
+someone check both accounts against the diff. Keep the method for next week.”
+Give it the paths. The main agent writes the policy, tests it, and integrates
+the reports. You can watch in `/team`. You don't need to schedule workers.
+
+1. `write_workflow` wraps an async Rust body in a new, unregistered crate.
+   Review the source and fixtures before allowing the probe. Cargo runs
+   offline and needs cached dependencies. The probe calls the same function
+   with synthetic worker replies. It checks the full expected JSON and
+   completion status. Inspect the request prompts and completion order too.
+   Passing examples do not establish that workers will understand the task.
+2. `activate_workflow` asks separately to build and select that checked
+   revision. Rig waits for the turn to end, then tries the new agent in the
+   same session. The launcher updates `[[plugins.extra]]` only after the
+   restored agent confirms the workflow, owner and grants. A changed draft
+   or settings can invalidate the attempt. A failed build or refused trial
+   leaves the previous selection in place.
+3. After confirmation the main agent gets a message to continue. That is
+   a new turn, not a restored Rust future. If interrupted, check the selected
+   revision and previous results before asking it to continue. An install can
+   succeed without the acknowledgement reaching the agent. Never infer that
+   an external effect was undone or should be retried.
+4. `run_workflow` takes a loaded name and fresh JSON input. Reuse does not
+   compile a new policy. Workers have at most `read`. There are six joined
+   calls per invocation, two at a time. A failed join makes the result
+   incomplete even if the policy returns a value. Check `reports` and
+   `blockers` before acting. Chat summarizes successful calls and their
+   accepted reports. Open `/agents` for the individual conversations.
+   Failed and stopped calls stay expanded. Propose revisions under the same name, rather
+   than editing the selected crate in place.
+
+Generated manifests pin the Rig version used for the check. Before upgrading
+Rig, record each selected path and remove its registration with `rig plugin
+remove rig_workflow_NAME::WorkflowPlugin` (replace `NAME` with the workflow
+name). This keeps the source files. Ask the main agent to check the old
+bodies as new drafts against the new release and review them before installing.
+The launcher does not migrate policy source or its dependencies.
+
+**Trust boundary:** Both probes and builds run native code with process
+permissions. Neither a tool list nor the synthetic caller is a sandbox.
+Use a trusted development environment. `[workflow_writer]` with
+`trust_native_checks = true` permits native probes without asking each time;
+it does not authorize installation. Keep sensitive material out of source,
+examples and reports. Each draft is saved under
+`RIG_HOME/plugins/workflows/<name>/<revision>/` and may remain after a failed
+check or declined installation. Approvals govern this authoring path, not
+other tools or programs that can write files or run native code.
+
 ### Watching and stopping them
 
 `/agents` lists each agent's model, state, assigned directory and what it
